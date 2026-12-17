@@ -4,13 +4,14 @@ import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup } fr
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
 import { getCinemaRole } from "../sync/access";
+import { portableDriveKey } from "../sync/drive-policy";
 import { lookupCueResourcesViaHost } from "../sync/viewer-lookup";
 import { getAccountScopedSettings, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
 import { inspectCueSources, usableCueDrive, type SourceSetup } from "./source-setup";
 
 export type CueResourceTarget = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
 export type CueResourceAnswer =
-  | (CueLookupResult & { sourceSetup?: SourceSetup; partial?: true })
+  | (CueLookupResult & { sourceSetup?: SourceSetup })
   | { status: "unknown_episode" | "unavailable" | "offline" | "unconfigured"; message: string };
 
 interface MovieTarget {
@@ -133,6 +134,7 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   // Library copies belong to the whole cinema. A search for a selected
   // workspace can only use channels supported by that particular drive.
   const drives = input.storageId ? allDrives.filter(d => d.id === input.storageId) : allDrives;
+  if (input.storageId && !drives.length) return { status: "unavailable", count: 0 };
   const providers = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))];
   if (!providers.length && !input.provider) return { status: "unconfigured", count: 0, sourceSetup: "connect_drive" };
   const settings = getAccountScopedSettings(accountId, repo);
@@ -183,9 +185,16 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
   const { repo, accountId, target, signal } = input;
   try {
     const local = await readLocalSnapshot(repo, accountId, target, input.allowProxyStreams ?? true);
+    const selectedDrive = input.storageId ? local.drives.find(d => d.id === input.storageId) : undefined;
+    const selectedDriveKey = selectedDrive ? portableDriveKey(selectedDrive.provider, selectedDrive.providerUid) : undefined;
     const facts = { tmdbId: target.tmdbId, title: target.title, mediaType: target.mediaType,
       obtained: local.localObtained, playable: local.localObtained && local.localPlayable, busy: local.localBusy };
-    const answer = (result: SearchEvidence & { message?: string }) => ({ ...facts, ...result, checkedAt: Date.now() });
+    const answer = (result: SearchEvidence & { message?: string }) => ({
+      ...facts,
+      ...result,
+      checkedAt: Date.now(),
+      ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
+    });
     const role = await getCinemaRole(accountId, repo);
     if (role !== "host" && role !== "standalone") return answer({
       status: "unavailable", count: 0, sourceSetup: "managed", message: role === "quarantined"
@@ -209,6 +218,7 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
 export async function checkCueResources(input: LookupOptions & {
   target: CueResourceTarget; nativePlayback?: boolean;
   localOnly?: boolean;
+  verifiedMedia?: { title: string; year?: number | null | undefined } | undefined;
 }): Promise<CueResourceAnswer> {
   const { accountId, repo, target, signal } = input;
   const allowProxyStreams = input.allowProxyStreams ?? true;
@@ -227,7 +237,7 @@ export async function checkCueResources(input: LookupOptions & {
         );
       }
       if (role === "viewer" || role === "standby") {
-        const remote = await lookupCueResourcesViaHost({ accountId, repo, target, signal });
+        const remote = await lookupCueResourcesViaHost({ accountId, repo, target, storageId: input.storageId, signal });
         if (remote.kind === "result") {
           const local = await readLocalSnapshot(repo, accountId, remote.result, allowProxyStreams);
           const obtained = remote.result.obtained || local.liveCopyCount > 0;
@@ -260,14 +270,40 @@ export async function checkCueResources(input: LookupOptions & {
     ]);
     const rows = states.filter(s => s.title.type !== "movie" && s.title.tmdbId === target.tmdbId &&
       s.season.seasonNumber === target.seasonNumber);
-    const title = rows[0]?.title;
-    if (!title) return { status: "unknown_episode", message: "片库里无法核实这一季，尚未查源。" };
-    let aired = Math.max(...rows.map(s => s.season.latestAiredEpisode));
-    let total = Math.max(...rows.map(s => s.season.totalEpisodes));
+    const trackedTitle = rows[0]?.title;
+    const verifiedTitle = !input.nativePlayback && input.verifiedMedia?.title?.trim()
+      ? input.verifiedMedia : undefined;
+    if (!trackedTitle && !verifiedTitle) {
+      return { status: "unknown_episode", message: "片库里无法核实这一季，尚未查源。" };
+    }
     const refresh = tmdbSeasonMetadataSync();
-    if (target.episodeNumber === undefined && refresh) {
-      const current = await refresh({ accountId, tmdbId: title.tmdbId, seasonNumber: target.seasonNumber });
-      if (!current) return { status: "unavailable", message: "暂时无法核实最新播到哪一集。" };
+    let aired = 0;
+    let total = 0;
+    if (trackedTitle) {
+      aired = Math.max(...rows.map(s => s.season.latestAiredEpisode));
+      total = Math.max(...rows.map(s => s.season.totalEpisodes));
+      if (target.episodeNumber === undefined && refresh) {
+        const current = await refresh({ accountId, tmdbId: trackedTitle.tmdbId, seasonNumber: target.seasonNumber });
+        if (!current) return { status: "unavailable", message: "暂时无法核实最新播到哪一集。" };
+        aired = current.latestAiredEpisode;
+        total = current.totalEpisodes;
+      }
+    } else {
+      if (!refresh) return { status: "unknown_episode", message: "暂时无法核实这一季的播出集数，尚未查源。" };
+      let current: Awaited<ReturnType<typeof refresh>>;
+      try {
+        current = await refresh({ accountId, tmdbId: target.tmdbId, seasonNumber: target.seasonNumber });
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (err instanceof Error && err.name === "TmdbNotFoundError") {
+          return { status: "unknown_episode", message: "没有核实到这一季的集数信息，尚未查源。" };
+        }
+        return { status: "unavailable", message: "暂时无法核实这一季的播出集数，尚未查源。" };
+      }
+      if (!current || !Number.isSafeInteger(current.totalEpisodes) || current.totalEpisodes < 1 ||
+          !Number.isSafeInteger(current.latestAiredEpisode) || current.latestAiredEpisode < 0) {
+        return { status: "unknown_episode", message: "没有核实到这一季的集数信息，尚未查源。" };
+      }
       aired = current.latestAiredEpisode;
       total = current.totalEpisodes;
     }
@@ -275,29 +311,55 @@ export async function checkCueResources(input: LookupOptions & {
     const episode = { ...target, episodeNumber };
     if (!isCueEpisode(episode) || episodeNumber > total) return { status: "unknown_episode", message: "没有核实到对应的已播集数。" };
     const code = cueEpisodeCode(episode);
-    const inventory = createDetailSourceInventory({
-      copies: await loadDetailEpisodeCopies(repo, [...new Set(rows.map(s => s.season.id))]),
-      storages: drives, trackedStates: rows, driveOrderRaw: null, allowProxyStreams: input.allowProxyStreams ?? true, isMovie: false,
-    });
-    const badges = inventory.badgesFor(code);
-    const live = badges.filter(b => b.fileId && b.fileStatus !== "missing_on_drive");
-    const facts = {
-      tmdbId: title.tmdbId, mediaType: target.mediaType, seasonNumber: target.seasonNumber, episodeNumber,
-      obtained: live.length > 0 || (!badges.length && rows.some(s => s.episodes.some(e => e.episodeCode === code && e.obtained))),
+    let obtained = false;
+    let playable = false;
+    if (rows.length) {
+      const inventory = createDetailSourceInventory({
+        copies: await loadDetailEpisodeCopies(repo, [...new Set(rows.map(s => s.season.id))]),
+        storages: drives, trackedStates: rows, driveOrderRaw: null, allowProxyStreams: input.allowProxyStreams ?? true, isMovie: false,
+      });
+      const badges = inventory.badgesFor(code);
+      const live = badges.filter(b => b.fileId && b.fileStatus !== "missing_on_drive");
+      obtained = live.length > 0 || (!badges.length && rows.some(s => s.episodes.some(e => e.episodeCode === code && e.obtained)));
       // A usable file alone does not give the web player a playback token.
-      playable: live.some(b => b.playable) && (input.nativePlayback === true || await playbackMode(repo, input.allowProxyStreams ?? true) !== "off"),
+      playable = live.some(b => b.playable) && (input.nativePlayback === true || await playbackMode(repo, input.allowProxyStreams ?? true) !== "off");
+    }
+    const siblingTitle = trackedTitle ?? states.find(s => s.title.type !== "movie" && s.title.tmdbId === target.tmdbId)?.title;
+    const facts = {
+      tmdbId: target.tmdbId, mediaType: target.mediaType, seasonNumber: target.seasonNumber, episodeNumber,
+      obtained,
+      playable,
       aired: episodeNumber <= aired,
-      busy: active.some(r => r.title.tmdbId === title.tmdbId && r.title.type !== "movie"),
+      busy: active.some(r => r.title.tmdbId === target.tmdbId && r.title.type !== "movie"),
     };
+    const selectedDrive = input.storageId ? drives.find(d => d.id === input.storageId) : undefined;
+    const selectedDriveKey = selectedDrive ? portableDriveKey(selectedDrive.provider, selectedDrive.providerUid) : undefined;
     try {
-      const identity = { title: title.title, originalTitle: title.originalTitle, year: title.year, episode: code };
+      const identity = {
+        title: siblingTitle?.title ?? verifiedTitle!.title.trim(),
+        originalTitle: siblingTitle?.originalTitle,
+        year: verifiedTitle?.year ?? siblingTitle?.year,
+        episode: code,
+      };
       const { status, count, sourceSetup, partial } = await searchEvidence(input, drives, episode, identity);
-      return { ...facts, status, count, checkedAt: Date.now(),
+      return {
+        ...facts,
+        status,
+        count,
+        checkedAt: Date.now(),
+        ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
         ...(sourceSetup && !input.nativePlayback ? { sourceSetup } : {}),
-        ...(partial && !input.nativePlayback ? { partial } : {}) };
+        ...(partial ? { partial } : {}),
+      };
     } catch {
       signal?.throwIfAborted();
-      return { ...facts, status: "unavailable", count: 0, checkedAt: Date.now() };
+      return {
+        ...facts,
+        status: "unavailable",
+        count: 0,
+        checkedAt: Date.now(),
+        ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
+      };
     }
   } catch {
     signal?.throwIfAborted();

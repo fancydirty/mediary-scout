@@ -6,14 +6,21 @@ import fc from "fast-check";
 import { isSourceSetupHost } from "./source-setup-host";
 import { sourceSetupPrompt, SOURCE_KIT_REVISION } from "./source-setup-prompt";
 
+function parseSetupManifest(markdown: string): string[] {
+  const match = markdown.match(/```text\r?\n([\s\S]*?)\r?\n```/);
+  if (!match) throw new Error("Missing download manifest block in docs/agent-setup.md");
+  return match[1]!.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean).sort();
+}
+
 it("offers one version-matched set of install files with no account data or fallback to the old release", () => {
   const root = new URL("../../../", import.meta.url);
   const page = readFileSync(new URL("docs/agent-setup.md", root), "utf8");
   const kit = new URL("skills/mediary-sources/", root);
-  const listed = page.split("```text\n")[1]!.split("\n```")[0]!.trim().split("\n").sort();
+  const listed = parseSetupManifest(page);
   const actual = readdirSync(kit, { recursive: true, withFileTypes: true }).filter(s => s.isFile() && !s.name.startsWith("."))
     .map(s => relative(fileURLToPath(kit), s.parentPath + sep + s.name).split(sep).join("/")).sort();
   expect(actual).toEqual(listed);
+  expect(parseSetupManifest(page.replace(/\r?\n/g, "\r\n"))).toEqual(actual);
   expect(SOURCE_KIT_REVISION).toMatch(/^[a-f0-9]{40}$/);
   for (const repair of [false, true]) {
     const prompt = sourceSetupPrompt(repair);

@@ -32,6 +32,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -47,6 +49,8 @@ jobs:
       - run: npm run build:workflow
       - run: npm run lint
       - run: npm run typecheck
+      - name: Verify pinned source setup kit matches working tree
+        run: node scripts/verify-source-kit-revision.mjs
       - run: npx tsc -p apps/web/tsconfig.json --noEmit
       - run: npx tsc -p apps/desktop/tsconfig.json --noEmit
       - run: npx tsc -p workers/tmdb-proxy/tsconfig.json --noEmit

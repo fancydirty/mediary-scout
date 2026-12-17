@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { createDiscoveryCredentialGuard, type DiscoveryCredentialGuard } from "./discovery-credentials.js";
 import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
-import { discoveryObservation, type DiscoveryOrigin } from "./discovery-evidence.js";
+import {
+  compareTitleRank, discoveryObservation, makeTitleRank, mergeOrigins, mergeSeeders, mergeSizeBytes, sortOrigins,
+  type DiscoveryOrigin, type TitleRank,
+} from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import { canonicalizeInfoHash } from "./acquisition-v2/resource-link.js";
@@ -81,11 +85,26 @@ export class ProwlarrResourceProvider implements ResourceProvider {
       };
     }
 
-    const { facts, unsupported, truncated } = collectFacts(releases);
-    if (sourceHealth.status === "healthy" && releases.length && !facts.length) {
-      sourceHealth = { status: "skipped", reason: "no_magnet", unhealthySources: ["Prowlarr"], errorCode: "PROWLARR_NO_MAGNET" };
-    } else if (unsupported || truncated) {
-      sourceHealth = { status: "degraded", reason: truncated ? "truncated" : "invalid_hits", unhealthySources: ["Prowlarr"] };
+    const guard = createDiscoveryCredentialGuard({ apiKey: this.apiKey });
+    const { facts, unsupported, truncated, tainted } = collectFacts(releases, guard, !input.workflowRunId);
+    if (sourceHealth.status === "healthy") {
+      if (tainted && !facts.length) {
+        sourceHealth = {
+          status: "protocol_error",
+          unhealthySources: ["Prowlarr"],
+          reason: "protocol",
+          errorCode: "PROWLARR_BAD_RESPONSE",
+          message: "Prowlarr response reflected configured credentials",
+        };
+      } else if (releases.length && !facts.length) {
+        sourceHealth = { status: "skipped", reason: "no_magnet", unhealthySources: ["Prowlarr"], errorCode: "PROWLARR_NO_MAGNET" };
+      } else if (unsupported || truncated || tainted) {
+        sourceHealth = {
+          status: "degraded",
+          reason: truncated ? "truncated" : tainted ? "protocol" : "invalid_hits",
+          unhealthySources: ["Prowlarr"],
+        };
+      }
     }
     const searches = [discoveryObservation({ sourceId: "prowlarr" }, sourceHealth, facts.length, {
       channels: ["magnet"], ...(sourceHealth.status === "unreachable" || sourceHealth.status === "protocol_error" ? {} : { received: releases.length }),
@@ -126,11 +145,12 @@ export class ProwlarrResourceProvider implements ResourceProvider {
   }
 }
 
-function collectFacts(releases: unknown[]) {
-  const byHash = new Map<string, ProwlarrFact>();
-  const credits = new Set<string>();
+function collectFacts(releases: unknown[], guard: DiscoveryCredentialGuard, stableOrigins: boolean) {
+  type Tracked = { fact: ProwlarrFact; titleRank: TitleRank };
+  const byHash = new Map<string, Tracked>();
   let unsupported = false;
   let truncated = false;
+  let tainted = false;
   for (const release of releases) {
     if (!isRecord(release)) continue;
     if (stringValue(release["protocol"]) !== "torrent") continue; // usenet can't 秒传
@@ -140,23 +160,45 @@ function collectFacts(releases: unknown[]) {
       (/^magnet:\?/i.test(link) ? canonicalizeInfoHash(link) : null);
     const title = stringValue(release["title"]);
     if (!canonical || !title.trim()) { unsupported = true; continue; }
-    const indexer = stringValue(release["indexer"]).slice(0, 128);
-    const key = canonical.infoHash + ":" + indexer;
-    if (credits.has(key)) continue;
-    credits.add(key);
+    const rawIndexer = stringValue(release["indexer"]);
+    const indexer = rawIndexer.slice(0, 128);
+    if (guard.active && guard.matchesAny([title, rawIndexer, indexer, canonical.infoHash])) {
+      tainted = true;
+      continue;
+    }
+    const seeders = numberOrNull(release["seeders"]);
+    const sizeBytes = numberOrNull(release["size"]);
     const origin = { sourceId: "prowlarr", ...(indexer ? { upstream: indexer } : {}) };
+    const titleRank = makeTitleRank({ title, seeders, sizeBytes });
     const prior = byHash.get(canonical.infoHash);
-    if (prior) { prior.origins.push(origin); continue; }
+    if (prior) {
+      prior.fact.origins = mergeOrigins(prior.fact.origins, [origin]);
+      prior.fact.seeders = mergeSeeders(prior.fact.seeders ?? undefined, seeders ?? undefined) ?? null;
+      prior.fact.sizeBytes = mergeSizeBytes(prior.fact.sizeBytes ?? undefined, sizeBytes ?? undefined) ?? null;
+      const cmp = compareTitleRank(titleRank, prior.titleRank);
+      if (cmp > 0 || (cmp === 0 && indexer && (!prior.fact.indexer || indexer < prior.fact.indexer))) {
+        prior.titleRank = titleRank;
+        prior.fact.title = title;
+        prior.fact.indexer = indexer;
+      }
+      continue;
+    }
     if (byHash.size >= 500) { truncated = true; continue; }
     byHash.set(canonical.infoHash, {
-      title, indexer, origins: [origin],
-      magnet: canonical.magnetUri,
-      infoHash: canonical.infoHash,
-      seeders: numberOrNull(release["seeders"]),
-      sizeBytes: numberOrNull(release["size"]),
+      titleRank,
+      fact: {
+        title, indexer, origins: [origin],
+        magnet: canonical.magnetUri,
+        infoHash: canonical.infoHash,
+        seeders,
+        sizeBytes,
+      },
     });
   }
-  return { facts: [...byHash.values()], unsupported, truncated };
+  const facts = [...byHash.values()].map(({ fact }) =>
+    stableOrigins ? { ...fact, origins: sortOrigins(fact.origins) } : fact,
+  );
+  return { facts, unsupported, truncated, tainted };
 }
 
 export function createProwlarrResourceProviderFromEnv(

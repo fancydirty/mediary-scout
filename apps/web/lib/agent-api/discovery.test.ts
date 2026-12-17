@@ -1,10 +1,12 @@
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, type ResourceSnapshot,
 } from "@media-track/workflow";
-import { addOrUpdateConnector, CONNECTOR_REGISTRY_KEY, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
+import { addOrUpdateConnector, CONNECTOR_REGISTRY_KEY, recordConnectorSearchHealth, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
 import { agentApiGuard } from "./guard";
 import { GET, POST } from "../../app/api/agent/discovery/route";
 
@@ -29,7 +31,7 @@ const manifest = { protocol: "mediary-connector", protocolVersion: 1, name: "Loc
   capabilities: { media: ["quark", "115"], mediaQuery: { types: ["tv"], episode: true }, subtitles: "text-v1" } };
 let revision = "1.0.0";
 let subtitleValid = false;
-let mode: "normal" | "failure" | "empty" = "normal";
+let mode: "normal" | "failure" | "empty" | "mixed-secret" | "all-secret" = "normal";
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -43,7 +45,14 @@ const server = createServer(async (req, res) => {
     ? "1\n00:00:00,000 --> 00:00:10,000\nprivate_contents" : "<html>private_contents" }));
   if (mode === "failure") return res.end(JSON.stringify({ status: "fault", reason: "auth", results: [] }));
   const hits = [1, 2].map(i => ({ kind: "share", brand: "quark", url: "https://pan.quark.cn/s/Id" + i, password: "copycode",
-    title: i === 1 ? "Fixture S01E02" : "https://private.invalid/?x=" + key + " copycode", sizeBytes: 123 }));
+    title: mode === "all-secret"
+      ? "https://private.invalid/?x=" + key + " copycode #" + i
+      : i === 1
+        ? "Fixture S01E02"
+        : mode === "mixed-secret"
+          ? "https://private.invalid/?x=" + key + " copycode"
+          : "https://private.invalid/?x=track copycode",
+    sizeBytes: 123 }));
   res.end(JSON.stringify({ status: "ok", results: mode === "empty" ? [] : hits }));
 });
 let id: string;
@@ -118,6 +127,7 @@ it("bounds pages to one snapshot, masks private fields and never changes library
   const second = await (await POST(request(pageTwo))).json();
   expect(second).toMatchObject({ status: "found", nextOffset: null, total: 2 });
   expect(second.candidates).toHaveLength(1);
+  expect(second.candidates[0]).toMatchObject({ title: "… …", channel: "quark", origins: [{ sourceId: id, revision: 1 }] });
   mode = "empty";
   expect((await POST(request(pageTwo))).status).toBe(409);
   expect(await (await POST(request(search))).json()).toMatchObject({ status: "empty", total: 0 });
@@ -195,4 +205,114 @@ it("checks a source package offline without following URLs, reading secrets or c
   }
   expect(calls).toEqual([]);
   expect(await repo.getAccountSetting(accountId, CONNECTOR_REGISTRY_KEY)).toBe(before);
+});
+
+it("drops hits reflecting bearer credentials across mixed and all-tainted search and verify without side effects", async () => {
+  const before = await repo.getAccountSetting(accountId, CONNECTOR_REGISTRY_KEY);
+  const cas = vi.spyOn(repo, "compareAndSetAccountSettingsBatch");
+  const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+  const create = vi.spyOn(repo, "createUserMessage");
+  const verify = { ...search, operation: "verify", sourceId: id };
+
+  mode = "mixed-secret";
+  const mixedSearch = await (await POST(request(search))).json();
+  expect(mixedSearch).toMatchObject({
+    status: "partial", total: 1, nextOffset: null,
+    searches: [{ sourceId: id, status: "partial", count: 1, reason: "protocol" }],
+    candidates: [{ title: "Fixture S01E02", channel: "quark", origins: [{ sourceId: id, revision: 1 }] }],
+  });
+  const mixedVerify = await (await POST(request(verify))).json();
+  expect(mixedVerify).toMatchObject({
+    manifest: { status: "ok" },
+    media: { sourceId: id, status: "partial", count: 1, reason: "protocol" },
+  });
+
+  mode = "all-secret";
+  const allSearch = await (await POST(request(search))).json();
+  expect(allSearch).toMatchObject({
+    status: "failed", total: 0, nextOffset: null,
+    searches: [{ sourceId: id, status: "failed", count: 0, reason: "protocol" }],
+    candidates: [],
+  });
+  const allVerify = await (await POST(request(verify))).json();
+  expect(allVerify).toMatchObject({
+    manifest: { status: "ok" },
+    media: { sourceId: id, status: "failed", count: 0, reason: "protocol" },
+  });
+
+  expect(JSON.stringify([mixedSearch, mixedVerify, allSearch, allVerify]))
+    .not.toMatch(/secret-credential|copycode|https?:|127\.0|private\.invalid|private_ref|private_contents|providerPayload|cookie/);
+  expect(await repo.getAccountSetting(accountId, CONNECTOR_REGISTRY_KEY)).toBe(before);
+  expect(cas).not.toHaveBeenCalled();
+  expect(reserve).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+  expect(await repo.listActiveWorkflowRuns(accountId)).toEqual([]);
+  expect(await repo.getSetting("discovery:v1:ticket_hmac_secret")).toBeNull();
+  expect(await repo.listLocalSubtitles!({ accountId, tmdbId: 42, mediaType: "tv" })).toEqual([]);
+});
+
+it("projects trusted per-channel lastMedia health on GET without leaking messages or credentials", async () => {
+  await repo.upsertConnectedStorage({ id: "d115", accountId, provider: "pan115", providerUid: "u115", payload: { cookie: "fixture" }, createdAt: now });
+  await recordConnectorSearchHealth(repo, accountId, id, 1, "ok", undefined, "lastHealth", "found", ["quark"], ["quark"]);
+  await recordConnectorSearchHealth(repo, accountId, id, 1, "fault", "upstream " + key + " internal", "lastHealth", "failed", [], ["115"]);
+  const perChannel = await (await GET(request())).json();
+  expect(perChannel.sources[0].lastMedia).toMatchObject({
+    status: "fault", outcome: "failed", matched: ["quark"],
+    channels: {
+      quark: { status: "ok", outcome: "found", matched: true },
+      "115": { status: "fault", outcome: "failed" },
+    },
+  });
+  expect(Object.keys(perChannel.sources[0].lastMedia.channels.quark).sort()).toEqual(["matched", "outcome", "status"]);
+  expect(Object.keys(perChannel.sources[0].lastMedia.channels["115"]).sort()).toEqual(["outcome", "status"]);
+  expect(perChannel.sources[0].lastMedia.message).toBeUndefined();
+  expect(JSON.stringify(perChannel)).not.toMatch(/secret-credential|upstream|internal|"message"/);
+
+  // End-to-end: real GET /api/agent/discovery -> setup.mjs doctor isolates 115 fault from healthy quark.
+  const bridge = createServer(async (req, res) => {
+    const reply = await GET(new NextRequest("http://" + req.headers.host + req.url, {
+      method: req.method!, headers: req.headers as Record<string, string>,
+    }));
+    res.writeHead(reply.status, { "Content-Type": "application/json" }).end(await reply.text());
+  });
+  await new Promise<void>(resolve => bridge.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = bridge.address();
+    if (!addr || typeof addr === "string") throw new Error("Missing bridge listener");
+    const setupScript = fileURLToPath(new URL("../../../../skills/mediary-sources/scripts/setup.mjs", import.meta.url));
+    const stdout = await new Promise<string>((resolve, reject) => execFile(
+      process.execPath, [setupScript, "doctor", "--admin"],
+      {
+        timeout: 12_000, encoding: "utf8",
+        env: { NODE_ENV: "test", HOME: process.cwd(), MEDIARY_BASE_URL: "http://127.0.0.1:" + addr.port, MEDIA_TRACK_AGENT_TOKEN: "control-token" },
+      },
+      (err, out) => err ? reject(err) : resolve(out),
+    ));
+    expect(stdout).not.toMatch(/secret-credential|upstream|internal|"message"/);
+    const doctor = JSON.parse(stdout) as { drives: Array<{ channel: string; issues: string[] }> };
+    expect(doctor.drives).toEqual(expect.arrayContaining([
+      expect.objectContaining({ channel: "quark", issues: [] }),
+      expect.objectContaining({ channel: "115", issues: ["fault"] }),
+    ]));
+  } finally {
+    bridge.closeAllConnections();
+    await new Promise<void>(resolve => bridge.close(() => resolve()));
+  }
+
+  await recordConnectorSearchHealth(repo, accountId, id, 1, "degraded", "truncated " + key, "lastHealth", "partial", ["115"], ["115"]);
+  const partialChannel = await (await GET(request())).json();
+  expect(partialChannel.sources[0].lastMedia).toMatchObject({
+    status: "degraded", outcome: "partial", matched: ["115", "quark"],
+    channels: {
+      quark: { status: "ok", outcome: "found", matched: true },
+      "115": { status: "degraded", outcome: "partial", matched: true },
+    },
+  });
+  expect(JSON.stringify(partialChannel)).not.toMatch(/secret-credential|truncated|"message"/);
+
+  await recordConnectorSearchHealth(repo, accountId, id, 1, "fault", "global " + key);
+  const unscopedFault = await (await GET(request())).json();
+  expect(unscopedFault.sources[0].lastMedia).toMatchObject({ status: "fault" });
+  expect(unscopedFault.sources[0].lastMedia.channels).toBeUndefined();
+  expect(JSON.stringify(unscopedFault)).not.toMatch(/secret-credential|global|"message"/);
 });

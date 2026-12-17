@@ -9,7 +9,7 @@ export interface DiscoveryCheck {
   sourceId: string;
   diagnostics?: PanSouDiagnostics;
   manifest?: { status: "ok" | "failed" | "changed"; reason?: string };
-  media?: DiscoveryObservation & { matched?: ConnectorChannel[] };
+  media?: DiscoveryObservation;
   subtitles?: { search?: DiscoveryObservation; fetch?: DiscoveryObservation };
   status?: "skipped" | "failed";
   reason?: string;

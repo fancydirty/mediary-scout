@@ -8,11 +8,13 @@ import {
 } from "@media-track/workflow";
 import { addOrUpdateConnector, CONNECTOR_REGISTRY_KEY, resetConnectorProbeRateLimitForTests } from "../connector-registry";
 import { createCueTools } from "./cue-tools";
+import { checkCueResources } from "./resource-check";
 import { createCueTurnGuard, type VerifiedCueMedia } from "./turn-guard";
 
 const state = vi.hoisted(() => ({
   repo: null as InMemoryWorkflowRepository | null, provider: null as ResourceProvider | null, providerCall: vi.fn(),
   dispatch: vi.fn(() => ({ ok: true, status: "queued" })),
+  seasonSync: null as null | (() => Promise<{ totalEpisodes: number; latestAiredEpisode: number } | null>),
 }));
 vi.mock("./execute-action", async load => ({
   ...await load<typeof import("./execute-action")>(), executeCueAction: state.dispatch,
@@ -22,6 +24,7 @@ vi.mock("../workflow-runtime", async load => {
   const actual = await load<typeof import("../workflow-runtime")>();
   return {
     ...actual, getWorkflowRepository: () => state.repo!,
+    tmdbSeasonMetadataSync: () => state.seasonSync ?? actual.tmdbSeasonMetadataSync(),
     getWorkerResourceProvider: async (...args: Parameters<typeof actual.getWorkerResourceProvider>) => {
       state.providerCall(...args);
       return state.provider ?? actual.getWorkerResourceProvider(...args);
@@ -63,6 +66,7 @@ function tools(reply: string | string[] = "[1]", verified: readonly VerifiedCueM
 beforeEach(() => {
   state.repo = repo = new InMemoryWorkflowRepository();
   state.provider = null;
+  state.seasonSync = null;
   state.providerCall.mockReset();
   state.dispatch.mockClear();
   vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
@@ -288,4 +292,225 @@ it.each([
   await drive("pan115");
   state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "短片 2023" }] } });
   expect(await tools(reply).lookup()).toMatchObject({ status, count: 0, obtained: false, playable: false });
+});
+
+it("conditionally dispatches a verified movie once on a same-drive match, rechecks safely, and refuses wrong-drive, obtained, busy, miss, cross-title, tainted, or approval-mode orders", async () => {
+  await drive("quark", "quark");
+  await drive("pan115", "pan115");
+  const conditionalMovie = JSON.stringify({ action: "acquire", key: "movie:42", conditional: true });
+
+  // 1. Same-drive hit: lookup does not dispatch, conditional acquire dispatches once, second call blocked
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
+  const hit = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  expect(await hit.lookup()).toMatchObject({ status: "found", count: 1, obtained: false, busy: false });
+  expect(state.dispatch).not.toHaveBeenCalled();
+  expect(await hit.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "条件获取" }, call))
+    .toMatchObject({ ok: true, status: "queued" });
+  expect(state.dispatch).toHaveBeenCalledTimes(1);
+  expect(await hit.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "重复" }, call))
+    .toMatchObject({ ok: false, status: "not_requested" });
+  expect(state.dispatch).toHaveBeenCalledTimes(1);
+
+  // 2. No same-turn lookup: safely rechecks on selected drive (dispatches on hit, refuses on miss/unconfigured)
+  state.dispatch.mockClear();
+  const recheckHit = tools([conditionalMovie, "[1]"], [movie], movie, "quark", true, [movie]);
+  expect(await recheckHit.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "安全重查" }, call))
+    .toMatchObject({ ok: true, status: "queued" });
+  expect(state.dispatch).toHaveBeenCalledTimes(1);
+
+  state.dispatch.mockClear();
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [] } });
+  const miss = tools([conditionalMovie], [movie], movie, "quark", true, [movie]);
+  expect(await miss.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "未命中" }, call))
+    .toMatchObject({ ok: false, status: "empty" });
+  expect(state.dispatch).not.toHaveBeenCalled();
+
+  // 3. Wrong drive: pan115 hit in same turn must NOT authorize quark workspace (rechecks quark and refuses)
+  state.provider = null;
+  vi.stubEnv("PROWLARR_BASE_URL", "https://fixture.invalid");
+  vi.stubEnv("PROWLARR_API_KEY", "fixture-key");
+  const sharedGuard = createCueTurnGuard({ verifiedMedia: [movie] });
+  const pan115Lookup = createCueTools({
+    repo, accountId, scope: { accountId, connectedStorageId: "pan115" }, llmCfg: {}, turnGuard: sharedGuard,
+    direct: { id: "d1", current: "有就帮我收了", previous: [], previousEvidence: [movie], allowProxyStreams: true, focus: movie,
+      signal: new AbortController().signal, model: () => new MockLanguageModelV3({ doGenerate: async () => ({
+        content: [{ type: "text", text: "[1]" }], finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+      }) }) },
+  });
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
+  expect(await pan115Lookup.checkMovieResources.execute!({ tmdbId: 42 }, call)).toMatchObject({ status: "found", count: 1 });
+  state.provider = null;
+  state.providerCall.mockClear();
+  const quarkAcquire = createCueTools({
+    repo, accountId, scope: { accountId, connectedStorageId: "quark" }, llmCfg: {}, turnGuard: sharedGuard,
+    direct: { id: "d2", current: "有就帮我收了", previous: [], previousEvidence: [movie], allowProxyStreams: true, focus: movie,
+      signal: new AbortController().signal, model: () => new MockLanguageModelV3({ doGenerate: async () => ({
+        content: [{ type: "text", text: conditionalMovie }], finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+      }) }) },
+  });
+  expect(await quarkAcquire.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "跨盘尝试" }, call))
+    .toMatchObject({ ok: false, status: "unconfigured", sourceSetup: "configure" });
+  expect(state.providerCall).toHaveBeenCalledWith(expect.anything(), ["quark"], accountId, repo, expect.objectContaining({ readOnly: true }));
+  expect(state.dispatch).not.toHaveBeenCalled();
+
+  // 4. Cross-title, tainted, inquiry-only, and approval mode never dispatch
+  const otherMovie = { tmdbId: 99, mediaType: "movie" as const, title: "另一部样片", year: 2025 };
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }], [otherMovie.title]: [{ title: "另一部样片 2025" }] } });
+  const crossTitle = tools(["[1]", JSON.stringify({ action: "acquire", key: "movie:99", conditional: true })], [movie, otherMovie], undefined, "quark", true, [movie, otherMovie]);
+  expect(await crossTitle.lookup()).toMatchObject({ status: "found", count: 1 });
+  expect(await crossTitle.api.acquireMovie.execute!({ tmdbId: 99, title: otherMovie.title, reason: "串作品" }, call))
+    .toMatchObject({ ok: false, status: "not_requested" });
+  const tainted = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  expect(await tainted.lookup()).toMatchObject({ status: "found", count: 1 });
+  tainted.turnGuard.taint();
+  expect(await tainted.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "污染" }, call))
+    .toMatchObject({ ok: false, status: "not_requested" });
+  const approvalOnly = createCueTools({ repo, accountId, scope: { accountId, connectedStorageId: "quark" }, llmCfg: {},
+    turnGuard: createCueTurnGuard({ verifiedMedia: [movie] }), requireApproval: true });
+  expect(await (approvalOnly.acquireMovie.needsApproval as (i: { tmdbId: number }, c: { toolCallId: string }) => Promise<boolean>)(
+    { tmdbId: 42 }, { toolCallId: "app_1" })).toBe(true);
+  expect(state.dispatch).not.toHaveBeenCalled();
+
+  // 5. Already busy or already obtained refuses without dispatch
+  const movieTitle = { id: "movie42", tmdbId: 42, type: "movie" as const, title: movie.title, originalTitle: "Fixture", year: 2025, aliases: [] };
+  const movieSeason = { id: "movie42_s1", mediaTitleId: movieTitle.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1,
+    latestAiredSource: "metadata" as const, status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "dir" };
+  await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "quark", title: movieTitle, season: movieSeason, episodes: [
+    { trackedSeasonId: movieSeason.id, episodeCode: "S01E01", obtained: false, verifiedFileIds: [],
+      airDate: "2025-01-01", title: "正片", airStatus: "aired", metadataStatus: "confirmed" },
+  ], workflowRun: { id: "movie-busy", kind: "movie_init", status: "running", trackedSeasonId: movieSeason.id,
+    startedAt: createdAt, finishedAt: null, auditEvents: [] }, notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+  const busyCase = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  expect(await busyCase.lookup()).toMatchObject({ status: "found", busy: true });
+  expect(await busyCase.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "忙" }, call))
+    .toMatchObject({ ok: false, status: "already_running" });
+  await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "quark", title: movieTitle, season: movieSeason, episodes: [
+    { trackedSeasonId: movieSeason.id, episodeCode: "S01E01", obtained: true, verifiedFileIds: ["f1"],
+      airDate: "2025-01-01", title: "正片", airStatus: "aired", metadataStatus: "confirmed" },
+  ], workflowRun: { id: "movie-busy", kind: "movie_init", status: "succeeded", trackedSeasonId: movieSeason.id,
+    startedAt: createdAt, finishedAt: createdAt, auditEvents: [] }, notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+  const obtainedCase = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  expect(await obtainedCase.lookup()).toMatchObject({ status: "found", obtained: true, busy: false });
+  expect(await obtainedCase.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "已入库" }, call))
+    .toMatchObject({ ok: false, status: "already_tracked" });
+  expect(state.dispatch).not.toHaveBeenCalled();
+});
+
+it("checks untracked tv/anime seasons read-only via verified media + TMDB metadata, never fabricates or widens cross-device queries, and preserves full-series acquire", async () => {
+  const show = { ...movie, mediaType: "tv" as const, seasonNumber: 1 };
+  state.seasonSync = async () => ({ totalEpisodes: 5, latestAiredEpisode: 3 });
+
+  // 1. No usable drive -> connect_drive with verified latest episode
+  expect(await tools("[]", [show], show).api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unconfigured", sourceSetup: "connect_drive", episodeNumber: 3, obtained: false, playable: false, aired: true });
+
+  // 2. Drive connected, no source configured -> configure with verified latest episode
+  await drive("quark");
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unconfigured", sourceSetup: "configure", episodeNumber: 3, obtained: false, playable: false, aired: true });
+
+  // 3. Configured source hit + explicit episode bounds + untracked single-episode fill refused while full-series acquire preserved
+  state.provider = new FakeResourceProvider({ keywordResults: { [show.title]: [{ title: "独立样片 S01E03" }] } });
+  const live = tools(["[1]", JSON.stringify({ action: "acquire_episode", key: "tv:42", seasonNumber: 1, episodeNumber: 3, conditional: true })],
+    [show], show, "quark", true, [show]);
+  expect(await live.api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "found", count: 1, episodeNumber: 3, obtained: false, playable: false, aired: true });
+  expect(state.dispatch).not.toHaveBeenCalled();
+  expect(await live.api.acquireSeries.execute!({ tmdbId: show.tmdbId, mediaType: "tv", seasonNumber: 1, episodeNumber: 3, title: show.title, reason: "单集" }, call))
+    .toMatchObject({ ok: false, status: "not_tracked" });
+  expect(state.dispatch).not.toHaveBeenCalled();
+  const fullSeries = tools(JSON.stringify({ action: "acquire", key: "tv:42", conditional: false }), [show], show, "quark", true, [show]);
+  expect(await fullSeries.api.acquireSeries.execute!({ tmdbId: show.tmdbId, mediaType: "tv", title: show.title, reason: "全剧追更" }, call))
+    .toMatchObject({ ok: true, status: "queued" });
+  expect(state.dispatch).toHaveBeenCalledTimes(1);
+  state.dispatch.mockClear();
+
+  // 4. Explicit episode > totalEpisodes, unaired latest, missing/not-found TMDB metadata -> unknown_episode without search
+  state.providerCall.mockClear();
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1, episodeNumber: 6 }, call))
+    .toMatchObject({ status: "unknown_episode" });
+  state.seasonSync = async () => ({ totalEpisodes: 12, latestAiredEpisode: 0 });
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unknown_episode" });
+  state.seasonSync = async () => { const err = new Error("missing season"); err.name = "TmdbNotFoundError"; throw err; };
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 9 }, call))
+    .toMatchObject({ status: "unknown_episode" });
+  state.seasonSync = null;
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unknown_episode" });
+  expect(state.providerCall).not.toHaveBeenCalled();
+
+  // 5. Cross-device unverified host check (nativePlayback: true) MUST NOT widen to untracked seasons
+  state.seasonSync = async () => ({ totalEpisodes: 5, latestAiredEpisode: 3 });
+  expect(await checkCueResources({
+    repo, accountId, storageId: "quark", nativePlayback: true,
+    target: { tmdbId: show.tmdbId, mediaType: "tv", seasonNumber: 1 },
+  })).toMatchObject({ status: "unknown_episode" });
+  expect(state.providerCall).not.toHaveBeenCalled();
+});
+
+it("never leaks driveKey or providerUid into tool outputs, turnGuard history exports, or model prompts while enforcing cross-drive isolation", async () => {
+  const secretQuarkUid = "secret_quark_uid_98765";
+  const secret115Uid = "secret_115_uid_11500";
+  await repo.upsertConnectedStorage({ id: "quark", accountId, provider: "quark", providerUid: secretQuarkUid, payload: { cookie: "q=1" }, createdAt });
+  await repo.upsertConnectedStorage({ id: "pan115", accountId, provider: "pan115", providerUid: secret115Uid, payload: { cookie: "u=1" }, createdAt });
+  const show = { ...movie, mediaType: "tv" as const, seasonNumber: 1 };
+  const title = { id: "tv42", tmdbId: 42, type: "tv" as const, title: show.title, originalTitle: "Fixture", year: 2025, aliases: [] };
+  const season = { id: "tv42_s1", mediaTitleId: title.id, seasonNumber: 1, totalEpisodes: 3, latestAiredEpisode: 2,
+    latestAiredSource: "metadata" as const, status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "dir" };
+  await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "quark", title, season, episodes: [
+    { trackedSeasonId: season.id, episodeCode: "S01E02", obtained: false, verifiedFileIds: [],
+      airDate: "2025-01-02", title: "第二集", airStatus: "aired", metadataStatus: "confirmed" },
+  ], workflowRun: { id: "seed-leak", kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+    startedAt: createdAt, finishedAt: createdAt, auditEvents: [] },
+    notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025 S01E02" }] } });
+  const intent = JSON.stringify({ action: "acquire_episode", key: "tv:42", seasonNumber: 1, episodeNumber: 2, conditional: true });
+  const setup = tools(["[1]", intent], [show], show, "quark", true, [show]);
+  const epOut = await setup.api.checkEpisodeResources.execute!({ tmdbId: 42, seasonNumber: 1, episodeNumber: 2 }, call);
+  expect(epOut).toMatchObject({ status: "found", count: 1, episodeNumber: 2 });
+  const actOut = await setup.api.acquireSeries.execute!({ tmdbId: 42, mediaType: "tv", seasonNumber: 1, episodeNumber: 2, title: show.title, reason: "补齐" }, call);
+  expect(actOut).toMatchObject({ ok: true, status: "queued" });
+
+  const movieSetup = tools(["[1]", JSON.stringify({ action: "acquire", key: "movie:42", conditional: true })], [movie], movie, "quark", true, [movie]);
+  const movieOut = await movieSetup.lookup();
+  const movieAct = await movieSetup.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "收下" }, call);
+  expect(movieAct).toMatchObject({ ok: true, status: "queued" });
+
+  const serialized = JSON.stringify([
+    epOut, actOut, movieOut, movieAct,
+    setup.turnGuard.getFreshMedia(), setup.turnGuard.getApprovalMedia(), setup.turnGuard.getVerifiedMedia(),
+    movieSetup.turnGuard.getFreshMedia(), movieSetup.turnGuard.getApprovalMedia(), movieSetup.turnGuard.getVerifiedMedia(),
+    setup.model.doGenerateCalls, movieSetup.model.doGenerateCalls,
+  ]);
+  expect(serialized).not.toContain("driveKey");
+  expect(serialized).not.toContain(secretQuarkUid);
+  expect(serialized).not.toContain(secret115Uid);
+
+  // Even direct rememberMedia with a driveKey-bearing lookup strips driveKey from exports while keeping cross-drive guard
+  const directGuard = createCueTurnGuard({ verifiedMedia: [show] });
+  directGuard.rememberMedia([{ ...show, lookup: {
+    tmdbId: 42, mediaType: "tv", seasonNumber: 1, episodeNumber: 2, status: "found", count: 1,
+    obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now(), driveKey: `115:${secret115Uid}`,
+  } as VerifiedCueMedia["lookup"] }], true);
+  expect(JSON.stringify([directGuard.getFreshMedia(), directGuard.getVerifiedMedia(), directGuard.getApprovalMedia()]))
+    .not.toMatch(/driveKey|secret_115_uid_11500/);
+  state.provider = null;
+  state.dispatch.mockClear();
+  state.providerCall.mockClear();
+  const crossDrive = createCueTools({
+    repo, accountId, scope: { accountId, connectedStorageId: "quark" }, llmCfg: {}, turnGuard: directGuard,
+    direct: { id: "cross-ep", current: "有就帮我收了", previous: [], previousEvidence: [show], allowProxyStreams: true, focus: show,
+      signal: new AbortController().signal, model: () => new MockLanguageModelV3({ doGenerate: async () => ({
+        content: [{ type: "text", text: intent }], finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+      }) }) },
+  });
+  expect(await crossDrive.acquireSeries.execute!({ tmdbId: 42, mediaType: "tv", seasonNumber: 1, episodeNumber: 2, title: show.title, reason: "跨盘补集" }, call))
+    .toMatchObject({ ok: false, status: "unconfigured", sourceSetup: "configure" });
+  expect(state.providerCall).toHaveBeenCalledWith(expect.anything(), ["quark"], accountId, repo, expect.objectContaining({ readOnly: true }));
+  expect(state.dispatch).not.toHaveBeenCalled();
 });

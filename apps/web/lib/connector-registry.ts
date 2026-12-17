@@ -1,11 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  ConnectorChannelSchema, ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
+  CONNECTOR_CHANNELS, ConnectorChannelSchema, ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
   parseSourcePackage, sourceManifest, SourcePackageError, validateAndResolveDiscoveryEndpoint, type JsonSourceDefinition,
   isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
   probeConnectorManifest, probePanSou, PANSOU_MANIFEST,
+  type ConnectorChannel, type DiscoveryObservation,
   type PanSouAccount, type ConnectorSearchRequest, type PanSouDiagnostics, type ConnectorManifestProbeResult,
   type ConnectorManifest,
   type DiscoveryEndpointOptions,
@@ -34,10 +35,19 @@ type InstallOptions = ProbeOptions & { recheck?: Recheck; test?: ConnectorSearch
 type RegistryReader = Pick<WorkflowRepository, "getAccountSetting">;
 type RegistryWriter = RegistryReader & Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch">;
 type TicketSettings = Pick<WorkflowRepository, "getSetting" | "setSettingIfAbsent">;
+const channelHealthSchema = z.object({
+  status: z.enum(["ok", "degraded", "fault"]),
+  outcome: z.enum(["found", "empty", "partial", "failed"]),
+  observedAt: z.string(),
+  matched: z.boolean().optional(),
+  message: z.string().optional(),
+});
+export type ConnectorChannelHealth = z.infer<typeof channelHealthSchema>;
 const healthSchema = z.object({
   status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional(),
   outcome: z.enum(["found", "empty", "partial", "failed"]).optional(),
   matched: z.array(ConnectorChannelSchema).max(7).optional(),
+  channels: z.partialRecord(ConnectorChannelSchema, channelHealthSchema).optional(),
 });
 export type ConnectorHealth = z.infer<typeof healthSchema>;
 export type ConnectorCheck = "lastProbe" | "lastHealth" | "lastSubtitleSearch" | "lastSubtitleFetch";
@@ -241,6 +251,128 @@ function probeOk(observedAt: string): NonNullable<StoredConnectorItem["lastHealt
   return { status: "ok", observedAt };
 }
 
+const FIRST_INSTALL_PARTIAL_REASONS = new Set(["truncated", "upstream", "timeout", "rate_limited"]);
+
+function verifiedChannelsOf(item: StoredConnectorItem): ConnectorChannel[] {
+  const health = item.lastHealth;
+  if (!health) return [];
+  if (health.channels) {
+    return CONNECTOR_CHANNELS.filter(c => {
+      const entry = health.channels?.[c];
+      return Boolean(entry && (entry.status === "ok" || (entry.status === "degraded" && entry.outcome === "partial" && entry.matched)));
+    });
+  }
+  if (health.matched?.length) return [...health.matched];
+  return health.status === "ok" ? [...item.manifest.capabilities.media] : [];
+}
+
+function canAcceptPartialInstall(
+  observation: Pick<DiscoveryObservation, "status" | "count" | "reason"> & { matched?: readonly ConnectorChannel[] },
+  requiredChannels: readonly ConnectorChannel[],
+  prior: StoredConnectorItem | undefined,
+): boolean {
+  if (observation.status !== "partial" || observation.count <= 0) return false;
+  if (!requiredChannels.length || !requiredChannels.every(channel => observation.matched?.includes(channel))) return false;
+  if (!prior) return Boolean(observation.reason && FIRST_INSTALL_PARTIAL_REASONS.has(observation.reason));
+  if (observation.reason !== "truncated") return false;
+  return verifiedChannelsOf(prior).every(channel => observation.matched?.includes(channel));
+}
+
+function mergeMediaHealth(
+  existing: ConnectorHealth | undefined,
+  declaredChannels: readonly ConnectorChannel[],
+  update: {
+    status: ConnectorHealth["status"];
+    outcome?: ConnectorHealth["outcome"] | undefined;
+    observedAt: string;
+    message?: string | undefined;
+    matched?: readonly ConnectorChannel[] | undefined;
+    channels?: readonly ConnectorChannel[] | undefined;
+  },
+): ConnectorHealth | null {
+  const msg = update.message ? update.message.slice(0, 300) : undefined;
+  const scope = update.channels?.length
+    ? [...new Set([...update.channels, ...(update.matched ?? [])])]
+    : undefined;
+  if (!scope) {
+    if ((existing?.observedAt ?? "") > update.observedAt) return null;
+    const matched = update.matched?.length ? CONNECTOR_CHANNELS.filter(c => update.matched!.includes(c)) : undefined;
+    return {
+      status: update.status, observedAt: update.observedAt,
+      ...(update.outcome ? { outcome: update.outcome } : {}),
+      ...(matched?.length ? { matched } : {}),
+      ...(msg ? { message: msg } : {}),
+    };
+  }
+  const nextChannels: Partial<Record<ConnectorChannel, ConnectorChannelHealth>> = {};
+  if (existing?.channels) {
+    for (const c of CONNECTOR_CHANNELS) {
+      if (existing.channels[c]) nextChannels[c] = existing.channels[c];
+    }
+  } else if (existing) {
+    const prevMatched = new Set(existing.matched ?? []);
+    for (const c of CONNECTOR_CHANNELS) {
+      if (prevMatched.has(c)) {
+        nextChannels[c] = {
+          status: existing.status,
+          outcome: existing.outcome ?? (existing.status === "ok" ? "found" : existing.status === "degraded" ? "partial" : "failed"),
+          observedAt: existing.observedAt, matched: true,
+          ...(existing.message ? { message: existing.message } : {}),
+        };
+      } else if (existing.status !== "ok" && declaredChannels.includes(c)) {
+        nextChannels[c] = {
+          status: existing.status,
+          outcome: existing.outcome ?? (existing.status === "fault" ? "failed" : "partial"),
+          observedAt: existing.observedAt,
+          ...(existing.message ? { message: existing.message } : {}),
+        };
+      }
+    }
+  }
+  const matchedSet = new Set(update.matched ?? []);
+  let updatedAny = false;
+  for (const c of scope) {
+    if ((nextChannels[c]?.observedAt ?? "") > update.observedAt) continue;
+    updatedAny = true;
+    if (update.status === "fault" || update.outcome === "failed") {
+      nextChannels[c] = { status: "fault", outcome: "failed", observedAt: update.observedAt, ...(msg ? { message: msg } : {}) };
+    } else if (update.status === "degraded" || update.outcome === "partial") {
+      nextChannels[c] = {
+        status: "degraded", outcome: "partial", observedAt: update.observedAt,
+        ...(matchedSet.has(c) ? { matched: true } : {}), ...(msg ? { message: msg } : {}),
+      };
+    } else {
+      nextChannels[c] = matchedSet.has(c)
+        ? { status: "ok", outcome: "found", matched: true, observedAt: update.observedAt }
+        : { status: "ok", outcome: "empty", observedAt: update.observedAt };
+    }
+  }
+  if (!updatedAny) return null;
+  const entries = CONNECTOR_CHANNELS.flatMap(c => nextChannels[c] ? [[c, nextChannels[c]!] as const] : []);
+  const matched = entries.filter(([, h]) => h.matched).map(([c]) => c);
+  const observedAt = entries.reduce((max, [, h]) => (h.observedAt > max ? h.observedAt : max), update.observedAt);
+  const hasFault = entries.some(([, h]) => h.status === "fault");
+  const hasDegraded = entries.some(([, h]) => h.status === "degraded");
+  const status: ConnectorHealth["status"] = hasFault ? "fault" : hasDegraded ? "degraded" : "ok";
+  const outcome: NonNullable<ConnectorHealth["outcome"]> = hasFault ? "failed" : hasDegraded ? "partial" : matched.length ? "found" : "empty";
+  let summaryMessage: string | undefined;
+  if (status !== "ok") {
+    let latestAt = "";
+    for (const [, h] of entries) {
+      if (h.status === status && h.message && h.observedAt >= latestAt) {
+        latestAt = h.observedAt;
+        summaryMessage = h.message;
+      }
+    }
+  }
+  return {
+    status, outcome, observedAt,
+    ...(summaryMessage ? { message: summaryMessage } : {}),
+    ...(matched.length ? { matched } : {}),
+    channels: nextChannels,
+  };
+}
+
 export interface ServiceInput extends Credentials {
   baseUrl: string;
   driver?: "pansou";
@@ -308,13 +440,23 @@ export async function addOrUpdateConnector(
     check = await checkSourceCapabilities({ item: { ...item, enabled: true }, ...credentials }, undefined,
       { keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode ? { episode } : {}) }, check, channels, opts.signal);
     const { media, subtitles } = check;
-    const partial = !existing && driver === "pansou" && media?.status === "partial" && media.count > 0;
-    const mediaPassed = media ? (media.status === "found" || partial) && channels?.length &&
+    const partial = media ? canAcceptPartialInstall(media, channels ?? [], existing) : false;
+    const mediaPassed = media ? (media.status === "found" || partial) && !!channels?.length &&
       channels.every(channel => media.matched?.includes(channel)) : !channels?.length && !!subtitles;
     if (!mediaPassed || (subtitles && (subtitles.search?.status !== "found" || subtitles.fetch?.status !== "found"))) {
       return { ok: false, message: "实测未通过，原设置未改变。请核对测试片名、网盘和服务状态。", check };
     }
-    if (media) item.lastHealth = { status: partial ? "degraded" : "ok", outcome: partial ? "partial" : "found", matched: media.matched, observedAt: now };
+    if (media) {
+      const merged = mergeMediaHealth(undefined, item.manifest.capabilities.media, {
+        status: partial ? "degraded" : "ok",
+        outcome: partial ? "partial" : "found",
+        observedAt: now,
+        ...(partial && media.reason ? { message: media.reason } : {}),
+        channels: media.channels ?? channels,
+        matched: media.matched,
+      });
+      if (merged) item.lastHealth = merged;
+    }
     for (const [key, result] of [["lastSubtitleSearch", subtitles?.search], ["lastSubtitleFetch", subtitles?.fetch]] as const) {
       if (result && result.status !== "skipped") item[key] = {
         status: result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok",
@@ -416,22 +558,32 @@ export async function saveJsonSource(
   if (observation.status === "skipped") return { ok: false, message: "测试条件不符合定义，请核对作品类型、编号和季集。" };
   const matched = [...new Set(result.candidates.flatMap(c => c.type === "manual" ? [] : [c.type]))];
   const check = { sourceId: id, media: { ...observation, matched } };
-  if (opts?.test && (observation.status !== "found" || !test.data.channels?.length ||
+  const requiredChannels = opts?.test ? (test.data.channels ?? []) : (test.data.channels?.length ? test.data.channels : definition.channels);
+  const partialAllowed = canAcceptPartialInstall(check.media, requiredChannels, prior);
+  if (opts?.test && (!(observation.status === "found" || partialAllowed) || !test.data.channels?.length ||
     test.data.channels.some(channel => !matched.includes(channel)))) {
     return { ok: false, message: "测试没有覆盖指定网盘，原设置未改变。", check };
   }
   if (observation.status === "empty" && (changed || !definition.samples?.some(s => s.expect === "found"))) {
     return { ok: false, message: "已查询但未命中。请用能查到结果的片名验证字段后再保存。" };
   }
-  if (observation.status !== "found" && observation.status !== "empty") return { ok: false,
+  if (observation.status !== "found" && observation.status !== "empty" && !partialAllowed) return { ok: false,
     message: observation.reason === "CONNECTOR_AUTH" ? "服务拒绝了访问密钥，请检查后重试。"
       : observation.reason === "CONNECTOR_INVALID_URL" ? "公网服务使用密钥时必须使用 HTTPS。"
       : "实测未通过。请检查服务、成功条件和结果字段，原设置未改变。" };
   const now = new Date().toISOString();
+  const lastHealth = mergeMediaHealth(undefined, manifest.capabilities.media, {
+    status: partialAllowed ? "degraded" : "ok",
+    outcome: observation.status === "partial" ? "partial" : observation.status,
+    observedAt: now,
+    ...(partialAllowed && observation.reason ? { message: observation.reason } : {}),
+    channels: observation.channels ?? requiredChannels,
+    matched,
+  })!;
   const item: StoredConnectorItem = {
     id, rev: revision, baseUrl, origin, networkClass, manifest, definition, enabled: prior?.enabled ?? true, hasToken: !!token,
     createdAt: prior?.createdAt ?? now, updatedAt: now,
-    lastHealth: { status: "ok", outcome: observation.status, observedAt: now, matched },
+    lastHealth,
   };
   return mutateRegistry<ItemResult>(repo, accountId, current => {
     const latest = current.items.find(sameSource);
@@ -468,9 +620,19 @@ export async function recheckConnector(
   for (const [key, result] of [["lastHealth", check.media], ["lastSubtitleSearch", check.subtitles?.search],
     ["lastSubtitleFetch", check.subtitles?.fetch]] as const) {
     if (!result || result.status === "skipped") continue;
-    changes[key] = { observedAt, status: result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok",
-      outcome: result.status, ...(result.reason ? { message: result.reason } : {}),
-      ...(key === "lastHealth" && check.media?.matched ? { matched: check.media.matched } : {}) };
+    const status = result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok";
+    if (key === "lastHealth" && check.media) {
+      const merged = mergeMediaHealth(binding.item.lastHealth, binding.item.manifest.capabilities.media, {
+        status, outcome: result.status, observedAt,
+        ...(result.reason ? { message: result.reason } : {}),
+        channels: check.media.channels ?? channels ?? binding.item.manifest.capabilities.media,
+        matched: check.media.matched,
+      });
+      if (!merged) return conflict;
+      changes.lastHealth = merged;
+    } else {
+      changes[key] = { observedAt, status, outcome: result.status, ...(result.reason ? { message: result.reason } : {}) };
+    }
   }
   const saved = await updateItem(repo, accountId, id, current => {
     if (current.rev !== rev || !current.enabled) return null;
@@ -546,13 +708,20 @@ export async function removeConnector(repo: RegistryWriter, accountId: string, c
 export async function recordConnectorSearchHealth(
   repo: RegistryWriter, accountId: string, connectorId: string, expectedRev: number,
   status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
-  outcome?: ConnectorHealth["outcome"], matched?: ConnectorHealth["matched"],
+  outcome?: ConnectorHealth["outcome"], matched?: readonly ConnectorChannel[], channels?: readonly ConnectorChannel[],
 ): Promise<void> {
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {
     const item = registry.items.find((entry) => entry.id === connectorId);
-    if (!item || item.rev !== expectedRev || (item[check]?.observedAt ?? "") > observedAt) return conflict;
-    const result = { status, observedAt, ...(outcome ? { outcome } : {}), ...(matched?.length ? { matched } : {}), ...(message ? { message: message.slice(0, 300) } : {}) };
+    if (!item || item.rev !== expectedRev) return conflict;
+    const result = check === "lastHealth"
+      ? mergeMediaHealth(item.lastHealth, item.manifest.capabilities.media, {
+          status, outcome, observedAt, message, matched, channels,
+        })
+      : ((item[check]?.observedAt ?? "") > observedAt
+          ? null
+          : { status, observedAt, ...(outcome ? { outcome } : {}), ...(message ? { message: message.slice(0, 300) } : {}) });
+    if (!result) return conflict;
     const items = registry.items.map((entry) => entry.id === connectorId ? { ...entry, [check]: result } : entry);
     return { value: undefined, registry: { ...registry, items } };
   });

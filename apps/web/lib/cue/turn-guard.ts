@@ -1,4 +1,6 @@
 import { z } from "zod";
+import type { CueLookupResult } from "@media-track/workflow/sync";
+import type { checkCueMovieResources } from "./resource-check";
 import { summarizeCueToolResult } from "./tool-step-blocks";
 
 export const CUE_MAX_STEPS = 10;
@@ -26,6 +28,21 @@ export const VerifiedCueMediaSchema = z.object({
   }).optional(),
 });
 export type VerifiedCueMedia = z.infer<typeof VerifiedCueMediaSchema>;
+
+type MovieLookup = Extract<Awaited<ReturnType<typeof checkCueMovieResources>>, { checkedAt: number }>;
+type FreshCueLookupProof = CueLookupResult | (MovieLookup & { year: number | null });
+
+function stripPrivateLookupFields(media: VerifiedCueMedia): VerifiedCueMedia {
+  if (!media.lookup) return media;
+  const {
+    tmdbId, mediaType, seasonNumber, episodeNumber,
+    status, count, checkedAt, obtained, playable, busy, aired,
+  } = media.lookup;
+  return {
+    ...media,
+    lookup: { tmdbId, mediaType, seasonNumber, episodeNumber, status, count, checkedAt, obtained, playable, busy, aired },
+  };
+}
 
 export function cueMediaKey({ tmdbId, mediaType }: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">): string {
   // TV and anime share the same TMDB namespace, distinct from movies.
@@ -130,11 +147,19 @@ export function createCueTurnGuard(options?: {
   const verified = new Map<string, VerifiedCueMedia>();
   const freshMedia = new Map<string, VerifiedCueMedia>();
   const approvalMedia = new Map<string, VerifiedCueMedia>();
+  // Server-only in-memory lookup proof for same-turn conditional verification
+  // (holds driveKey for workspace binding; never exported to history, SSE, or prompts).
+  let lastFreshLookup: FreshCueLookupProof | undefined;
   let tracked: Promise<Map<string, VerifiedCueMedia>> | undefined;
   let duplicateCalls = 0;
   let tainted = false;
+  function rememberFreshLookup(proof: FreshCueLookupProof) {
+    lastFreshLookup = { ...proof };
+  }
   function rememberMedia(items: readonly VerifiedCueMedia[], fresh = false) {
-    for (const item of items) {
+    for (const raw of items) {
+      if (fresh && raw.lookup) rememberFreshLookup(raw.lookup);
+      const item = stripPrivateLookupFields(raw);
       const key = cueMediaKey(item);
       const previous = verified.get(key);
       const merged = {
@@ -155,13 +180,16 @@ export function createCueTurnGuard(options?: {
   rememberMedia((options?.verifiedMedia ?? []).map(({ presentedRank: _rank, ...media }) => media));
   return {
     rememberMedia,
+    rememberFreshLookup,
+    getLastFreshLookup: () => lastFreshLookup,
     get tainted() { return tainted; },
     taint() { tainted = true; },
     getFreshMedia: () => [...freshMedia.values()],
     getVerifiedMedia: () => [...verified.values()],
     rememberApprovalMedia(media: VerifiedCueMedia) {
-      const key = cueMediaKey(media);
-      approvalMedia.set(key, { ...approvalMedia.get(key), ...media });
+      const clean = stripPrivateLookupFields(media);
+      const key = cueMediaKey(clean);
+      approvalMedia.set(key, { ...approvalMedia.get(key), ...clean });
     },
     getApprovalMedia: () => [...approvalMedia.values()],
     async verifyMedia(input: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">) {

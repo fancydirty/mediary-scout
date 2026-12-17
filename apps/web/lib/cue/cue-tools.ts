@@ -358,16 +358,22 @@ export function createCueTools(opts: CreateCueToolsOptions) {
           (focus && (focus.tmdbId !== input.tmdbId || focus.mediaType !== "movie"))) {
           return { status: CUE_UNVERIFIED_MEDIA, message: "请先核实这部电影和版本，尚未查询片源。" };
         }
-        return checkCueMovieResources({
+        const result = await checkCueMovieResources({
           repo, accountId, storageId: scope.connectedStorageId,
           target: { mediaType: "movie", title: media.title, tmdbId: media.tmdbId, year: media.year },
           allowProxyStreams: opts.direct?.allowProxyStreams ?? false,
           ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal } : {}),
         });
+        if ("checkedAt" in result) {
+          guard.rememberFreshLookup({ ...result, year: media.year ?? null });
+          const { driveKey: _driveKey, ...publicResult } = result;
+          return publicResult;
+        }
+        return result;
       }),
     }),
     checkEpisodeResources: tool({
-      description: "只读核对剧集资源。查最新一集时省略 episodeNumber。必须使用核实的片库作品和所选季，按回执说明集号、在库、能否播放、是否有候选。绝不派单。",
+      description: "只读核对剧集资源。查最新一集时省略 episodeNumber。必须使用核实的作品和所选季，按回执说明集号、在库、能否播放、是否有候选。绝不派单。",
       inputSchema: z.object({
         tmdbId: z.number().int().positive(), seasonNumber: z.number().int().min(1).max(99),
         episodeNumber: z.number().int().min(1).max(9999).optional(),
@@ -379,14 +385,18 @@ export function createCueTools(opts: CreateCueToolsOptions) {
               (opts.direct.focus.seasonNumber && opts.direct.focus.seasonNumber !== input.seasonNumber)))) {
           return { status: "unknown_episode", message: "没有核实到这部剧的当前季，未查询。" };
         }
-        const result = await checkCueResources({ repo, accountId, storageId: scope.connectedStorageId,
+        const result = await checkCueResources({
+          repo, accountId, storageId: scope.connectedStorageId,
           target: { ...input, mediaType: media.mediaType },
-          ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal, allowProxyStreams: opts.direct.allowProxyStreams } : {}) });
+          verifiedMedia: { title: media.title, year: media.year },
+          ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal, allowProxyStreams: opts.direct.allowProxyStreams } : {}),
+        });
         if ("checkedAt" in result) {
-          const { sourceSetup: _setup, partial: _partial, ...lookup } = result;
-          const evidence = { ...media, lookup };
+          const evidence = { ...media, lookup: result };
           guard.rememberMedia([evidence], true);
           guard.rememberApprovalMedia(evidence);
+          const { driveKey: _driveKey, ...publicResult } = result;
+          return { ...publicResult, ...await lookupSetup(repo, accountId, result, scope.connectedStorageId) };
         }
         return { ...result, ...await lookupSetup(repo, accountId, result, scope.connectedStorageId) };
       }),

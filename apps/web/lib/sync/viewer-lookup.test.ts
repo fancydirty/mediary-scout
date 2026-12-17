@@ -391,4 +391,150 @@ describe("viewer-lookup lock invariants, TTL expiry, and network vs offline dist
       db.close();
     }
   });
+
+  it("fast-fails legacy unbound host replies and missing storageIds for drive-scoped lookups, rejects wrong-drive replies, and preserves partial on matching replies", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(T0_MS);
+    const { db, repo, viewerId, hostId, localConfig, makeSnapshot } = makeViewerSetup();
+
+    try {
+      await repo.setAccountSetting(ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(localConfig));
+      await repo.upsertConnectedStorage({
+        id: "cs_local_quark",
+        accountId: ACCOUNT_ID,
+        provider: "quark",
+        providerUid: "uid_q_1",
+        label: "夸克",
+        rootCid: "r",
+        moviesCid: "m",
+        tvCid: "t",
+        animeCid: "a",
+        payload: { cookie: "q=1" },
+        createdAt: new Date(T0_MS).toISOString(),
+      });
+      mocks.getSyncStatusSnapshot.mockResolvedValue(makeSnapshot("online"));
+
+      // 1. Missing storageId fails closed without touching sync_state or calling sync
+      const missing = await lookupCueResourcesViaHost({
+        accountId: ACCOUNT_ID,
+        repo,
+        storageId: "cs_missing_drive",
+        target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
+      });
+      expect(missing).toMatchObject({ kind: "failure", status: "unavailable" });
+      expect(
+        await repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        }),
+      ).toBeNull();
+
+      // 2. Legacy host omits driveKey in reply -> fast-fails on first sync round without waiting for timeout
+      let replyMode: "legacy_unbound" | "wrong_drive" | "matching_partial" = "legacy_unbound";
+      let revCounter = 0;
+      mocks.runMediarySyncNow.mockImplementation(async () => {
+        const ask = await repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        });
+        if (ask) {
+          const query = JSON.parse((JSON.parse(ask.envelopeJson) as SyncEnvelope<{ value: string }>).payload!.value);
+          expect(query.driveKey).toBe("quark:uid_q_1");
+          expect(ask.envelopeJson).not.toContain("cs_local_quark");
+          const prior = await repo.getSyncStateRecord({
+            accountId: ACCOUNT_ID,
+            coll: "setting",
+            logicalKey: cueAnswerKey(viewerId),
+          });
+          const rawCfg = (await repo.getAccountSetting(ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY))!;
+          revCounter += 1;
+          await commitRuntimeRecord({
+            repo,
+            accountId: ACCOUNT_ID,
+            expectedConfig: rawCfg,
+            coll: "setting",
+            prior: prior ?? undefined,
+            remoteRev: revCounter,
+            acknowledged: true,
+            envelope: {
+              logicalKey: cueAnswerKey(viewerId),
+              deviceId: hostId,
+              deleted: false,
+              hlc: advanceHlcLocal(null, Date.now() + revCounter, hostId),
+              payload: {
+                value: JSON.stringify({
+                  requestId: query.requestId,
+                  tmdbId: query.tmdbId,
+                  mediaType: query.mediaType,
+                  seasonNumber: query.seasonNumber,
+                  episodeNumber: 1,
+                  status: "found",
+                  count: 2,
+                  obtained: false,
+                  playable: false,
+                  aired: true,
+                  busy: false,
+                  checkedAt: Date.now(),
+                  ...(replyMode === "wrong_drive" ? { driveKey: "115:uid_other" } : {}),
+                  ...(replyMode === "matching_partial" ? { driveKey: "quark:uid_q_1", partial: true, sourceSetup: "repair" } : {}),
+                }),
+              },
+            },
+          });
+        }
+        return { ok: true, status: makeSnapshot("online") };
+      });
+
+      const legacyOutcome = await lookupCueResourcesViaHost({
+        accountId: ACCOUNT_ID,
+        repo,
+        storageId: "cs_local_quark",
+        target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
+        timeoutMs: 30_000,
+        pollIntervalMs: 1_000,
+      });
+      expect(legacyOutcome).toMatchObject({ kind: "failure", status: "unavailable" });
+      // Fast-failed immediately on the first poll round (no 30s wait)
+      expect(Date.now() - T0_MS).toBeLessThan(1_000);
+
+      // 3. Wrong-drive reply is never accepted (expires to unavailable)
+      replyMode = "wrong_drive";
+      const wrongDrivePending = lookupCueResourcesViaHost({
+        accountId: ACCOUNT_ID,
+        repo,
+        storageId: "cs_local_quark",
+        target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
+        timeoutMs: 2_500,
+        pollIntervalMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await wrongDrivePending).toMatchObject({ kind: "failure", status: "unavailable" });
+
+      // 4. Matching driveKey with partial=true succeeds, retains partial=true, and strips sourceSetup
+      replyMode = "matching_partial";
+      const matchingOutcome = await lookupCueResourcesViaHost({
+        accountId: ACCOUNT_ID,
+        repo,
+        storageId: "cs_local_quark",
+        target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
+        pollIntervalMs: 500,
+      });
+      expect(matchingOutcome).toEqual({
+        kind: "result",
+        result: expect.objectContaining({
+          status: "found",
+          count: 2,
+          driveKey: "quark:uid_q_1",
+          partial: true,
+        }),
+      });
+      if (matchingOutcome.kind === "result") {
+        expect(matchingOutcome.result).not.toHaveProperty("sourceSetup");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

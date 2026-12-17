@@ -1,3 +1,4 @@
+import { isSyncDriveProvider } from "./drive.js";
 import { titleLogicalKey, toMediaNamespace, type SyncMediaType } from "./identity.js";
 
 export interface CueTitle {
@@ -23,6 +24,8 @@ export interface CueLookupResult extends CueLookup {
   busy: boolean;
   count: number;
   checkedAt: number;
+  driveKey?: string | undefined;
+  partial?: true | undefined;
 }
 export const cueTitleKey = (item: Pick<CueTitle, "mediaType" | "tmdbId">) =>
   titleLogicalKey(toMediaNamespace(item.mediaType), item.tmdbId);
@@ -127,9 +130,19 @@ export const cueAnswerKey = (id: string) => CUE_ANSWER_PREFIX + id;
 export interface CueQuery extends Omit<CueLookup, "episodeNumber"> {
   /** Omitted means the primary should resolve the latest airing in this season. */
   episodeNumber?: number | undefined;
+  /** Portable drive identity (`<brand>:<uid>`). Omitted means all drives. */
+  driveKey?: string | undefined;
   hostId: string;
   requestId: string;
   sentAt: number;
+}
+export function isCueDriveKey(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 200 || /[\x00-\x1f\x7f]/.test(value)) return false;
+  const sep = value.indexOf(":");
+  if (sep <= 0) return false;
+  const provider = value.slice(0, sep);
+  const uid = value.slice(sep + 1);
+  return isSyncDriveProvider(provider) && uid.length > 0 && uid === uid.trim();
 }
 function json(value: unknown) {
   try { return typeof value === "string" && value.length <= 1800 ? JSON.parse(value) : null; }
@@ -140,21 +153,33 @@ export function parseCueQuery(value: unknown, hostId: string, now: number): CueQ
   if (!v || v.hostId !== hostId || !positive(v.sentAt) || v.sentAt > now + 5000 || now - v.sentAt > CUE_QUERY_TTL ||
     typeof v.requestId !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(v.requestId) ||
     !positive(v.tmdbId) || (v.mediaType !== "tv" && v.mediaType !== "anime") ||
-    !positive(v.seasonNumber, 99) || (v.episodeNumber !== undefined && !positive(v.episodeNumber, 9999))) return null;
-  const { sentAt, requestId, tmdbId, mediaType, seasonNumber, episodeNumber } = v as CueQuery;
-  return { hostId, sentAt, requestId, tmdbId, mediaType, seasonNumber, ...(episodeNumber ? { episodeNumber } : {}) };
+    !positive(v.seasonNumber, 99) || (v.episodeNumber !== undefined && !positive(v.episodeNumber, 9999)) ||
+    (v.driveKey !== undefined && !isCueDriveKey(v.driveKey))) return null;
+  const { sentAt, requestId, tmdbId, mediaType, seasonNumber, episodeNumber, driveKey } = v as CueQuery;
+  return {
+    hostId, sentAt, requestId, tmdbId, mediaType, seasonNumber,
+    ...(episodeNumber !== undefined ? { episodeNumber } : {}),
+    ...(driveKey !== undefined ? { driveKey } : {}),
+  };
 }
 export type CueAnswer = CueLookupResult | { error: "unknown_episode" | "unavailable" };
 export function readCueAnswer(value: unknown, request: CueQuery): CueAnswer | null {
   const v = json(value);
   if (!v || v.requestId !== request.requestId || v.tmdbId !== request.tmdbId || v.mediaType !== request.mediaType ||
     v.seasonNumber !== request.seasonNumber || (request.episodeNumber !== undefined && v.episodeNumber !== request.episodeNumber) ||
+    (request.driveKey !== undefined && !isCueDriveKey(request.driveKey)) ||
+    (v.driveKey !== undefined && !isCueDriveKey(v.driveKey)) || v.driveKey !== request.driveKey ||
     !positive(v.checkedAt) || v.checkedAt < request.sentAt - 5000 || v.checkedAt > request.sentAt + CUE_QUERY_TTL) return null;
   if (v.error === "unknown_episode" || v.error === "unavailable") return { error: v.error };
   if (!positive(v.episodeNumber, 9999) || (v.playable && !v.obtained) ||
     !["found", "empty", "inconclusive", "unconfigured", "unavailable", "offline", "unknown_episode"].includes(v.status) ||
     ![v.aired, v.obtained, v.playable, v.busy].every(b => typeof b === "boolean") ||
+    (v.partial !== undefined && (v.partial !== true || v.status !== "found")) ||
     !Number.isSafeInteger(v.count) || v.count < 0 || (v.status === "found") !== (v.count > 0)) return null;
-  const { tmdbId, mediaType, seasonNumber, episodeNumber, status, aired, obtained, playable, busy, count, checkedAt } = v;
-  return { tmdbId, mediaType, seasonNumber, episodeNumber, status, aired, obtained, playable, busy, count, checkedAt };
+  const { tmdbId, mediaType, seasonNumber, episodeNumber, status, aired, obtained, playable, busy, count, checkedAt, driveKey, partial } = v;
+  return {
+    tmdbId, mediaType, seasonNumber, episodeNumber, status, aired, obtained, playable, busy, count, checkedAt,
+    ...(driveKey !== undefined ? { driveKey } : {}),
+    ...(partial === true ? { partial: true as const } : {}),
+  };
 }

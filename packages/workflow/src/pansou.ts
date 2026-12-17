@@ -4,10 +4,15 @@ import {
   CONNECTOR_CHANNELS, ConnectorChannelSchema, type ConnectorChannel, type ConnectorFaultCode,
   type ConnectorManifest, type ConnectorMediaHit, type ConnectorMediaReply, type ConnectorSearchRequest,
 } from "./connector-protocol.js";
+import { createDiscoveryCredentialGuard, type DiscoveryCredentialGuard } from "./discovery-credentials.js";
 import {
   DISCOVERY_LIMITS, DiscoveryEncodingError, DiscoveryEndpointError, discoveryProbeFailure, fetchDiscoveryJson, fetchResolvedDiscoveryJson,
   isRetiredDiscoveryBaseUrl, normalizeDiscoveryBaseUrl, type ConnectorManifestProbeResult, type DiscoveryEndpointOptions,
 } from "./discovery-endpoint.js";
+import {
+  compareShareRank, compareTitleRank, makeShareRank, makeTitleRank, mergePostedAt,
+  type ShareRank, type TitleRank,
+} from "./discovery-evidence.js";
 
 /** Format capabilities only. Each installation has its own sources and availability. */
 export const PANSOU_MANIFEST: ConnectorManifest = {
@@ -99,6 +104,10 @@ async function connect(baseUrl: string, options: PanSouOptions, signal: AbortSig
   return { origin, networkClass, diagnostics, request: { ...pinned, ...(token ? { bearerToken: token } : {}) } };
 }
 
+function hasNoPanSouSources(diagnostics: PanSouDiagnostics): boolean {
+  return diagnostics.channelCount === 0 && diagnostics.pluginCount === 0;
+}
+
 export async function probePanSou(baseUrl: string, options: PanSouOptions = {}): Promise<Probe> {
   try {
     const normalizedBaseUrl = normalizeDiscoveryBaseUrl(baseUrl);
@@ -110,6 +119,9 @@ export async function probePanSou(baseUrl: string, options: PanSouOptions = {}):
         ...request, ...DISCOVERY_LIMITS.manifest, body: {},
       });
       if (!record(verified) || verified.valid !== true) throw authError();
+    }
+    if (hasNoPanSouSources(diagnostics)) {
+      return { ok: false, reason: "invalid_manifest", message: "该 PanSou 服务未启用任何搜索频道或插件，暂不可用于搜索。" };
     }
     return { ok: true, normalizedBaseUrl, origin, networkClass, manifest: PANSOU_MANIFEST, diagnostics };
   } catch (error) {
@@ -154,10 +166,28 @@ function text(value: unknown): string {
 }
 
 const limit = 500;
-type Collected = Map<string, { hit: ConnectorMediaHit; credits: Set<string> }>;
+type CollectedEntry = {
+  hit: ConnectorMediaHit;
+  titleRank: TitleRank;
+  shareRank?: ShareRank;
+  credits: Set<string>;
+};
+type Collected = Map<string, CollectedEntry>;
+
+function isHitTainted(hit: ConnectorMediaHit, guard: DiscoveryCredentialGuard): boolean {
+  if (!guard.active) return false;
+  if (guard.matchesValue(hit.title) || guard.matchesValue(hit.postedAt) || guard.matchesUpstream(hit.upstream)) return true;
+  if (hit.kind === "share") return guard.matchesUrl(hit.url) || guard.matchesValue(hit.password);
+  return guard.matchesValue(hit.infoHash);
+}
 
 /** In res=all, total counts message groups. Merged links can exist even when total is zero. */
-function collect(raw: unknown, allowed: Set<ConnectorChannel>, found: Collected): ConnectorFaultCode | "bad_rows" | undefined {
+function collect(
+  raw: unknown,
+  allowed: Set<ConnectorChannel>,
+  found: Collected,
+  guard: DiscoveryCredentialGuard,
+): ConnectorFaultCode | "bad_rows" | undefined {
   if (!record(raw) || !Number.isSafeInteger(raw.code)) return "protocol";
   if (raw.code !== 0) return raw.code === 429 ? "rate_limited" : raw.code === 403 || raw.code === 401 ? "auth" : "upstream";
   const data = raw.data;
@@ -167,8 +197,9 @@ function collect(raw: unknown, allowed: Set<ConnectorChannel>, found: Collected)
   let invalid = false;
   let truncated = false;
   let rows = 0;
-  function add(item: unknown, group?: Record<string, unknown>, bucket?: string) {
-    rows++;
+  const deferred: Array<readonly [Record<string, unknown>, Record<string, unknown> | undefined, string | undefined]> = [];
+  function add(item: unknown, group?: Record<string, unknown>, bucket?: string, allowDefer = true) {
+    if (allowDefer) rows++;
     if (!record(item) || !text(item.url)) { invalid = true; return; }
     const url = text(item.url);
     const channel = brandOfUrl(url);
@@ -180,30 +211,89 @@ function collect(raw: unknown, allowed: Set<ConnectorChannel>, found: Collected)
     }
     if (!allowed.has(channel)) return;
     const key = resourceLinkKey(url);
-    const prior = key ? found.get(key) : undefined;
-    const title = text(item.work_title) || text(group?.title) || text(item.note) || prior?.hit.title;
-    if (!key || !title || /[\u0000\uD800-\uDFFF]/u.test(title) ||
+    if (!key) { invalid = true; return; }
+    const ownTitle = text(item.work_title) || text(group?.title) || text(item.note);
+    if (allowDefer && !ownTitle) {
+      deferred.push([item, group, bucket]);
+      return;
+    }
+    const prior = found.get(key);
+    const title = ownTitle || prior?.hit.title;
+    if (!title || /[\u0000\uD800-\uDFFF]/u.test(title) ||
         item.password != null && typeof item.password !== "string") { invalid = true; return; }
     const date = [text(item.datetime), text(group?.datetime)].find(d => /^\d{4}-\d{2}-\d{2}/.test(d) && !d.startsWith("0001-") && Number.isFinite(Date.parse(d)));
-    const metadata = { title, ...(date ? { postedAt: date } : {}) };
+    const rawPassword = text(item.password);
+    const channelName = text(group?.channel);
+    const plugin = /^([\w.]+)-/.exec(text(group?.unique_id))?.[1];
+    const rawSource = text(item.source);
+    const upstream = channelName ? "tg." + channelName : plugin ? "plugin." + plugin : rawSource.replace(/^(tg|plugin):/, "$1.");
     let hit: ConnectorMediaHit;
     if (channel === "magnet") {
       const magnet = canonicalizeInfoHash(url);
       if (!magnet) { invalid = true; return; }
-      hit = { ...metadata, kind: "magnet", infoHash: magnet.infoHash };
+      hit = { title, ...(date ? { postedAt: date } : {}), kind: "magnet", infoHash: magnet.infoHash };
     } else {
-      const share = canonicalizeShareCandidateUrl(url, channel, text(item.password));
+      const share = canonicalizeShareCandidateUrl(url, channel, rawPassword);
       if (!share) { invalid = true; return; }
-      hit = { ...metadata, kind: "share", brand: channel, ...share };
+      hit = {
+        title,
+        ...(date ? { postedAt: date } : {}),
+        kind: "share",
+        brand: channel,
+        url: share.url,
+        ...(share.password ? { password: share.password } : {}),
+      };
     }
-    const entry = prior ?? { hit, credits: new Set<string>() };
-    if (hit.kind === "share" && hit.password && entry.hit.kind === "share" && !entry.hit.password) {
-      entry.hit = { ...entry.hit, ...hit };
+    if (guard.active && (
+      isHitTainted(hit, guard) ||
+      guard.matchesUrl(url) ||
+      guard.matchesAny([text(item.work_title), text(item.note), text(group?.title), rawPassword, channelName, plugin]) ||
+      guard.matchesUpstream(rawSource) ||
+      guard.matchesUpstream(upstream)
+    )) {
+      invalid = true;
+      return;
     }
-    if (date && !entry.hit.postedAt) entry.hit.postedAt = date;
-    const channelName = text(group?.channel);
-    const plugin = /^([\w.]+)-/.exec(text(group?.unique_id))?.[1];
-    const upstream = channelName ? "tg." + channelName : plugin ? "plugin." + plugin : text(item.source).replace(/^(tg|plugin):/, "$1.");
+    const titleRank = makeTitleRank({
+      title: hit.title,
+      hasOwnTitle: Boolean(ownTitle),
+      password: hit.kind === "share" ? hit.password : undefined,
+      postedAt: date,
+    });
+    const shareRank = hit.kind === "share"
+      ? makeShareRank({ url: hit.url, password: hit.password, postedAt: date })
+      : undefined;
+    let entry: CollectedEntry;
+    if (!prior) {
+      entry = { hit, titleRank, ...(shareRank ? { shareRank } : {}), credits: new Set<string>() };
+    } else {
+      entry = prior;
+      if (compareTitleRank(titleRank, entry.titleRank) > 0) {
+        entry.titleRank = titleRank;
+      }
+      const nextPostedAt = mergePostedAt(entry.hit.postedAt, date);
+      if (hit.kind === "share" && entry.hit.kind === "share") {
+        if (shareRank && (!entry.shareRank || compareShareRank(shareRank, entry.shareRank) > 0)) {
+          entry.shareRank = shareRank;
+        }
+        const chosen = entry.shareRank!;
+        entry.hit = {
+          title: entry.titleRank.title,
+          ...(nextPostedAt ? { postedAt: nextPostedAt } : {}),
+          kind: "share",
+          brand: entry.hit.brand,
+          url: chosen.url,
+          ...(chosen.password ? { password: chosen.password } : {}),
+        };
+      } else if (entry.hit.kind === "magnet") {
+        entry.hit = {
+          title: entry.titleRank.title,
+          ...(nextPostedAt ? { postedAt: nextPostedAt } : {}),
+          kind: "magnet",
+          infoHash: entry.hit.infoHash,
+        };
+      }
+    }
     if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(upstream)) entry.credits.add(upstream);
     found.set(key, entry);
   }
@@ -223,8 +313,29 @@ function collect(raw: unknown, allowed: Set<ConnectorChannel>, found: Collected)
       for (const item of group) add(item, undefined, type);
     }
   } else if (data.merged_by_type != null) invalid = true;
+  for (const [item, group, bucket] of deferred) add(item, group, bucket, false);
   if (!rows && (invalid || data.total !== 0 && (data.total !== undefined || !Array.isArray(data.results)))) return "protocol";
-  return truncated || found.size > limit ? "truncated" : invalid ? "bad_rows" : undefined;
+  return invalid ? "bad_rows" : truncated || found.size > limit ? "truncated" : undefined;
+}
+
+const FAULT_SEVERITY: Record<ConnectorFaultCode, number> = {
+  truncated: 1,
+  unsupported_context: 2,
+  no_source: 2,
+  upstream: 3,
+  timeout: 3,
+  rate_limited: 3,
+  protocol: 4,
+  auth: 5,
+};
+
+function mergeFaultReason(
+  current: ConnectorFaultCode | undefined,
+  next: ConnectorFaultCode | undefined,
+): ConnectorFaultCode | undefined {
+  if (!current) return next;
+  if (!next) return current;
+  return FAULT_SEVERITY[next] > FAULT_SEVERITY[current] ? next : current;
 }
 
 // PanSou iterates Go maps, so even two reads of the same cached response can arrive
@@ -242,15 +353,16 @@ function stableRows(found: Collected) {
   }).sort((a, b) => a.round - b.round).slice(0, limit).map(entry => entry.row);
 }
 
-function reply(found: Collected, readOnly: boolean, reason?: ConnectorFaultCode, sessionToken?: string): ConnectorMediaReply {
+function reply(found: Collected, readOnly: boolean, reason?: ConnectorFaultCode, guard?: DiscoveryCredentialGuard): ConnectorMediaReply {
   const primary: ConnectorMediaHit[] = [];
   const additional: ConnectorMediaHit[] = [];
   for (const { hit, credits } of readOnly || found.size > limit ? stableRows(found) : found.values()) {
-    const [first, ...rest] = credits;
+    const creditList = readOnly ? [...credits].sort() : [...credits];
+    const [first, ...rest] = creditList;
     primary.push(first ? { ...hit, upstream: first } : hit);
     for (const upstream of rest) {
       // Reserve a row for every distinct link before distributing extra credits.
-      if (found.size + additional.length >= limit) { reason = "truncated"; break; }
+      if (found.size + additional.length >= limit) { reason = mergeFaultReason(reason, "truncated"); break; }
       additional.push({ ...hit, upstream });
     }
   }
@@ -258,11 +370,10 @@ function reply(found: Collected, readOnly: boolean, reason?: ConnectorFaultCode,
   const results: ConnectorMediaHit[] = [];
   let bytes = 128; // leave room for the envelope
   for (const hit of [...primary, ...additional]) {
+    if (guard && isHitTainted(hit, guard)) { reason = mergeFaultReason(reason, "protocol"); continue; }
     const encoded = JSON.stringify(hit);
-    // The caller never sees an exchanged token and cannot redact a reflected JWT.
-    if (sessionToken && encoded.includes(sessionToken)) { reason = "protocol"; continue; }
     bytes += Buffer.byteLength(encoded) + 1;
-    if (bytes > DISCOVERY_LIMITS.mediaSearch.maxBytes) { reason = "truncated"; break; }
+    if (bytes > DISCOVERY_LIMITS.mediaSearch.maxBytes) { reason = mergeFaultReason(reason, "truncated"); break; }
     results.push(hit);
   }
   if (!results.length && reason) return { status: "fault", reason, results: [] };
@@ -285,22 +396,40 @@ export async function fetchPanSou(
   const url = normalizeDiscoveryBaseUrl(baseUrl);
   const signal = deadline(DISCOVERY_LIMITS.mediaSearch.timeoutMs, options.signal);
   const found: Collected = new Map();
+  let incomplete: ConnectorFaultCode | undefined;
   const allowed = new Set(input.channels ?? CONNECTOR_CHANNELS);
-  let sessionToken: string | undefined;
-  const finish = (reason?: ConnectorFaultCode) => reply(found, readOnly, reason, sessionToken);
+  let guard = createDiscoveryCredentialGuard({
+    bearerToken: options.bearerToken,
+    panSouAccount: options.panSouAccount,
+  });
+  const finish = (reason?: ConnectorFaultCode) => reply(found, readOnly, reason, guard);
   try {
     return await withSlot(new URL(url).origin, signal, async () => {
       const { diagnostics, request } = await connect(url, options, signal);
-      if (options.panSouAccount) sessionToken = request.bearerToken;
-      if (diagnostics.pluginCount === 0 && diagnostics.channelCount === 0) return finish("no_source");
-      let incomplete: ConnectorFaultCode | undefined =
-        diagnostics.tgReachable === false && diagnostics.channelCount !== 0 ? "upstream" : undefined;
+      if (options.panSouAccount && request.bearerToken) {
+        guard = createDiscoveryCredentialGuard({
+          bearerToken: options.bearerToken,
+          panSouAccount: options.panSouAccount,
+          sessionToken: request.bearerToken,
+        });
+      }
+      if (hasNoPanSouSources(diagnostics)) return finish("no_source");
+      if (diagnostics.tgReachable === false && diagnostics.channelCount !== 0) {
+        incomplete = mergeFaultReason(incomplete, "upstream");
+      }
       let compact = false;
       const poll = () => fetchDiscoveryJson(url + "/api/search", {
         ...request, ...DISCOVERY_LIMITS.mediaSearch, timeoutMs: 20_000,
         body: compact ? { kw: input.keyword, res: "merge", cloud_types: [...allowed] } : { kw: input.keyword, res: "all" },
       });
       let unchanged = 0;
+      const requested = input.channels?.length ? new Set(input.channels) : undefined;
+      const hasAllRequested = () => {
+        if (!requested) return true;
+        const seen = new Set<ConnectorChannel>();
+        for (const { hit } of found.values()) seen.add(hit.kind === "share" ? hit.brand : "magnet");
+        return [...requested].every(c => seen.has(c));
+      };
       for (let attempt = 0; attempt < 4; attempt++) {
         if (attempt) await waitForPoll(signal);
         let raw: unknown;
@@ -312,20 +441,21 @@ export async function fetchPanSou(
           // that whole response and read a fresh, strictly decoded representation that
           // omits message bodies. Grouped links alone cannot establish completeness.
           compact = true;
-          incomplete = "truncated";
+          incomplete = mergeFaultReason(incomplete, "truncated");
           raw = await poll();
         }
         const before = found.size;
-        const failure = collect(raw, allowed, found);
-        if (failure === "bad_rows") incomplete ??= "protocol";
-        else if (failure) return finish(failure);
+        const failure = collect(raw, allowed, found, guard);
+        if (failure === "bad_rows") incomplete = mergeFaultReason(incomplete, "protocol");
+        else if (failure === "truncated") incomplete = mergeFaultReason(incomplete, "truncated");
+        else if (failure) return finish(mergeFaultReason(incomplete, failure));
         unchanged = found.size === before ? unchanged + 1 : 0;
-        if (found.size && unchanged >= 2) break;
+        if (found.size && unchanged >= 2 && hasAllRequested()) break;
       }
-      return finish(incomplete ?? (unchanged ? undefined : "truncated"));
+      return finish(mergeFaultReason(incomplete, unchanged ? undefined : "truncated"));
     });
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    return finish(failureReason(error, signal));
+    return finish(mergeFaultReason(incomplete, failureReason(error, signal)));
   }
 }

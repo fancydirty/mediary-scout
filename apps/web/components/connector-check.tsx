@@ -24,7 +24,7 @@ const reasons: Record<string, string> = {
   disabled: "来源已停用", no_capability: "未声明可用能力", channel_mismatch: "网盘类型不匹配",
 };
 
-export function observationText(result: DiscoveryObservation & { matched?: ConnectorChannel[] }, file = false) {
+export function observationText(result: DiscoveryObservation, file = false) {
   const reason = result.reason && reasons[result.reason];
   switch (result.status) {
     case "found": return file ? "正文格式有效" : [`找到 ${result.count} 条候选`, result.matched?.map(c => channelNames[c]).join("、")].filter(Boolean).join(" · ");

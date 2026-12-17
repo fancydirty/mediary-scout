@@ -3,12 +3,14 @@ import { fetchPanSou, type PanSouAccount } from "./pansou.js";
 import { createHash } from "node:crypto";
 import { canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
+  CONNECTOR_CHANNELS,
   ConnectorMediaReplySchema,
   ConnectorSearchRequestSchema,
   type ConnectorChannel,
   type ConnectorMediaHit,
   type ConnectorQuery,
 } from "./connector-protocol.js";
+import { createDiscoveryCredentialGuard, type DiscoveryCredentialSpec } from "./discovery-credentials.js";
 import {
   DISCOVERY_LIMITS,
   DiscoveryEndpointError,
@@ -17,8 +19,9 @@ import {
   type DiscoveryEndpointOptions,
 } from "./discovery-endpoint.js";
 import {
-  connectorFailure, discoveryObservation, mergeOrigins, queryExclusion, replyHealth, skippedDiscovery,
-  type DiscoveryOrigin, type DiscoveryObservation,
+  compareShareRank, compareTitleRank, connectorFailure, discoveryObservation, makeShareRank, makeTitleRank,
+  mergeOrigins, mergePostedAt, mergeSeeders, mergeSizeBytes, queryExclusion, replyHealth, skippedDiscovery, sortOrigins,
+  type DiscoveryOrigin, type DiscoveryObservation, type ShareRank, type TitleRank,
 } from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
@@ -77,14 +80,19 @@ export class ExternalConnectorProvider implements ResourceProvider {
           ...this.options, ...DISCOVERY_LIMITS.mediaSearch,
           expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin, body: body.data,
         });
-        ({ facts, sourceHealth, received } = inspectConnectorReply(raw, channels, source, origin));
+        ({ facts, sourceHealth, received } = inspectConnectorReply(raw, channels, source, origin, {
+          credentials: { bearerToken: this.options.bearerToken, panSouAccount: this.options.panSouAccount },
+          stableOrigins: !input.workflowRunId,
+        }));
         if (panSouPage) received = facts.length;
       } catch (error) {
         sourceHealth = connectorFailure(source, error);
       }
     }
+    const matched = CONNECTOR_CHANNELS.filter(c => facts.some(fact => fact.type === c));
     const searches = [discoveryObservation(origin, sourceHealth, facts.length, {
-      ...(channels ? { channels } : {}), ...(received !== undefined ? { received } : {}),
+      ...(channels ? { channels } : {}), ...(matched.length ? { matched } : {}),
+      ...(received !== undefined ? { received } : {}),
       ...(excluded?.missing ? { missing: excluded.missing } : {}),
     })];
     if (sourceHealth.status !== "skipped") {
@@ -105,57 +113,160 @@ export class ExternalConnectorProvider implements ResourceProvider {
   }
 }
 
-function candidateFact(hit: ConnectorMediaHit): CandidateFact | null {
-  const metadata = {
-    ...(hit.postedAt?.trim() ? { postedAt: hit.postedAt } : {}),
-    ...(hit.sizeBytes !== undefined ? { sizeBytes: hit.sizeBytes } : {}),
+function buildCanonicalPayload(
+  type: CandidateFact["type"],
+  fields: {
+    url: string;
+    password?: string | undefined;
+    infoHash?: string | undefined;
+    postedAt?: string | undefined;
+    sizeBytes?: number | undefined;
+    seeders?: number | undefined;
+  },
+): Record<string, unknown> {
+  const postedAt = fields.postedAt?.trim() || undefined;
+  if (type === "magnet") {
+    return {
+      ...(postedAt ? { postedAt } : {}),
+      ...(fields.sizeBytes !== undefined ? { sizeBytes: fields.sizeBytes } : {}),
+      url: fields.url,
+      infoHash: fields.infoHash,
+      ...(fields.seeders !== undefined ? { seeders: fields.seeders } : {}),
+    };
+  }
+  return {
+    ...(postedAt ? { postedAt } : {}),
+    ...(fields.sizeBytes !== undefined ? { sizeBytes: fields.sizeBytes } : {}),
+    url: fields.url,
+    ...(fields.password ? { password: fields.password } : {}),
   };
+}
+
+function candidateFact(hit: ConnectorMediaHit): CandidateFact | null {
   if (hit.kind === "share") {
     const share = canonicalizeShareCandidateUrl(hit.url, hit.brand, hit.password);
-    return share ? { type: hit.brand, title: hit.title, providerPayload: { ...metadata, ...share } } : null;
+    return share ? {
+      type: hit.brand,
+      title: hit.title,
+      providerPayload: buildCanonicalPayload(hit.brand, {
+        url: share.url,
+        password: share.password,
+        postedAt: hit.postedAt,
+        sizeBytes: hit.sizeBytes,
+      }),
+    } : null;
   }
   const magnet = canonicalizeInfoHash(hit.infoHash);
   return magnet ? {
     type: "magnet",
     title: hit.title,
-    providerPayload: { ...metadata, url: magnet.magnetUri, infoHash: magnet.infoHash, ...(hit.seeders !== undefined ? { seeders: hit.seeders } : {}) },
+    providerPayload: buildCanonicalPayload("magnet", {
+      url: magnet.magnetUri,
+      infoHash: magnet.infoHash,
+      postedAt: hit.postedAt,
+      sizeBytes: hit.sizeBytes,
+      seeders: hit.seeders,
+    }),
   } : null;
 }
 
+export interface InspectConnectorReplyOptions {
+  credentials?: DiscoveryCredentialSpec;
+  stableOrigins?: boolean;
+}
+
 /** The same validation and canonicalization path runs on samples and live responses. */
-export function inspectConnectorReply(raw: unknown, channels: readonly ConnectorChannel[] | undefined, source: string, origin: DiscoveryOrigin) {
+export function inspectConnectorReply(
+  raw: unknown,
+  channels: readonly ConnectorChannel[] | undefined,
+  source: string,
+  origin: DiscoveryOrigin,
+  options?: InspectConnectorReplyOptions,
+) {
   const facts: Array<CandidateFact & { origins: DiscoveryOrigin[] }> = [];
   const reply = ConnectorMediaReplySchema.safeParse(raw);
   if (!reply.success) throw new DiscoveryEndpointError("invalid_json", "Invalid connector media reply");
   const received = (raw as { results: unknown[] }).results.length;
-  const seen = new Map<string, typeof facts[number]>();
+  const guard = createDiscoveryCredentialGuard(options?.credentials ?? {});
+  type Tracked = {
+    candidate: CandidateFact & { origins: DiscoveryOrigin[] };
+    titleRank: TitleRank;
+    shareRank?: ShareRank;
+  };
+  const seen = new Map<string, Tracked>();
   let accepted = 0;
+  let tainted = false;
   for (const hit of reply.data.results) {
     if (channels && !channels.includes(hit.kind === "magnet" ? "magnet" : hit.brand)) continue;
     const fact = candidateFact(hit);
     if (!fact) continue;
+    if (guard.active && (
+      guard.matchesAny([hit.title, hit.postedAt, fact.title, fact.providerPayload["postedAt"]]) ||
+      guard.matchesUpstream(hit.upstream) ||
+      (hit.kind === "share"
+        ? guard.matchesUrl(hit.url) || guard.matchesUrl(fact.providerPayload["url"]) || guard.matchesAny([hit.password, fact.providerPayload["password"]])
+        : guard.matchesValue(hit.infoHash) || guard.matchesValue(fact.providerPayload["infoHash"]))
+    )) {
+      tainted = true;
+      continue;
+    }
     accepted++;
     const url = String(fact.providerPayload["url"]);
+    const password = typeof fact.providerPayload["password"] === "string" ? fact.providerPayload["password"] : undefined;
+    const postedAt = typeof fact.providerPayload["postedAt"] === "string" ? fact.providerPayload["postedAt"] : undefined;
+    const sizeBytes = typeof fact.providerPayload["sizeBytes"] === "number" ? fact.providerPayload["sizeBytes"] : undefined;
+    const seeders = typeof fact.providerPayload["seeders"] === "number" ? fact.providerPayload["seeders"] : undefined;
     const key = resourceLinkKey(url) ?? url;
     const prior = seen.get(key);
     const credit = hit.upstream ? { ...origin, upstream: hit.upstream } : origin;
+    const titleRank = makeTitleRank({ title: fact.title, password, postedAt, sizeBytes, seeders });
+    const shareRank = fact.type !== "magnet" ? makeShareRank({ url, password, postedAt, sizeBytes }) : undefined;
     if (!prior) {
       const candidate = { ...fact, origins: [credit] };
-      seen.set(key, candidate);
+      seen.set(key, { candidate, titleRank, ...(shareRank ? { shareRank } : {}) });
       facts.push(candidate);
       continue;
     }
-    prior.origins = mergeOrigins(prior.origins, [credit]);
-    if (fact.providerPayload["password"] && !prior.providerPayload["password"]) {
-      prior.title = fact.title;
-      prior.providerPayload["url"] = url;
+    prior.candidate.origins = mergeOrigins(prior.candidate.origins, [credit]);
+    if (compareTitleRank(titleRank, prior.titleRank) > 0) {
+      prior.titleRank = titleRank;
     }
-    for (const field of ["password", "seeders", "sizeBytes", "postedAt"] as const) {
-      const value = prior.providerPayload[field];
-      const next = fact.providerPayload[field];
-      if ((value === undefined || value === "") && next !== undefined && next !== "") prior.providerPayload[field] = next;
+    if (shareRank && (!prior.shareRank || compareShareRank(shareRank, prior.shareRank) > 0)) {
+      prior.shareRank = shareRank;
+    }
+    const mergedPostedAt = mergePostedAt(
+      typeof prior.candidate.providerPayload["postedAt"] === "string" ? prior.candidate.providerPayload["postedAt"] : undefined,
+      postedAt,
+    );
+    const mergedSizeBytes = mergeSizeBytes(
+      typeof prior.candidate.providerPayload["sizeBytes"] === "number" ? prior.candidate.providerPayload["sizeBytes"] : undefined,
+      sizeBytes,
+    );
+    const mergedSeeders = mergeSeeders(
+      typeof prior.candidate.providerPayload["seeders"] === "number" ? prior.candidate.providerPayload["seeders"] : undefined,
+      seeders,
+    );
+    prior.candidate.title = prior.titleRank.title;
+    prior.candidate.providerPayload = prior.candidate.type === "magnet"
+      ? buildCanonicalPayload("magnet", {
+          url: String(prior.candidate.providerPayload["url"]),
+          infoHash: String(prior.candidate.providerPayload["infoHash"]),
+          postedAt: mergedPostedAt,
+          sizeBytes: mergedSizeBytes,
+          seeders: mergedSeeders,
+        })
+      : buildCanonicalPayload(prior.candidate.type, {
+          url: prior.shareRank!.url,
+          password: prior.shareRank!.password || undefined,
+          postedAt: mergedPostedAt,
+          sizeBytes: mergedSizeBytes,
+        });
+  }
+  if (options?.stableOrigins) {
+    for (const candidate of facts) {
+      candidate.origins = sortOrigins(candidate.origins);
     }
   }
-  const sourceHealth = replyHealth(source, reply.data, received, accepted, 500);
+  const sourceHealth = replyHealth(source, reply.data, received, accepted, 500, tainted);
   return { facts, sourceHealth, received };
 }

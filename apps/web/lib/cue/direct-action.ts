@@ -1,11 +1,12 @@
 import { generateText, type LanguageModel } from "ai";
 import {
   CUE_DECISION_SYSTEM, cueDecisionPrompt, cueTitleKey, parseCueIntent, sameCueEpisode,
-  type CueIntent, type CueLookupResult, type CueTitle,
+  type CueIntent, type CueTitle,
 } from "@media-track/workflow/sync";
 import type { WorkflowRepository, WorkflowScope } from "@media-track/workflow";
 import { executeCueAction, type CueActionInput } from "./execute-action";
-import { checkCueResources } from "./resource-check";
+import { portableDriveKey } from "../sync/drive-policy";
+import { checkCueMovieResources, checkCueResources } from "./resource-check";
 import { lookupSetup } from "./source-setup";
 import { cueMediaKey, presentedCueMedia, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
 
@@ -70,23 +71,68 @@ export function directCueActions(
     if (!episode && (input.episodeNumber != null || input.seasonNumber != null)) return refused("不能把单集请求扩大到全剧。");
     if (input.storageId && input.storageId !== scope.connectedStorageId) return refused("请先选定要处理的网盘。");
     if (decision.conditional || filling) {
-      if (!episode || media.mediaType === "movie") return refused("没有核实到满足条件的资源，未派单。");
-      const fresh = recentLookup(guard.getFreshMedia());
-      let proof: CueLookupResult | undefined = fresh ?? lastLookup;
-      if (proof && (cueTitleKey(proof) !== key || !sameCueEpisode(proof, episode))) return refused("与刚才查询的集数不一致，未派单。");
-      // A prior receipt identifies the episode but doesn't name the drive.
-      // Recheck before a conditional order in a specific workspace.
-      if (!proof || (scope.connectedStorageId && !fresh) || Date.now() - proof.checkedAt > 60_000) {
-        const checked = await checkCueResources({ accountId, repo, storageId: scope.connectedStorageId,
-          target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
-          model: turn.model(), signal: turn.signal, allowProxyStreams: turn.allowProxyStreams });
-        if (!("checkedAt" in checked)) return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };
-        proof = checked;
+      let expectedDriveKey: string | undefined;
+      if (scope.connectedStorageId) {
+        const drive = (await repo.listConnectedStorages(accountId)).find(d => d.id === scope.connectedStorageId);
+        expectedDriveKey = drive ? portableDriveKey(drive.provider, drive.providerUid) : undefined;
+        if (!expectedDriveKey) {
+          return {
+            ...refused("找不到当前所选网盘，暂时无法核实片源，未派单。", "unavailable"),
+            ...await lookupSetup(repo, accountId, { status: "unavailable" }, scope.connectedStorageId),
+          };
+        }
+      }
+      // Only a same-turn receipt can carry a private drive identity. A saved
+      // episode receipt can identify the episode, but must be rechecked on a selected drive.
+      let proof = guard.getLastFreshLookup();
+      const stale = (result: { checkedAt: number; driveKey?: string | undefined }) =>
+        result.driveKey !== expectedDriveKey || Date.now() - result.checkedAt > 60_000;
+      const checkOptions = {
+        accountId, repo, storageId: scope.connectedStorageId, signal: turn.signal, allowProxyStreams: turn.allowProxyStreams,
+      };
+      if (media.mediaType === "movie") {
+        if (replacing || decision.action !== "acquire" || episode) {
+          return refused("没有核实到满足条件的资源，未派单。");
+        }
+        if (proof && (proof.mediaType !== "movie" || cueTitleKey(proof) !== key || proof.year !== (media.year ?? null))) {
+          return refused("与刚才查询的作品不一致，未派单。");
+        }
+        if (!proof || stale(proof)) {
+          const checked = await checkCueMovieResources({
+            ...checkOptions, model: turn.model(),
+            target: { tmdbId: media.tmdbId, mediaType: "movie", title: media.title, year: media.year },
+          });
+          if (!("checkedAt" in checked)) {
+            return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };
+          }
+          proof = { ...checked, year: media.year ?? null };
+        }
+      } else {
+        if (!episode) return refused("没有核实到满足条件的资源，未派单。");
+        proof ??= lastLookup;
+        if (proof && (proof.mediaType === "movie" || cueTitleKey(proof) !== key || !sameCueEpisode(proof, episode))) {
+          return refused("与刚才查询的集数不一致，未派单。");
+        }
+        const trackedSeason = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }))
+          .some(s => s.title.type !== "movie" && s.title.tmdbId === media.tmdbId && s.season.seasonNumber === episode.seasonNumber);
+        if (!trackedSeason) return refused("这一季尚未入库，如需追更请直接让我获取整部剧。", "not_tracked");
+        if (!proof || stale(proof)) {
+          const checked = await checkCueResources({
+            ...checkOptions, model: turn.model(), target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
+          });
+          if (!("checkedAt" in checked)) {
+            return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };
+          }
+          proof = checked;
+        }
       }
       if (proof.busy) return refused("这部作品正在处理，没重复派单。", "already_running");
-      if (filling && proof.obtained) return refused("这一集已在片库，没重复获取。", "already_tracked");
-      if (proof.status !== "found" || proof.count < 1) return {
-        ...refused("还没查到能确认的匹配资源，没有派单。", proof.status), ...await lookupSetup(repo, accountId, proof, scope.connectedStorageId),
+      if (proof.obtained && (media.mediaType === "movie" || filling)) {
+        return refused(media.mediaType === "movie" ? "这部电影已在片库，没重复获取。" : "这一集已在片库，没重复获取。", "already_tracked");
+      }
+      if (proof.driveKey !== expectedDriveKey || proof.status !== "found" || proof.count < 1) return {
+        ...refused("还没查到能确认的匹配资源，没有派单。", proof.status === "found" ? "unavailable" : proof.status),
+        ...await lookupSetup(repo, accountId, proof, scope.connectedStorageId),
       };
     }
     if (dispatched || guard.tainted || turn.signal.aborted) return refused("没有重复派单。");

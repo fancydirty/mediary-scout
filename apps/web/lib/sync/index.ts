@@ -874,15 +874,63 @@ async function answerCueQueries(ctx: AccountContext, config: LocalConfig) {
     const prev = prior && read(prior.envelopeJson);
     if (prev?.deviceId === config.deviceId && readCueAnswer(prev.payload?.value, query)) continue;
     const { checkCueResources } = await import("../cue/resource-check");
-    const result = await checkCueResources({ ...ctx, target: query, allowProxyStreams: false, nativePlayback: true });
+    let result: Awaited<ReturnType<typeof checkCueResources>> | null = null;
+    if (query.driveKey !== undefined) {
+      const matches = (await ctx.repo.listConnectedStorages(ctx.accountId)).filter(
+        d => portableDriveKey(d.provider, d.providerUid) === query.driveKey,
+      );
+      const targetDrive = matches.find(d => d.status === "active") ?? matches[0];
+      if (targetDrive) {
+        result = await checkCueResources({
+          ...ctx,
+          target: query,
+          storageId: targetDrive.id,
+          allowProxyStreams: false,
+          nativePlayback: true,
+        });
+      }
+    } else {
+      result = await checkCueResources({ ...ctx, target: query, allowProxyStreams: false, nativePlayback: true });
+    }
     const { raw, config: live } = await readConfig(ctx);
     if (!raw || !sameGroup(live, config)) return changed;
-    const reply = "checkedAt" in result ? result : { tmdbId: query.tmdbId, mediaType: query.mediaType,
-      seasonNumber: query.seasonNumber, episodeNumber: query.episodeNumber, error: result.status, checkedAt: Date.now() };
+    const matchedResult = result && "checkedAt" in result &&
+      (query.driveKey === undefined ? result.driveKey === undefined : result.driveKey === query.driveKey)
+      ? result
+      : null;
+    const wireReply = matchedResult
+      ? {
+          requestId: query.requestId,
+          tmdbId: matchedResult.tmdbId,
+          mediaType: matchedResult.mediaType,
+          seasonNumber: matchedResult.seasonNumber,
+          episodeNumber: matchedResult.episodeNumber,
+          status: matchedResult.status,
+          aired: matchedResult.aired,
+          obtained: matchedResult.obtained,
+          playable: matchedResult.playable,
+          busy: matchedResult.busy,
+          count: matchedResult.count,
+          checkedAt: matchedResult.checkedAt,
+          ...(query.driveKey !== undefined ? { driveKey: query.driveKey } : {}),
+          ...(matchedResult.partial === true && matchedResult.status === "found" ? { partial: true as const } : {}),
+        }
+      : {
+          requestId: query.requestId,
+          tmdbId: query.tmdbId,
+          mediaType: query.mediaType,
+          seasonNumber: query.seasonNumber,
+          ...(query.episodeNumber !== undefined ? { episodeNumber: query.episodeNumber } : {}),
+          ...(query.driveKey !== undefined ? { driveKey: query.driveKey } : {}),
+          error: result && !("checkedAt" in result) && result.status === "unknown_episode"
+            ? "unknown_episode" as const
+            : "unavailable" as const,
+          checkedAt: Date.now(),
+        };
     const clock = live.hlc && live.hlc > (prev?.hlc ?? "") ? live.hlc : prev?.hlc;
     await commitRuntimeRecord({ ...ctx, expectedConfig: raw, coll: "setting", prior, remoteRev: prior?.remoteRev ?? 0,
       acknowledged: false, envelope: { logicalKey, deviceId: config.deviceId, deleted: false,
-        hlc: advanceHlcLocal(clock, Date.now(), config.deviceId), payload: { value: JSON.stringify({ ...reply, requestId: query.requestId }) } } });
+        hlc: advanceHlcLocal(clock, Date.now(), config.deviceId), payload: { value: JSON.stringify(wireReply) } } });
     changed = true;
   }
   return changed;

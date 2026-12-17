@@ -40,6 +40,8 @@ type DeviceTag = "host" | "standby" | "viewer";
 let activeRepo: WorkflowRepository | null = null;
 let tmdbRefreshResult: { latestAiredEpisode: number; totalEpisodes: number } | null | undefined = undefined;
 let hostMockProvider: FakeResourceProvider | null = null;
+let hostProviderResolver: ((providers: readonly string[]) => FakeResourceProvider | null) | null = null;
+let hostProviderCalls: string[][] = [];
 let hostMockModel: MockLanguageModelV3 | null = null;
 
 vi.mock("server-only", () => ({}));
@@ -70,6 +72,12 @@ vi.mock("../workflow-runtime", async (importOriginal) => {
         ? null
         : async () => tmdbRefreshResult ?? null,
     getWorkerResourceProvider: async (...args: Parameters<typeof actual.getWorkerResourceProvider>) => {
+      const providers = Array.isArray(args[1]) ? [...args[1]] : [];
+      hostProviderCalls.push(providers);
+      if (hostProviderResolver) {
+        const resolved = hostProviderResolver(providers);
+        if (resolved) return resolved;
+      }
       if (hostMockProvider) return hostMockProvider;
       return actual.getWorkerResourceProvider(...args);
     },
@@ -90,6 +98,8 @@ interface ClusterHarness {
   switchTo: (which: DeviceTag, options?: { desktop?: boolean | undefined }) => Promise<{
     sync: typeof import("../sync/index");
     checkCueResources: typeof import("./resource-check").checkCueResources;
+    directCueActions: typeof import("./direct-action").directCueActions;
+    createCueTurnGuard: typeof import("./turn-guard").createCueTurnGuard;
     repo: SqliteWorkflowRepository;
   }>;
   setCinemaPolicyOnHost: (policy: Omit<CinemaPolicy, "v" | "times" | "completed"> & { rev?: number }) => Promise<void>;
@@ -140,6 +150,8 @@ function createClusterHarness(): ClusterHarness {
   let cachedModules: {
     sync: typeof import("../sync/index");
     checkCueResources: typeof import("./resource-check").checkCueResources;
+    directCueActions: typeof import("./direct-action").directCueActions;
+    createCueTurnGuard: typeof import("./turn-guard").createCueTurnGuard;
   } | null = null;
 
   async function switchTo(which: DeviceTag, options?: { desktop?: boolean | undefined }) {
@@ -148,8 +160,18 @@ function createClusterHarness(): ClusterHarness {
     vi.stubEnv("MEDIA_TRACK_DESKTOP", options?.desktop ? "1" : "0");
     if (!cachedModules) {
       vi.resetModules();
-      const [sync, rc] = await Promise.all([import("../sync/index"), import("./resource-check")]);
-      cachedModules = { sync, checkCueResources: rc.checkCueResources };
+      const [sync, rc, da, tg] = await Promise.all([
+        import("../sync/index"),
+        import("./resource-check"),
+        import("./direct-action"),
+        import("./turn-guard"),
+      ]);
+      cachedModules = {
+        sync,
+        checkCueResources: rc.checkCueResources,
+        directCueActions: da.directCueActions,
+        createCueTurnGuard: tg.createCueTurnGuard,
+      };
     }
     return { ...cachedModules, repo: repos[which] };
   }
@@ -319,6 +341,8 @@ afterEach(() => {
   activeRepo = null;
   tmdbRefreshResult = undefined;
   hostMockProvider = null;
+  hostProviderResolver = null;
+  hostProviderCalls = [];
   hostMockModel = null;
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -1006,6 +1030,625 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       expect(quarantinedLatest).toMatchObject({ status: "unavailable" });
       expect("checkedAt" in quarantinedLatest).toBe(false);
       expect(spySearch).not.toHaveBeenCalled();
+    } finally {
+      cluster.close();
+    }
+  });
+
+  it("binds drive-scoped viewer & standby lookups to the exact portable driveKey so a Quark workspace never receives 115 magnet evidence or triggers conditional fill, while preserving unscoped multi-drive lookup", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(T0_MS);
+    const cluster = createClusterHarness();
+
+    try {
+      // Host connects BOTH 115 (magnet-capable) and Quark (share-only)
+      await seedTrackedShowOnHost(cluster.repos.host, {
+        driveId: "cs_host_quark_private_id",
+        provider: "quark",
+        providerUid: "uid_quark_scope",
+        tmdbId: 283428,
+        seasonNumber: 2,
+        totalEpisodes: 14,
+        latestAiredEpisode: 11,
+        obtainedUpTo: 10,
+      });
+      await cluster.repos.host.upsertConnectedStorage({
+        id: "cs_host_115_private_id",
+        accountId: ACCOUNT_ID,
+        provider: "pan115",
+        providerUid: "uid_115_scope",
+        label: "主机115",
+        rootCid: "root115",
+        moviesCid: "m115",
+        tvCid: "t115",
+        animeCid: "a115",
+        payload: { cookie: "UID=115; CID=115; SEID=115", meta: { credentialEpoch: 1 } },
+        createdAt: T0_ISO,
+      });
+
+      const hostProc = await cluster.switchTo("host");
+      const enabled = await hostProc.sync.enableMediarySync({
+        accountId: ACCOUNT_ID,
+        deviceLabel: "正式主机",
+        driveModes: {
+          cs_host_quark_private_id: "synced",
+          cs_host_115_private_id: "synced",
+        },
+      });
+      if (!enabled.ok) throw new Error(enabled.message);
+      const hostId = enabled.status.deviceId;
+      expect(await hostProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
+
+      const standbyProc = await cluster.switchTo("standby");
+      const standbyPaired = await standbyProc.sync.pairMediarySync({
+        accountId: ACCOUNT_ID,
+        keyOrUri: enabled.reveal.pairingUri,
+        deviceLabel: "备用机",
+      });
+      if (!standbyPaired.ok) throw new Error(standbyPaired.message);
+      const standbyId = standbyPaired.status.deviceId;
+      expect(await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
+
+      const viewerProc = await cluster.switchTo("viewer");
+      const viewerPaired = await viewerProc.sync.pairMediarySync({
+        accountId: ACCOUNT_ID,
+        keyOrUri: enabled.reveal.pairingUri,
+        deviceLabel: "观影机",
+      });
+      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
+      expect(await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
+
+      await cluster.setCinemaPolicyOnHost({ hostId, standbyIds: [standbyId] });
+      await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+      await (await cluster.switchTo("standby")).sync.runMediarySyncNow(ACCOUNT_ID);
+      await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
+
+      // Host search source ONLY has magnet hits for pan115; Quark has NO configured source!
+      hostProviderResolver = (providers) => {
+        if (providers.includes("pan115")) {
+          return new FakeResourceProvider({
+            keywordResults: {
+              冰之城墙: [{ title: "冰之城墙 S02E11 4K 磁力" }],
+            },
+          });
+        }
+        return {
+          search: async () => ({
+            id: "unconfigured-quark",
+            createdAt: T0_ISO,
+            keyword: "冰之城墙",
+            provider: "unconfigured",
+            candidates: [],
+          }),
+        } as unknown as FakeResourceProvider;
+      };
+      hostMockModel = new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text", text: "[1]" }],
+          finishReason: { unified: "stop", raw: undefined },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 2, text: 2, reasoning: 0 },
+          },
+        }),
+      });
+
+      const runRoundTrip = async (
+        requester: "viewer" | "standby",
+        storageId: string | null | undefined,
+      ) => {
+        const proc = await cluster.switchTo(requester);
+        const snap = await proc.sync.getSyncStatusSnapshot(ACCOUNT_ID);
+        const prevRow = await proc.repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(snap.deviceId),
+        });
+        const prevRev = prevRow?.remoteRev ?? 0;
+        const promise = proc.checkCueResources({
+          repo: proc.repo,
+          accountId: ACCOUNT_ID,
+          storageId,
+          target: { tmdbId: 283428, mediaType: "anime", seasonNumber: 2, episodeNumber: 11 },
+        });
+        await waitUntil(async () => {
+          const row = await proc.repo.getSyncStateRecord({
+            accountId: ACCOUNT_ID,
+            coll: "setting",
+            logicalKey: cueQueryKey(snap.deviceId),
+          });
+          return Boolean(row && row.pushedHash === row.localHash && row.remoteRev > prevRev);
+        });
+        const hp = await cluster.switchTo("host");
+        expect(await hp.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
+        await cluster.switchTo(requester);
+        await vi.advanceTimersByTimeAsync(2_500);
+        return { answer: await promise, deviceId: snap.deviceId };
+      };
+
+      for (const requester of ["viewer", "standby"] as const) {
+        const drives = await cluster.repos[requester].listConnectedStorages(ACCOUNT_ID);
+        const localQuark = drives.find((d) => d.provider === "quark" && d.providerUid === "uid_quark_scope")!;
+        const local115 = drives.find((d) => d.provider === "pan115" && d.providerUid === "uid_115_scope")!;
+        expect(localQuark).toBeTruthy();
+        expect(local115).toBeTruthy();
+        // Synced peers materialize their own local storageId distinct from host's private storageId
+        expect(localQuark.id).not.toBe("cs_host_quark_private_id");
+
+        // 1. Quark-scoped lookup MUST only search ["quark"], never ["pan115"], and return unconfigured (count: 0)
+        hostProviderCalls = [];
+        vi.advanceTimersByTime(3_000);
+        const { answer: quarkAnswer, deviceId } = await runRoundTrip(requester, localQuark.id);
+        expect(hostProviderCalls).toEqual([["quark"]]);
+        expect(quarkAnswer).toMatchObject({
+          status: "unconfigured",
+          count: 0,
+          episodeNumber: 11,
+          driveKey: "quark:uid_quark_scope",
+        });
+
+        // Inspect wire envelopes: portable driveKey only, zero local storageIds / sourceSetup / secrets
+        const askRow = await cluster.repos[requester].getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(deviceId),
+        });
+        const replyRow = await cluster.repos[requester].getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueAnswerKey(deviceId),
+        });
+        const askPayload = JSON.parse((JSON.parse(askRow!.envelopeJson) as SyncEnvelope<{ value: string }>).payload!.value);
+        const replyPayload = JSON.parse((JSON.parse(replyRow!.envelopeJson) as SyncEnvelope<{ value: string }>).payload!.value);
+        expect(askPayload.driveKey).toBe("quark:uid_quark_scope");
+        expect(replyPayload.driveKey).toBe("quark:uid_quark_scope");
+        expect(Object.keys(askPayload).sort()).toEqual([
+          "driveKey",
+          "episodeNumber",
+          "hostId",
+          "mediaType",
+          "requestId",
+          "seasonNumber",
+          "sentAt",
+          "tmdbId",
+        ]);
+        expect(Object.keys(replyPayload).sort()).toEqual([
+          "aired",
+          "busy",
+          "checkedAt",
+          "count",
+          "driveKey",
+          "episodeNumber",
+          "mediaType",
+          "obtained",
+          "playable",
+          "requestId",
+          "seasonNumber",
+          "status",
+          "tmdbId",
+        ]);
+        expect(askRow!.envelopeJson).not.toContain(localQuark.id);
+        expect(askRow!.envelopeJson).not.toContain("cs_host_quark_private_id");
+        expect(replyPayload).not.toHaveProperty("sourceSetup");
+        expect(replyRow!.envelopeJson).not.toMatch(/sourceSetup|connect_drive|"configure"|SEID|cookie/);
+
+        // 2. Conditional fill ("有就帮我收了") in Quark workspace MUST NOT dispatch even if prior evidence had an unscoped found!
+        hostProviderCalls = [];
+        vi.advanceTimersByTime(3_000);
+        const reqProc = await cluster.switchTo(requester);
+        const priorUnscopedFound = {
+          tmdbId: 283428,
+          mediaType: "anime" as const,
+          title: "冰之城墙",
+          year: 2026,
+          seasonNumber: 2,
+          lookup: {
+            tmdbId: 283428,
+            mediaType: "anime" as const,
+            seasonNumber: 2,
+            episodeNumber: 11,
+            status: "found" as const,
+            count: 2,
+            obtained: false,
+            playable: false,
+            aired: true,
+            busy: false,
+            checkedAt: Date.now(),
+          },
+        };
+        const decisionModel = new MockLanguageModelV3({
+          doGenerate: async () => ({
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                action: "acquire_episode",
+                key: "tv:283428",
+                conditional: true,
+                seasonNumber: 2,
+                episodeNumber: 11,
+              }),
+            }],
+            finishReason: { unified: "stop", raw: undefined },
+            warnings: [],
+            usage: {
+              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 10, text: 10, reasoning: 0 },
+            },
+          }),
+        });
+        const guard = reqProc.createCueTurnGuard({ verifiedMedia: [priorUnscopedFound] });
+        const runAction = reqProc.directCueActions(
+          {
+            id: `turn-${requester}-quark`,
+            current: "有就帮我收了",
+            previous: [],
+            model: () => decisionModel,
+            signal: new AbortController().signal,
+            previousEvidence: [priorUnscopedFound],
+            allowProxyStreams: true,
+          },
+          guard,
+          reqProc.repo,
+          { accountId: ACCOUNT_ID, connectedStorageId: localQuark.id },
+        );
+        const prevRev = (await reqProc.repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(deviceId),
+        }))?.remoteRev ?? 0;
+        const actionPromise = runAction(
+          {
+            action: "acquire_series",
+            tmdbId: 283428,
+            mediaType: "anime",
+            title: "冰之城墙",
+            seasonNumber: 2,
+            episodeNumber: 11,
+          },
+          priorUnscopedFound,
+        );
+        await waitUntil(async () => {
+          const row = await reqProc.repo.getSyncStateRecord({
+            accountId: ACCOUNT_ID,
+            coll: "setting",
+            logicalKey: cueQueryKey(deviceId),
+          });
+          return Boolean(row && row.pushedHash === row.localHash && row.remoteRev > prevRev);
+        });
+        await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+        await cluster.switchTo(requester);
+        await vi.advanceTimersByTimeAsync(2_500);
+        const actionResult = await actionPromise;
+        expect(actionResult).toMatchObject({ ok: false, status: "unconfigured" });
+        expect(hostProviderCalls).toEqual([["quark"]]);
+        // Zero orders or workflow runs created on any peer
+        for (const tag of ["host", "standby", "viewer"] as const) {
+          const rows = await cluster.repos[tag].listSyncStateRecords(ACCOUNT_ID);
+          expect(rows.filter((r) => r.coll === "lease" && r.logicalKey.startsWith("acquire:"))).toEqual([]);
+          expect(await cluster.repos[tag].listActiveWorkflowRuns({ accountId: ACCOUNT_ID, connectedStorageId: null })).toEqual([]);
+        }
+
+        // 3. Unscoped lookup preserves multi-drive search and finds 115 magnet candidates
+        hostProviderCalls = [];
+        vi.advanceTimersByTime(3_000);
+        const { answer: unscopedAnswer } = await runRoundTrip(requester, null);
+        expect(hostProviderCalls).toHaveLength(1);
+        expect([...hostProviderCalls[0]!].sort()).toEqual(["pan115", "quark"]);
+        expect(unscopedAnswer).toMatchObject({ status: "found", count: 1, episodeNumber: 11 });
+        expect(unscopedAnswer).not.toHaveProperty("driveKey");
+
+        // 4. 115-scoped lookup only searches ["pan115"] and returns drive-bound positive evidence (without spurious partial)
+        hostProviderCalls = [];
+        vi.advanceTimersByTime(3_000);
+        const { answer: pan115Answer } = await runRoundTrip(requester, local115.id);
+        expect(hostProviderCalls).toEqual([["pan115"]]);
+        expect(pan115Answer).toMatchObject({
+          status: "found",
+          count: 1,
+          episodeNumber: 11,
+          driveKey: "115:uid_115_scope",
+        });
+        expect(pan115Answer).not.toHaveProperty("partial");
+
+        // 5. Even a same-turn fresh lookup bound to 115 MUST NOT authorize conditional fill in the Quark workspace
+        hostProviderCalls = [];
+        vi.advanceTimersByTime(3_000);
+        const reqProc2 = await cluster.switchTo(requester);
+        const crossDriveGuard = reqProc2.createCueTurnGuard({ verifiedMedia: [priorUnscopedFound] });
+        if ("checkedAt" in pan115Answer) {
+          crossDriveGuard.rememberMedia([{ ...priorUnscopedFound, lookup: pan115Answer }], true);
+        }
+        const crossDriveAction = reqProc2.directCueActions(
+          {
+            id: `turn-${requester}-cross-drive`,
+            current: "有就帮我收了",
+            previous: [],
+            model: () => decisionModel,
+            signal: new AbortController().signal,
+            previousEvidence: [],
+            allowProxyStreams: true,
+          },
+          crossDriveGuard,
+          reqProc2.repo,
+          { accountId: ACCOUNT_ID, connectedStorageId: localQuark.id },
+        );
+        const prevRev2 = (await reqProc2.repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(deviceId),
+        }))?.remoteRev ?? 0;
+        const crossDrivePromise = crossDriveAction(
+          {
+            action: "acquire_series",
+            tmdbId: 283428,
+            mediaType: "anime",
+            title: "冰之城墙",
+            seasonNumber: 2,
+            episodeNumber: 11,
+          },
+          priorUnscopedFound,
+        );
+        await waitUntil(async () => {
+          const row = await reqProc2.repo.getSyncStateRecord({
+            accountId: ACCOUNT_ID,
+            coll: "setting",
+            logicalKey: cueQueryKey(deviceId),
+          });
+          return Boolean(row && row.pushedHash === row.localHash && row.remoteRev > prevRev2);
+        });
+        await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+        await cluster.switchTo(requester);
+        await vi.advanceTimersByTimeAsync(2_500);
+        expect(await crossDrivePromise).toMatchObject({ ok: false, status: "unconfigured" });
+        expect(hostProviderCalls).toEqual([["quark"]]);
+      }
+    } finally {
+      cluster.close();
+    }
+  });
+
+  it("fails closed on legacy unbound host replies, missing or cross-account drives, and preserves true partial evidence without syncing sourceSetup", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(T0_MS);
+    const cluster = createClusterHarness();
+
+    try {
+      await seedTrackedShowOnHost(cluster.repos.host, {
+        driveId: "cs_host_quark",
+        provider: "quark",
+        providerUid: "uid_quark_edge",
+        tmdbId: 283428,
+        seasonNumber: 2,
+        totalEpisodes: 14,
+        latestAiredEpisode: 11,
+        obtainedUpTo: 10,
+      });
+      await cluster.repos.host.upsertConnectedStorage({
+        id: "cs_host_115",
+        accountId: ACCOUNT_ID,
+        provider: "pan115",
+        providerUid: "uid_115_edge",
+        label: "主机115",
+        rootCid: "r115",
+        moviesCid: "m115",
+        tvCid: "t115",
+        animeCid: "a115",
+        payload: { cookie: "UID=1; CID=2; SEID=3", meta: { credentialEpoch: 1 } },
+        createdAt: T0_ISO,
+      });
+
+      const hostProc = await cluster.switchTo("host");
+      const enabled = await hostProc.sync.enableMediarySync({
+        accountId: ACCOUNT_ID,
+        deviceLabel: "正式主机",
+        driveModes: { cs_host_quark: "synced", cs_host_115: "synced" },
+      });
+      if (!enabled.ok) throw new Error(enabled.message);
+      const hostId = enabled.status.deviceId;
+      await hostProc.sync.runMediarySyncNow(ACCOUNT_ID);
+
+      let viewerProc = await cluster.switchTo("viewer");
+      const viewerPaired = await viewerProc.sync.pairMediarySync({
+        accountId: ACCOUNT_ID,
+        keyOrUri: enabled.reveal.pairingUri,
+        deviceLabel: "观影端",
+      });
+      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
+      const viewerId = viewerPaired.status.deviceId;
+      await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID);
+      await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+      await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
+
+      const viewerDrives = await cluster.repos.viewer.listConnectedStorages(ACCOUNT_ID);
+      const viewerQuark = viewerDrives.find((d) => d.provider === "quark" && d.providerUid === "uid_quark_edge")!;
+      expect(viewerQuark).toBeTruthy();
+
+      // 1. Viewer with unknown/missing local storageId fails closed as unavailable without pushing any query
+      viewerProc = await cluster.switchTo("viewer");
+      const missingLocal = await viewerProc.checkCueResources({
+        repo: viewerProc.repo,
+        accountId: ACCOUNT_ID,
+        storageId: "cs_nonexistent_workspace",
+        target: { tmdbId: 283428, mediaType: "anime", seasonNumber: 2, episodeNumber: 11 },
+      });
+      expect(missingLocal).toMatchObject({ status: "unavailable", count: 0, episodeNumber: 11 });
+      expect(
+        await viewerProc.repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        }),
+      ).toBeNull();
+
+      // 2. Host returns partial=true (degraded source with match) -> synced reply preserves partial=true and omits sourceSetup
+      hostProviderResolver = () => ({
+        search: async () => ({
+          id: "degraded-quark",
+          createdAt: T0_ISO,
+          keyword: "冰之城墙",
+          provider: "connector",
+          sourceHealth: { status: "degraded", unhealthySources: ["backup"] },
+          candidates: [{
+            id: "c1",
+            title: "冰之城墙 S02E11 夸克分享",
+            providerPayload: { url: "https://pan.quark.cn/s/secret" },
+          }],
+        }),
+      }) as unknown as FakeResourceProvider;
+      hostMockModel = new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text", text: "[1]" }],
+          finishReason: { unified: "stop", raw: undefined },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 2, text: 2, reasoning: 0 },
+          },
+        }),
+      });
+
+      viewerProc = await cluster.switchTo("viewer");
+      const partialPromise = viewerProc.checkCueResources({
+        repo: viewerProc.repo,
+        accountId: ACCOUNT_ID,
+        storageId: viewerQuark.id,
+        target: { tmdbId: 283428, mediaType: "anime", seasonNumber: 2, episodeNumber: 11 },
+      });
+      await waitUntil(async () => {
+        const row = await cluster.repos.viewer.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        });
+        return Boolean(row && row.pushedHash === row.localHash && row.remoteRev >= 1);
+      });
+      await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+      await cluster.switchTo("viewer");
+      await vi.advanceTimersByTimeAsync(2_500);
+      const partialResult = await partialPromise;
+      expect(partialResult).toMatchObject({
+        status: "found",
+        count: 1,
+        partial: true,
+        driveKey: "quark:uid_quark_edge",
+      });
+      expect(partialResult).not.toHaveProperty("sourceSetup");
+
+      // 3. Legacy host simulation: host replies to the same requestId WITHOUT driveKey (unscoped found=5)
+      // Viewer MUST reject it as unverified (unavailable, count=0) and never accept positive evidence!
+      vi.advanceTimersByTime(3_000);
+      viewerProc = await cluster.switchTo("viewer");
+      const legacyPromise = viewerProc.checkCueResources({
+        repo: viewerProc.repo,
+        accountId: ACCOUNT_ID,
+        storageId: viewerQuark.id,
+        target: { tmdbId: 283428, mediaType: "anime", seasonNumber: 2, episodeNumber: 11 },
+      });
+      await waitUntil(async () => {
+        const row = await cluster.repos.viewer.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        });
+        return Boolean(row && row.pushedHash === row.localHash && row.remoteRev >= 2);
+      });
+      // Host pulls the query (replicaOnly so new answerCueQueries doesn't answer it), then writes a legacy reply lacking driveKey
+      const hp = await cluster.switchTo("host");
+      await hp.sync.runMediarySyncNow(ACCOUNT_ID, { replicaOnly: true });
+      const hostAskRow = await hp.repo.getSyncStateRecord({
+        accountId: ACCOUNT_ID,
+        coll: "setting",
+        logicalKey: cueQueryKey(viewerId),
+      });
+      const askObj = JSON.parse((JSON.parse(hostAskRow!.envelopeJson) as SyncEnvelope<{ value: string }>).payload!.value);
+      const { commitRuntimeRecord } = await import("../sync/repository-adapter");
+      const hostCfgRaw = (await hp.repo.getAccountSetting(ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY))!;
+      const hostPrevAns = await hp.repo.getSyncStateRecord({
+        accountId: ACCOUNT_ID,
+        coll: "setting",
+        logicalKey: cueAnswerKey(viewerId),
+      });
+      await commitRuntimeRecord({
+        repo: hp.repo,
+        accountId: ACCOUNT_ID,
+        expectedConfig: hostCfgRaw,
+        coll: "setting",
+        prior: hostPrevAns ?? undefined,
+        remoteRev: hostPrevAns?.remoteRev ?? 0,
+        acknowledged: false,
+        envelope: {
+          logicalKey: cueAnswerKey(viewerId),
+          deviceId: hostId,
+          deleted: false,
+          hlc: advanceHlcLocal(null, Date.now() + 100, hostId),
+          payload: {
+            value: JSON.stringify({
+              requestId: askObj.requestId,
+              tmdbId: 283428,
+              mediaType: "anime",
+              seasonNumber: 2,
+              episodeNumber: 11,
+              status: "found",
+              count: 5,
+              obtained: false,
+              playable: false,
+              aired: true,
+              busy: false,
+              checkedAt: Date.now(),
+            }),
+          },
+        },
+      });
+      await hp.sync.runMediarySyncNow(ACCOUNT_ID, { replicaOnly: true });
+      await cluster.switchTo("viewer");
+      await vi.advanceTimersByTimeAsync(2_500);
+      const legacyResult = await legacyPromise;
+      expect(legacyResult).toMatchObject({ status: "unavailable", count: 0, episodeNumber: 11 });
+
+      // 4. Host missing the requested drive in this account (even if another account has the same driveKey and host still has 115!)
+      // Host MUST NOT search 115 or the other account; MUST reply drive-bound error -> unavailable
+      cluster.dbs.host.prepare("DELETE FROM connected_storages WHERE id = ?").run("cs_host_quark");
+      await cluster.repos.host.upsertConnectedStorage({
+        id: "cs_other_account_quark",
+        accountId: "acct_other",
+        provider: "quark",
+        providerUid: "uid_quark_edge",
+        label: "他人夸克",
+        rootCid: "r",
+        moviesCid: "m",
+        tvCid: "t",
+        animeCid: "a",
+        payload: { cookie: "other=1", meta: { credentialEpoch: 1 } },
+        createdAt: T0_ISO,
+      });
+      hostProviderCalls = [];
+      hostProviderResolver = () => new FakeResourceProvider({
+        keywordResults: { 冰之城墙: [{ title: "冰之城墙 S02E11 115磁力" }] },
+      });
+
+      vi.advanceTimersByTime(3_000);
+      viewerProc = await cluster.switchTo("viewer");
+      const hostMissingPromise = viewerProc.checkCueResources({
+        repo: viewerProc.repo,
+        accountId: ACCOUNT_ID,
+        storageId: viewerQuark.id,
+        target: { tmdbId: 283428, mediaType: "anime", seasonNumber: 2, episodeNumber: 11 },
+      });
+      await waitUntil(async () => {
+        const row = await cluster.repos.viewer.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        });
+        return Boolean(row && row.pushedHash === row.localHash && row.remoteRev >= 3);
+      });
+      await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
+      await cluster.switchTo("viewer");
+      await vi.advanceTimersByTimeAsync(2_500);
+      const hostMissingResult = await hostMissingPromise;
+      expect(hostMissingResult).toMatchObject({ status: "unavailable", count: 0, episodeNumber: 11 });
+      expect(hostProviderCalls).toEqual([]);
     } finally {
       cluster.close();
     }

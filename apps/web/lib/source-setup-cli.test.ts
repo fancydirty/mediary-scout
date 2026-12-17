@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -22,6 +22,7 @@ vi.mock("./workflow-runtime", async load => ({
 }));
 
 const script = fileURLToPath(new URL("../../../skills/mediary-sources/scripts/setup.mjs", import.meta.url));
+const discoverScript = fileURLToPath(new URL("../../../skills/mediary-sources/scripts/discover.mjs", import.meta.url));
 const id = randomUUID();
 const ticket = randomBytes(32).toString("base64url");
 const paired = ["--ticket", ticket];
@@ -87,7 +88,12 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
-function cli(args: string[], input?: unknown, env: Record<string, string> = { MEDIARY_BASE_URL: origin, MEDIA_TRACK_AGENT_TOKEN: owner }) {
+function cli(
+  args: string[],
+  input?: unknown,
+  env: Record<string, string> = { MEDIARY_BASE_URL: origin, MEDIA_TRACK_AGENT_TOKEN: owner },
+  extraPrivateValues: string[] = [],
+) {
   return new Promise<{ code: number; data: Record<string, unknown>; text: string }>((resolve, reject) => {
     const task = execFile(process.execPath, [script, ...args], {
       timeout: 12_000, encoding: "utf8", env: { NODE_ENV: "test", HOME: home, USERPROFILE: home, ...env },
@@ -95,7 +101,7 @@ function cli(args: string[], input?: unknown, env: Record<string, string> = { ME
       try {
         if (error && typeof error.code !== "number") throw error;
         const text = stdout + stderr;
-        for (const privateValue of [owner, desktopToken, secret, ticket, origin, "ms_setup_", "service.invalid"]) {
+        for (const privateValue of [owner, desktopToken, secret, ticket, origin, "ms_setup_", "service.invalid", ...extraPrivateValues]) {
           expect(text).not.toContain(privateValue);
         }
         resolve({ code: Number(error?.code ?? 0), data: JSON.parse(stdout || stderr), text });
@@ -142,11 +148,14 @@ it("retains a partial query and its actual channels without mistaking declared c
   } });
   reply = { ...inventory, sources: [{ ...source, lastProbe: "fault", lastMedia: { status: "ok", outcome: "empty" } }] };
   const failedProbe = await cli(["doctor", "--admin"]);
+  expect(failedProbe.code).toBe(0);
   expect(failedProbe.data.sources).toMatchObject([{ lastProbe: "fault", lastQuery: { outcome: "empty", matched: [] } }]);
   expect(failedProbe.data.drives).toContainEqual(expect.objectContaining({ channel: "quark", issues: ["fault"] }));
   reply = inventory;
-  expect((await cli(["doctor", "--admin"])).text).not.toContain("lastQuery");
-});
+  const clean = await cli(["doctor", "--admin"]);
+  expect(clean.code).toBe(0);
+  expect(clean.text).not.toContain("lastQuery");
+}, 20_000);
 
 it("pins --desktop to the local manifest even with a second configured admin or an invalid ambient URL", async () => {
   expect(await cli(["doctor", "--desktop"])).toMatchObject({ code: 1, data: { error: "desktop_not_found" } });
@@ -234,33 +243,38 @@ it("lets the actual owner approve a CLI session that installs and searches throu
       method: "POST", headers: { host: new URL(target).host, origin: target, cookie, "content-type": "application/json" },
       body: JSON.stringify(body),
     }));
+    const reserveWorkflowRun = vi.spyOn(repo, "reserveWorkflowRun");
     const start = await ownerRequest({ operation: "begin" });
     expect(start.status).toBe(200);
-    const { ticket } = await start.json();
+    const { ticket: sessionTicket } = await start.json();
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
-    const run = (op: string, body?: object) => cli([op, "--ticket", ticket], body, { MEDIARY_BASE_URL: target });
-    const { data } = await run("claim");
-    expect(data.status).toBe("pending");
-    expect((await run("doctor")).code).toBe(1);
-    expect((await ownerRequest({ operation: "approve", ticket, code: data.code }, cookie)).status).toBe(200);
-    expect((await run("doctor")).data.drives).toEqual([{ channel: "quark", configured: [], available: ["quark"], issues: ["missing"] }]);
+    const run = (op: string, body?: object) => cli([op, "--ticket", sessionTicket], body, { MEDIARY_BASE_URL: target }, [sessionTicket, target]);
     const input = { kind: "http-json", baseUrl: origin, test: query, definition: {
       protocol: "mediary-source", schemaVersion: 1, id: "cli-local", name: "本地", version: "1.0.0",
       channels: ["quark"], auth: "none", request: { method: "GET", path: "/assets", fields: { keyword: "q" } },
       response: { results: "$", fields: { title: "title", url: "url" } },
     } };
+    const { code: claimCode, data } = await run("claim");
+    expect(claimCode).toBe(0);
+    expect(data.status).toBe("pending");
+    expect((await run("doctor")).code).toBe(1);
+    expect((await run("install", input)).code).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect((await ownerRequest({ operation: "approve", ticket: sessionTicket, code: data.code }, cookie)).status).toBe(200);
+    expect(await run("doctor")).toMatchObject({ code: 0, data: { drives: [{ channel: "quark", configured: [], available: ["quark"], issues: ["missing"] }] } });
     reply = [{ title: "合成样片", url: "https://pan.quark.cn/s/SAMPLE" }];
     const saved = await run("install", input);
     expect(saved).toMatchObject({ code: 0, data: { saved: true, verified: true, source: { kind: "http-json" } } });
     const source = saved.data.source as { id: string; revision: number };
-    expect((await run("verify", { sourceId: source.id, ...query })).data.verified).toBe(true);
+    expect(await run("verify", { sourceId: source.id, ...query })).toMatchObject({ code: 0, data: { verified: true } });
     expect(await run("recheck", { id: source.id, rev: source.revision, test: query })).toMatchObject({
       code: 0, data: { verified: true, source: { id: source.id, revision: source.revision } },
     });
-    expect((await run("search", query)).data).toMatchObject({ status: "found", total: 1, matched: ["quark"] });
+    expect(await run("search", query)).toMatchObject({ code: 0, data: { status: "found", total: 1, matched: ["quark"] } });
     expect((await run("disable", { id: source.id, rev: source.revision })).code).toBe(0);
-    expect((await run("doctor")).data.drives).toMatchObject([{ channel: "quark", issues: ["disabled"] }]);
-    expect((await run("finish")).data.status).toBe("finished");
+    expect(await run("doctor")).toMatchObject({ code: 0, data: { drives: [{ channel: "quark", issues: ["disabled"] }] } });
+    expect(await run("finish")).toMatchObject({ code: 0, data: { status: "finished" } });
+    expect(reserveWorkflowRun).not.toHaveBeenCalled();
     expect(await repo.listActiveWorkflowRuns(DEFAULT_ACCOUNT_ID)).toEqual([]);
     expect(calls).toHaveLength(4);
     expect(calls.every(c => c.auth === "" && c.path.startsWith("GET /assets?"))).toBe(true);
@@ -348,16 +362,27 @@ it("issues a new grant proof locally, reuses it only for this ticket and origin,
 }, 30_000);
 
 it("clears expired grants, never reuses one ticket for another and rejects an untrusted session directory", async () => {
+  const root = join(home, ".mediary", "source-setup");
   if (process.platform !== "win32") {
-    const root = join(home, ".mediary", "source-setup");
     await symlink(home, root);
     expect((await cli(["claim", ...paired])).code).not.toBe(0);
     expect(calls).toHaveLength(0);
     await rm(root);
   }
+  await mkdir(root, { mode: 0o700, recursive: true });
+  const corruptTicket = randomBytes(32).toString("base64url");
+  const corruptFile = join(root, createHash("sha256").update(corruptTicket).digest("hex") + ".json");
+  await writeFile(corruptFile, '{"baseUrl":"http://127.0.0.1:41317"', { mode: 0o600, flag: "wx" });
+  expect(await cli(["claim", "--ticket", corruptTicket], undefined, { MEDIARY_BASE_URL: origin }, [corruptTicket]))
+    .toMatchObject({ code: 1, data: { error: "grant_corrupt_restart_pairing" } });
+  expect(await readFile(corruptFile, "utf8")).toBe('{"baseUrl":"http://127.0.0.1:41317"');
+  expect(calls).toHaveLength(0);
+  await rm(corruptFile);
+
   reply = { status: "pending", code: "000011", expiresAt: new Date(Date.now() + 60_000).toISOString() };
-  const other = ["--ticket", randomBytes(32).toString("base64url")];
-  for (const args of [paired, other]) expect((await cli(["claim", ...args])).code).toBe(0);
+  const otherTicket = randomBytes(32).toString("base64url");
+  const other = ["--ticket", otherTicket];
+  for (const args of [paired, other]) expect((await cli(["claim", ...args], undefined, undefined, [otherTicket])).code).toBe(0);
   expect(calls[0]!.auth).not.toBe(calls[1]!.auth);
   status = 410;
   reply = { status: "expired", error: secret };
@@ -366,7 +391,7 @@ it("clears expired grants, never reuses one ticket for another and rejects an un
   expect(calls).toHaveLength(3);
   status = 200;
   reply = { status: "finished" };
-  expect((await cli(["finish", ...other])).code).toBe(0);
+  expect((await cli(["finish", ...other], undefined, undefined, [otherTicket])).code).toBe(0);
   expect(calls[3]!.auth).toEqual(calls[1]!.auth);
 }, 30_000);
 
@@ -383,9 +408,10 @@ it("rejects partial, empty, wrong-channel, wrong-revision, stale, disabled and u
     code: 1, data: { saved: true, verified: false, check: { media: { matched: ["magnet"] } } },
   });
   for (const patch of [
-    { check: undefined }, { check: { ...check, sourceId: randomUUID() } },
+    { check: undefined }, { check: { sourceId: id } }, { check: { ...check, sourceId: randomUUID() } },
     { source: { ...source, enabled: false } }, { check: { ...check, manifest: { status: "changed" } } },
-    ...[{ count: 0 }, { matched: ["magnet"] }, { status: "empty", count: 0, matched: [] }, { status: "partial" }]
+    ...[{ count: 0 }, { matched: ["magnet"] }, { matched: ["quark", "115"] }, { matched: undefined },
+      { sourceId: randomUUID() }, { status: "empty", count: 0, matched: [] }, { status: "partial" }]
       .map(change => ({ check: { ...check, media: { ...media, ...change } } })),
   ]) {
     reply = { ok: true, source, check, ...patch };
@@ -422,13 +448,30 @@ it("keeps search private by default and exposes only safe candidate evidence on 
     { title: expect.stringContaining("合成样片 S1"), channel: "quark", origins: [{ sourceId: id }] },
   ] });
   expect(calls[1]).toMatchObject({ path: "POST /api/agent/discovery", body: { operation: "search", ...query } });
+  reply = { status: "partial", searches: [{ ...media, status: "partial" }], snapshotId, total: 1, nextOffset: null,
+    candidates: [{ title: "合成样片 S1 " + origin, channel: "quark", password: secret, url: origin, origins: [{ sourceId: id, upstream: secret }] }] };
+  expect(await cli(["search", "--candidates"], query)).toMatchObject({
+    code: 1,
+    data: { status: "partial", total: 1, matched: ["quark"], candidates: [{ title: expect.stringContaining("合成样片 S1"), channel: "quark", origins: [{ sourceId: id }] }] },
+  });
+  for (const bad of [
+    { status: "found", searches: [media], total: 1, nextOffset: null, candidates: [{ title: "跨通道", channel: "magnet", origins: [{ sourceId: id }] }] },
+    { status: "found", searches: [media], total: 1, nextOffset: null, candidates: [] },
+  ]) {
+    reply = bad;
+    expect((await cli(["search"], query)).code).not.toBe(0);
+  }
   reply = { status: "empty", searches: [{ ...media, status: "empty", count: 0, matched: [] }], total: 0, nextOffset: null, candidates: [] };
-  expect((await cli(["search"], query)).data.status).toEqual("empty");
+  expect(await cli(["search"], query)).toMatchObject({ code: 0, data: { status: "empty" } });
   reply = { status: "failed", searches: [], total: 0, nextOffset: null, candidates: [], reason: secret };
   expect((await cli(["search"], query)).code).not.toBe(0);
   reply = check;
   expect((await cli(["verify"], { sourceId: id, ...query })).code).toBe(0);
   expect((await cli(["verify"], { sourceId: id, ...query, channels: ["115"] })).code).not.toBe(0);
+  for (const bad of [{ sourceId: id }, { ...check, media: { ...media, sourceId: randomUUID() } }]) {
+    reply = bad;
+    expect(await cli(["verify"], { sourceId: id, ...query })).toMatchObject({ code: 1, data: { verified: false } });
+  }
 }, 30_000);
 
 it("distinguishes a working subtitle search from a source that cannot return inline text", async () => {
@@ -437,8 +480,14 @@ it("distinguishes a working subtitle search from a source that cannot return inl
   const search = { sourceId: id, status: "found", count: 1, ref: secret, text: secret };
   reply = { ok: true, source: subtitle, check: { sourceId: id, subtitles: { search, fetch: search } } };
   expect((await cli(["install"], input)).code).toBe(0);
-  for (const fetch of [undefined, { sourceId: id, status: "failed", reason: "incompatible_text", count: 0 }]) {
-    reply = { ok: true, source: subtitle, check: { sourceId: id, subtitles: { search, fetch } } };
+  for (const subtitles of [
+    undefined,
+    { search, fetch: undefined },
+    { search, fetch: { sourceId: id, status: "failed", reason: "incompatible_text", count: 0 } },
+    { search: { ...search, sourceId: randomUUID() }, fetch: search },
+    { search, fetch: { ...search, sourceId: randomUUID() } },
+  ]) {
+    reply = { ok: true, source: subtitle, check: { sourceId: id, subtitles } };
     expect((await cli(["install"], input))).toMatchObject({ code: 1, data: { saved: true, verified: false } });
   }
 }, 30_000);
@@ -457,4 +506,239 @@ it("keeps a repair tied to the tested local installation, revision and channel",
   }
   expect(calls).toHaveLength(5);
   for (const c of calls) expect(c).toMatchObject({ path: "POST /api/agent/sources", body: { ...body, operation: "recheck" } });
-});
+}, 20_000);
+
+function discoverCli(
+  args: string[],
+  input?: unknown,
+  env: Record<string, string> = {},
+  extraPrivateValues: string[] = [],
+) {
+  return new Promise<{ code: number; stdout: string; stderr: string; text: string }>((resolve, reject) => {
+    const task = execFile(process.execPath, [discoverScript, ...args], {
+      timeout: 12_000, encoding: "utf8", env: { NODE_ENV: "test", HOME: home, USERPROFILE: home, ...env },
+    }, (error, stdout, stderr) => {
+      try {
+        if (error && typeof error.code !== "number") throw error;
+        const text = stdout + stderr;
+        for (const privateValue of [owner, desktopToken, secret, ticket, origin, "ms_setup_", "service.invalid", ...extraPrivateValues]) {
+          expect(text).not.toContain(privateValue);
+        }
+        resolve({ code: Number(error?.code ?? 0), stdout, stderr, text });
+      } catch (e) { reject(e); }
+    });
+    task.stdin!.end(input === undefined ? "" : JSON.stringify(input));
+  });
+}
+
+it("protects discover.mjs --local-agent with the desktop same-socket challenge, manifest permissions and no fallback", async () => {
+  const versioned = JSON.stringify({ baseUrl: origin, token: desktopToken, version: "2.0-test" });
+  const unversioned = JSON.stringify({ baseUrl: origin, token: desktopToken });
+  await writeFile(manifest, versioned, { mode: 0o600 });
+
+  // 1. Server with no challenge support (e.g. stale port / unrelated local app): must NOT send Bearer.
+  let unauthenticatedCalls = 0;
+  let challengeCalls = 0;
+  const plainServer = createServer((req, res) => {
+    if (req.url?.startsWith("/api/agent/source-setup")) challengeCalls++;
+    if (req.headers.authorization) unauthenticatedCalls++;
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ sources: [] }));
+  });
+  await new Promise<void>(resolve => plainServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const plainAddr = plainServer.address();
+    if (!plainAddr || typeof plainAddr === "string") throw Error("No listener");
+    const plainOrigin = "http://127.0.0.1:" + plainAddr.port;
+    for (const content of [
+      JSON.stringify({ baseUrl: plainOrigin, token: desktopToken, version: "2.0-test" }),
+      JSON.stringify({ baseUrl: plainOrigin, token: desktopToken }),
+    ]) {
+      await writeFile(manifest, content, { mode: 0o600 });
+      const failed = await discoverCli(["--local-agent", "list"], undefined, {}, [plainOrigin]);
+      expect(failed.code).toBe(1);
+      expect(failed.stdout).toBe("");
+      expect(failed.stderr).toContain("desktop_unconfirmed");
+    }
+    expect(challengeCalls).toBe(2);
+    expect(unauthenticatedCalls).toBe(0);
+  } finally {
+    plainServer.closeAllConnections();
+    await new Promise<void>(resolve => plainServer.close(() => resolve()));
+  }
+
+  // 2. Normal desktop with valid same-socket challenge works for both versioned & minimal loopback manifests.
+  reply = { ...inventory, environment: { desktop: true, role: "standalone" } };
+  for (const content of [versioned, unversioned]) {
+    await writeFile(manifest, content, { mode: 0o600 });
+    const ok = await discoverCli(["--local-agent", "list"]);
+    expect(ok.code).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({ environment: { desktop: true }, sources: [source] });
+  }
+  expect(challenges).toHaveLength(2);
+  expect(challenges.every(c => !c.auth)).toBe(true);
+  expect(calls).toHaveLength(2);
+  expect(calls.every(c => c.path === "GET /api/agent/discovery" && c.auth === "Bearer " + desktopToken)).toBe(true);
+
+  // POST operations (search) also challenge on the same socket first.
+  reply = { status: "empty", searches: [], total: 0, nextOffset: null, candidates: [] };
+  const searchOk = await discoverCli(["--local-agent", "search"], query);
+  expect(searchOk.code).toBe(0);
+  expect(challenges).toHaveLength(3);
+  expect(calls[2]).toMatchObject({ path: "POST /api/agent/discovery", auth: "Bearer " + desktopToken });
+
+  // 3. Redirect on challenge, forged/replayed proof, closed socket, rotated/stale token and dead port never send Bearer.
+  status = 302;
+  const redirChallenge = await discoverCli(["--local-agent", "list"]);
+  expect(redirChallenge.code).toBe(1);
+  expect(redirChallenge.stderr).toContain("desktop_unconfirmed");
+  status = 200;
+
+  forgedProof = challenges.at(-1)!.proof;
+  expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+  forgedProof = undefined;
+
+  closeChallenge = true;
+  expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+  closeChallenge = false;
+
+  // Stale discovery file whose token no longer matches the running desktop instance.
+  const staleToken = "c".repeat(64);
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: staleToken, version: "2.0-test" }), { mode: 0o600 });
+  const staleResult = await discoverCli(["--local-agent", "list"], undefined, {}, [staleToken]);
+  expect(staleResult.code).toBe(1);
+  expect(staleResult.stderr).toContain("desktop_unconfirmed");
+
+  // Stale discovery file pointing to a closed/dead loopback port.
+  const dead = createServer();
+  await new Promise<void>(resolve => dead.listen(0, "127.0.0.1", resolve));
+  const deadAddr = dead.address();
+  if (!deadAddr || typeof deadAddr === "string") throw Error("No listener");
+  const deadOrigin = "http://127.0.0.1:" + deadAddr.port;
+  await new Promise<void>(resolve => dead.close(() => resolve()));
+  await writeFile(manifest, JSON.stringify({ baseUrl: deadOrigin, token: desktopToken, version: "2.0-test" }), { mode: 0o600 });
+  const deadResult = await discoverCli(["--local-agent", "list"], undefined, {}, [deadOrigin]);
+  expect(deadResult.code).toBe(1);
+  expect(deadResult.stderr).toContain("desktop_unconfirmed");
+
+  expect(calls).toHaveLength(3);
+
+  // 4. Desktop challenge passing followed by non-desktop environment or redirect on /api/agent/discovery still fails.
+  await writeFile(manifest, versioned, { mode: 0o600 });
+  reply = inventory; // environment.desktop === false
+  const wrongHost = await discoverCli(["--local-agent", "list"]);
+  expect(wrongHost.code).toBe(1);
+  expect(wrongHost.stderr).toContain("wrong_host");
+
+  // Challenge passes (200 proof), then /api/agent/discovery redirects (302): must reject without following redirect.
+  let postChallengeRedirect = false;
+  const redirServer = createServer(async (req, res) => {
+    if (req.method === "GET" && req.url?.startsWith("/api/agent/source-setup?challenge=")) {
+      const challengeReply = await desktopProof(new NextRequest(origin + req.url, { headers: req.headers as Record<string, string> }));
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(await challengeReply.text());
+    }
+    if (req.url === "/api/agent/discovery") {
+      postChallengeRedirect = true;
+      return res.writeHead(302, { Location: "/elsewhere" }).end();
+    }
+    res.writeHead(500).end();
+  });
+  await new Promise<void>(resolve => redirServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const redirAddr = redirServer.address();
+    if (!redirAddr || typeof redirAddr === "string") throw Error("No listener");
+    const redirOrigin = "http://127.0.0.1:" + redirAddr.port;
+    await writeFile(manifest, JSON.stringify({ baseUrl: redirOrigin, token: desktopToken, version: "2.0-test" }), { mode: 0o600 });
+    const postRedir = await discoverCli(["--local-agent", "list"], undefined, {}, [redirOrigin]);
+    expect(postRedir.code).toBe(1);
+    expect(postRedir.stdout).toBe("");
+    expect(postRedir.stderr).toContain("HTTP 302");
+    expect(postChallengeRedirect).toBe(true);
+  } finally {
+    redirServer.closeAllConnections();
+    await new Promise<void>(resolve => redirServer.close(() => resolve()));
+  }
+
+  // Ambient HTTP_PROXY must never receive desktop credentials on --local-agent.
+  let proxyHits = 0;
+  const proxy = createServer((_req, res) => { proxyHits++; res.writeHead(403).end(); });
+  await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  try {
+    const proxyAddr = proxy.address();
+    if (!proxyAddr || typeof proxyAddr === "string") throw Error("No proxy");
+    await writeFile(manifest, versioned, { mode: 0o600 });
+    reply = { ...inventory, environment: { desktop: true, role: "standalone" } };
+    const direct = await discoverCli(["--local-agent", "list"], undefined, {
+      NODE_USE_ENV_PROXY: "1",
+      HTTP_PROXY: "http://127.0.0.1:" + proxyAddr.port,
+      MEDIARY_BASE_URL: "https://service.invalid",
+      MEDIA_TRACK_DISCOVERY_TOKEN: secret,
+    });
+    expect(direct.code).toBe(0);
+    expect(proxyHits).toBe(0);
+  } finally {
+    proxy.closeAllConnections();
+    await new Promise<void>(resolve => proxy.close(() => resolve()));
+  }
+
+  // 5. Desktop manifest tampered to non-loopback LAN or HTTPS is rejected with zero network traffic.
+  for (const tamperedUrl of ["http://192.168.1.10:3000", "http://100.64.1.2:3000", "https://service.invalid"]) {
+    await writeFile(manifest, JSON.stringify({ baseUrl: tamperedUrl, token: desktopToken, version: "2.0-test" }), { mode: 0o600 });
+    const rejected = await discoverCli(["--local-agent", "list"]);
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain("target_not_local");
+  }
+
+  // 6. Unsafe file/dir permissions, symlink and missing file are rejected before any request.
+  await writeFile(manifest, versioned, { mode: 0o600 });
+  if (process.platform !== "win32") {
+    await chmod(manifest, 0o644);
+    expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+    await chmod(manifest, 0o600);
+    await chmod(join(home, ".mediary"), 0o777);
+    expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+    await chmod(join(home, ".mediary"), 0o700);
+    await rm(manifest);
+    await writeFile(join(home, "secret-manifest"), versioned, { mode: 0o600 });
+    await symlink(join(home, "secret-manifest"), manifest);
+    expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+    await rm(manifest);
+  } else {
+    await rm(manifest);
+  }
+  expect((await discoverCli(["--local-agent", "list"])).code).toBe(1);
+  expect(calls).toHaveLength(5);
+}, 30_000);
+
+it("keeps standalone read-only discovery env mode working without touching agent.json or following redirects", async () => {
+  const readToken = "readonly-fixture-token";
+  // Even if a desktop agent.json exists on disk, env mode must stay isolated to MEDIARY_BASE_URL + MEDIA_TRACK_DISCOVERY_TOKEN.
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken, version: "2.0-test" }), { mode: 0o600 });
+  reply = inventory;
+  const ok = await discoverCli(
+    ["list"],
+    undefined,
+    { MEDIARY_BASE_URL: origin, MEDIA_TRACK_DISCOVERY_TOKEN: readToken },
+    [readToken],
+  );
+  expect(ok.code).toBe(0);
+  expect(JSON.parse(ok.stdout)).toMatchObject({ sources: [source] });
+  expect(challenges).toHaveLength(0);
+  expect(calls).toEqual([{ path: "GET /api/agent/discovery", auth: "Bearer " + readToken, body: {} }]);
+
+  status = 302;
+  const redirected = await discoverCli(
+    ["list"],
+    undefined,
+    { MEDIARY_BASE_URL: origin, MEDIA_TRACK_DISCOVERY_TOKEN: readToken },
+    [readToken],
+  );
+  expect(redirected.code).toBe(1);
+  expect(redirected.stdout).toBe("");
+  expect(redirected.stderr).toContain("HTTP 302");
+
+  // Missing env token or invalid non-local HTTP target returns usage exit code 2 without network calls.
+  status = 200;
+  expect((await discoverCli(["list"], undefined, { MEDIARY_BASE_URL: origin })).code).toBe(2);
+  expect((await discoverCli(["list"], undefined, { MEDIARY_BASE_URL: "http://example.invalid", MEDIA_TRACK_DISCOVERY_TOKEN: readToken }, [readToken])).code).toBe(2);
+  expect(calls).toHaveLength(2);
+}, 20_000);

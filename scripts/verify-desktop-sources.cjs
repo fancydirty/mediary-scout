@@ -30,7 +30,7 @@ function service(requests) {
       if (req.url === "/api/search" && JSON.parse(text).kw === test.keyword) {
         requests.searches++;
         return send({ code: 0, data: { total: 1, results: [{
-          title: [test.keyword, fixtureLink, accessKey, passcode].join(" "),
+          title: [test.keyword, fixtureLink, ...(requests.reflect ? [accessKey] : []), passcode].join(" "),
           links: [{ type: "quark", url: fixtureLink, password: passcode }],
         }] } });
       }
@@ -61,7 +61,7 @@ async function run() {
     MEDIA_TRACK_AGENT_ADAPTER: "vercel-ai", MEDIA_TRACK_INPROCESS_WORKER: "0", MEDIA_TRACK_REMOTE_ACCESS: "0",
     NEXT_TELEMETRY_DISABLED: "1",
   };
-  const requests = { searches: 0, rejected: 0 };
+  const requests = { searches: 0, rejected: 0, reflect: false };
   const server = service(requests);
   let sourceId;
   try {
@@ -88,15 +88,19 @@ async function run() {
             assert.ok(!text.includes(secret), "sensitive output");
           }
         }
-        async function cli(operation, body) {
+        async function cli(operation, body, expectedExit = 0) {
           stage = (restart ? "after restart " : "") + operation;
           const before = requests.searches;
           const args = ["skills/mediary-sources/scripts/setup.mjs", operation, "--desktop"];
           if (operation === "search") args.push("--candidates");
           const task = promisify(execFile)(process.execPath, args, { cwd: root, env, windowsHide: true, timeout: 85_000 });
           task.child.stdin.end(body ? JSON.stringify(body) : "");
-          const { stdout, stderr } = await task;
+          const { stdout, stderr, code = 0 } = await task.catch(error => {
+            if (typeof error.code !== "number") throw error;
+            return error;
+          });
           safe(stdout + stderr);
+          assert.equal(code, expectedExit);
           if (operation === "doctor") assert.equal(requests.searches, before);
           else assert.ok(requests.searches > before, "expected an actual query");
           assert.equal(requests.rejected, 0);
@@ -145,7 +149,14 @@ async function run() {
           assert.doesNotMatch(prompt, /--ticket|--admin|\b[a-f0-9]{64}\b/);
           await panel.getByRole("button", { name: "查看指令" }).click();
           assert.ok(await panel.locator("textarea[readonly]").inputValue() === prompt);
-          const result = await cli("install", { kind: "pansou", baseUrl, accessKey, test });
+          const install = { kind: "pansou", baseUrl, accessKey, test };
+          requests.reflect = true;
+          const rejected = await cli("install", install, 1);
+          assert.equal(rejected.saved, false);
+          assert.equal(rejected.check.media.status, "failed");
+          assert.deepEqual((await cli("doctor")).sources, []);
+          requests.reflect = false;
+          const result = await cli("install", install);
           assert.ok(result.saved && result.verified && result.source.enabled);
           assert.equal(result.source.kind, "pansou");
           sourceId = result.source.id;
@@ -165,7 +176,7 @@ async function run() {
         const verified = await cli("verify", { sourceId, ...test });
         assert.equal(verified.verified, true);
         assert.deepEqual(verified.check.media.matched, test.channels);
-        const searched = await cli("search", { sourceIds: [sourceId], ...test });
+        const searched = await cli("search", test);
         assert.equal(searched.status, "found");
         assert.equal(searched.total, 1);
         assert.deepEqual(searched.matched, test.channels);

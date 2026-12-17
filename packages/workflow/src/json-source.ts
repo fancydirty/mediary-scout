@@ -3,6 +3,7 @@ import {
   CONNECTOR_CHANNELS, ConnectorChannelSchema, ConnectorQuerySchema,
   type ConnectorManifest, type ConnectorSearchRequest,
 } from "./connector-protocol.js";
+import { createDiscoveryCredentialGuard } from "./discovery-credentials.js";
 import {
   DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions,
 } from "./discovery-endpoint.js";
@@ -143,5 +144,24 @@ export async function fetchJsonSource(
     ...(method === "POST" ? { body: Object.fromEntries(values) }
       : { searchParams: new URLSearchParams(values.map(([name, value]) => [name, String(value)])) }),
   });
-  return mapJsonSourceReply(definition, raw);
+  const mapped = mapJsonSourceReply(definition, raw);
+  if (!bearerToken || definition.auth === "none" || mapped.status === "fault") return mapped;
+  const guard = createDiscoveryCredentialGuard({ bearerToken });
+  if (!guard.active) return mapped;
+  let tainted = false;
+  const results = mapped.results.filter(entry => {
+    if (!entry || typeof entry !== "object") return true;
+    const hit = entry as Record<string, unknown>;
+    if (
+      guard.matchesAny([hit["title"], hit["password"], hit["postedAt"], hit["infoHash"]]) ||
+      guard.matchesUrl(hit["url"])
+    ) {
+      tainted = true;
+      return false;
+    }
+    return true;
+  });
+  if (!tainted) return mapped;
+  if (!results.some(Boolean)) return { status: "fault", reason: "protocol", results: [] };
+  return { status: "degraded", reason: mapped.status === "degraded" ? mapped.reason : "protocol", results };
 }

@@ -1,11 +1,11 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
-  ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema, discoveryChannelsForStorageBrand, discoveryStatus, isUserVisibleWorkflowKind,
+  CONNECTOR_CHANNELS, ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema, discoveryChannelsForStorageBrand, discoveryStatus, isUserVisibleWorkflowKind,
   type ConnectorChannel, type DiscoveryObservation, type DiscoveryOrigin, type PersistedWorkflowRunSnapshot, type ResourceSearchInput,
 } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
-import { readConnectorBindings, claimProbe, missingSourceKey } from "../connector-registry";
+import { readConnectorBindings, claimProbe, missingSourceKey, type ConnectorHealth } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { discoverySources, mediaProvider, type DiscoverySources } from "../discovery-sources";
 import { verifyDiscoverySource } from "../discovery-verification";
@@ -72,10 +72,48 @@ async function revoked(request: NextRequest) {
   return isSourceSetupBearer(request) && !!await agentApiGuard(request, "discovery");
 }
 
+const HEALTH_STATUSES = new Set<string>(["ok", "degraded", "fault"]);
+const HEALTH_OUTCOMES = new Set<string>(["found", "empty", "partial", "failed"]);
+
+function describeLastMedia(health: ConnectorHealth | undefined, declared: readonly ConnectorChannel[]) {
+  if (!health || !HEALTH_STATUSES.has(health.status)) return undefined;
+  const outcome = health.outcome && HEALTH_OUTCOMES.has(health.outcome) ? health.outcome : undefined;
+  const matched = health.matched?.length
+    ? CONNECTOR_CHANNELS.filter(c => health.matched!.includes(c))
+    : undefined;
+  let channels: Partial<Record<ConnectorChannel, {
+    status: ConnectorHealth["status"];
+    outcome: NonNullable<ConnectorHealth["outcome"]>;
+    matched?: boolean;
+  }>> | undefined;
+  if (health.channels) {
+    for (const channel of CONNECTOR_CHANNELS) {
+      if (!declared.includes(channel)) continue;
+      const entry = health.channels[channel];
+      if (!entry || !HEALTH_STATUSES.has(entry.status) || !HEALTH_OUTCOMES.has(entry.outcome)) continue;
+      channels ??= {};
+      channels[channel] = {
+        status: entry.status,
+        outcome: entry.outcome,
+        ...(typeof entry.matched === "boolean" ? { matched: entry.matched } : {}),
+      };
+    }
+  }
+  if (!outcome && health.status === "ok" && !channels) return undefined;
+  return {
+    status: health.status,
+    ...(outcome ? { outcome } : {}),
+    observedAt: health.observedAt,
+    ...(matched?.length ? { matched } : {}),
+    ...(channels ? { channels } : {}),
+  };
+}
+
 function describeSources(sources: DiscoverySources) {
   return [
     ...sources.connectors.map(binding => {
       const { item, bearerToken } = binding;
+      const lastMedia = describeLastMedia(item.lastHealth, item.manifest.capabilities.media);
       return {
         id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]),
         kind: item.driver ?? (item.definition ? "http-json" : "connector"),
@@ -83,9 +121,7 @@ function describeSources(sources: DiscoverySources) {
         enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
         ...(item.enabled && missingSourceKey(binding) ? { issue: "missing_credential" } : {}),
         ...(item.lastProbe ? { lastProbe: item.lastProbe.status } : {}),
-        ...(item.lastHealth && (item.lastHealth.outcome || item.lastHealth.status !== "ok") ? {
-          lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt, matched: item.lastHealth.matched },
-        } : {}),
+        ...(lastMedia ? { lastMedia } : {}),
       };
     }),
     ...(sources.prowlarr ? [{ id: "prowlarr", kind: "prowlarr", name: "Prowlarr", enabled: true,

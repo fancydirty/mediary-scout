@@ -151,8 +151,13 @@ it("lets only the initiating browser replace a grant, never revives a stale tick
   vi.setSystemTime(Date.now() + 600_000);
   await read(await claim(abandoned), 410);
   const ticket = await begin();
-  await approve(ticket);
-  vi.setSystemTime(Date.now() + 1_799_999);
+  const claimed = await read(await claim(ticket), 200);
+  const approved = await read(await browserCall({ operation: "approve", ticket, code: claimed.code }, cookie), 200);
+  expect(approved).toMatchObject({ status: "approved" });
+  vi.setSystemTime(Date.now() + 600_000);
+  await read(await browserCall({ operation: "approve", ticket, code: claimed.code }, cookie), 409);
+  expect(await read(await claim(ticket, key, "status"), 200)).toEqual({ status: "approved", expiresAt: approved.expiresAt });
+  vi.setSystemTime(Date.now() + 1_199_999);
   expect(await check("sources")).toBeNull();
   vi.setSystemTime(Date.now() + 1);
   expect(await check("sources")).not.toBeNull();

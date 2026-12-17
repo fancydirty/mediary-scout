@@ -54,8 +54,12 @@ function render() {
 function click(tree: ReactNode, name: string) {
   const visit = (node: ReactNode): boolean => {
     if (Array.isArray(node)) return node.some(visit);
-    if (!isValidElement<{ onClick?: () => void; children?: ReactNode }>(node)) return false;
-    if (node.props.onClick && [node.props.children].flat().includes(name)) { node.props.onClick(); return true; }
+    if (!isValidElement<{ onClick?: () => void; disabled?: boolean; children?: ReactNode }>(node)) return false;
+    if (node.props.onClick && [node.props.children].flat().includes(name)) {
+      expect(node.props.disabled, name).not.toBe(true);
+      node.props.onClick();
+      return true;
+    }
     return visit(node.props.children);
   };
   expect(visit(tree), name).toBe(true);
@@ -66,14 +70,15 @@ it("keeps polling the original ticket through batched preview, hide and repeated
     reset();
     vi.useFakeTimers();
     const ticket = "A".repeat(43);
-    let claims = 0;
+    const requests: Array<{ path: string; operation?: string; ticket?: string }> = [];
     let pending = false;
     vi.stubGlobal("window", { location: { origin: "http://192.168.2.3:3000" } });
     vi.stubGlobal("sessionStorage", { getItem: () => null, setItem: vi.fn() });
-    vi.stubGlobal("fetch", async (_path: string, init: RequestInit) => {
-      const data = JSON.parse(String(init.body));
-      if (data.operation === "begin") { claims++; return Response.json({ ticket, status: "waiting" }); }
-      if (data.operation !== "status" || data.ticket !== ticket) throw Error("wrong request");
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      const data = JSON.parse(String(init.body)) as { operation?: string; ticket?: string };
+      requests.push({ ...data, path });
+      if (data.operation === "begin") return Response.json({ ticket, status: "waiting" });
+      if (data.operation !== "status" || data.ticket !== ticket) return new Response(null, { status: 400 });
       return Response.json(pending ? { status: "pending", code: "012345" } : { status: "waiting" });
     });
     const batch = async (name: string) => {
@@ -93,7 +98,11 @@ it("keeps polling the original ticket through batched preview, hide and repeated
     const html = renderToStaticMarkup(render());
     expect(html).toContain("012345");
     expect(html).toContain("号码一致，允许配置");
-    expect(claims).toBe(1);
+    expect(requests.every(r => r.path === "/api/settings/source-setup")).toBe(true);
+    expect(requests.filter(r => r.operation === "begin")).toHaveLength(1);
+    expect(requests.some(r => r.operation === "status" && r.ticket === ticket)).toBe(true);
+    expect(requests.every(r => r.operation === "begin" || (r.operation === "status" && r.ticket === ticket))).toBe(true);
+    expect(copy).toHaveBeenCalledTimes(1 + clicks.filter(toggle => !toggle).length);
     expect(copy.mock.calls.every(([value]) => value.includes(ticket))).toBe(true);
   }), { examples: [[[true]], [[false, true]]], numRuns: 12 });
 });

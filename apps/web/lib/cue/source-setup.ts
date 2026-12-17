@@ -1,5 +1,5 @@
-import { brandDiscoveryChannels, type ConnectedStorage, type WorkflowRepository } from "@media-track/workflow";
-import { missingSourceKey, readConnectorBindings, type StoredConnectorItem } from "../connector-registry";
+import { brandDiscoveryChannels, type ConnectedStorage, type ConnectorChannel, type WorkflowRepository } from "@media-track/workflow";
+import { missingSourceKey, readConnectorBindings, type ConnectorHealth, type StoredConnectorItem } from "../connector-registry";
 import { canManageCinema } from "../sync/access";
 import { hasUsableCredential } from "../sync/drive-policy";
 import { getAccountScopedSettings, getProwlarrConfig } from "../workflow-runtime";
@@ -7,6 +7,37 @@ import type { CueUIMessage } from "./shared";
 
 export type SourceSetup = "connect_drive" | "configure" | "disabled" | "repair" | "ready" | "managed";
 type Source = Pick<StoredConnectorItem, "enabled" | "manifest" | "lastHealth" | "lastProbe"> & { missingCredential?: boolean };
+
+function connectorUsableForChannels(source: Source, channels: readonly ConnectorChannel[]): boolean {
+  const { missingCredential, lastProbe, lastHealth, manifest } = source;
+  if (missingCredential || (lastProbe && lastProbe.status !== "ok")) return false;
+  if (!lastHealth) return true;
+  if (lastHealth.channels) {
+    const supported = manifest.capabilities.media.filter(c => channels.includes(c));
+    let sawProblem = false;
+    for (const c of supported) {
+      const entry = lastHealth.channels[c];
+      if (!entry) continue;
+      if (entry.status === "ok" || (entry.status === "degraded" && entry.outcome === "partial" && entry.matched)) {
+        return true;
+      }
+      sawProblem = true;
+    }
+    return !sawProblem;
+  }
+  if (lastHealth.status === "ok") return true;
+  return lastHealth.status === "degraded" && lastHealth.outcome === "partial" &&
+    Boolean(lastHealth.matched?.some(channel => channels.includes(channel)));
+}
+
+function channelMatchedAfter(health: ConnectorHealth | undefined, channel: ConnectorChannel, time: number): boolean {
+  if (!health) return false;
+  if (health.channels) {
+    const entry = health.channels[channel];
+    return Boolean(entry?.matched && entry.status !== "fault" && Date.parse(entry.observedAt) > time);
+  }
+  return Boolean(health.status !== "fault" && health.matched?.includes(channel) && Date.parse(health.observedAt) > time);
+}
 
 /** A configured path is enough to try a lookup, never evidence of a hit. */
 export function sourceSetupForDrive(provider: string, connectors: readonly Source[], prowlarr: boolean): SourceSetup {
@@ -18,12 +49,7 @@ export function sourceSetupForDrive(provider: string, connectors: readonly Sourc
   if (!matching.length) return "configure";
   const enabled = matching.filter(item => item.enabled);
   if (!enabled.length) return "disabled";
-  return enabled.some(({ missingCredential, lastProbe, lastHealth }) => {
-    if (missingCredential || (lastProbe && lastProbe.status !== "ok")) return false;
-    if (!lastHealth || lastHealth.status === "ok") return true;
-    return lastHealth.status === "degraded" && lastHealth.outcome === "partial" &&
-      lastHealth.matched?.some(channel => channels.includes(channel));
-  }) ? "ready" : "repair";
+  return enabled.some(source => connectorUsableForChannels(source, channels)) ? "ready" : "repair";
 }
 
 export function sourceSetupForDrives(providers: readonly string[], connectors: readonly Source[], prowlarr: boolean): SourceSetup {
@@ -48,8 +74,9 @@ export async function inspectCueSources(repo: WorkflowRepository, accountId: str
   return {
     sourceSetup: sourceSetupForDrives(providers, sources, prowlarr),
     matchedAfter: (time: number) => sources.some(item => item.enabled && !item.missingCredential &&
-      item.lastHealth?.matched?.some(channel => providers.some(provider => brandDiscoveryChannels(provider).includes(channel))) &&
-      Date.parse(item.lastHealth.observedAt) > time),
+      (!item.lastProbe || item.lastProbe.status === "ok") &&
+      providers.some(provider => brandDiscoveryChannels(provider).some(channel =>
+        channelMatchedAfter(item.lastHealth, channel, time)))),
     forDrive: (drive: ConnectedStorage): SourceSetup => usableCueDrive(drive)
       ? sourceSetupForDrive(drive.provider, sources, prowlarr) : "connect_drive",
   };

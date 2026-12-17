@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import {
-  advanceHlcLocal, CUE_QUERY_TTL, cueAnswerKey, cueQueryKey, isHlc, parseCueQuery, readCueAnswer,
+  advanceHlcLocal, CUE_QUERY_TTL, cueAnswerKey, cueQueryKey, isCueDriveKey, isHlc, parseCueQuery, readCueAnswer,
   type CueLookup, type CueLookupResult, type CueQuery, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import type { SyncStatusSnapshot } from "../sync-types";
 import { cinemaRole, type CinemaMembership } from "./access";
+import { portableDriveKey } from "./drive-policy";
 import { getSyncStatusSnapshot, runMediarySyncNow, withMediarySyncAccountLock } from "./index";
 import { commitRuntimeRecord } from "./repository-adapter";
 
@@ -14,6 +15,7 @@ interface Input {
   accountId: string;
   repo: WorkflowRepository;
   target: Target;
+  storageId?: string | null | undefined;
   signal?: AbortSignal | undefined;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -97,6 +99,13 @@ async function stage(input: Input, status: SyncStatusSnapshot, query: CueQuery, 
   });
 }
 
+async function resolveDriveKey({ repo, accountId, storageId }: Input): Promise<string | null | undefined> {
+  if (!storageId) return undefined;
+  const drive = (await repo.listConnectedStorages(accountId)).find(d => d.id === storageId);
+  const key = drive ? portableDriveKey(drive.provider, drive.providerUid) : undefined;
+  return key && isCueDriveKey(key) ? key : null;
+}
+
 async function reply(input: Input, request: CueQuery, expected: Session): Promise<Outcome | null> {
   const { config } = await membership(input);
   if (!config?.enabled || config.vaultId !== expected.vaultId || config.deviceId !== expected.deviceId ||
@@ -107,7 +116,12 @@ async function reply(input: Input, request: CueQuery, expected: Session): Promis
   const envelope = JSON.parse(row.envelopeJson) as SyncEnvelope<{ value: string }>;
   if (envelope.deleted || envelope.deviceId !== request.hostId) return null;
   const answer = readCueAnswer(envelope.payload?.value, request);
-  if (!answer) return null;
+  if (!answer) {
+    if (request.driveKey !== undefined && readCueAnswer(envelope.payload?.value, { ...request, driveKey: undefined })) {
+      return fail("影院主机暂不支持按指定网盘核实片源，请升级主机后再试。", "unavailable");
+    }
+    return null;
+  }
   if ("error" in answer) return fail("影院主机无法核实这一集的状态。", answer.error);
   return { kind: "result", result: answer };
 }
@@ -128,10 +142,15 @@ async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
   for (let attempt = 0; attempt < 2; attempt++) {
     if (!status.enabled) return changed();
     if (status.cinemaRole === "host") return { kind: "local_host" };
+    const driveKey = await resolveDriveKey(input);
+    if (driveKey === null) return fail("找不到当前所选网盘，暂时无法核实片源。", "unavailable");
     const hostId = hostOf(status)?.deviceId;
     if (!hostId) return fail("影院主机当前不在线，等它上线后再查。", "offline");
     const sentAt = Date.now();
-    const query = parseCueQuery(JSON.stringify({ tmdbId, mediaType, seasonNumber, episodeNumber, hostId, sentAt, requestId: randomUUID() }), hostId, sentAt);
+    const query = parseCueQuery(JSON.stringify({
+      tmdbId, mediaType, seasonNumber, episodeNumber, hostId, sentAt, requestId: randomUUID(),
+      ...(driveKey !== undefined ? { driveKey } : {}),
+    }), hostId, sentAt);
     if (!query) return fail("没有核实到对应的集数。", "unknown_episode");
     const session = await stage(input, status, query, signal);
     if (!session) return changed();

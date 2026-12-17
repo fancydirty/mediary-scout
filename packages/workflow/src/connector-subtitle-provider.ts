@@ -11,6 +11,7 @@ import {
 import {
   connectorFailure, discoveryObservation, queryExclusion, replyHealth, type DiscoveryObservation,
 } from "./discovery-evidence.js";
+import { createDiscoveryCredentialGuard, type DiscoveryCredentialGuard } from "./discovery-credentials.js";
 import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
 import type { AssrtCandidate, AssrtProviderPort, AssrtSubtitleFile, SubtitleCandidateRef } from "./subtitle-provider.js";
 
@@ -84,8 +85,11 @@ function sanitizeSubtitleLabel(value: string, maxLength: number): string {
 
 export class ConnectorSubtitleProvider implements AssrtProviderPort {
   private readonly refs = new Map<number, string>();
+  private readonly credentialGuard: DiscoveryCredentialGuard;
 
-  constructor(private readonly options: ConnectorSubtitleProviderOptions) {}
+  constructor(private readonly options: ConnectorSubtitleProviderOptions) {
+    this.credentialGuard = createDiscoveryCredentialGuard({ bearerToken: options.bearerToken });
+  }
 
   supportsCurrentType() {
     const { query, mediaContext } = this.options;
@@ -113,10 +117,23 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
       const received = (raw as { results: unknown[] }).results.length;
       const candidates: AssrtCandidate[] = [];
       const seen = new Set<number>();
+      let accepted = 0;
+      let tainted = false;
       for (const { ref, title, lang, releaseSite, voteScore } of reply.data.results) {
+        const cleanTitle = sanitizeSubtitleLabel(title, 240);
+        const cleanLang = sanitizeSubtitleLabel(lang, 64);
+        const cleanReleaseSite = releaseSite !== undefined ? sanitizeSubtitleLabel(releaseSite, 80) : undefined;
+        if (this.credentialGuard.active && this.credentialGuard.matchesAny([
+          ref, title, lang, releaseSite, cleanTitle, cleanLang, cleanReleaseSite,
+        ])) {
+          tainted = true;
+          continue;
+        }
         const id = this.idForRef(ref);
         const cached = this.refs.get(id);
-        if (seen.has(id) || (cached !== undefined && cached !== ref)) continue;
+        if (cached !== undefined && cached !== ref) continue;
+        accepted++;
+        if (seen.has(id)) continue;
         const scope = this.scope();
         const secret = this.options.ticketSecret;
         const externalId = scope && secret?.length
@@ -129,12 +146,14 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
         }
         this.refs.set(id, ref);
         seen.add(id);
-        candidates.push({ id, title: sanitizeSubtitleLabel(title, 240), lang: sanitizeSubtitleLabel(lang, 64),
+        candidates.push({
+          id, title: cleanTitle, lang: cleanLang,
           source: "connector", ...(externalId ? { externalId } : {}),
-          ...(releaseSite !== undefined ? { releaseSite: sanitizeSubtitleLabel(releaseSite, 80) } : {}),
-          ...(voteScore !== undefined ? { voteScore } : {}) });
+          ...(cleanReleaseSite !== undefined ? { releaseSite: cleanReleaseSite } : {}),
+          ...(voteScore !== undefined ? { voteScore } : {}),
+        });
       }
-      const health = replyHealth(sourceId, reply.data, received, reply.data.results.length, 30);
+      const health = replyHealth(sourceId, reply.data, received, accepted, 30, tainted);
       await this.record("search", discoveryObservation({ sourceId }, health, candidates.length, { received }), onIncomplete);
       return candidates;
     } catch (error) {
@@ -170,17 +189,30 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
     const secret = this.options.ticketSecret;
     if (!input.externalId || !scope || !secret) return undefined;
     const ticket = verifyConnectorSubtitleTicket(input.externalId, secret, scope, this.options.now?.());
-    return ticket && this.idForRef(ticket.ref) === input.id ? ticket.ref : undefined;
+    if (!ticket || this.idForRef(ticket.ref) !== input.id) return undefined;
+    if (this.credentialGuard.active && this.credentialGuard.matchesValue(ticket.ref)) return undefined;
+    return ticket.ref;
   }
 
   private async fetchRef(ref: string | undefined): Promise<AssrtSubtitleFile[]> {
     if (ref === undefined) return [];
     const sourceId = this.options.connectorId;
+    if (this.credentialGuard.active && this.credentialGuard.matchesValue(ref)) {
+      await this.record("fetch", { sourceId, status: "failed", count: 0, reason: "protocol" });
+      return [];
+    }
     try {
       const body = ConnectorSubtitleFetchRequestSchema.parse({ ref });
       const file = ConnectorSubtitleFileSchema.safeParse(await this.post("fetch", body));
       if (!file.success) {
         await this.record("fetch", { sourceId, status: "failed", count: 0, reason: "incompatible_text" });
+        return [];
+      }
+      if (this.credentialGuard.active && (
+        this.credentialGuard.matchesValue(file.data.filename) ||
+        this.credentialGuard.matchesValue(file.data.text)
+      )) {
+        await this.record("fetch", { sourceId, status: "failed", count: 0, reason: "protocol" });
         return [];
       }
       await this.record("fetch", { sourceId, status: "found", count: 1 });

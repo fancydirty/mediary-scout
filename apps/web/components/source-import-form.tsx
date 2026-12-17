@@ -10,6 +10,18 @@ import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 import { TestQueryFields, channelNames, testQuery } from "./connector-check";
 
+export function sourceImportSavedMessage(
+  saved: Pick<StoredConnectorItem, "manifest" | "enabled" | "lastHealth">,
+  isUpdate: boolean,
+) {
+  const outcome = saved.lastHealth?.outcome === "empty"
+    ? "查询成功，未命中"
+    : saved.lastHealth?.outcome === "partial" || saved.lastHealth?.status === "degraded"
+      ? "已查到部分候选（查询不完整）"
+      : "已查到候选";
+  return `${saved.manifest.name} ${isUpdate ? "已更新" : "已添加"} · ${outcome}${saved.enabled ? "" : " · 仍为停用状态"}`;
+}
+
 export function downloadSource(definition: JsonSourceDefinition) {
   const blob = new Blob([JSON.stringify(definition)], { type: "application/json" });
   const link = document.createElement("a");
@@ -74,9 +86,7 @@ export function SourceImportForm({ item, rotateKey, onSaved, onCancel }: Props) 
       }), setError);
       if (!result.ok) return;
       if (!result.value.ok) { setError(result.value.message); return; }
-      const saved = result.value.item;
-      const outcome = saved.lastHealth?.outcome === "empty" ? "查询成功，未命中" : "已查到候选";
-      onSaved(`${saved.manifest.name} ${item ? "已更新" : "已添加"} · ${outcome}${saved.enabled ? "" : " · 仍为停用状态"}`);
+      onSaved(sourceImportSavedMessage(result.value.item, Boolean(item)));
     });
   }
 

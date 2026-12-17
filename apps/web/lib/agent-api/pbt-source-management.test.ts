@@ -23,6 +23,7 @@ const test = { keyword: "独立片目", channels: ["quark"] };
 const enabled = { media: ["quark", "115"], subtitles: "none" };
 let mode: "good" | "empty" | "subtitle" | "mismatch" | "fault" | "partial" | "stale" | "lost";
 let requests: string[];
+let listQueries: Array<string | null>;
 let onSearch: (() => Promise<void>) | undefined;
 let baseUrl: string;
 let repo: InMemoryWorkflowRepository;
@@ -30,7 +31,8 @@ const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const part of req) chunks.push(part);
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
-  const path = req.url!.split("?")[0]!;
+  const parsedUrl = new URL(req.url!, "http://localhost");
+  const path = parsedUrl.pathname;
   requests.push(path);
   if (req.headers.authorization !== "Bearer " + accessKey) { res.writeHead(401).end(); return; }
   const json = (data: unknown) => res.end(JSON.stringify(data));
@@ -45,7 +47,12 @@ const server = createServer(async (req, res) => {
   }
   await onSearch?.();
   const hit = { kind: "share", title: "片目", url: "https://pan.quark.cn/s/Test", password: "hide-me", brand: "quark" };
-  if (path === "/v1/list") return json({ ok: true, rows: mode === "empty" ? [] : [hit] });
+  if (path === "/v1/list") {
+    const q = parsedUrl.searchParams.get("q");
+    listQueries.push(q);
+    if (q !== test.keyword) { res.writeHead(400).end(); return; }
+    return json({ ok: true, rows: mode === "empty" ? [] : [hit] });
+  }
   if (mode === "fault") return json({ status: "fault", reason: "upstream", results: [] });
   if (mode === "mismatch") return json({ status: "ok", results: [{ ...hit, url: "https://115.com/s/else", brand: "115" }] });
   if (mode === "partial") return json({ status: "degraded", reason: "timeout", results: [hit] });
@@ -63,8 +70,8 @@ const save = (extra: object = {}) => ({ operation: "install", kind: "connector",
 beforeEach(async () => {
   vi.stubEnv("MEDIA_TRACK_AGENT_TOKEN", admin);
   vi.stubEnv("MEDIA_TRACK_DISCOVERY_TOKEN", reader);
-  for (const k of ["MEDIA_TRACK_DEMO_MODE", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) vi.stubEnv(k, undefined);
-  mode = "good"; requests = []; onSearch = undefined;
+  for (const k of ["MEDIA_TRACK_DEMO_MODE", "MEDIA_TRACK_DESKTOP", "MEDIA_TRACK_PLATFORM_KIND", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) vi.stubEnv(k, undefined);
+  mode = "good"; requests = []; listQueries = []; onSearch = undefined;
   repo = state.repo = new InMemoryWorkflowRepository();
   if (!await repo.getAccountById(owner)) await repo.createAccount({ id: owner, username: "owner", passwordHash: "none", groupId: null, isOwner: true, createdAt: new Date().toISOString() });
   await repo.upsertConnectedStorage({ id: "d", provider: "quark", providerUid: "demo", payload: { cookie: "fixture-cookie" }, accountId: owner, createdAt: new Date().toISOString() });
@@ -120,6 +127,7 @@ it("checks a real query, keeps new registrations separate from updates and honor
 });
 
 it("only an authorized recheck can clear an old probe failure, without replacing the binding or its key", async () => {
+  const reserveWorkflowRun = vi.spyOn(repo, "reserveWorkflowRun");
   const { source: { id } } = await (await POST(request(save()))).json();
   await recordConnectorSearchHealth(repo, owner, id, 1, "fault", "timeout", "lastProbe");
   const before = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
@@ -137,6 +145,9 @@ it("only an authorized recheck can clear an old probe failure, without replacing
   expect(await readConnectorBindings(repo, owner)).toMatchObject([{ bearerToken: accessKey, item: {
     id, rev: 1, baseUrl, lastProbe: { status: "ok" }, lastHealth: { outcome: "found", matched: ["quark"] },
   } }]);
+  const found = await query(request({ operation: "search", ...test }, reader));
+  expect(await found.json()).toMatchObject({ status: "found", total: 1 });
+  expect(reserveWorkflowRun).not.toHaveBeenCalled();
   expect(await repo.listActiveWorkflowRuns(owner)).toEqual([]);
 });
 
@@ -154,6 +165,10 @@ it("keeps the result of the real query across successive failures, partial respo
     expect(await listConnectorsForUi(repo, owner)).toMatchObject([{
       id, rev: 1, enabled: true, lastProbe: { status: "ok" }, lastHealth: { status, outcome },
     }]);
+    if (next === "partial") {
+      const searched = await query(request({ operation: "search", ...test }, reader));
+      expect(await searched.json()).toMatchObject({ status: "partial", total: 1, candidates: [{ channel: "quark" }] });
+    }
   }), { examples: [["fault"], ["partial"], ["empty"], ["good"]], numRuns: 12 });
 });
 
@@ -187,13 +202,19 @@ it("cannot overwrite an installed source with incomplete, misrouted, unverified 
   const update = { replace: { id: source.id, rev: 1 } };
   await fc.assert(fc.asyncProperty(fc.constantFrom("empty", "mismatch", "fault", "partial", "bad-key", "wrong-id", "wrong-url", "old-rev"), async failure => {
     resetConnectorProbeRateLimitForTests();
+    requests.length = 0;
     mode = failure === "bad-key" || failure === "wrong-id" || failure === "old-rev" || failure === "wrong-url" ? "good" : failure;
     const extra = failure === "bad-key" ? { accessKey: "superseded" } :
       failure === "wrong-id" ? { replace: { id: crypto.randomUUID(), rev: 1 } } :
       failure === "wrong-url" ? { baseUrl: baseUrl + "/other" } :
       failure === "old-rev" ? { replace: { id: source.id, rev: 42 } } : {};
     const response = await POST(request(save({ ...update, ...extra })));
-    expect(response.ok, failure).toBe(false);
+    if (failure === "wrong-id" || failure === "wrong-url" || failure === "old-rev") {
+      expect(response.status, failure).toBe(409);
+      expect(requests, failure).toEqual([]);
+    } else {
+      expect(response.ok, failure).toBe(false);
+    }
     expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toBe(stateBefore);
     expect((await readConnectorBindings(repo, owner))[0]?.bearerToken).toBe(accessKey);
   }), { numRuns: 18, examples: [["empty"], ["mismatch"], ["fault"], ["partial"], ["bad-key"], ["wrong-id"], ["wrong-url"], ["old-rev"]] });
@@ -223,8 +244,12 @@ it("installs a JSON definition through the same registry only after live channel
     response: { results: "rows", success: { path: "ok", equals: true }, fields: { title: "title", url: "url" } } };
   const input = { kind: "http-json", definition };
   expect((await POST(request(save({ ...input, test: { ...test, channels: ["115"] } })))).ok).toBe(false);
+  requests.length = 0;
+  listQueries.length = 0;
   const data = await (await POST(request(save(input)))).json();
   expect(data).toMatchObject({ ok: true, source: { revision: 1, kind: "http-json" }, check: { media: { status: "found", matched: ["quark"] } } });
+  expect(requests).toEqual(["/v1/list"]);
+  expect(listQueries).toEqual([test.keyword]);
   expect(JSON.stringify(data)).not.toMatch(/127\.0|fixture-source-token/);
   mode = "lost";
   expect((await POST(request(save({ ...input, replace: { id: data.source.id, rev: 1 } })))).ok).toBe(false);
