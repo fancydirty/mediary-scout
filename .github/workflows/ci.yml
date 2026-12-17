@@ -69,3 +69,46 @@ jobs:
       # MEDIA_TRACK_CI_REQUIRE_POSTGRES=1 makes the contract hard-fail if it cannot
       # reach/provision Postgres (vitest alone exits 0 on pure describe.skip).
       - run: npx vitest run packages/workflow/tests/repository-contract-postgres.test.ts packages/workflow/src/postgres-schema-init.test.ts
+
+  windows-desktop-sources:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/mediary-2' && github.repository == 'fancydirty/mediary-scout' && github.event.repository.private == false
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      MEDIA_TRACK_POSTGRES_URL: ""
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:web
+      - run: npm run build --workspace @media-track/desktop
+      - name: Prepare the standalone server for Electron 33 (ABI 130)
+        shell: pwsh
+        run: |
+          $bundle = "apps/web/.next/standalone"
+          $bsq = (Get-Content "$bundle/node_modules/better-sqlite3/package.json" -Raw | ConvertFrom-Json).version
+          $electron = (Get-Content "node_modules/electron/package.json" -Raw | ConvertFrom-Json).version
+          if ($bsq -ne "12.11.1" -or $electron -ne "33.4.11") { throw "Update the Electron SQLite prebuild and checksum." }
+          $archive = Join-Path $env:RUNNER_TEMP "sqlite-electron.tar.gz"
+          Invoke-WebRequest "https://github.com/WiseLibs/better-sqlite3/releases/download/v$bsq/better-sqlite3-v$bsq-electron-v130-win32-x64.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "ef294bd3bc46ed90ecc544de43a833d7e0eef78b1cfba2369bbdc5670c1fa78a") { throw "SQLite digest mismatch" }
+          tar.exe -xzf $archive -C $env:RUNNER_TEMP build/Release/better_sqlite3.node
+          if ($LASTEXITCODE -ne 0) { throw "SQLite extraction failed" }
+          # Turbopack's additional hashed paths on Windows may be junctions to root node_modules.
+          $native = "build/Release/better_sqlite3.node"
+          $targets = @(Get-Item "node_modules/better-sqlite3/$native")
+          $targets += @(Get-ChildItem -Path $bundle -Recurse -File -Filter "better_sqlite3.node")
+          $targets += @(Get-Item "$bundle/apps/web/.next/node_modules/better-sqlite3-*/$native" -ErrorAction SilentlyContinue)
+          foreach ($target in $targets) { Copy-Item "$env:RUNNER_TEMP/$native" $target.FullName -Force }
+          Copy-Item "apps/web/.next/static" "$bundle/apps/web/.next" -Recurse -Force
+          Copy-Item "apps/web/public" "$bundle/apps/web" -Recurse -Force
+      - name: Test first use, source installation and restart on Windows
+        run: node scripts/verify-desktop-sources.cjs
