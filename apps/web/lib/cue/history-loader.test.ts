@@ -24,6 +24,31 @@ vi.mock("../workflow-runtime", async () => {
 
 import { loadCueHistoryData, resolveCueModelLabel } from "./history-loader";
 import { executeCueSegmentRollover } from "./slash-commands";
+import { CONNECTOR_REGISTRY_KEY } from "../connector-registry";
+
+it("retires an old setup link after a matching check, without rewriting the movie receipt or its stored history", async () => {
+  repo = new InMemoryWorkflowRepository();
+  const createdAt = "2026-12-17T12:00:00Z";
+  const output = { status: "unavailable", sourceSetup: "repair", checkedAt: Date.parse(createdAt), mediaType: "movie", title: "影展" };
+  const partsJson = JSON.stringify([{ type: "tool-checkMovieResources", state: "output-available", output }]);
+  await repo.appendMuseMessage({ id: "probe", accountId: ACCOUNT_ID, role: "assistant", partsJson, channel: "web", createdAt });
+  await repo.upsertConnectedStorage({ id: "q", accountId: ACCOUNT_ID, provider: "quark", providerUid: "fixture", payload: { cookie: "fake" }, createdAt });
+  const history = async () => (await loadCueHistoryData({ daily: true, storageId: "q" })).messages[0]?.parts[0];
+  const save = async (channel: string, observedAt: string) => repo.setAccountSetting(ACCOUNT_ID, CONNECTOR_REGISTRY_KEY, JSON.stringify({
+    v: 1, rev: 1, items: [{ id: "098182b3-d45e-4d9e-8540-047754b4cfc0", rev: 1, baseUrl: "https://private.invalid",
+      origin: "https://private.invalid", networkClass: "public", enabled: true, hasToken: false, createdAt, updatedAt: createdAt,
+      lastHealth: { status: "ok", outcome: "found", matched: [channel], observedAt },
+      manifest: { protocol: "mediary-connector", protocolVersion: 1, name: "Local", version: "1.0.0",
+        capabilities: { media: ["quark", "magnet"], subtitles: "none" } } }],
+  }));
+  await save("quark", "2026-12-17T11:00:00Z");
+  expect(await history()).toEqual({ type: "tool-checkMovieResources", state: "output-available", output });
+  await save("magnet", "2026-12-17T12:05:00Z");
+  expect(await history()).toEqual({ type: "tool-checkMovieResources", state: "output-available", output });
+  await save("quark", "2026-12-17T12:06:00Z");
+  expect(await history()).toMatchObject({ output: { ...output, setupResolved: true } });
+  expect((await repo.listMuseMessages(ACCOUNT_ID, { limit: 1 }))[0]?.partsJson).toBe(partsJson);
+});
 
 it("labels the selected free Kilo model with its actual ID", async () => {
   const modelId = "nvidia/nemotron-3.5-lightning:free";

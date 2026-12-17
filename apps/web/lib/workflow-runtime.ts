@@ -4161,10 +4161,10 @@ export async function checkQueueDiscovery(
   pinnedStorageId?: string | null,
 ): Promise<{ status: "unsupported"; message: string; code?: DiscoveryEligibilityFailureCode } | null> {
   if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  if (workspace.frozen) return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
+  if (workspace.frozen) return { status: "unsupported", code: "drive_unavailable", message: frozenDriveMessage(workspace.provider, "获取") };
   if (isFakeWorkflowAdapter()) return null;
   if (!workspace.id && (pinnedStorageId || !hasUsableLegacyEnv115(accountId, await repo.listConnectedStorages(accountId), process.env))) {
-    return { status: "unsupported", message: NO_CONNECTED_DRIVE_MESSAGE };
+    return { status: "unsupported", code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
   }
   const eligibility = await resolveDiscoveryEligibility(repo, accountId, {
     expectedStorageId: workspace.id,

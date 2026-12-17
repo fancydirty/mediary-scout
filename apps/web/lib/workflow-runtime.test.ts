@@ -1937,7 +1937,7 @@ describe("queueing on a drive whose login died names that drive's brand", () => 
   });
 
   it("asks to re-scan the same 123网盘, not a 115", async () => {
-    const refusal = { status: "unsupported", message: "该网盘已掉线，请重新扫码绑定同一个123网盘后再获取。" };
+    const refusal = { status: "unsupported", code: "drive_unavailable", message: "该网盘已掉线，请重新扫码绑定同一个123网盘后再获取。" };
     expect(await rt.queueCandidateSeries("tmdb_tv_1_s1", "cs_pan123_1")).toEqual(refusal);
     expect(await rt.queueCandidateTracking("tmdb_tv_1_s1", "cs_pan123_1")).toEqual(refusal);
   });

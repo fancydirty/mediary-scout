@@ -470,8 +470,7 @@ async function performMuseAction(
       const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
       const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
       if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message,
-        ...await setupForRefusal(repo, accountId, targetStorageId,
-          blocked.code ?? (!workspace.unknown && (workspace.frozen || !workspace.id) ? "drive_unavailable" : undefined)) };
+        ...await setupForRefusal(repo, accountId, targetStorageId, blocked.code) };
     }
   }
   if (signal?.aborted) return leaseLostResult();

@@ -1651,7 +1651,8 @@ export function CueMessageBubble({
 
       if (p.state === "output-available" && ["inspectDrivesAndQueue", "checkEpisodeResources", "checkMovieResources",
         "acquireMovie", "acquireSeries", "replaceSource"].includes(name)) {
-        setup = (p.output as { sourceSetup?: SourceSetup } | undefined)?.sourceSetup;
+        const result = p.output as { sourceSetup?: SourceSetup; setupResolved?: boolean } | undefined;
+        setup = result?.setupResolved ? undefined : result?.sourceSetup;
       }
       if (name === "checkMovieResources" && p.state === "output-available") {
         const result = p.output as (SourceReceipt & { title?: string; mediaType?: string }) | undefined;

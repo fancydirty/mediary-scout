@@ -299,6 +299,7 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(render({ status: "found", count: 2 })).toContain("未入库 · 找到 2 个候选");
     expect(render({ status: "found", count: 1, partial: true })).toContain("找到 1 个候选 · 查询不完整");
     expect(render({ status: "unavailable", sourceSetup: "repair" })).toContain("check=sources#sources");
+    expect(render({ status: "unavailable", sourceSetup: "repair", setupResolved: true })).not.toContain("检查片源");
     expect(render({ sourceSetup: "disabled" })).toContain("查看已停用的片源");
     expect(render({ sourceSetup: "disabled" })).toContain("#source-list");
   });

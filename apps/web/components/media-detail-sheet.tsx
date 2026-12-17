@@ -142,7 +142,7 @@ export function MediaDetailSheet({
   const playbackEnabled = desktop || Boolean(payload?.virtualEmbyEnabled);
   const pendingNative = useRef<{ item: string; auto: boolean } | null>(null);
   const [openingNative, setOpeningNative] = useState(false);
-  const [setup, setSetup] = useState<SourceSetup>();
+  const [setup, setSetup] = useState<{ state: SourceSetup; message: string }>();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [isIndexingPlayback, setIsIndexingPlayback] = useState(false);
@@ -671,7 +671,7 @@ export function MediaDetailSheet({
     refreshActivity(accepted && view ? activityKey(view.kind, view.tmdbId) : undefined);
     if (session !== openSessionSeqRef.current) return;
     const next = status === "unsupported" && payload?.canConfigureSources ? acquisitionSetup(result.code) : undefined;
-    setSetup(next);
+    setSetup(next ? { state: next, message: result.message } : undefined);
     if (!next) showToast(result.message);
     if (status === "reserved") {
       reloadMediaSheet();
@@ -1204,9 +1204,9 @@ export function MediaDetailSheet({
             <div className="m2-title-body">
               {setup && (
                 <div role="status" className="mb-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">
-                  <span>{setup === "connect_drive" ? "先连接可用的网盘。" : setup === "disabled" ? "片源已停用。" :
+                  <span>{setup.state === "connect_drive" ? setup.message : setup.state === "disabled" ? "片源已停用。" :
                     "还没有适合这个网盘的搜索服务。配置后，Cue 就能帮你找片。"}</span>
-                  <SourceSetupLink state={setup} storageId={storageId} />
+                  <SourceSetupLink state={setup.state} storageId={storageId} />
                 </div>
               )}
               {cinemaMetaSummary?.watchProgress && (

@@ -3,6 +3,7 @@ import { missingSourceKey, readConnectorBindings, type StoredConnectorItem } fro
 import { canManageCinema } from "../sync/access";
 import { hasUsableCredential } from "../sync/drive-policy";
 import { getAccountScopedSettings, getProwlarrConfig } from "../workflow-runtime";
+import type { CueUIMessage } from "./shared";
 
 export type SourceSetup = "connect_drive" | "configure" | "disabled" | "repair" | "ready" | "managed";
 type Source = Pick<StoredConnectorItem, "enabled" | "manifest" | "lastHealth" | "lastProbe"> & { missingCredential?: boolean };
@@ -46,9 +47,28 @@ export async function inspectCueSources(repo: WorkflowRepository, accountId: str
   const prowlarr = !!(config.baseURL && config.apiKey);
   return {
     sourceSetup: sourceSetupForDrives(providers, sources, prowlarr),
+    matchedAfter: (time: number) => sources.some(item => item.enabled && !item.missingCredential &&
+      item.lastHealth?.matched?.some(channel => providers.some(provider => brandDiscoveryChannels(provider).includes(channel))) &&
+      Date.parse(item.lastHealth.observedAt) > time),
     forDrive: (drive: ConnectedStorage): SourceSetup => usableCueDrive(drive)
       ? sourceSetupForDrive(drive.provider, sources, prowlarr) : "connect_drive",
   };
+}
+
+/** Only update the action on the latest displayed reply. The original
+ * conversation and the facts observed at the time of the lookup stay intact. */
+export async function refreshCueSetupLink(repo: WorkflowRepository, accountId: string, drives: readonly ConnectedStorage[],
+  latest: CueUIMessage | undefined) {
+  if (latest?.role !== "assistant") return;
+  const output = latest.parts.flatMap(part => {
+    const { state, output } = (part ?? {}) as { state?: string; output?: Record<string, unknown> };
+    return state === "output-available" && output?.sourceSetup ? [output] : [];
+  }).at(-1);
+  if (!output || !["connect_drive", "configure", "disabled", "repair"].includes(String(output.sourceSetup))) return;
+  const current = await inspectCueSources(repo, accountId, drives);
+  if (current.sourceSetup !== "ready") return;
+  const time = typeof output.checkedAt === "number" ? output.checkedAt : Date.parse(latest.metadata?.createdAt ?? "");
+  if (output.sourceSetup !== "repair" || current.matchedAfter?.(time)) output.setupResolved = true;
 }
 
 /** A follow-up hint must not obscure a real lookup or rejection if the

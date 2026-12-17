@@ -117,7 +117,10 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     await expect(rt.resolveDiscoveryEligibility(repo, "acct_other", { env })).resolves.toMatchObject({ eligible: false, code: "drive_unavailable" });
     await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env, targetStorageProvider: "pan115" })).resolves.toMatchObject({ eligible: false, code: "drive_unavailable" });
     await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
-    await expect(rt.queueCandidateTracking("tmdb_movie_1", undefined, accountId)).resolves.toEqual({ status: "unsupported", message: expect.stringContaining("尚未连接可用网盘") });
+    const refusal = { status: "unsupported", code: "drive_unavailable", message: expect.stringContaining("尚未连接可用网盘") };
+    await expect(rt.queueCandidateTracking("tmdb_movie_1", undefined, accountId)).resolves.toEqual(refusal);
+    await expect(rt.queueCandidateSeries("tmdb_tv_1_s1", undefined, accountId)).resolves.toEqual(refusal);
+    expect(await repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null })).toEqual([]);
   });
 
   it("hides both legacy hints on dismissal without deleting the settings", async () => {

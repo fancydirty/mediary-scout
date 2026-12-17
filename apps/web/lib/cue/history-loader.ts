@@ -12,6 +12,7 @@ import {
 } from "@media-track/workflow";
 import { refreshCueHistoryChoices } from "./pick-availability";
 import { refreshCueReceipts } from "./preferences";
+import { refreshCueSetupLink } from "./source-setup";
 import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
 import {
@@ -291,6 +292,10 @@ export async function loadCueHistoryData(options?: {
     authed && !demo && !options?.hideSourceControls
       ? (await import("../sync/access")).canManageCinema(accountId, repo).catch(() => false) : false,
   ]);
+  if (canConfigureSources) {
+    await refreshCueSetupLink(repo, accountId, storages.filter(d => !options?.storageId || d.id === options.storageId),
+      messages.at(-1)).catch(() => undefined);
+  }
   const drives: CueDriveOption[] = storages
     .filter((s) => isRegisteredStorageProvider(s.provider))
     .map((s) => ({
