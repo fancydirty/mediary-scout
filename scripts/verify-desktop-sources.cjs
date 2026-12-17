@@ -102,7 +102,8 @@ async function run() {
           assert.equal(requests.rejected, 0);
           return JSON.parse(stdout);
         }
-        const panel = page.locator("#sources");
+        // Next can stream a second, hidden copy outside the active tabpanel.
+        const panel = page.getByRole("tabpanel", { name: "网盘与片源" }).locator("#sources");
         const copy = panel.getByRole("button", { name: "复制给编程助手" });
         if (!restart) {
           stage = "first-run entry order";
@@ -114,6 +115,7 @@ async function run() {
           assert.match(await choices.nth(1).innerText(), /在这台电脑上开始/);
           assert.equal(await page.getByText("复制给编程助手").count(), 0);
           await choices.nth(1).click();
+          await page.waitForURL(manifest.baseUrl + "/settings");
           await panel.waitFor();
           assert.equal(await copy.count(), 0);
           const empty = await cli("doctor");
