@@ -213,6 +213,15 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
   }
 }
 
+function isValidSeasonBounds(
+  meta: { totalEpisodes: number; latestAiredEpisode: number } | null | undefined,
+): meta is { totalEpisodes: number; latestAiredEpisode: number } {
+  return !!meta &&
+    Number.isSafeInteger(meta.totalEpisodes) && meta.totalEpisodes >= 1 && meta.totalEpisodes <= 9999 &&
+    Number.isSafeInteger(meta.latestAiredEpisode) && meta.latestAiredEpisode >= 0 &&
+    meta.latestAiredEpisode <= meta.totalEpisodes;
+}
+
 /** A lookup cannot reach an executor. Neither the connector response nor resource
  * URLs/credentials are copied to the conversation or to the paired device. */
 export async function checkCueResources(input: LookupOptions & {
@@ -285,6 +294,7 @@ export async function checkCueResources(input: LookupOptions & {
       if (target.episodeNumber === undefined && refresh) {
         const current = await refresh({ accountId, tmdbId: trackedTitle.tmdbId, seasonNumber: target.seasonNumber });
         if (!current) return { status: "unavailable", message: "暂时无法核实最新播到哪一集。" };
+        if (!isValidSeasonBounds(current)) return { status: "unknown_episode", message: "没有核实到这一季的集数信息，尚未查源。" };
         aired = current.latestAiredEpisode;
         total = current.totalEpisodes;
       }
@@ -300,8 +310,7 @@ export async function checkCueResources(input: LookupOptions & {
         }
         return { status: "unavailable", message: "暂时无法核实这一季的播出集数，尚未查源。" };
       }
-      if (!current || !Number.isSafeInteger(current.totalEpisodes) || current.totalEpisodes < 1 ||
-          !Number.isSafeInteger(current.latestAiredEpisode) || current.latestAiredEpisode < 0) {
+      if (!isValidSeasonBounds(current)) {
         return { status: "unknown_episode", message: "没有核实到这一季的集数信息，尚未查源。" };
       }
       aired = current.latestAiredEpisode;

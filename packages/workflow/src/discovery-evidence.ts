@@ -113,28 +113,70 @@ export function sortOrigins(origins: readonly DiscoveryOrigin[]): DiscoveryOrigi
   );
 }
 
+const POSTED_AT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[ ]?[+-]\d{2}:?\d{2})?$)/i;
+
 export function validPostedAtMs(value: string | undefined): number | null {
   if (!value) return null;
   const trimmed = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed) || trimmed.startsWith("0001-")) return null;
+  const match = POSTED_AT_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 2000 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const cal = new Date(Date.UTC(year, month - 1, day));
+  if (cal.getUTCFullYear() !== year || cal.getUTCMonth() !== month - 1 || cal.getUTCDate() !== day) return null;
   const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function normalizePostedAt(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return validPostedAtMs(trimmed) !== null ? trimmed : undefined;
+}
+
 export function mergePostedAt(a: string | undefined, b: string | undefined): string | undefined {
-  const left = a?.trim() || undefined;
-  const right = b?.trim() || undefined;
+  const left = normalizePostedAt(a);
+  const right = normalizePostedAt(b);
   if (!left) return right;
   if (!right) return left;
-  const leftMs = validPostedAtMs(left);
-  const rightMs = validPostedAtMs(right);
-  if (leftMs !== null && rightMs === null) return left;
-  if (leftMs === null && rightMs !== null) return right;
-  if (leftMs !== null && rightMs !== null) {
-    if (leftMs !== rightMs) return leftMs > rightMs ? left : right;
-    if (left.length !== right.length) return left.length > right.length ? left : right;
-  }
+  const leftMs = validPostedAtMs(left)!;
+  const rightMs = validPostedAtMs(right)!;
+  if (leftMs !== rightMs) return leftMs > rightMs ? left : right;
+  if (left.length !== right.length) return left.length > right.length ? left : right;
   return cmpStr(left, right) <= 0 ? left : right;
+}
+
+export interface PostedAtEvidence {
+  byTitle: Map<string, string>;
+  titles: Set<string>;
+  untitled?: string | undefined;
+}
+
+export function createPostedAtEvidence(): PostedAtEvidence {
+  return { byTitle: new Map(), titles: new Set() };
+}
+
+export function recordPostedAtEvidence(
+  evidence: PostedAtEvidence,
+  input: { title?: string | undefined; hasOwnTitle?: boolean; postedAt?: string | undefined },
+): void {
+  const valid = normalizePostedAt(input.postedAt);
+  if (input.hasOwnTitle === false || !input.title) {
+    if (valid) evidence.untitled = mergePostedAt(evidence.untitled, valid)!;
+    return;
+  }
+  evidence.titles.add(input.title);
+  if (valid) {
+    evidence.byTitle.set(input.title, mergePostedAt(evidence.byTitle.get(input.title), valid)!);
+  }
+}
+
+export function resolvePostedAtEvidence(evidence: PostedAtEvidence, chosenTitle: string): string | undefined {
+  const own = evidence.byTitle.get(chosenTitle);
+  return evidence.titles.size <= 1 ? mergePostedAt(own, evidence.untitled) : own;
 }
 
 export function mergeSizeBytes(a: number | undefined, b: number | undefined): number | undefined {

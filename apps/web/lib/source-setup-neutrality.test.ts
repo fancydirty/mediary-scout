@@ -1,34 +1,22 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { relative, sep } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { sourceSetupPrompt } from "./source-setup-prompt";
+import { listWorktreeSkillFiles, parseManifest } from "../../../scripts/verify-source-kit-revision.mjs";
+import { SOURCE_KIT_REVISION, sourceSetupPrompt } from "./source-setup-prompt";
 
 const root = new URL("../../../", import.meta.url);
 const rootPath = fileURLToPath(root);
 
 function readRepoFile(relPath: string): string {
-  return readFileSync(new URL(relPath, root), "utf8");
-}
-
-function listSkillFiles(): string[] {
-  const kit = new URL("skills/mediary-sources/", root);
-  return readdirSync(kit, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && !entry.name.startsWith("."))
-    .map((entry) => relative(rootPath, entry.parentPath + sep + entry.name).split(sep).join("/"))
-    .sort();
+  return readFileSync(resolve(rootPath, relPath), "utf8");
 }
 
 function listManifestFiles(agentSetupMd: string): string[] {
-  const block = agentSetupMd.match(/```text\r?\n([\s\S]*?)\r?\n```/);
-  expect(block, "docs/agent-setup.md must list distributed skill files").not.toBeNull();
-  return block![1]!
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((rel) => `skills/mediary-sources/${rel}`)
-    .sort();
+  const manifest = parseManifest(agentSetupMd);
+  expect(manifest, "docs/agent-setup.md must list distributed skill files").not.toBeNull();
+  return manifest!.map((rel) => `skills/mediary-sources/${rel}`).sort();
 }
 
 // Historically leaked upstream names, wire fields, and retired domains/identifiers in this repo.
@@ -57,13 +45,19 @@ const ALLOWED_DISTRIBUTION_URLS: RegExp[] = [
   /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/,
 ];
 
+const SCHEME_URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`)>]+/gi;
+const PROMPT_URL_RE = /(?:[a-z][a-z0-9+.-]*:)?\/\/[^\s"'`)>]+/gi;
+
+function extractUrls(content: string, pattern: RegExp = SCHEME_URL_RE): string[] {
+  return Array.from(content.matchAll(pattern), (m) => m[0].replace(/[.,;:]$/, ""));
+}
+
 function findHistoricalMentions(source: string, content: string): Array<{ source: string; match: string }> {
   return Array.from(content.matchAll(HISTORICAL_UPSTREAMS), (m) => ({ source, match: m[0] }));
 }
 
 function findDisallowedUrls(source: string, content: string): Array<{ source: string; url: string }> {
-  const urls = Array.from(content.matchAll(/https?:\/\/[^\s"'`)>]+/gi), (m) => m[0].replace(/[.,;:]$/, ""));
-  return urls
+  return extractUrls(content)
     .filter((url) => !ALLOWED_DISTRIBUTION_URLS.some((pattern) => pattern.test(url)))
     .map((url) => ({ source, url }));
 }
@@ -78,7 +72,7 @@ function extractJsonBlocks(content: string): unknown[] {
 }
 
 function runSkillCliHelp(scriptRelPath: string): string {
-  const res = spawnSync(process.execPath, [fileURLToPath(new URL(scriptRelPath, root)), "--help"], {
+  const res = spawnSync(process.execPath, [resolve(rootPath, scriptRelPath), "--help"], {
     cwd: rootPath,
     encoding: "utf8",
   });
@@ -88,12 +82,41 @@ function runSkillCliHelp(scriptRelPath: string): string {
 
 describe("source setup neutrality", () => {
   it("keeps prompts, CLI help output, and distributed guide/skill assets free of leaked upstreams and external URLs", () => {
-    const prompts: Array<[string, string]> = [
-      ["sourceSetupPrompt(false)", sourceSetupPrompt(false)],
-      ["sourceSetupPrompt(true)", sourceSetupPrompt(true)],
-      ["sourceSetupPrompt(false, pairing)", sourceSetupPrompt(false, { origin: "http://192.168.3.8:3030", ticket: "A".repeat(43) })],
-      ["sourceSetupPrompt(true, pairing)", sourceSetupPrompt(true, { origin: "http://192.168.3.8:3030", ticket: "B".repeat(43) })],
+    const pairingOrigin = "http://192.168.3.8:3030";
+    const expectedGuideUrl = `https://raw.githubusercontent.com/fancydirty/mediary-scout/${SOURCE_KIT_REVISION}/docs/agent-setup.md`;
+    const promptCases: Array<{ label: string; text: string; expectedUrls: string[] }> = [
+      { label: "sourceSetupPrompt(false)", text: sourceSetupPrompt(false), expectedUrls: [expectedGuideUrl] },
+      { label: "sourceSetupPrompt(true)", text: sourceSetupPrompt(true), expectedUrls: [expectedGuideUrl] },
+      {
+        label: "sourceSetupPrompt(false, pairing)",
+        text: sourceSetupPrompt(false, { origin: pairingOrigin, ticket: "A".repeat(43) }),
+        expectedUrls: [expectedGuideUrl, pairingOrigin],
+      },
+      {
+        label: "sourceSetupPrompt(true, pairing)",
+        text: sourceSetupPrompt(true, { origin: pairingOrigin, ticket: "B".repeat(43) }),
+        expectedUrls: [expectedGuideUrl, pairingOrigin],
+      },
     ];
+
+    for (const { label, text, expectedUrls } of promptCases) {
+      expect(extractUrls(text, PROMPT_URL_RE), `${label} must only emit the pinned guide and paired origin URLs`).toEqual(
+        expectedUrls,
+      );
+    }
+
+    // Prove the prompt URL extractor catches smuggled vendor URLs, protocol-relative URLs, and wrong revisions.
+    expect(extractUrls(`${promptCases[0]!.text} https://vendor.example.com/setup`, PROMPT_URL_RE)).not.toEqual([
+      expectedGuideUrl,
+    ]);
+    expect(extractUrls(`${promptCases[2]!.text} //mirror.example.org/kit`, PROMPT_URL_RE)).not.toEqual([
+      expectedGuideUrl,
+      pairingOrigin,
+    ]);
+    expect(
+      extractUrls(promptCases[0]!.text.replace(SOURCE_KIT_REVISION, "main"), PROMPT_URL_RE),
+    ).not.toEqual([expectedGuideUrl]);
+
     const cliHelp: Array<[string, string]> = [
       ["setup.mjs --help", runSkillCliHelp("skills/mediary-sources/scripts/setup.mjs")],
       ["discover.mjs --help", runSkillCliHelp("skills/mediary-sources/scripts/discover.mjs")],
@@ -101,26 +124,27 @@ describe("source setup neutrality", () => {
     expect(cliHelp[0]![1]).toContain("setup.mjs");
     expect(cliHelp[1]![1]).toContain("discover.mjs");
 
-    const skillFiles = listSkillFiles();
+    const skillFiles = listWorktreeSkillFiles(rootPath);
     const agentSetupMd = readRepoFile("docs/agent-setup.md");
     expect(skillFiles).toEqual(listManifestFiles(agentSetupMd));
 
-    const distributionDocs = ["docs/agent-setup.md", ...skillFiles];
-    const items: Array<[string, string]> = [
-      ...prompts,
+    const distributionEntries: Array<[string, string]> = [
+      ["docs/agent-setup.md", agentSetupMd],
+      ...skillFiles.map((rel): [string, string] => [rel, readRepoFile(rel)]),
+    ];
+    const allTexts: Array<[string, string]> = [
+      ...promptCases.map(({ label, text }): [string, string] => [label, text]),
       ...cliHelp,
-      ...distributionDocs.map((rel): [string, string] => [rel, readRepoFile(rel)]),
+      ...distributionEntries,
     ];
 
-    expect(items.flatMap(([label, text]) => findHistoricalMentions(label, text))).toEqual([]);
-    expect(
-      [...cliHelp, ...distributionDocs.map((rel): [string, string] => [rel, readRepoFile(rel)])]
-        .flatMap(([label, text]) => findDisallowedUrls(label, text)),
-    ).toEqual([]);
+    expect(allTexts.flatMap(([label, text]) => findHistoricalMentions(label, text))).toEqual([]);
+    expect([...cliHelp, ...distributionEntries].flatMap(([label, text]) => findDisallowedUrls(label, text))).toEqual([]);
 
-    for (const rel of skillFiles.filter((f) => f.endsWith(".md"))) {
+    for (const [rel, content] of distributionEntries) {
+      if (!rel.startsWith("skills/mediary-sources/") || !rel.endsWith(".md")) continue;
       const base = new URL(rel, root);
-      for (const m of readRepoFile(rel).matchAll(/\]\(([^)#\s]+)(?:#[^)\s]*)?\)/g)) {
+      for (const m of content.matchAll(/\]\(([^)#\s]+)(?:#[^)\s]*)?\)/g)) {
         const target = m[1]!;
         if (!/^https?:\/\//i.test(target)) {
           expect(existsSync(new URL(target, base)), `${rel} has broken relative link: ${target}`).toBe(true);
@@ -130,15 +154,16 @@ describe("source setup neutrality", () => {
   });
 
   it("keeps distributed scripts limited to HTTP protocol, real drive channels, and Mediary endpoints with no hidden upstream hints", () => {
-    const scripts = listSkillFiles().filter((rel) => rel.startsWith("skills/mediary-sources/scripts/"));
+    const skillFiles = listWorktreeSkillFiles(rootPath);
+    const scripts = skillFiles.filter((rel) => rel.startsWith("skills/mediary-sources/scripts/"));
     expect(scripts).toContain("skills/mediary-sources/scripts/setup.mjs");
 
     for (const rel of scripts) {
       const content = readRepoFile(rel);
       expect(findHistoricalMentions(rel, content)).toEqual([]);
       expect(Array.from(content.matchAll(SCRIPT_ONLY_LEAKS), (m) => ({ source: rel, match: m[0] }))).toEqual([]);
-      // Distributed scripts must not embed any literal HTTP(S) URLs (no external fetches, upstreams, or doc links).
-      expect(Array.from(content.matchAll(/https?:\/\/[^\s"'`)>]+/gi), (m) => ({ source: rel, url: m[0] }))).toEqual([]);
+      // Distributed scripts must not embed any literal URLs (no external fetches, upstreams, or doc links).
+      expect(extractUrls(content).map((url) => ({ source: rel, url }))).toEqual([]);
       // Every literal HTTP route string in distributed scripts must be an authorized Mediary host or generic Connector v1 route.
       const routes = Array.from(content.matchAll(/"(\/[a-zA-Z0-9._?=-]+(?:\/[a-zA-Z0-9._?=-]+)*)"/g), (m) => m[1]!);
       const disallowedRoutes = routes.filter((route) => !ALLOWED_SCRIPT_ROUTES.has(route));
@@ -152,7 +177,7 @@ describe("source setup neutrality", () => {
     const coldOnlyFiles: Array<[string, string]> = [
       ["docs/agent-setup.md", readRepoFile("docs/agent-setup.md")],
       ["skills/mediary-sources/references/deploy.md (before on-demand)", deploySections!.before],
-      ...listSkillFiles()
+      ...skillFiles
         .filter((rel) => rel !== "skills/mediary-sources/references/deploy.md")
         .map((rel): [string, string] => [rel, readRepoFile(rel)]),
     ];

@@ -7,6 +7,18 @@ export const CUE_MAX_STEPS = 10;
 export const CUE_VERIFIED_MEDIA_PART = "data-cue-verified-media";
 export const CUE_FOCUSED_MEDIA_PART = "data-cue-focused-media";
 
+const VerifiedCueLookupSchema = z.object({
+  tmdbId: z.number().int().positive(), mediaType: z.enum(["tv", "anime"]),
+  seasonNumber: z.number().int().positive(), episodeNumber: z.number().int().positive(),
+  status: z.enum(["found", "empty", "inconclusive", "unavailable", "unconfigured", "offline", "unknown_episode"]),
+  count: z.number().int().nonnegative(), checkedAt: z.number().int().positive(),
+  obtained: z.boolean(), playable: z.boolean(), busy: z.boolean(), aired: z.boolean(),
+  partial: z.boolean().optional(),
+}).transform(({ partial, ...lookup }): Omit<CueLookupResult, "driveKey"> => ({
+  ...lookup,
+  ...(partial === true && lookup.status === "found" && lookup.count > 0 ? { partial: true as const } : {}),
+}));
+
 export const VerifiedCueMediaSchema = z.object({
   tmdbId: z.number().int().positive(),
   mediaType: z.enum(["movie", "tv", "anime"]),
@@ -19,13 +31,7 @@ export const VerifiedCueMediaSchema = z.object({
   episodeNumber: z.number().int().positive().optional(),
   runtimeMinutes: z.number().int().positive().max(1440).nullish(),
   presentedRank: z.number().int().min(1).max(4).optional(),
-  lookup: z.object({
-    tmdbId: z.number().int().positive(), mediaType: z.enum(["tv", "anime"]),
-    seasonNumber: z.number().int().positive(), episodeNumber: z.number().int().positive(),
-    status: z.enum(["found", "empty", "inconclusive", "unavailable", "unconfigured", "offline", "unknown_episode"]),
-    count: z.number().int().nonnegative(), checkedAt: z.number().int().positive(),
-    obtained: z.boolean(), playable: z.boolean(), busy: z.boolean(), aired: z.boolean(),
-  }).optional(),
+  lookup: VerifiedCueLookupSchema.optional(),
 });
 export type VerifiedCueMedia = z.infer<typeof VerifiedCueMediaSchema>;
 
@@ -33,15 +39,7 @@ type MovieLookup = Extract<Awaited<ReturnType<typeof checkCueMovieResources>>, {
 type FreshCueLookupProof = CueLookupResult | (MovieLookup & { year: number | null });
 
 function stripPrivateLookupFields(media: VerifiedCueMedia): VerifiedCueMedia {
-  if (!media.lookup) return media;
-  const {
-    tmdbId, mediaType, seasonNumber, episodeNumber,
-    status, count, checkedAt, obtained, playable, busy, aired,
-  } = media.lookup;
-  return {
-    ...media,
-    lookup: { tmdbId, mediaType, seasonNumber, episodeNumber, status, count, checkedAt, obtained, playable, busy, aired },
-  };
+  return media.lookup ? { ...media, lookup: VerifiedCueLookupSchema.parse(media.lookup) } : media;
 }
 
 export function cueMediaKey({ tmdbId, mediaType }: Pick<VerifiedCueMedia, "tmdbId" | "mediaType">): string {

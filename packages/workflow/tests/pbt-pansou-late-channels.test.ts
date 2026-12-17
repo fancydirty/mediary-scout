@@ -86,7 +86,106 @@ it("keeps polling within the 4-attempt budget when >500 items or total>rows arri
         CONNECTOR_CHANNELS.filter(c => c === "quark" || c === rareChannel),
       );
     },
-  ), { numRuns: 18, examples: [["115", 2, "overflow_501", false], ["115", 3, "total_gt_rows", true]] });
+  ), {
+    numRuns: 18,
+    examples: [
+      ["115", 2, "overflow_501", false],
+      ["115", 3, "total_gt_rows", true],
+      ["115", 4, "overflow_501", false],
+      ["115", 4, "total_gt_rows", true],
+    ],
+  });
+});
+
+it("preserves explicit rate_limited, timeout, protocol, and auth reasons when tg.reachable is false without truncation masking", async () => {
+  const tgDownHealth = { ...health, tg: { reachable: false, checked_seconds_ago: 1 } };
+  const scenarioArb = fc.constantFrom(
+    "code_429",
+    "http_429",
+    "poll_timeout",
+    "code_401",
+    "code_403",
+    "bad_protocol",
+    "protocol_then_429",
+    "protocol_then_403",
+  );
+  await fc.assert(fc.asyncProperty(
+    scenarioArb,
+    fc.boolean(),
+    async (scenario, overflowFirst) => {
+      let searchCalls = 0;
+      const bulkLinks = Array.from({ length: 501 }, (_, i) => ({
+        type: "quark",
+        url: "https://pan.quark.cn/s/TgDown" + i,
+      }));
+      const malformed = { title: "样片", channel: "x", links: [{ type: "quark", url: "https://invalid.test/example" }] };
+      const good = { title: "样片", channel: "a", links: [{ type: "quark", url: "https://pan.quark.cn/s/TgKeep" }] };
+      const provider = new ExternalConnectorProvider({
+        driver: "pansou",
+        connectorId: "ps-tg-down",
+        baseUrl,
+        channels: ["quark"],
+        fetchImpl: async (target, init) => {
+          if (new URL(String(target)).pathname.endsWith("/api/health")) return Response.json(tgDownHealth);
+          searchCalls++;
+          if (scenario === "protocol_then_429" || scenario === "protocol_then_403") {
+            if (searchCalls === 1) {
+              const results = overflowFirst
+                ? [{ title: "样片", channel: "a", links: bulkLinks }, malformed]
+                : [good, malformed];
+              return Response.json({ code: 0, data: { total: results.length, results } });
+            }
+            return Response.json({ code: scenario === "protocol_then_403" ? 403 : 429, message: "late" });
+          }
+          if (overflowFirst && searchCalls === 1) {
+            return Response.json({ code: 0, data: { total: 1, results: [{ title: "样片", channel: "a", links: bulkLinks }] } });
+          }
+          if (scenario === "code_429") return Response.json({ code: 429, message: "slow down" });
+          if (scenario === "http_429") return new Response(null, { status: 429 });
+          if (scenario === "poll_timeout") {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+            });
+          }
+          if (scenario === "code_401") return Response.json({ code: 401, message: "unauthorized" });
+          if (scenario === "code_403") return Response.json({ code: 403, message: "forbidden" });
+          return Response.json({ code: "bad" });
+        },
+      });
+      const pending = provider.search({ keyword: "样片" });
+      await vi.advanceTimersByTimeAsync(25_000);
+      const snapshot = await pending;
+      const expectedReason =
+        scenario === "code_429" || scenario === "http_429" ? "rate_limited"
+          : scenario === "poll_timeout" ? "timeout"
+            : scenario === "code_401" || scenario === "code_403" || scenario === "protocol_then_403" ? "auth"
+              : "protocol";
+      const hasPriorHits = overflowFirst || scenario === "protocol_then_429" || scenario === "protocol_then_403";
+      expect(snapshot.searches?.[0]).toMatchObject({
+        status: hasPriorHits ? "partial" : "failed",
+        reason: expectedReason,
+      });
+      if (hasPriorHits) {
+        expect(snapshot.candidates.length).toBeGreaterThan(0);
+        expect(snapshot.candidates.length).toBeLessThanOrEqual(500);
+      } else {
+        expect(snapshot.candidates).toEqual([]);
+      }
+    },
+  ), {
+    numRuns: 16,
+    examples: [
+      ["code_429", false],
+      ["http_429", true],
+      ["poll_timeout", false],
+      ["poll_timeout", true],
+      ["code_401", false],
+      ["code_403", true],
+      ["bad_protocol", true],
+      ["protocol_then_429", false],
+      ["protocol_then_403", true],
+    ],
+  });
 });
 
 it("never downgrades PanSou auth or hard protocol errors and never masks format pollution behind truncated", async () => {
@@ -392,4 +491,104 @@ it("never masks PanSou protocol or auth faults behind truncated across credit tr
       ["late_transient_after_protocol", 501, false],
     ],
   });
+});
+
+const validUrls: Record<ConnectorChannel, string> = { quark: "https://pan.quark.cn/s/TargetQuark", ...rareLinks };
+const badUrls: Record<ConnectorChannel, string> = {
+  "115": "https://115.com/not-a-share",
+  quark: "https://pan.quark.cn/not-a-share",
+  uc: "https://drive.uc.cn/not-a-share",
+  guangya: "https://www.guangyapan.com/not-a-share",
+  "123": "https://www.123pan.com/s/Unparsed-123.html",
+  tianyi: "https://cloud.189.cn/not-a-share",
+  magnet: "magnet:?xt=urn:btih:notavalidhash",
+};
+const channel = fc.constantFrom(...CONNECTOR_CHANNELS);
+const distinctPair = fc.tuple(channel, channel).filter(([target, noise]) => target !== noise);
+
+async function scopedSearch(reply: unknown, target?: ConnectorChannel, token?: string) {
+  const provider = new ExternalConnectorProvider({
+    driver: "pansou", connectorId: "scope", baseUrl,
+    ...(target ? { channels: [target] } : {}), ...(token ? { bearerToken: token } : {}),
+    fetchImpl: async url => Response.json(new URL(String(url)).pathname.endsWith("/api/health")
+      ? { ...health, auth_enabled: Boolean(token) } : reply),
+  });
+  const pending = provider.search({ keyword: "样片" });
+  await vi.advanceTimersByTimeAsync(20_000);
+  return pending;
+}
+
+it("isolates unrelated broken links in both reply formats and trusts the URL over a misleading label", async () => {
+  await fc.assert(fc.asyncProperty(distinctPair, fc.constantFrom("results", "merged", "both"), fc.boolean(), fc.boolean(),
+    async ([target, noise], placement, mislabel, includeTarget) => {
+      const targetRow = { type: mislabel ? noise : target, url: validUrls[target], note: "样片" };
+      const links = [
+        { type: noise, url: badUrls[noise] },
+        { type: noise, url: "https://mirror.example/unparsed" },
+        { type: "baidu", url: "https://pan.baidu.com/s/Other" },
+        { type: "ed2k", url: "ed2k://|file|Sample.mkv|1024|abcdef|/" },
+        { type: "others", url: "https://index.example/other" },
+        ...(includeTarget ? [targetRow] : []),
+      ];
+      function payload(rows: typeof links) {
+        const merged: Record<string, unknown[]> = {};
+        for (const { type, ...row } of rows) (merged[type] ??= []).push({ ...row, source: "plugin:m" });
+        return { code: 0, data: {
+          ...(placement === "merged" ? { total: 0 } : { total: 1, results: [{ title: "样片", channel: "a", links: rows }] }),
+          ...(placement !== "results" ? { merged_by_type: merged } : {}),
+        } };
+      }
+      const a = await scopedSearch(payload(links), target);
+      const b = await scopedSearch(payload([...links].reverse()), target);
+      expect(a.id).toBe(b.id);
+      expect(a.searches?.[0]?.reason).toBeUndefined();
+      expect(a.searches?.[0]).toMatchObject(includeTarget
+        ? { status: "found", count: 1, matched: [target] } : { status: "empty", count: 0 });
+      expect(a.candidates.map(c => c.type)).toEqual(includeTarget ? [target] : []);
+    }), {
+    numRuns: 30,
+    examples: [
+      [["115", "123"], "results", false, true], [["115", "123"], "merged", false, true],
+      [["115", "123"], "both", true, true], [["115", "123"], "both", false, false],
+      [["magnet", "123"], "results", true, true], [["123", "magnet"], "both", false, true],
+    ],
+  });
+});
+
+it("keeps target faults, contradictory hints, invalid structure and credential echoes visible despite unrelated noise", async () => {
+  const token = "secret-bearer-token-42";
+  const url = "https://invalid.example/no-link";
+  const cases = (target: ConnectorChannel, noise: ConnectorChannel, positive: boolean) => {
+    const valid = { type: target, url: validUrls[target] };
+    const links = [{ type: noise, url }, ...(positive ? [valid] : [])];
+    const rows = (...more: unknown[]) => [{ title: "样片", links: [...links, ...more] }];
+    const data = (overrides: object) => ({ code: 0, data: { total: 1, results: rows(), ...overrides } });
+    const badLink = (item: object) => data({ results: rows(item) });
+    const bucket = (name: string, item: object) => data({ merged_by_type: { [name]: [item] } });
+    return [
+      badLink({ type: target, url }), bucket(target, { url }), badLink({ url }), bucket(" ", { type: noise, url }),
+      badLink({ type: "unknown", url }), bucket(noise, { type: 123, url }),
+      bucket(target, { type: noise, url }), bucket(noise, { type: target, url }), bucket(noise, { type: "baidu", url }),
+      badLink({ type: noise, url: badUrls[target] }), badLink({ type: noise, url: "javascript:alert(1)" }),
+      bucket(noise, { url: "" }), data({ merged_by_type: { [noise]: "not-an-array" } }), data({ total: 0 }),
+      badLink({ type: noise, url: url + "/" + token }),
+    ];
+  };
+  await fc.assert(fc.asyncProperty(distinctPair, fc.boolean(), async ([target, noise], positive) => {
+    for (const reply of cases(target, noise, positive)) {
+      const result = await scopedSearch(reply, target, token);
+      expect(result.searches?.[0]).toMatchObject({ status: positive ? "partial" : "failed", reason: "protocol" });
+      expect(result.candidates.length).toBe(positive ? 1 : 0);
+      expect(JSON.stringify(result)).not.toContain(token);
+    }
+  }), { numRuns: 12, examples: [[["115", "123"], true], [["115", "123"], false], [["magnet", "123"], true]] });
+  for (const [code, reason] of [[403, "auth"], [429, "rate_limited"]] as const) {
+    const result = await scopedSearch({ code }, "115");
+    expect(result.searches?.[0]).toMatchObject({ status: "failed", reason });
+  }
+  // An unscoped request includes 123. Its broken link is relevant again.
+  const all = await scopedSearch({ code: 0, data: { total: 1, results: [{ title: "样片", links: [
+    { type: "115", url: validUrls["115"] }, { type: "123", url: badUrls["123"] },
+  ] }] } });
+  expect(all.searches?.[0]).toMatchObject({ status: "partial", reason: "protocol", count: 1 });
 });

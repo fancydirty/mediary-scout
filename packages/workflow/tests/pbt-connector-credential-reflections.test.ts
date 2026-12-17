@@ -83,7 +83,7 @@ const shortMixedSecretArb = fc.oneof(
     fc.stringMatching(/^[0-9]$/),
     fc.stringMatching(/^[a-z]$/),
     fc.stringMatching(/^[0-9]$/),
-  ).map(([a, b, c, d]) => `${a}${b}${c}${d}`),
+  ).map(([a, b, c, d]) => `${a}${b}${c}${d}`).filter((value) => !/^s\de\d$/i.test(value)),
   fc.tuple(
     fc.stringMatching(/^[a-z]$/),
     fc.stringMatching(/^[0-9]$/),
@@ -325,6 +325,72 @@ describe("1. ConnectorSubtitleProvider credential reflection isolation", () => {
     ]);
   });
 
+  it("catches encoded, entity, zero-width, and boundary-straddling reflections past 64 KiB while enforcing the 4 MiB cap", async () => {
+    const midFileModeArb = fc.constantFrom(
+      "url", "double_url", "html", "unicode_escape", "zerowidth", "hex_mixed", "fullwidth",
+    );
+    const encodeLargeVariant = (secret: string, mode: string): string => {
+      if (mode === "hex_mixed") {
+        const hex = Buffer.from(secret, "utf8").toString("hex");
+        return [...hex].map((ch, idx) => (idx % 2 === 0 ? ch.toUpperCase() : ch)).join("");
+      }
+      if (mode === "fullwidth") {
+        return String.fromCharCode(secret.charCodeAt(0) + 0xfee0) + secret.slice(1);
+      }
+      return encodeVariant(secret, mode);
+    };
+
+    await fc.assert(fc.asyncProperty(
+      longBearerArb,
+      midFileModeArb,
+      fc.constantFrom(65_530, 66_000, 131_066, 196_600),
+      async (bearer, mode, offset) => {
+        const encoded = encodeLargeVariant(bearer, mode);
+        const header = "1\n00:00:01,000 --> 00:00:03,000\n";
+        const padBefore = "z".repeat(Math.max(1, offset - header.length));
+        const padAfter = "z".repeat(70_000);
+        const body = `${header}${padBefore}\n${encoded}\n${padAfter}\n`;
+        const observations: Array<[string, string, string | undefined]> = [];
+        const provider = new ConnectorSubtitleProvider({
+          baseUrl,
+          ...scope,
+          ticketSecret,
+          bearerToken: bearer,
+          now: () => fixedNow,
+          onObservation: (stage, obs) => { observations.push([stage, obs.status, obs.reason]); },
+          fetchImpl: async (url) => {
+            if (new URL(String(url)).pathname.endsWith("/subtitles/search")) {
+              return Response.json({ status: "ok", results: [{ ref: "mid_ref", title: "长字幕", lang: "zh" }] });
+            }
+            return Response.json({ filename: "mid.srt", text: body });
+          },
+        });
+
+        const [hit] = await provider.search("长字幕");
+        expect(hit).toBeDefined();
+        expect(await provider.detail(hit!.id)).toEqual([]);
+        expect(observations).toEqual([
+          ["search", "found", undefined],
+          ["fetch", "failed", "protocol"],
+        ]);
+      },
+    ), {
+      ...pbt,
+      numRuns: 14,
+      examples: [
+        ["fixture-test-Ab12", "url", 66_000],
+        ["fixture-test-Ab12", "html", 65_530],
+        ["fixture-test-Ab12", "zerowidth", 131_066],
+      ],
+    });
+
+    // Preserve the 4 MiB upper bound: exact 4 MiB clean content passes, > 4 MiB fails closed when active.
+    const guard = createDiscoveryCredentialGuard({ bearerToken: "fixture-test-Ab12" });
+    const fourMiB = 4 * 1024 * 1024;
+    expect(guard.matchesValue("z".repeat(fourMiB))).toBe(false);
+    expect(guard.matchesValue("z".repeat(fourMiB + 1))).toBe(true);
+  });
+
   it("blocks post-sanitization control-char reflections and short-secret ref/filename/replay echoes", async () => {
     // Control-char collapse: "sec\nret-123" sanitizes to "sec ret-123"
     const spacedBearer = "sec ret-123";
@@ -524,7 +590,8 @@ describe("2. Short-secret boundary echo guard without common-title/structural fa
 
   it("never causes false positives on single-character secrets, short usernames, or common movie-title/structural tokens", () => {
     const safeSampleTitles = [
-      "样片 2026 4K 1080p 720p x264 H265 HEVC HDR IMAX DDP5.1 8bit S01E01 EP01 Part 1",
+      "样片 2026 4K 1080p 720p x264 H265 HEVC HDR HDR10 IMAX DDP5.1 8bit 10bit S01E01 S1e2 EP01 Part 1",
+      "测试 1080p 中文字幕 cool 484452 film WEB-DL BluRay Remux H.264 H.265 1080i 1440p",
       "Dark Star Wars Dune Film Demo Test 2024 2160p AVC1 AV01 VP09 AAC2.0",
       "Avatar (2024) [01] a clean movie http json html demo.srt Big.ass Movie.vtt",
       "1\n00:00:01,000 --> 00:00:03,000\nThis is a good film from 2026 with中文双语.\n",
@@ -539,21 +606,106 @@ describe("2. Short-secret boundary echo guard without common-title/structural fa
       "HDR", "MP4", "MKV", "SRT", "ASS", "VTT", "S01", "E01", "A24", "115", "123", "The", "-->",
       // Four-char years, resolutions, single-case/TitleCase words, media tags, structures
       "2024", "2026", "1080", "2160", "720p", "x264", "x265", "H264", "H265", "HEVC", "IMAX",
-      "DDP5", "AVC1", "AV01", "VP09", "8bit", "S01E", "EP01", "demo", "test", "film", "http",
+      "DDP5", "AVC1", "AV01", "VP09", "8bit", "S01E", "S1e2", "EP01", "demo", "test", "film", "http",
       "json", "html", "this", "that", "with", "from", "Film", "Demo", "Part", "Dark", "Star",
       "Wars", "Dune", ".srt", ".ass", ".vtt", "00:0", "00,0", "[01]", "样片", "中文",
+      // Five-to-six-char common media tags (resolution, codec, season-episode, release tags)
+      "1080p", "2160p", "1080i", "1440p", "10bit", "HDR10", "H.264", "H.265",
+      "S01E01", "WEB-DL", "BluRay", "Remux", "DDP5.1", "AAC2.0",
     );
 
     fc.assert(fc.property(nonBlockingSecretsArb, (token) => {
       const guard = createDiscoveryCredentialGuard({
         bearerToken: token,
-        panSouAccount: { username: token.slice(0, 5), password: token },
+        panSouAccount: { username: token.slice(0, 6), password: token },
       });
       for (const sample of safeSampleTitles) {
         expect(guard.matchesValue(sample)).toBe(false);
       }
       // Exact whole-field echo must still be blocked for bearer/password
       expect(guard.matchesValue(token)).toBe(true);
-    }), { seed: pbt.seed, numRuns: 60 });
+    }), { seed: pbt.seed, numRuns: 80 });
+  });
+
+  it("protects common media-tag secrets in whole-field and explicit credential assignments without breaking normal titles or long secrets", async () => {
+    const commonTagSecretArb = fc.constantFrom(
+      "1080p", "2160p", "720p", "10bit", "HDR", "HDR10", "S1e2", "S01E01", "WEB-DL", "BluRay",
+    );
+    const assignmentPrefixArb = fc.constantFrom(
+      "api key=",
+      "样片 api key=",
+      "api_key: ",
+      "X-Api-Key: ",
+      "Bearer ",
+      "Authorization: Bearer ",
+      "token=",
+      "password=",
+      "secret: ",
+      "key=",
+      '{"api_key":"',
+    );
+
+    await fc.assert(fc.asyncProperty(
+      commonTagSecretArb,
+      assignmentPrefixArb,
+      fc.constantFrom("raw", "url", "html", "zerowidth"),
+      async (secret, prefix, mode) => {
+        const guard = createDiscoveryCredentialGuard({ bearerToken: secret });
+        const suffix = prefix.includes('{"') ? '"}' : "";
+        const encoded = encodeVariant(secret, mode);
+
+        // Ordinary media title containing the tag (and hex digits like 484452 for HDR) must pass
+        const normalTitle = `测试 ${secret} 中文字幕 2026 cool 484452 film`;
+        expect(guard.matchesValue(normalTitle)).toBe(false);
+
+        // Whole-field echo (raw, padded, or encoded) and explicit credential assignment must be blocked
+        expect(guard.matchesValue(secret)).toBe(true);
+        expect(guard.matchesValue(`  ${secret}  `)).toBe(true);
+        expect(guard.matchesValue(encoded)).toBe(true);
+        expect(guard.matchesValue(`${prefix}${secret}${suffix}`)).toBe(true);
+        expect(guard.matchesValue(`${prefix}${encoded}${suffix}`)).toBe(true);
+
+        // End-to-end connector search keeps normal media titles while filtering explicit echoes
+        const search = await new ExternalConnectorProvider({
+          baseUrl,
+          connectorId: "tag-cred",
+          bearerToken: secret,
+          channels: ["quark"],
+          fetchImpl: async () => Response.json({
+            status: "ok",
+            results: [
+              { kind: "share", brand: "quark", title: `${prefix}${secret}${suffix}`, url: "https://pan.quark.cn/s/TaintTag1" },
+              { kind: "share", brand: "quark", title: secret, url: "https://pan.quark.cn/s/TaintTag2" },
+              { kind: "share", brand: "quark", title: normalTitle, url: "https://pan.quark.cn/s/CleanTag1" },
+            ],
+          }),
+        }).search({ keyword: "测试" });
+        expect(search.candidates.map(c => c.title)).toEqual([normalTitle]);
+        expect(search.searches?.[0]?.status).toBe("partial");
+      },
+    ), {
+      ...pbt,
+      numRuns: 16,
+      examples: [
+        ["1080p", "api key=", "raw"],
+        ["2160p", "Authorization: Bearer ", "url"],
+        ["S1e2", "样片 api key=", "zerowidth"],
+        ["HDR", "token=", "html"],
+      ],
+    });
+
+    // Long secrets containing common media tags must NOT be downgraded.
+    fc.assert(fc.property(
+      fc.stringMatching(/^[A-Za-z]{3,8}$/),
+      fc.constantFrom("1080p", "2160p", "HDR", "S1e2"),
+      fc.stringMatching(/^[A-Za-z0-9]{3,8}$/),
+      encodingModeArb,
+      (head, tag, tail, mode) => {
+        const longSecret = `${head}-${tag}-${tail}`;
+        const guard = createDiscoveryCredentialGuard({ bearerToken: longSecret });
+        const encoded = encodeVariant(longSecret, mode);
+        expect(guard.matchesValue(`样片 prefix_${encoded}_suffix`)).toBe(true);
+      },
+    ), { seed: pbt.seed, numRuns: 20 });
   });
 });

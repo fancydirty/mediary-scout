@@ -110,6 +110,17 @@ const shareHosts: Record<Exclude<ShareBrand, "123">, RegExp> = {
   guangya: /^(?:www\.)?guangyapan\.com$/,
   tianyi: /^cloud\.189\.cn$/,
 };
+
+/** For an unparseable link the host can rule out an unrelated channel.
+ * A matching host alone never authorizes transfer or proves a valid hit. */
+export function shareBrandOfHost(hostname: string): ShareBrand | undefined {
+  if (isPan123ShareHost(hostname)) return "123";
+  for (const key of Object.keys(shareHosts) as (keyof typeof shareHosts)[]) {
+    if (shareHosts[key].test(hostname)) return key;
+  }
+  return undefined;
+}
+
 const passwordKeys: Record<ShareBrand, readonly string[]> = {
   "115": ["password"],
   quark: ["passcode", "pwd"],

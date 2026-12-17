@@ -256,14 +256,23 @@ const FIRST_INSTALL_PARTIAL_REASONS = new Set(["truncated", "upstream", "timeout
 function verifiedChannelsOf(item: StoredConnectorItem): ConnectorChannel[] {
   const health = item.lastHealth;
   if (!health) return [];
+  const declared = item.manifest.capabilities.media;
   if (health.channels) {
     return CONNECTOR_CHANNELS.filter(c => {
+      if (!declared.includes(c)) return false;
       const entry = health.channels?.[c];
-      return Boolean(entry && (entry.status === "ok" || (entry.status === "degraded" && entry.outcome === "partial" && entry.matched)));
+      return Boolean(entry && (
+        (entry.status === "ok" && (entry.matched || entry.outcome === "found")) ||
+        (entry.status === "degraded" && entry.outcome === "partial" && entry.matched)
+      ));
     });
   }
-  if (health.matched?.length) return [...health.matched];
-  return health.status === "ok" ? [...item.manifest.capabilities.media] : [];
+  if (health.matched?.length) {
+    return health.status === "ok" || (health.status === "degraded" && health.outcome === "partial")
+      ? health.matched.filter(c => declared.includes(c))
+      : [];
+  }
+  return health.status === "ok" && health.outcome !== "empty" ? [...declared] : [];
 }
 
 function canAcceptPartialInstall(
@@ -276,6 +285,72 @@ function canAcceptPartialInstall(
   if (!prior) return Boolean(observation.reason && FIRST_INSTALL_PARTIAL_REASONS.has(observation.reason));
   if (observation.reason !== "truncated") return false;
   return verifiedChannelsOf(prior).every(channel => observation.matched?.includes(channel));
+}
+
+function summarizeChannelHealth(
+  channels: Partial<Record<ConnectorChannel, ConnectorChannelHealth>>,
+  fallbackObservedAt = "",
+): ConnectorHealth | undefined {
+  const entries = CONNECTOR_CHANNELS.flatMap(c => channels[c] ? [[c, channels[c]!] as const] : []);
+  if (!entries.length) return undefined;
+  const matched = entries.filter(([, h]) => h.matched).map(([c]) => c);
+  const observedAt = entries.reduce((max, [, h]) => (h.observedAt > max ? h.observedAt : max), fallbackObservedAt);
+  const hasFault = entries.some(([, h]) => h.status === "fault");
+  const hasDegraded = entries.some(([, h]) => h.status === "degraded");
+  const status: ConnectorHealth["status"] = hasFault ? "fault" : hasDegraded ? "degraded" : "ok";
+  const outcome: NonNullable<ConnectorHealth["outcome"]> = hasFault ? "failed" : hasDegraded ? "partial" : matched.length ? "found" : "empty";
+  let summaryMessage: string | undefined;
+  if (status !== "ok") {
+    let latestAt = "";
+    for (const [, h] of entries) {
+      if (h.status === status && h.message && h.observedAt >= latestAt) {
+        latestAt = h.observedAt;
+        summaryMessage = h.message;
+      }
+    }
+  }
+  return {
+    status, outcome, observedAt,
+    ...(summaryMessage ? { message: summaryMessage } : {}),
+    ...(matched.length ? { matched } : {}),
+    channels,
+  };
+}
+
+function pruneMediaHealth(
+  health: ConnectorHealth | undefined,
+  previousDeclared: readonly ConnectorChannel[],
+  nextDeclared: readonly ConnectorChannel[],
+): ConnectorHealth | undefined {
+  if (!health) return undefined;
+  const declaredSet = new Set(nextDeclared);
+  if (health.channels) {
+    const kept: Partial<Record<ConnectorChannel, ConnectorChannelHealth>> = {};
+    let removed = false;
+    for (const c of CONNECTOR_CHANNELS) {
+      const entry = health.channels[c];
+      if (!entry) continue;
+      if (declaredSet.has(c)) kept[c] = entry;
+      else removed = true;
+    }
+    const staleMatched = health.matched?.some(c => !declaredSet.has(c)) ?? false;
+    if (!removed && !staleMatched) return health;
+    return summarizeChannelHealth(kept);
+  }
+  const removedDeclared = previousDeclared.some(c => !declaredSet.has(c));
+  const staleMatched = health.matched?.some(c => !declaredSet.has(c)) ?? false;
+  if (!removedDeclared && !staleMatched) return health;
+  if (!nextDeclared.length) return undefined;
+  const hasOverlap = previousDeclared.some(c => declaredSet.has(c));
+  if (health.matched?.length) {
+    const matched = CONNECTOR_CHANNELS.filter(c => declaredSet.has(c) && health.matched!.includes(c));
+    if (matched.length) return { ...health, matched };
+    if (health.status === "ok" || !hasOverlap) return undefined;
+    const { matched: _dropped, ...rest } = health;
+    return rest;
+  }
+  if (health.status === "ok" || !hasOverlap) return undefined;
+  return health;
 }
 
 function mergeMediaHealth(
@@ -291,10 +366,15 @@ function mergeMediaHealth(
   },
 ): ConnectorHealth | null {
   const msg = update.message ? update.message.slice(0, 300) : undefined;
-  const scope = update.channels?.length
+  const rawScope = update.channels?.length
     ? [...new Set([...update.channels, ...(update.matched ?? [])])]
     : undefined;
-  if (!scope) {
+  const scope = rawScope ?? (
+    existing?.channels && existing.observedAt > update.observedAt
+      ? [...new Set([...declaredChannels, ...(update.matched ?? [])])]
+      : undefined
+  );
+  if (!scope?.length) {
     if ((existing?.observedAt ?? "") > update.observedAt) return null;
     const matched = update.matched?.length ? CONNECTOR_CHANNELS.filter(c => update.matched!.includes(c)) : undefined;
     return {
@@ -348,29 +428,7 @@ function mergeMediaHealth(
     }
   }
   if (!updatedAny) return null;
-  const entries = CONNECTOR_CHANNELS.flatMap(c => nextChannels[c] ? [[c, nextChannels[c]!] as const] : []);
-  const matched = entries.filter(([, h]) => h.matched).map(([c]) => c);
-  const observedAt = entries.reduce((max, [, h]) => (h.observedAt > max ? h.observedAt : max), update.observedAt);
-  const hasFault = entries.some(([, h]) => h.status === "fault");
-  const hasDegraded = entries.some(([, h]) => h.status === "degraded");
-  const status: ConnectorHealth["status"] = hasFault ? "fault" : hasDegraded ? "degraded" : "ok";
-  const outcome: NonNullable<ConnectorHealth["outcome"]> = hasFault ? "failed" : hasDegraded ? "partial" : matched.length ? "found" : "empty";
-  let summaryMessage: string | undefined;
-  if (status !== "ok") {
-    let latestAt = "";
-    for (const [, h] of entries) {
-      if (h.status === status && h.message && h.observedAt >= latestAt) {
-        latestAt = h.observedAt;
-        summaryMessage = h.message;
-      }
-    }
-  }
-  return {
-    status, outcome, observedAt,
-    ...(summaryMessage ? { message: summaryMessage } : {}),
-    ...(matched.length ? { matched } : {}),
-    channels: nextChannels,
-  };
+  return summarizeChannelHealth(nextChannels, update.observedAt) ?? null;
 }
 
 export interface ServiceInput extends Credentials {
@@ -433,6 +491,7 @@ export async function addOrUpdateConnector(
     hasToken, lastProbe: probeOk(now), createdAt: existing?.createdAt ?? now, updatedAt: now,
   };
   let check: DiscoveryCheck | undefined;
+  let partial = false;
   if (opts.test) {
     const { checkSourceCapabilities } = await import("./discovery-verification");
     check = { sourceId: id, manifest: { status: "ok" }, ...(probed.diagnostics ? { diagnostics: probed.diagnostics } : {}) };
@@ -440,7 +499,7 @@ export async function addOrUpdateConnector(
     check = await checkSourceCapabilities({ item: { ...item, enabled: true }, ...credentials }, undefined,
       { keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode ? { episode } : {}) }, check, channels, opts.signal);
     const { media, subtitles } = check;
-    const partial = media ? canAcceptPartialInstall(media, channels ?? [], existing) : false;
+    partial = media ? canAcceptPartialInstall(media, channels ?? [], existing) : false;
     const mediaPassed = media ? (media.status === "found" || partial) && !!channels?.length &&
       channels.every(channel => media.matched?.includes(channel)) : !channels?.length && !!subtitles;
     if (!mediaPassed || (subtitles && (subtitles.search?.status !== "found" || subtitles.fetch?.status !== "found"))) {
@@ -469,13 +528,19 @@ export async function addOrUpdateConnector(
     const latest = current.items.find(sameSource);
     if (latest?.id !== existing?.id || latest?.rev !== existing?.rev) return conflict;
     if (!latest && current.items.length >= MAX_CONNECTORS) return limit;
+    if (partial && check?.media && !canAcceptPartialInstall(check.media, opts.test?.channels ?? [], latest)) {
+      return { ok: false, message: "实测未通过，原设置未改变。请核对测试片名、网盘和服务状态。", check };
+    }
+    const nextItem: StoredConnectorItem = { ...item };
     if (latest && !check) {
-      for (const key of ["lastHealth", "lastSubtitleSearch", "lastSubtitleFetch"] as const) {
-        if (latest[key]) item[key] = latest[key];
+      const lastHealth = pruneMediaHealth(latest.lastHealth, latest.manifest.capabilities.media, nextItem.manifest.capabilities.media);
+      if (lastHealth) nextItem.lastHealth = lastHealth;
+      for (const key of ["lastSubtitleSearch", "lastSubtitleFetch"] as const) {
+        if (latest[key]) nextItem[key] = latest[key];
       }
     }
-    const items = latest ? current.items.map(old => old.id === id ? item : old) : [...current.items, item];
-    return { value: { ok: true, item, ...(check ? { check } : {}) }, registry: { ...current, rev: current.rev + 1, items },
+    const items = latest ? current.items.map(old => old.id === id ? nextItem : old) : [...current.items, nextItem];
+    return { value: { ok: true, item: nextItem, ...(check ? { check } : {}) }, registry: { ...current, rev: current.rev + 1, items },
       ...(!keepKey ? { extra: [{ key: secretKey(id), value: hasToken ? JSON.stringify(secret) : "" }] } : {}) };
   }, registry === null && !opts.test, opts.recheck);
 }
@@ -588,6 +653,11 @@ export async function saveJsonSource(
   return mutateRegistry<ItemResult>(repo, accountId, current => {
     const latest = current.items.find(sameSource);
     if (latest?.id !== prior?.id || latest?.rev !== prior?.rev || (!prior && current.items.length >= MAX_CONNECTORS)) return conflict;
+    if (partialAllowed && !canAcceptPartialInstall(check.media, requiredChannels, latest)) {
+      return opts?.test
+        ? { ok: false, message: "测试没有覆盖指定网盘，原设置未改变。", check }
+        : { ok: false, message: "实测未通过。请检查服务、成功条件和结果字段，原设置未改变。", check };
+    }
     const items = prior ? current.items.map(i => i.id === id ? item : i) : [...current.items, item];
     return { value: { ok: true, item, check },
       registry: { ...current, rev: current.rev + 1, items }, extra: [{ key: secretKey(id), value: token ? JSON.stringify({ v: 1, origin, token }) : "" }] };
@@ -664,8 +734,12 @@ export async function reprobeConnector(repo: RegistryWriter, accountId: string, 
   return updateItem(repo, accountId, connectorId, (current, now) => {
     if (current.rev !== item.rev) return null;
     const changed = current.networkClass !== probed.networkClass || !isDeepStrictEqual(current.manifest, probed.manifest);
+    const lastHealth = pruneMediaHealth(current.lastHealth, current.manifest.capabilities.media, probed.manifest.capabilities.media);
+    const { lastHealth: _prevHealth, ...rest } = current;
     return {
-      ...current, manifest: probed.manifest, networkClass: probed.networkClass, lastProbe: probeOk(now),
+      ...rest,
+      ...(lastHealth ? { lastHealth } : {}),
+      manifest: probed.manifest, networkClass: probed.networkClass, lastProbe: probeOk(now),
       ...(changed ? { rev: current.rev + 1, updatedAt: now } : {}),
     };
   });

@@ -14,6 +14,7 @@ const accessKey = "fixture-source-key";
 const passcode = "F4kE";
 const cookie = "fixture-drive-cookie";
 const fixtureLink = "https://pan.quark.cn/s/FixtureOnly";
+const secondLink = "https://pan.quark.cn/s/OtherFixture";
 let stage = "runner checks";
 
 function service(requests) {
@@ -22,10 +23,18 @@ function service(requests) {
     if (req.method === "GET" && req.url === "/api/health" && !req.headers.authorization) {
       return send({ status: "ok", auth_enabled: true, channels_count: 1, plugins_enabled: true, plugin_count: 1 });
     }
+    if (req.method === "GET" && req.url === "/other/manifest.json") {
+      return send({ protocol: "mediary-connector", protocolVersion: 1, name: "Fixture B", version: "1.0.0",
+        capabilities: { media: ["quark"], subtitles: "none" } });
+    }
     if (req.method === "POST" && req.headers.authorization === "Bearer " + accessKey) {
       let text = "";
       req.setEncoding("utf8");
       for await (const chunk of req) text += chunk;
+      if (req.url === "/other/search" && JSON.parse(text).keyword === test.keyword) {
+        requests.searches++;
+        return send({ status: "ok", results: [{ kind: "share", brand: "quark", url: secondLink, title: test.keyword + " B" }] });
+      }
       if (req.url === "/api/auth/verify") return send({ valid: true });
       if (req.url === "/api/search" && JSON.parse(text).kw === test.keyword) {
         requests.searches++;
@@ -63,7 +72,7 @@ async function run() {
   };
   const requests = { searches: 0, rejected: 0, reflect: false };
   const server = service(requests);
-  let sourceId;
+  let sourceId, secondId;
   try {
     await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
     const baseUrl = "http://127.0.0.1:" + server.address().port;
@@ -84,7 +93,7 @@ async function run() {
         checkNoOrders(db);
 
         function safe(text) {
-          for (const secret of [manifest.token, accessKey, cookie, passcode, fixtureLink, "127.0.0.1", "ms_setup_"]) {
+          for (const secret of [manifest.token, accessKey, cookie, passcode, fixtureLink, secondLink, "127.0.0.1", "ms_setup_"]) {
             assert.ok(!text.includes(secret), "sensitive output");
           }
         }
@@ -161,6 +170,10 @@ async function run() {
           assert.equal(result.source.kind, "pansou");
           sourceId = result.source.id;
           assert.ok(sourceId);
+          const second = await cli("install", { kind: "connector", baseUrl: baseUrl + "/other", accessKey, test });
+          assert.ok(second.saved && second.verified && second.source.enabled);
+          secondId = second.source.id;
+          assert.ok(secondId && secondId !== sourceId);
           await page.reload();
         } else {
           await page.locator('nav[aria-label="主导航"]').waitFor();
@@ -171,17 +184,22 @@ async function run() {
         await row.getByText("已查到候选", { exact: true }).waitFor({ state: "attached" });
         assert.equal(await copy.count(), 0);
         const ready = await cli("doctor");
-        assert.deepEqual(ready.sources.map(source => [source.id, source.enabled, source.revision]), [[sourceId, true, 1]]);
+        assert.deepEqual(ready.sources.map(source => [source.id, source.enabled, source.revision]), [[sourceId, true, 1], [secondId, true, 1]]);
         assert.deepEqual(ready.drives[0].configured, test.channels);
         const verified = await cli("verify", { sourceId, ...test });
         assert.equal(verified.verified, true);
         assert.deepEqual(verified.check.media.matched, test.channels);
-        const searched = await cli("search", test);
+        const searched = await cli("search", { sourceIds: [sourceId], ...test });
         assert.equal(searched.status, "found");
         assert.equal(searched.total, 1);
         assert.deepEqual(searched.matched, test.channels);
         assert.ok(searched.candidates[0].title.startsWith(test.keyword));
         assert.deepEqual(searched.candidates[0].origins, [{ sourceId }]);
+        const merged = await cli("search", test);
+        assert.equal(merged.status, "found");
+        assert.equal(merged.total, 2);
+        assert.deepEqual(merged.candidates.map(c => c.origins[0].sourceId).sort(), [sourceId, secondId].sort());
+        assert.ok(merged.candidates.some(c => c.title === test.keyword + " B"));
         checkNoOrders(db);
         const drive = db.prepare("SELECT status, payload FROM connected_storages WHERE id = 'qa'").get();
         assert.ok(drive.status === "active" && JSON.parse(drive.payload).cookie === cookie);

@@ -4,9 +4,12 @@ import {
   CONNECTOR_CHANNELS,
   ExternalConnectorProvider,
   JsonSourceDefinitionSchema,
+  mergePostedAt,
+  normalizePostedAt,
   PANSOU_MANIFEST,
   ProwlarrResourceProvider,
   probePanSou,
+  validPostedAtMs,
   type ConnectorChannel,
   type ShareBrand,
 } from "../src/index.js";
@@ -383,6 +386,16 @@ describe("2. Order-independent deterministic deduplication and metadata merge", 
         // Must retain all distinct credits
         const expectedCredits = [...new Set(variants.map(v => `tg.${v.channel}`))].sort();
         expect(s1.candidates[0]?.origins?.map(o => o.upstream).sort()).toEqual(expectedCredits);
+        // Posted date must always be valid and witnessed by a row carrying the chosen title
+        const psPosted = typeof s1.candidates[0]?.providerPayload.postedAt === "string"
+          ? s1.candidates[0].providerPayload.postedAt
+          : undefined;
+        if (psPosted !== undefined) {
+          expect(validPostedAtMs(psPosted)).not.toBeNull();
+          expect(variants.some(v => v.title === s1.candidates[0]?.title && normalizePostedAt(v.datetime) === psPosted)).toBe(true);
+        } else {
+          expect(variants.every(v => v.title !== s1.candidates[0]?.title || normalizePostedAt(v.datetime) === undefined)).toBe(true);
+        }
 
         // Generic v1 connector with same duplicate variants (plus sizeBytes)
         const buildV1 = (list: typeof variants) => list.map(v => ({
@@ -391,7 +404,7 @@ describe("2. Order-independent deterministic deduplication and metadata merge", 
           title: v.title,
           url: hosts[v.aliasIdx % hosts.length]! + code,
           ...(v.password ? { password: v.password } : {}),
-          ...(v.datetime && !v.datetime.startsWith("0001-") ? { postedAt: v.datetime } : {}),
+          ...(v.datetime ? { postedAt: v.datetime } : {}),
           ...(v.sizeBytes !== undefined ? { sizeBytes: v.sizeBytes } : {}),
           upstream: `tg.${v.channel}`,
         }));
@@ -409,6 +422,15 @@ describe("2. Order-independent deterministic deduplication and metadata merge", 
         expect(v1c.id).toBe(v1a.id);
         expect(v1b.candidates[0]).toEqual(v1a.candidates[0]);
         expect(v1c.candidates[0]).toEqual(v1a.candidates[0]);
+        const v1Posted = typeof v1a.candidates[0]?.providerPayload.postedAt === "string"
+          ? v1a.candidates[0].providerPayload.postedAt
+          : undefined;
+        if (v1Posted !== undefined) {
+          expect(validPostedAtMs(v1Posted)).not.toBeNull();
+          expect(variants.some(v => v.title === v1a.candidates[0]?.title && normalizePostedAt(v.datetime) === v1Posted)).toBe(true);
+        } else {
+          expect(variants.every(v => v.title !== v1a.candidates[0]?.title || normalizePostedAt(v.datetime) === undefined)).toBe(true);
+        }
 
         // Prowlarr duplicate infoHash with varying metadata across indexers
         const buildProwlarr = (list: typeof variants) => list.map(v => ({
@@ -461,6 +483,123 @@ describe("2. Order-independent deterministic deduplication and metadata merge", 
       fetchImpl,
     }), { keyword: "样片", workflowRunId: "acq-order-run" });
     expect(snap.candidates.map(c => c.type)).toEqual(distinct.map(d => d.channel));
+  });
+
+  it("binds postedAt to the chosen title on title disagreement, keeps same-title complements, and omits invalid dates", async () => {
+    const brandArb = fc.constantFrom<ShareBrand>("115", "quark", "uc", "guangya", "123", "tianyi");
+    const winnerDateArb = fc.constantFrom(
+      "2026-12-15",
+      undefined,
+      "0001-01-01T00:00:00Z",
+      "1970-01-01T00:00:00Z",
+      "2026-02-30",
+      "not-a-date",
+      "2026-12-15 (yesterday)",
+    );
+    await fc.assert(fc.asyncProperty(
+      brandArb,
+      winnerDateArb,
+      fc.boolean(),
+      fc.boolean(),
+      async (brand, winnerDate, splitSameTitle, includeUntitledDated) => {
+        const url = shareHosts[brand][0]! + (brand === "123" || brand === "guangya" ? "Coherent-01_a" : "Coherent01");
+        const expectedDate = normalizePostedAt(winnerDate);
+
+        // Generic v1 connector rows: S01E01 wins via password; S01E02 carries a newer date that must NOT migrate onto S01E01.
+        const v1Rows: Array<Record<string, unknown>> = splitSameTitle
+          ? [
+              { kind: "share", brand, title: "剧集 S01E01", url, password: "ABCD", upstream: "tg.a" },
+              { kind: "share", brand, title: "剧集 S01E02", url, postedAt: "2026-12-16", upstream: "tg.b" },
+              { kind: "share", brand, title: "剧集 S01E01", url, ...(winnerDate ? { postedAt: winnerDate } : {}), upstream: "tg.c" },
+            ]
+          : [
+              { kind: "share", brand, title: "剧集 S01E01", url, password: "ABCD", ...(winnerDate ? { postedAt: winnerDate } : {}), upstream: "tg.a" },
+              { kind: "share", brand, title: "剧集 S01E02", url, postedAt: "2026-12-16", upstream: "tg.b" },
+            ];
+        const runV1 = (results: typeof v1Rows) => new ExternalConnectorProvider({
+          baseUrl,
+          connectorId: "coherent-v1",
+          channels: [brand],
+          fetchImpl: async () => Response.json({ status: "ok", results }),
+        }).search({ keyword: "剧集" });
+        const [vFwd, vRev] = await Promise.all([runV1(v1Rows), runV1([...v1Rows].reverse())]);
+        expect(vFwd.id).toBe(vRev.id);
+        expect(vFwd.candidates).toHaveLength(1);
+        expect(vFwd.candidates[0]).toEqual(vRev.candidates[0]);
+        expect(vFwd.candidates[0]?.title).toBe("剧集 S01E01");
+        expect(vFwd.candidates[0]?.providerPayload.password).toBe("ABCD");
+        expect(vFwd.candidates[0]?.providerPayload.postedAt).toBe(expectedDate);
+
+        // PanSou rows with the same disagreement plus optional untitled dated row (must not contaminate conflicting titles).
+        const psRows: Array<Record<string, unknown>> = splitSameTitle
+          ? [
+              { title: "剧集 S01E01", channel: "a", links: [{ type: brand, url, password: "ABCD" }] },
+              { title: "剧集 S01E02", channel: "b", datetime: "2026-12-16", links: [{ type: brand, url }] },
+              { title: "剧集 S01E01", channel: "c", ...(winnerDate ? { datetime: winnerDate } : {}), links: [{ type: brand, url }] },
+            ]
+          : [
+              { title: "剧集 S01E01", channel: "a", ...(winnerDate ? { datetime: winnerDate } : {}), links: [{ type: brand, url, password: "ABCD" }] },
+              { title: "剧集 S01E02", channel: "b", datetime: "2026-12-16", links: [{ type: brand, url }] },
+            ];
+        if (includeUntitledDated) {
+          psRows.push({ channel: "d", datetime: "2026-12-17", links: [{ type: brand, url }] });
+        }
+        const runPs = (results: typeof psRows) => runSearch(new ExternalConnectorProvider({
+          baseUrl,
+          driver: "pansou",
+          connectorId: "coherent-ps",
+          channels: [brand],
+          fetchImpl: async target => {
+            if (new URL(String(target)).pathname.endsWith("/api/health")) {
+              return Response.json({ ...healthyPanSou, auth_enabled: false });
+            }
+            return Response.json({ code: 0, data: { total: results.length, results } });
+          },
+        }), { keyword: "剧集" });
+        const [pFwd, pRev] = await Promise.all([runPs(psRows), runPs([...psRows].reverse())]);
+        expect(pFwd.id).toBe(pRev.id);
+        expect(pFwd.candidates).toHaveLength(1);
+        expect(pFwd.candidates[0]).toEqual(pRev.candidates[0]);
+        expect(pFwd.candidates[0]?.title).toBe("剧集 S01E01");
+        expect(pFwd.candidates[0]?.providerPayload.password).toBe("ABCD");
+        expect(pFwd.candidates[0]?.providerPayload.postedAt).toBe(expectedDate);
+      },
+    ), {
+      ...pbt,
+      numRuns: 18,
+      examples: [
+        ["quark", "2026-12-15", false, false],
+        ["quark", undefined, false, true],
+        ["quark", "2026-12-15", true, true],
+        ["115", "2026-02-30", false, false],
+        ["123", "not-a-date", true, false],
+      ],
+    });
+
+    // Invalid dates must never be chosen by fallback comparison or published in payloads.
+    for (const [a, b] of [
+      ["not-a-date", "also-bad"],
+      ["0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z"],
+      ["2026-02-30", "2026-06-01 (today)"],
+      ["   ", "2026-99-99"],
+    ] as const) {
+      expect(mergePostedAt(a, b)).toBeUndefined();
+      expect(mergePostedAt(b, a)).toBeUndefined();
+    }
+    const invalidOnly = await new ExternalConnectorProvider({
+      baseUrl,
+      connectorId: "invalid-date-v1",
+      channels: ["quark"],
+      fetchImpl: async () => Response.json({
+        status: "ok",
+        results: [
+          { kind: "share", brand: "quark", title: "样片", url: "https://pan.quark.cn/s/Inv01", postedAt: "not-a-date" },
+          { kind: "share", brand: "quark", title: "样片", url: "https://pan.quark.cn/s/Inv01", postedAt: "2026-02-30" },
+        ],
+      }),
+    }).search({ keyword: "样片" });
+    expect(invalidOnly.candidates).toHaveLength(1);
+    expect(invalidOnly.candidates[0]?.providerPayload.postedAt).toBeUndefined();
   });
 });
 

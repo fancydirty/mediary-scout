@@ -9,7 +9,9 @@ import {
 import { addOrUpdateConnector, CONNECTOR_REGISTRY_KEY, resetConnectorProbeRateLimitForTests } from "../connector-registry";
 import { createCueTools } from "./cue-tools";
 import { checkCueResources } from "./resource-check";
-import { createCueTurnGuard, type VerifiedCueMedia } from "./turn-guard";
+import {
+  CUE_VERIFIED_MEDIA_PART, createCueTurnGuard, cueMediaFromStoredParts, parseCueMediaList, type VerifiedCueMedia,
+} from "./turn-guard";
 
 const state = vi.hoisted(() => ({
   repo: null as InMemoryWorkflowRepository | null, provider: null as ResourceProvider | null, providerCall: vi.fn(),
@@ -24,7 +26,7 @@ vi.mock("../workflow-runtime", async load => {
   const actual = await load<typeof import("../workflow-runtime")>();
   return {
     ...actual, getWorkflowRepository: () => state.repo!,
-    tmdbSeasonMetadataSync: () => state.seasonSync ?? actual.tmdbSeasonMetadataSync(),
+    tmdbSeasonMetadataSync: () => state.seasonSync ?? undefined,
     getWorkerResourceProvider: async (...args: Parameters<typeof actual.getWorkerResourceProvider>) => {
       state.providerCall(...args);
       return state.provider ?? actual.getWorkerResourceProvider(...args);
@@ -46,7 +48,8 @@ async function drive(provider: string, id = provider, login = true) {
     payload: login ? { cookie: "private-drive-cookie" } : {}, createdAt });
 }
 function tools(reply: string | string[] = "[1]", verified: readonly VerifiedCueMedia[] = [movie], focus?: VerifiedCueMedia,
-  storageId: string | null = null, allowProxyStreams = true, previousEvidence: VerifiedCueMedia[] = []) {
+  storageId: string | null = null, allowProxyStreams = true, previousEvidence: VerifiedCueMedia[] = [],
+  current = previousEvidence.length ? "有就帮我收了" : "查查有没有资源，别帮我收。") {
   const turnGuard = createCueTurnGuard({ verifiedMedia: verified });
   const model = new MockLanguageModelV3({ doGenerate: async () => ({
     content: [{ type: "text", text: typeof reply === "string" ? reply : reply.shift() ?? "" }],
@@ -55,7 +58,7 @@ function tools(reply: string | string[] = "[1]", verified: readonly VerifiedCueM
   }) });
   const signal = new AbortController().signal;
   const api = createCueTools({ repo, accountId, scope: { accountId, connectedStorageId: storageId }, llmCfg: {}, turnGuard, direct: {
-    id: "lookup", current: previousEvidence.length ? "有就帮我收了" : "查查有没有资源，别帮我收。", previous: [], previousEvidence, model: () => model,
+    id: "lookup", current, previous: [], previousEvidence, model: () => model,
     signal, allowProxyStreams, focus,
   } });
   const lookup = () => api.checkMovieResources.execute!({ tmdbId: movie.tmdbId }, call);
@@ -70,7 +73,7 @@ beforeEach(() => {
   state.providerCall.mockReset();
   state.dispatch.mockClear();
   vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
-  for (const name of ["MEDIA_TRACK_PLATFORM_KIND", "MEDIA_TRACK_STORAGE_ADAPTER", "MEDIA_TRACK_DESKTOP", "PROWLARR_API_KEY", "PROWLARR_BASE_URL"]) {
+  for (const name of ["MEDIA_TRACK_PLATFORM_KIND", "MEDIA_TRACK_STORAGE_ADAPTER", "MEDIA_TRACK_DESKTOP", "MEDIA_TRACK_SEARCH_PROVIDER", "PROWLARR_API_KEY", "PROWLARR_BASE_URL"]) {
     vi.stubEnv(name, undefined);
   }
 });
@@ -411,7 +414,7 @@ it("checks untracked tv/anime seasons read-only via verified media + TMDB metada
   expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
     .toMatchObject({ status: "unconfigured", sourceSetup: "configure", episodeNumber: 3, obtained: false, playable: false, aired: true });
 
-  // 3. Configured source hit + explicit episode bounds + untracked single-episode fill refused while full-series acquire preserved
+  // 3. Configured source hit + explicit episode bounds + untracked single-episode fill refused while unconditional full-series acquire preserved and conditional full-series refused without evidence
   state.provider = new FakeResourceProvider({ keywordResults: { [show.title]: [{ title: "独立样片 S01E03" }] } });
   const live = tools(["[1]", JSON.stringify({ action: "acquire_episode", key: "tv:42", seasonNumber: 1, episodeNumber: 3, conditional: true })],
     [show], show, "quark", true, [show]);
@@ -421,25 +424,49 @@ it("checks untracked tv/anime seasons read-only via verified media + TMDB metada
   expect(await live.api.acquireSeries.execute!({ tmdbId: show.tmdbId, mediaType: "tv", seasonNumber: 1, episodeNumber: 3, title: show.title, reason: "单集" }, call))
     .toMatchObject({ ok: false, status: "not_tracked" });
   expect(state.dispatch).not.toHaveBeenCalled();
-  const fullSeries = tools(JSON.stringify({ action: "acquire", key: "tv:42", conditional: false }), [show], show, "quark", true, [show]);
+  const conditionalFull = tools(
+    JSON.stringify({ action: "acquire", key: "tv:42", conditional: true }),
+    [show], show, "quark", true, [show], "有就帮我收了",
+  );
+  expect(await conditionalFull.api.acquireSeries.execute!({ tmdbId: show.tmdbId, mediaType: "tv", title: show.title, reason: "条件全剧" }, call))
+    .toMatchObject({ ok: false, status: "not_requested" });
+  expect(state.dispatch).not.toHaveBeenCalled();
+  const fullSeries = tools(
+    JSON.stringify({ action: "acquire", key: "tv:42", conditional: false }),
+    [show], show, "quark", true, [show], "帮我收整部剧",
+  );
   expect(await fullSeries.api.acquireSeries.execute!({ tmdbId: show.tmdbId, mediaType: "tv", title: show.title, reason: "全剧追更" }, call))
     .toMatchObject({ ok: true, status: "queued" });
   expect(state.dispatch).toHaveBeenCalledTimes(1);
   state.dispatch.mockClear();
 
-  // 4. Explicit episode > totalEpisodes, unaired latest, missing/not-found TMDB metadata -> unknown_episode without search
+  // 4. Explicit episode > totalEpisodes, unaired latest, contradictory bounds, TMDB 404/error, or missing TMDB sync -> never searches
   state.providerCall.mockClear();
   expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1, episodeNumber: 6 }, call))
     .toMatchObject({ status: "unknown_episode" });
   state.seasonSync = async () => ({ totalEpisodes: 12, latestAiredEpisode: 0 });
   expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
     .toMatchObject({ status: "unknown_episode" });
-  state.seasonSync = async () => { const err = new Error("missing season"); err.name = "TmdbNotFoundError"; throw err; };
-  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 9 }, call))
+  const contradictorySync = vi.fn(async () => ({ totalEpisodes: 5, latestAiredEpisode: 8 }));
+  state.seasonSync = contradictorySync;
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1, episodeNumber: 5 }, call))
     .toMatchObject({ status: "unknown_episode" });
+  expect(contradictorySync).toHaveBeenCalledTimes(1);
+  const notFoundSync = vi.fn(async () => { const err = new Error("missing season"); err.name = "TmdbNotFoundError"; throw err; });
+  state.seasonSync = notFoundSync;
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unknown_episode" });
+  expect(notFoundSync).toHaveBeenCalledTimes(1);
+  const errorSync = vi.fn(async () => { throw new Error("tmdb timeout"); });
+  state.seasonSync = errorSync;
+  expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
+    .toMatchObject({ status: "unavailable" });
+  expect(errorSync).toHaveBeenCalledTimes(1);
+  vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
   state.seasonSync = null;
   expect(await tools("[]", [show], show, "quark").api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1 }, call))
     .toMatchObject({ status: "unknown_episode" });
+  vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", undefined);
   expect(state.providerCall).not.toHaveBeenCalled();
 
   // 5. Cross-device unverified host check (nativePlayback: true) MUST NOT widen to untracked seasons
@@ -513,4 +540,79 @@ it("never leaks driveKey or providerUid into tool outputs, turnGuard history exp
     .toMatchObject({ ok: false, status: "unconfigured", sourceSetup: "configure" });
   expect(state.providerCall).toHaveBeenCalledWith(expect.anything(), ["quark"], accountId, repo, expect.objectContaining({ readOnly: true }));
   expect(state.dispatch).not.toHaveBeenCalled();
+});
+
+it("preserves partial:true across verified, fresh, approval, and history restoration only for positive found hits without leaking private fields", async () => {
+  const secretUid = "secret_partial_uid_54321";
+  await repo.upsertConnectedStorage({ id: "quark", accountId, provider: "quark", providerUid: secretUid, payload: { cookie: "q=1" }, createdAt });
+  const show = { ...movie, mediaType: "tv" as const, seasonNumber: 1 };
+  state.seasonSync = async () => ({ totalEpisodes: 6, latestAiredEpisode: 3 });
+  const provider = state.provider = new FakeResourceProvider({ keywordResults: { [show.title]: [{ title: "独立样片 S01E03" }] } });
+  const healthy = await provider.search({ keyword: show.title });
+  vi.spyOn(provider, "search").mockResolvedValue({ ...healthy, sourceHealth: { status: "degraded", unhealthySources: ["other"] } });
+
+  const run = tools(["[1]"], [show], show, "quark");
+  const out = await run.api.checkEpisodeResources.execute!({ tmdbId: show.tmdbId, seasonNumber: 1, episodeNumber: 3 }, call);
+  expect(out).toMatchObject({ status: "found", count: 1, partial: true, episodeNumber: 3 });
+
+  const restored = cueMediaFromStoredParts("assistant", [{ type: CUE_VERIFIED_MEDIA_PART, data: run.turnGuard.getApprovalMedia() }]);
+  for (const list of [run.turnGuard.getFreshMedia(), run.turnGuard.getVerifiedMedia(), run.turnGuard.getApprovalMedia(), restored]) {
+    expect(list[0]?.lookup?.partial).toBe(true);
+    expect(JSON.stringify(list)).not.toMatch(/driveKey|sourceSetup|setup|secret_partial_uid_54321|127\.0\.0\.1|https?:\/\//);
+  }
+
+  // Positive found with injected private fields retains partial:true and strips private data; non-found or count=0 never retains partial
+  await fc.assert(fc.property(
+    fc.constantFrom("found", "empty", "inconclusive", "unavailable", "unconfigured", "offline", "unknown_episode"),
+    fc.integer({ min: 0, max: 3 }),
+    fc.boolean(),
+    (status, count, partial) => {
+      const guard = createCueTurnGuard();
+      const raw = {
+        ...show,
+        lookup: {
+          tmdbId: show.tmdbId, mediaType: "tv" as const, seasonNumber: 1, episodeNumber: 3,
+          status, count, obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now(),
+          partial, driveKey: `quark:${secretUid}`, sourceSetup: "repair", setup: "private-setup", baseUrl: "http://127.0.0.1:8787",
+        } as unknown as VerifiedCueMedia["lookup"],
+      };
+      guard.rememberMedia([raw], true);
+      guard.rememberApprovalMedia(raw);
+      const shouldKeep = partial === true && status === "found" && count > 0;
+      for (const list of [guard.getFreshMedia(), guard.getVerifiedMedia(), guard.getApprovalMedia(), parseCueMediaList([raw])]) {
+        expect(list).toHaveLength(1);
+        expect(JSON.stringify(list)).not.toMatch(/driveKey|sourceSetup|private-setup|secret_partial_uid_54321|127\.0\.0\.1/);
+        if (shouldKeep) {
+          expect(list[0]!.lookup?.partial).toBe(true);
+        } else {
+          expect(list[0]!.lookup).not.toHaveProperty("partial");
+        }
+      }
+    },
+  ), {
+    examples: [["found", 1, true], ["found", 0, true], ["found", 1, false], ["empty", 0, true], ["inconclusive", 0, true]],
+    numRuns: 30,
+  });
+});
+
+it("rejects contradictory untracked TMDB episode bounds (latestAired > total) across all episodes without calling search", async () => {
+  const show = { tmdbId: 64, mediaType: "tv" as const, title: "边界样片", year: 2024, seasonNumber: 1 };
+  const provider = new FakeResourceProvider({ keywordResults: { [show.title]: [{ title: "边界样片 S01E01" }] } });
+  const searchSpy = vi.spyOn(provider, "search");
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 24 }),
+    fc.integer({ min: 1, max: 10 }),
+    async (totalEpisodes, extraAired) => {
+      searchSpy.mockClear();
+      const latestAiredEpisode = totalEpisodes + extraAired;
+      state.seasonSync = async () => ({ totalEpisodes, latestAiredEpisode });
+      const res = await checkCueResources({
+        localOnly: true, accountId, repo, provider,
+        target: { tmdbId: show.tmdbId, mediaType: "tv", seasonNumber: 1, episodeNumber: totalEpisodes },
+        verifiedMedia: { title: show.title, year: show.year },
+      });
+      expect(res.status).toBe("unknown_episode");
+      expect(searchSpy).not.toHaveBeenCalled();
+    },
+  ), { numRuns: 12 });
 });

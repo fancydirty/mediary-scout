@@ -8,13 +8,16 @@ import {
   type ConnectorChannel,
 } from "@media-track/workflow";
 import {
+  CONNECTOR_REGISTRY_KEY,
   addOrUpdateConnector,
   listConnectorsForUi,
   readConnectorBindings,
   recheckConnector,
   recordConnectorSearchHealth,
+  reprobeConnector,
   resetConnectorProbeRateLimitForTests,
   saveJsonSource,
+  type ConnectorHealth,
 } from "./connector-registry";
 import { mediaProvider } from "./discovery-sources";
 import { inspectCueSources, sourceSetupForDrive } from "./cue/source-setup";
@@ -365,4 +368,298 @@ it("applies one evidence-based partial install & safe-replacement policy across 
     expect(blockedReplace.ok).toBe(false);
     expect((await listConnectorsForUi(repo2, owner))[0]?.rev).toBe(1);
   });
+});
+
+it("re-evaluates partial replacement against latest registry state on commit and excludes empty lookups from verified hits", async () => {
+  const def = JSON.stringify({
+    protocol: "mediary-source",
+    schemaVersion: 1,
+    id: "race_idx",
+    version: "1.0.0",
+    name: "Race Index",
+    channels: ["quark", "uc"],
+    auth: "none",
+    request: { method: "GET", path: "/list", fields: { keyword: "q" } },
+    response: {
+      results: "rows",
+      success: { path: "ok", equals: true },
+      total: "total",
+      fields: { title: "name", url: "link", channel: "kind" },
+    },
+  });
+  const testQuark = { keyword: "样片", channels: ["quark"] as ConnectorChannel[] };
+  const testUc = { keyword: "样片", channels: ["uc"] as ConnectorChannel[] };
+
+  let currentHandler: (pathname: string) => Promise<unknown> = async () => ({ status: "ok", results: [] });
+  const server = createServer(async (req, res) => {
+    res.setHeader("content-type", "application/json");
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/manifest.json") {
+      return res.end(JSON.stringify({
+        protocol: "mediary-connector",
+        protocolVersion: 1,
+        name: "Race V1",
+        version: "1.0.0",
+        capabilities: { media: ["quark", "uc"], subtitles: "none" },
+      }));
+    }
+    res.end(JSON.stringify(await currentHandler(pathname)));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    for (const kind of ["json", "v1"] as const) {
+      const runInstall = (
+        repo: InMemoryWorkflowRepository,
+        testReq: { keyword: string; channels: ConnectorChannel[] },
+        hitChannel: ShareDriveChannel,
+        truncated: boolean,
+        replace?: { id: string; rev: number },
+        inFlight?: () => Promise<void>,
+      ) => {
+        currentHandler = async () => {
+          if (inFlight) await inFlight();
+          const hit = validHit(hitChannel);
+          return kind === "json"
+            ? { ok: true, total: truncated ? 5 : 1, rows: [{ kind: hitChannel, name: hit.title, link: shareBase[hitChannel] }] }
+            : { status: truncated ? "degraded" : "ok", ...(truncated ? { reason: "truncated" } : {}), results: [hit] };
+        };
+        const opts = { test: testReq, ...(replace ? { replace } : {}) };
+        return kind === "json"
+          ? saveJsonSource(repo, owner, { baseUrl, definition: def, test: testReq, ...(replace ? { replace } : {}) }, opts)
+          : addOrUpdateConnector(repo, owner, { baseUrl }, opts);
+      };
+
+      // 1. Concurrent same-revision hit on uc (both full found and degraded partial hit) blocks partial quark-only replacement.
+      for (const concurrentMode of ["found", "partial_hit"] as const) {
+        resetConnectorProbeRateLimitForTests();
+        const repo = new InMemoryWorkflowRepository();
+        const initial = await runInstall(repo, testQuark, "quark", false);
+        expect(initial.ok).toBe(true);
+        if (!initial.ok) continue;
+        const { id, rev } = initial.item;
+
+        const blocked = await runInstall(repo, testQuark, "quark", true, { id, rev }, async () => {
+          if (concurrentMode === "found") {
+            await recordConnectorSearchHealth(repo, owner, id, rev, "ok", undefined, "lastHealth", "found", ["uc"], ["uc"]);
+          } else {
+            await recordConnectorSearchHealth(repo, owner, id, rev, "degraded", "upstream", "lastHealth", "partial", ["uc"], ["uc"]);
+          }
+        });
+        expect(blocked.ok).toBe(false);
+        const [afterBlocked] = await listConnectorsForUi(repo, owner);
+        expect(afterBlocked?.rev).toBe(rev);
+        expect(afterBlocked?.lastHealth?.matched).toContain("uc");
+      }
+
+      // 2. Confirmed empty lookup on uc must NOT count as a prior hit, while existing quark hit protection stays intact.
+      resetConnectorProbeRateLimitForTests();
+      const repo = new InMemoryWorkflowRepository();
+      const initial = await runInstall(repo, testQuark, "quark", false);
+      expect(initial.ok).toBe(true);
+      if (!initial.ok) continue;
+      const { id, rev } = initial.item;
+
+      await recordConnectorSearchHealth(repo, owner, id, rev, "ok", undefined, "lastHealth", "empty", [], ["uc"]);
+      // Still cannot drop the previously verified quark hit by testing uc alone.
+      const dropQuark = await runInstall(repo, testUc, "uc", true, { id, rev });
+      expect(dropQuark.ok).toBe(false);
+      // Covering quark succeeds because uc's empty lookup is not a verified hit.
+      const keepQuark = await runInstall(repo, testQuark, "quark", true, { id, rev });
+      expect(keepQuark.ok).toBe(true);
+      if (keepQuark.ok) expect(keepQuark.item.rev).toBe(rev + 1);
+
+      // 3. Unscoped empty status=ok also cannot masquerade as verified coverage of all channels.
+      resetConnectorProbeRateLimitForTests();
+      const repoUnscoped = new InMemoryWorkflowRepository();
+      const seeded = await runInstall(repoUnscoped, testQuark, "quark", false);
+      expect(seeded.ok).toBe(true);
+      if (!seeded.ok) continue;
+      await recordConnectorSearchHealth(repoUnscoped, owner, seeded.item.id, seeded.item.rev, "ok", undefined, "lastHealth", "empty");
+      const replacedAfterUnscopedEmpty = await runInstall(
+        repoUnscoped, testQuark, "quark", true, { id: seeded.item.id, rev: seeded.item.rev },
+      );
+      expect(replacedAfterUnscopedEmpty.ok).toBe(true);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("applies older connector-wide faults only to channels older than the fault while preserving newer per-channel recoveries", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const allChannels: ShareDriveChannel[] = ["quark", "uc", "tianyi", "115", "123", "guangya"];
+  const base = Date.parse("2026-12-17T11:00:00.000Z");
+
+  await fc.assert(fc.asyncProperty(
+    fc.shuffledSubarray(allChannels, { minLength: 3, maxLength: 3 }),
+    async ([chOlder, chRecovered, chUnseen]) => {
+      resetConnectorProbeRateLimitForTests();
+      const repo = new InMemoryWorkflowRepository();
+      const manifestFetch: typeof fetch = async () => Response.json({
+        protocol: "mediary-connector",
+        protocolVersion: 1,
+        name: "Global Fault Order",
+        version: "1.0.0",
+        capabilities: { media: [chOlder!, chRecovered!, chUnseen!], subtitles: "none" },
+      });
+
+      vi.setSystemTime(base);
+      const added = await addOrUpdateConnector(repo, owner, { baseUrl: "http://127.0.0.1:28934" }, { fetchImpl: manifestFetch });
+      if (!added.ok) throw new Error(added.message);
+      const { id, rev } = added.item;
+
+      // t1: chOlder hits.
+      vi.setSystemTime(base + 1000);
+      await recordConnectorSearchHealth(repo, owner, id, rev, "ok", undefined, "lastHealth", "found", [chOlder!], [chOlder!]);
+      // t3: chRecovered recovers independently later; chUnseen has never been queried.
+      vi.setSystemTime(base + 3000);
+      await recordConnectorSearchHealth(repo, owner, id, rev, "ok", undefined, "lastHealth", "found", [chRecovered!], [chRecovered!]);
+      // t2 (t1 < t2 < t3): delayed connector-wide fault arrives out of order.
+      vi.setSystemTime(base + 2000);
+      await recordConnectorSearchHealth(repo, owner, id, rev, "fault", "global outage");
+
+      const afterDelayed = await listConnectorsForUi(repo, owner);
+      expect(sourceSetupForDrive(providerForChannel[chRecovered!], afterDelayed, false)).toBe("ready");
+      expect(sourceSetupForDrive(providerForChannel[chOlder!], afterDelayed, false)).toBe("repair");
+      expect(sourceSetupForDrive(providerForChannel[chUnseen!], afterDelayed, false)).toBe("repair");
+      expect(afterDelayed[0]?.lastHealth?.matched).toEqual([chRecovered]);
+
+      // t0 (< t1): an even older global fault must be ignored completely.
+      vi.setSystemTime(base + 500);
+      await recordConnectorSearchHealth(repo, owner, id, rev, "fault", "stale outage");
+      const afterStale = await listConnectorsForUi(repo, owner);
+      expect(afterStale[0]?.lastHealth).toEqual(afterDelayed[0]?.lastHealth);
+
+      // t4 (> t3): a genuinely newer global fault supersedes all channels without stale per-channel map.
+      vi.setSystemTime(base + 4000);
+      await recordConnectorSearchHealth(repo, owner, id, rev, "fault", "fresh outage");
+      const afterFresh = await listConnectorsForUi(repo, owner);
+      expect(afterFresh[0]?.lastHealth?.channels).toBeUndefined();
+      expect(sourceSetupForDrive(providerForChannel[chRecovered!], afterFresh, false)).toBe("repair");
+      expect(sourceSetupForDrive(providerForChannel[chOlder!], afterFresh, false)).toBe("repair");
+      expect(sourceSetupForDrive(providerForChannel[chUnseen!], afterFresh, false)).toBe("repair");
+    },
+  ), { numRuns: 10 });
+});
+
+it("prunes removed channels from lastHealth on reprobe and manual same-source manifest update while preserving unchanged paths and legacy records", async () => {
+  const baseUrl = "http://127.0.0.1:28935";
+  const manifestOf = (media: ConnectorChannel[], version = "1.0.0"): typeof fetch => async () => Response.json({
+    protocol: "mediary-connector",
+    protocolVersion: 1,
+    name: "Dynamic Source",
+    version,
+    capabilities: { media, subtitles: media.length ? "none" : "text-v1" },
+  });
+
+  // 1. Per-channel hit & fault pruning on reprobeConnector and same-source addOrUpdateConnector (without test).
+  {
+    const repo = new InMemoryWorkflowRepository();
+    const added = await addOrUpdateConnector(repo, owner, { baseUrl }, { fetchImpl: manifestOf(["quark", "uc", "115"]) });
+    if (!added.ok) throw new Error(added.message);
+    const { id } = added.item;
+
+    await recordConnectorSearchHealth(repo, owner, id, 1, "fault", "quark broken", "lastHealth", "failed", [], ["quark"]);
+    await recordConnectorSearchHealth(repo, owner, id, 1, "ok", undefined, "lastHealth", "found", ["uc"], ["uc"]);
+    await recordConnectorSearchHealth(repo, owner, id, 1, "ok", undefined, "lastHealth", "found", ["115"], ["115"]);
+
+    // Unchanged manifest keeps lastHealth intact on reprobe.
+    const unchanged = await reprobeConnector(repo, owner, id, { fetchImpl: manifestOf(["quark", "uc", "115"]) });
+    expect(unchanged.ok).toBe(true);
+    if (!unchanged.ok) throw new Error(unchanged.message);
+    expect(unchanged.item.rev).toBe(1);
+    expect(unchanged.item.lastHealth?.status).toBe("fault");
+    expect(unchanged.item.lastHealth?.matched).toEqual(["115", "uc"]);
+
+    // Manual same-source update removing faulted quark clears the fault and preserves uc + 115 hits.
+    const manualDropFault = await addOrUpdateConnector(repo, owner, { baseUrl }, { fetchImpl: manifestOf(["uc", "115"], "1.1.0") });
+    expect(manualDropFault.ok).toBe(true);
+    if (!manualDropFault.ok) throw new Error(manualDropFault.message);
+    expect(manualDropFault.item.lastHealth).toMatchObject({ status: "ok", outcome: "found", matched: ["115", "uc"] });
+    expect(manualDropFault.item.lastHealth?.channels?.quark).toBeUndefined();
+    expect(manualDropFault.item.lastHealth?.message).toBeUndefined();
+
+    // Reprobe removing 115 drops 115 from matched/channels while keeping uc.
+    const reprobeDrop115 = await reprobeConnector(repo, owner, id, { fetchImpl: manifestOf(["uc"], "1.2.0") });
+    expect(reprobeDrop115.ok).toBe(true);
+    if (!reprobeDrop115.ok) throw new Error(reprobeDrop115.message);
+    expect(reprobeDrop115.item.lastHealth).toMatchObject({ status: "ok", outcome: "found", matched: ["uc"] });
+    expect(reprobeDrop115.item.lastHealth?.channels?.["115"]).toBeUndefined();
+
+    // Reprobe dropping the last recorded channel (uc -> tianyi) clears lastHealth completely.
+    const reprobeSwapAll = await reprobeConnector(repo, owner, id, { fetchImpl: manifestOf(["tianyi"], "1.3.0") });
+    expect(reprobeSwapAll.ok).toBe(true);
+    if (!reprobeSwapAll.ok) throw new Error(reprobeSwapAll.message);
+    expect(reprobeSwapAll.item.lastHealth).toBeUndefined();
+  }
+
+  // 2. Legacy records (without per-channel map) prune removed channels safely without losing remaining context.
+  const writeLegacyHealth = async (repo: InMemoryWorkflowRepository, health: ConnectorHealth) => {
+    const raw = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
+    const parsed = JSON.parse(raw!);
+    parsed.items[0].lastHealth = health;
+    await repo.setAccountSetting(owner, CONNECTOR_REGISTRY_KEY, JSON.stringify(parsed));
+  };
+
+  const legacyCases: Array<{
+    initial: ConnectorChannel[];
+    next: ConnectorChannel[];
+    legacy: ConnectorHealth;
+    expectHealth: (h: ConnectorHealth | undefined) => void;
+  }> = [
+    {
+      initial: ["quark", "uc"],
+      next: ["uc"],
+      legacy: { status: "ok", outcome: "found", observedAt: "2026-12-17T10:00:00.000Z", matched: ["quark", "uc"] },
+      expectHealth: h => expect(h).toMatchObject({ status: "ok", outcome: "found", matched: ["uc"] }),
+    },
+    {
+      initial: ["quark", "uc"],
+      next: ["uc"],
+      legacy: { status: "ok", outcome: "found", observedAt: "2026-12-17T10:00:00.000Z", matched: ["quark"] },
+      expectHealth: h => expect(h).toBeUndefined(),
+    },
+    {
+      initial: ["quark", "uc"],
+      next: ["uc"],
+      legacy: { status: "degraded", outcome: "partial", observedAt: "2026-12-17T10:00:00.000Z", matched: ["quark"], message: "upstream" },
+      expectHealth: h => {
+        expect(h).toMatchObject({ status: "degraded", outcome: "partial", message: "upstream" });
+        expect(h?.matched).toBeUndefined();
+      },
+    },
+    {
+      initial: ["quark", "uc"],
+      next: ["uc"],
+      legacy: { status: "fault", observedAt: "2026-12-17T10:00:00.000Z", message: "global failure" },
+      expectHealth: h => expect(h).toMatchObject({ status: "fault", message: "global failure" }),
+    },
+    {
+      initial: ["quark"],
+      next: ["uc"],
+      legacy: { status: "fault", observedAt: "2026-12-17T10:00:00.000Z", message: "old channel failure" },
+      expectHealth: h => expect(h).toBeUndefined(),
+    },
+    {
+      initial: ["quark", "uc"],
+      next: [],
+      legacy: { status: "fault", observedAt: "2026-12-17T10:00:00.000Z", message: "global failure" },
+      expectHealth: h => expect(h).toBeUndefined(),
+    },
+  ];
+
+  for (const [idx, scenario] of legacyCases.entries()) {
+    resetConnectorProbeRateLimitForTests();
+    const repo = new InMemoryWorkflowRepository();
+    const added = await addOrUpdateConnector(repo, owner, { baseUrl }, { fetchImpl: manifestOf(scenario.initial, `1.0.${idx}`) });
+    if (!added.ok) throw new Error(added.message);
+    await writeLegacyHealth(repo, scenario.legacy);
+    const updated = await reprobeConnector(repo, owner, added.item.id, { fetchImpl: manifestOf(scenario.next, `2.0.${idx}`) });
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) throw new Error(updated.message);
+    scenario.expectHealth(updated.item.lastHealth);
+  }
 });

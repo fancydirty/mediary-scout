@@ -19,9 +19,10 @@ import {
   type DiscoveryEndpointOptions,
 } from "./discovery-endpoint.js";
 import {
-  compareShareRank, compareTitleRank, connectorFailure, discoveryObservation, makeShareRank, makeTitleRank,
-  mergeOrigins, mergePostedAt, mergeSeeders, mergeSizeBytes, queryExclusion, replyHealth, skippedDiscovery, sortOrigins,
-  type DiscoveryOrigin, type DiscoveryObservation, type ShareRank, type TitleRank,
+  compareShareRank, compareTitleRank, connectorFailure, createPostedAtEvidence, discoveryObservation, makeShareRank,
+  makeTitleRank, mergeOrigins, mergeSeeders, mergeSizeBytes, normalizePostedAt, queryExclusion, recordPostedAtEvidence,
+  replyHealth, resolvePostedAtEvidence, skippedDiscovery, sortOrigins,
+  type DiscoveryOrigin, type DiscoveryObservation, type PostedAtEvidence, type ShareRank, type TitleRank,
 } from "./discovery-evidence.js";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
 import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
@@ -124,7 +125,7 @@ function buildCanonicalPayload(
     seeders?: number | undefined;
   },
 ): Record<string, unknown> {
-  const postedAt = fields.postedAt?.trim() || undefined;
+  const postedAt = normalizePostedAt(fields.postedAt);
   if (type === "magnet") {
     return {
       ...(postedAt ? { postedAt } : {}),
@@ -192,6 +193,7 @@ export function inspectConnectorReply(
     candidate: CandidateFact & { origins: DiscoveryOrigin[] };
     titleRank: TitleRank;
     shareRank?: ShareRank;
+    postedAt: PostedAtEvidence;
   };
   const seen = new Map<string, Tracked>();
   let accepted = 0;
@@ -222,22 +224,22 @@ export function inspectConnectorReply(
     const titleRank = makeTitleRank({ title: fact.title, password, postedAt, sizeBytes, seeders });
     const shareRank = fact.type !== "magnet" ? makeShareRank({ url, password, postedAt, sizeBytes }) : undefined;
     if (!prior) {
+      const postedAtEvidence = createPostedAtEvidence();
+      recordPostedAtEvidence(postedAtEvidence, { title: fact.title, hasOwnTitle: true, postedAt });
       const candidate = { ...fact, origins: [credit] };
-      seen.set(key, { candidate, titleRank, ...(shareRank ? { shareRank } : {}) });
+      seen.set(key, { candidate, titleRank, ...(shareRank ? { shareRank } : {}), postedAt: postedAtEvidence });
       facts.push(candidate);
       continue;
     }
     prior.candidate.origins = mergeOrigins(prior.candidate.origins, [credit]);
+    recordPostedAtEvidence(prior.postedAt, { title: fact.title, hasOwnTitle: true, postedAt });
     if (compareTitleRank(titleRank, prior.titleRank) > 0) {
       prior.titleRank = titleRank;
     }
     if (shareRank && (!prior.shareRank || compareShareRank(shareRank, prior.shareRank) > 0)) {
       prior.shareRank = shareRank;
     }
-    const mergedPostedAt = mergePostedAt(
-      typeof prior.candidate.providerPayload["postedAt"] === "string" ? prior.candidate.providerPayload["postedAt"] : undefined,
-      postedAt,
-    );
+    const mergedPostedAt = resolvePostedAtEvidence(prior.postedAt, prior.titleRank.title);
     const mergedSizeBytes = mergeSizeBytes(
       typeof prior.candidate.providerPayload["sizeBytes"] === "number" ? prior.candidate.providerPayload["sizeBytes"] : undefined,
       sizeBytes,
