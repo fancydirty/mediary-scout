@@ -250,7 +250,11 @@ function searchReport(result, query, show, singletons = emptySet) {
       sourceId(o.sourceId, activeSingletons);
     }
   }
-  const report = { status, ...reason(result.reason, activeSingletons), total, nextOffset, snapshotId, matched, searches };
+  const degraded = searches.some(s => s.status === "partial" || s.status === "failed");
+  const reportStatus = (status === "found" || status === "empty") && degraded
+    ? (searches.every(s => s.status === "failed" || s.status === "skipped") ? "failed" : "partial")
+    : status;
+  const report = { status: reportStatus, ...reason(result.reason, activeSingletons), total, nextOffset, snapshotId, matched, searches };
   if (show) report.candidates = candidates.map(c => ({
     channel: c.channel, title: c.title.replace(/(?:https?:\/\/|magnet:\?)[^\s]+|ms_setup_[\w-]+/giu, "…")
       .replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ").trim().slice(0, 240),
