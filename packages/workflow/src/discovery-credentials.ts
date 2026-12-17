@@ -18,6 +18,7 @@ const SCAN_WINDOW_LENGTH = 64 * 1024;
 const MIN_SCAN_OVERLAP = 4 * 1024;
 const MAX_SCAN_OVERLAP = 16 * 1024;
 const ASSIGNMENT_PREFIX_LOOKBACK = 48;
+const EDGE_ESCAPE_MARGIN = 32;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const NON_ASCII_RE = /[^\x00-\x7F]/;
 const COMBINING_MARK_RE = /[\u0300-\u036F]/;
@@ -107,11 +108,48 @@ function isAsciiAlphaNum(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
-function hasBoundaryMatch(haystack: string, needle: string): boolean {
+function isUnresolvedByteOrSurrogate(code: number): boolean {
+  return (code >= 0x80 && code <= 0xff) || (code >= 0xd800 && code <= 0xdfff);
+}
+
+function isLeftBoundary(haystack: string, at: number, hasLeftEdge: boolean): boolean {
+  if (at === 0) return !hasLeftEdge;
+  const code = haystack.charCodeAt(at - 1);
+  if (isAsciiAlphaNum(code)) return false;
+  if (
+    hasLeftEdge &&
+    at <= EDGE_ESCAPE_MARGIN &&
+    (code === 59 || code === 125 || isUnresolvedByteOrSurrogate(code))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isRightBoundary(haystack: string, after: number, hasRightEdge: boolean): boolean {
+  if (after === haystack.length) return !hasRightEdge;
+  const code = haystack.charCodeAt(after);
+  if (isAsciiAlphaNum(code)) return false;
+  if (
+    hasRightEdge &&
+    haystack.length - after <= EDGE_ESCAPE_MARGIN &&
+    (code === 37 || code === 38 || code === 92 || isUnresolvedByteOrSurrogate(code))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasBoundaryMatch(
+  haystack: string,
+  needle: string,
+  hasLeftEdge = false,
+  hasRightEdge = false,
+): boolean {
   for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + 1)) {
-    const after = at + needle.length;
-    if ((at === 0 || !isAsciiAlphaNum(haystack.charCodeAt(at - 1))) &&
-        (after === haystack.length || !isAsciiAlphaNum(haystack.charCodeAt(after)))) return true;
+    if (isLeftBoundary(haystack, at, hasLeftEdge) && isRightBoundary(haystack, at + needle.length, hasRightEdge)) {
+      return true;
+    }
   }
   return false;
 }
@@ -123,13 +161,21 @@ function isAssignmentDelimiter(code: number): boolean {
   );
 }
 
-function hasCredentialAssignmentMatch(haystack: string, needle: string): boolean {
+function hasCredentialAssignmentMatch(
+  haystack: string,
+  needle: string,
+  hasLeftEdge = false,
+  hasRightEdge = false,
+): boolean {
   for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + 1)) {
     if (at === 0 || !isAssignmentDelimiter(haystack.charCodeAt(at - 1))) continue;
-    const after = at + needle.length;
-    if (after < haystack.length && isAsciiAlphaNum(haystack.charCodeAt(after))) continue;
-    const prefix = haystack.slice(Math.max(0, at - ASSIGNMENT_PREFIX_LOOKBACK), at);
-    if (CREDENTIAL_ASSIGNMENT_PREFIX_RE.test(prefix)) return true;
+    if (!isRightBoundary(haystack, at + needle.length, hasRightEdge)) continue;
+    const prefixStart = Math.max(0, at - ASSIGNMENT_PREFIX_LOOKBACK);
+    const prefix = haystack.slice(prefixStart, at);
+    const matched = CREDENTIAL_ASSIGNMENT_PREFIX_RE.exec(prefix);
+    if (!matched) continue;
+    const boundaryPos = prefixStart + matched.index + (isAsciiAlphaNum(prefix.charCodeAt(matched.index)) ? 0 : 1);
+    if (isLeftBoundary(haystack, boundaryPos, hasLeftEdge)) return true;
   }
   return false;
 }
@@ -281,16 +327,18 @@ export function createDiscoveryCredentialGuard(spec: DiscoveryCredentialSpec): D
   );
   const scanStep = SCAN_WINDOW_LENGTH - scanOverlap;
 
+  const isRawVolatile = (needle: string): boolean => normalizeForScan(needle) !== needle || decodeOnce(needle).changed;
+  const rawBoundaryList = boundaryList.filter(isRawVolatile);
+  const rawAssignmentList = assignmentList.filter(isRawVolatile);
+
   const matchExact = (view: string): boolean => {
     if (!exactList.length) return false;
     const trimmed = view.trim();
     return exactList.some((exact) => view === exact || trimmed === exact);
   };
 
-  const matchDirect = (view: string): boolean =>
+  const matchSubstrings = (view: string): boolean =>
     subList.some((n) => view.includes(n)) ||
-    boundaryList.some((n) => hasBoundaryMatch(view, n)) ||
-    assignmentList.some((n) => hasCredentialAssignmentMatch(view, n)) ||
     hexList.some((h, i) => view.includes(h) || view.includes(hexUpperList[i]!));
 
   const matchHexInsensitive = (view: string): boolean => {
@@ -299,37 +347,59 @@ export function createDiscoveryCredentialGuard(spec: DiscoveryCredentialSpec): D
     return hexList.some((h) => lower.includes(h));
   };
 
-  const matchNormalized = (view: string, isWholeValue: boolean): boolean =>
-    (isWholeValue && matchExact(view)) || matchDirect(view) || matchHexInsensitive(view);
-
-  const matchDecodedStep = (step: DecodeStep, isWholeValue: boolean): { matched: boolean; normalized: string } => {
-    if (matchNormalized(step.text, isWholeValue)) return { matched: true, normalized: step.text };
-    if (!step.needsNormalize) return { matched: false, normalized: step.text };
-    const norm = normalizeForScan(step.text);
-    if (norm !== step.text && matchNormalized(norm, isWholeValue)) return { matched: true, normalized: norm };
-    return { matched: false, normalized: norm };
+  const matchStep = (
+    view: string,
+    isWholeValue: boolean,
+    hasLeftEdge: boolean,
+    hasRightEdge: boolean,
+    checkAllBounded: boolean,
+  ): boolean => {
+    const boundaries = checkAllBounded ? boundaryList : rawBoundaryList;
+    const assignments = checkAllBounded ? assignmentList : rawAssignmentList;
+    return (
+      (isWholeValue && matchExact(view)) ||
+      matchSubstrings(view) ||
+      matchHexInsensitive(view) ||
+      boundaries.some((n) => hasBoundaryMatch(view, n, hasLeftEdge, hasRightEdge)) ||
+      assignments.some((n) => hasCredentialAssignmentMatch(view, n, hasLeftEdge, hasRightEdge))
+    );
   };
 
-  const scanSegment = (segment: string, isWholeValue: boolean): boolean => {
+  const scanDecodedPipeline = (
+    base: string,
+    isWholeValue: boolean,
+    hasLeftEdge: boolean,
+    hasRightEdge: boolean,
+  ): boolean => {
+    let cur = base;
+    for (let depth = 0; depth < 2; depth++) {
+      const step = decodeOnce(cur);
+      if (!step.changed) {
+        return matchStep(cur, isWholeValue, hasLeftEdge, hasRightEdge, true);
+      }
+      if (matchStep(cur, isWholeValue, hasLeftEdge, hasRightEdge, false)) return true;
+      const next = step.needsNormalize ? normalizeForScan(step.text) : step.text;
+      if (next !== step.text && matchStep(step.text, isWholeValue, hasLeftEdge, hasRightEdge, false)) {
+        return true;
+      }
+      cur = next;
+    }
+    return matchStep(cur, isWholeValue, hasLeftEdge, hasRightEdge, true);
+  };
+
+  const scanSegment = (
+    segment: string,
+    isWholeValue: boolean,
+    hasLeftEdge: boolean,
+    hasRightEdge: boolean,
+  ): boolean => {
     const s0 = normalizeForScan(segment);
-    if (s0 !== segment) {
-      if ((isWholeValue && matchExact(s0)) || matchDirect(s0)) return true;
+    if (s0 !== segment && matchStep(segment, isWholeValue, hasLeftEdge, hasRightEdge, false)) {
+      return true;
     }
-    if (matchHexInsensitive(s0)) return true;
-
-    const d1 = decodeOnce(s0);
-    if (d1.changed) {
-      const r1 = matchDecodedStep(d1, isWholeValue);
-      if (r1.matched) return true;
-      const d2 = decodeOnce(r1.normalized);
-      if (d2.changed && matchDecodedStep(d2, isWholeValue).matched) return true;
-    }
-
+    if (scanDecodedPipeline(s0, isWholeValue, hasLeftEdge, hasRightEdge)) return true;
     if (hasSpaceNeedle && s0.includes("+")) {
-      const spaced = s0.replace(/\+/g, " ");
-      if (matchNormalized(spaced, isWholeValue)) return true;
-      const dSpaced = decodeOnce(spaced);
-      if (dSpaced.changed && matchDecodedStep(dSpaced, isWholeValue).matched) return true;
+      return scanDecodedPipeline(s0.replace(/\+/g, " "), isWholeValue, hasLeftEdge, hasRightEdge);
     }
     return false;
   };
@@ -337,23 +407,22 @@ export function createDiscoveryCredentialGuard(spec: DiscoveryCredentialSpec): D
   const matchesValue = (value: unknown): boolean => {
     if (typeof value !== "string" || value.length === 0) return false;
     if (value.length > MAX_SCAN_LENGTH) return true;
-    if (matchExact(value)) return true;
-    if (matchDirect(value)) return true;
+    if (matchExact(value) || matchSubstrings(value)) return true;
 
     if (value.length <= SCAN_WINDOW_LENGTH) {
-      return scanSegment(value, true);
+      return scanSegment(value, true, false, false);
     }
 
     if (exactList.length) {
       const trimmed = value.trim();
       if (trimmed.length <= SCAN_WINDOW_LENGTH && trimmed.length < value.length) {
-        return scanSegment(trimmed, true);
+        return scanSegment(trimmed, true, false, false);
       }
     }
 
     for (let start = 0; start < value.length; start += scanStep) {
       const end = Math.min(value.length, start + SCAN_WINDOW_LENGTH);
-      if (scanSegment(value.slice(start, end), false)) return true;
+      if (scanSegment(value.slice(start, end), false, start > 0, end < value.length)) return true;
       if (end === value.length) break;
     }
     return false;

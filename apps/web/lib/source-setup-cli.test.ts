@@ -474,6 +474,99 @@ it("keeps search private by default and exposes only safe candidate evidence on 
   }
 }, 30_000);
 
+it("fails closed when top-level found/empty conflicts with partial or failed searches while allowing unrelated skipped sources", async () => {
+  const otherId = randomUUID();
+  const thirdId = randomUUID();
+  const fourthId = randomUUID();
+  const candidate = { title: "合成样片 S1", channel: "quark", origins: [{ sourceId: id }] };
+  const skipped = [
+    { sourceId: otherId, status: "skipped", count: 0, reason: "disabled" },
+    { sourceId: thirdId, status: "skipped", count: 0, reason: "unsupported_type" },
+    { sourceId: fourthId, status: "skipped", count: 0, reason: "channel_mismatch" },
+  ];
+
+  // Top-level found with partial/truncated source -> partial + exit 1, preserving candidates & per-source receipts.
+  reply = {
+    status: "found", total: 1, nextOffset: null, candidates: [candidate],
+    searches: [{ sourceId: id, status: "partial", count: 1, matched: ["quark"], reason: "truncated" }],
+  };
+  expect(await cli(["search", "--candidates"], query)).toMatchObject({
+    code: 1,
+    data: {
+      status: "partial", total: 1, matched: ["quark"],
+      searches: [{ sourceId: id, status: "partial", count: 1, matched: ["quark"], reason: "truncated" }],
+      candidates: [{ channel: "quark", title: "合成样片 S1", origins: [{ sourceId: id }] }],
+    },
+  });
+
+  // Top-level found with one found + one failed -> partial + exit 1.
+  reply = {
+    status: "found", total: 1, nextOffset: null, candidates: [candidate],
+    searches: [media, { sourceId: otherId, status: "failed", count: 0, reason: "timeout" }],
+  };
+  expect(await cli(["search", "--candidates"], query)).toMatchObject({
+    code: 1,
+    data: {
+      status: "partial", total: 1, matched: ["quark"],
+      searches: [media, { sourceId: otherId, status: "failed", count: 0, reason: "timeout" }],
+      candidates: [{ channel: "quark", title: "合成样片 S1", origins: [{ sourceId: id }] }],
+    },
+  });
+
+  // Top-level found where every non-skipped source failed -> failed + exit 1, preserving candidates & receipts.
+  reply = {
+    status: "found", total: 1, nextOffset: null, candidates: [candidate],
+    searches: [{ sourceId: id, status: "failed", count: 0, reason: "upstream" }, skipped[0]],
+  };
+  expect(await cli(["search", "--candidates"], query)).toMatchObject({
+    code: 1,
+    data: {
+      status: "failed", total: 1, matched: ["quark"],
+      searches: [{ sourceId: id, status: "failed", count: 0, reason: "upstream" }, skipped[0]],
+      candidates: [{ channel: "quark", title: "合成样片 S1", origins: [{ sourceId: id }] }],
+    },
+  });
+
+  // Top-level empty with partial or mixed empty+failed -> partial + exit 1 (no false empty).
+  for (const searches of [
+    [{ sourceId: id, status: "partial", count: 0, reason: "truncated" }],
+    [{ sourceId: id, status: "empty", count: 0, matched: [] }, { sourceId: otherId, status: "failed", count: 0, reason: "timeout" }],
+  ]) {
+    reply = { status: "empty", total: 0, nextOffset: null, candidates: [], searches };
+    expect(await cli(["search"], query)).toMatchObject({ code: 1, data: { status: "partial", total: 0, searches } });
+  }
+
+  // Top-level empty where every non-skipped source failed -> failed + exit 1 (no false empty).
+  reply = {
+    status: "empty", total: 0, nextOffset: null, candidates: [],
+    searches: [{ sourceId: id, status: "failed", count: 0, reason: "timeout" }, skipped[0]],
+  };
+  expect(await cli(["search"], query)).toMatchObject({
+    code: 1,
+    data: { status: "failed", total: 0, searches: [{ sourceId: id, status: "failed", count: 0, reason: "timeout" }, skipped[0]] },
+  });
+
+  // Normal found/empty with unrelated skipped sources (disabled, unsupported_type, channel_mismatch) stay exit 0 with identical JSON.
+  reply = { status: "found", total: 1, nextOffset: null, candidates: [candidate], searches: [media, ...skipped] };
+  expect(await cli(["search", "--candidates"], query)).toEqual({
+    code: 0,
+    text: expect.any(String),
+    data: {
+      status: "found", total: 1, nextOffset: null, matched: ["quark"],
+      searches: [media, ...skipped],
+      candidates: [{ channel: "quark", title: "合成样片 S1", origins: [{ sourceId: id }] }],
+    },
+  });
+
+  const emptySearch = { sourceId: id, status: "empty", count: 0, matched: [] };
+  reply = { status: "empty", total: 0, nextOffset: null, candidates: [], searches: [emptySearch, ...skipped] };
+  expect(await cli(["search"], query)).toEqual({
+    code: 0,
+    text: expect.any(String),
+    data: { status: "empty", total: 0, nextOffset: null, matched: [], searches: [emptySearch, ...skipped] },
+  });
+}, 30_000);
+
 it("distinguishes a working subtitle search from a source that cannot return inline text", async () => {
   const subtitle = { ...source, kind: "connector", capabilities: { media: [], subtitles: "text-v1" } };
   const input = { ...install, kind: "connector", test: { keyword: "素材" } };

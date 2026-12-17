@@ -25,6 +25,9 @@ it("never copies an arbitrary host, URL fragment, session secret or page-provide
   const local = "http://192.168.3.8:3030";
   expect(sourceSetupPrompt(false, { origin: local, ticket })).toContain(local);
   expect(sourceSetupPrompt(true, { origin: local, ticket })).not.toContain("--desktop");
+  for (const bad of [ticket.slice(1), ticket + "T", ticket + " --admin", ticket + "\n"]) {
+    expect(() => sourceSetupPrompt(false, { origin: local, ticket: bad })).toThrow();
+  }
   for (const origin of ["https://example.com", "http://user:password@127.0.0.1", "http://100.64.8.9", "http://[fd7a:115c:a1e0::2]", "http://169.254.169.254"]) {
     expect(() => sourceSetupPrompt(false, { origin, ticket })).toThrow();
   }

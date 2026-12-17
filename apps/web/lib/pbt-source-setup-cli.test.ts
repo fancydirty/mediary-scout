@@ -12,6 +12,9 @@ const port = fc.integer({ min: 1, max: 65535 });
 const octet = fc.integer({ min: 0, max: 255 });
 
 it("a desktop manifest cannot redirect its local credential to a LAN deployment or public HTTPS host", () => {
+  expect(hostOrigin("http://[::1]", "desktop")).toBe("http://[::1]");
+  expect(hostOrigin("http://[fc00::1]", "ticket")).toBe("http://[fc00::1]");
+  expect(() => hostOrigin("http://[fc00::1]", "desktop")).toThrow();
   fc.assert(fc.property(octet, octet, port, (a, b, n) => {
     const lan = `http://192.168.${a}.${b}:${n}`;
     expect(hostOrigin(lan, "ticket")).toBe(new URL(lan).origin);

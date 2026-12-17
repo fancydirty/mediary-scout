@@ -708,4 +708,92 @@ describe("2. Short-secret boundary echo guard without common-title/structural fa
       },
     ), { seed: pbt.seed, numRuns: 20 });
   });
+
+  it("avoids false boundaries across 64 KiB window edges and encoded alnum neighbors while keeping real echoes blocked", () => {
+    const windowLen = 64 * 1024;
+    const step = windowLen - 4 * 1024; // 61_440 for short secrets
+    const rightTailArb = fc.constantFrom(
+      { tail: "B", blocked: false },
+      { tail: "%42", blocked: false },
+      { tail: "%2542", blocked: false },
+      { tail: "&#x42;", blocked: false },
+      { tail: "\\u0042", blocked: false },
+      { tail: "\u200bB", blocked: false },
+      { tail: " ", blocked: true },
+      { tail: "%20", blocked: true },
+      { tail: "%2520", blocked: true },
+      { tail: "%20" + "z".repeat(8_000), blocked: true },
+    );
+    const leftLeadArb = fc.constantFrom(
+      { lead: "x", blocked: false },
+      { lead: "&#x42;", blocked: false },
+      { lead: "\\u{42}", blocked: false },
+      { lead: "B\u200b", blocked: false },
+      { lead: " ", blocked: true },
+      { lead: "%20", blocked: true },
+    );
+
+    // 1. Right-edge cuts (exact end of window 1, plus mid-escape cuts) & short encoded neighbors
+    fc.assert(fc.property(
+      shortMixedSecretArb,
+      rightTailArb,
+      fc.constantFrom(0, 1, 2),
+      (secret, { tail, blocked }, shift) => {
+        const guard = createDiscoveryCredentialGuard({ bearerToken: secret });
+        expect(guard.matchesValue(` ${secret}${tail}`)).toBe(blocked);
+
+        const prefix = "%20 ";
+        const padLen = windowLen - prefix.length - secret.length - shift;
+        const payload = `${"z".repeat(padLen)}${prefix}${secret}${tail}`;
+        expect(guard.matchesValue(payload)).toBe(blocked);
+      },
+    ), {
+      seed: pbt.seed,
+      numRuns: 30,
+      examples: [
+        ["A2a1", { tail: "B", blocked: false }, 0],
+        ["A2a1", { tail: "%42", blocked: false }, 0],
+        ["A2a1", { tail: "%42", blocked: false }, 1],
+        ["A2a1", { tail: " ", blocked: true }, 0],
+        ["A2a1", { tail: "%20", blocked: true }, 0],
+        ["A2a1", { tail: "%20" + "z".repeat(8_000), blocked: true }, 1],
+      ],
+    });
+
+    // 2. Left-edge cuts at window 2 start (61_440), including mid-escape cuts
+    fc.assert(fc.property(
+      shortMixedSecretArb,
+      leftLeadArb,
+      fc.constantFrom(0, 1),
+      (secret, { lead, blocked }, shift) => {
+        const guard = createDiscoveryCredentialGuard({ bearerToken: secret });
+        const padLen = step - lead.length + (lead.length > 1 ? shift : 0);
+        const payload = `${"z".repeat(padLen)}${lead}${secret} %20${"z".repeat(8_000)}`;
+        expect(guard.matchesValue(payload)).toBe(blocked);
+      },
+    ), {
+      seed: pbt.seed,
+      numRuns: 24,
+      examples: [
+        ["A2a1", { lead: "x", blocked: false }, 0],
+        ["A2a1", { lead: "&#x42;", blocked: false }, 1],
+        ["A2a1", { lead: "\\u{42}", blocked: false }, 1],
+        ["A2a1", { lead: " ", blocked: true }, 0],
+      ],
+    });
+
+    // 3. Cross-boundary encoded echo, straddling secret, and assignment-needle edge symmetry
+    const a2Guard = createDiscoveryCredentialGuard({ bearerToken: "A2a1" });
+    expect(a2Guard.matchesValue(`${"z".repeat(windowLen - 3)} A2a1`)).toBe(true);
+    expect(a2Guard.matchesValue(`${"z".repeat(windowLen - 6)}%20 %412a1 ${"z".repeat(8_000)}`)).toBe(true);
+    expect(a2Guard.matchesValue(`${"z".repeat(70_000)} key=A2a1 ${"z".repeat(5_000)}`)).toBe(true);
+
+    const tagGuard = createDiscoveryCredentialGuard({ bearerToken: "1080p" });
+    expect(tagGuard.matchesValue(`${"z".repeat(step - 1)}xapi_key=1080p %20${"z".repeat(8_000)}`)).toBe(false);
+    expect(tagGuard.matchesValue(`${"z".repeat(step - 1)}xtoken=1080p %20${"z".repeat(8_000)}`)).toBe(false);
+    expect(tagGuard.matchesValue(`${"z".repeat(windowLen - 17)}%20 api key=1080pB`)).toBe(false);
+    expect(tagGuard.matchesValue(`${"z".repeat(windowLen - 17)}%20 api key=1080p%42`)).toBe(false);
+    expect(tagGuard.matchesValue(`${"z".repeat(windowLen - 17)}%20 api key=1080p%20`)).toBe(true);
+    expect(tagGuard.matchesValue(`${"z".repeat(step - 1)} api_key=1080p %20${"z".repeat(8_000)}`)).toBe(true);
+  });
 });
