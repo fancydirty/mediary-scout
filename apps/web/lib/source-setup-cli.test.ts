@@ -131,6 +131,21 @@ it("keeps target and credential paired, omits private host names and never treat
   expect(calls).toHaveLength(2);
 }, 30_000);
 
+it("retains a partial query and its actual channels without mistaking declared channels for matches", async () => {
+  reply = { ...inventory, sources: [
+    { ...source, lastMedia: { status: "degraded", outcome: "partial", matched: ["quark"], note: secret } },
+  ] };
+  const result = await cli(["doctor", "--admin"]);
+  expect(result).toMatchObject({ code: 0, data: {
+    sources: [{ lastMedia: "degraded", lastQuery: { outcome: "partial", matched: ["quark"] } }],
+    drives: [{ channel: "115", configured: ["magnet"] }, { channel: "quark", issues: ["degraded"] }, { channel: "uc" }],
+  } });
+  reply = { ...inventory, sources: [{ ...source, lastMedia: { status: "ok", outcome: "empty" } }] };
+  expect((await cli(["doctor", "--admin"])).data.sources).toMatchObject([{ lastQuery: { outcome: "empty", matched: [] } }]);
+  reply = inventory;
+  expect((await cli(["doctor", "--admin"])).text).not.toContain("lastQuery");
+});
+
 it("pins --desktop to the local manifest even with a second configured admin or an invalid ambient URL", async () => {
   expect(await cli(["doctor", "--desktop"])).toMatchObject({ code: 1, data: { error: "desktop_not_found" } });
   await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken }), { mode: 0o600 });

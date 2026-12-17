@@ -39,6 +39,9 @@ function sourceInfo(raw) {
     media: channelList(capabilities.media), textSubtitles: capabilities.subtitles === "text-v1",
     ...(raw.issue === "missing_credential" ? { issue: raw.issue } : {}),
     ...(["ok", "degraded", "fault"].includes(lastMedia?.status) ? { lastMedia: lastMedia.status } : {}),
+    ...(states.includes(lastMedia?.outcome) ? {
+      lastQuery: { outcome: lastMedia.outcome, matched: channelList(lastMedia.matched ?? []) },
+    } : {}),
   };
 }
 
