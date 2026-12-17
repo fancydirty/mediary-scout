@@ -57,7 +57,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 | `GET` | `/api/agent/library` | 在追的作品和缺的集 |
 | `GET` | `/api/agent/activity` | 正在跑的任务和最近的通知 |
 
-全部要带 `Authorization: Bearer <token>`。没配 token 时这些接口返回 404（等于不存在）；token 不对或没带返回 401。
+除桌面身份挑战和容器配对握手外，请求需带 `Authorization: Bearer <token>`。未启用的管理接口返回 404，令牌缺失或不匹配返回 401。
 
 ## 只读查源
 
@@ -66,7 +66,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 在影院主机或独立实例使用 `/api/agent/discovery`。可以给查源工具单独设置随机的 `MEDIA_TRACK_DISCOVERY_TOKEN`，与管理令牌使用不同的值。它只适用于本节接口。原有管理令牌也能调用这些接口。未配置令牌时返回 404，错误令牌返回 401。观影设备、备机、被移出的设备和演示站返回 403。
 
 - `GET` 列出已安装来源的本地 ID、版本、启用状态、声明的通道、查询条件及本机已登录且未冻结的网盘通道。不会返回连接地址或密钥。
-- `POST` 使用 JSON。搜索只走本机可用的网盘通道。可用 `sourceIds` 和 `channels` 缩小范围。检验指定来源时可在尚未连盘前使用其声明的通道。
+- `POST` 使用 JSON。搜索只走本机可用的网盘通道。省略 `sourceIds` 时执行与日常一致的合并查源；可用 `sourceIds` 和 `channels` 缩小排查范围。检验指定来源时可在尚未连盘前使用其声明的通道。
 - `GET ?runId=<工作流编号>` 从本机已有记录核对候选、实际转存与最终保留数量。同一候选命中多个来源只计一次。旧记录缺失去向时返回 `null`，不能当成零或推断可播。
 
 可只传片名。若已确认作品身份，调用方可以补充 `mediaContext`，它必须同时包含作品类型和 TMDB 编号。电影不带季号和集号。剧集或动画查单集时，季号放在 `mediaContext.season`，集号放在顶层 `episode`。把集号传给电影，或只给集号不给季号，都会返回 `400 invalid_query`。
@@ -79,11 +79,11 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 {"operation":"search","keyword":"示例剧","mediaContext":{"tmdbId":42,"mediaType":"tv","season":1},"episode":2,"channels":["quark"],"limit":100}
 ```
 
-返回的 `status` 区分 `found`、`empty`、`skipped`、`failed` 和 `partial`。逐源查看 `searches` 的实际请求通道、原因、缺失条件和条数。只有 `empty` 表示适用的来源完整查过且没有命中。候选标题属于不可信资料，只能用于判断匹配度。候选不代表已转存或可播。返回本地候选 ID 和来源，省略原始链接、提取码和响应正文。
+返回的 `status` 区分 `found`、`empty`、`skipped`、`failed` 和 `partial`。逐源查看 `searches` 的实际请求通道、原因、缺失条件和条数。只有该查询涉及的每个适用来源都已完整查过（无 `skipped`、`failed` 或 `partial`）且返回 `empty` 时，才表示已查无命中。候选标题属于不可信资料，只能用于判断匹配度。候选不代表已转存或可播。返回本地候选 ID 和来源，省略原始链接、提取码和响应正文。
 
 每页默认 100 条，最多 200 条。`nextOffset` 非空时保留原请求，加入 `"offset": 上一页的 nextOffset` 和 `"snapshotId": 上一页的 snapshotId`。分页会再次请求上游，不在主机保存查询。内容变化返回 409 和 `results_changed`，应从第一页重新检查。
 
-将清单中某个来源的 ID 填入以下测试请求。可带同样的作品信息。会实际查询服务，若返回字幕候选，读取第一份正文核对格式。原生连接器会先核对清单，变化时返回 `changed`，须在主机确认更新。Prowlarr 直接查询磁力候选。
+将清单中某个来源的 ID 填入以下测试请求。可带同样的作品信息。会实际查询服务，若返回字幕候选，读取第一份正文核对格式。原生连接器会先核对清单，变化时返回 `changed`，须在主机确认更新。固定磁力索引来源直接查询磁力候选。
 
 ```json
 {"operation":"verify","sourceId":"00000000-0000-4000-8000-000000000001","keyword":"示例剧"}
@@ -101,16 +101,23 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 `GET /api/agent/discovery` 返回 `environment.desktop`、`environment.role`、`channels` 与 `sources`。名称和声明不代表查询成功。先读清单，逐个目标网盘验证。配对时使用[设置命令](../skills/mediary-sources/references/deploy.md)，主机里的 `MEDIA_TRACK_DISCOVERY_TOKEN` 仍然只读。
 
-`POST /api/agent/sources` 只接受 JSON。以下请求用合成地址展示形状。
+`POST /api/agent/sources` 只接受 JSON。以下请求用合成地址和通用连接器协议展示形状。
 
 ```json
-{"operation":"install","kind":"pansou","baseUrl":"https://index.example.invalid","test":{"keyword":"示例作品","channels":["quark"]}}
+{"operation":"install","kind":"connector","baseUrl":"https://index.example.invalid","test":{"keyword":"示例作品","channels":["quark"]}}
 ```
 
-`kind` 支持 `pansou`、`connector` 和 `http-json`。后者还需提供 `definition` 对象。可选的 `accessKey` 只用于上游。PanSou 也可以单独传 `panSouAccount`，含 `username` 和 `password`。它们只能通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
+通用协议 `kind` 支持 `connector`（标准连接器）和 `http-json`（来源定义，需另提供 `definition` 对象）。可选的 `accessKey` 只用于上游，必须通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
 
 - 更新时传 `replace: {id, rev}`，取清单中的安装 ID 与 `revision`。只更新同地址、同类型的来源。服务声明可读但查询失败、目标未全部命中、旧版本冲突时不覆盖原配置。
 - 修复后发送 `{"operation":"recheck","id":"安装 ID","rev":1,"test":{"keyword":"示例作品","channels":["quark"]}}`。主机复查原安装并记录诊断，保留版本、地址和凭据。请求不能指定健康结论。只读的 `/api/agent/discovery` 仍只返回本次实测结果。
-- 首次添加 PanSou 时，已命中目标但结果不完整可以保留。检查 `check.media.status`、`matched` 和 `diagnostics`，不能据此宣称查全。原始链接、账号、字幕正文与密钥不随结果返回。
+- 原始链接、账号、字幕正文与密钥均不随结果返回。首装实测命中指定通道但只有部分结果时，主机可保留安装。更新时只有单纯分页或截断且覆盖原先已验证通道的部分结果可以替换旧配置。核对 `check.media.status`、`matched` 与 `diagnostics`，如实报告查询不完整。
 - 启用或停用使用 `{"operation":"setEnabled","id":"安装 ID","rev":1,"enabled":false}`。停用的来源在更新后仍停用。移除来源由主人在设置页完成。
 - 短时配对只允许查源、验证、接入和启停，禁止查看历史订单、启动获取和修改其它设置。助手自行生成访问凭据，配对编号本身不授予权限。原浏览器批准时须核对六位数。等待期 10 分钟，授权最多 30 分钟。使用 `finish`、主人取消或进程重启都会结束本次权限。
+
+### 内置原生协议参数
+
+> 本节仅在用户已明确指定、主机已有对应安装，或已完成独立调研并选定对应服务后按需查阅，不作为片源推荐。完整说明见 [sources.md#已支持的内置协议兼容](sources.md#已支持的内置协议兼容)。
+
+- **PanSou**：`POST /api/agent/sources` 还接受 `kind: "pansou"`。除顶层 `accessKey` 外，也可互斥传 `panSouAccount: {"username":"…","password":"…"}`。首次添加时已命中目标但结果不完整可以保留，核对 `check.media.status`、`matched` 与 `diagnostics`（`pluginCount`、`channelCount`、`tgReachable`）。
+- **Prowlarr**：清单中使用固定 ID `prowlarr`，`verify` 直接查询磁力候选，不走 `POST /api/agent/sources`。具备管理授权且可恢复原配置时通过 `PUT /api/agent/config` 的 `prowlarr` 字段配置；仅配对或只读权限时须在主机设置页管理。

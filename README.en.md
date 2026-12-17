@@ -56,7 +56,7 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 | Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
 | Phone / remote access | This machine only | OpenTunnel or [built-in Tailscale](docs/deploy.md#tailscale-私有组网) |
 
-**The 2.0 development branch ships without public search sources.** For automatic tracking, [ask a coding agent to set up search or connect your own PanSou, compatible service or HTTP JSON definition](docs/sources.md) (Chinese). You can organize and play your library without configuring a source.
+**The 2.0 development branch ships without public search sources.** For automatic tracking, [ask a coding agent to research and set up a search service](docs/sources.md) (Chinese), or connect your own compatible service or HTTP JSON definition. You can organize and play your library without configuring a source.
 
 AI features can use your own OpenAI-compatible endpoint. With sync enabled, the cinema shares public model settings and keys in encrypted form. Private network endpoints stay local. When you use Kilo Code's free model pool, the relevant context goes to Kilo and its upstream providers.
 
@@ -86,7 +86,6 @@ Mediary Scout is open-source, self-hosted software. It does not host or distribu
 
 ## Credits
 
-- [Prowlarr](https://github.com/Prowlarr/Prowlarr): indexer manager (optional)
 - [p115client](https://github.com/ChenyangGao/p115client): 115 API reference
 - [p123client](https://github.com/ChenyangGao/p123client): 123 API reference
 - [AList](https://github.com/AlistGo/alist): GuangYaPan API reference (`drivers/guangyapan`)

@@ -57,7 +57,7 @@ docker compose up -d
 | 定时追踪 | 启动时合并补跑当天已错过的巡检 | 可全天运行 |
 | 手机、出门访问 | 仅本机 | OpenTunnel 扫码登录或[内置 Tailscale 私网](docs/deploy.md#tailscale-私有组网) |
 
-**本分支的 2.0 默认未配置资源搜索。** 连接网盘后，可以[让编程助手配置找片服务](docs/sources.md)，也可直接连接自己的 PanSou、兼容服务或导入来源定义。不配置也能整理和播放已有媒体。
+**本分支的 2.0 默认未配置资源搜索。** 连接网盘后，可以[让编程助手调研并配置找片服务](docs/sources.md)，也可自行连接兼容服务或导入来源定义。不配置也能整理和播放已有媒体。
 
 AI 功能可接入自己的 OpenAI 兼容模型。开启同步后，公网模型的配置和密钥会加密共享给影院内的设备，内网模型留在本机。使用 Kilo Code 免费模型池时，相关上下文会发送给 Kilo 及其上游模型提供商。
 
@@ -87,7 +87,6 @@ AI 功能可接入自己的 OpenAI 兼容模型。开启同步后，公网模型
 
 ## 致谢
 
-- [Prowlarr](https://github.com/Prowlarr/Prowlarr)：索引器管理（可选）
 - [p115client](https://github.com/ChenyangGao/p115client)：115 API 参考
 - [p123client](https://github.com/ChenyangGao/p123client)：123网盘 API 参考
 - [AList](https://github.com/AlistGo/alist)：光鸭云盘 API 参考（`drivers/guangyapan`）
