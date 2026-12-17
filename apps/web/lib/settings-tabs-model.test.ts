@@ -45,6 +45,9 @@ describe("settingsTabQuery", () => {
   it("默认 tab 时删掉 tab 参数保持 URL 干净", () => {
     expect(settingsTabQuery(new URLSearchParams("tab=patrol&w=abc"), "drives")).toBe("w=abc");
   });
+  it("leaves an explicit diagnostic request behind when changing sections", () => {
+    expect(settingsTabQuery(new URLSearchParams("tab=drives&w=abc&check=sources"), "playback")).toBe("tab=playback&w=abc");
+  });
 });
 
 describe("update tab", () => {

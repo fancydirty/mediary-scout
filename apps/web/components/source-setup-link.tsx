@@ -16,8 +16,10 @@ export function SourceSetupLink({ state, storageId }: { state: SourceSetup; stor
   if (!Object.hasOwn(nextStep, state) || state === "ready" || state === "managed") return null;
   const query = new URLSearchParams({ tab: "drives" });
   if (storageId) query.set("w", storageId);
+  if (state === "repair") query.set("check", "sources");
+  const anchor = state === "connect_drive" ? "" : state === "disabled" ? "#source-list" : "#sources";
   return (
-    <Link href={`/settings?${query}${state === "connect_drive" ? "" : "#sources"}`}
+    <Link href={`/settings?${query}${anchor}`}
       className="inline-flex min-h-9 items-center font-medium text-[var(--m2-accent-text)] hover:underline"
       onNavigate={dismissMediaSheetForNavigation}>{nextStep[state]}</Link>
   );

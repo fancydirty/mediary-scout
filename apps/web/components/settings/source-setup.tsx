@@ -166,7 +166,7 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
             ) : (
               <>
                 <p className="m2-pref-note">
-                  {repair ? "最近的查询有异常。可以先检测已有服务，或请编程助手排查。" :
+                  {repair ? "可以用片名检测已有服务，或请编程助手排查。" :
                     `为${provider || "已连接的网盘"}接入搜索服务后，找片和追更就可以直接交给 Cue。`}
                 </p>
                 {(desktop || local) ? (

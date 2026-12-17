@@ -15,6 +15,7 @@ import {
   type CinemaPosterEntry,
 } from "../cinema-library";
 import { readViewerFeedDigest } from "../sync/viewer-activity";
+import { canManageCinema } from "../sync/access";
 import { mergeViewerTimeline } from "./viewer-timeline";
 import { indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import type { CueNotice } from "@media-track/workflow/sync";
@@ -173,6 +174,7 @@ export interface FeedTimelineDay {
 }
 
 export interface FeedPageData {
+  canConfigureSources?: boolean;
   cueNotice?: CueNotice | null;
   activeMediaKeys?: string[];
   libraryStatus?: Record<string, "playable" | "acquiring">;
@@ -1019,7 +1021,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
   return days;
 }
 
-export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPageData> {
+export async function getFeedPageData(allowProxyStreams = false, hideSourceControls = false): Promise<FeedPageData> {
   const repo = getWorkflowRepository();
   const demo = isDemoMode();
   const accountId = await getCurrentAccountId();
@@ -1037,6 +1039,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     rawCachedEdition,
     rawDismissedEdition,
     viewerFeed,
+    canConfigureSources,
   ] = await Promise.all([
     getCinemaLibraryData(undefined),
     isAuth
@@ -1066,6 +1069,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       ? repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null)
       : Promise.resolve(null),
     isAuth && !demo ? readViewerFeedDigest(repo,accountId).catch(() => null) : null,
+    isAuth && !demo && !hideSourceControls ? canManageCinema(accountId, repo).catch(() => false) : false,
   ]);
   const brainDocs = legacyBrainDocs(workspaceFiles);
 
@@ -1250,6 +1254,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
   ])).digest("hex").slice(0, 16);
 
   return {
+    canConfigureSources,
     cueNotice: isAuth && !demo ? readyCueNotice(lib, workspaceFiles, allowProxyStreams) : null,
     activeMediaKeys: [...activeRunTmdbKeys],
     libraryStatus,

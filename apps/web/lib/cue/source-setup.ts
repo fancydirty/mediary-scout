@@ -64,9 +64,10 @@ async function setupHint(repo: WorkflowRepository, accountId: string, storageId?
 }
 
 /** Host settings are deliberately absent from the cross-device receipt. */
-export async function lookupSetup(repo: WorkflowRepository, accountId: string, result: { status: string; sourceSetup?: SourceSetup }) {
+export async function lookupSetup(repo: WorkflowRepository, accountId: string, result: { status: string; sourceSetup?: SourceSetup },
+  storageId?: string | null) {
   if (result.sourceSetup) return { sourceSetup: result.sourceSetup };
-  return result.status === "unconfigured" ? setupHint(repo, accountId) : {};
+  return result.status === "unconfigured" ? setupHint(repo, accountId, storageId) : {};
 }
 
 export async function setupForRefusal(repo: WorkflowRepository, accountId: string, storageId: string | null,

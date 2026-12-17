@@ -138,7 +138,7 @@ function SectionSkeleton({ fullWidth = false }: { fullWidth?: boolean }) {
 export default function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ w?: string }>;
+  searchParams: Promise<{ w?: string; check?: string }>;
 }) {
   const content = (
     <div className="m2-container pt-10 pb-16">
@@ -159,7 +159,7 @@ export default function SettingsPage({
               <DeviceSettingsTabs
                 drives={<>
                   <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
-                  <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection /></Suspense>
+                  <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection searchParams={searchParams} /></Suspense>
                   <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
                   <details className="m2-setting-fold">
                     <summary>高级设置<ChevronRight size={17} aria-hidden /></summary>
@@ -461,7 +461,7 @@ async function TmdbApiKeySection() {
   );
 }
 
-async function ResourceProviderSection() {
+async function ResourceProviderSection({ searchParams }: { searchParams: Promise<{ w?: string; check?: string }> }) {
   await connection();
   const accountId = await getCurrentAccountId();
   const repository = getAccountScopedSettings(accountId);
@@ -480,7 +480,13 @@ async function ResourceProviderSection() {
     label: providerLabel(provider), state: sourceSetupForDrive(provider, sources, hasIndex),
   }));
   const missing = states.filter(d => d.state === "configure").map(d => d.label);
-  const repair = !missing.length && states.some(d => d.state === "repair");
+  // Cue lookups are read-only. A live failure can be newer than the saved check.
+  const request = await searchParams;
+  const selected = drives.find(d => d.id === request.w);
+  const requestedCheck = request.check === "sources" && (selected
+    ? usableCueDrive(selected) && ["ready", "repair"].includes(sourceSetupForDrive(selected.provider, sources, hasIndex))
+    : states.some(d => d.state === "ready" || d.state === "repair"));
+  const repair = requestedCheck || (!missing.length && states.some(d => d.state === "repair"));
   const control = localControlOrigin(hdrs);
   const prowlarrBaseURL = prowlarrDb.baseURL ?? "";
   const prowlarrApiKeySet = Boolean(prowlarrDb.apiKey);
@@ -499,6 +505,7 @@ async function ResourceProviderSection() {
       <SourceSetup desktop={resolveIsDesktop()} local={!!control && isSourceSetupHost(new URL(control).hostname)}
         missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
         <ServiceBlock
+          id="source-list"
           name="资源来源"
           collapsible
           defaultOpen={repair || missing.length > 0}
@@ -511,6 +518,7 @@ async function ResourceProviderSection() {
           <ServiceBlock
             name="Prowlarr 磁力 / PT"
             collapsible
+            defaultOpen={requestedCheck && hasIndex}
             pills={prowlarrPills({
               baseURL: prowlarr.baseURL ?? "",
               apiKeySet: Boolean(prowlarr.apiKey),

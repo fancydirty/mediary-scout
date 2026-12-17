@@ -64,11 +64,13 @@ export function FeedSideChat({
   topic,
   storageId,
   isDemo,
+  canConfigureSources = false,
   onClose,
 }: {
   topic: SideChatTopic | null;
   storageId?: string | undefined;
   isDemo: boolean;
+  canConfigureSources?: boolean;
   onClose: () => void;
 }) {
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
@@ -95,6 +97,7 @@ export function FeedSideChat({
           topic={topic}
           storageId={storageId}
           isDemo={isDemo}
+          canConfigureSources={canConfigureSources}
           onClose={onClose}
         />
       </aside>
@@ -110,6 +113,7 @@ export function FeedSideChat({
           topic={topic}
           storageId={storageId}
           isDemo={isDemo}
+          canConfigureSources={canConfigureSources}
           onClose={onClose}
         />
       </DialogContent>
@@ -121,6 +125,7 @@ export function FeedSideChatSession({
   topic,
   storageId,
   isDemo,
+  canConfigureSources = false,
   onClose,
   onAction,
 }: {
@@ -128,6 +133,7 @@ export function FeedSideChatSession({
   topic: SideChatTopic;
   storageId?: string | undefined;
   isDemo: boolean;
+  canConfigureSources?: boolean;
   onClose: () => void;
 }) {
   const { refreshActivity, showToast } = useCinemaOverlay();
@@ -428,6 +434,7 @@ export function FeedSideChatSession({
                 message={msg}
                 storageId={storageId}
                 drives={[]}
+                canConfigureSources={canConfigureSources}
                 undoneMemoryKeys={undoneMemoryKeys}
                 isHistoricalAssistant={isHistoricalAssistant}
                 isStreamingThis={isBusy && isLatestAssistant}

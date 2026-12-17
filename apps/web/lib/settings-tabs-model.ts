@@ -37,6 +37,7 @@ export function resolveSettingsTab(
 
 export function settingsTabQuery(current: URLSearchParams, tab: SettingsTabId): string {
   const next = new URLSearchParams(current);
+  if (next.get("check") === "sources") next.delete("check");
   if (tab === DEFAULT_SETTINGS_TAB) next.delete("tab");
   else next.set("tab", tab);
   next.sort();

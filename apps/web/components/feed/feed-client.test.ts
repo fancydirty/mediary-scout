@@ -27,12 +27,14 @@ vi.mock("../media-detail-sheet", () => ({
 vi.mock("../theme-switcher", () => ({
   ThemeSwitcher: () => createElement("span", null, "主题切换"),
 }));
+const side = vi.hoisted(() => ({ messages: [] as { id: string; role: "assistant" }[] }));
 vi.mock("../cue/cue-chat-client", () => ({
-  CueMessageBubble: () => null,
+  CueMessageBubble: ({ canConfigureSources }: { canConfigureSources?: boolean }) =>
+    canConfigureSources ? createElement("span", null, "检查片源") : null,
 }));
 vi.mock("@ai-sdk/react", () => ({
   useChat: () => ({
-    messages: [],
+    messages: side.messages,
     setMessages: vi.fn(),
     sendMessage: vi.fn(),
     addToolApprovalResponse: vi.fn(),
@@ -439,5 +441,18 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
     expect(html).toContain("2016");
     expect(html).toContain("降临");
     expect(html).toContain("不剧透聊聊看点");
+  });
+
+  it("only offers source controls in side conversations when the host grants them", () => {
+    side.messages = [{ id: "side-result", role: "assistant" }];
+    try {
+      for (const canConfigureSources of [true, false]) {
+        const html = renderToStaticMarkup(createElement(CinemaOverlayProvider, null, createElement(FeedSideChat, {
+          topic: { sessionKey: "side", title: "影展", mediaContext: { tmdbId: 42, title: "影展", mediaType: "movie" }, starterPrompts: [] },
+          canConfigureSources, isDemo: false, onClose: () => undefined,
+        })));
+        expect(html.includes("检查片源")).toBe(canConfigureSources);
+      }
+    } finally { side.messages = []; }
   });
 });

@@ -71,18 +71,22 @@ export function directCueActions(
     if (input.storageId && input.storageId !== scope.connectedStorageId) return refused("请先选定要处理的网盘。");
     if (decision.conditional || filling) {
       if (!episode || media.mediaType === "movie") return refused("没有核实到满足条件的资源，未派单。");
-      let proof: CueLookupResult | undefined = recentLookup(guard.getFreshMedia()) ?? lastLookup;
+      const fresh = recentLookup(guard.getFreshMedia());
+      let proof: CueLookupResult | undefined = fresh ?? lastLookup;
       if (proof && (cueTitleKey(proof) !== key || !sameCueEpisode(proof, episode))) return refused("与刚才查询的集数不一致，未派单。");
-      if (!proof || Date.now() - proof.checkedAt > 60_000) {
-        const checked = await checkCueResources({ accountId, repo, target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
+      // A prior receipt identifies the episode but doesn't name the drive.
+      // Recheck before a conditional order in a specific workspace.
+      if (!proof || (scope.connectedStorageId && !fresh) || Date.now() - proof.checkedAt > 60_000) {
+        const checked = await checkCueResources({ accountId, repo, storageId: scope.connectedStorageId,
+          target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
           model: turn.model(), signal: turn.signal, allowProxyStreams: turn.allowProxyStreams });
-        if (!("checkedAt" in checked)) return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked) };
+        if (!("checkedAt" in checked)) return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };
         proof = checked;
       }
       if (proof.busy) return refused("这部作品正在处理，没重复派单。", "already_running");
       if (filling && proof.obtained) return refused("这一集已在片库，没重复获取。", "already_tracked");
       if (proof.status !== "found" || proof.count < 1) return {
-        ...refused("还没查到能确认的匹配资源，没有派单。", proof.status), ...await lookupSetup(repo, accountId, proof),
+        ...refused("还没查到能确认的匹配资源，没有派单。", proof.status), ...await lookupSetup(repo, accountId, proof, scope.connectedStorageId),
       };
     }
     if (dispatched || guard.tainted || turn.signal.aborted) return refused("没有重复派单。");

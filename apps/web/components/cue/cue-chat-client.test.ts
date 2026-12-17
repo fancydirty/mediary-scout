@@ -297,7 +297,10 @@ describe("CueMessageBubble & CueChatClient", () => {
       expect(screen).not.toContain("配置找片服务");
     }
     expect(render({ status: "found", count: 2 })).toContain("未入库 · 找到 2 个候选");
+    expect(render({ status: "found", count: 1, partial: true })).toContain("找到 1 个候选 · 查询不完整");
+    expect(render({ status: "unavailable", sourceSetup: "repair" })).toContain("check=sources#sources");
     expect(render({ sourceSetup: "disabled" })).toContain("查看已停用的片源");
+    expect(render({ sourceSetup: "disabled" })).toContain("#source-list");
   });
 
   it("shows the actual episode query and confirmed dispatch without an approval step", () => {

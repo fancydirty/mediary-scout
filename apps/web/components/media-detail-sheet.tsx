@@ -1328,6 +1328,7 @@ export function MediaDetailSheet({
               topic={chat}
               storageId={storageId}
               isDemo={Boolean(payload?.isDemo)}
+              canConfigureSources={payload?.canConfigureSources === true}
               onClose={() => setChat(null)}
               onAction={reloadMediaSheet}
             />

@@ -303,6 +303,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
           topic={sideChatTopic}
           storageId={storageId}
           isDemo={isDemo}
+          canConfigureSources={initialData.canConfigureSources === true}
           onClose={() => setSideChatTopic(null)}
         />
       </div>

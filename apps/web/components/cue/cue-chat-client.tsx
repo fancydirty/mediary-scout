@@ -1424,11 +1424,11 @@ function SegmentBoundaryDivider({ label }: { label: string }) {
 }
 
 type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "obtained" | "playable"> & {
-  aired?: boolean; sourceSetup?: SourceSetup; message?: string;
+  aired?: boolean; sourceSetup?: SourceSetup; message?: string; partial?: boolean;
 };
 function lookupLine(result: SourceReceipt) {
   const status = {
-    found: `找到 ${result.count} 个候选`,
+    found: `找到 ${result.count} 个候选${result.partial ? " · 查询不完整" : ""}`,
     empty: "未找到匹配资源",
     unconfigured: result.sourceSetup === "connect_drive" ? "需要连接网盘" : result.sourceSetup === "disabled" ? "片源已停用" : "未接入搜索源",
     unavailable: "暂时查不到资源状态",

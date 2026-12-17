@@ -10,7 +10,7 @@ import { inspectCueSources, usableCueDrive, type SourceSetup } from "./source-se
 
 export type CueResourceTarget = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
 export type CueResourceAnswer =
-  | (CueLookupResult & { sourceSetup?: SourceSetup })
+  | (CueLookupResult & { sourceSetup?: SourceSetup; partial?: true })
   | { status: "unknown_episode" | "unavailable" | "offline" | "unconfigured"; message: string };
 
 interface MovieTarget {
@@ -118,16 +118,21 @@ async function matchCandidates(model: LanguageModel, target: MatchTarget, titles
 interface LookupOptions {
   repo: WorkflowRepository; accountId: string; signal?: AbortSignal | undefined;
   provider?: ResourceProvider; model?: LanguageModel; allowProxyStreams?: boolean;
+  storageId?: string | null | undefined;
 }
 type SearchEvidence = {
   status: "found" | "empty" | "inconclusive" | "unconfigured" | "unavailable";
   count: number;
+  partial?: true;
   sourceSetup?: SourceSetup;
 };
 
-async function searchEvidence(input: LookupOptions, drives: readonly ConnectedStorage[], target: MovieTarget | CueLookup,
+async function searchEvidence(input: LookupOptions, allDrives: readonly ConnectedStorage[], target: MovieTarget | CueLookup,
   identity: MatchTarget): Promise<SearchEvidence> {
   const { repo, accountId, signal } = input;
+  // Library copies belong to the whole cinema. A search for a selected
+  // workspace can only use channels supported by that particular drive.
+  const drives = input.storageId ? allDrives.filter(d => d.id === input.storageId) : allDrives;
   const providers = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))];
   if (!providers.length && !input.provider) return { status: "unconfigured", count: 0, sourceSetup: "connect_drive" };
   const settings = getAccountScopedSettings(accountId, repo);
@@ -166,7 +171,7 @@ async function searchEvidence(input: LookupOptions, drives: readonly ConnectedSt
       return label.slice(0, 180);
     });
     const count = await matchCandidates(model, identity, titles, signal);
-    if (count) return { status: "found", count };
+    if (count) return { status: "found", count, ...(!complete || offset + batchSize < limit ? { partial: true as const } : {}) };
     if (count === null) complete = false;
   }
   return { status: complete ? "empty" : "inconclusive", count: 0 };
@@ -174,7 +179,7 @@ async function searchEvidence(input: LookupOptions, drives: readonly ConnectedSt
 
 /** The caller supplies a verified server-side movie. Episode sync receipts
  * remain episode-only, so other devices report their actual local holdings. */
-export async function checkCueMovieResources(input: LookupOptions & { target: MovieTarget; storageId?: string | null }) {
+export async function checkCueMovieResources(input: LookupOptions & { target: MovieTarget }) {
   const { repo, accountId, target, signal } = input;
   try {
     const local = await readLocalSnapshot(repo, accountId, target, input.allowProxyStreams ?? true);
@@ -186,9 +191,8 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
       status: "unavailable", count: 0, sourceSetup: "managed", message: role === "quarantined"
         ? "这台设备已被移出同步组，暂时无法查源。" : "已核对本地片库，电影片源请在影院主机上查询。",
     });
-    const drives = input.storageId ? local.drives.filter(d => d.id === input.storageId) : local.drives;
     try {
-      return answer(await searchEvidence(input, drives, target,
+      return answer(await searchEvidence(input, local.drives, target,
         { title: target.title, originalTitle: local.originalTitle, year: target.year ?? local.year }));
     } catch {
       signal?.throwIfAborted();
@@ -287,8 +291,10 @@ export async function checkCueResources(input: LookupOptions & {
     };
     try {
       const identity = { title: title.title, originalTitle: title.originalTitle, year: title.year, episode: code };
-      const { status, count, sourceSetup } = await searchEvidence(input, drives, episode, identity);
-      return { ...facts, status, count, checkedAt: Date.now(), ...(sourceSetup && !input.nativePlayback ? { sourceSetup } : {}) };
+      const { status, count, sourceSetup, partial } = await searchEvidence(input, drives, episode, identity);
+      return { ...facts, status, count, checkedAt: Date.now(),
+        ...(sourceSetup && !input.nativePlayback ? { sourceSetup } : {}),
+        ...(partial && !input.nativePlayback ? { partial } : {}) };
     } catch {
       signal?.throwIfAborted();
       return { ...facts, status: "unavailable", count: 0, checkedAt: Date.now() };

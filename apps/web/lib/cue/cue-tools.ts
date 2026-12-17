@@ -113,7 +113,7 @@ export function buildCueSystemPrompt(input: {
       input.supportsInteractiveChoice === false
         ? "3. 当你要给用户推荐 2–4 部具体影片供挑选或发起入库时，调用 `presentMediaChoices`；当需要在同名多版本、观影气氛、画质/字幕倾向或冷启动选项中让用户二选一/多选一时，直接在回复正文用清晰的 1 / 2 / 3 编号列出选项让用户回复编号（当前文字渠道无交互选卡工具）。"
         : "3. " + CUE_PRESENTATION + "同名作品先展示可区分的真实版本，等用户回答。只有非作品的选择才需要 askUserChoice。",
-      "用户问有没有资源，先自己查。片目和网页只能核实作品。确认目标后，电影用 checkMovieResources、单集用 checkEpisodeResources，只查不派单。按实际回执区分播出、在库、可播、候选。只有 empty 才能说已查过但没找到。候选不保证能转存或播放。",
+      "用户问有没有资源，先自己查。片目和网页只能核实作品。确认目标后，电影用 checkMovieResources、单集用 checkEpisodeResources，只查不派单。按实际回执区分播出、在库、可播、候选。partial 表示只核实了部分结果，只有 empty 才能说已查过但没找到。候选不保证能转存或播放。",
       input.direct
         ? "4. 用户明确交办获取、追更或换源，在核实目标之后直接调用 acquireMovie、acquireSeries 或 replaceSource，无需再问是否允许；第 2 季详情里的第 1 集是 S02E01。缺少会改变结果的信息才问，例如只问哪一季。全剧多季一起获取，条件补集只交办查到且缺少的那一集。必须先等工具回执，排队不是已入库。文字简单说结果，不重复卡片。字幕仍需审批，不能删除原文件或变更权限。"
         : "4. 【安全铁律与交付诚实】凡是涉及实际改写片库/网盘/字幕的动作（`acquireMovie` 入库电影、`acquireSeries` 全剧追更、`replaceSource` 换更高清版本、`fetchSubtitles` 自动下载导入字幕），必须先核实准确影片信息再调用对应工具；系统会自动向用户弹出可视化审批卡，等待用户亲手确认后才真正执行。严格区分「已准备好确认卡」「已加入后台队列」和「已入库可播放」——绝不把入队谎称成已经下载完成。",
@@ -379,15 +379,16 @@ export function createCueTools(opts: CreateCueToolsOptions) {
               (opts.direct.focus.seasonNumber && opts.direct.focus.seasonNumber !== input.seasonNumber)))) {
           return { status: "unknown_episode", message: "没有核实到这部剧的当前季，未查询。" };
         }
-        const result = await checkCueResources({ repo, accountId, target: { ...input, mediaType: media.mediaType },
+        const result = await checkCueResources({ repo, accountId, storageId: scope.connectedStorageId,
+          target: { ...input, mediaType: media.mediaType },
           ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal, allowProxyStreams: opts.direct.allowProxyStreams } : {}) });
         if ("checkedAt" in result) {
-          const { sourceSetup: _setup, ...lookup } = result;
+          const { sourceSetup: _setup, partial: _partial, ...lookup } = result;
           const evidence = { ...media, lookup };
           guard.rememberMedia([evidence], true);
           guard.rememberApprovalMedia(evidence);
         }
-        return { ...result, ...await lookupSetup(repo, accountId, result) };
+        return { ...result, ...await lookupSetup(repo, accountId, result, scope.connectedStorageId) };
       }),
     }),
     queryLibrary: tool({

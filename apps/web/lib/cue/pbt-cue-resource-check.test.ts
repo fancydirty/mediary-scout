@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { MockLanguageModelV3 } from "ai/test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import {
   DEFAULT_ACCOUNT_ID, FakeResourceProvider, InMemoryWorkflowRepository, setVirtualEmbyEnabled, SYNC_LOCAL_CONFIG_KEY,
   type ResourceProvider,
@@ -11,6 +12,10 @@ import { createCueTurnGuard, type VerifiedCueMedia } from "./turn-guard";
 
 const state = vi.hoisted(() => ({
   repo: null as InMemoryWorkflowRepository | null, provider: null as ResourceProvider | null, providerCall: vi.fn(),
+  dispatch: vi.fn(() => ({ ok: true, status: "queued" })),
+}));
+vi.mock("./execute-action", async load => ({
+  ...await load<typeof import("./execute-action")>(), executeCueAction: state.dispatch,
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("../workflow-runtime", async load => {
@@ -38,7 +43,7 @@ async function drive(provider: string, id = provider, login = true) {
     payload: login ? { cookie: "private-drive-cookie" } : {}, createdAt });
 }
 function tools(reply: string | string[] = "[1]", verified: readonly VerifiedCueMedia[] = [movie], focus?: VerifiedCueMedia,
-  storageId: string | null = null, allowProxyStreams = true) {
+  storageId: string | null = null, allowProxyStreams = true, previousEvidence: VerifiedCueMedia[] = []) {
   const turnGuard = createCueTurnGuard({ verifiedMedia: verified });
   const model = new MockLanguageModelV3({ doGenerate: async () => ({
     content: [{ type: "text", text: typeof reply === "string" ? reply : reply.shift() ?? "" }],
@@ -47,7 +52,7 @@ function tools(reply: string | string[] = "[1]", verified: readonly VerifiedCueM
   }) });
   const signal = new AbortController().signal;
   const api = createCueTools({ repo, accountId, scope: { accountId, connectedStorageId: storageId }, llmCfg: {}, turnGuard, direct: {
-    id: "lookup", current: "查查有没有资源，别帮我收。", previous: [], previousEvidence: [], model: () => model,
+    id: "lookup", current: previousEvidence.length ? "有就帮我收了" : "查查有没有资源，别帮我收。", previous: [], previousEvidence, model: () => model,
     signal, allowProxyStreams, focus,
   } });
   const lookup = () => api.checkMovieResources.execute!({ tmdbId: movie.tmdbId }, call);
@@ -59,6 +64,7 @@ beforeEach(() => {
   state.repo = repo = new InMemoryWorkflowRepository();
   state.provider = null;
   state.providerCall.mockReset();
+  state.dispatch.mockClear();
   vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
   for (const name of ["MEDIA_TRACK_PLATFORM_KIND", "MEDIA_TRACK_STORAGE_ADAPTER", "MEDIA_TRACK_DESKTOP", "PROWLARR_API_KEY", "PROWLARR_BASE_URL"]) {
     vi.stubEnv(name, undefined);
@@ -125,6 +131,46 @@ it("does not claim a signed-out drive or a magnet-only manager can search a Quar
     expect.objectContaining({ id: "pan115", sourceSetup: "ready" }),
   ]) });
   expect(await lookup()).toMatchObject({ sourceSetup: "configure", status: "unconfigured" });
+});
+
+it("keeps episode and movie source checks on the selected drive when another drive can use magnets", async () => {
+  const show = { ...movie, mediaType: "tv" as const, seasonNumber: 1 };
+  const title = { id: "tv42", tmdbId: 42, type: "tv" as const, title: show.title, originalTitle: "Fixture", year: 2025, aliases: [] };
+  const season = { id: "tv42_s1", mediaTitleId: title.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1,
+    latestAiredSource: "metadata" as const, status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "fixture" };
+  await drive("quark");
+  await drive("pan115");
+  await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "quark", title, season, episodes: [
+    { trackedSeasonId: season.id, episodeCode: "S01E01", obtained: false, verifiedFileIds: [],
+      airDate: "2025-01-01", title: "第一集", airStatus: "aired", metadataStatus: "confirmed" },
+  ], workflowRun: { id: "show-seed", kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+    startedAt: createdAt, finishedAt: createdAt, auditEvents: [] },
+    notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+  state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [] } });
+  const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+  const create = vi.spyOn(repo, "createUserMessage");
+  await fc.assert(fc.asyncProperty(fc.constantFrom("quark", "pan115"), fc.boolean(), async (storageId, previous) => {
+    state.providerCall.mockClear();
+    state.dispatch.mockClear();
+    await tools("[]", [movie], movie, storageId).lookup();
+    const episode = { tmdbId: 42, mediaType: "tv" as const, seasonNumber: 1, episodeNumber: 1 };
+    if (previous) {
+      const before: VerifiedCueMedia = { ...show, lookup: { ...episode, status: "found", count: 1,
+        obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now() } };
+      const intent = JSON.stringify({ action: "acquire_episode", key: "tv:42", seasonNumber: 1, episodeNumber: 1, conditional: true });
+      const { api } = tools(intent, [show], show, storageId, true, [before]);
+      const action = await api.acquireSeries.execute!({ ...episode, title: show.title, reason: "补齐" }, call);
+      expect(action).toMatchObject({ status: "empty", ok: false });
+    } else {
+      const { api } = tools("[]", [show], show, storageId);
+      const lookup = await api.checkEpisodeResources.execute!({ tmdbId: 42, seasonNumber: 1, episodeNumber: 1 }, call);
+      expect(lookup).toMatchObject({ status: "empty", obtained: false });
+    }
+    expect(state.providerCall.mock.calls.map(args => args[1])).toEqual([[storageId], [storageId]]);
+    expect(state.dispatch).not.toHaveBeenCalled();
+    expect(reserve).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  }), { examples: [["quark", true], ["quark", false], ["pan115", true], ["pan115", false]], numRuns: 8 });
 });
 
 it.each(["viewer", "standby", "quarantined"])("never opens a private movie route on a %s device", async role => {
@@ -225,6 +271,15 @@ it("queries the configured connector through the read-only worker path and keeps
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+it("keeps matches from a partially completed search without reporting a complete result", async () => {
+  await drive("quark");
+  const provider = state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
+  const healthy = await provider.search({ keyword: movie.title });
+  vi.spyOn(provider, "search").mockResolvedValue({ ...healthy, sourceHealth: { status: "degraded", unhealthySources: ["other"] } });
+  expect(await tools("[1]").lookup()).toMatchObject({ status: "found", count: 1, partial: true });
+  expect(await tools("[]").lookup()).toMatchObject({ status: "inconclusive", count: 0 });
 });
 
 it.each([
