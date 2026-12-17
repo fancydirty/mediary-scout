@@ -23,6 +23,31 @@ function gitPaths(cwd, ...args) {
   return git(cwd, ...args, "--", kit).toString().split("\0").filter(Boolean).sort();
 }
 
+// Read bytes in one process per revision. The batch header gives a byte length,
+// so file contents may include newlines, binary data, or non-ASCII filenames.
+function readFiles(cwd, revision, paths) {
+  if (!revision) return new Map(paths.map(path => [path, readFileSync(resolve(cwd, path))]));
+  const input = paths.map(path => revision + ":" + path + "\0").join("");
+  const output = execFileSync("git", ["cat-file", "--batch", "-z"], {
+    cwd, input, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
+  });
+  const files = new Map();
+  let offset = 0;
+  for (const path of paths) {
+    const end = output.indexOf(10, offset);
+    const header = output.toString("utf8", offset, end);
+    offset = end + 1;
+    if (header.endsWith(" missing")) continue;
+    const match = /^[a-f0-9]+ blob (\d+)$/.exec(header);
+    if (!match) throw Error("Invalid Git object for " + path);
+    const size = Number(match[1]);
+    if (output[offset + size] !== 10) throw Error("Incomplete Git object for " + path);
+    files.set(path, output.subarray(offset, offset + size));
+    offset += size + 1;
+  }
+  return files;
+}
+
 export function listWorktreeSkillFiles(cwd = root) {
   const tracked = gitPaths(cwd, "ls-files", "-z", "--cached");
   const untracked = gitPaths(cwd, "ls-files", "-z", "--others", "--exclude-standard");
@@ -79,18 +104,17 @@ export function extractPinnedRevision(source) {
 export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {}) {
   if (snapshot === "") throw Error("Missing commit for --snapshot");
   const target = snapshot && git(repoRoot, "rev-parse", "--verify", "--end-of-options", snapshot + "^{commit}").toString().trim();
-  const blob = (rev, path) => git(repoRoot, "cat-file", "blob", rev + ":" + path);
-  const read = path => target ? blob(target, path) : readFileSync(resolve(repoRoot, path));
   const committed = rev => gitPaths(repoRoot, "ls-tree", "-r", "-z", "--name-only", rev);
-  const pinnedRev = extractPinnedRevision(read(prompt).toString());
+  const files = target ? committed(target) : listWorktreeSkillFiles(repoRoot);
+  const current = readFiles(repoRoot, target, [prompt, guide, ...files]);
+  const pinnedRev = extractPinnedRevision(current.get(prompt).toString());
   try {
     if (git(repoRoot, "cat-file", "-t", pinnedRev).toString().trim() !== "commit") throw Error("not a commit");
   } catch {
     throw Error(pin + " " + pinnedRev + " is missing from local Git objects. Check the checkout depth.");
   }
 
-  const files = target ? committed(target) : listWorktreeSkillFiles(repoRoot);
-  const manifest = parseManifest(read(guide).toString());
+  const manifest = parseManifest(current.get(guide).toString());
   if (!manifest) throw Error("Missing download manifest in " + guide);
   const listed = manifest.map(path => kit + path);
   const pinned = committed(pinnedRev);
@@ -104,7 +128,7 @@ export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {
 
   const extra = new Set();
   for (const path of [guide, ...files]) {
-    for (const match of read(path).toString().matchAll(revUrl)) {
+    for (const match of current.get(path).toString().matchAll(revUrl)) {
       const ref = match[1].replace(/[.,;:]$/, "");
       if (ref.endsWith("/")) continue;
       if (ref.startsWith("/") || ref.includes("\\") || ref.split("/").includes("..")) throw Error("Invalid $REV path");
@@ -113,12 +137,11 @@ export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {
   }
   const extraRevDocs = [...extra].sort();
   const filesCompared = [guide, ...files, ...extraRevDocs];
+  const expected = readFiles(repoRoot, pinnedRev, filesCompared);
+  const extras = readFiles(repoRoot, target, extraRevDocs);
   for (const path of filesCompared) {
-    try {
-      if (!read(path).equals(blob(pinnedRev, path))) failures.push("content drift vs " + pinnedRev.slice(0, 8) + ": " + path);
-    } catch {
-      failures.push("Unable to compare " + path);
-    }
+    const bytes = current.get(path) ?? extras.get(path);
+    if (!bytes || !expected.get(path)?.equals(bytes)) failures.push("content drift vs " + pinnedRev.slice(0, 8) + ": " + path);
   }
   return { pinnedRev, filesCompared, extraRevDocs, failures };
 }
