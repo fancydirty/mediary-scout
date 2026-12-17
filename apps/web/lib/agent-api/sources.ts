@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
 import {
-  addOrUpdateConnector, panSouAccountSchema, saveJsonSource, setConnectorEnabled, sourceFailureCode, type ItemResult,
+  addOrUpdateConnector, panSouAccountSchema, recheckConnector, saveJsonSource, setConnectorEnabled, sourceFailureCode, type ItemResult,
 } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { canManageCinema } from "../sync/access";
@@ -33,6 +33,7 @@ const command = z.union([
   z.strictObject({ ...installation, kind: z.literal("pansou"), panSouAccount: panSouAccountSchema.optional() })
     .refine(body => !body.panSouAccount || body.accessKey === undefined),
   z.strictObject({ operation: z.literal("setEnabled"), ...revision.shape, enabled: z.boolean() }),
+  z.strictObject({ operation: z.literal("recheck"), ...revision.shape, test: installation.test }),
 ]);
 const reply = (value: unknown, status = 200) => NextResponse.json(value, { status, headers: { "Cache-Control": "no-store" } });
 
@@ -74,6 +75,9 @@ export async function POST(request: NextRequest) {
     if (!await recheck()) return reply({ error: "host_required" }, 403);
     if (body.operation === "setEnabled") {
       return resultOf(await setConnectorEnabled(repo, account, body.id, body.enabled, body.rev, recheck));
+    }
+    if (body.operation === "recheck") {
+      return resultOf(await recheckConnector(repo, account, body.id, body.rev, body.test, { recheck, signal: request.signal }));
     }
     // A credential for Mediary must never become an upstream credential.
     const keys = new Set([request.headers.get("authorization")?.slice(7), await getAgentApiToken(), process.env.MEDIA_TRACK_DISCOVERY_TOKEN?.trim()].filter(Boolean));

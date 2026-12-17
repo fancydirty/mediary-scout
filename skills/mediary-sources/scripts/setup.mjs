@@ -3,9 +3,9 @@
 import { discovery, HostError, readInput, request, setupHost } from "./host.mjs";
 
 const usage = {
-  usage: "node scripts/setup.mjs <doctor|claim|status|install|enable|disable|verify|search|finish> [--desktop|--admin|--ticket T] [--candidates]",
+  usage: "node scripts/setup.mjs <doctor|claim|status|install|recheck|enable|disable|verify|search|finish> [--desktop|--admin|--ticket T] [--candidates]",
   stdin: { install: "{kind,baseUrl,test:{keyword,channels},...}", enable: "{id,rev}", disable: "{id,rev}",
-    verify: "{sourceId,keyword,channels,...}", search: "{keyword,...}" },
+    verify: "{sourceId,keyword,channels,...}", recheck: "{id,rev,test:{keyword,channels}}", search: "{keyword,...}" },
   target: "Keep one selector on every call. --desktop uses only the local desktop. --admin requires MEDIARY_BASE_URL and MEDIA_TRACK_AGENT_TOKEN. For pairing use --ticket T, setting MEDIARY_BASE_URL on claim.",
 };
 const channels = ["115", "123", "guangya", "quark", "uc", "tianyi", "magnet"];
@@ -38,6 +38,7 @@ function sourceInfo(raw) {
   return { id: sourceId(id), revision: count(revision) ? revision : undefined, kind, enabled,
     media: channelList(capabilities.media), textSubtitles: capabilities.subtitles === "text-v1",
     ...(raw.issue === "missing_credential" ? { issue: raw.issue } : {}),
+    ...(["ok", "degraded", "fault"].includes(raw.lastProbe) ? { lastProbe: raw.lastProbe } : {}),
     ...(["ok", "degraded", "fault"].includes(lastMedia?.status) ? { lastMedia: lastMedia.status } : {}),
     ...(states.includes(lastMedia?.outcome) ? {
       lastQuery: { outcome: lastMedia.outcome, matched: channelList(lastMedia.matched ?? []) },
@@ -58,7 +59,7 @@ function inventory(raw, host) {
     const enabled = relevant.filter(s => s.enabled);
     const configured = available.filter(c => enabled.some(s => !s.issue && s.media.includes(c)));
     const issues = !relevant.length ? ["missing"] : !enabled.length ? ["disabled"] :
-      enabled.flatMap(s => s.issue ? [s.issue] : s.lastMedia && s.lastMedia !== "ok" ? [s.lastMedia] : []);
+      enabled.flatMap(s => [s.issue, s.lastProbe, s.lastMedia].filter(issue => issue && issue !== "ok"));
     return { channel, available, configured, issues: [...new Set(issues)] };
   });
   return { environment: { desktop, role }, channels: active, sources, drives };
@@ -148,7 +149,7 @@ async function main([operation, ...args]) {
   const [selector, ticket] = args;
   const paired = selector === "--ticket" && args.length === 2;
   const direct = args.length === 0 || args.length === 1 && ["--admin", "--desktop"].includes(selector);
-  if (pair ? !paired : (!direct && !paired) || !["doctor", "verify", "search", "install", "enable", "disable"].includes(operation)) {
+  if (pair ? !paired : (!direct && !paired) || !["doctor", "verify", "search", "install", "recheck", "enable", "disable"].includes(operation)) {
     throw new HostError("usage");
   }
   const host = await setupHost(selector, ticket, operation === "claim");
@@ -166,7 +167,7 @@ async function main([operation, ...args]) {
     return operation === "search" ? searchReport(result, input, show) : inspected(result, input.sourceId, input.channels);
   }
   const install = operation === "install";
-  const body = install ? { ...input, operation } : {
+  const body = install || operation === "recheck" ? { ...input, operation } : {
     operation: "setEnabled", id: input.id, rev: input.rev, enabled: operation === "enable",
   };
   let response;
@@ -180,6 +181,10 @@ async function main([operation, ...args]) {
   requireValue(response.ok === true);
   const source = sourceInfo(response.source);
   const expected = install ? input.replace : input;
+  if (operation === "recheck") {
+    requireValue(source.enabled && source.id === input.id && source.revision === input.rev);
+    return { source, ...inspected(response.check, source.id, input.test?.channels, source) };
+  }
   requireValue(!expected || source.id === expected.id && (install ? source.revision > expected.rev : source.revision >= expected.rev));
   if (!install) {
     requireValue(source.enabled === body.enabled);

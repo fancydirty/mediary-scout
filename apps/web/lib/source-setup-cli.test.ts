@@ -140,8 +140,10 @@ it("retains a partial query and its actual channels without mistaking declared c
     sources: [{ lastMedia: "degraded", lastQuery: { outcome: "partial", matched: ["quark"] } }],
     drives: [{ channel: "115", configured: ["magnet"] }, { channel: "quark", issues: ["degraded"] }, { channel: "uc" }],
   } });
-  reply = { ...inventory, sources: [{ ...source, lastMedia: { status: "ok", outcome: "empty" } }] };
-  expect((await cli(["doctor", "--admin"])).data.sources).toMatchObject([{ lastQuery: { outcome: "empty", matched: [] } }]);
+  reply = { ...inventory, sources: [{ ...source, lastProbe: "fault", lastMedia: { status: "ok", outcome: "empty" } }] };
+  const failedProbe = await cli(["doctor", "--admin"]);
+  expect(failedProbe.data.sources).toMatchObject([{ lastProbe: "fault", lastQuery: { outcome: "empty", matched: [] } }]);
+  expect(failedProbe.data.drives).toContainEqual(expect.objectContaining({ channel: "quark", issues: ["fault"] }));
   reply = inventory;
   expect((await cli(["doctor", "--admin"])).text).not.toContain("lastQuery");
 });
@@ -196,12 +198,12 @@ it("re-checks the desktop host before every write even after doctor confirmed a 
   probe = inventory;
   reply = { ok: true, source, check };
   for (const mode of [[], ["--desktop"]]) {
-    for (const op of ["install", "enable", "disable"]) {
+    for (const op of ["install", "enable", "disable", "recheck"]) {
       expect(await cli([op, ...mode], op === "install" ? install : { id, rev: 1 }, {}))
         .toMatchObject({ code: 1, data: { error: "wrong_host" } });
     }
   }
-  expect(calls).toHaveLength(7);
+  expect(calls).toHaveLength(9);
   expect(calls.every(c => c.path === "GET /api/agent/discovery")).toBe(true);
 }, 30_000);
 
@@ -252,12 +254,15 @@ it("lets the actual owner approve a CLI session that installs and searches throu
     expect(saved).toMatchObject({ code: 0, data: { saved: true, verified: true, source: { kind: "http-json" } } });
     const source = saved.data.source as { id: string; revision: number };
     expect((await run("verify", { sourceId: source.id, ...query })).data.verified).toBe(true);
+    expect(await run("recheck", { id: source.id, rev: source.revision, test: query })).toMatchObject({
+      code: 0, data: { verified: true, source: { id: source.id, revision: source.revision } },
+    });
     expect((await run("search", query)).data).toMatchObject({ status: "found", total: 1, matched: ["quark"] });
     expect((await run("disable", { id: source.id, rev: source.revision })).code).toBe(0);
     expect((await run("doctor")).data.drives).toMatchObject([{ channel: "quark", issues: ["disabled"] }]);
     expect((await run("finish")).data.status).toBe("finished");
     expect(await repo.listActiveWorkflowRuns(DEFAULT_ACCOUNT_ID)).toEqual([]);
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     expect(calls.every(c => c.auth === "" && c.path.startsWith("GET /assets?"))).toBe(true);
   } finally {
     app.closeAllConnections();
@@ -437,3 +442,19 @@ it("distinguishes a working subtitle search from a source that cannot return inl
     expect((await cli(["install"], input))).toMatchObject({ code: 1, data: { saved: true, verified: false } });
   }
 }, 30_000);
+
+it("keeps a repair tied to the tested local installation, revision and channel", async () => {
+  const body = { id, rev: 1, test: query };
+  for (const response of [
+    { source: { ...source, revision: 2 }, check }, { source: { ...source, id: randomUUID() }, check },
+    { source: { ...source, enabled: false }, check }, { source, check: { ...check, media: { ...media, matched: ["magnet"] } } },
+    { source, check: { ...check, media: { ...media, status: "partial" } } },
+  ]) {
+    reply = { ok: true, ...response };
+    const result = await cli(["recheck", "--admin"], body);
+    expect(result.code).toBe(1);
+    expect(result.data.verified).not.toBe(true);
+  }
+  expect(calls).toHaveLength(5);
+  for (const c of calls) expect(c).toMatchObject({ path: "POST /api/agent/sources", body: { ...body, operation: "recheck" } });
+});

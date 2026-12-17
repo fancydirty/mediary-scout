@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_ACCOUNT_ID as owner, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
-import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
+import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, recordConnectorSearchHealth, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
 import { GET as list, POST as query } from "../../app/api/agent/discovery/route";
 import { POST } from "../../app/api/agent/sources/route";
 import { POST as invite } from "../../app/api/settings/source-setup/route";
@@ -119,6 +119,68 @@ it("checks a real query, keeps new registrations separate from updates and honor
   expect((await query(request({ operation: "install" }, reader))).status).toBe(400);
 });
 
+it("only an authorized recheck can clear an old probe failure, without replacing the binding or its key", async () => {
+  const { source: { id } } = await (await POST(request(save()))).json();
+  await recordConnectorSearchHealth(repo, owner, id, 1, "fault", "timeout", "lastProbe");
+  const before = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
+  const body = { operation: "recheck", id, rev: 1, test };
+  expect((await POST(request(body, reader))).status).toBe(401);
+  const read = await query(request({ operation: "verify", sourceId: id, ...test }, reader));
+  expect(await read.json()).toMatchObject({ manifest: { status: "ok" }, media: { status: "found" } });
+  expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toEqual(before);
+  expect(await (await list(request(undefined, reader))).json()).toMatchObject({ sources: [{ id, lastProbe: "fault" }] });
+  const r = await POST(request(body));
+  expect(r.status).toBe(200);
+  const result = await r.json();
+  expect(result).toMatchObject({ source: { id, revision: 1, enabled: true }, check: { media: { status: "found", matched: ["quark"] } } });
+  expect(JSON.stringify(result)).not.toMatch(/fixture-|127\.0|hide-me|https?:|片目/);
+  expect(await readConnectorBindings(repo, owner)).toMatchObject([{ bearerToken: accessKey, item: {
+    id, rev: 1, baseUrl, lastProbe: { status: "ok" }, lastHealth: { outcome: "found", matched: ["quark"] },
+  } }]);
+  expect(await repo.listActiveWorkflowRuns(owner)).toEqual([]);
+});
+
+it("keeps the result of the real query across successive failures, partial responses and recoveries", async () => {
+  const { source: { id } } = await (await POST(request(save()))).json();
+  const outcomes = { good: ["ok", "found"], empty: ["ok", "empty"], fault: ["fault", "failed"],
+    partial: ["degraded", "partial"] } as const;
+  await fc.assert(fc.asyncProperty(fc.constantFrom("good", "empty", "fault", "partial"), async next => {
+    resetConnectorProbeRateLimitForTests();
+    mode = next;
+    const result = await POST(request({ operation: "recheck", id, rev: 1, test }));
+    expect(result.status).toBe(200);
+    const [status, outcome] = outcomes[next];
+    expect(await result.json()).toMatchObject({ check: { media: { status: outcome } } });
+    expect(await listConnectorsForUi(repo, owner)).toMatchObject([{
+      id, rev: 1, enabled: true, lastProbe: { status: "ok" }, lastHealth: { status, outcome },
+    }]);
+  }), { examples: [["fault"], ["partial"], ["empty"], ["good"]], numRuns: 12 });
+});
+
+it("does not let a delayed recheck overwrite a newer observation, a changed binding or a role change", async () => {
+  const { source: { id } } = await (await POST(request(save()))).json();
+  const body = { operation: "recheck", id, rev: 1, test };
+  const old = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
+  for (const bad of [{ baseUrl }, { accessKey }, { check: { manifest: { status: "ok" } } }]) {
+    expect((await POST(request({ ...body, ...bad }))).status).toBe(400);
+  }
+  expect((await POST(request({ ...body, rev: 2 }))).status).toBe(409);
+  expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toEqual(old);
+  onSearch = async () => { await recordConnectorSearchHealth(repo, owner, id, 1, "fault", "newer", "lastProbe"); };
+  expect((await POST(request(body))).status).toBe(409);
+  expect(await listConnectorsForUi(repo, owner)).toMatchObject([{ lastProbe: { status: "fault", message: "newer" } }]);
+  onSearch = undefined;
+  mode = "stale";
+  expect((await POST(request(body))).status).toBe(409);
+  expect(await listConnectorsForUi(repo, owner)).toMatchObject([{ rev: 2, enabled: false, lastProbe: { status: "fault" } }]);
+  expect((await POST(request({ ...body, rev: 2 }))).status).toBe(409);
+  await setConnectorEnabled(repo, owner, id, true);
+  const enabled = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
+  mode = "lost";
+  expect((await POST(request({ ...body, rev: 3 }))).status).toBe(403);
+  expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toEqual(enabled);
+});
+
 it("cannot overwrite an installed source with incomplete, misrouted, unverified or stale results", async () => {
   const { source } = await (await POST(request(save()))).json();
   const stateBefore = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
@@ -187,7 +249,7 @@ it.each(["connector", "http-json"])("keeps the previous %s when a requested driv
 });
 
 
-it("a revoked setup session cannot read a pending query or start another after sending a delayed body", async () => {
+it.each(["search", "recheck"])("blocks a revoked %s before processing a delayed body or publishing a result", async operation => {
   const url = "http://127.0.0.1:4317";
   const proof = "ms_setup_" + "K".repeat(43);
   const call = (isBrowser: boolean, value: object, cookie = "") => new NextRequest(url + "/api/" + (isBrowser ? "settings" : "agent") + "/source-setup", {
@@ -195,6 +257,8 @@ it("a revoked setup session cannot read a pending query or start another after s
       ...(isBrowser ? { origin: url, cookie } : { authorization: "Bearer " + proof }) }, body: JSON.stringify(value),
   });
   expect((await POST(request(save()))).status).toBe(200);
+  const [installed] = await listConnectorsForUi(repo, owner);
+  const before = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
   for (const delayed of [true, false]) {
     const start = await invite(call(true, { operation: "begin" }));
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
@@ -203,9 +267,10 @@ it("a revoked setup session cannot read a pending query or start another after s
     expect((await invite(call(true, { operation: "approve", ticket, code }, cookie))).ok).toBe(true);
     const cancel = async () => { expect((await invite(call(true, { operation: "cancel", ticket }, cookie))).ok).toBe(true); };
     requests.length = 0;
-    const search = new NextRequest(url + "/api/agent/discovery", {
+    const record = operation === "recheck";
+    const search = new NextRequest(url + "/api/agent/" + (record ? "sources" : "discovery"), {
       method: "POST", headers: { host: "127.0.0.1:4317", authorization: "Bearer " + proof, "content-type": "application/json" },
-      body: JSON.stringify({ ...test, operation: "search" }),
+      body: JSON.stringify(record ? { operation, id: installed!.id, rev: installed!.rev, test } : { ...test, operation }),
     });
     if (delayed) {
       const reader = search.body!.getReader();
@@ -213,9 +278,10 @@ it("a revoked setup session cannot read a pending query or start another after s
       vi.spyOn(reader, "read").mockImplementationOnce(async () => { await cancel(); return read(); });
       vi.spyOn(search.body!, "getReader").mockReturnValue(reader);
     } else onSearch = cancel;
-    const result = await query(search);
+    const result = await (record ? POST(search) : query(search));
     expect(result.status).toBe(403);
-    expect(requests).toEqual(delayed ? [] : ["/v1/search"]);
+    expect(requests).toEqual(delayed ? [] : record ? ["/v1/manifest.json", "/v1/search"] : ["/v1/search"]);
     expect(JSON.stringify(await result.json())).not.toContain("片目");
+    expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toEqual(before);
   }
 });

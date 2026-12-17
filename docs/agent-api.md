@@ -110,6 +110,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 `kind` 支持 `pansou`、`connector` 和 `http-json`。后者还需提供 `definition` 对象。可选的 `accessKey` 只用于上游。PanSou 也可以单独传 `panSouAccount`，含 `username` 和 `password`。它们只能通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
 
 - 更新时传 `replace: {id, rev}`，取清单中的安装 ID 与 `revision`。只更新同地址、同类型的来源。服务声明可读但查询失败、目标未全部命中、旧版本冲突时不覆盖原配置。
+- 修复后发送 `{"operation":"recheck","id":"安装 ID","rev":1,"test":{"keyword":"示例作品","channels":["quark"]}}`。主机复查原安装并记录诊断，保留版本、地址和凭据。请求不能指定健康结论。只读的 `/api/agent/discovery` 仍只返回本次实测结果。
 - 首次添加 PanSou 时，已命中目标但结果不完整可以保留。检查 `check.media.status`、`matched` 和 `diagnostics`，不能据此宣称查全。原始链接、账号、字幕正文与密钥不随结果返回。
 - 启用或停用使用 `{"operation":"setEnabled","id":"安装 ID","rev":1,"enabled":false}`。停用的来源在更新后仍停用。移除来源由主人在设置页完成。
 - 短时配对只允许查源、验证、接入和启停，禁止查看历史订单、启动获取和修改其它设置。助手自行生成访问凭据，配对编号本身不授予权限。原浏览器批准时须核对六位数。等待期 10 分钟，授权最多 30 分钟。使用 `finish`、主人取消或进程重启都会结束本次权限。

@@ -442,6 +442,46 @@ export async function saveJsonSource(
   }, false, opts?.recheck);
 }
 
+/** Only a settings check or an authorized repair may publish diagnostics.
+ * The host performs the probe itself. An agent cannot submit a health claim. */
+export async function recheckConnector(
+  repo: RegistryWriter, accountId: string, id: string, rev: number, test: ConnectorSearchRequest,
+  opts: { signal?: AbortSignal; recheck?: Recheck } = {},
+): Promise<ItemResult> {
+  const [binding] = await readConnectorBindings(repo, accountId, item => item.id === id && item.enabled);
+  if (!binding || binding.item.rev !== rev) return conflict;
+  if (!claimProbe(accountId)) return rateLimited;
+  const { verifyDiscoverySource } = await import("./discovery-verification");
+  const { keyword, mediaContext, episode, channels } = test;
+  const check = await verifyDiscoverySource({ connectors: [binding] }, id, {
+    keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode ? { episode } : {}),
+  }, channels, opts.signal);
+  if (opts.recheck && !await opts.recheck()) return refused;
+  if (check.status) return { ok: true, item: binding.item, check };
+  const observedAt = new Date().toISOString();
+  const changes: Partial<Record<ConnectorCheck, ConnectorHealth>> = {};
+  if (check.manifest) {
+    const { status, reason } = check.manifest;
+    changes.lastProbe = { observedAt, status: status === "ok" ? "ok" : status === "changed" ? "degraded" : "fault",
+      ...(reason ? { message: reason } : {}) };
+  }
+  for (const [key, result] of [["lastHealth", check.media], ["lastSubtitleSearch", check.subtitles?.search],
+    ["lastSubtitleFetch", check.subtitles?.fetch]] as const) {
+    if (!result || result.status === "skipped") continue;
+    changes[key] = { observedAt, status: result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok",
+      outcome: result.status, ...(result.reason ? { message: result.reason } : {}),
+      ...(key === "lastHealth" && check.media?.matched ? { matched: check.media.matched } : {}) };
+  }
+  const saved = await updateItem(repo, accountId, id, current => {
+    if (current.rev !== rev || !current.enabled) return null;
+    for (const key of Object.keys(changes) as ConnectorCheck[]) {
+      if (!isDeepStrictEqual(current[key], binding.item[key])) return null;
+    }
+    return { ...current, ...changes };
+  }, opts.recheck);
+  return saved.ok ? { ...saved, check } : saved;
+}
+
 export async function reprobeConnector(repo: RegistryWriter, accountId: string, connectorId: string, probeOpts?: ProbeOptions): Promise<ItemResult> {
   const item = (await listConnectorsForUi(repo, accountId)).find((entry) => entry.id === connectorId);
   if (!item) return notFound;
