@@ -358,7 +358,10 @@ function collect(
       if (data.total < data.results.length) invalid = true;
     }
     for (const group of data.results) {
-      if (!record(group) || !Array.isArray(group.links)) { invalid = true; continue; }
+      if (!record(group)) { invalid = true; continue; }
+      // Go nil []Link serializes as explicit null; treat as [] without masking missing or invalid fields.
+      if (group.links === null) continue;
+      if (!Array.isArray(group.links)) { invalid = true; continue; }
       for (const item of group.links) add(item, group);
     }
   } else if (data.results != null) invalid = true;

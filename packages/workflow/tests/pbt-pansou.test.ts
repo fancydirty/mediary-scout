@@ -115,3 +115,44 @@ it("never decodes a damaged message loosely or reuses any field before a clean c
     expect(result.searches?.[0]?.status).toBe(breakCompact ? "failed" : "partial");
   }), { numRuns: 16, examples: [[0xe4, false], [0xff, true]] });
 });
+
+it("treats explicit null links like an empty array without masking missing fields, bad types or linkless totals", async () => {
+  const meta = {
+    message_id: "m1", unique_id: "tg-1", channel: "alpha", datetime: "2026-10-20T00:00:00Z", title: "通知", content: "无链",
+  };
+  const badGroups = [
+    meta, { ...meta, links: "https://115.com/s/Test03" }, { ...meta, links: {} }, { ...meta, links: 1 },
+    { ...meta, links: true }, { ...meta, links: [null] }, null, "raw", 123, [],
+  ];
+  await fc.assert(fc.asyncProperty(
+    fc.shuffledSubarray([...examples], { minLength: 1, maxLength: 4 }),
+    fc.integer({ min: 1, max: 3 }),
+    fc.integer({ min: 0, max: 3 }),
+    fc.constantFrom(...badGroups),
+    async (picked, nullCount, insertAt, badGroup) => {
+      const valid = picked.map(([, url], i) => ({ ...meta, message_id: "v" + i, title: "样片 " + i, links: [{ url }] }));
+      const build = (links: null | []) => {
+        const results: unknown[] = [...valid];
+        results.splice(Math.min(insertAt, results.length), 0, ...Array.from({ length: nullCount }, (_, i) => ({
+          ...meta, message_id: "n" + i, links,
+        })));
+        return { total: results.length, results };
+      };
+      const channels = picked.map(([channel]) => channel);
+      const withNull = build(null);
+      const fromNull = await run([withNull], channels);
+      const fromEmpty = await run([build([])], channels);
+      expect(fromNull.searches).toMatchObject([{ status: "found", count: picked.length }]);
+      expect({ id: fromNull.id, searches: fromNull.searches, candidates: fromNull.candidates })
+        .toEqual({ id: fromEmpty.id, searches: fromEmpty.searches, candidates: fromEmpty.candidates });
+      expect((await run([{ ...withNull, total: withNull.total - 1 }], channels)).searches).toMatchObject([{ status: "partial", reason: "protocol" }]);
+      expect((await run([{ ...withNull, total: withNull.total + 1 }], channels)).searches).toMatchObject([{ status: "partial", reason: "truncated" }]);
+      const onlyNull = await run([{ total: nullCount, results: Array.from({ length: nullCount }, () => ({ ...meta, links: null })) }], channels);
+      expect(onlyNull.searches?.[0]?.status).toBe("failed");
+      expect(onlyNull.sourceHealth?.status).toBe("protocol_error");
+      const mixedBad = await run([{ total: valid.length + 1, results: [...valid, badGroup] }], channels);
+      expect(mixedBad.searches).toMatchObject([{ status: "partial", reason: "protocol", count: picked.length }]);
+      expect((await run([{ total: 1, results: [badGroup] }], channels)).sourceHealth?.status).toBe("protocol_error");
+    },
+  ), { numRuns: 20, examples: [[examples.slice(2, 3), 1, 0, meta], [examples.slice(0, 2), 2, 1, null]] });
+});
