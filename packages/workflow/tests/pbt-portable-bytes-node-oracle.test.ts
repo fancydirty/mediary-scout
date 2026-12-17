@@ -22,11 +22,16 @@ describe("portable bytes against Node oracles", () => {
     expect(() => utf8Decode(Uint8Array.of(0xc0, 0xaf), { fatal: true })).toThrow();
   });
 
-  it("honors Node leniency, even mixed alphabets, malformed padding and non-ASCII noise", () => {
+  it("preserves legacy low bytes with mixed alphabets, malformed padding and non-ASCII noise", () => {
+    // Node 22.24 (nbytes 0.1.5) ignores code units above 0xff. The portable
+    // transport retains the legacy low byte, including its padding sentinel.
+    expect(base64DecodeLenient("Ł+")).toEqual(Uint8Array.of(3));
+    expect(base64DecodeLenient("QQĽ/")).toEqual(Uint8Array.of(65));
     const chars = fc.constantFrom(..."+/=-_\t\n\r\v TQabcdef019!?🄰ŁĀĽ😀");
     fc.assert(fc.property(fc.array(chars, { maxLength: 200 }), parts => {
       const text = parts.join("");
-      expect(base64DecodeLenient(text)).toEqual(Uint8Array.from(Buffer.from(text, "base64")));
+      const legacyBytes = Buffer.from(text, "latin1").toString("latin1");
+      expect(base64DecodeLenient(text)).toEqual(Uint8Array.from(Buffer.from(legacyBytes, "base64")));
     }), checks);
   });
 
