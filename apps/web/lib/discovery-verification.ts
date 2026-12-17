@@ -1,11 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  ConnectorSubtitleProvider, probeConnectorManifest, type ConnectorChannel, type DiscoveryObservation, type ResourceSearchInput,
+  ConnectorSubtitleProvider, type PanSouDiagnostics, type ConnectorChannel, type DiscoveryObservation, type ResourceSearchInput,
 } from "@media-track/workflow";
-import { connectorOptions, mediaProvider, subtitleOptions, type DiscoverySources } from "./discovery-sources";
+import { missingSourceKey, probeSource, type SourceBinding } from "./connector-registry";
+import { mediaProvider, subtitleOptions, type DiscoverySources } from "./discovery-sources";
 
 export interface DiscoveryCheck {
   sourceId: string;
+  diagnostics?: PanSouDiagnostics;
   manifest?: { status: "ok" | "failed" | "changed"; reason?: string };
   media?: DiscoveryObservation & { matched?: ConnectorChannel[] };
   subtitles?: { search?: DiscoveryObservation; fetch?: DiscoveryObservation };
@@ -22,16 +24,29 @@ export async function verifyDiscoverySource(
   if (!binding && !prowlarr) return { sourceId, status: "skipped", reason: "unknown_source" };
   const result: DiscoveryCheck = { sourceId };
   if (binding) {
-    const { item, bearerToken } = binding;
+    const { item } = binding;
     if (!item.enabled) return { sourceId, status: "skipped", reason: "disabled" };
-    if (item.hasToken && !bearerToken) return { sourceId, status: "failed", reason: "missing_credential" };
+    if (missingSourceKey(binding)) return { sourceId, status: "failed", reason: "missing_credential" };
     if (!item.definition) {
-      const probe = await probeConnectorManifest(item.baseUrl, connectorOptions(binding, signal));
+      const probe = await probeSource(item.baseUrl, item.driver, binding, {
+        ...(signal ? { signal } : {}), ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
+      });
       if (!probe.ok) return { sourceId, manifest: { status: "failed", reason: probe.reason } };
       if (!isDeepStrictEqual(item.manifest, probe.manifest)) return { sourceId, manifest: { status: "changed" } };
       result.manifest = { status: "ok" };
+      if (probe.diagnostics) result.diagnostics = probe.diagnostics;
     }
   }
+  return checkSourceCapabilities(binding, prowlarr, input, result, channels, signal);
+}
+
+/** The service manifest was already checked during installation. Exercise the same
+ * search and inline subtitle code before saving the proposed binding. */
+export async function checkSourceCapabilities(
+  binding: SourceBinding | undefined, prowlarr: DiscoverySources["prowlarr"], input: ResourceSearchInput,
+  result: DiscoveryCheck, channels?: readonly ConnectorChannel[], signal?: AbortSignal,
+): Promise<DiscoveryCheck> {
+  const { sourceId } = result;
   const capabilities = binding?.item.manifest.capabilities;
   const selected = { connectors: binding ? [binding] : [], ...(prowlarr ? { prowlarr } : {}) };
   const provider = mediaProvider(selected, channels ?? capabilities?.media ?? ["magnet"], signal);

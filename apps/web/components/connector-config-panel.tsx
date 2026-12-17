@@ -9,7 +9,8 @@ import {
   reprobeConnectorAction,
   toggleConnectorAction,
 } from "../app/actions";
-import type { StoredConnectorItem } from "../lib/connector-registry";
+import { PanSouForm } from "./pansou-form";
+import type { ServiceInput, StoredConnectorItem } from "../lib/connector-registry";
 import { connectorLabel } from "../lib/service-status";
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
@@ -72,6 +73,13 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
     setEditor({ id, mode });
   }
 
+  function connectPanSou(input: ServiceInput) {
+    mutate(() => addConnectorAction(input), "已连接 PanSou。可用片名检测搜索结果。", () => {
+      setAdding(false);
+      setEditor(undefined);
+    });
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -122,7 +130,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                       <PopoverContent className="w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
                         <p className="m-0 text-sm font-medium [overflow-wrap:anywhere]">{name} · v{version}</p>
                         <p className="m2-pref-note [overflow-wrap:anywhere]">{item.baseUrl}</p>
-                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", (item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
+                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", (item.driver || item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
                         {confirming ? (
                           <div className="mt-3">
                             <p className="text-[13px]">{confirming === "remove" ? "移除来源及本机保存的密钥？" : "清除密钥后，可能无法再查询这个服务。"}</p>
@@ -130,7 +138,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                               <Button size="sm" variant="ghost" onClick={() => setConfirming(undefined)}>取消</Button>
                               <Button size="sm" variant="danger" onClick={() => confirming === "remove"
                                 ? mutate(() => removeConnectorAction(item.id), "来源已移除。")
-                                : mutate(() => addConnectorAction({ baseUrl: item.baseUrl, bearerToken: "" }), "密钥已清除。")}>
+                                : mutate(() => addConnectorAction({ baseUrl: item.baseUrl, ...(item.driver ? { driver: item.driver } : {}), bearerToken: "" }), "密钥已清除。")}>
                                 {confirming === "remove" ? "确认移除" : "确认清除"}
                               </Button>
                             </div>
@@ -142,6 +150,11 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                                 <Button className="justify-start" variant="ghost" size="sm" onClick={() => { downloadSource(item.definition!); setMenu(undefined); }}>导出定义</Button>
                                 <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "update")}>更新定义</Button>
                                 {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "rotate")}>更换密钥</Button>}
+                              </>
+                            ) : item.driver === "pansou" ? (
+                              <>
+                                <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "rotate")}>更新登录</Button>
+                                {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => setConfirming("clear")}>清除登录信息</Button>}
                               </>
                             ) : (
                               <>
@@ -158,6 +171,9 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                   </div>
                 </div>
                 {showCheck && <ConnectorCheckForm key={item.rev} item={item} />}
+                {item.driver === "pansou" && mode === "rotate" && (
+                  <div className="mt-4"><PanSouForm address={item.baseUrl} pending={pending} onConnect={connectPanSou} onCancel={() => setEditor(undefined)} /></div>
+                )}
                 {item.definition && (mode === "update" || mode === "rotate") && (
                   <div className="mt-4">
                     <SourceImportForm key={mode + item.rev} item={item} rotateKey={mode === "rotate"}
@@ -176,8 +192,9 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
       )}
       {(!connectors.length || adding) && (
         <Tabs defaultValue="service" className={connectors.length ? "mt-4" : ""} onValueChange={() => { setFeedback(null); setBearerToken(""); }}>
-          <TabsList aria-label="来源接入方式">
+          <TabsList className="max-w-full flex-wrap" aria-label="来源接入方式">
             <TabsTrigger value="service" disabled={pending}>连接服务</TabsTrigger>
+            <TabsTrigger value="pansou" disabled={pending}>PanSou</TabsTrigger>
             <TabsTrigger value="definition" disabled={pending}>导入定义</TabsTrigger>
           </TabsList>
           <TabsContent value="service" className="mt-4">
@@ -194,6 +211,9 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                 <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
               </div>
             </form>
+          </TabsContent>
+          <TabsContent value="pansou" className="mt-4">
+            <PanSouForm pending={pending} onConnect={connectPanSou} />
           </TabsContent>
           <TabsContent value="definition" className="mt-4">
             <SourceImportForm onSaved={saved} onCancel={() => setAdding(false)} />
@@ -229,7 +249,7 @@ export function LegacyDiscoveryUpgradeNotice({
   return (
     <div className="mb-4 flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-y border-[var(--m2-rule-subtle)] py-3">
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-        <p>旧版内置搜索设置已停用。要继续自动搜索，请在下方添加兼容 Mediary Connector 协议的服务地址。</p>
+        <p>旧版搜索设置已停用。已有 PanSou 服务可直接连接，原来的地址和配置请先保留。</p>
         {legacyHint.hasEnvLegacy ? <p>可从部署环境移除 <code>PANSOU_BASE_URL</code> 和 <code>HAISOU_API_KEY</code>；应用已不再读取它们来搜索。</p> : null}
         <p>如果旧版搜索服务与巡影一起部署，请先保留原容器和配置。清理孤立容器可能会移除旧服务。</p>
         <ActionFeedback feedback={feedback} />

@@ -5,15 +5,16 @@ import {
   type ConnectorChannel, type DiscoveryObservation, type DiscoveryOrigin, type PersistedWorkflowRunSnapshot, type ResourceSearchInput,
 } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
-import { readConnectorBindings, claimProbe } from "../connector-registry";
+import { readConnectorBindings, claimProbe, missingSourceKey } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { discoverySources, mediaProvider, type DiscoverySources } from "../discovery-sources";
 import { verifyDiscoverySource } from "../discovery-verification";
 import { readSourceImport } from "../source-import";
-import { canManageCinema } from "../sync/access";
+import { getCinemaRole } from "../sync/access";
+import { resolveIsDesktop } from "../playback-mode";
 import { hasUsableCredential } from "../sync/drive-policy";
 import { getAccountScopedSettings, getProwlarrConfig, getWorkflowRepository } from "../workflow-runtime";
-import { agentApiGuard } from "./guard";
+import { agentApiGuard, isSourceSetupBearer } from "./guard";
 import { getOwnerAccountId } from "./owner";
 
 const sourceId = z.union([z.uuid(), z.literal("prowlarr")]);
@@ -45,8 +46,9 @@ async function access(request: NextRequest) {
   if (isDemoMode()) return json({ error: "demo" }, 403);
   const repo = getWorkflowRepository();
   const accountId = await getOwnerAccountId();
-  if (!await canManageCinema(accountId, repo)) return json({ error: "host_required" }, 403);
-  return { accountId, repo };
+  const role = await getCinemaRole(accountId, repo);
+  if (role !== "standalone" && role !== "host") return json({ error: "host_required" }, 403);
+  return { accountId, repo, role };
 }
 
 async function inventory({ accountId, repo }: { accountId: string; repo: ReturnType<typeof getWorkflowRepository> }) {
@@ -66,15 +68,25 @@ function publicLabel(value: string, secrets: readonly (string | undefined)[]) {
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ").trim().slice(0, 240).replace(/[\uD800-\uDBFF]$/, "");
 }
 
+async function revoked(request: NextRequest) {
+  return isSourceSetupBearer(request) && !!await agentApiGuard(request, "discovery");
+}
+
 function describeSources(sources: DiscoverySources) {
   return [
-    ...sources.connectors.map(({ item, bearerToken }) => ({
-      id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]), kind: item.definition ? "http-json" : "connector",
-      ...(item.definition ? { definitionId: item.definition.id } : {}),
-      enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
-      ...(item.hasToken && item.enabled && !bearerToken ? { issue: "missing_credential" } : {}),
-      ...(item.lastHealth && (item.lastHealth.outcome || item.lastHealth.status !== "ok") ? { lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt } } : {}),
-    })),
+    ...sources.connectors.map(binding => {
+      const { item, bearerToken } = binding;
+      return {
+        id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]),
+        kind: item.driver ?? (item.definition ? "http-json" : "connector"),
+        ...(item.definition ? { definitionId: item.definition.id } : {}),
+        enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
+        ...(item.enabled && missingSourceKey(binding) ? { issue: "missing_credential" } : {}),
+        ...(item.lastHealth && (item.lastHealth.outcome || item.lastHealth.status !== "ok") ? {
+          lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt },
+        } : {}),
+      };
+    }),
     ...(sources.prowlarr ? [{ id: "prowlarr", kind: "prowlarr", name: "Prowlarr", enabled: true,
       capabilities: { media: ["magnet"] as ConnectorChannel[], subtitles: "none" } }] : []),
   ];
@@ -112,7 +124,8 @@ export async function GET(request: NextRequest) {
     return json(discoveryRun(run));
   }
   const { sources, channels } = await inventory(auth);
-  return json({ channels, sources: describeSources(sources) });
+  if (await revoked(request)) return json({ error: "forbidden" }, 403);
+  return json({ environment: { desktop: resolveIsDesktop(), role: auth.role }, channels, sources: describeSources(sources) });
 }
 
 export async function POST(request: NextRequest) {
@@ -140,9 +153,11 @@ export async function POST(request: NextRequest) {
   const input: ResourceSearchInput = { keyword: body.keyword, ...(body.episode ? { episode: body.episode } : {}),
     ...(body.mediaContext ? { mediaContext: body.mediaContext } : {}) };
   const { sources, channels } = await inventory(auth);
+  if (await revoked(request)) return json({ error: "forbidden" }, 403);
   if (body.operation === "verify") {
     if (!claimProbe(auth.accountId)) return json({ error: "too_many_checks" }, 429);
     const result = await verifyDiscoverySource(sources, body.sourceId, input, body.channels, request.signal);
+    if (await revoked(request)) return json({ error: "forbidden" }, 403);
     return json(result, result.reason === "unknown_source" ? 404 : 200);
   }
   const allowed: ConnectorChannel[] = channels.filter(c => !body.channels || body.channels.includes(c));
@@ -162,9 +177,10 @@ export async function POST(request: NextRequest) {
   }, allowed, request.signal);
   if (!provider) return json({ status: "skipped", reason: skipped[0]?.reason ?? "no_source", searches: skipped, candidates: [], total: 0, nextOffset: null });
   const snapshot = await provider.search(input);
+  if (await revoked(request)) return json({ error: "forbidden" }, 403);
   if (body.snapshotId && body.snapshotId !== snapshot.id) return json({ error: "results_changed" }, 409);
   const total = snapshot.candidates.length;
-  const secrets = [sources.prowlarr?.apiKey, ...sources.connectors.map(c => c.bearerToken)];
+  const secrets = [sources.prowlarr?.apiKey, ...sources.connectors.flatMap(c => [c.bearerToken, c.panSouAccount?.username, c.panSouAccount?.password])];
   const candidates = snapshot.candidates.slice(body.offset, body.offset + body.limit).map(c => {
     const { password, sizeBytes, postedAt, infoHash } = c.providerPayload;
     return {

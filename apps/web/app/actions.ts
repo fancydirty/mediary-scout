@@ -51,7 +51,7 @@ async function connectorActionForOwner<T>(
   }
 }
 
-export async function addConnectorAction(input: { baseUrl: string; bearerToken?: string }) {
+export async function addConnectorAction(input: import("../lib/connector-registry").ServiceInput) {
   return connectorActionForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
 }
 

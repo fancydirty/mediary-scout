@@ -92,6 +92,20 @@ describe("connector registry", () => {
     expect(await listConnectorsForUi(repo, account)).toEqual([added.item]);
   });
 
+  it("refuses a manifest that reflects a secret into persistent or synced metadata", async () => {
+    const bearerToken = "echoed-token";
+    const options = probe(bearerToken);
+    const input = { baseUrl, bearerToken };
+    expect((await addOrUpdateConnector(repo, account, input, options)).ok).toBe(false);
+    expect(await listConnectorsForUi(repo, account)).toEqual([]);
+    const added = await addOrUpdateConnector(repo, account, input, probe());
+    if (!added.ok) throw Error(added.message);
+    options.fetchImpl.mockResolvedValueOnce(Response.json({ ...manifest, version: "1.0.0+" + bearerToken }));
+    expect((await reprobeConnector(repo, account, added.item.id, options)).ok).toBe(false);
+    await setConnectorEnabled(repo, account, added.item.id, false);
+    expect(JSON.stringify(await listConnectorsForUi(repo, account))).not.toContain(bearerToken);
+  });
+
   it("preserves omitted credentials, clears explicitly blank credentials, and never lends them to another origin", async () => {
     const added = await addOrUpdateConnector(repo, account, { baseUrl, bearerToken: "retained" }, probe());
     if (!added.ok) throw new Error(added.message);

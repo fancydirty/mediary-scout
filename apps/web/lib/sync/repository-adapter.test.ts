@@ -82,6 +82,29 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
 }
 
 describe("two SQLite replicas through the real Worker", () => {
+  it("keeps a PanSou login local even at a public HTTPS origin", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    const { addOrUpdateConnector, readConnectorBindings, resetConnectorProbeRateLimitForTests } = await import("../connector-registry");
+    resetConnectorProbeRateLimitForTests();
+    const panSouAccount = { username: "private-user", password: "private-login" };
+    const saved = await addOrUpdateConnector(a.repo, accountId, {
+      baseUrl: "https://source.example/p", driver: "pansou", panSouAccount,
+    }, {
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async url => Response.json(String(url).endsWith("/health")
+        ? { status: "ok", auth_enabled: true, channels_count: 1 }
+        : String(url).endsWith("/login") ? { ...panSouAccount, token: "fixture-token", expires_at: 4_000_000_000 } : { valid: true }),
+    });
+    if (!saved.ok) throw new Error(saved.message);
+    await cycleA(); await cycleB(); await cycleA();
+    expect(await readConnectorBindings(a.repo, accountId)).toEqual([{ item: saved.item, panSouAccount }]);
+    expect(await readConnectorBindings(b.repo, accountId)).toEqual([]);
+    expect(await b.repo.getAccountSetting(accountId, "discovery:v1:secret:" + saved.item.id)).toBeNull();
+    for (const coll of ["connector", "connector_secret"] as const) {
+      expect(await a.repo.getSyncStateRecord({ accountId, coll, logicalKey: saved.item.id })).toBeNull();
+    }
+  });
+
   it("never replicates an imported definition or its local credential, even with a public HTTPS service", async () => {
     const { a, b, cycleA, cycleB } = await setupSync();
     const { saveJsonSource, listConnectorsForUi, resetConnectorProbeRateLimitForTests } = await import("../connector-registry");

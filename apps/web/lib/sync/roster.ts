@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { discoveryChannelsForStorageBrand, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, probeConnectorManifest, type DiscoveryMediaChannel, type SyncStateRow, type WorkflowRepository } from "@media-track/workflow";
+import { discoveryChannelsForStorageBrand, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryMediaChannel, type SyncStateRow, type WorkflowRepository } from "@media-track/workflow";
 import {
   cinemaExecutors, classifyDevicePresence, type CinemaPolicy, deriveDeviceSlot, MAX_GROUP_DEVICES, rankExecutors,
   type DevicePayload, type DevicePresence, type RosterDevice, type SyncEnvelope, type VaultKeys,
 } from "@media-track/workflow/sync";
 import type { SyncDeviceRole, SyncGroupView } from "../sync-types";
-import { loadEnabledConnectorsWithSecrets } from "../connector-registry";
+import { loadEnabledConnectorsWithSecrets, probeSource } from "../connector-registry";
 import { hasUsableCredential, portableDriveKey } from "./drive-policy";
 
 export interface PresenceCache { supported: boolean; serverTime: number; fetchedAtMs: number; devices: DevicePresence[] }
@@ -43,12 +43,13 @@ async function reachableChannels(deviceId: string, connectors: Awaited<ReturnTyp
   const cached = readiness.get(deviceId);
   if (cached?.digest === digest && cached.until > Date.now()) return cached.channels;
   const channels = new Set<DiscoveryMediaChannel>();
-  const probes = connectors.map(async ({ item, bearerToken }) => {
+  const probes = connectors.map(async binding => {
+    const { item } = binding;
     // A JSON mapping has no manifest endpoint. Never send a made-up search
     // (or its key) to infer readiness for an unattended host takeover.
     if (item.definition || !item.manifest.capabilities.media.length) return;
-    const response = await probeConnectorManifest(item.baseUrl, {
-      ...(bearerToken ? { bearerToken } : {}), ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
+    const response = await probeSource(item.baseUrl, item.driver, binding, {
+      ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
     });
     if (response.ok) for (const channel of response.manifest.capabilities.media) {
       if (item.manifest.capabilities.media.includes(channel)) channels.add(channel);

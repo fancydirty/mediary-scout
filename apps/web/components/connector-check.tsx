@@ -20,7 +20,7 @@ const reasons: Record<string, string> = {
   CONNECTOR_UNREACHABLE: "暂时无法连接", CONNECTOR_INVALID_JSON: "返回格式有误",
   timeout: "查询超时", rate_limited: "查询过于频繁", unsupported_type: "不支持这类作品",
   no_source: "没有可用的上游", unsupported_context: "需补充作品信息", incompatible_text: "正文不符合文本字幕格式",
-  no_sample: "没有样本", truncated: "结果超过上限", invalid_hits: "部分条目格式有误", upstream: "上游服务异常",
+  no_sample: "没有样本", truncated: "只取得部分结果", invalid_hits: "部分条目格式有误", upstream: "上游服务异常",
   disabled: "来源已停用", no_capability: "未声明可用能力", channel_mismatch: "网盘类型不匹配",
 };
 
@@ -36,13 +36,16 @@ export function observationText(result: DiscoveryObservation & { matched?: Conne
 }
 
 export function DiscoveryResults({ check }: { check: DiscoveryCheck }) {
+  const d = check.diagnostics;
   const rows = [
-    ["服务声明", check.manifest?.status === "changed" ? "已变化，请更新声明后再试" : check.manifest?.status === "failed"
-      ? reasons[check.manifest.reason ?? ""] ?? "未能读取，请检查地址与服务" : check.manifest && "已读取"],
+    ["PanSou", d && [d.authEnabled ? "需要登录" : "无需登录", d.channelCount != null && `${d.channelCount} 个频道`,
+      d.pluginCount != null && `${d.pluginCount} 个插件`, d.tgReachable === false && "频道网络不可达"].filter(Boolean).join(" · ")],
+    ["服务声明", !d && (check.manifest?.status === "changed" ? "已变化，请更新声明后再试" : check.manifest?.status === "failed"
+      ? reasons[check.manifest.reason ?? ""] ?? "未能读取，请检查地址与服务" : check.manifest && "已读取")],
     ["片源", check.media && observationText(check.media)],
     ["字幕", check.subtitles?.search && observationText(check.subtitles.search)],
     ["字幕正文", check.subtitles?.fetch && observationText(check.subtitles.fetch, true)],
-  ];
+  ] as const;
   return (
     <div role="status" className="mt-3 text-[13px] leading-6">
       {check.reason && <p>{reasons[check.reason] ?? "无法检测该来源"}</p>}

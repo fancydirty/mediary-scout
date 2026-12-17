@@ -26,11 +26,12 @@ export async function recordObservation(writer: HealthWriter | undefined, item: 
   await recordConnectorSearchHealth(writer.repo, writer.accountId, item.id, item.rev, status, result.reason, check, result.status);
 }
 
-export function connectorOptions({ item, bearerToken }: ConnectorBinding, signal?: AbortSignal) {
+export function connectorOptions({ item, bearerToken, panSouAccount }: ConnectorBinding, signal?: AbortSignal) {
   return {
     baseUrl: item.baseUrl, expectedOrigin: item.origin, connectorId: item.id,
     ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
     ...(bearerToken ? { bearerToken } : {}),
+    ...(item.driver ? { driver: item.driver, ...(panSouAccount ? { panSouAccount } : {}) } : {}),
     ...(signal ? { signal } : {}),
   };
 }
