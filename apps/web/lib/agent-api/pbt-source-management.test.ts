@@ -106,7 +106,7 @@ it("checks a real query, keeps new registrations separate from updates and honor
   expect(JSON.stringify(result)).not.toMatch(/fixture-|127\.0|hide-me|https?:|片目/);
   const { id } = result.source;
   const inventory = await (await list(request(undefined, reader))).json();
-  expect(inventory).toMatchObject({ environment: { role: "standalone" }, channels: ["quark"], sources: [{ id, revision: 1, lastMedia: { outcome: "found" } }] });
+  expect(inventory).toMatchObject({ environment: { role: "standalone" }, channels: ["quark"], sources: [{ id, revision: 1, lastMedia: { outcome: "found", matched: ["quark"] } }] });
   expect((await POST(request(save()))).status).toBe(409);
   const toggle = (rev: number, on: boolean) => POST(request({ operation: "setEnabled", id, rev, enabled: on }));
   expect((await toggle(1, false)).status).toBe(200);

@@ -20,10 +20,10 @@ export function discoverySources(connectors: ConnectorBinding[], prowlarr: {
 }
 
 interface HealthWriter { repo: WorkflowRepository; accountId: string }
-export async function recordObservation(writer: HealthWriter | undefined, item: StoredConnectorItem, check: ConnectorCheck, result: DiscoveryObservation) {
+export async function recordObservation(writer: HealthWriter | undefined, item: StoredConnectorItem, check: ConnectorCheck, result: DiscoveryObservation & { matched?: ConnectorChannel[] }) {
   if (!writer || result.status === "skipped") return;
   const status = result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok";
-  await recordConnectorSearchHealth(writer.repo, writer.accountId, item.id, item.rev, status, result.reason, check, result.status);
+  await recordConnectorSearchHealth(writer.repo, writer.accountId, item.id, item.rev, status, result.reason, check, result.status, result.matched);
 }
 
 export function connectorOptions({ item, bearerToken, panSouAccount }: ConnectorBinding, signal?: AbortSignal) {

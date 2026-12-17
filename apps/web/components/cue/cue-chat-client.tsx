@@ -35,6 +35,8 @@ import {
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
 import { CueChoiceCard } from "./cue-picks";
+import type { SourceSetup } from "../../lib/cue/source-setup";
+import { SourceSetupLink } from "../source-setup-link";
 import { CueFace } from "../mediary-brand";
 import type { CueChangeReceipt } from "@media-track/workflow/sync";
 import { replyExpression } from "./cue-expression";
@@ -107,6 +109,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   updateAcquisitionPreferences: { running: "正在更新找片选源偏好…", done: "更新找片选源偏好" },
   presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
   askUserChoice: { running: "正在准备互动选项…", done: "互动单选" },
+  checkMovieResources: { running: "正在查电影片源…", done: "核对电影片源" },
   checkEpisodeResources: { running: "正在查片源…", done: "核对片源" },
   acquireMovie: { running: "正在核实这部电影…", done: "处理获取电影" },
   acquireSeries: { running: "正在核实追更信息…", done: "处理全剧追更" },
@@ -1073,6 +1076,7 @@ export function CueChatClient({
                         storageId={storageId}
                         drives={drives}
                         undoneMemoryKeys={undoneMemoryKeys}
+                        canConfigureSources={initialHistory.canConfigureSources === true}
                         isHistoricalAssistant={isHistoricalAssistant}
                         isStreamingThis={isBusy && isLatestAssistant}
                         isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy && !slashBusy}
@@ -1419,20 +1423,23 @@ function SegmentBoundaryDivider({ label }: { label: string }) {
   );
 }
 
-function lookupLine(result: CueLookupResult) {
+type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "obtained" | "playable"> & {
+  aired?: boolean; sourceSetup?: SourceSetup; message?: string;
+};
+function lookupLine(result: SourceReceipt) {
   const status = {
     found: `找到 ${result.count} 个候选`,
     empty: "未找到匹配资源",
-    unconfigured: "未接入搜索源",
+    unconfigured: result.sourceSetup === "connect_drive" ? "需要连接网盘" : result.sourceSetup === "disabled" ? "片源已停用" : "未接入搜索源",
     unavailable: "暂时查不到资源状态",
     offline: "主设备离线",
     inconclusive: "候选尚未核实完",
     unknown_episode: "未核实到播出信息",
   }[result.status];
   return [
-    result.aired ? "已播" : "未播",
+    ...(result.aired === undefined ? [] : [result.aired ? "已播" : "未播"]),
     result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
-    status,
+    result.message || status,
   ].join(" · ");
 }
 
@@ -1463,6 +1470,7 @@ function ReplyFace({ message, busy, latest }: { message: CueUIMessage; busy: boo
 }
 
 export function CueMessageBubble({
+  canConfigureSources,
   message,
   storageId,
   drives,
@@ -1488,6 +1496,7 @@ export function CueMessageBubble({
   message: CueUIMessage;
   storageId?: string | undefined;
   drives: CueHistoryResponse["drives"];
+  canConfigureSources?: boolean;
   undoneMemoryKeys: Record<string, boolean>;
   isHistoricalAssistant: boolean;
   isStreamingThis: boolean;
@@ -1601,6 +1610,7 @@ export function CueMessageBubble({
     | { kind: "legacyConfirm"; index: number }
     | { kind: "stepBoundary" };
   const orderedBlocks: OrderedBlock[] = [];
+  let setup: SourceSetup | undefined;
   const appendToolStep = (step: (typeof toolSteps)[number]) => {
     toolSteps.push(step);
     const previous = findAdjacentCueToolStepBlock(orderedBlocks);
@@ -1639,8 +1649,21 @@ export function CueMessageBubble({
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
       const callId = p.toolCallId ?? `${name}-${partIndex}`;
 
+      if (p.state === "output-available" && ["inspectDrivesAndQueue", "checkEpisodeResources", "checkMovieResources",
+        "acquireMovie", "acquireSeries", "replaceSource"].includes(name)) {
+        setup = (p.output as { sourceSetup?: SourceSetup } | undefined)?.sourceSetup;
+      }
+      if (name === "checkMovieResources" && p.state === "output-available") {
+        const result = p.output as (SourceReceipt & { title?: string; mediaType?: string }) | undefined;
+        if (result?.mediaType === "movie" && result.title) {
+          orderedBlocks.push({ kind: "receipt", title: result.title, line: lookupLine(result) });
+        } else {
+          orderedBlocks.push({ kind: "receipt", line: result?.message ?? "暂时没查到这部电影的资源状态。" });
+        }
+        continue;
+      }
       if (name === "checkEpisodeResources" && p.state === "output-available") {
-        const result = p.output as (CueLookupResult & { message?: string }) | undefined;
+        const result = p.output as (CueLookupResult & SourceReceipt) | undefined;
         if (result?.episodeNumber && result.seasonNumber) {
           orderedBlocks.push({ kind: "receipt", title: `第 ${result.seasonNumber} 季第 ${result.episodeNumber} 集`, line: lookupLine(result) });
         } else {
@@ -2057,6 +2080,9 @@ export function CueMessageBubble({
         }
       })}
 
+      {canConfigureSources && !isDemo && isLatestAssistant && !isHistoricalAssistant && setup && (
+        <SourceSetupLink state={setup} storageId={storageId} />
+      )}
       {/* Touch-friendly subtle message footer actions */}
       {!isStreamingThis ? (
         <div className="flex items-center gap-1.5 pl-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">

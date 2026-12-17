@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryWorkflowRepository,
+  SYNC_LOCAL_CONFIG_KEY,
   buildTitleIntentNoteSettingKey,
   createEpisodeStates,
   reserveMovie,
@@ -93,13 +94,38 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       const createMessage = vi.spyOn(repo, "createUserMessage");
       const mediaType = action === "acquire_series" ? "tv" : "movie";
       const result = await executeMuseAction({ accountId, scope, input: { ...SAMPLE_INPUT, action, mediaType, reason: "找更清晰的版本" } });
-      expect(result).toEqual({ ok: false, status: "failed", httpStatus: 409, message: expect.stringContaining("设置 → 网盘与片源") });
+      expect(result).toEqual({ ok: false, status: "failed", httpStatus: 409, sourceSetup: "configure", message: expect.stringContaining("设置 → 网盘与片源") });
       expect(await repo.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(mediaType, SAMPLE_INPUT.tmdbId))).toBeNull();
       expect(createMessage).not.toHaveBeenCalled();
       expect(reserve).not.toHaveBeenCalled();
       expect(queueCandidateTrackingMock).not.toHaveBeenCalled();
       expect(queueCandidateSeriesMock).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([["primary", "configure"], ["follower", "managed"]] as const)(
+    "routes missing group sources to the responsible device (%s)", async (role, sourceSetup) => {
+      const accountId = "acct_sync";
+      const repo = state.repo!;
+      const connectedStorageId = "sync-drive";
+      await repo.upsertConnectedStorage({ id: connectedStorageId, provider: "quark", providerUid: "user", accountId,
+        payload: { cookie: "local" }, createdAt: "2026-12-17T00:00:00Z" });
+      await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({ enabled: true, role, deviceId: "pc" }));
+      queueCandidateTrackingMock.mockResolvedValueOnce({ status: "unsupported", code: "no_connector_in_group", message: "主设备未配置。" });
+      const result = await executeMuseAction({ accountId, scope: { accountId, connectedStorageId }, input: SAMPLE_INPUT });
+      expect(result).toMatchObject({ ok: false, sourceSetup });
+    });
+
+  it("keeps the actual group refusal if a later diagnostic read fails", async () => {
+    const accountId = "acct_sync";
+    const repo = state.repo!;
+    await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({ enabled: true, role: "primary", deviceId: "pc" }));
+    queueCandidateTrackingMock.mockImplementationOnce(async () => {
+      vi.spyOn(repo, "listConnectedStorages").mockRejectedValueOnce(new Error("private details"));
+      return { status: "unsupported", code: "no_connector_in_group", message: "主设备未配置。" };
+    });
+    const result = await executeMuseAction({ accountId, scope: { accountId, connectedStorageId: null }, input: SAMPLE_INPUT });
+    expect(result).toEqual({ ok: false, status: "unsupported", httpStatus: 409, message: "主设备未配置。" });
   });
 
   it("blocks a racing retry across worker settlement of aborted_uncertain via single-key CAS", async () => {

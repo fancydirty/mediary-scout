@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
+  ConnectorChannelSchema, ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
   parseSourcePackage, sourceManifest, SourcePackageError, validateAndResolveDiscoveryEndpoint, type JsonSourceDefinition,
   isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
@@ -37,6 +37,7 @@ type TicketSettings = Pick<WorkflowRepository, "getSetting" | "setSettingIfAbsen
 const healthSchema = z.object({
   status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional(),
   outcome: z.enum(["found", "empty", "partial", "failed"]).optional(),
+  matched: z.array(ConnectorChannelSchema).max(7).optional(),
 });
 export type ConnectorHealth = z.infer<typeof healthSchema>;
 export type ConnectorCheck = "lastProbe" | "lastHealth" | "lastSubtitleSearch" | "lastSubtitleFetch";
@@ -313,7 +314,7 @@ export async function addOrUpdateConnector(
     if (!mediaPassed || (subtitles && (subtitles.search?.status !== "found" || subtitles.fetch?.status !== "found"))) {
       return { ok: false, message: "实测未通过，原设置未改变。请核对测试片名、网盘和服务状态。", check };
     }
-    if (media) item.lastHealth = { status: partial ? "degraded" : "ok", outcome: partial ? "partial" : "found", observedAt: now };
+    if (media) item.lastHealth = { status: partial ? "degraded" : "ok", outcome: partial ? "partial" : "found", matched: media.matched, observedAt: now };
     for (const [key, result] of [["lastSubtitleSearch", subtitles?.search], ["lastSubtitleFetch", subtitles?.fetch]] as const) {
       if (result && result.status !== "skipped") item[key] = {
         status: result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok",
@@ -430,7 +431,7 @@ export async function saveJsonSource(
   const item: StoredConnectorItem = {
     id, rev: revision, baseUrl, origin, networkClass, manifest, definition, enabled: prior?.enabled ?? true, hasToken: !!token,
     createdAt: prior?.createdAt ?? now, updatedAt: now,
-    lastHealth: { status: "ok", outcome: observation.status, observedAt: now },
+    lastHealth: { status: "ok", outcome: observation.status, observedAt: now, matched },
   };
   return mutateRegistry<ItemResult>(repo, accountId, current => {
     const latest = current.items.find(sameSource);
@@ -505,13 +506,13 @@ export async function removeConnector(repo: RegistryWriter, accountId: string, c
 export async function recordConnectorSearchHealth(
   repo: RegistryWriter, accountId: string, connectorId: string, expectedRev: number,
   status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
-  outcome?: ConnectorHealth["outcome"],
+  outcome?: ConnectorHealth["outcome"], matched?: ConnectorHealth["matched"],
 ): Promise<void> {
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {
     const item = registry.items.find((entry) => entry.id === connectorId);
     if (!item || item.rev !== expectedRev || (item[check]?.observedAt ?? "") > observedAt) return conflict;
-    const result = { status, observedAt, ...(outcome ? { outcome } : {}), ...(message ? { message: message.slice(0, 300) } : {}) };
+    const result = { status, observedAt, ...(outcome ? { outcome } : {}), ...(matched?.length ? { matched } : {}), ...(message ? { message: message.slice(0, 300) } : {}) };
     const items = registry.items.map((entry) => entry.id === connectorId ? { ...entry, [check]: result } : entry);
     return { value: undefined, registry: { ...registry, items } };
   });

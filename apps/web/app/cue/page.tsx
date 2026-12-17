@@ -1,4 +1,4 @@
-import { allowsTailnetMedia } from "../../lib/tailnet-media";
+import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
 import { Suspense } from "react";
 import { headers } from "next/headers";
 import { isRemoteRequest } from "../../lib/workflow-runtime";
@@ -39,7 +39,7 @@ async function CueSurface({
   const allowProxyStreams = !isRemoteRequest(mediaHeaders) || allowsTailnetMedia(mediaHeaders);
   const [hasSpaceAttention, initialHistory] = await Promise.all([
     getHasSpaceAttention(storageId),
-    loadCueHistoryData({ storageId, daily: true, allowProxyStreams }),
+    loadCueHistoryData({ storageId, daily: true, allowProxyStreams, hideSourceControls: !!tailnetPath(mediaHeaders) }),
   ]);
   const initialNowIso = new Date().toISOString();
   return (

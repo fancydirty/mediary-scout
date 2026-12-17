@@ -281,6 +281,25 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(findAdjacentCueToolStepBlock([steps, { kind }, boundary])).toBeUndefined();
   });
 
+  it("offers setup only on a current, actionable host receipt and keeps movie checks separate from episode and playback claims", () => {
+    const render = (output: object, controls = true, history = false) => renderToStaticMarkup(createElement(CueMessageBubble, {
+      ...bubbleProps({ id: "source", role: "assistant", parts: [{ type: "tool-checkMovieResources", toolCallId: "source",
+        input: { tmdbId: 1 }, state: "output-available", output: {
+          tmdbId: 1, mediaType: "movie", title: "影展", obtained: false, playable: false, status: "unconfigured", count: 0, ...output,
+        } } as never] }), canConfigureSources: controls, isHistoricalAssistant: history,
+    }));
+    const missing = render({ sourceSetup: "configure" });
+    expect(missing).toContain("配置找片服务");
+    expect(missing).toContain("/settings?tab=drives#sources");
+    expect(missing).not.toMatch(/未找到匹配|未播|已播|可以播放|第 .* 集/);
+    for (const screen of [render({ sourceSetup: "configure" }, false), render({ sourceSetup: "managed" }),
+      render({ sourceSetup: "configure" }, true, true), render({ status: "empty" })]) {
+      expect(screen).not.toContain("配置找片服务");
+    }
+    expect(render({ status: "found", count: 2 })).toContain("未入库 · 找到 2 个候选");
+    expect(render({ sourceSetup: "disabled" })).toContain("查看已停用的片源");
+  });
+
   it("shows the actual episode query and confirmed dispatch without an approval step", () => {
     const message = { id: "reply", role: "assistant", parts: [
       { type: "tool-checkEpisodeResources", toolCallId: "probe", state: "output-available", input: {},

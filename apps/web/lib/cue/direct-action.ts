@@ -6,6 +6,7 @@ import {
 import type { WorkflowRepository, WorkflowScope } from "@media-track/workflow";
 import { executeCueAction, type CueActionInput } from "./execute-action";
 import { checkCueResources } from "./resource-check";
+import { lookupSetup } from "./source-setup";
 import { cueMediaKey, presentedCueMedia, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
 
 export interface DirectCueTurn {
@@ -75,12 +76,14 @@ export function directCueActions(
       if (!proof || Date.now() - proof.checkedAt > 60_000) {
         const checked = await checkCueResources({ accountId, repo, target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
           model: turn.model(), signal: turn.signal, allowProxyStreams: turn.allowProxyStreams });
-        if (!("checkedAt" in checked)) return refused(checked.message, checked.status);
+        if (!("checkedAt" in checked)) return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked) };
         proof = checked;
       }
       if (proof.busy) return refused("这部作品正在处理，没重复派单。", "already_running");
       if (filling && proof.obtained) return refused("这一集已在片库，没重复获取。", "already_tracked");
-      if (proof.status !== "found" || proof.count < 1) return refused("还没查到能确认的匹配资源，没有派单。", proof.status);
+      if (proof.status !== "found" || proof.count < 1) return {
+        ...refused("还没查到能确认的匹配资源，没有派单。", proof.status), ...await lookupSetup(repo, accountId, proof),
+      };
     }
     if (dispatched || guard.tainted || turn.signal.aborted) return refused("没有重复派单。");
     dispatched = true;

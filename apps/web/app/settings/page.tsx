@@ -38,7 +38,10 @@ import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
-import { listConnectorsForUi } from "../../lib/connector-registry";
+import { listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
+import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
+import { isSourceSetupHost } from "../../lib/source-setup-host";
+import { SourceSetup } from "../../components/settings/source-setup";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
 import { ServiceBlock } from "../../components/service-block";
 import { AgentMemoryNotes, AgentMemoryStats } from "../../components/agent-memory-panel";
@@ -462,16 +465,23 @@ async function ResourceProviderSection() {
   await connection();
   const accountId = await getCurrentAccountId();
   const repository = getAccountScopedSettings(accountId);
-  const [connectors, legacyHint] = await Promise.all([
-    listConnectorsForUi(getWorkflowRepository(), accountId),
-    hasLegacyDiscoveryConfigHint(accountId),
-  ]);
+  const repo = getWorkflowRepository();
   // Ownership-tier isolated Prowlarr reads (never raw `repository.getSetting` on PROWLARR_*):
   // `prowlarrDb` reads DB-only config; `prowlarr` applies DB → env fallback for the pill.
-  const [prowlarrDb, prowlarr] = await Promise.all([
-    getProwlarrConfig(repository, {} as NodeJS.ProcessEnv),
-    getProwlarrConfig(repository),
+  const [prowlarrDb, prowlarr, bindings, drives, legacyHint, hdrs] = await Promise.all([
+    getProwlarrConfig(repository, {} as NodeJS.ProcessEnv), getProwlarrConfig(repository),
+    readConnectorBindings(repo, accountId), repo.listConnectedStorages(accountId), hasLegacyDiscoveryConfigHint(accountId), headers(),
   ]);
+  // Only the public installation and the affected drive labels may cross into client props.
+  const connectors = bindings.map(({ item }) => item);
+  const sources = bindings.map(binding => ({ ...binding.item, missingCredential: missingSourceKey(binding) }));
+  const hasIndex = !!(prowlarr.baseURL && prowlarr.apiKey);
+  const states = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))].map(provider => ({
+    label: providerLabel(provider), state: sourceSetupForDrive(provider, sources, hasIndex),
+  }));
+  const missing = states.filter(d => d.state === "configure").map(d => d.label);
+  const repair = !missing.length && states.some(d => d.state === "repair");
+  const control = localControlOrigin(hdrs);
   const prowlarrBaseURL = prowlarrDb.baseURL ?? "";
   const prowlarrApiKeySet = Boolean(prowlarrDb.apiKey);
   const prowlarrFromEnv =
@@ -479,7 +489,6 @@ async function ResourceProviderSection() {
   // Prowlarr (磁力/PT) only works for brands that support magnet. Hide it when no
   // connected drive supports it. Shown for legacy/env-only setups (no
   // connected_storages rows) so we never hide it from a working 115.
-  const drives = await getAccountConnectedStorages();
   const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
 
@@ -487,13 +496,14 @@ async function ResourceProviderSection() {
     <section className="m2-card m2-form-col scroll-mt-24" id="sources">
       <h2 className="m2-card-title">片源</h2>
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
-      <div>
+      <SourceSetup desktop={resolveIsDesktop()} local={!!control && isSourceSetupHost(new URL(control).hostname)}
+        missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
         <ServiceBlock
           name="资源来源"
           collapsible
-          defaultOpen
+          defaultOpen={repair || missing.length > 0}
           pills={connectorOverviewPills(connectors)}
-          summary={connectors.length ? "" : "连接自己的服务，或导入一份来源定义。巡影不内置片源。"}
+          summary={connectors.length ? "" : "接入已有服务，或导入来源定义。"}
         >
           <ConnectorConfigPanel connectors={connectors} />
         </ServiceBlock>
@@ -524,7 +534,7 @@ async function ResourceProviderSection() {
             <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
           </ServiceBlock>
         ) : null}
-      </div>
+      </SourceSetup>
     </section>
   );
 }

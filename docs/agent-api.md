@@ -8,6 +8,8 @@
 
 ## 开启
 
+仅接入片源时优先使用[设置里的配置指令](sources.md)。容器站主可在本机或可信局域网 IP 地址发起一次限时配对，不要求先开启通用管理 API。桌面上的设置脚本使用 `--desktop`，用本机发现文件中的令牌完成随机挑战核验，再在同一连接上发送请求。切勿将发现文件、访问密钥或网盘凭据发送给模型。
+
 如果只需要查候选、检验来源或校验定义，Docker 部署可只设置 `MEDIA_TRACK_DISCOVERY_TOKEN`。用 `openssl rand -hex 32` 单独生成随机值，在部署目录的 `.env` 中保存，运行 `docker compose up -d web` 使配置生效。在运行 Agent 的机器上给[查源工具](../skills/mediary-sources/references/verify.md)提供 `MEDIARY_BASE_URL` 和相同的只读令牌即可。它不需要管理令牌或管理配置文件。
 
 以下步骤适用于需要修改配置或获取影片的 Agent。
@@ -45,6 +47,8 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
+| `POST` | `/api/agent/sources` | [片源接入与启停](#片源接入与启停)，要求管理或受限配置权限 |
+| `GET` / `POST` | `/api/agent/source-setup` | 本机桌面身份核验或容器配对，使用官方设置脚本 |
 | `GET` / `POST` | `/api/agent/discovery` | [只读查源](#只读查源)，支持独立令牌 |
 | `GET` | `/api/agent/config` | 读设置（密钥打码） |
 | `PUT` | `/api/agent/config` | 改部分设置（拒绝写回打码的 `***`） |
@@ -91,4 +95,21 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 `POST /api/agent/discovery` 还接受 `operation` 为 `validate` 的请求。`definition` 放一个来源定义 JSON 对象，或最多八个定义组成的数组。主机只解析数据并运行内附的合成样例，不会连接上游，也不会安装来源。返回各定义的 `id`、`version`、`channels` 和实际通过的样例数 `samplesPassed`。零个样例表示只核验了结构。
 
-添加、更新和更换密钥在主机「设置 → 网盘与片源 → 资源来源」完成。通过 `GET` 读取的本地安装 ID 用于查源，区别于可分享的 `definitionId`。导入的 HTTP JSON 来源保存在安装它的主机上，不自动同步。对这类来源进行 `verify` 时，主机按本机映射实际查询，不会尝试获取原生连接器的服务声明。
+添加、更新和更换密钥也可以在主机「设置 → 网盘与片源 → 资源来源」完成。通过 `GET` 读取的本地安装 ID 用于查源，区别于可分享的 `definitionId`。导入的 HTTP JSON 来源保存在安装它的主机上，不自动同步。对这类来源进行 `verify` 时，主机按本机映射实际查询，不会尝试获取原生连接器的服务声明。
+
+## 片源接入与启停
+
+`GET /api/agent/discovery` 返回 `environment.desktop`、`environment.role`、`channels` 与 `sources`。名称和声明不代表查询成功。先读清单，逐个目标网盘验证。配对时使用[设置命令](../skills/mediary-sources/references/deploy.md)，主机里的 `MEDIA_TRACK_DISCOVERY_TOKEN` 仍然只读。
+
+`POST /api/agent/sources` 只接受 JSON。以下请求用合成地址展示形状。
+
+```json
+{"operation":"install","kind":"pansou","baseUrl":"https://index.example.invalid","test":{"keyword":"示例作品","channels":["quark"]}}
+```
+
+`kind` 支持 `pansou`、`connector` 和 `http-json`。后者还需提供 `definition` 对象。可选的 `accessKey` 只用于上游。PanSou 也可以单独传 `panSouAccount`，含 `username` 和 `password`。它们只能通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
+
+- 更新时传 `replace: {id, rev}`，取清单中的安装 ID 与 `revision`。只更新同地址、同类型的来源。服务声明可读但查询失败、目标未全部命中、旧版本冲突时不覆盖原配置。
+- 首次添加 PanSou 时，已命中目标但结果不完整可以保留。检查 `check.media.status`、`matched` 和 `diagnostics`，不能据此宣称查全。原始链接、账号、字幕正文与密钥不随结果返回。
+- 启用或停用使用 `{"operation":"setEnabled","id":"安装 ID","rev":1,"enabled":false}`。停用的来源在更新后仍停用。移除来源由主人在设置页完成。
+- 短时配对只允许查源、验证、接入和启停，禁止查看历史订单、启动获取和修改其它设置。助手自行生成访问凭据，配对编号本身不授予权限。原浏览器批准时须核对六位数。等待期 10 分钟，授权最多 30 分钟。使用 `finish`、主人取消或进程重启都会结束本次权限。

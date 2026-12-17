@@ -40,6 +40,7 @@ import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
 import { readMuseAttachment } from "./attachments-store";
 import { rankSubtitleCandidates } from "./subtitle-pick";
 import { hasSubtitleEpisodeSeason, SUBTITLE_EPISODE_SEASON_REQUIRED } from "./shared";
+import { setupForRefusal, type SourceSetup } from "./source-setup";
 
 export const MuseActionTypeSchema = z.enum([
   "acquire_movie",
@@ -77,6 +78,7 @@ export interface MuseActionExecutionResult {
   message: string;
   landedCount?: number | undefined;
   deduplicated?: boolean | undefined;
+  sourceSetup?: SourceSetup;
 }
 
 interface CachedExecution {
@@ -467,7 +469,9 @@ async function performMuseAction(
     if (action !== "replace_source" && !await isMediarySyncEnabled(accountId)) {
       const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
       const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
-      if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message };
+      if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message,
+        ...await setupForRefusal(repo, accountId, targetStorageId,
+          blocked.code ?? (!workspace.unknown && (workspace.frozen || !workspace.id) ? "drive_unavailable" : undefined)) };
     }
   }
   if (signal?.aborted) return leaseLostResult();
@@ -487,7 +491,8 @@ async function performMuseAction(
           : res.status === "already_running"
             ? `《${title}》正在后台处理中，无需重复入队。`
             : errMsg || `《${title}》暂时无法入队，请检查网盘连接状态。`;
-    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg };
+    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg,
+      ...(res.status === "unsupported" ? await setupForRefusal(repo, accountId, targetStorageId, res.code) : {}) };
   }
 
   if (action === "acquire_series") {
@@ -505,7 +510,8 @@ async function performMuseAction(
           : res.status === "already_running"
             ? `《${title}》正在后台处理中，无需重复入队。`
             : errMsg || `《${title}》暂时无法加入追更队列，请检查网盘连接状态。`;
-    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg };
+    return { ok, status: res.status, httpStatus: ok ? 200 : 409, message: msg,
+      ...(res.status === "unsupported" ? await setupForRefusal(repo, accountId, targetStorageId, res.code) : {}) };
   }
 
   if (action === "replace_source") {
@@ -560,7 +566,8 @@ async function performMuseAction(
     }
     if (!await isMediarySyncEnabled(accountId)) {
       const eligibility = await buildReplacementDiscoveryGuard(repo)(work);
-      if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message };
+      if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message,
+        ...await setupForRefusal(repo, accountId, work.drive, eligibility.code) };
     }
     if (signal?.aborted) return leaseLostResult();
     markSideEffectStarted?.();
@@ -572,7 +579,8 @@ async function performMuseAction(
     await repo.markUserMessagesUrgent({ ...work, now });
     const queued = await queueReplaceForWork(repo, work, { messageId: message.id, ...(seasonNumber !== undefined ? { seasonNumber, episodeTags } : {}) });
     if (isRemoteAcquisitionReceipt(queued)) return { ok: true, status: queued.status, httpStatus: 202, message: label + describeAcquisitionReceipt(queued) };
-    if (queued.status === "unsupported") return { ok: false, status: "failed", httpStatus: 409, message: queued.message };
+    if (queued.status === "unsupported") return { ok: false, status: "failed", httpStatus: 409, message: queued.message,
+      ...await setupForRefusal(repo, accountId, work.drive, queued.code) };
     if (queued.status === "not_tracked") return { ok: false, status: queued.status, httpStatus: 409, message: `${label}已不再追踪，未排队。` };
     return {
       ok: true,

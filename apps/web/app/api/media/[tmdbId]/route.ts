@@ -1,4 +1,4 @@
-import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
+import { allowsTailnetMedia, tailnetPath } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
 import { canManageCinema } from "../../../../lib/sync/access";
 import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
@@ -81,6 +81,7 @@ export interface MediaSheetResponse {
   subtitles: MediaSheetSubtitle[];
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
+  canConfigureSources?: boolean;
   virtualEmbyEnabled: boolean;
   desktopPlayback?: boolean;
   autoplayNext?: boolean;
@@ -367,8 +368,8 @@ export async function GET(
           0,
         );
   const unindexedEpisodes = Math.max(0, obtainedEpisodes - indexedEpisodes);
-  const repairable = canStream && hasUnindexedSeason && !view.acquiring &&
-    await canManageCinema(accountId, repo).catch(() => false);
+  const manager = !demo && hasAuthenticatedAccount && await canManageCinema(accountId, repo).catch(() => false);
+  const repairable = canStream && hasUnindexedSeason && !view.acquiring && manager;
 
   const enrichmentTargets: TmdbEnrichmentTarget[] =
     view.kind === "movie"
@@ -533,6 +534,7 @@ export async function GET(
       subtitles: formattedSubtitles,
       progressByEpisode,
       isDemo: demo,
+      canConfigureSources: manager && !tailnetPath(mediaHeaders),
       virtualEmbyEnabled: mode === "server",
       desktopPlayback: mode === "desktop",
       ...(mode === "desktop" ? { autoplayNext: await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" } : {}),

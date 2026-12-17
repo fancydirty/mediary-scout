@@ -101,7 +101,7 @@
     <p>启用后，你只需要在终端或聊天窗口里对你的个人 AI 助手说一句：<em>「帮我让巡影把《葬送的芙莉莲》和《沙丘2》收进网盘，顺便看看现在队列里有什么在跑」</em>，外部 Agent 即可通过 Bearer Token 直接调动巡影完成入队与状态跟踪。</p>
 
     <h2>一、如何获取 Agent API Token</h2>
-    <p>打开巡影网页端的 <strong>设置 → 系统 → Agent API</strong>（或在环境变量中设置 <code>MEDIA_TRACK_AGENT_TOKEN</code>），点击生成 Token。所有请求在 Header 中携带：</p>
+    <p>桌面版启动后，在本机用户目录下的 <code>.mediary/agent.json</code> 提供连接信息。Docker 版可设置环境变量 <code>MEDIA_TRACK_AGENT_TOKEN</code> 开启管理接口。令牌留在本机，调用时放在请求头中。</p>
     <pre><code>Authorization: Bearer &lt;你的_AGENT_API_TOKEN&gt;</code></pre>
 
     <h2>二、五大核心端点一览</h2>

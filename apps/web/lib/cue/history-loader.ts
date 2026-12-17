@@ -72,6 +72,7 @@ export interface CueAttentionItem {
 export type MuseAttentionItem = CueAttentionItem;
 
 export interface CueHistoryPayload {
+  canConfigureSources?: boolean;
   accountId: string;
   messages: CueUIMessage[];
   hasMore: boolean;
@@ -154,6 +155,7 @@ export async function loadCueHistoryData(options?: {
   storageId?: string | undefined;
   daily?: boolean;
   allowProxyStreams?: boolean;
+  hideSourceControls?: boolean;
   before?: { createdAt: string; id: string } | undefined;
   limit?: number | undefined;
 }): Promise<CueHistoryPayload> {
@@ -284,7 +286,11 @@ export async function loadCueHistoryData(options?: {
   if (authed && !demo) await refreshCueReceipts(repo, accountId, messages);
   if (authed && !demo) await refreshCueHistoryChoices(repo, accountId, messages, options?.allowProxyStreams ?? false);
 
-  const storages = authed ? await repo.listConnectedStorages(accountId) : [];
+  const [storages, canConfigureSources] = await Promise.all([
+    authed ? repo.listConnectedStorages(accountId) : [],
+    authed && !demo && !options?.hideSourceControls
+      ? (await import("../sync/access")).canManageCinema(accountId, repo).catch(() => false) : false,
+  ]);
   const drives: CueDriveOption[] = storages
     .filter((s) => isRegisteredStorageProvider(s.provider))
     .map((s) => ({
@@ -297,7 +303,7 @@ export async function loadCueHistoryData(options?: {
   // The active conversation needs drive choices for old requests, never the private workspace.
   if (options?.daily) {
     return {
-      accountId, messages, hasMore, nextBeforeCursor, drives, isDemo: demo,
+      accountId, messages, hasMore, nextBeforeCursor, drives, isDemo: demo, canConfigureSources,
       ...(threadEpoch !== undefined ? { threadEpoch } : {}),
       segmentBoundary, segmentMarkers, hasArchivedSegments,
       workspaceFiles: [], memories: [], brainDocs: [], recaps: [], attentionItems: [],
@@ -434,6 +440,7 @@ export async function loadCueHistoryData(options?: {
     memories: legacyMemoryRecords(workspaceFiles, accountId),
     brainDocs: legacyBrainDocs(workspaceFiles),
     drives,
+    canConfigureSources,
     activeQueueCount: activeRuns.length,
     attentionItems,
     modelLabel,

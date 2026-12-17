@@ -16,6 +16,12 @@ export function summarizeCueToolResult(name: string, output: unknown): string | 
   if (out.duplicate === true && typeof out.previousSummary === "string") return `已跳过重复调用 · ${out.previousSummary}`;
   if (name === "queryLibrary" && Array.isArray(out.matches)) return `命中 ${out.matches.length} 部`;
   if (name === "searchTmdb" && Array.isArray(out.results)) return `找到 ${out.results.length} 部候选`;
+  if (name === "checkMovieResources" || name === "checkEpisodeResources") {
+    if (out.status === "found" && typeof out.count === "number") return `核实到 ${out.count} 个候选`;
+    if (out.status === "empty") return "未找到匹配资源";
+    if (out.status === "unconfigured") return out.sourceSetup === "connect_drive" ? "网盘尚未连接" : "尚无可用片源";
+    return "尚未核实片源";
+  }
   if (name === "searchPastConversations" && Array.isArray(out.hits)) return `回溯 ${out.hits.length} 条记录`;
   if (name === "webSearchMedia" && Array.isArray(out.hits)) return `检索到 ${out.hits.length} 条线索`;
   if (name === "readWebPage") return typeof out.content === "string" && out.content.length > 0 ? "已读取网页正文" : "未读到网页正文";

@@ -83,7 +83,7 @@ function describeSources(sources: DiscoverySources) {
         enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
         ...(item.enabled && missingSourceKey(binding) ? { issue: "missing_credential" } : {}),
         ...(item.lastHealth && (item.lastHealth.outcome || item.lastHealth.status !== "ok") ? {
-          lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt },
+          lastMedia: { status: item.lastHealth.status, outcome: item.lastHealth.outcome, observedAt: item.lastHealth.observedAt, matched: item.lastHealth.matched },
         } : {}),
       };
     }),

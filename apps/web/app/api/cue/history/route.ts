@@ -1,4 +1,4 @@
-import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
+import { allowsTailnetMedia, tailnetPath } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { MUSE_THREAD_EPOCH_SETTING_KEY, createAgentModel, llmConfigError } from "@media-track/workflow";
 import { z } from "zod";
@@ -321,6 +321,7 @@ export async function GET(request: NextRequest) {
 
   const data = await loadCueHistoryData({
     daily: sp.get("daily") === "1",
+    hideSourceControls: !!tailnetPath(request.headers),
     allowProxyStreams: !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers),
     storageId,
     limit,

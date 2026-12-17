@@ -36,6 +36,8 @@ import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/
 import { useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
 import type { CinemaWebPlayerHandle, CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
 import { CueFace } from "./mediary-brand";
+import { SourceSetupLink } from "./source-setup-link";
+import type { SourceSetup } from "../lib/cue/source-setup";
 import type { SideChatTopic } from "./feed/feed-side-chat";
 import { Synopsis, Credits } from "./media-sheet/title-artwork";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
@@ -140,6 +142,7 @@ export function MediaDetailSheet({
   const playbackEnabled = desktop || Boolean(payload?.virtualEmbyEnabled);
   const pendingNative = useRef<{ item: string; auto: boolean } | null>(null);
   const [openingNative, setOpeningNative] = useState(false);
+  const [setup, setSetup] = useState<SourceSetup>();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [isIndexingPlayback, setIsIndexingPlayback] = useState(false);
@@ -224,6 +227,7 @@ export function MediaDetailSheet({
     playerOrigin.current = null;
     returnPoint.current = null;
     setChat(null);
+    setSetup(undefined);
     setBusyAction(null);
     if (!mediaTarget) {
       setPayload(null);
@@ -666,6 +670,9 @@ export function MediaDetailSheet({
     const accepted = ["requested", "active_workflow", "reserved", "already_tracked"].includes(status);
     refreshActivity(accepted && view ? activityKey(view.kind, view.tmdbId) : undefined);
     if (session !== openSessionSeqRef.current) return;
+    const next = status === "unsupported" && payload?.canConfigureSources ? acquisitionSetup(result.code) : undefined;
+    setSetup(next);
+    if (!next) showToast(result.message);
     if (status === "reserved") {
       reloadMediaSheet();
     } else if (["requested", "queued", "active_workflow"].includes(status)) {
@@ -684,7 +691,6 @@ export function MediaDetailSheet({
     setBusyAction(`season-${seasonNumber}`);
     try {
       const res = await requestSeasonAction({ tmdbId: view.tmdbId, title: view.title, seasonNumber, storageId });
-      showToast(res.message);
       handleAcquisitionResult(res, session);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "发起获取失败");
@@ -714,7 +720,6 @@ export function MediaDetailSheet({
               candidateId: `tmdb_tv_${view.tmdbId}_s${view.seasons[0]?.seasonNumber ?? 1}`,
               storageId,
             });
-      showToast(res.message);
       handleAcquisitionResult(res, session);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "发起获取失败");
@@ -1197,6 +1202,13 @@ export function MediaDetailSheet({
             </div>
 
             <div className="m2-title-body">
+              {setup && (
+                <div role="status" className="mb-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">
+                  <span>{setup === "connect_drive" ? "先连接可用的网盘。" : setup === "disabled" ? "片源已停用。" :
+                    "还没有适合这个网盘的搜索服务。配置后，Cue 就能帮你找片。"}</span>
+                  <SourceSetupLink state={setup} storageId={storageId} />
+                </div>
+              )}
               {cinemaMetaSummary?.watchProgress && (
                 <div className="m2-title-progress m2-tabular">
                   {view.kind === "movie" && !!payload?.progressByEpisode["1:1"]?.progressPercent && (
@@ -1324,4 +1336,13 @@ export function MediaDetailSheet({
       </DialogContent>
     </Dialog>
   );
+}
+
+function acquisitionSetup(code: Awaited<ReturnType<typeof requestTrackingAction>>["code"]): SourceSetup | undefined {
+  switch (code) {
+    case "no_connector_configured": case "drive_channel_mismatch": case "subtitle_only_connector":
+    case "no_connector_in_group": return "configure";
+    case "all_connectors_disabled": return "disabled";
+    case "drive_unavailable": return "connect_drive";
+  }
 }

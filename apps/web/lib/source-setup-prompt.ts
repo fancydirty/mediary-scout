@@ -1,0 +1,16 @@
+import { isSourceSetupHost } from "./source-setup-host";
+
+// Immutable guide and skill travel together, including on builds made from a non-default branch.
+export const SOURCE_KIT_REVISION = "c3c4f0a8133bf424b6066bf62329433ed48048fe";
+const guide = "https://raw.githubusercontent.com/fancydirty/mediary-scout/" + SOURCE_KIT_REVISION + "/docs/agent-setup.md";
+
+export function sourceSetupPrompt(repair: boolean, pairing?: { origin: string; ticket: string }) {
+  let target = "当前电脑上的巡影桌面版，所有命令使用 --desktop";
+  if (pairing) {
+    const url = new URL(pairing.origin);
+    if (!/^https?:$/.test(url.protocol) || url.origin !== pairing.origin || !isSourceSetupHost(url.hostname) ||
+        !/^[\w-]{43}$/.test(pairing.ticket)) throw Error("Invalid setup invitation");
+    target = `巡影容器 ${url.origin} ，本次配对票据 ${pairing.ticket} ，所有命令使用 --ticket`;
+  }
+  return `请按巡影官方指南 ${guide} 安装并使用对应版本的 mediary-sources 技能，${repair ? "检查并修复" : "配置并验证"}我的片源。目标是${target}。先自行检查已有环境和网盘，只在需要我授权或操作时问我。不要获取影片或改动网盘。`;
+}

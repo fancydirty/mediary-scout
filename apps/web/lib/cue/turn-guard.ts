@@ -46,7 +46,7 @@ export function parseCueMediaList(value: unknown): VerifiedCueMedia[] {
   });
 }
 
-type ReadTool = "queryLibrary" | "searchTmdb" | "checkEpisodeResources" | "searchPastConversations" | "webSearchMedia" |
+type ReadTool = "queryLibrary" | "searchTmdb" | "checkEpisodeResources" | "checkMovieResources" | "searchPastConversations" | "webSearchMedia" |
   "readWebPage" | "inspectDrivesAndQueue"; // Workspace views are live reads, never memoize a stale token.
 
 export function cueMediaFromReadResult(name: string, output: unknown): VerifiedCueMedia[] {
@@ -78,6 +78,8 @@ function readKey(name: ReadTool, input: Record<string, unknown>): string {
       return JSON.stringify([name, text(input.keyword), input.mediaType ?? "all", input.onlyUnwatched ?? false, input.limit ?? 10]);
     case "inspectDrivesAndQueue":
       return name;
+    case "checkMovieResources":
+      return JSON.stringify([name, input.tmdbId]);
     case "checkEpisodeResources":
       return JSON.stringify([name, input.tmdbId, input.seasonNumber, input.episodeNumber ?? "latest"]);
     case "readWebPage": {

@@ -108,6 +108,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
             const queryTypes = capabilities.mediaQuery?.types?.map(t => ({ movie: "电影", tv: "剧集", anime: "动画" })[t]);
             const support = [...new Set(capabilities.media.map(c => channelNames[c]))];
             if (capabilities.subtitles === "text-v1") support.push("文本字幕");
+            const seen = item.lastHealth?.matched?.map(c => channelNames[c]);
             return (
               <li key={item.id} className="py-4 first:pt-1">
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
@@ -116,7 +117,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                       <span className="text-sm font-semibold [overflow-wrap:anywhere]">{name}</span>
                       <span className={`m2-badge ${health.className}`}>{health.label}</span>
                     </div>
-                    <p className="m2-pref-note [overflow-wrap:anywhere]">{[queryTypes?.join("、"), support.join("、") || "未声明搜索能力"].filter(Boolean).join(" · ")}</p>
+                    <p className="m2-pref-note [overflow-wrap:anywhere]">{[queryTypes?.join("、"), seen?.length ? "上次查到 · " + seen.join("、") : support.join("、") || "未声明搜索能力"].filter(Boolean).join(" · ")}</p>
                   </div>
                   <div className="flex items-center gap-2">
                     <Button variant="ghost" size="sm" disabled={pending || !item.enabled} aria-label={`检测 ${name}`}
