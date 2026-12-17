@@ -1,0 +1,424 @@
+import { execFile } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { NextRequest } from "next/server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository } from "@media-track/workflow";
+import { POST as browser } from "../app/api/settings/source-setup/route";
+import { GET as desktopProof, POST as pairing } from "../app/api/agent/source-setup/route";
+import { POST as configure } from "../app/api/agent/sources/route";
+import { GET as inventoryRoute, POST as queryRoute } from "../app/api/agent/discovery/route";
+
+const repo = new InMemoryWorkflowRepository();
+vi.mock("server-only", () => ({}));
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
+vi.mock("./workflow-runtime", async load => ({
+  ...await load<typeof import("./workflow-runtime")>(), getWorkflowRepository: () => repo,
+  getCurrentAccountId: async () => DEFAULT_ACCOUNT_ID,
+}));
+
+const script = fileURLToPath(new URL("../../../skills/mediary-sources/scripts/setup.mjs", import.meta.url));
+const id = randomUUID();
+const ticket = randomBytes(32).toString("base64url");
+const paired = ["--ticket", ticket];
+const owner = "a".repeat(64);
+const desktopToken = "b".repeat(64);
+const secret = "reserved-fixture-secret";
+const query = { keyword: "合成样片", channels: ["quark"] };
+const capabilities = { media: ["quark", "magnet"], subtitles: "none" };
+const source = { id, kind: "pansou", enabled: true, revision: 1, capabilities };
+const media = { sourceId: id, status: "found", count: 2, matched: ["quark"] };
+const check = { sourceId: id, media, diagnostics: { authEnabled: true, pluginCount: 9, channelCount: 7, tgReachable: false } };
+const install = { kind: "pansou", baseUrl: "https://service.invalid", accessKey: secret, test: query };
+const calls: Array<{ path: string; auth: string; body: Record<string, unknown> }> = [];
+const challenges: Array<{ challenge: string; auth: string; proof: string }> = [];
+const inventory = { environment: { desktop: false, role: "standalone" }, channels: ["115", "quark", "magnet", "uc"], sources: [source] };
+let home: string, origin: string, manifest: string;
+let reply: unknown;
+let probe: unknown;
+let forgedProof: string | undefined;
+let closeChallenge = false;
+let status: number;
+const server = createServer(async (request, response) => {
+  if (request.method === "GET" && request.url?.startsWith("/api/agent/source-setup?challenge=")) {
+    const challenge = request.url.split("=")[1]!;
+    const challengeReply = await desktopProof(new NextRequest(origin + request.url, { headers: request.headers as Record<string, string> }));
+    const { proof } = await challengeReply.json();
+    challenges.push({ challenge, auth: request.headers.authorization ?? "", proof });
+    if (status === 302) return response.writeHead(302, { Location: "/redirect" }).end();
+    if (closeChallenge) response.setHeader("Connection", "close");
+    return response.end(JSON.stringify({ proof: forgedProof ?? proof }));
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+  calls.push({ path: request.method + " " + request.url, auth: request.headers.authorization ?? "", body });
+  if (status === 302) response.setHeader("Location", "/redirect");
+  response.writeHead(status, { "Content-Type": "application/json" });
+  response.end(JSON.stringify(request.method === "GET" && probe ? probe : reply));
+});
+beforeEach(async () => {
+  vi.stubEnv("MEDIA_TRACK_DESKTOP", "1");
+  vi.stubEnv("MEDIA_TRACK_AGENT_TOKEN", desktopToken);
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", undefined);
+  home = await mkdtemp(join(tmpdir(), "m2-source-cli-"));
+  manifest = join(home, ".mediary", "agent.json");
+  await mkdir(join(home, ".mediary"), { mode: 0o700 });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw Error("No listener");
+  origin = "http://127.0.0.1:" + addr.port;
+  reply = inventory;
+  probe = undefined;
+  forgedProof = undefined;
+  closeChallenge = false;
+  challenges.length = 0;
+  status = 200;
+  calls.length = 0;
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  server.closeAllConnections();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await rm(home, { recursive: true, force: true });
+});
+
+function cli(args: string[], input?: unknown, env: Record<string, string> = { MEDIARY_BASE_URL: origin, MEDIA_TRACK_AGENT_TOKEN: owner }) {
+  return new Promise<{ code: number; data: Record<string, unknown>; text: string }>((resolve, reject) => {
+    const task = execFile(process.execPath, [script, ...args], {
+      timeout: 12_000, encoding: "utf8", env: { NODE_ENV: "test", HOME: home, USERPROFILE: home, ...env },
+    }, (error, stdout, stderr) => {
+      try {
+        if (error && typeof error.code !== "number") throw error;
+        const text = stdout + stderr;
+        for (const privateValue of [owner, desktopToken, secret, ticket, origin, "ms_setup_", "service.invalid"]) {
+          expect(text).not.toContain(privateValue);
+        }
+        resolve({ code: Number(error?.code ?? 0), data: JSON.parse(stdout || stderr), text });
+      } catch (e) { reject(e); }
+    });
+    task.stdin!.end(input === undefined ? "" : JSON.stringify(input));
+  });
+}
+
+it("keeps target and credential paired, omits private host names and never treats declared media as a search hit", async () => {
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken }), { mode: 0o600 });
+  reply = { ...inventory, environment: { desktop: true, role: "standalone" }, sources: [
+    { ...source, name: secret, baseUrl: origin, lastMedia: { status: "fault", outcome: "failed" } },
+    { id: "prowlarr", kind: "prowlarr", enabled: true, capabilities: { media: ["magnet"], subtitles: "none" } },
+  ] };
+  const result = await cli(["doctor"], undefined, {});
+  expect(result.code).toBe(0);
+  expect(result.text).not.toContain("found");
+  expect(result.data).toMatchObject({ environment: { desktop: true }, drives: [
+    { channel: "115", configured: ["magnet"] },
+    { channel: "quark", issues: expect.arrayContaining(["fault"]) },
+    { channel: "uc", configured: [], issues: ["missing"] },
+  ] });
+  expect(calls).toEqual([{ path: "GET /api/agent/discovery", auth: "Bearer " + desktopToken, body: {} }]);
+  expect(await cli(["doctor"])).toMatchObject({ code: 1, data: { error: "ambiguous_target" } });
+  expect(await cli(["install"], install)).toMatchObject({ code: 1, data: { error: "ambiguous_target" } });
+  expect(calls).toHaveLength(1);
+  expect((await cli(["doctor", "--admin"])).code).toBe(0);
+  expect(calls[1]!.auth).toBe("Bearer " + owner);
+  for (const env of [{ MEDIARY_BASE_URL: origin }, { MEDIA_TRACK_AGENT_TOKEN: owner }, { MEDIA_TRACK_DISCOVERY_TOKEN: "untrusted" }]) {
+    expect((await cli(["doctor"], undefined, env)).code).not.toBe(0);
+  }
+  expect(calls).toHaveLength(2);
+}, 30_000);
+
+it("pins --desktop to the local manifest even with a second configured admin or an invalid ambient URL", async () => {
+  expect(await cli(["doctor", "--desktop"])).toMatchObject({ code: 1, data: { error: "desktop_not_found" } });
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken }), { mode: 0o600 });
+  expect((await cli(["doctor", "--admin"], undefined, {})).code).not.toBe(0);
+  for (const args of [["--desktop", ...paired], [...paired, "--desktop"], ["--admin", ...paired],
+    ["--desktop", "--admin"], ["--desktop", "--desktop"]]) {
+    expect((await cli(["doctor", ...args])).code).toBe(2);
+  }
+  expect(calls).toHaveLength(0);
+  probe = { ...inventory, environment: { role: "standalone", desktop: true } };
+  reply = { ok: true, source, check };
+  const unrelated = { MEDIARY_BASE_URL: "https://service.invalid", MEDIA_TRACK_AGENT_TOKEN: owner, MEDIA_TRACK_DISCOVERY_TOKEN: secret };
+  expect((await cli(["doctor", "--desktop"], undefined, unrelated)).code).toBe(0);
+  expect((await cli(["install", "--desktop"], install, unrelated)).code).toBe(0);
+  expect(calls.map(c => c.path)).toEqual(["GET /api/agent/discovery", "GET /api/agent/discovery", "POST /api/agent/sources"]);
+  expect(calls.every(c => c.auth === "Bearer " + desktopToken)).toBe(true);
+  expect(challenges).toHaveLength(3);
+  expect(new Set(challenges.map(c => c.challenge)).size).toBe(3);
+  expect(challenges.every(c => !c.auth && /^[A-Za-z0-9_-]{43}$/.test(c.challenge))).toBe(true);
+}, 30_000);
+
+it("never gives a stale loopback listener a credential, even if it replays a previous desktop proof", async () => {
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken }), { mode: 0o600 });
+  probe = { ...inventory, environment: { role: "host", desktop: true } };
+  reply = { ok: true, source, check };
+  forgedProof = "A".repeat(43);
+  for (const operation of ["doctor", "install", "enable", "disable", "verify", "search"]) {
+    expect(await cli([operation], install, {})).toMatchObject({ code: 1, data: { error: "desktop_unconfirmed" } });
+  }
+  expect(calls).toHaveLength(0);
+  forgedProof = undefined;
+  expect((await cli(["doctor", "--desktop"])).code).toBe(0);
+  forgedProof = challenges.at(-1)!.proof;
+  expect(await cli(["install", "--desktop"], install)).toMatchObject({ code: 1, data: { error: "desktop_unconfirmed" } });
+  // A valid proof on a closed socket cannot authorize a new connection.
+  forgedProof = undefined;
+  closeChallenge = true;
+  expect(await cli(["doctor", "--desktop"])).toMatchObject({ code: 1, data: { error: "desktop_unconfirmed" } });
+  expect(challenges.every(c => !c.auth)).toBe(true);
+  expect(calls.map(c => c.path)).toEqual(["GET /api/agent/discovery"]);
+}, 30_000);
+
+it("re-checks the desktop host before every write even after doctor confirmed a previous target", async () => {
+  await writeFile(manifest, JSON.stringify({ baseUrl: origin, token: desktopToken }), { mode: 0o600 });
+  probe = { ...inventory, environment: { role: "standalone", desktop: true } };
+  expect((await cli(["doctor"], undefined, {})).code).toBe(0);
+  // The loopback endpoint can belong to a different app on the next invocation.
+  probe = inventory;
+  reply = { ok: true, source, check };
+  for (const mode of [[], ["--desktop"]]) {
+    for (const op of ["install", "enable", "disable"]) {
+      expect(await cli([op, ...mode], op === "install" ? install : { id, rev: 1 }, {}))
+        .toMatchObject({ code: 1, data: { error: "wrong_host" } });
+    }
+  }
+  expect(calls).toHaveLength(7);
+  expect(calls.every(c => c.path === "GET /api/agent/discovery")).toBe(true);
+}, 30_000);
+
+it("lets the actual owner approve a CLI session that installs and searches through the real route handlers", async () => {
+  for (const k of ["MEDIA_TRACK_AGENT_TOKEN", "MEDIA_TRACK_DISCOVERY_TOKEN", "MEDIA_TRACK_DESKTOP", "MEDIA_TRACK_DEMO_MODE",
+    "PROWLARR_BASE_URL", "PROWLARR_API_KEY", "MEDIA_TRACK_PLATFORM_KIND"]) vi.stubEnv(k, undefined);
+  await repo.createAccount({ id: DEFAULT_ACCOUNT_ID, username: "owner", isOwner: true, passwordHash: "",
+    groupId: null, createdAt: new Date().toISOString() });
+  await repo.upsertConnectedStorage({ id: "d", accountId: DEFAULT_ACCOUNT_ID, provider: "quark", providerUid: "fixture",
+    payload: { cookie: "fixture" }, createdAt: new Date().toISOString() });
+  const app = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const x of req) chunks.push(x);
+    const request = new NextRequest("http://" + req.headers.host + req.url, {
+      method: req.method!, headers: req.headers as Record<string, string>,
+      ...(chunks.length ? { body: Buffer.concat(chunks).toString() } : {}),
+    });
+    const response = await (req.url === "/api/agent/source-setup" ? pairing(request) :
+      req.url === "/api/agent/sources" ? configure(request) : req.method === "GET" ? inventoryRoute(request) : queryRoute(request));
+    res.writeHead(response.status).end(await response.text());
+  });
+  await new Promise<void>(resolve => app.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = app.address();
+    if (!addr || typeof addr === "string") throw Error("Missing host");
+    const target = "http://127.0.0.1:" + addr.port;
+    const ownerRequest = (body: object, cookie = "") => browser(new NextRequest(target + "/api/settings/source-setup", {
+      method: "POST", headers: { host: new URL(target).host, origin: target, cookie, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    const start = await ownerRequest({ operation: "begin" });
+    expect(start.status).toBe(200);
+    const { ticket } = await start.json();
+    const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    const run = (op: string, body?: object) => cli([op, "--ticket", ticket], body, { MEDIARY_BASE_URL: target });
+    const { data } = await run("claim");
+    expect(data.status).toBe("pending");
+    expect((await run("doctor")).code).toBe(1);
+    expect((await ownerRequest({ operation: "approve", ticket, code: data.code }, cookie)).status).toBe(200);
+    expect((await run("doctor")).data.drives).toEqual([{ channel: "quark", configured: [], available: ["quark"], issues: ["missing"] }]);
+    const input = { kind: "http-json", baseUrl: origin, test: query, definition: {
+      protocol: "mediary-source", schemaVersion: 1, id: "cli-local", name: "本地", version: "1.0.0",
+      channels: ["quark"], auth: "none", request: { method: "GET", path: "/assets", fields: { keyword: "q" } },
+      response: { results: "$", fields: { title: "title", url: "url" } },
+    } };
+    reply = [{ title: "合成样片", url: "https://pan.quark.cn/s/SAMPLE" }];
+    const saved = await run("install", input);
+    expect(saved).toMatchObject({ code: 0, data: { saved: true, verified: true, source: { kind: "http-json" } } });
+    const source = saved.data.source as { id: string; revision: number };
+    expect((await run("verify", { sourceId: source.id, ...query })).data.verified).toBe(true);
+    expect((await run("search", query)).data).toMatchObject({ status: "found", total: 1, matched: ["quark"] });
+    expect((await run("disable", { id: source.id, rev: source.revision })).code).toBe(0);
+    expect((await run("doctor")).data.drives).toMatchObject([{ channel: "quark", issues: ["disabled"] }]);
+    expect((await run("finish")).data.status).toBe("finished");
+    expect(await repo.listActiveWorkflowRuns(DEFAULT_ACCOUNT_ID)).toEqual([]);
+    expect(calls).toHaveLength(3);
+    expect(calls.every(c => c.auth === "" && c.path.startsWith("GET /assets?"))).toBe(true);
+  } finally {
+    app.closeAllConnections();
+    await new Promise<void>(resolve => app.close(() => resolve()));
+  }
+}, 30_000);
+
+it("requires a private local discovery file and refuses path tricks and redirects before sending credentials", async () => {
+  const valid = JSON.stringify({ baseUrl: origin, token: desktopToken });
+  await writeFile(manifest, valid, { mode: 0o600 });
+  if (process.platform !== "win32") {
+    await chmod(manifest, 0o644);
+    expect((await cli(["doctor"], undefined, {})).code).not.toBe(0);
+    await rm(manifest);
+    await writeFile(join(home, "secret"), valid, { mode: 0o600 });
+    await symlink(join(home, "secret"), manifest);
+    expect((await cli(["doctor"], undefined, {})).code).not.toBe(0);
+    await rm(manifest);
+    await writeFile(manifest, valid, { mode: 0o600 });
+  }
+  for (const args of [["doctor", "--ticket", "../agent.json"], ["doctor", "--ticket", "short"], ["doctor", ...paired], ["acquire"], ["claim"]]) {
+    expect((await cli(args)).code).not.toBe(0);
+  }
+  expect(calls).toHaveLength(0);
+  expect(challenges).toHaveLength(0);
+  status = 302;
+  expect(await cli(["doctor", "--desktop"])).toMatchObject({ code: 1, data: { error: "desktop_unconfirmed" } });
+  expect(challenges).toHaveLength(1);
+  expect(challenges[0]!.auth).toBe("");
+  expect(calls).toHaveLength(0);
+}, 30_000);
+
+it("does not forward a private host's authorization to an ambient HTTP proxy", async () => {
+  let intercepted = 0;
+  const proxy = createServer((_request, res) => { intercepted++; res.writeHead(403).end(); });
+  await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = proxy.address();
+    if (!addr || typeof addr === "string") throw Error("No proxy");
+    const result = await cli(["doctor"], undefined, {
+      MEDIARY_BASE_URL: origin, MEDIA_TRACK_AGENT_TOKEN: owner,
+      NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:" + addr.port,
+    });
+    expect(intercepted).toBe(0);
+    expect(result.code).toBe(0);
+    expect(calls).toHaveLength(1);
+  } finally {
+    proxy.closeAllConnections();
+    await new Promise<void>(resolve => proxy.close(() => resolve()));
+  }
+}, 20_000);
+
+it("issues a new grant proof locally, reuses it only for this ticket and origin, and never overwrites the desktop", async () => {
+  const original = JSON.stringify({ baseUrl: origin, token: desktopToken });
+  await writeFile(manifest, original, { mode: 0o600 });
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  reply = { status: "pending", code: "042123", expiresAt, ticket };
+  expect((await cli(["claim", ...paired])).data).toMatchObject({ status: "pending", code: "042123" });
+  const proof = calls[0]!.auth;
+  expect(proof).toMatch(/^Bearer ms_setup_[A-Za-z0-9_-]{43}$/);
+  expect(calls[0]).toMatchObject({ path: "POST /api/agent/source-setup", body: { operation: "claim", ticket } });
+  const dir = join(home, ".mediary", "source-setup");
+  const [file] = await readdir(dir);
+  if (process.platform !== "win32") expect((await stat(join(dir, file!))).mode & 0o777).toBe(0o600);
+  expect((await cli(["claim", ...paired])).code).toBe(0);
+  const other = { MEDIARY_BASE_URL: origin.replace("127.0.0.1", "localhost") };
+  expect((await cli(["claim", ...paired], undefined, other)).code).not.toBe(0);
+  expect((await cli(["doctor", ...paired], undefined, other)).code).not.toBe(0);
+  expect(calls).toHaveLength(2);
+  reply = { status: "approved", expiresAt };
+  expect((await cli(["status", ...paired], undefined, {})).data.status).toBe("approved");
+  reply = inventory;
+  expect((await cli(["doctor", ...paired], undefined, {})).code).toBe(0);
+  reply = { ok: true, source, check, accessKey: secret };
+  expect((await cli(["install", ...paired], install)).code).toBe(0);
+  expect(calls.at(-1)).toMatchObject({ path: "POST /api/agent/sources", body: { ...install, operation: "install" } });
+  reply = { status: "finished" };
+  expect((await cli(["finish", ...paired])).code).toBe(0);
+  expect(await readdir(dir)).toEqual([]);
+  expect((await cli(["doctor", ...paired])).code).not.toBe(0);
+  expect(calls.map(c => c.auth)).toEqual(Array(6).fill(proof));
+  expect(await readFile(manifest, "utf8")).toBe(original);
+}, 30_000);
+
+it("clears expired grants, never reuses one ticket for another and rejects an untrusted session directory", async () => {
+  if (process.platform !== "win32") {
+    const root = join(home, ".mediary", "source-setup");
+    await symlink(home, root);
+    expect((await cli(["claim", ...paired])).code).not.toBe(0);
+    expect(calls).toHaveLength(0);
+    await rm(root);
+  }
+  reply = { status: "pending", code: "000011", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const other = ["--ticket", randomBytes(32).toString("base64url")];
+  for (const args of [paired, other]) expect((await cli(["claim", ...args])).code).toBe(0);
+  expect(calls[0]!.auth).not.toBe(calls[1]!.auth);
+  status = 410;
+  reply = { status: "expired", error: secret };
+  expect((await cli(["status", ...paired]))).toMatchObject({ code: 1, data: { status: "expired" } });
+  expect((await cli(["doctor", ...paired])).code).not.toBe(0);
+  expect(calls).toHaveLength(3);
+  status = 200;
+  reply = { status: "finished" };
+  expect((await cli(["finish", ...other])).code).toBe(0);
+  expect(calls[3]!.auth).toEqual(calls[1]!.auth);
+}, 30_000);
+
+it("rejects partial, empty, wrong-channel, wrong-revision, stale, disabled and unverified installs", async () => {
+  reply = { ok: true, source, check };
+  const result = await cli(["install"], install);
+  expect(result.code).toBe(0);
+  expect(result.data).toMatchObject({ saved: true, verified: true, check: { media, diagnostics: check.diagnostics } });
+  expect((await cli(["install"], { ...install, test: { ...query, channels: ["quark", "magnet"] } }))).toMatchObject({
+    code: 1, data: { saved: true, verified: false },
+  });
+  reply = { ok: true, source, check: { ...check, media: { ...media, matched: ["magnet"] } } };
+  expect((await cli(["install"], { ...install, test: { keyword: query.keyword } }))).toMatchObject({
+    code: 1, data: { saved: true, verified: false, check: { media: { matched: ["magnet"] } } },
+  });
+  for (const patch of [
+    { check: undefined }, { check: { ...check, sourceId: randomUUID() } },
+    { source: { ...source, enabled: false } }, { check: { ...check, manifest: { status: "changed" } } },
+    ...[{ count: 0 }, { matched: ["magnet"] }, { status: "empty", count: 0, matched: [] }, { status: "partial" }]
+      .map(change => ({ check: { ...check, media: { ...media, ...change } } })),
+  ]) {
+    reply = { ok: true, source, check, ...patch };
+    expect((await cli(["install"], install)).code).not.toBe(0);
+  }
+  reply = { ok: true, source, check };
+  expect((await cli(["install"], { ...install, replace: { id, rev: 3 } })).code).not.toBe(0);
+  reply = { ok: true, source: { ...source, enabled: false, revision: 2 } };
+  expect((await cli(["disable"], { id, rev: 1 })).code).toBe(0);
+  expect(calls.at(-1)!.body).toEqual({ operation: "setEnabled", id, rev: 1, enabled: false });
+  expect((await cli(["enable"], { id, rev: 1 })).code).not.toBe(0);
+  status = 409;
+  reply = { error: secret, message: secret };
+  expect((await cli(["enable"], { id, rev: 1 })).code).not.toBe(0);
+  status = 422;
+  reply = { error: "unverified", message: secret, check: {
+    ...check, media: { ...media, status: "failed", reason: "auth", message: secret, matched: [], count: 0 },
+  } };
+  const rejected = await cli(["install"], install);
+  expect(rejected).toMatchObject({ code: 1, data: { http: 422, error: "unverified", saved: false, verified: false,
+    check: { media: { status: "failed", reason: "auth" } } } });
+}, 30_000);
+
+it("keeps search private by default and exposes only safe candidate evidence on explicit request", async () => {
+  const snapshotId = "connector_1234123412341234";
+  reply = { status: "found", searches: [media], snapshotId, total: 1, nextOffset: null,
+    candidates: [{ title: "合成样片 S1 " + origin, channel: "quark", password: secret, url: origin, origins: [{ sourceId: id, upstream: secret }] }] };
+  const summary = await cli(["search"], query);
+  expect(summary.code).toBe(0);
+  expect(summary.text).not.toContain("合成样片");
+  const details = await cli(["search", "--candidates"], query);
+  expect(details.code).toBe(0);
+  expect(details.data).toMatchObject({ status: "found", total: 1, snapshotId, candidates: [
+    { title: expect.stringContaining("合成样片 S1"), channel: "quark", origins: [{ sourceId: id }] },
+  ] });
+  expect(calls[1]).toMatchObject({ path: "POST /api/agent/discovery", body: { operation: "search", ...query } });
+  reply = { status: "empty", searches: [{ ...media, status: "empty", count: 0, matched: [] }], total: 0, nextOffset: null, candidates: [] };
+  expect((await cli(["search"], query)).data.status).toEqual("empty");
+  reply = { status: "failed", searches: [], total: 0, nextOffset: null, candidates: [], reason: secret };
+  expect((await cli(["search"], query)).code).not.toBe(0);
+  reply = check;
+  expect((await cli(["verify"], { sourceId: id, ...query })).code).toBe(0);
+  expect((await cli(["verify"], { sourceId: id, ...query, channels: ["115"] })).code).not.toBe(0);
+}, 30_000);
+
+it("distinguishes a working subtitle search from a source that cannot return inline text", async () => {
+  const subtitle = { ...source, kind: "connector", capabilities: { media: [], subtitles: "text-v1" } };
+  const input = { ...install, kind: "connector", test: { keyword: "素材" } };
+  const search = { sourceId: id, status: "found", count: 1, ref: secret, text: secret };
+  reply = { ok: true, source: subtitle, check: { sourceId: id, subtitles: { search, fetch: search } } };
+  expect((await cli(["install"], input)).code).toBe(0);
+  for (const fetch of [undefined, { sourceId: id, status: "failed", reason: "incompatible_text", count: 0 }]) {
+    reply = { ok: true, source: subtitle, check: { sourceId: id, subtitles: { search, fetch } } };
+    expect((await cli(["install"], input))).toMatchObject({ code: 1, data: { saved: true, verified: false } });
+  }
+}, 30_000);

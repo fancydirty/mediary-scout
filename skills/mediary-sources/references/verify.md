@@ -1,10 +1,41 @@
 # 查源与验收
 
+## 逐盘实查
+
+按 [SKILL.md](../SKILL.md) 确认主机。有配对票据时，每次都传 `--ticket "$T"`。从桌面复制的任务把每条命令中的 `--ticket "$T"` 换成 `--desktop`，明确指定环境中的管理员时换成 `--admin`。安装前查已有来源，安装后重新运行 `doctor`，按返回的安装 ID、修订号和启用状态回读。
+
+```sh
+node scripts/setup.mjs doctor --ticket "$T"
+node scripts/setup.mjs verify --ticket "$T" < verify.json
+node scripts/setup.mjs search --ticket "$T" --candidates < search.json
+```
+
+- `verify.json` 用 `{"sourceId":"实际安装 ID","keyword":"实际片名","channels":["quark"]}`，指定一个来源和一个通道。该检查可以在没连盘时探测服务。媒体需要明确通道，`target_required` 表示尚未验证目标盘。字幕单源省略通道，核实 `check.subtitles.search` 与 `fetch` 都为 `found`。
+- `search.json` 用 `{"sourceIds":["实际安装 ID"],"keyword":"实际片名","channels":["quark"]}`。注意这里是复数数组。搜索受当前能用的网盘限制。省略 `sourceIds` 可复查合并结果。默认只给摘要，`--candidates` 返回本页脱敏标题、通道和来源 ID，供核对作品。
+- 自行选用真实且获准的片目。用户没限定类型时，分别查电影、剧集和动画。先试用户平时使用的中文片名，再按需补原名、年份或季集，分开报告中文直查和别名补查。结合上下文核实身份，排除同名、错季、无关结果。多源只算去重后真正新覆盖的作品。不要为通过验证硬编码片目或造返回。
+- 媒体验证返回 `verified: true` 还需核对 `check.media.matched` 和实际候选。命中不证明链接仍有效、能转存或能播放。接入阶段不发获取订单、不写网盘。重启后复查时，配对会随巡影主机进程重启失效，先重新取得授权。
+
+### 结果和排障
+
+| 现象 | 处理 |
+|---|---|
+| `saved: true`，`verified: false` | 保留安装 ID。检查通道、启用状态及分项回执，按原 ID 复测，不再新增一份 |
+| `partial` 或 `truncated` | 如实保留已查到的结果，不能声称查全。PanSou 已在请求内等候异步结果，不要再并发重搜 |
+| `empty` | 查过但本次无命中。核实关键词和通道，换一部已知有记录的作品对照 |
+| `skipped` 或 `failed` | 查看 `reason` 和 `missing`。分别核对登录状态、授权、查询条件、主机网络和接口格式 |
+| PanSou 可访问但少结果 | 看 `check.diagnostics` 中的 `pluginCount`、`channelCount`、`tgReachable`。零插件、零频道或网络不通会影响覆盖，缺字段表示未知。核实实际加载配置 |
+| 401、403、404、410 | 检查目标、权限与会话。票据流程用 `status` 核对，过期后从原主机重新发起，不切换到另一台机器 |
+| 409 或 429 | 409 先核实是否有其他配对、版本冲突或快照变化。安装、验证与设置页的探测共用每分钟五次额度，429 等窗口恢复再试 |
+
+`setup.mjs` 对验证未完成、查询不完整或失败返回非零。读它的 JSON 再判断，别将退出码当作安装状态。一次查询已有明确结论就停止，临时故障修正原因后再有限重试。带票据结束时用 `node scripts/setup.mjs finish --ticket "$T"`。
+
 ## 只读接口
+
+已用配对票据或桌面指令时，查候选和验收沿用上面的 `setup.mjs` 和原目标参数。下列 [discover.mjs](../scripts/discover.mjs) 使用独立授权，只读不安装，不接收 `--ticket`。
 
 主机提供 `/api/agent/discovery`。所有调用都带 Bearer 令牌。优先用单独的 `MEDIA_TRACK_DISCOVERY_TOKEN`，地址和令牌由已授权的本机环境提供。不要向用户索取完整的配置转储。
 
-以下命令在 Skill 目录运行，要求 Node.js 22.13 以上。设置 `MEDIARY_BASE_URL` 为巡影根地址，`MEDIA_TRACK_DISCOVERY_TOKEN` 为对应的只读令牌。已明确授权使用桌面版管理凭据时，可在命令名之前加 `--local-agent`，从本机 `~/.mediary/agent.json` 成对读取地址和令牌。它拥有更多权限，工具只调用查源路径。不要单独替换文件中的地址或将管理凭据交给第三方。
+以下命令在 Skill 目录运行，要求 Node.js 22.13 以上。设置 `MEDIARY_BASE_URL` 为巡影根地址，`MEDIA_TRACK_DISCOVERY_TOKEN` 为对应的只读令牌。已明确授权使用桌面版管理凭据时，运行 `node scripts/discover.mjs --local-agent list` 或将 `list` 换成其他只读命令，从本机 `~/.mediary/agent.json` 成对读取地址和令牌。它拥有更多权限，工具只调用查源路径。不要单独替换文件中的地址或将管理凭据交给第三方。
 
 ```sh
 node scripts/discover.mjs list
@@ -26,7 +57,7 @@ printf '%s' '{"keyword":"合成短片","mediaContext":{"mediaType":"tv","tmdbId"
 
 按 `searches` 中的来源、`reason`、`missing`、`count`、`received` 判断完成度。未查 `skipped`、失败 `failed`、部分 `partial` 都不能断言没有资源。仅 `empty` 是适用来源已完整查询且没有命中。`found` 返回候选，不保证作品匹配或可以播放。重复项的 `origins` 可以有多个来源，不能当成多次入库。文件实际保留数 `kept` 未记录时为 `null`。
 
-搜索每页默认 100、上限 200。若 `nextOffset` 不为 null，保留原条件并将其填入下一次的 `offset`，附上首次的 `snapshotId`。会再次查询服务，409 表示结果改变，不要拼接两份快照。只读检验和设置中的手动探测共用每分钟五次的限额。查询也可能消耗用户自有服务配额，遵循用户的授权。
+搜索每页默认 100、上限 200。若 `nextOffset` 不为 null，保留原条件并将其填入下一次的 `offset`，附上首次的 `snapshotId`。会再次查询服务，409 表示结果改变，不要拼接两份快照。查询也可能消耗用户自有服务配额，遵循用户的授权。
 
 工具对 HTTP 错误、查询失败、跳过或不完整返回非零状态，仍会打印已取得的结构化结果。验证时正文未取得样本也返回非零。验证通过的空结果只能证明查询路径和空结果契约，不能证明实际会返回可用候选。没有样例时 `samplesPassed: 0` 只说明格式符合。
 
