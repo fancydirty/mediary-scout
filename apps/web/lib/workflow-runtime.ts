@@ -46,6 +46,7 @@ import {
   evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
+  normalizeDiscoveryBaseUrl,
   isUrgentAccountActionNotice,
   sanitizeLlmApiKey,
   llmConfigError,
@@ -2129,12 +2130,25 @@ export async function hasLegacyDiscoveryConfigHint(
 
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
+export const PROWLARR_LAST_MATCH_SETTING_KEY = "discovery:v1:prowlarr_last_match";
+
+/** Only an explicit settings check can retire a repair link. Never persist
+ * its search term or associate a hit with a different service or key. */
+export function prowlarrCheckFingerprint(baseURL: string, apiKey: string) {
+  return createHash("sha256").update(JSON.stringify([baseURL, apiKey])).digest("hex");
+}
 
 type ParsedTierProwlarrKey =
   | { kind: "unset" }
   | { kind: "blank" }
   | { kind: "valid"; apiKey: string }
   | { kind: "rejected" };
+
+// A reverse proxy can host several unrelated services on the same origin.
+function sameProwlarrService(a: string, b: string): boolean {
+  try { return normalizeDiscoveryBaseUrl(a) === normalizeDiscoveryBaseUrl(b); }
+  catch { return false; }
+}
 
 function parseTierProwlarrKey(
   raw: string | null,
@@ -2152,6 +2166,9 @@ function parseTierProwlarrKey(
   try {
     const parsed = JSON.parse(value);
     if (parsed?.v === 1 && parsed.origin === new URL(baseURL).origin && typeof parsed.apiKey === "string") {
+      if (parsed.baseURL !== undefined
+        ? typeof parsed.baseURL !== "string" || !sameProwlarrService(baseURL, parsed.baseURL)
+        : !hasPairedTierUrl) return { kind: "rejected" };
       const apiKey = parsed.apiKey.trim();
       return apiKey ? { kind: "valid", apiKey } : { kind: "blank" };
     }
@@ -2178,40 +2195,41 @@ function resolveSharedProwlarrConfig(
   if (dbKey.kind === "valid") {
     return { baseURL, apiKey: dbKey.apiKey };
   }
-  const canBorrowEnvKey = !dbUrl || Boolean(envUrl && sameLlmOrigin(dbUrl, envUrl));
+  const canBorrowEnvKey = !dbUrl || Boolean(envUrl && sameProwlarrService(dbUrl, envUrl));
   if (canBorrowEnvKey) {
     return { baseURL, apiKey: envKey };
   }
   return { baseURL, apiKey: undefined };
 }
 
-/** Write the URL and its origin-bound credential as one transaction. */
+/** Write the URL and its path-bound credential as one transaction. */
 export async function writeAccountProwlarrConfig(
   repository: WorkflowRepository,
   accountId: string,
   input: { baseURL?: string; apiKey?: string },
-): Promise<{ originChanged: boolean }> {
+): Promise<{ endpointChanged: boolean; baseURL: string; apiKeySet: boolean }> {
   if (!repository.setAccountSettingsBatch) throw new Error("Atomic Prowlarr settings writes are not supported");
   const previousBaseURL = (await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY))?.trim() ?? "";
-  const baseURL = input.baseURL ?? (previousBaseURL || (await getProwlarrConfig(getAccountScopedSettings(accountId, repository))).baseURL || "");
-  const originChanged = previousBaseURL !== baseURL && !sameLlmOrigin(previousBaseURL, baseURL);
-  const apiKey = input.apiKey ?? (!originChanged
+  const next = input.baseURL ?? (previousBaseURL || (await getProwlarrConfig(getAccountScopedSettings(accountId, repository))).baseURL || "");
+  const baseURL = next ? normalizeDiscoveryBaseUrl(next) : "";
+  const endpointChanged = previousBaseURL !== baseURL && !sameProwlarrService(previousBaseURL, baseURL);
+  const apiKey = input.apiKey ?? (!endpointChanged
     ? readProwlarrApiKey(await repository.getAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY), previousBaseURL)
     : undefined);
   if (apiKey && !baseURL) throw new Error("请先填写 Prowlarr 地址。");
   await repository.setAccountSettingsBatch(accountId, [
     { key: PROWLARR_BASE_URL_SETTING_KEY, value: baseURL },
-    { key: PROWLARR_API_KEY_SETTING_KEY, value: apiKey ? JSON.stringify({ v: 1, origin: new URL(baseURL).origin, apiKey }) : "" },
+    { key: PROWLARR_API_KEY_SETTING_KEY, value: apiKey ? JSON.stringify({ v: 1, origin: new URL(baseURL).origin, baseURL, apiKey }) : "" },
   ]);
-  return { originChanged };
+  return { endpointChanged, baseURL, apiKeySet: !!apiKey };
 }
 
 /** The user's configured Prowlarr indexer aggregator (Settings → 资源连接器).
  *  Each field undefined when unset/blank → getWorkerResourceProvider skips it.
  *
  *  Security invariant: an account-owned `prowlarr_base_url` NEVER inherits a global
- *  or `env.PROWLARR_API_KEY` (and a DB `baseURL` differing in origin from `env.PROWLARR_BASE_URL`
- *  never borrows `env.PROWLARR_API_KEY`), preventing cross-origin credential exfiltration. */
+ *  or `env.PROWLARR_API_KEY`. A global override can only use an environment
+ *  key for the same canonical service URL, including its path. */
 export async function getProwlarrConfig(
   repository: ScopedSettingsReader,
   env: NodeJS.ProcessEnv = process.env,

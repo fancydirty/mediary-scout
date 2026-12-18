@@ -54,7 +54,7 @@ it("retains independent identities and credits for one link, even with equal dis
 it("preserves independent indexers for a common magnet and refuses an unusable non-empty release list", async () => {
   const rows = ["One", "Two", "One"].map(indexer => ({ protocol: "torrent", title: "clip", indexer, infoHash: "a".repeat(40) }));
   const search = async (data: unknown[]) => new ProwlarrResourceProvider({
-    baseURL: "https://fixture.example", apiKey: "private", fetchJson: async () => data,
+    baseURL: "https://fixture.example", apiKey: "private", fetchJson: async url => url.endsWith("/indexerstatus") ? [] : data,
   }).search(input);
   const snap = await search(rows);
   expect(snap.candidates).toHaveLength(1);

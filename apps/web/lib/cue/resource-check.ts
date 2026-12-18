@@ -103,6 +103,14 @@ async function resolveViewerFallbackFacts(
 }
 
 type MatchTarget = { title: string; originalTitle?: string | undefined; year?: number | null | undefined; episode?: string };
+
+function distinctOriginal(title: string, ...aliases: (string | undefined)[]) {
+  const localized = title.trim().toLowerCase();
+  for (const raw of aliases) {
+    const name = raw?.trim();
+    if (name && name.length <= 256 && name.toLowerCase() !== localized && !/[\p{Cc}\uD800-\uDFFF]/u.test(name)) return name;
+  }
+}
 async function matchCandidates(model: LanguageModel, target: MatchTarget, titles: string[], signal?: AbortSignal) {
   const result = await generateText({
     model, maxRetries: 0, abortSignal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
@@ -155,10 +163,11 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
     return { status: "unconfigured", count: 0, sourceSetup };
   }
   let model = input.model;
-  let batches = 3;
+  const batchLimit = 3;
+  let batches = batchLimit;
   let complete = true;
   const batchSize = 100;
-  async function review(result: ResourceSnapshot): Promise<SearchEvidence> {
+  async function review(result: ResourceSnapshot, reserve = 0): Promise<SearchEvidence> {
     signal?.throwIfAborted();
     const status = result.sourceHealth?.status ?? "healthy";
     if (status === "skipped") return { status: "inconclusive", count: 0,
@@ -166,8 +175,8 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
     if (!result.candidates.length && status !== "healthy" && status !== "degraded") {
       return { status: "unavailable", count: 0, sourceSetup: "repair" };
     }
-    const limit = Math.min(result.candidates.length, batches * batchSize);
-    complete &&= status === "healthy" && limit === result.candidates.length;
+    const limit = Math.min(result.candidates.length, (batches - reserve) * batchSize);
+    complete &&= status === "healthy" && (reserve > 0 || limit === result.candidates.length);
     for (let offset = 0; offset < limit; offset += batchSize) {
       signal?.throwIfAborted();
       model ??= createAgentModel({ ...await resolveAgentModelConfig(settings), providerName: "mediary-cue" });
@@ -181,21 +190,33 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
       });
       batches--;
       const count = await matchCandidates(model, identity, titles, signal);
-      if (count) return { status: "found", count, ...(!complete || offset + batchSize < limit ? { partial: true as const } : {}) };
+      if (count) return { status: "found", count, ...(!complete || offset + batchSize < result.candidates.length ? { partial: true as const } : {}) };
       if (count === null) complete = false;
     }
     return { status: complete ? "empty" : "inconclusive", count: 0 };
   }
-  const first = await review(snapshot);
-  const original = identity.originalTitle?.trim();
   // Some indexers return a generic chart for localized queries. Retry the
   // verified name on that route only, within the same semantic review budget.
-  if (!batches || first.status === "found" || !original || original.length > 256 ||
-    original.toLowerCase() === identity.title.trim().toLowerCase() ||
-    !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) return first;
+  const original = identity.originalTitle;
+  if (!original || !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) {
+    return review(snapshot);
+  }
+  const first = await review(snapshot, 1);
+  if (first.status === "found") return first;
   signal?.throwIfAborted();
   const index = mediaProvider(discoverySources([], await getProwlarrConfig(settings)), ["magnet"], signal);
-  return index ? review(await index.search({ ...query, keyword: original })) : first;
+  const retry = await index?.search({ ...query, keyword: original });
+  const deferred = (batchLimit - 1) * batchSize;
+  if (snapshot.candidates.length > deferred) {
+    // If the alternate returned nothing, spend its unused batch on the
+    // remaining localized candidates instead of losing them.
+    if (!retry?.candidates.length) {
+      complete &&= retry?.sourceHealth?.status === "healthy";
+      return review({ ...snapshot, candidates: snapshot.candidates.slice(deferred) });
+    }
+    complete = false;
+  }
+  return retry ? review(retry) : first;
 }
 
 /** The caller supplies a verified server-side movie. Episode sync receipts
@@ -221,7 +242,8 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
     });
     try {
       return answer(await searchEvidence(input, local.drives, target,
-        { title: target.title, originalTitle: local.originalTitle || target.originalTitle, year: target.year ?? local.year }));
+        { title: target.title, originalTitle: distinctOriginal(target.title, local.originalTitle, target.originalTitle),
+          year: target.year ?? local.year }));
     } catch {
       signal?.throwIfAborted();
       return answer({ status: "unavailable", count: 0 });
@@ -363,9 +385,9 @@ export async function checkCueResources(input: LookupOptions & {
     const selectedDrive = input.storageId ? drives.find(d => d.id === input.storageId) : undefined;
     const selectedDriveKey = selectedDrive ? portableDriveKey(selectedDrive.provider, selectedDrive.providerUid) : undefined;
     try {
+      const title = siblingTitle?.title ?? verifiedTitle!.title.trim();
       const identity = {
-        title: siblingTitle?.title ?? verifiedTitle!.title.trim(),
-        originalTitle: siblingTitle?.originalTitle || verifiedTitle?.originalTitle,
+        title, originalTitle: distinctOriginal(title, siblingTitle?.originalTitle, verifiedTitle?.originalTitle),
         year: verifiedTitle?.year ?? siblingTitle?.year,
         episode: code,
       };

@@ -2,7 +2,7 @@ import { brandDiscoveryChannels, type ConnectedStorage, type ConnectorChannel, t
 import { installedCapabilities, missingSourceKey, readConnectorBindings, type ConnectorHealth, type StoredConnectorItem } from "../connector-registry";
 import { canManageCinema } from "../sync/access";
 import { hasUsableCredential } from "../sync/drive-policy";
-import { getAccountScopedSettings, getProwlarrConfig } from "../workflow-runtime";
+import { getAccountScopedSettings, getProwlarrConfig, prowlarrCheckFingerprint, PROWLARR_LAST_MATCH_SETTING_KEY } from "../workflow-runtime";
 import type { CueUIMessage } from "./shared";
 
 export type SourceSetup = "connect_drive" | "configure" | "disabled" | "repair" | "ready" | "managed";
@@ -71,12 +71,18 @@ export async function inspectCueSources(repo: WorkflowRepository, accountId: str
   ]);
   const sources = bindings.map(binding => ({ ...binding.item, missingCredential: missingSourceKey(binding) }));
   const prowlarr = !!(config.baseURL && config.apiKey);
+  let verifiedAt = 0;
+  if (config.baseURL && config.apiKey && providers.some(p => brandDiscoveryChannels(p).includes("magnet"))) {
+    const last = await repo.getAccountSetting(accountId, PROWLARR_LAST_MATCH_SETTING_KEY);
+    const [fingerprint, time] = last?.split(":") ?? [];
+    if (fingerprint === prowlarrCheckFingerprint(config.baseURL, config.apiKey)) verifiedAt = Number(time);
+  }
   return {
     sourceSetup: sourceSetupForDrives(providers, sources, prowlarr),
-    matchedAfter: (time: number) => sources.some(item => item.enabled && !item.missingCredential &&
+    matchedAfter: (time: number) => verifiedAt > time || sources.some(item => item.enabled && !item.missingCredential &&
       (!item.lastProbe || item.lastProbe.status === "ok") &&
       providers.some(provider => brandDiscoveryChannels(provider).some(channel =>
-        channelMatchedAfter(item.lastHealth, channel, time)))),
+        installedCapabilities(item).media.includes(channel) && channelMatchedAfter(item.lastHealth, channel, time)))),
     forDrive: (drive: ConnectedStorage): SourceSetup => usableCueDrive(drive)
       ? sourceSetupForDrive(drive.provider, sources, prowlarr) : "connect_drive",
   };

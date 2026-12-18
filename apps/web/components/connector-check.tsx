@@ -115,6 +115,7 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
 export function ConnectorCheckForm({ item }: { item: StoredConnectorItem | "prowlarr" }) {
   const router = useRouter();
   const { mediaQuery, subtitleQuery, subtitles } = item === "prowlarr" ? {} : item.manifest.capabilities;
+  const note = subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。";
   const [pending, start] = useTransition();
   const [check, setCheck] = useState<DiscoveryCheck>();
   const [error, setError] = useState("");
@@ -139,8 +140,7 @@ export function ConnectorCheckForm({ item }: { item: StoredConnectorItem | "prow
       <fieldset className="min-w-0" disabled={pending}>
         <TestQueryFields pending={pending} submitText="开始检测"
           showContext={item === "prowlarr" ? null : Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types)}
-          note={item === "prowlarr" ? "只检测已保存的服务能否返回磁力候选。不会核对作品或转存。"
-            : subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。"} />
+          note={item === "prowlarr" ? "只检测已保存的服务能否返回磁力候选。不会核对作品或转存。" : note} />
       </fieldset>
       {error && <p className="mt-2 text-sm text-[var(--m2-danger)]" role="alert">{error}</p>}
       {check && <DiscoveryResults check={check} />}

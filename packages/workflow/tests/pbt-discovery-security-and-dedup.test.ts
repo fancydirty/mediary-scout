@@ -272,7 +272,7 @@ describe("1. Credential reflection guard across PanSou, generic connector, JSON 
         const pr = await new ProwlarrResourceProvider({
           baseURL: baseUrl,
           apiKey: secret,
-          fetchJson: async () => prowlarrRows,
+          fetchJson: async url => url.endsWith("/indexerstatus") ? [] : prowlarrRows,
         }).search({ keyword: "样片" });
         expect(JSON.stringify(pr)).not.toContain(secret);
         expect(JSON.stringify(pr)).not.toContain(encoded);
@@ -444,7 +444,7 @@ describe("2. Order-independent deterministic deduplication and metadata merge", 
         const runProwlarr = async (list: typeof variants) => new ProwlarrResourceProvider({
           baseURL: baseUrl,
           apiKey: "fixture-only-access",
-          fetchJson: async () => buildProwlarr(list),
+          fetchJson: async url => url.endsWith("/indexerstatus") ? [] : buildProwlarr(list),
         }).search({ keyword: "样片" });
 
         const [p1, p2] = await Promise.all([runProwlarr(variants), runProwlarr(reversed)]);

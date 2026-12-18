@@ -189,6 +189,33 @@ describe("origin-bound configuration properties", () => {
     }), options);
   });
 
+  it("binds saved credentials to a service prefix, including during concurrent reads", async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1000 }), async n => {
+      const repo = new InMemoryWorkflowRepository();
+      const settings = runtime.getAccountScopedSettings(account, repo);
+      const left = "https://services.example/index/" + n;
+      const right = left + "/other";
+      const { PROWLARR_BASE_URL_SETTING_KEY: url, PROWLARR_API_KEY_SETTING_KEY: key } = runtime;
+      const save = (baseURL: string, apiKey?: string) => runtime.writeAccountProwlarrConfig(repo, account,
+        { baseURL, ...(apiKey ? { apiKey } : {}) });
+      const env = { NODE_ENV: "test", PROWLARR_BASE_URL: left + "/", PROWLARR_API_KEY: "env-key" } as const;
+      await save(left, "paired");
+      await save(left + "/");
+      expect((await runtime.getProwlarrConfig(settings, env)).apiKey).toBe("paired");
+      await save(right);
+      expect((await runtime.getProwlarrConfig(settings, env)).apiKey).toBeUndefined();
+      expect(await repo.getAccountSetting(account, key)).toBe("");
+      await save(right, "new-key");
+      const stale = { ...settings, getOwnSetting: (name: string) =>
+        name === url ? Promise.resolve(left) : settings.getOwnSetting!(name) };
+      expect((await runtime.getProwlarrConfig(stale, env)).apiKey).toBeUndefined();
+      await repo.setSetting(url, right);
+      expect((await runtime.getProwlarrConfig(repo, env)).apiKey).toBeUndefined();
+      await repo.setSetting(url, left);
+      expect((await runtime.getProwlarrConfig(repo, env)).apiKey).toBe("env-key");
+    }), { numRuns: 15 });
+  });
+
   it("does not move Prowlarr credentials across origins or ownership tiers", async () => {
     const edits = fc.record({
       tier: fc.constantFrom("account", "global", "env"), url: endpoint,

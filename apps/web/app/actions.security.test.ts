@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("next/cache", () => ({
@@ -37,6 +38,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       );
       return {
         ...actual,
+        isAccountOwner: async () => currentIsOwner,
         getWorkflowRepository: () => repo,
         getCurrentAccountId: async () =>
           authenticated ? currentAccountId : actual.UNAUTHENTICATED_ACCOUNT_ID,
@@ -111,7 +113,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         apiKey: "prowlarr-key",
       });
       expect(saveRes.success).toBe(false);
-      expect(saveRes.message).toContain("请先登录");
+      expect(saveRes).toMatchObject({ message: expect.stringContaining("请先登录") });
       expect(await repo.getAccountSetting("acct_member", rt.PROWLARR_BASE_URL_SETTING_KEY)).toBeNull();
 
       const clearRes = await actions.clearProwlarrConfigAction();
@@ -143,8 +145,58 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
         "http://192.168.1.50:9696",
       );
       expect(await repo.getAccountSetting("acct_owner", rt.PROWLARR_API_KEY_SETTING_KEY)).toBe(
-        JSON.stringify({ v: 1, origin: "http://192.168.1.50:9696", apiKey: "sk-lan-prowlarr" }),
+        JSON.stringify({ v: 1, origin: "http://192.168.1.50:9696", baseURL: "http://192.168.1.50:9696", apiKey: "sk-lan-prowlarr" }),
       );
+    });
+
+    it("verifies the saved path without returning the key, resolving a matching repair link only after a live hit", async () => {
+      const { inspectCueSources } = await import("../lib/cue/source-setup");
+      const { resetConnectorProbeRateLimitForTests } = await import("../lib/connector-registry");
+      resetConnectorProbeRateLimitForTests();
+      const calls: string[] = [];
+      const server = createServer((req, res) => {
+        const url = new URL(req.url!, "http://localhost");
+        calls.push(url.pathname);
+        if (req.headers["x-api-key"] !== "fresh-key") return res.writeHead(401).end();
+        if (url.pathname.endsWith("/indexerstatus")) return res.end("[]");
+        if (url.searchParams.get("query") !== "样片") return res.end("[]");
+        return res.end(JSON.stringify([{ protocol: "torrent", title: "外部条目", infoHash: "a".repeat(40) }]));
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const target = server.address();
+        if (!target || typeof target === "string") throw Error("Missing test listener");
+        const url = "http://127.0.0.1:" + target.port + "/service";
+        const drive = { id: "d", accountId: currentAccountId, provider: "pan115", providerUid: "local", createdAt: new Date().toISOString(),
+          payload: { cookie: "fixture" } };
+        await repo.upsertConnectedStorage(drive);
+        const drives = await repo.listConnectedStorages(currentAccountId);
+        const repairAt = Date.now() - 1000;
+        const resolved = async () => (await inspectCueSources(repo, currentAccountId, drives)).matchedAfter?.(repairAt);
+        const saved = await actions.saveProwlarrConfigAction({ baseURL: url + "/", apiKey: "fresh-key" });
+        expect(saved).toEqual({ success: true, baseURL: url, apiKeySet: true });
+        expect(await resolved()).toBe(false);
+        currentIsOwner = false;
+        expect(await actions.verifyProwlarrAction("样片")).toMatchObject({ ok: false });
+        currentIsOwner = true;
+        expect(calls).toEqual([]);
+        expect(await actions.verifyProwlarrAction("空片")).toMatchObject({ ok: true, check: { media: { status: "empty" } } });
+        expect(await resolved()).toBe(false);
+        const result = await actions.verifyProwlarrAction("样片");
+        expect(result).toMatchObject({ ok: true, check: { media: { status: "found", count: 1 } } });
+        expect(JSON.stringify(result)).not.toMatch(/fresh-key|外部条目|127\.0/);
+        expect(await resolved()).toBe(true);
+        expect(await actions.saveProwlarrConfigAction({ baseURL: url + "/replacement", apiKey: "" }))
+          .toMatchObject({ success: true, apiKeySet: false });
+        expect(await actions.verifyProwlarrAction("样片")).toMatchObject({ ok: false });
+        expect(calls).toEqual(["/service/api/v1/search", "/service/api/v1/indexerstatus", "/service/api/v1/search", "/service/api/v1/indexerstatus"]);
+        await actions.saveProwlarrConfigAction({ baseURL: url, apiKey: "another-key" });
+        expect(await resolved()).toBe(false);
+      } finally {
+        resetConnectorProbeRateLimitForTests();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
     });
 
     it("atomically switches origins and refuses a new key observed with a stale URL", async () => {
@@ -161,7 +213,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       await expect(actions.saveProwlarrConfigAction({ baseURL, apiKey })).resolves.toMatchObject({ success: true });
       expect(batch).toHaveBeenCalledExactlyOnceWith("acct_owner", [
         { key: urlSetting, value: baseURL },
-        { key: keySetting, value: JSON.stringify({ v: 1, origin: baseURL, apiKey }) },
+        { key: keySetting, value: JSON.stringify({ v: 1, origin: baseURL, baseURL, apiKey }) },
       ]);
       await expect(rt.getProwlarrConfig(scoped, env)).resolves.toEqual({ baseURL, apiKey });
       const staleUrl = "http://192.168.1.50:9696";

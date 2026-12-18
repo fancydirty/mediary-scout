@@ -87,7 +87,8 @@ export async function verifyConnectorAction(connectorId: string, revision: numbe
 export async function verifyProwlarrAction(keyword: string) {
   return connectorActionForOwner(async (repo, accountId) => {
     const { ConnectorSearchRequestSchema } = await import("@media-track/workflow");
-    const { getAccountScopedSettings, getProwlarrConfig } = await import("../lib/workflow-runtime");
+    const { getAccountScopedSettings, getProwlarrConfig, prowlarrCheckFingerprint, PROWLARR_LAST_MATCH_SETTING_KEY } =
+      await import("../lib/workflow-runtime");
     const { claimProbe } = await import("../lib/connector-registry");
     const { verifyDiscoverySource } = await import("../lib/discovery-verification");
     const parsed = ConnectorSearchRequestSchema.safeParse({ keyword });
@@ -96,14 +97,18 @@ export async function verifyProwlarrAction(keyword: string) {
     const { baseURL, apiKey } = await getProwlarrConfig(settings);
     if (!baseURL || !apiKey) return { ok: false, message: "请先保存地址与密钥。" } as const;
     if (!claimProbe(accountId)) return { ok: false, message: "检测过于频繁，请稍后重试。" } as const;
+    const started = Date.now();
     const check = await verifyDiscoverySource({ connectors: [], prowlarr: { baseURL, apiKey } },
       "prowlarr", { keyword: parsed.data.keyword }, ["magnet"]);
     const current = await getProwlarrConfig(settings);
     if (current.baseURL !== baseURL || current.apiKey !== apiKey || !await canManageCinema(accountId, repo)) {
       return { ok: false, message: "配置已变化，请重新检测。" } as const;
     }
+    if (check.media?.status === "found" && check.media.matched?.includes("magnet")) {
+      await repo.setAccountSetting(accountId, PROWLARR_LAST_MATCH_SETTING_KEY, `${prowlarrCheckFingerprint(baseURL, apiKey)}:${started}`);
+    }
     return { ok: true, check } as const;
-  }, "preview");
+  });
 }
 
 export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
@@ -1253,7 +1258,7 @@ export async function clearSubdlApiKeyAction(): Promise<PushSettingsActionResult
 export async function saveProwlarrConfigAction(input: {
   baseURL: string;
   apiKey: string;
-}): Promise<PushSettingsActionResult> {
+}): Promise<{ success: true; baseURL: string; apiKeySet: boolean } | { success: false; message: string }> {
   await assertHostSettingsAccess();
   assertNotDemo();
   try {
@@ -1285,13 +1290,13 @@ export async function saveProwlarrConfigAction(input: {
       }
     }
 
-    await writeAccountProwlarrConfig(repository, accountId, {
+    const { baseURL, apiKeySet } = await writeAccountProwlarrConfig(repository, accountId, {
       baseURL: trimmedBaseURL ? normalizeDiscoveryBaseUrl(trimmedBaseURL) : "",
       ...(apiKey && trimmedBaseURL ? { apiKey } : {}),
     });
-    return { success: true };
-  } catch (error) {
-    return { success: false, message: `保存失败：${String(error)}` };
+    return { success: true, baseURL, apiKeySet };
+  } catch {
+    return { success: false, message: "无法保存，请检查服务地址。" };
   }
 }
 

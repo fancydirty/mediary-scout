@@ -164,6 +164,7 @@ export function createCueTurnGuard(options?: {
       const merged = {
         ...item,
         title: item.title ?? previous?.title,
+        originalTitle: item.originalTitle ?? previous?.originalTitle,
         year: item.year !== undefined ? item.year : previous?.year,
         posterPath: item.posterPath !== undefined ? item.posterPath : previous?.posterPath,
         backdropPath: item.backdropPath ?? previous?.backdropPath,

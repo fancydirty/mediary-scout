@@ -119,6 +119,7 @@ export function directCueActions(
         if (!proof || stale(proof)) {
           const checked = await checkCueResources({
             ...checkOptions, model: turn.model(), target: { ...episode, tmdbId: media.tmdbId, mediaType: media.mediaType },
+            verifiedMedia: { title: media.title, originalTitle: media.originalTitle, year: media.year },
           });
           if (!("checkedAt" in checked)) {
             return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };

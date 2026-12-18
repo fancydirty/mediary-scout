@@ -546,7 +546,7 @@ describe("2. Short-secret boundary echo guard without common-title/structural fa
         const pr = await new ProwlarrResourceProvider({
           baseURL: baseUrl,
           apiKey: secret,
-          fetchJson: async () => prRows,
+          fetchJson: async url => url.endsWith("/indexerstatus") ? [] : prRows,
         }).search({ keyword: "样片" });
         expect(pr.candidates.map(c => c.title)).toEqual(includeClean ? [cleanTitle] : []);
         expect(pr.searches?.[0]?.status).toBe(includeClean ? "partial" : "failed");

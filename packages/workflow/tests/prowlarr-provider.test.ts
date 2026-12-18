@@ -9,6 +9,7 @@ function provider(results: unknown, calls?: { url?: string; apiKey?: string }) {
     apiKey: "KEY123",
     now: () => "2026-06-17T00:00:00.000Z",
     fetchJson: async (url, init) => {
+      if (url.endsWith("/indexerstatus")) return [];
       if (calls) {
         calls.url = url;
         calls.apiKey = init.headers["X-Api-Key"] ?? "";
@@ -37,7 +38,7 @@ describe("ProwlarrResourceProvider", () => {
     ).search({ keyword: "Some Movie" });
 
     expect(calls.apiKey).toBe("KEY123");
-    expect(calls.url).toContain("https://prowlarr.example/api/v1/search?query=Some%20Movie&type=search");
+    expect(calls.url).toBe("https://prowlarr.example/api/v1/search?query=Some+Movie&type=search&indexerIds=-2");
     expect(snap.provider).toBe("prowlarr");
     expect(snap.candidates).toHaveLength(1);
     const c = snap.candidates[0]!;

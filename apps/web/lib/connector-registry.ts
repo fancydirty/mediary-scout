@@ -86,13 +86,14 @@ export function installedCapabilities(item: Pick<StoredConnectorItem, "manifest"
 
 const invalidScope = { ok: false, message: "请核对本次接入的搜索通道，原设置未改变。" } as const;
 
-function installationScope(opts: InstallOptions | undefined, previous?: StoredConnectorItem) {
+function installationScope(opts: InstallOptions | undefined, previous?: StoredConnectorItem, test = opts?.test) {
+  const requested = test?.channels;
   if (opts?.scope === "tested") {
-    if (previous || !opts.test?.channels?.length) return null;
-    return [...new Set(opts.test.channels)];
+    if (previous || !requested?.length) return null;
+    return [...new Set(requested)];
   }
   const scope = previous?.mediaScope;
-  if (scope && opts?.test?.channels?.some(c => !scope.includes(c))) return null;
+  if (scope && requested && (requested.some(c => !scope.includes(c)) || scope.some(c => !requested.includes(c)))) return null;
   return scope;
 }
 
@@ -277,7 +278,7 @@ const FIRST_INSTALL_PARTIAL_REASONS = new Set(["truncated", "upstream", "timeout
 function verifiedChannelsOf(item: StoredConnectorItem): ConnectorChannel[] {
   const health = item.lastHealth;
   if (!health) return [];
-  const declared = item.manifest.capabilities.media;
+  const declared = installedCapabilities(item).media;
   if (health.channels) {
     return CONNECTOR_CHANNELS.filter(c => {
       if (!declared.includes(c)) return false;
@@ -531,7 +532,7 @@ export async function addOrUpdateConnector(
       return { ok: false, message: "实测未通过，原设置未改变。请核对测试片名、网盘和服务状态。", check };
     }
     if (media) {
-      const merged = mergeMediaHealth(undefined, item.manifest.capabilities.media, {
+      const merged = mergeMediaHealth(undefined, installedCapabilities(item).media, {
         status: partial ? "degraded" : "ok",
         outcome: partial ? "partial" : "found",
         observedAt: now,
@@ -611,9 +612,8 @@ export async function saveJsonSource(
   if (!replace && registry.items.some(sameSource)) return { ok: false, message: "已接入该来源，请在原来源中更新。" };
   if (!replace && registry.items.length >= MAX_CONNECTORS) return { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个来源。` };
   const previous = prior?.definition;
-  const mediaScope = installationScope(opts, prior);
-  if (mediaScope === null || mediaScope?.some(c => !definition.channels.includes(c)) ||
-      (mediaScope && test.data.channels?.some(c => !mediaScope.includes(c)))) return invalidScope;
+  const mediaScope = installationScope(opts, prior, test.data);
+  if (mediaScope === null || mediaScope?.some(c => !definition.channels.includes(c))) return invalidScope;
   const changed = previous && !isDeepStrictEqual(previous, definition);
   if (changed && !newerRelease(definition.version, previous.version)) {
     return { ok: false, message: "新定义的版本必须高于当前版本。" };
@@ -666,7 +666,7 @@ export async function saveJsonSource(
       : observation.reason === "CONNECTOR_INVALID_URL" ? "公网服务使用密钥时必须使用 HTTPS。"
       : "实测未通过。请检查服务、成功条件和结果字段，原设置未改变。" };
   const now = new Date().toISOString();
-  const lastHealth = mergeMediaHealth(undefined, manifest.capabilities.media, {
+  const lastHealth = mergeMediaHealth(undefined, mediaScope ?? manifest.capabilities.media, {
     status: partialAllowed ? "degraded" : "ok",
     outcome: observation.status === "partial" ? "partial" : observation.status,
     observedAt: now,
@@ -722,10 +722,10 @@ export async function recheckConnector(
     if (!result || result.status === "skipped") continue;
     const status = result.status === "failed" ? "fault" : result.status === "partial" ? "degraded" : "ok";
     if (key === "lastHealth" && check.media) {
-      const merged = mergeMediaHealth(binding.item.lastHealth, binding.item.manifest.capabilities.media, {
+      const merged = mergeMediaHealth(binding.item.lastHealth, installedCapabilities(binding.item).media, {
         status, outcome: result.status, observedAt,
         ...(result.reason ? { message: result.reason } : {}),
-        channels: check.media.channels ?? channels ?? binding.item.manifest.capabilities.media,
+        channels: check.media.channels ?? channels ?? installedCapabilities(binding.item).media,
         matched: check.media.matched,
       });
       if (!merged) return conflict;
@@ -761,9 +761,13 @@ export async function reprobeConnector(repo: RegistryWriter, accountId: string, 
     await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "fault", probed.message, "lastProbe");
     return { ok: false, message: probed.message };
   }
+  if (item.mediaScope?.some(c => !probed.manifest.capabilities.media.includes(c))) {
+    const message = "服务已不再支持原先启用的通道，请检查片源。";
+    await recordConnectorSearchHealth(repo, accountId, item.id, item.rev, "degraded", message, "lastProbe");
+    return { ok: false, message };
+  }
   return updateItem(repo, accountId, connectorId, (current, now) => {
     if (current.rev !== item.rev) return null;
-    if (current.mediaScope?.some(c => !probed.manifest.capabilities.media.includes(c))) return null;
     const changed = current.networkClass !== probed.networkClass || !isDeepStrictEqual(current.manifest, probed.manifest);
     const lastHealth = pruneMediaHealth(current.lastHealth, current.manifest.capabilities.media, probed.manifest.capabilities.media);
     const { lastHealth: _prevHealth, ...rest } = current;
@@ -820,7 +824,7 @@ export async function recordConnectorSearchHealth(
     const item = registry.items.find((entry) => entry.id === connectorId);
     if (!item || item.rev !== expectedRev) return conflict;
     const result = check === "lastHealth"
-      ? mergeMediaHealth(item.lastHealth, item.manifest.capabilities.media, {
+      ? mergeMediaHealth(item.lastHealth, installedCapabilities(item).media, {
           status, outcome, observedAt, message, matched, channels,
         })
       : ((item[check]?.observedAt ?? "") > observedAt

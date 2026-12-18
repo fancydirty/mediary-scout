@@ -153,6 +153,11 @@ it("tries the verified original title only on a usable magnet route after a sema
     if (type === "auth") return res.writeHead(401).end();
     if (type === "download-only") return res.end(JSON.stringify([{ protocol: "torrent", title: "下载地址", downloadUrl: "https://example.invalid/dl" }]));
     if (keyword === movie.title && type === "empty") return res.end("[]");
+    if (keyword !== movie.title && type === "tail") return res.end("[]");
+    if (keyword === movie.title && ["long", "tail"].includes(type)) return res.end(JSON.stringify(Array.from({ length: 243 }, (_, i) => ({
+      protocol: "torrent", title: type === "tail" && i === 200 ? "Studio Feature 2025" : "无关榜单 " + i,
+      infoHash: i.toString(16).padStart(40, "0"), indexerId: 1,
+    }))));
     res.end(JSON.stringify([{ protocol: "torrent", title: keyword === movie.title ? "无关热门榜" : "Studio Feature 2025",
       infoHash: "f".repeat(40), indexerId: 1 }]));
   });
@@ -183,10 +188,55 @@ it("tries the verified original title only on a usable magnet route after a sema
       expect(JSON.stringify(result)).not.toMatch(/private-index|无关热门榜|Studio Feature/);
       expect(state.dispatch).not.toHaveBeenCalled();
     }), { numRuns: 10, examples: [["normal"], ["empty"], ["already"], ["auth"], ["download-only"], ["other-drive"]] });
+    requested.length = 0;
+    type = "long";
+    const long = tools(["[]", "[]", "[1]"], [target], target, "pan115");
+    const result = await long.lookup();
+    expect(requested).toEqual([movie.title, target.originalTitle]);
+    expect(long.model.doGenerateCalls).toHaveLength(3);
+    expect(result).toMatchObject({ status: "found", partial: true });
+    requested.length = 0;
+    type = "tail";
+    const tail = tools(["[]", "[]", "[1]"], [target], target, "pan115");
+    expect(await tail.lookup()).toMatchObject({ status: "found", count: 1 });
+    expect(tail.model.doGenerateCalls).toHaveLength(3);
+    expect(requested).toEqual([movie.title, target.originalTitle]);
+
+    // A localized title is sometimes also saved as the original by a metadata provider.
+    const title = { id: "tv42", tmdbId: 42, type: "tv" as const, title: movie.title, originalTitle: movie.title, year: 2025, aliases: [] };
+    const season = { id: "tv42_s1", mediaTitleId: title.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1,
+      latestAiredSource: "metadata" as const, status: "active" as const, qualityPreference: "4K" as const, storageDirectoryId: "fixture" };
+    await repo.saveWorkflowRunSnapshot({ accountId, connectedStorageId: "pan115", title, season, episodes: [
+      { trackedSeasonId: season.id, episodeCode: "S01E01", obtained: false, verifiedFileIds: [],
+        airDate: "2025-01-01", title: "第一集", airStatus: "aired", metadataStatus: "confirmed" },
+    ], workflowRun: { id: "test-original", kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+      startedAt: createdAt, finishedAt: createdAt, auditEvents: [] },
+      notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
+    type = "empty";
+    const show = { ...target, mediaType: "tv" as const, seasonNumber: 1 };
+    const episode = { tmdbId: 42, seasonNumber: 1, episodeNumber: 1 };
+    requested.length = 0;
+    const episodeTools = tools("[1]", [show], show, "pan115");
+    await episodeTools.api.checkEpisodeResources.execute!(episode, call);
+    expect(requested).toEqual([movie.title, target.originalTitle]);
+    requested.length = 0;
+    const previous = { ...show, lookup: { ...episode, mediaType: "tv" as const, status: "found" as const, count: 1,
+      obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now() - 90_000 } };
+    const intent = JSON.stringify({ action: "acquire_episode", key: "tv:42", seasonNumber: 1, episodeNumber: 1, conditional: true });
+    const again = tools([intent, "[1]"], [show], show, "pan115", true, [previous]);
+    await again.api.acquireSeries.execute!({ ...episode, mediaType: "tv", title: movie.title, reason: "补齐" }, call);
+    expect(requested).toEqual([movie.title, target.originalTitle]);
+    expect(state.dispatch).toHaveBeenCalledTimes(1);
   } finally {
     upstream.closeAllConnections();
     await new Promise<void>(resolve => upstream.close(() => resolve()));
   }
+});
+
+it("keeps a verified original title through another read of the same title", async () => {
+  const guard = createCueTurnGuard({ verifiedMedia: [{ ...movie, originalTitle: "Studio Feature" }] });
+  guard.rememberMedia([movie], true);
+  expect(await guard.verifyMedia(movie)).toMatchObject({ originalTitle: "Studio Feature" });
 });
 
 it("keeps episode and movie source checks on the selected drive when another drive can use magnets", async () => {

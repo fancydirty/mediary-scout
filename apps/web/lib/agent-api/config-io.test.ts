@@ -166,7 +166,7 @@ describe("writeAgentConfig Prowlarr writes", () => {
     expect(await writeAgentConfig("owner", input)).toEqual({ ok: true, updated: ["prowlarr.baseURL", "prowlarr.apiKey"] });
     expect(writeOrder).toEqual([
       { key: PROWLARR_BASE_URL_SETTING_KEY, value: baseURL },
-      { key: PROWLARR_API_KEY_SETTING_KEY, value: JSON.stringify({ v: 1, origin: "https://prowlarr.example", apiKey: "fixture-key" }) },
+      { key: PROWLARR_API_KEY_SETTING_KEY, value: JSON.stringify({ v: 1, origin: "https://prowlarr.example", baseURL, apiKey: "fixture-key" }) },
     ]);
     writeOrder.length = 0;
     disableBatchWrites = true;

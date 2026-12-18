@@ -370,12 +370,12 @@ export async function writeAgentConfig(
       }
     }
     try {
-      const { originChanged } = await writeAccountProwlarrConfig(repository, accountId, {
+      const { endpointChanged } = await writeAccountProwlarrConfig(repository, accountId, {
         ...(baseURL !== undefined ? { baseURL } : {}),
         ...(input.prowlarr.apiKey !== undefined ? { apiKey: baseURL === "" ? "" : input.prowlarr.apiKey.trim() } : {}),
       });
       if (baseURL !== undefined) updated.push("prowlarr.baseURL");
-      if (input.prowlarr.apiKey !== undefined || originChanged) updated.push("prowlarr.apiKey");
+      if (input.prowlarr.apiKey !== undefined || endpointChanged) updated.push("prowlarr.apiKey");
     } catch {
       return { ok: false, field: "prowlarr.baseURL", message: "无法保存 Prowlarr 配置，请检查地址后重试。" };
     }

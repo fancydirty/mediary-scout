@@ -15,7 +15,7 @@ it("accepts a direct magnetUrl but never a download proxy, tracking parameters o
         ...(conflict ? { infoHash: film.infoHash } : {}) },
       { protocol: "torrent", title: "无直链", magnetUrl: "https://example.invalid/private-tracker?apikey=" + apiKey },
     ];
-    const snap = await new ProwlarrResourceProvider({ baseURL, apiKey, fetchJson: async () => releases }).search(input);
+    const snap = await new ProwlarrResourceProvider({ baseURL, apiKey, fetchJson: async url => url.endsWith("/indexerstatus") ? [] : releases }).search(input);
     expect(snap.candidates.map(c => c.providerPayload.url)).toEqual(conflict ? [] : ["magnet:?xt=urn:btih:" + hash]);
     expect(snap.searches?.[0]?.status).toBe(conflict ? "skipped" : "partial");
     expect(JSON.stringify(snap)).not.toContain("private-tracker");
@@ -76,4 +76,35 @@ it("does not drop a good search result or certify completeness if the status rep
     expect(snap.searches).toMatchObject([{ status: "partial", count: 1 }]);
     expect(snap.candidates.map(c => c.title)).toEqual(["样片"]);
   }
+});
+
+it("does not prefer a field over conflicting BTIH values inside a magnet", async () => {
+  const magnetUrl = "magnet:?xt=urn:btih:" + film.infoHash + "&xt=urn:btih:" + "c".repeat(40);
+  const result = await new ProwlarrResourceProvider({
+    baseURL, apiKey, fetchJson: async url => url.endsWith("/indexerstatus") ? [] : [{ ...film, magnetUrl }],
+  }).search(input);
+  expect(result.candidates).toHaveLength(0);
+  expect(result.searches?.[0]?.status).toBe("skipped");
+});
+
+it("preserves an outage at dispatch even if it expires during search or the live index only returns download URLs", async () => {
+  let clock = 1_800_000_000_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  try {
+    for (const useCustom of [false, true]) for (const rows of [[], [{ protocol: "torrent", title: "no hash" }], [film]]) {
+      const disabledTill = new Date(clock + 100).toISOString();
+      const load = (url: string) => {
+        if (url.endsWith("/indexerstatus")) return [{ indexerId: 2, disabledTill }];
+        if (url.endsWith("/indexer")) return [{ id: 2, protocol: "torrent", enable: true }];
+        clock += 200;
+        return rows;
+      };
+      const result = await new ProwlarrResourceProvider({ baseURL, apiKey,
+        ...(useCustom ? { fetchJson: async (url: string) => load(url) }
+          : { fetchImpl: async (url: RequestInfo | URL) => Response.json(load(String(url))) }),
+      }).search(input);
+      expect(result.searches).toMatchObject([{ status: "partial", reason: "upstream" }]);
+      expect(result.candidates.length).toBe(rows[0] === film ? 1 : 0);
+    }
+  } finally { now.mockRestore(); }
 });

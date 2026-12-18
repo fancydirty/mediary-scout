@@ -34,11 +34,12 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configu
       if (!r.ok) return;
       const res = r.value;
       setResult(res.success ? "✅ 保存成功" : `❌ ${res.message ?? "保存失败"}`);
-      if (res.success && apiKey.trim()) {
+      if (res.success) {
+        setBaseURL(res.baseURL);
         setApiKey("");
-        setHasKey(true);
+        setHasKey(res.apiKeySet);
+        router.refresh();
       }
-      if (res.success) router.refresh();
       setTimeout(() => setResult(null), 3000);
     });
   };

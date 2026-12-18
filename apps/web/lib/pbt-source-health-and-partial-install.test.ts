@@ -86,6 +86,32 @@ afterEach(() => {
   resetConnectorProbeRateLimitForTests();
 });
 
+it("requires a scoped update to demonstrate every retained channel and reports dropped scope without widening it", async () => {
+  const channels: ConnectorChannel[] = ["quark", "115", "uc"];
+  await withConnectorServer(channels, requested => ({ status: "ok", results: requested.map(validHit) }), async baseUrl => {
+    const repo = new InMemoryWorkflowRepository();
+    const test = { keyword: "样片", channels: ["quark", "115"] as ConnectorChannel[] };
+    const added = await addOrUpdateConnector(repo, owner, { baseUrl }, { scope: "tested", test });
+    if (!added.ok) throw Error(added.message);
+    const { id, rev } = added.item;
+    const before = await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY);
+    const one = { ...test, channels: ["115"] as ConnectorChannel[] };
+    expect((await addOrUpdateConnector(repo, owner, { baseUrl }, { test: one, replace: { id, rev } })).ok).toBe(false);
+    expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toBe(before);
+    expect((await recheckConnector(repo, owner, id, rev, one)).ok).toBe(true);
+    channels.shift();
+    const dropped = await reprobeConnector(repo, owner, id);
+    expect(dropped).toMatchObject({ ok: false, message: expect.stringContaining("通道") });
+    const items = await listConnectorsForUi(repo, owner);
+    expect(items).toMatchObject([{ id, rev, mediaScope: test.channels, lastProbe: { status: "degraded" } }]);
+    expect(sourceSetupForDrive("quark", items, false)).toBe("repair");
+    expect(sourceSetupForDrive("uc", items, false)).toBe("configure");
+    channels.unshift("quark");
+    expect((await reprobeConnector(repo, owner, id)).ok).toBe(true);
+    expect(sourceSetupForDrive("quark", await listConnectorsForUi(repo, owner), false)).toBe("ready");
+  });
+});
+
 it("preserves per-channel health facts across worker queries, narrower rechecks, unqueried drives, and out-of-order timestamps", async () => {
   const allChannels: ShareDriveChannel[] = ["quark", "uc", "tianyi", "115", "123", "guangya"];
   const outcomeArb = fc.constantFrom("found", "empty", "partial_hit", "partial_miss", "failed");
