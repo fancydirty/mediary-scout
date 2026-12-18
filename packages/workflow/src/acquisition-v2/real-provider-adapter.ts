@@ -1,5 +1,5 @@
 import type { ResourceSnapshot } from "../domain.js";
-import type { MetadataProvider, ResourceProvider } from "../ports.js";
+import type { MetadataProvider, ResourceProvider, WebResourceAccess, WebResourceQuery } from "../ports.js";
 import type { VerifiedMediaContext } from "../connector-protocol.js";
 import {
   describeRejectedFingerprintRisk,
@@ -50,6 +50,7 @@ export interface RealResourceProviderV2Options {
 }
 
 export class RealResourceProviderV2 implements ResourceProviderV2 {
+  readonly web?: WebResourceAccess;
   private readonly provider: ResourceProvider;
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
@@ -67,6 +68,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
 
   constructor(options: RealResourceProviderV2Options) {
     this.provider = options.provider;
+    if (options.provider.web) this.web = options.provider.web;
     this.registry = options.registry;
     this.workflowRunId = options.workflowRunId;
     this.mediaContext = options.mediaContext;
@@ -101,9 +103,9 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     return context;
   }
 
-  async search(keyword: string): Promise<ResourceSnapshotV2> {
+  async search(keyword: string, web?: WebResourceQuery): Promise<ResourceSnapshotV2> {
     const mediaContext = await this.getMediaContext();
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(mediaContext ? { mediaContext } : {}),
+    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(web ? { web } : {}), ...(mediaContext ? { mediaContext } : {}),
       ...(mediaContext && this.episode !== undefined ? { episode: this.episode } : {}) });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
@@ -169,15 +171,14 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     for (const candidate of kept) {
       this.registry.record(candidate, aliasOf.get(candidate.id));
     }
-    // Only tag candidates with their drive/channel when the snapshot mixes multiple
-    // distinct channels (unified multi-drive mode). Single-brand snapshots stay
-    // byte-identical to the legacy representation.
+    // A public page title may say nothing about the link type. Even one
+    // magnet needs a visible channel so the agent can pick the right tool.
     const resolvedBrands = kept.map((candidate) => {
       const rawUrl = candidate.providerPayload?.["url"];
       return (typeof rawUrl === "string" ? brandOfUrl(rawUrl) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
     });
     const distinctBrandCount = new Set(resolvedBrands.filter((b): b is NonNullable<typeof b> => b !== null)).size;
-    const includeDriveTags = distinctBrandCount > 1;
+    const includeDriveTags = distinctBrandCount > 1 || snapshot.provider === "exa";
 
     return {
       id: snapshotAlias,

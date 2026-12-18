@@ -92,6 +92,26 @@ function codes(seasonNumber: number, from: number, to: number): string[] {
   return result;
 }
 
+describe("on-demand discovery", () => {
+  it("distinguishes current coverage from scheduled follow-up on an airing show or replacement", () => {
+    const current = season();
+    const facts = { season: current, episodes: episodes({ season: current, obtained: codes(1, 1, 12) }) };
+    for (const onDemandOnly of [false, true]) {
+      const settings = { titleName: "Example", onDemandOnly };
+      const single = buildSeasonReport({ ...settings, ...facts });
+      const series = buildSeriesReport({ ...settings, seasons: [facts] });
+      const replace = buildReplacementReport({ ...settings, movie: false, results: [{ episode: "S01E02", outcome: "not_found" }] });
+      for (const report of [single, series]) {
+        expect(report.status).toBe("airing");
+        expect(report.lines.join(" ")).toContain(onDemandOnly ? "接入片源" : "自动追踪");
+      }
+      expect(replace.lines[0]?.includes("巡检时接着找")).toBe(!onDemandOnly);
+      const gap = buildSeriesReport({ ...settings, seasons: [facts], noCoverage: true });
+      expect(gap.lines[0]?.includes("将持续尝试")).toBe(!onDemandOnly);
+    }
+  });
+});
+
 describe("formatBytes", () => {
   it("renders MB under a gigabyte and GB at/above it (one decimal)", () => {
     expect(formatBytes(410 * MB)).toBe("410 MB");

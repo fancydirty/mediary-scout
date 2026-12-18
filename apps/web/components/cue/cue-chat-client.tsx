@@ -63,7 +63,7 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
-import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, summarizeCueToolResult } from "../../lib/cue/tool-step-blocks";
+import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, lookupLine, summarizeCueToolResult, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
 import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
@@ -1421,26 +1421,6 @@ function SegmentBoundaryDivider({ label }: { label: string }) {
       <span className="h-px max-w-[72px] flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
     </div>
   );
-}
-
-type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "obtained" | "playable"> & {
-  aired?: boolean; sourceSetup?: SourceSetup; message?: string; partial?: boolean;
-};
-function lookupLine(result: SourceReceipt) {
-  const status = {
-    found: `找到 ${result.count} 个候选${result.partial ? " · 查询不完整" : ""}`,
-    empty: "未找到匹配资源",
-    unconfigured: result.sourceSetup === "connect_drive" ? "需要连接网盘" : result.sourceSetup === "disabled" ? "片源已停用" : "未接入搜索源",
-    unavailable: "暂时查不到资源状态",
-    offline: "主设备离线",
-    inconclusive: "候选尚未核实完",
-    unknown_episode: "未核实到播出信息",
-  }[result.status];
-  return [
-    ...(result.aired === undefined ? [] : [result.aired ? "已播" : "未播"]),
-    result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
-    result.message || status,
-  ].join(" · ");
 }
 
 function CueReceipt({ title, line, activity, storageId }: {

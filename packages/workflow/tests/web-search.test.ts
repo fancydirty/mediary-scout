@@ -204,3 +204,36 @@ describe("webFetchPages — reading the source page", () => {
     expect(pages.map((p) => p.url)).toEqual(["https://live.example"]);
   });
 });
+
+describe("interactive anonymous title lookup", () => {
+  it("uses Exa MCP for references without forwarding an unrelated model key and reads the matching public page", async () => {
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      const { id, params } = JSON.parse(String(init?.body));
+      const text = params.name === "web_search_exa"
+        ? "Title: Open Movie\nURL: https://film.example/works\nPublished: N/A\nHighlights:\nAn open film"
+        : "# Open Movie\nURL: https://film.example/works\n\nProduced in 2008";
+      return jsonResponse({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
+    });
+    const options = { preferExa: true, fetch: transport, llmApiKey: "private-model-key", llmBaseURL: "https://model.example" };
+    const hits = await webSearch("Open Movie", options);
+    expect(hits).toEqual([{ title: "Open Movie", url: "https://film.example/works", snippet: "An open film" }]);
+    expect(await webFetchPages(hits.map(h => h.url), options))
+      .toEqual([{ title: "Open Movie", url: hits[0]!.url, content: "Produced in 2008" }]);
+    expect(transport.mock.calls.map(([url]) => url)).toEqual(Array(2).fill("https://mcp.exa.ai/mcp"));
+    expect(JSON.stringify(transport.mock.calls)).not.toContain("private-model-key");
+  });
+
+  it("keeps configured DeepSeek references and falls back on anonymous reference errors only", async () => {
+    const transport = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ results: [{ title: "Film", url: "https://film.example/title" }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(jsonResponse({ result: { content: [{ type: "text", text: "public reference" }] } }));
+    const options = { preferExa: true, fetch: transport };
+    expect(await webSearch("Film", { ...options, llmApiKey: "self", llmBaseURL: "https://api.deepseek.com" }))
+      .toMatchObject([{ title: "Film" }]);
+    expect(await webSearch("Film", options)).toMatchObject([{ snippet: "public reference" }]);
+    expect(transport.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.deepseek.com/v1/tools/search", "https://mcp.exa.ai/mcp", "https://search.parallel.ai/mcp",
+    ]);
+  });
+});

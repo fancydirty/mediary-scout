@@ -1,3 +1,28 @@
+import type { CueLookupResult } from "@media-track/workflow/sync";
+import type { SourceSetup } from "./source-setup";
+
+export type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "obtained" | "playable"> & {
+  aired?: boolean; sourceSetup?: SourceSetup; message?: string; partial?: boolean | undefined; webSearch?: boolean;
+};
+export function lookupLine(result: SourceReceipt) {
+  const status = {
+    found: result.webSearch
+      ? `联网找到 ${result.count} 个候选 · 仅核对了部分公开结果`
+      : `找到 ${result.count} 个候选${result.partial ? " · 查询不完整" : ""}`,
+    empty: "未找到匹配资源",
+    unconfigured: result.sourceSetup === "connect_drive" ? "需要连接网盘" : result.sourceSetup === "disabled" ? "片源已停用" : "未接入搜索源",
+    unavailable: "暂时查不到资源状态",
+    offline: "主设备离线",
+    inconclusive: "候选尚未核实完",
+    unknown_episode: "未核实到播出信息",
+  }[result.status];
+  return [
+    ...(result.aired === undefined ? [] : [result.aired ? "已播" : "未播"]),
+    result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
+    result.message || status,
+  ].join(" · ");
+}
+
 export const CUE_UNVERIFIED_MEDIA = "unverified_media";
 
 /** A step marker scopes SDK interaction state, but isn't visible chat content. */

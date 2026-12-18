@@ -6,13 +6,27 @@ import type {
   VerifiedFile,
 } from "./domain.js";
 
-import type { VerifiedMediaContext } from "./connector-protocol.js";
+import type { ConnectorChannel, VerifiedMediaContext } from "./connector-protocol.js";
+
+/** Lookup-local handles only. Neither page bodies nor page URLs are durable
+ * workflow fields or arguments accepted from an agent. */
+export interface WebResourceQuery {
+  channel?: ConnectorChannel | undefined;
+  pageIds?: number[] | undefined;
+}
+export interface WebResourceAccess {
+  only: boolean;
+  titles: readonly string[];
+  channels: readonly ConnectorChannel[];
+  pages(): Array<{ id: number; title: string }>;
+}
 
 export interface ResourceSearchInput {
   keyword: string;
   workflowRunId?: string;
   mediaContext?: VerifiedMediaContext;
   episode?: number;
+  web?: WebResourceQuery;
 }
 
 export interface MetadataProvider {
@@ -20,6 +34,7 @@ export interface MetadataProvider {
 }
 
 export interface ResourceProvider {
+  readonly web?: WebResourceAccess;
   /**
    * `workflowRunId`, when given, namespaces the returned snapshot/candidate ids
    * to that run. Content-hashing providers otherwise yield the SAME id

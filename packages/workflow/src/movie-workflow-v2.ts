@@ -248,6 +248,9 @@ function buildResult(input: {
   }).map((episode) => ({ ...episode, obtained: input.obtained }));
 
   const t = input.request.title;
+  const onDemandOnly = input.request.resourceProvider.web?.only === true;
+  const sourceFault = classifySearchSourceFault(input.auditEvents);
+  const status = sourceFault?.webSearchIncomplete ? "failed" : input.status;
   const selectionPreference = appliedSelectionPreference(input.auditEvents);
   const meta = {
     posterPath: t.posterPath ?? null,
@@ -260,9 +263,10 @@ function buildResult(input: {
     const report = buildReplacementReport({
       titleName: t.title,
       movie: true,
+      onDemandOnly,
       results: input.replacementResults ?? [],
       transferBlockReason: classifyTransferBlock(input.attempts)?.reason ?? null,
-      searchSourceFaultReason: classifySearchSourceFault(input.auditEvents)?.reason ?? null,
+      searchSourceFaultReason: sourceFault?.reason ?? null,
       meta,
     });
     const notification: NotificationEvent = {
@@ -276,7 +280,7 @@ function buildResult(input: {
       report,
     };
     return {
-      status: input.status,
+      status,
       title: t,
       season,
       episodes,
@@ -304,7 +308,8 @@ function buildResult(input: {
         ...baseReport,
         ...emptyRunOutcome(
           classifyTransferBlock(input.attempts)?.reason ?? null,
-          classifySearchSourceFault(input.auditEvents)?.reason ?? null,
+          sourceFault?.reason ?? null,
+          onDemandOnly,
         ),
       };
   const notification: NotificationEvent = {
@@ -321,7 +326,7 @@ function buildResult(input: {
   };
 
   return {
-    status: input.status,
+    status,
     title: input.request.title,
     season,
     episodes,

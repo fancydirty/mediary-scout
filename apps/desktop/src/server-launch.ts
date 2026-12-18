@@ -16,7 +16,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
   return {
     // Real-product adapter DEFAULTS (mirror the container's docker-compose env) so a
     // fresh desktop is ready for real integrations rather than fake data. Resource
-    // searches still require an explicit source. The launching shell can override these
+    // patrols require an installed source. The launching shell can override these
     // defaults via baseEnv (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake).
     // storage=115 is "live storage mode"; the actual brand (115/quark/guangya) is
     // resolved per-drive from the DB. agent=vercel-ai is required whenever storage=115

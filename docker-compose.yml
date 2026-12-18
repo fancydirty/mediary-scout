@@ -71,6 +71,7 @@ services:
       MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
       MEDIA_TRACK_SEARCH_PROVIDER: tmdb
       MEDIA_TRACK_WORKFLOW_ADAPTER: connector
+      MEDIA_TRACK_EXA_MCP: ${MEDIA_TRACK_EXA_MCP:-1}
       MEDIA_TRACK_STORAGE_ADAPTER: "115"
       # Live connector or 115 adapters require the vercel-ai agent (assertWorkflowAgentAdapterPolicy).
       # "real" is not a valid value — it fails the policy and the worker can never drain the

@@ -32,6 +32,7 @@ import {
   type TmdbEnrichmentTarget,
   type ConnectedStorage,
   episodeCode,
+  ExaResourceProvider,
   FakeResourceProvider,
   FakeStorageExecutor,
   FINISHED_RUN_RETENTION_MS,
@@ -144,6 +145,7 @@ import {
   type TrackedSeasonStatusView,
   type VerifiedFile,
   type WorkflowRepository,
+  type WorkflowRun,
 } from "@media-track/workflow";
 import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import {
@@ -166,7 +168,7 @@ import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurr
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
 import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
-import { credentialEpoch, driveStorageIdForBinding, objectValue, portableDriveKey } from "./sync/drive-policy";
+import { credentialEpoch, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -1279,11 +1281,24 @@ async function readTitleIntentNoteForRun(
   }
 }
 
+interface WorkerTarget { mediaType: MediaType; tmdbId: number; webTitles?: string[] }
+
+/** Patrol replacements and crashed movie patrols also reach the queue.
+ * Require affirmative evidence that the user ordered or retried this run. */
+export function isUserDiscoveryRun(run: Pick<WorkflowRun, "kind" | "auditEvents">): boolean {
+  if (run.kind === "staging_recovery" || run.kind === "type3_monitor") return false;
+  return run.auditEvents.some(event => event.type === "workflow_manual_retried" ||
+    (run.kind === "replace_request" && event.type === "replace_request_queued" && event.data?.origin === "user") ||
+    (run.kind === "movie_init" && event.type === "movie_init_queued") ||
+    (run.kind === "type1_package_init" && event.type === "series_init_queued") ||
+    (run.kind === "type2_init" && event.type === "tracking_request_queued"));
+}
+
 export function buildAccountContextResolver(
   resolveRunTarget?: (
     accountId: string,
     connectedStorageId?: string | null,
-  ) => { mediaType: MediaType; tmdbId: number } | undefined,
+  ) => WorkerTarget | undefined,
 ): ResolveAccountWorkerContext {
   return async (accountId: string, connectedStorageId?: string | null) => {
     // Per-account settings (account_settings → global → env) drive the agent
@@ -1301,10 +1316,8 @@ export function buildAccountContextResolver(
       qualityPreference,
       selectionPreference: globalSelectionPreference,
     } = await getAgentModel(scoped);
-    const titleNote = await readTitleIntentNoteForRun(
-      accountId,
-      resolveRunTarget?.(accountId, connectedStorageId),
-    );
+    const target = resolveRunTarget?.(accountId, connectedStorageId);
+    const titleNote = await readTitleIntentNoteForRun(accountId, target);
     const selectionPreference = composeSelectionPreferenceWithTitleNote(
       globalSelectionPreference,
       titleNote,
@@ -1335,7 +1348,7 @@ export function buildAccountContextResolver(
       drives.length > 0 ? drives.map((d) => d.provider) : [driveProvider];
     return {
       storage: await getWorkerStorageExecutor(accountId, connectedStorageId),
-      resourceProvider: await getWorkerResourceProvider(scoped, activeProviders, accountId),
+      resourceProvider: await getWorkerResourceProvider(scoped, activeProviders, accountId, undefined, { webTitles: target?.webTitles }),
       storageProvider: driveProvider,
       model,
       // The worker uses this ONLY to pick the free-preset failure copy for THIS
@@ -1531,7 +1544,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
   // The claimed account gets its own provider from the resolver. Avoid reading the
   // default account's registry and secrets on every idle queue scan.
   const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
-  let claimedTarget: { mediaType: MediaType; tmdbId: number } | undefined;
+  let claimedTarget: WorkerTarget | undefined;
   const claimingRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
     get(target, prop) {
       if (prop === "claimNextQueuedWorkflowRun") {
@@ -1556,7 +1569,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
                     { type: "sync_order_refused", message: "同步组当前不允许本机开始这项任务。" }] } });
                 return null;
               }
-              claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId };
+              const { title, originalTitle, aliases } = claimed.title;
+              claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId,
+                ...(isUserDiscoveryRun(claimed.workflowRun) ? { webTitles: [title, originalTitle, ...(aliases ?? [])].filter(Boolean) } : {}) };
               onClaim(claimed.accountId);
             }
             return claimed;
@@ -2266,6 +2281,13 @@ export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boo
   return resolveWorkflowSearchAdapter(env) === "fake";
 }
 
+/** Only explicit lookups/orders can use the public MCP. Never advertise it
+ * as an installed connector, an unattended patrol source or a standby probe. */
+export function canUseExaMcp(): boolean {
+  return process.env.MEDIA_TRACK_EXA_MCP !== "0" && process.env.MEDIA_TRACK_PLATFORM_KIND !== "mobile" &&
+    !isDemoMode() && !isFakeWorkflowAdapter();
+}
+
 export type DiscoveryEligibilityFailureCode =
   | "no_connector_configured"
   | "all_connectors_disabled"
@@ -2298,7 +2320,8 @@ export async function resolveDiscoveryEligibility(
   const providers = pinned !== undefined ? activeProviders.filter((provider) => provider === pinned) : activeProviders;
   if (options?.expectedStorageId) {
     const workspace = storages.find((drive) => drive.id === options.expectedStorageId);
-    if (!workspace || workspace.status === "frozen") return {
+    if (!workspace || workspace.status === "frozen" || (env.MEDIA_TRACK_STORAGE_ADAPTER === "115" &&
+      !hasUsableCredential(workspace.provider, workspace.payload))) return {
       eligible: false, code: "drive_unavailable", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。",
     };
   } else if (!pinned && hasUsableLegacyEnv115(accountId, storages, env)) {
@@ -3272,7 +3295,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     const observedFrozenDrives = new Set<string>();
     const patrolDefaultDrives = new Map<string, Promise<string | null>>();
     const patrolDiscovery = new Map<string, ReturnType<ReplacementAcquisitionGuard>>();
-    const replacementGuard = buildReplacementDiscoveryGuard(repository);
+    const replacementGuard = buildReplacementDiscoveryGuard(repository, "patrol");
     const checkPatrolAcquisition: ReplacementAcquisitionGuard = (work) => {
       const key = JSON.stringify([work.accountId, work.drive]);
       let eligibility = patrolDiscovery.get(key);
@@ -3719,7 +3742,7 @@ export async function getWorkerResourceProvider(
   provider: string | readonly string[] = "pan115",
   accountId = settings?.accountId ?? (settings ? undefined : DEFAULT_ACCOUNT_ID),
   repository?: WorkflowRepository,
-  options?: { readOnly?: boolean; signal?: AbortSignal | undefined },
+  options?: { readOnly?: boolean; signal?: AbortSignal | undefined; webTitles?: readonly string[] | undefined },
 ): Promise<ResourceProvider> {
   if (!isFakeWorkflowAdapter()) {
     settings ??= getAccountScopedSettings(accountId ?? DEFAULT_ACCOUNT_ID, repository);
@@ -3732,12 +3755,15 @@ export async function getWorkerResourceProvider(
     const prowlarr = allowedTypes.includes("magnet") ? await getProwlarrConfig(settings) : { baseURL: undefined, apiKey: undefined };
     const writer = !options?.readOnly && repo && accountId ? { repo, accountId } : undefined;
     const selected = mediaProvider(discoverySources(connectors, prowlarr), allowedTypes, options?.signal, writer);
-    if (!selected) return unconfiguredResourceProvider;
+    const withWeb = (configured?: ResourceProvider) => accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID &&
+      options?.webTitles?.length && canUseExaMcp()
+      ? new ExaResourceProvider({ channels: allowedTypes, titles: options.webTitles, signal: options.signal, configured })
+      : configured ?? unconfiguredResourceProvider;
     // A v1 magnet connector can use IMDb for some upstreams while still
     // accepting keyword-only searches. Match acquisition's verified identity.
-    if (!options?.readOnly || !connectors.length) return selected;
+    if (!selected || !options?.readOnly || !connectors.length) return withWeb(selected);
     const scoped = settings;
-    return { async search(input) {
+    return withWeb({ async search(input) {
       const context = input.mediaContext;
       if (context && !context.imdbId && connectors.some(binding => {
         if (missingSourceKey(binding)) return false;
@@ -3757,7 +3783,7 @@ export async function getWorkerResourceProvider(
         options.signal?.throwIfAborted();
       }
       return selected.search(input);
-    } };
+    } });
   }
   fakeResourceProvider ??= new FakeResourceProvider({
     keywordResults: {
@@ -4190,6 +4216,7 @@ export async function checkQueueDiscovery(
   accountId: string,
   workspace: Awaited<ReturnType<typeof resolveQueueStorage>>,
   pinnedStorageId?: string | null,
+  origin: "user" | "patrol" = "user",
 ): Promise<{ status: "unsupported"; message: string; code?: DiscoveryEligibilityFailureCode } | null> {
   if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
   if (workspace.frozen) return { status: "unsupported", code: "drive_unavailable", message: frozenDriveMessage(workspace.provider, "获取") };
@@ -4201,7 +4228,8 @@ export async function checkQueueDiscovery(
     expectedStorageId: workspace.id,
     ...(pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : {}),
   });
-  return eligibility.eligible ? null : { status: "unsupported", code: eligibility.code, message: eligibility.message };
+  if (eligibility.eligible || (origin === "user" && eligibility.code !== "drive_unavailable" && canUseExaMcp())) return null;
+  return { status: "unsupported", code: eligibility.code, message: eligibility.message };
 }
 
 type LocalReplaceResult = Awaited<ReturnType<typeof queueReplaceRequest<string>>>;
@@ -4354,10 +4382,10 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
   }
 }
 
-export function buildReplacementDiscoveryGuard(repo: WorkflowRepository): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {
+export function buildReplacementDiscoveryGuard(repo: WorkflowRepository, origin: "user" | "patrol" = "user"): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {
   return async (work) => {
     const workspace = await resolveQueueStorage(work.accountId, work.drive || null, repo);
-    const blocked = await checkQueueDiscovery(repo, work.accountId, workspace, work.drive);
+    const blocked = await checkQueueDiscovery(repo, work.accountId, workspace, work.drive, origin);
     return blocked ? { allowed: false, message: blocked.message, ...(blocked.code ? { code: blocked.code } : {}) } : { allowed: true };
   };
 }

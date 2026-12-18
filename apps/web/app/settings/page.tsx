@@ -83,6 +83,7 @@ import {
   resolveCurrentIsOwner,
 } from "../../lib/settings-attention-server";
 import {
+  canUseExaMcp,
   getAccountConnectedStorages,
   getAccountScopedSettings,
   getAssrtToken,
@@ -511,7 +512,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
       </div>
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
       <SourceSetup desktop={resolveIsDesktop()} local={!!control && isSourceSetupHost(new URL(control).hostname)}
-        missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
+        publicSearch={canUseExaMcp()} missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
         <ServiceBlock
           id="source-list"
           name="资源来源"

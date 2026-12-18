@@ -21,6 +21,8 @@ const REFUSED_EVENT = "no_coverage_refused_source_unhealthy";
 const UNHEALTHY_EVENT = "search_source_unhealthy";
 
 export interface SearchSourceFault {
+  /** A bounded interactive lookup failed, with no usable evidence or transfer. */
+  webSearchIncomplete?: true;
   /** 面向用户的一句话，直接进通知。 */
   reason: string;
   /** 哪些源出了问题，用于文案点名。 */
@@ -41,6 +43,13 @@ export function classifySearchSourceFault(
 ): SearchSourceFault | null {
   if (!auditEvents || auditEvents.length === 0) {
     return null;
+  }
+  const web = auditEvents.find(event => event.type === "web_search_incomplete");
+  if (web) {
+    return { webSearchIncomplete: true, reason: web.data?.errorCode === "EXA_RATE_LIMIT"
+      ? "Exa 的免密搜索暂时限流，本次未能核实片源。可以稍后重试。"
+      : "本次联网补查失败，暂时无法核实片源。可以稍后重试。",
+      sources: ["Exa"], status: String(web.data?.status ?? "unreachable") };
   }
   const relevant = auditEvents.filter(
     (event) => event.type === REFUSED_EVENT || event.type === UNHEALTHY_EVENT,

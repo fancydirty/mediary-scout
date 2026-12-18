@@ -8,7 +8,7 @@
  * Primary vendors:
  *  - **DeepSeek official Search** (`POST {baseURL}/v1/tools/search`) when the user
  *    configured DeepSeek's official API with their own key;
- *  - **Parallel anonymous Search MCP** (`https://search.parallel.ai/mcp`) otherwise.
+ *  - Cue can try Exa anonymously before the usual Parallel search.
  *
  * Fallback chain (when `fallback !== false` and primary fails or returns 0 hits):
  *  - `searxng` (when `MEDIA_TRACK_SEARXNG_URL` is set)
@@ -19,6 +19,8 @@
  * a title was acquired.
  */
 
+import { parseMcpResponseJson } from "./web-search-mcp.js";
+import { readExaPages, searchExa } from "./exa-mcp.js";
 import {
   MAX_WEB_SEARCH_RESPONSE_BYTES,
   WEB_SEARCH_USER_AGENT,
@@ -47,7 +49,7 @@ export interface WebSearchHit {
   snippet: string;
 }
 
-export type WebSearchVendor = "deepseek" | "parallel" | "searxng" | "wikipedia" | "bing_rss";
+export type WebSearchVendor = "deepseek" | "parallel" | "exa" | "searxng" | "wikipedia" | "bing_rss";
 export type WebSearchFailureKind = "timeout" | "network" | "http_transient" | "http" | "parse" | "config";
 
 export interface WebSearchAttempt {
@@ -63,7 +65,7 @@ export interface WebSearchOutcome {
   hits: WebSearchHit[];
   /** Vendor that produced `hits`; null when all failed or all returned 0 hits. */
   vendor: WebSearchVendor | null;
-  /** True when `hits` came from a fallback vendor (not deepseek/parallel). */
+  /** True when a fallback supplied the hits. */
   degraded: boolean;
   attempts: WebSearchAttempt[];
 }
@@ -81,6 +83,8 @@ export class WebSearchUnavailableError extends Error {
 }
 
 export interface WebSearchOptions {
+  /** Interactive Cue turns only. No change to the search box or patrol. */
+  preferExa?: boolean;
   /** The user's LLM endpoint + key (Settings → AI 模型). When the endpoint is
    *  DeepSeek's own API we use their search and their key. */
   llmBaseURL?: string;
@@ -184,10 +188,19 @@ export async function webSearchDetailed(
       : parallelSearch(trimmed, { ...options, fetch: fetchImpl, timeoutMs, limit });
 
   const attempts: WebSearchAttempt[] = [];
-  const first = await runAttempt(primaryVendor, () => runPrimaryOnce(primaryTimeout));
+  const useExa = options.preferExa && primaryVendor === "parallel";
+  if (useExa) {
+    const exa = await runAttempt("exa", () => searchExa(trimmed, { fetch: fetchImpl, limit, timeoutMs: Math.min(primaryTimeout, 12_000) }));
+    attempts.push(exa.attempt);
+    if (exa.hits.length || !useFallback || remainingBudget() <= 0) {
+      return { hits: exa.hits, vendor: exa.hits.length ? "exa" : null, degraded: false, attempts };
+    }
+  }
+  const firstTimeout = useExa ? Math.max(1, remainingBudget() - reserve) : primaryTimeout;
+  const first = await runAttempt(primaryVendor, () => runPrimaryOnce(firstTimeout));
   attempts.push(first.attempt);
   if (first.attempt.ok && first.hits.length > 0) {
-    return { hits: first.hits, vendor: primaryVendor, degraded: false, attempts };
+    return { hits: first.hits, vendor: primaryVendor, degraded: attempts[0]?.vendor === "exa", attempts };
   }
 
   // One fast retry for transient network / 429 / 502 / 503 / 504 failures when the
@@ -208,7 +221,7 @@ export async function webSearchDetailed(
       const second = await runAttempt(primaryVendor, () => runPrimaryOnce(retryTimeout));
       attempts.push(second.attempt);
       if (second.attempt.ok && second.hits.length > 0) {
-        return { hits: second.hits, vendor: primaryVendor, degraded: false, attempts };
+        return { hits: second.hits, vendor: primaryVendor, degraded: attempts[0]?.vendor === "exa", attempts };
       }
     }
   }
@@ -288,55 +301,6 @@ function parseParallelPayload(text: string): WebSearchHit[] {
   // Unstructured text is still usable evidence, just without links.
   const plain = text.trim();
   return plain ? [{ title: "web search", url: "", snippet: plain }] : [];
-}
-
-/**
- * Parse an MCP Streamable HTTP response which may arrive EITHER as plain JSON
- * (`application/json`) OR as Server-Sent Events (`text/event-stream` with `data:` lines).
- */
-async function parseMcpResponseJson(response: Response): Promise<unknown> {
-  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  const raw = await readBoundedWebResponseText(response, MAX_WEB_SEARCH_RESPONSE_BYTES);
-  if (!contentType.includes("text/event-stream")) {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      throw new WebSearchParseError("Invalid JSON from web search MCP");
-    }
-  }
-  const eventPayloads: string[] = [];
-  for (const block of raw.split(/\r?\n\r?\n/)) {
-    const blockDataLines: string[] = [];
-    for (const line of block.split(/\r?\n/)) {
-      if (line.startsWith("data:")) {
-        const piece = line.slice(5).replace(/^ /, "");
-        if (piece && piece.trim() !== "[DONE]") {
-          blockDataLines.push(piece);
-        }
-      }
-    }
-    if (blockDataLines.length > 0) {
-      eventPayloads.push(blockDataLines.join("\n"));
-    }
-  }
-  for (let i = eventPayloads.length - 1; i >= 0; i -= 1) {
-    try {
-      const parsed = JSON.parse(eventPayloads[i]!) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && ("result" in parsed || "error" in parsed)) {
-        return parsed;
-      }
-    } catch {
-      // continue scanning earlier event frames
-    }
-  }
-  for (let i = eventPayloads.length - 1; i >= 0; i -= 1) {
-    try {
-      return JSON.parse(eventPayloads[i]!);
-    } catch {
-      // continue
-    }
-  }
-  throw new WebSearchParseError("Empty or invalid SSE stream from web search MCP");
 }
 
 async function parallelSearch(
@@ -455,7 +419,7 @@ export function renderWebHits(hits: WebSearchHit[], maxChars = 6_000): string {
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
 
-// ── Page reading (unchanged per §3.4.2 #8) ─────────────────────────────────
+// ── Page reading ───────────────────────────────────────────────────────────
 
 export interface WebPage {
   url: string;
@@ -473,6 +437,17 @@ export async function webFetchPages(
   const vendor = resolveWebSearchVendor(options);
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (options.preferExa && vendor === "parallel") {
+    const start = Date.now();
+    try {
+      const hits = await readExaPages(clean, { fetch: fetchImpl, timeoutMs: Math.min(timeoutMs, 12_000) });
+      return hits.map(({ title, url, snippet }) => ({ title, url, content: snippet }));
+    } catch {
+      const remaining = timeoutMs - (Date.now() - start);
+      if (options.fallback === false || remaining <= 0) return [];
+      return parallelFetchPages(clean, { fetch: fetchImpl, timeoutMs: remaining });
+    }
+  }
   return vendor === "deepseek"
     ? deepSeekFetchPages(clean, { ...options, fetch: fetchImpl, timeoutMs })
     : parallelFetchPages(clean, { ...options, fetch: fetchImpl, timeoutMs });

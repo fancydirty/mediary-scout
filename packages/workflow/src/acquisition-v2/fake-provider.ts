@@ -11,6 +11,7 @@
  */
 
 import type { MergedSourceHealth } from "../resource-source-health.js";
+import type { WebResourceAccess, WebResourceQuery } from "../ports.js";
 
 export interface SimResourceCandidate {
   id: string;
@@ -51,7 +52,8 @@ export interface ResourceSnapshotV2 {
 /** The provider surface the sandbox depends on — the fake and the real connector
  *  adapter both satisfy it. */
 export interface ResourceProviderV2 {
-  search(keyword: string): Promise<ResourceSnapshotV2>;
+  readonly web?: WebResourceAccess;
+  search(keyword: string, web?: WebResourceQuery): Promise<ResourceSnapshotV2>;
 }
 
 export class FakeResourceProviderV2 implements ResourceProviderV2 {

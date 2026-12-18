@@ -85,10 +85,13 @@ export async function localDeviceProfile(repo: WorkflowRepository, accountId: st
   const supported = verify ? await reachableChannels(config.deviceId, connectors, prowlarr)
     : new Set(connectors.flatMap(({ item }) => installedCapabilities(item).media));
   if (!verify && prowlarr.baseURL && prowlarr.apiKey) supported.add("magnet");
+  // A primary accepts explicit orders on its signed-in drives even without
+  // installed sources. Standbys still need a reachable home source to take over.
+  const publicLookup = profile.role === "primary" && runtime.canUseExaMcp();
   return { ...profile, acquireTargets: drives.flatMap(drive => {
     if (drive.status !== "active" || !hasUsableCredential(drive.provider, drive.payload)) return [];
     const driveKey = portableDriveKey(drive.provider, drive.providerUid);
-    const channels = discoveryChannelsForStorageBrand(drive.provider).filter(channel => supported.has(channel)).sort();
+    const channels = discoveryChannelsForStorageBrand(drive.provider).filter(channel => publicLookup || supported.has(channel)).sort();
     return driveKey && channels.length ? [{ driveKey, channels }] : [];
   }).sort((a, b) => a.driveKey.localeCompare(b.driveKey)) };
 }

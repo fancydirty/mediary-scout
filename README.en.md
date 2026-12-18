@@ -56,7 +56,7 @@ Open `http://<host>:3000` and configure it in Settings. Later updates are one cl
 | Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
 | Phone / remote access | This machine only | OpenTunnel or [built-in Tailscale](docs/deploy.md#tailscale-私有组网) |
 
-**The 2.0 development branch ships without public search sources.** For automatic tracking, [ask a coding agent to research and set up a search service](docs/sources.md) (Chinese), or connect your own compatible service or HTTP JSON definition. You can organize and play your library without configuring a source.
+**On the 2.0 development branch, connect a drive and ask Cue to find a film or start an acquisition.** On-demand lookups can use [keyless Exa web search](docs/web-research.md) within its free rate limits. Scheduled tracking requires [your own search service](docs/sources.md). Organizing and playing your existing library requires neither.
 
 AI features can use your own OpenAI-compatible endpoint. With sync enabled, the cinema shares public model settings and keys in encrypted form. Private network endpoints stay local. When you use Kilo Code's free model pool, the relevant context goes to Kilo and its upstream providers.
 

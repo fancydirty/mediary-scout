@@ -76,15 +76,16 @@ describe("executeMuseAction single-key durable CAS lock", () => {
     state.repo = new InMemoryWorkflowRepository();
   });
 
-  it.each(["acquire_movie", "acquire_series", "replace_source"] as const)("blocks %s before recording intents or queueing", async (action) => {
+  it.each(["acquire_movie", "acquire_series", "replace_source"] as const)("blocks %s without any search route before recording intents or queueing", async (action) => {
     vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) vi.stubEnv(key, undefined);
     try {
       const repo = state.repo!;
       const accountId = "acct_discovery";
       const connectedStorageId = "cs_1";
       const scope = { accountId, connectedStorageId };
-      await repo.upsertConnectedStorage({ id: connectedStorageId, accountId, provider: "pan115", providerUid: "1", payload: {}, createdAt: "2026-01-01T00:00:00Z" });
+      await repo.upsertConnectedStorage({ id: connectedStorageId, accountId, provider: "pan115", providerUid: "1", payload: { cookie: "fake" }, createdAt: "2026-01-01T00:00:00Z" });
       if (action === "replace_source") {
         await reserveMovie({ ...scope, repository: repo, title: {
           id: `tmdb_movie_${SAMPLE_INPUT.tmdbId}`, tmdbId: SAMPLE_INPUT.tmdbId, type: "movie", title: "沙丘2", originalTitle: "Dune", year: 2024, aliases: [],

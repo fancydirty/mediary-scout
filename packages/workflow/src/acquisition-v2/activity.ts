@@ -58,6 +58,8 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
     }
     case "viewResourceSnapshot":
       return { activity: "正在浏览候选资源…", phase: "search" };
+    case "searchWebResources":
+      return { activity: Array.isArray(args.pageIds) ? "正在核实网页里的候选…" : "正在联网补查片源…", phase: "search" };
     case "searchResources": {
       const keyword = String(args.keyword ?? "").trim();
       return { activity: keyword ? `正在搜索资源:${keyword}` : "正在搜索资源…", phase: "search" };
@@ -159,6 +161,7 @@ export function interpretToolEnd(
       return outcome.ok
         ? { activity: "已转存，正在判断下一步…", phase: "transfer" }
         : { activity: "这份资源没转成功，正在判断下一步…", phase: "transfer" };
+    case "searchWebResources":
     case "searchResources":
       return outcome.ok
         ? { activity: "搜索完成，正在挑选候选…", phase: "pick" }

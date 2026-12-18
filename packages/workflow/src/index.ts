@@ -77,6 +77,7 @@ export * from "./pan115-storage-factory.js";
 export * from "./queries.js";
 export * from "./search-view.js";
 export * from "./web-search.js";
+export * from "./exa-resource-provider.js";
 export * from "./web-search-fallback.js";
 export * from "./library-cleanup.js";
 export * from "./natural-language-search.js";

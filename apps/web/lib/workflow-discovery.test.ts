@@ -64,6 +64,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
   let rt: typeof import("./workflow-runtime");
   let repo: WorkflowRepository;
   beforeEach(async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", undefined);
     for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY", "PAN115_COOKIE", "MEDIA_TRACK_115_WRITE_SCOPE_CIDS", "MEDIA_TRACK_115_TEST_ROOT_CID", "MEDIA_TRACK_POSTGRES_URL", "MEDIA_TRACK_DEMO_MODE", "MEDIA_TRACK_SEARCH_PROVIDER"]) vi.stubEnv(key, undefined);
     vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
     vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "connector");
@@ -94,7 +95,65 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["quark"] });
   });
 
+  it("admits explicit movie, whole-series and replacement orders with just a drive, without searching at admission", async () => {
+    const drive = await attachDrive(repo, "quark");
+    const work = await trackedMovie(repo, drive);
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "demo");
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network during admission"));
+    await expect(rt.queueCandidateTracking("tmdb_movie_1311031", drive, accountId)).resolves.toMatchObject({ status: "queued" });
+    await expect(rt.queueCandidateSeries("tmdb_tv_1396_s1", drive, accountId)).resolves.toMatchObject({ status: "queued" });
+    await expect(queueReplaceRequest({ repository: repo, work, origin: "user", checkAcquisition: rt.buildReplacementDiscoveryGuard(repo) }))
+      .resolves.toMatchObject({ status: "queued" });
+    expect(await repo.listActiveWorkflowRuns(accountId)).toHaveLength(3);
+    expect(await listConnectorsForUi(repo, accountId)).toEqual([]);
+    expect(await rt.resolveDiscoveryEligibility(repo, accountId)).toMatchObject({ eligible: false, code: "no_connector_configured" });
+    await repo.setConnectedStorageStatus(drive, "frozen", "expired", now);
+    await expect(rt.queueCandidateTracking("tmdb_movie_1311031", drive, accountId)).resolves.toMatchObject({ status: "unsupported", code: "drive_unavailable" });
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("never borrows public search for a patrol, even with a pending replacement and a valid model", async () => {
+    const drive = await attachDrive(repo, "pan115");
+    const work = await trackedMovie(repo, drive);
+    await trackedMovie(repo, drive, accountId, 2);
+    await repo.createUserMessage({ ...work, body: "下次再找", episodeTags: ["MOVIE"], now });
+    const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not search"));
+    expect(await rt.runScheduledType3({ force: true })).toEqual({ outcomes: [] });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
+    expect(await repo.listUserMessages(work)).toMatchObject([{ status: "pending" }]);
+  });
+
+  it("distinguishes a manual claim from a patrol movie, deferred replacement, or hidden recovery on the same queue", () => {
+    const run = (kind: Parameters<typeof rt.isUserDiscoveryRun>[0]["kind"], type: string, origin?: string) =>
+      rt.isUserDiscoveryRun({ kind, auditEvents: [{ type, message: "", data: { origin } }] });
+    expect(run("type2_init", "tracking_request_queued")).toBe(true);
+    expect(run("type1_package_init", "series_init_queued")).toBe(true);
+    expect(run("movie_init", "movie_init_queued")).toBe(true);
+    expect(run("movie_init", "movie_patrol_scheduled")).toBe(false);
+    expect(run("replace_request", "replace_request_queued", "user")).toBe(true);
+    expect(run("replace_request", "replace_request_queued", "patrol")).toBe(false);
+    expect(run("replace_request", "replace_request_queued")).toBe(false);
+    expect(run("replace_request", "workflow_manual_retried")).toBe(true);
+    expect(run("type3_monitor", "workflow_manual_retried")).toBe(false);
+    expect(run("staging_recovery", "workflow_manual_retried")).toBe(false);
+  });
+
+  it("does not relax a missing login, demo or disabled public search", async () => {
+    const drive = await attachDrive(repo, "quark");
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "1");
+    expect(rt.canUseExaMcp()).toBe(false);
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", "115");
+    await repo.upsertConnectedStorage({ id: drive, accountId, provider: "quark", providerUid: drive, payload: {}, createdAt: now });
+    expect(await rt.queueCandidateTracking("tmdb_movie_1311031", drive, accountId))
+      .toMatchObject({ status: "unsupported", code: "drive_unavailable" });
+    expect(await repo.listActiveWorkflowRuns(accountId)).toHaveLength(0);
+  });
+
   it("allows Prowlarr for 115 but not pinned Quark, and excludes frozen 115 from the union", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     const pan = await attachDrive(repo, "pan115");
     const quark = await attachDrive(repo, "quark");
     await repo.setAccountSetting(accountId, "prowlarr_base_url", "https://indexer.example");
@@ -175,6 +234,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
   });
 
   it("recognizes seasons tracked across drives before checking discovery for a new run", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     const primary = await attachDrive(repo, "pan115");
     const other = await attachDrive(repo, "quark");
     await rt.setAccountDriveOrder(accountId, [primary, other], repo);
@@ -210,7 +270,8 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     expect(search).toHaveBeenCalledWith(expect.objectContaining({ mediaContext: { tmdbId: 123, mediaType: "tv", season: 2, imdbId: "tt1234567" } }));
   });
 
-  it("refuses movie, season, series and replacement reservations and skips their scheduled or urgent runs", async () => {
+  it("with public search off, refuses reservations and skips scheduled or urgent runs without a source", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     const drive = await attachDrive(repo, "pan115");
     const work = await trackedMovie(repo, drive);
     await trackedMovie(repo, drive, accountId, 2); // ordinary patrol target, with no pending replacement
@@ -237,6 +298,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
   });
 
   it("can save a note without discovery and keeps an active replacement authoritative", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     const drive = await attachDrive(repo, "pan115");
     const work = await trackedMovie(repo, drive);
     const target = { tmdbId: 1, mediaType: "movie" as const, storageId: drive };
@@ -251,6 +313,7 @@ describe("discovery configuration at the queue and provider boundaries", () => {
   });
 
   it("returns an HTTP 409 with the owner account's connector error, not the default account's config", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
     const owner = "acct_owner";
     const ownerDrive = await attachDrive(repo, "quark", owner);
     await attachDrive(repo, "pan115");

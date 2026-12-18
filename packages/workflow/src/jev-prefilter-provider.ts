@@ -1,6 +1,6 @@
 // packages/workflow/src/jev-prefilter-provider.ts
 import type { ResourceCandidate, ResourceSnapshot, SnapshotPrefilter } from "./domain.js";
-import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
+import type { ResourceProvider, ResourceSearchInput, WebResourceAccess } from "./ports.js";
 import { JEV_MODEL, JEV_THRESHOLDS, classifyJevScore, isNsfwDrop, normalizedTargetNames, titleContainsAny, type JevJudge, type JevJudgeTarget } from "./jev-judge.js";
 
 export interface JevPrefilterProviderOptions {
@@ -51,6 +51,7 @@ export function isTitleless(title: string): boolean {
  *  - ids, index, order, sourceHealth, keyword and snapshot id are untouched.
  */
 export class JevPrefilterProvider implements ResourceProvider {
+  readonly web?: WebResourceAccess;
   private readonly inner: ResourceProvider;
   private readonly target: JevJudgeTarget;
   /** The target's names, normalised once per provider rather than per candidate. */
@@ -65,6 +66,7 @@ export class JevPrefilterProvider implements ResourceProvider {
 
   constructor(options: JevPrefilterProviderOptions) {
     this.inner = options.inner;
+    if (options.inner.web) this.web = options.inner.web;
     this.target = options.target;
     this.targetNames = normalizedTargetNames(options.target);
     this.judge = options.judge;

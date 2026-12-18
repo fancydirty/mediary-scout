@@ -22,7 +22,7 @@ export const STEP_50_REMINDER =
   "① 不要再发起任何新的搜索或转存(searchResources / transferCandidate / transferUntilLanded 都不要);" +
   "② 把已转存好的归位(TV/动漫用 moveToSeason 入季;电影用 flattenMovie 收进影片目录)、对确实落盘的 markObtained;" +
   "③ 打扫战场:TV/动漫用 discardStaging 清空 staging;电影没有独立 staging——由 flattenMovie(见②)负责就地清掉包装目录,不要用 discardStaging;④ finish。" +
-  "这次没来得及拿的集不要紧——只要没被 markObtained,下次每日巡检会自动发现并补齐。" +
+  "缺集如实留缺，接入适用片源后每日巡检会再找。" +
   "请稳妥收尾,绝不要为赶进度草率丢弃还能拿到的资源。";
 
 /** Default SOFT-warning threshold, used only as a fallback when the hard budget is
@@ -49,7 +49,7 @@ export const BUDGET_REMINDER =
   "① 不要再发起任何新的搜索或转存(searchResources / transferCandidate / transferUntilLanded 都不要);" +
   "② 对确实落盘的 markObtained、把已转存好的归位(TV/动漫用 moveToSeason 入季;电影用 flattenMovie 收进影片目录);" +
   "③ 打扫战场:TV/动漫用 discardStaging 清空 staging;电影已落影片目录、flattenMovie 已就地清理,不要再 discardStaging;④ finish。" +
-  "这次没来得及拿的集不要紧——只要没被 markObtained,下次每日巡检会自动补齐。" +
+  "缺集如实留缺，接入适用片源后每日巡检会再找。" +
   "请立刻稳妥收尾:调用一旦到硬上限会被强制中断,别把预算耗在还没收尾上。" +
   "系统会在硬上限之前的保留额处直接拒绝转存类调用(transferCandidate / transferUntilLanded),剩余额度只留给收尾——转存被拒不是让你换一个再试,是必须立刻收尾的信号。";
 

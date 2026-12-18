@@ -82,6 +82,7 @@ export interface BridgedV2Result {
 
 export function bridgeV2WorkflowToResult(input: {
   title: MediaTitle;
+  onDemandOnly?: boolean;
   mode: V2BridgeMode;
   seasons: V2BridgeSeasonIntent[];
   v2: RunAcquisitionV2WorkflowResult;
@@ -122,6 +123,7 @@ export function bridgeV2WorkflowToResult(input: {
 
   const notification = buildNotification({
     title,
+    onDemandOnly: input.onDemandOnly === true,
     mode: input.mode,
     seasons,
     status,
@@ -154,7 +156,7 @@ export function bridgeV2WorkflowToResult(input: {
     notification.report?.newlyObtained.length === 0;
 
   return {
-    status,
+    status: sourceFault?.webSearchIncomplete && notification.report?.status === "failed" ? "failed" : status,
     seasons,
     resourceSnapshots: v2.outcome.resourceSnapshots,
     decisions: v2.outcome.decisions,
@@ -267,6 +269,7 @@ function resolveStatus(input: { missingBefore: string[]; stillMissing: string[] 
 
 function buildNotification(input: {
   title: MediaTitle;
+  onDemandOnly: boolean;
   mode: V2BridgeMode;
   seasons: BridgedSeasonResult[];
   status: WorkflowStatus;
@@ -295,6 +298,7 @@ function buildNotification(input: {
   if (mode === "replace") {
     const report = buildReplacementReport({
       titleName: title.title,
+      onDemandOnly: input.onDemandOnly,
       movie: false,
       results: input.replacementResults ?? [],
       newlyObtained: input.newlyObtainedCodes,
@@ -317,6 +321,7 @@ function buildNotification(input: {
   if (mode === "series") {
     const report = buildSeriesReport({
       titleName: title.title,
+      onDemandOnly: input.onDemandOnly,
       seasons: seasons.map((entry) => ({ season: entry.season, episodes: entry.episodes })),
       noCoverage,
       transferBlockReason: input.transferBlockReason ?? null,
@@ -346,6 +351,7 @@ function buildNotification(input: {
   );
   const report: NotificationReport = buildSeasonReport({
     titleName: title.title,
+    onDemandOnly: input.onDemandOnly,
     season: entry.season,
     episodes: entry.episodes,
     newlyObtained,

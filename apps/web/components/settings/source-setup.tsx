@@ -33,8 +33,8 @@ function remember(ticket?: string) {
   try { if (ticket) sessionStorage.setItem(slot, ticket); else sessionStorage.removeItem(slot); } catch { /* optional reload recovery */ }
 }
 
-export function SourceSetup({ desktop, local, missing, repair, children, configured }: {
-  desktop: boolean; local: boolean; missing: string[]; repair: boolean; children: ReactNode; configured: boolean;
+export function SourceSetup({ desktop, local, missing, repair, children, configured, publicSearch }: {
+  desktop: boolean; local: boolean; missing: string[]; repair: boolean; children: ReactNode; configured: boolean; publicSearch?: boolean;
 }) {
   const router = useRouter();
   const [grant, setGrant] = useState<Grant>();
@@ -139,7 +139,7 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
   }
 
   const provider = missing.join("、");
-  const title = repair ? "检查片源" : "让 Cue 帮你找片";
+  const title = repair ? "检查片源" : publicSearch ? "为自动追更配置片源" : "让 Cue 帮你找片";
   const request = active?.status === "pending";
   return (
     <>
@@ -166,7 +166,8 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
             ) : (
               <>
                 <p className="m2-pref-note">
-                  {repair ? "可以用片名检测已有服务，或请编程助手排查故障、补齐缺少的片源。" :
+                  {repair ? "可以用片名检测已有服务，或请编程助手排查故障、补齐缺少的片源。" : publicSearch ?
+                    `现在就能让 Cue 联网找片、获取。要在${provider || "已连接的网盘"}定时追更，请接入搜索服务。` :
                     `为${provider || "已连接的网盘"}接入搜索服务后，找片和追更就可以直接交给 Cue。`}
                 </p>
                 {(desktop || local) ? (

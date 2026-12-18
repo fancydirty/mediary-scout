@@ -147,6 +147,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
 
   const bridged = bridgeV2WorkflowToResult({
     title: request.title,
+    onDemandOnly: request.resourceProvider.web?.only === true,
     mode: request.stagingRecovery ? "staging_recovery" : request.mode,
     seasons: request.seasons,
     v2,

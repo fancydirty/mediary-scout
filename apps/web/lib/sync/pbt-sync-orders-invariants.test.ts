@@ -358,6 +358,25 @@ describe("Mediary sync group across real SQLite replicas", () => {
     }), { numRuns: 2, examples: [[true], [false]] });
   });
 
+  it("dispatches an explicit viewer order to a host with just a drive and keeps the source registry empty", async () => {
+    vi.stubEnv("MEDIA_TRACK_EXA_MCP", undefined);
+    const { replica, fetch } = replicas();
+    const a = replica("主机"), viewer = replica("观影电脑");
+    await a.repo.upsertConnectedStorage({ id: "home", provider: "pan115", providerUid: "shared", accountId: a.accountId,
+      payload: { cookie: "local-fake" }, createdAt: new Date().toISOString() });
+    const uri = await enable(a);
+    await a.cycle();
+    expect(await viewer.pair(uri)).toMatchObject({ ok: true });
+    await viewer.cycle();
+    expect(await viewer.track()).toMatchObject({ status: "dispatched_to_peer" });
+    expect(await viewer.active()).toHaveLength(0);
+    await a.cycle();
+    expect(await a.active()).toHaveLength(1);
+    expect(await a.ticket()).toMatchObject({ state: "claimed", holderDeviceId: (await a.status()).deviceId });
+    expect(await a.repo.getAccountSetting(a.accountId, registryKey)).toBeNull();
+    expect(fetch.mock.calls.some(([url]) => String(url).includes("mcp.exa.ai"))).toBe(false);
+  });
+
   it("does not consume a ticket or patrol slot on a standby with a configured but unreachable source", async () => {
     const { replica } = replicas();
     const a = replica("主机"), b = replica("备机"), c = replica("观影电脑");

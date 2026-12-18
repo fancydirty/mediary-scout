@@ -7,6 +7,7 @@ import {
 } from "../planning-search-gate.js";
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
+import type { WebResourceQuery } from "../ports.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
@@ -84,6 +85,8 @@ function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
  */
 function sourceHealthWarning(health: MergedSourceHealth | undefined): string | undefined {
   if (!health || health.status === "healthy") return undefined;
+  if (health.errorCode === "EXA_RATE_LIMIT") return "Exa 本次已限流，不要反复重试。现有证据不足以断定没有资源。";
+  if (health.errorCode === "EXA_UNAVAILABLE") return "Exa 本次查询失败。可以换用已有片源，无法判断时如实说明。";
   if (health.errorCode === "NO_SEARCH_SOURCE") {
     return `${health.message ?? "未配置资源搜索服务。"} 本次未搜索，不能据此判定「没有资源」。`;
   }
@@ -743,17 +746,26 @@ export class TaskSandbox {
     return !this.replaceGuardedEpisodes().has(token) || this.reportedEpisodes.get(token) === "replaced";
   }
 
+  get webAccess() { return this.provider.web; }
+
+  async searchWebResources({ title, ...web }: WebResourceQuery & { title?: string | undefined }) {
+    const access = this.provider.web;
+    if (!access) throw new Error("Public search is not enabled for this task");
+    const result = await this.searchResources(title ?? this.titleTerms[0] ?? "", web);
+    return { ...result, webPages: access.pages() };
+  }
+
   /** Search one keyword. Repeats are deduped (no extra provider hit); distinct
    *  searches are capped by the budget. Every observed snapshot is recorded so a
    *  later transferCandidate can be bound to a snapshot seen in THIS task. */
-  async searchResources(keyword: string): Promise<SearchToolResult> {
+  async searchResources(keyword: string, web?: WebResourceQuery): Promise<SearchToolResult> {
     // C5 guardrail: search sources often wildcard-match share titles, which almost never carry
     // 画质/字幕 markers — so a quality/subtitle-laden keyword collapses recall to a
     // subset or to ZERO (实测 铁拳教育 84→+1080p=0, 奥本海默 185→+中字=0). Strip those
     // tokens so the bare title is what gets searched, and tell the
     // agent the words were dropped (raw recalls the most). Not a hard reject — it
     // does not second-guess the agent's title choice, only removes proven-dead noise.
-    const stripped = stripQualitySubtitleTokens(keyword);
+    const stripped = web || this.provider.web?.only ? { keyword: keyword.trim(), stripped: false } : stripQualitySubtitleTokens(keyword);
     const effectiveKeyword = stripped.keyword;
     // Nothing left to search ("1080p 中字" is all quality/subtitle words). Refused
     // before the budget and the provider, like the budget-exhausted case.
@@ -764,7 +776,11 @@ export class TaskSandbox {
       };
     }
 
-    const normalized = normalizeSearchKeyword(effectiveKeyword);
+    // The same title can have separate evidence from installed sources,
+    // public highlights, individual channels and page reads.
+    const term = normalizeSearchKeyword(effectiveKeyword);
+    const normalized = web && (!this.provider.web?.only || web.channel || web.pageIds)
+      ? JSON.stringify(["web", term, web.channel, web.pageIds]) : term;
     const notice = stripped.stripped ? STRIP_NOTICE : undefined;
 
     // 病2b: anime taboo-keyword validator (warnings only, before dedup).
@@ -855,12 +871,13 @@ export class TaskSandbox {
     // the note that flips the agent into last-resort subtitle-fallback mode.
     let snapshot: ResourceSnapshotV2;
     try {
-      snapshot = await this.provider.search(effectiveKeyword);
+      snapshot = web ? await this.provider.search(effectiveKeyword, web) : await this.provider.search(effectiveKeyword);
     } catch (error) {
       this.logSearch(effectiveKeyword, { outcome: "error", note: error instanceof Error ? error.message : String(error) });
       throw error;
     }
-    this.logSearch(effectiveKeyword, { outcome: "ok", snapshot });
+    this.logSearch(web ? "Exa " + (web.pageIds ? "读页 " + web.pageIds.join(",") : (web.channel ?? "") + " " + effectiveKeyword)
+      : effectiveKeyword, { outcome: "ok", snapshot });
     this.snapshotByKeyword.set(normalized, snapshot);
     // 钉词只在成功缓存快照之后:provider 抛错不留痕(不进 seenKeywords、不占预算),
     // agent 重试同词自然走真搜——重试真实失败是合理行为,而不是被 duplicate 裸
@@ -1726,6 +1743,8 @@ export class TaskSandbox {
       );
     }
     const snapshots = [...this.snapshotByKeyword.values()];
+    const publicFailure = this.incompleteWebSearch();
+    if (publicFailure) throw new Error("SANDBOX_SOURCE_UNHEALTHY: " + publicFailure.message);
     const unusable = snapshots.filter(s => !isSnapshotHealthTrusted(s));
     if (snapshots.length > 0 && unusable.length === snapshots.length) {
       const unhealthySources = [
@@ -2387,8 +2406,21 @@ export class TaskSandbox {
     }
   }
 
+  /** A successful list of pages cannot make a failed read of those pages
+   * a verified miss. Look at the current evidence, even if the model simply
+   * ends its turn. A successful retry replaces the failed cache entry. */
+  private incompleteWebSearch(): AuditEvent | undefined {
+    if (!this.provider.web || this.transferAttempted || this.obtainedCodes.size) return;
+    const snapshots = [...this.snapshotByKeyword.values()];
+    if (snapshots.some(s => s.candidates.length)) return;
+    const failure = snapshots.find(s => s.sourceHealth?.errorCode?.startsWith("EXA_"))?.sourceHealth;
+    if (!failure) return;
+    return { type: "web_search_incomplete", message: sourceHealthWarning(failure)!, data: { ...failure } };
+  }
+
   auditTrail(): AuditEvent[] {
-    return [...this.auditEvents];
+    const failure = this.incompleteWebSearch();
+    return failure ? [...this.auditEvents, failure] : [...this.auditEvents];
   }
 
   /** Append an external harness audit event (e.g. multi-drive staging cleanup). */
@@ -2420,7 +2452,8 @@ export class TaskSandbox {
     } catch (error) {
       searchError = error;
     }
-    if (snapshot === undefined || (snapshot.sourceHealth?.status !== "skipped" && snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" && !isSnapshotEvidenceUsable(snapshot))) {
+    if (snapshot === undefined || (snapshot.sourceHealth?.status !== "skipped" && snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" &&
+      snapshot.sourceHealth?.errorCode !== "EXA_RATE_LIMIT" && !isSnapshotEvidenceUsable(snapshot))) {
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
         const retried = await this.provider.search(keyword);
@@ -2466,7 +2499,7 @@ export class TaskSandbox {
    *  Free, repeatable, does NOT consume search budget. Each row is id + title,
    *  plus · 发布 YYYY-MM-DD when postedAt is known, then · 近 30 天转过… when
    *  linkHistory is set (truncated at 120 if excessive). */
-  viewResourceSnapshot(input?: { offset?: number; limit?: number }): { snapshotId?: string; document: string; candidateCount: number; totalCount: number; shownRange: { from: number; to: number } | null; hasMore: boolean; nextOffset?: number } {
+  viewResourceSnapshot(input?: { offset?: number; limit?: number }): { snapshotId?: string; document: string; candidateCount: number; totalCount: number; shownRange: { from: number; to: number } | null; hasMore: boolean; nextOffset?: number; webPages?: Array<{ id: number; title: string }> } {
     if (!this.rawSnapshot) {
       return {
         document: "No raw snapshot available. Call primeRawSnapshot first.",
@@ -2497,8 +2530,7 @@ export class TaskSandbox {
     const warning = sourceHealthWarning(this.rawSnapshot.sourceHealth);
     if (warning) document += `⚠ ${warning}\n\n`;
 
-    // Only append `· <品牌>` when the snapshot mixes multiple distinct channels/brands.
-    // Single-brand snapshots stay byte-identical to the legacy representation.
+    // Public result titles often lack a channel, including on single-drive runs.
     const resolveDriveLabel = (c: (typeof candidates)[number]): string | undefined => {
       if (c.driveLabel) return c.driveLabel;
       if (c.drive) return candidateDriveLabel(c.drive) ?? c.drive;
@@ -2507,7 +2539,7 @@ export class TaskSandbox {
     const distinctDrives = new Set(
       candidates.map(resolveDriveLabel).filter((d): d is string => Boolean(d)),
     );
-    const showDriveLabel = distinctDrives.size > 1;
+    const showDriveLabel = distinctDrives.size > 1 || this.provider.web?.only;
 
     for (const candidate of truncated) {
       const labelText = showDriveLabel ? resolveDriveLabel(candidate) : undefined;
@@ -2527,7 +2559,9 @@ export class TaskSandbox {
     if (view.legend) document += `\n${view.legend}\n`;
     if (view.allDroppedWarning) document += `\n${view.allDroppedWarning}\n`;
 
-    const result = { snapshotId, document, candidateCount: total, totalCount: total, shownRange: paginated && truncated.length > 0 ? { from: offset + 1, to: offset + truncated.length } : null, hasMore: paginated ? offset + truncated.length < total : remaining > 0 };
+    const result = { snapshotId, document, candidateCount: total, totalCount: total,
+      ...(this.provider.web?.only ? { webPages: this.provider.web.pages() } : {}),
+      shownRange: paginated && truncated.length > 0 ? { from: offset + 1, to: offset + truncated.length } : null, hasMore: paginated ? offset + truncated.length < total : remaining > 0 };
     return paginated && result.hasMore ? { ...result, nextOffset: offset + truncated.length } : result;
   }
 
