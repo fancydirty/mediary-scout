@@ -355,6 +355,10 @@ async function main([operation, ...args]) {
   const install = operation === "install";
   if (install) {
     requireInput(isSourceKind(input.kind));
+    if (input.scope !== undefined) {
+      requireInput(input.scope === "tested" && input.replace === undefined &&
+        Array.isArray(input.test?.channels) && input.test.channels.length > 0);
+    }
     if (input.replace !== undefined) {
       requireInput(isObject(input.replace) && isUuid(input.replace.id) && count(input.replace.rev) && input.replace.rev > 0);
     }
@@ -389,6 +393,10 @@ async function main([operation, ...args]) {
     return { saved: true, source };
   }
   requireValue(source.kind === input.kind);
+  if (input.scope === "tested" && (source.media.length !== new Set(input.test.channels).size ||
+      input.test.channels.some(channel => !source.media.includes(channel)))) {
+    return { saved: true, source, verified: false, error: "scope_mismatch" };
+  }
   return { saved: true, source, ...inspected(response.check, source.id, input.test?.channels, source) };
 }
 

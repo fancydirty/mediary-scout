@@ -109,6 +109,8 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 通用协议 `kind` 支持 `connector`（标准连接器）和 `http-json`（来源定义，需另提供 `definition` 对象）。可选的 `accessKey` 只用于上游，必须通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
 
+首次安装可选顶层 `"scope":"tested"`，只让新来源参与 `test.channels` 列出的媒体通道。要求逐项实查命中。安装回执和清单的 `capabilities.media` 反映这台主机实际启用的范围，原始声明仍用于校验变更。默认按服务完整声明接入。更新、复查和启停不传 `scope`，保留原先的范围。
+
 - 更新时传 `replace: {id, rev}`，取清单中的安装 ID 与 `revision`。只更新同地址、同类型的来源。服务声明可读但查询失败、目标未全部命中、旧版本冲突时不覆盖原配置。
 - 修复后发送 `{"operation":"recheck","id":"安装 ID","rev":1,"test":{"keyword":"示例作品","channels":["quark"]}}`。主机复查原安装并记录诊断，保留版本、地址和凭据。请求不能指定健康结论。只读的 `/api/agent/discovery` 仍只返回本次实测结果。
 - 原始链接、账号、字幕正文与密钥均不随结果返回。首装实测命中指定通道但只有部分结果时，主机可保留安装。更新时只有单纯分页或截断且覆盖原先已验证通道的部分结果可以替换旧配置。核对 `check.media.status`、`matched` 与 `diagnostics`，如实报告查询不完整。
@@ -120,4 +122,4 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 > 本节仅在用户已明确指定、主机已有对应安装，或已完成独立调研并选定对应服务后按需查阅，不作为片源推荐。完整说明见 [sources.md#已支持的内置协议兼容](sources.md#已支持的内置协议兼容)。
 
 - **PanSou**：`POST /api/agent/sources` 还接受 `kind: "pansou"`。除顶层 `accessKey` 外，也可互斥传 `panSouAccount: {"username":"…","password":"…"}`。首次添加时已命中目标但结果不完整可以保留，核对 `check.media.status`、`matched` 与 `diagnostics`（`pluginCount`、`channelCount`、`tgReachable`）。
-- **Prowlarr**：清单中使用固定 ID `prowlarr`，`verify` 直接查询磁力候选，不走 `POST /api/agent/sources`。具备管理授权且可恢复原配置时通过 `PUT /api/agent/config` 的 `prowlarr` 字段配置；仅配对或只读权限时须在主机设置页管理。
+- **Prowlarr** 在清单中使用固定 ID `prowlarr`，`verify` 直接查询磁力候选，不走 `POST /api/agent/sources`。主机用 `indexerIds=-2` 限定种子索引器，读取 `indexerstatus`，发现临时停用时再核对 `indexer`。这些只读接口都应允许访问。状态无法核实或仍有启用的种子索引器处于退避期时，保留已取得的候选并报告查询不完整。具备管理授权且可恢复原配置时通过 `PUT /api/agent/config` 的 `prowlarr` 字段配置。仅配对或只读权限时须在主机设置页管理。

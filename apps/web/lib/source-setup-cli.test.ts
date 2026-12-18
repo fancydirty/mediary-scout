@@ -395,6 +395,21 @@ it("clears expired grants, never reuses one ticket for another and rejects an un
   expect(calls[3]!.auth).toEqual(calls[1]!.auth);
 }, 30_000);
 
+it("requires a scoped install receipt to match the requested channels exactly", async () => {
+  const scoped = { ...install, scope: "tested" };
+  reply = { ok: true, source, check };
+  expect(await cli(["install"], scoped)).toMatchObject({
+    code: 1, data: { saved: true, verified: false, error: "scope_mismatch" },
+  });
+  reply = { ok: true, source: { ...source, capabilities: { ...capabilities, media: ["quark"] } }, check };
+  expect(await cli(["install"], scoped)).toMatchObject({ code: 0, data: { saved: true, verified: true } });
+  const n = calls.length;
+  for (const patch of [{ replace: { id, rev: 1 } }, { scope: "typo" }, { test: { keyword: "样片" } }]) {
+    expect((await cli(["install"], { ...scoped, ...patch })).code).toBe(1);
+  }
+  expect(calls).toHaveLength(n);
+});
+
 it("rejects partial, empty, wrong-channel, wrong-revision, stale, disabled and unverified installs", async () => {
   reply = { ok: true, source, check };
   const result = await cli(["install"], install);

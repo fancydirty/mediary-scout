@@ -141,6 +141,9 @@ it("runs the published loopback checks against real requests and rejects mislead
     }] });
     if (req.url !== "/studio/search") return res.writeHead(404).end();
     if (input.keyword === "测试命中") return reply({ status: "ok", results: [share, { ...share, url: share.url + "2" }] });
+    if (input.keyword === "测试翻页") return reply({ status: "ok", results: [share,
+      { ...share, title: mode === "duplicate-page" ? share.title : "第二页样片", url: share.url + "3" }] });
+    if (input.keyword === "测试翻页中断") return reply({ status: mode === "false-complete" ? "ok" : "degraded", reason: "timeout", results: [share] });
     if (input.keyword === "部分") return reply({ status: "degraded", reason: "truncated", results: [share] });
     if (mode === "empty") return reply({ status: "ok", results: [] });
     if (mode === "wrong-channel") return reply({ status: "ok", results: [magnet] });
@@ -178,6 +181,13 @@ it("runs the published loopback checks against real requests and rejects mislead
     expect(success.stdout.trim().split("\n")).toHaveLength(all.length);
     expect(success.stdout + success.stderr).not.toContain(key);
     expect(fetches).toBe(2);
+    const pages = [
+      { request: { keyword: "测试翻页", channels: ["115"] }, expect: { status: "ok", counts: { "115": 2 }, includesTitle: "第二页样片" } },
+      { request: { keyword: "测试翻页中断", channels: ["115"] }, expect: { status: "degraded", reason: "timeout", counts: { "115": 1 } } },
+    ];
+    await check([...all, ...pages]);
+    for (mode of ["duplicate-page", "false-complete"]) await expect(check([...all, ...pages])).rejects.toMatchObject({ code: 1 });
+    mode = "normal";
     for (const kind of ["empty", "wrong-channel", "html", "redirect", "keyword-as-label"]) {
       mode = kind;
       await expect(check(all)).rejects.toMatchObject({ code: 1, stderr: expect.not.stringContaining(key) });

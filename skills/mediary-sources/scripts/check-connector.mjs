@@ -59,6 +59,10 @@ function mediaHits(input, expect, results, media) {
     actual[key] = (actual[key] ?? 0) + 1;
   }
   const observed = counts(actual);
+  if (expect.includesTitle !== undefined) {
+    check(typeof expect.includesTitle === "string" && expect.includesTitle.trim() &&
+      results.some(hit => hit.title === expect.includesTitle), "未读到指定样例标题，请检查翻页和字段映射");
+  }
   check(observed.every((n, j) => n === expected[j]), channels.flatMap((c, j) =>
     observed[j] === expected[j] ? [] : [c + " 预期 " + expected[j] + "，实际 " + observed[j]]).join("，"));
   return Object.keys(actual);

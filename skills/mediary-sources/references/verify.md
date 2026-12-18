@@ -80,9 +80,13 @@ printf '%s' '{"keyword":"合成短片","mediaContext":{"mediaType":"tv","tmdbId"
 
 以下是声明单一媒体通道的例子。把请求和预期换成自己的用例，保存为 `cases.json`。有必需的编号、季或集时一起提供。
 
+支持分页时，模拟至少两个分组，各自有独立游标。让某组第一页没有目标，第二页才出现合成标题「第二页样片」。`includesTitle` 检查该样例真的进入结果，重复第一页凑够条数也会失败。再让后一页超时，核对保留的条目和不完整状态。没有分页的服务可以省掉这两例。最后用真实服务的同一查询对照各组，确认尾页的候选可通过巡影查到。
+
 ```json
 [
   {"request":{"keyword":"测试命中","channels":["115"]},"expect":{"status":"ok","counts":{"115":2}}},
+  {"request":{"keyword":"测试翻页","channels":["115"]},"expect":{"status":"ok","counts":{"115":2},"includesTitle":"第二页样片"}},
+  {"request":{"keyword":"测试翻页中断","channels":["115"]},"expect":{"status":"degraded","reason":"timeout","counts":{"115":1}}},
   {"request":{"keyword":"测试空结果","channels":["115"]},"expect":{"status":"ok","counts":{}}},
   {"request":{"keyword":"测试上游异常","channels":["115"]},"expect":{"status":"fault","reason":"upstream","counts":{}}}
 ]
