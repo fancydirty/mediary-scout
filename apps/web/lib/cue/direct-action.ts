@@ -100,7 +100,7 @@ export function directCueActions(
         if (!proof || stale(proof)) {
           const checked = await checkCueMovieResources({
             ...checkOptions, model: turn.model(),
-            target: { tmdbId: media.tmdbId, mediaType: "movie", title: media.title, year: media.year },
+            target: { tmdbId: media.tmdbId, mediaType: "movie", title: media.title, originalTitle: media.originalTitle, year: media.year },
           });
           if (!("checkedAt" in checked)) {
             return { ...refused(checked.message, checked.status), ...await lookupSetup(repo, accountId, checked, scope.connectedStorageId) };

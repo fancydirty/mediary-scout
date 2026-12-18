@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
 import {
-  addOrUpdateConnector, panSouAccountSchema, recheckConnector, saveJsonSource, setConnectorEnabled, sourceFailureCode, type ItemResult,
+  addOrUpdateConnector, installedCapabilities, panSouAccountSchema, recheckConnector, saveJsonSource, setConnectorEnabled, sourceFailureCode, type ItemResult,
 } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { canManageCinema } from "../sync/access";
@@ -18,6 +18,7 @@ const installation = {
   baseUrl: z.string().trim().min(1).max(2048),
   accessKey: z.string().max(2048).optional(),
   replace: revision.optional(),
+  scope: z.literal("tested").optional(),
   test: z.strictObject({
     keyword: z.string().trim().min(1).max(256).refine(s => !/[\p{Cc}\uD800-\uDFFF]/u.test(s)),
     channels: z.array(ConnectorChannelSchema).min(1).max(7).optional(),
@@ -47,7 +48,7 @@ function resultOf(result: ItemResult) {
   // Do not serialize the binding, definition, server address or actual results.
   return reply({ ok: true, source: {
     id: item.id, revision: item.rev, kind: item.driver ?? (item.definition ? "http-json" : "connector"),
-    enabled: item.enabled, capabilities: item.manifest.capabilities,
+    enabled: item.enabled, capabilities: installedCapabilities(item),
   }, ...(check ? { check } : {}) });
 }
 
@@ -85,7 +86,8 @@ export async function POST(request: NextRequest) {
     if ([body.accessKey?.trim(), accountLogin?.username, accountLogin?.password].some(v => v && keys.has(v))) {
       return reply({ error: "invalid_credential" }, 400);
     }
-    const opts = { recheck, signal: request.signal, test: body.test, ...(body.replace ? { replace: body.replace } : {}) };
+    const opts = { recheck, signal: request.signal, test: body.test, ...(body.replace ? { replace: body.replace } : {}),
+      ...(body.scope ? { scope: body.scope } : {}) };
     if (body.kind === "http-json") return resultOf(await saveJsonSource(repo, account, {
       baseUrl: body.baseUrl, definition: JSON.stringify(body.definition), test: body.test,
       ...(body.accessKey !== undefined ? { accessKey: body.accessKey } : {}),

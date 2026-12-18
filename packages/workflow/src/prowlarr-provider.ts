@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { createDiscoveryCredentialGuard, type DiscoveryCredentialGuard } from "./discovery-credentials.js";
-import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
+import {
+  DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, fetchResolvedDiscoveryJson,
+  normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions, type FetchDiscoveryJsonOptions,
+} from "./discovery-endpoint.js";
 import {
   compareTitleRank, discoveryObservation, makeTitleRank, mergeOrigins, mergeSeeders, mergeSizeBytes, sortOrigins,
   type DiscoveryOrigin, type TitleRank,
@@ -39,6 +42,16 @@ class ProwlarrSearchError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+// Prowlarr's interactive search treats -2 as all torrent indexers. Without a
+// selection even an instance with no available indexers returns HTTP 200 [].
+const torrentIndexers = "-2";
+
+function readReleases(response: unknown): unknown[] {
+  if (!Array.isArray(response) || !response.every(row => isRecord(row) && stringValue(row.protocol).trim())) {
+    throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr returned malformed release records");
+  }
+  return response;
+}
 
 export class ProwlarrResourceProvider implements ResourceProvider {
   private readonly baseURL: string;
@@ -57,19 +70,17 @@ export class ProwlarrResourceProvider implements ResourceProvider {
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     let releases: unknown[] = [];
+    let incomplete = false;
     let sourceHealth: MergedSourceHealth = { status: "healthy", unhealthySources: [] };
     try {
-      const response = this.fetchJson
-        ? await this.fetchJson(`${this.baseURL}/api/v1/search?query=${encodeURIComponent(input.keyword)}&type=search`, {
-            method: "GET",
-            headers: { "X-Api-Key": this.apiKey, Accept: "application/json" },
-          })
-        : await this.fetchPinned(input.keyword);
-      if (!Array.isArray(response)) throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr search did not return an array");
-      if (!response.every((release) => isRecord(release) && stringValue(release["protocol"]).trim().length > 0)) {
-        throw new ProwlarrSearchError("PROWLARR_BAD_RESPONSE", "Prowlarr returned malformed release records");
+      if (this.fetchJson) {
+        const query = `query=${encodeURIComponent(input.keyword)}&type=search&indexerIds=${torrentIndexers}`;
+        releases = readReleases(await this.fetchJson(`${this.baseURL}/api/v1/search?${query}`, {
+          method: "GET", headers: { "X-Api-Key": this.apiKey, Accept: "application/json" },
+        }));
+      } else {
+        ({ releases, incomplete } = await this.fetchPinned(input.keyword));
       }
-      releases = response;
     } catch (error) {
       const failure = error instanceof ProwlarrSearchError ? error : error instanceof DiscoveryEndpointError
         ? new ProwlarrSearchError(error.reason === "auth_failed" ? "PROWLARR_AUTH_FAILED"
@@ -98,10 +109,10 @@ export class ProwlarrResourceProvider implements ResourceProvider {
         };
       } else if (releases.length && !facts.length) {
         sourceHealth = { status: "skipped", reason: "no_magnet", unhealthySources: ["Prowlarr"], errorCode: "PROWLARR_NO_MAGNET" };
-      } else if (unsupported || truncated || tainted) {
+      } else if (unsupported || truncated || tainted || incomplete) {
         sourceHealth = {
           status: "degraded",
-          reason: truncated ? "truncated" : tainted ? "protocol" : "invalid_hits",
+          reason: truncated ? "truncated" : tainted ? "protocol" : unsupported ? "invalid_hits" : "upstream",
           unhealthySources: ["Prowlarr"],
         };
       }
@@ -129,19 +140,54 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     return { id: snapshotId, provider: "prowlarr", keyword: input.keyword, candidates, createdAt: this.now(), sourceHealth, searches };
   }
 
-  private fetchPinned(keyword: string): Promise<unknown> {
+  private async fetchPinned(keyword: string) {
     const baseURL = normalizeDiscoveryBaseUrl(this.baseURL);
     const { lookupImpl, fetchImpl, signal } = this.options;
-    return fetchDiscoveryJson(`${baseURL}/api/v1/search`, {
-      ...(signal ? { signal } : {}),
+    const deadline = AbortSignal.timeout(this.requestTimeoutMs);
+    const options = {
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       ...(lookupImpl ? { lookupImpl } : {}),
       ...(fetchImpl ? { fetchImpl } : {}),
       maxBytes: DISCOVERY_LIMITS.mediaSearch.maxBytes,
       timeoutMs: this.requestTimeoutMs,
       expectedOrigin: new URL(baseURL).origin,
       authHeader: { name: "X-Api-Key", value: this.apiKey },
-      searchParams: new URLSearchParams({ query: keyword, type: "search" }),
+    };
+    const { json: response, networkClass } = await fetchResolvedDiscoveryJson(`${baseURL}/api/v1/search`, {
+      ...options, searchParams: new URLSearchParams({ query: keyword, type: "search", indexerIds: torrentIndexers }),
     });
+    const releases = readReleases(response);
+    const incomplete = await hasUnavailableIndexers(baseURL, {
+      ...options, expectedNetworkClass: networkClass, timeoutMs: Math.min(this.requestTimeoutMs, 1500),
+    });
+    return { releases, incomplete };
+  }
+}
+
+// A successful aggregate omits temporarily blocked indexers. Only consult
+// configuration if there is an active block, never expose names or fields.
+async function hasUnavailableIndexers(baseURL: string, options: FetchDiscoveryJsonOptions): Promise<boolean> {
+  try {
+    const statuses = await fetchDiscoveryJson(`${baseURL}/api/v1/indexerstatus`, options);
+    if (!Array.isArray(statuses)) return true;
+    const blocked = new Set<number>();
+    for (const status of statuses) {
+      if (!isRecord(status) || typeof status.indexerId !== "number") return true;
+      if (status.disabledTill == null) continue;
+      const until = Date.parse(stringValue(status.disabledTill));
+      if (!Number.isFinite(until)) return true;
+      if (until > Date.now()) blocked.add(status.indexerId);
+    }
+    if (!blocked.size) return false;
+    const indexers = await fetchDiscoveryJson(`${baseURL}/api/v1/indexer`, options);
+    if (!Array.isArray(indexers)) return true;
+    return indexers.some(item => {
+      if (!isRecord(item) || typeof item.id !== "number") return true;
+      if (!blocked.has(item.id) || item.enable === false || item.protocol === "usenet") return false;
+      return true;
+    });
+  } catch {
+    return true;
   }
 }
 
@@ -155,11 +201,14 @@ function collectFacts(releases: unknown[], guard: DiscoveryCredentialGuard, stab
     if (!isRecord(release)) continue;
     if (stringValue(release["protocol"]) !== "torrent") continue; // usenet can't 秒传
 
-    const link = stringValue(release["downloadUrl"]);
-    const canonical = canonicalizeInfoHash(stringValue(release["infoHash"])) ??
-      (/^magnet:\?/i.test(link) ? canonicalizeInfoHash(link) : null);
+    const hashes = [canonicalizeInfoHash(stringValue(release["infoHash"]))];
+    for (const field of ["magnetUrl", "downloadUrl"]) {
+      const link = stringValue(release[field]).trim();
+      if (/^magnet:\?/i.test(link)) hashes.push(canonicalizeInfoHash(link));
+    }
+    const canonical = hashes.find(h => h !== null);
     const title = stringValue(release["title"]);
-    if (!canonical || !title.trim()) { unsupported = true; continue; }
+    if (!canonical || hashes.some(h => h && h.infoHash !== canonical.infoHash) || !title.trim()) { unsupported = true; continue; }
     const rawIndexer = stringValue(release["indexer"]);
     const indexer = rawIndexer.slice(0, 128);
     if (guard.active && guard.matchesAny([title, rawIndexer, indexer, canonical.infoHash])) {

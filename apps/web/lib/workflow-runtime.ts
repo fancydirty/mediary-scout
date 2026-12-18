@@ -146,6 +146,7 @@ import {
 import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import {
   getOrCreateSubtitleTicketSecret,
+  installedCapabilities,
   listConnectorsForUi,
   loadEnabledConnectorsWithSecrets,
   readConnectorBindings,
@@ -2292,7 +2293,7 @@ export async function resolveDiscoveryEligibility(
     listConnectorsForUi(repo, accountId), getProwlarrConfig(settings, env),
   ]);
   const enabled = connectors.filter((item) => item.enabled);
-  const sourceChannels = new Set(enabled.flatMap((item) => item.manifest.capabilities.media));
+  const sourceChannels = new Set(enabled.flatMap((item) => installedCapabilities(item).media));
   if (prowlarr.baseURL && prowlarr.apiKey) sourceChannels.add("magnet");
   const channels = driveChannels.filter((channel) => sourceChannels.has(channel));
   if (channels.length > 0) return { eligible: true, channels };
@@ -3706,7 +3707,7 @@ export async function getWorkerResourceProvider(
     if (allowedTypes.length === 0) return unconfiguredResourceProvider;
     const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : undefined);
     const connectors = repo && accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID
-      ? await readConnectorBindings(repo, accountId, item => item.enabled && item.manifest.capabilities.media.some(c => allowedTypes.includes(c)))
+      ? await readConnectorBindings(repo, accountId, item => item.enabled && installedCapabilities(item).media.some(c => allowedTypes.includes(c)))
       : [];
     const prowlarr = allowedTypes.includes("magnet") ? await getProwlarrConfig(settings) : { baseURL: undefined, apiKey: undefined };
     const writer = !options?.readOnly && repo && accountId ? { repo, accountId } : undefined;

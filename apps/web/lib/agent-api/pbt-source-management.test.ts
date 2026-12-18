@@ -3,7 +3,9 @@ import { NextRequest } from "next/server";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_ACCOUNT_ID as owner, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
-import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, recordConnectorSearchHealth, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
+import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, recordConnectorSearchHealth, reprobeConnector, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
+import { sourceSetupForDrive } from "../cue/source-setup";
+import { mediaProvider } from "../discovery-sources";
 import { GET as list, POST as query } from "../../app/api/agent/discovery/route";
 import { POST } from "../../app/api/agent/sources/route";
 import { POST as invite } from "../../app/api/settings/source-setup/route";
@@ -256,6 +258,44 @@ it("installs a JSON definition through the same registry only after live channel
   expect((await listConnectorsForUi(repo, owner))[0]!.rev).toBe(1);
 });
 
+it.each(["connector", "http-json"])("only routes the requested gap through a scoped %s after rechecks and updates", async kind => {
+  const definition = { protocol: "mediary-source", schemaVersion: 1, id: "fixture", version: "1.0.0", name: "示例",
+    channels: ["quark", "115"], auth: "bearer", request: { method: "GET", path: "/list", fields: { keyword: "q" } },
+    response: { results: "rows", success: { path: "ok", equals: true }, fields: { title: "title", url: "url", channel: "brand" } } };
+  const body = kind === "connector" ? { kind } : { kind, definition };
+  await repo.upsertConnectedStorage({ id: "other", provider: "pan115", providerUid: "other", payload: { cookie: "fixture" }, accountId: owner, createdAt: new Date().toISOString() });
+  const result = await (await POST(request(save({ ...body, scope: "tested" })))).json();
+  expect(result).toMatchObject({ ok: true, source: { capabilities: { media: ["quark"] } } });
+  const { id } = result.source;
+  const inspect = async () => {
+    const inventory = await (await list(request(undefined, reader))).json();
+    expect(inventory.sources).toMatchObject([{ id, capabilities: { media: ["quark"] } }]);
+    const connectors = await readConnectorBindings(repo, owner);
+    expect(connectors[0]!.item.manifest.capabilities.media).toEqual(["quark", "115"]);
+    expect(sourceSetupForDrive("pan115", connectors.map(c => c.item), false)).toBe("configure");
+    expect(sourceSetupForDrive("pan115", connectors.map(c => c.item), true)).toBe("ready");
+    expect(mediaProvider({ connectors }, ["115", "magnet"])).toBeUndefined();
+    const count = requests.length;
+    const skipped = await (await query(request({ operation: "search", keyword: test.keyword, channels: ["115"] }, reader))).json();
+    expect(skipped).toMatchObject({ status: "skipped", reason: "channel_mismatch" });
+    expect(requests).toHaveLength(count);
+    const scoped = await (await query(request({ operation: "search", keyword: test.keyword }, reader))).json();
+    expect(scoped).toMatchObject({ status: "found", total: 1, searches: [{ channels: ["quark"] }] });
+  };
+  await inspect();
+  if (kind === "connector") expect((await reprobeConnector(repo, owner, id)).ok).toBe(true);
+  const recheck = await POST(request({ operation: "recheck", id, rev: 1, test }));
+  expect(await recheck.json()).toMatchObject({ ok: true, source: { capabilities: { media: ["quark"] } } });
+  const saved = await POST(request(save({ ...body, replace: { id, rev: 1 } })));
+  expect(await saved.json()).toMatchObject({ ok: true, source: { revision: 2, capabilities: { media: ["quark"] } } });
+  await inspect();
+  await fc.assert(fc.asyncProperty(fc.constantFrom("115", "magnet", "uc", "123", "guangya", "tianyi"), async other => {
+    resetConnectorProbeRateLimitForTests();
+    const response = await POST(request(save({ ...body, test: { ...test, channels: [other] }, replace: { id, rev: 2 } })));
+    expect(response.ok).toBe(false);
+    expect((await listConnectorsForUi(repo, owner))[0]?.rev).toBe(2);
+  }), { numRuns: 8 });
+});
 
 it.each(["connector", "http-json"])("keeps the previous %s when a requested drive was not actually tested", async kind => {
   const definition = { protocol: "mediary-source", schemaVersion: 1, id: "fixture", version: "1.0.0", name: "示例",

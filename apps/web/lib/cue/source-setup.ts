@@ -1,19 +1,19 @@
 import { brandDiscoveryChannels, type ConnectedStorage, type ConnectorChannel, type WorkflowRepository } from "@media-track/workflow";
-import { missingSourceKey, readConnectorBindings, type ConnectorHealth, type StoredConnectorItem } from "../connector-registry";
+import { installedCapabilities, missingSourceKey, readConnectorBindings, type ConnectorHealth, type StoredConnectorItem } from "../connector-registry";
 import { canManageCinema } from "../sync/access";
 import { hasUsableCredential } from "../sync/drive-policy";
 import { getAccountScopedSettings, getProwlarrConfig } from "../workflow-runtime";
 import type { CueUIMessage } from "./shared";
 
 export type SourceSetup = "connect_drive" | "configure" | "disabled" | "repair" | "ready" | "managed";
-type Source = Pick<StoredConnectorItem, "enabled" | "manifest" | "lastHealth" | "lastProbe"> & { missingCredential?: boolean };
+type Source = Pick<StoredConnectorItem, "enabled" | "manifest" | "mediaScope" | "lastHealth" | "lastProbe"> & { missingCredential?: boolean };
 
 function connectorUsableForChannels(source: Source, channels: readonly ConnectorChannel[]): boolean {
-  const { missingCredential, lastProbe, lastHealth, manifest } = source;
+  const { missingCredential, lastProbe, lastHealth } = source;
   if (missingCredential || (lastProbe && lastProbe.status !== "ok")) return false;
   if (!lastHealth) return true;
   if (lastHealth.channels) {
-    const supported = manifest.capabilities.media.filter(c => channels.includes(c));
+    const supported = installedCapabilities(source).media.filter(c => channels.includes(c));
     let sawProblem = false;
     for (const c of supported) {
       const entry = lastHealth.channels[c];
@@ -45,7 +45,7 @@ export function sourceSetupForDrive(provider: string, connectors: readonly Sourc
   if (!channels.length) return "connect_drive";
   if (prowlarr && channels.includes("magnet")) return "ready";
   if (!prowlarr && connectors.length && connectors.every(item => !item.enabled)) return "disabled";
-  const matching = connectors.filter(item => item.manifest.capabilities.media.some(c => channels.includes(c)));
+  const matching = connectors.filter(item => installedCapabilities(item).media.some(c => channels.includes(c)));
   if (!matching.length) return "configure";
   const enabled = matching.filter(item => item.enabled);
   if (!enabled.length) return "disabled";

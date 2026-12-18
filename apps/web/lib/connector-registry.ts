@@ -31,7 +31,7 @@ const rateLimited = { ok: false, message: "探测过于频繁，请稍后重试�
 
 type ProbeOptions = Omit<DiscoveryEndpointOptions, "bearerToken">;
 type Recheck = () => Promise<boolean>;
-type InstallOptions = ProbeOptions & { recheck?: Recheck; test?: ConnectorSearchRequest; replace?: { id: string; rev: number } };
+type InstallOptions = ProbeOptions & { recheck?: Recheck; test?: ConnectorSearchRequest; replace?: { id: string; rev: number }; scope?: "tested" };
 type RegistryReader = Pick<WorkflowRepository, "getAccountSetting">;
 type RegistryWriter = RegistryReader & Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch">;
 type TicketSettings = Pick<WorkflowRepository, "getSetting" | "setSettingIfAbsent">;
@@ -60,6 +60,8 @@ export interface StoredConnectorItem {
   networkClass?: DiscoveryNetworkClass;
   enabled: boolean;
   manifest: ConnectorManifest;
+  /** Explicit installation scope. Keep the full manifest for protocol drift checks. */
+  mediaScope?: ConnectorChannel[] | undefined;
   definition?: JsonSourceDefinition | undefined;
   driver?: "pansou" | undefined;
   hasToken: boolean;
@@ -77,6 +79,23 @@ export interface StoredConnectorRegistry {
   items: StoredConnectorItem[];
 }
 
+export function installedCapabilities(item: Pick<StoredConnectorItem, "manifest" | "mediaScope">) {
+  const capabilities = item.manifest.capabilities;
+  return item.mediaScope ? { ...capabilities, media: item.mediaScope } : capabilities;
+}
+
+const invalidScope = { ok: false, message: "请核对本次接入的搜索通道，原设置未改变。" } as const;
+
+function installationScope(opts: InstallOptions | undefined, previous?: StoredConnectorItem) {
+  if (opts?.scope === "tested") {
+    if (previous || !opts.test?.channels?.length) return null;
+    return [...new Set(opts.test.channels)];
+  }
+  const scope = previous?.mediaScope;
+  if (scope && opts?.test?.channels?.some(c => !scope.includes(c))) return null;
+  return scope;
+}
+
 type Failure = { ok: false; message: string; check?: DiscoveryCheck };
 const refused = { ok: false, message: "本次授权已失效，未保存更改。" } as const;
 export function sourceFailureCode(result: Failure) {
@@ -90,11 +109,13 @@ export type ItemResult = { ok: true; item: StoredConnectorItem; check?: Discover
 const itemSchema = z.object({
   id: z.uuid(), rev: z.int().positive(), baseUrl: z.string(), origin: z.string(), enabled: z.boolean(),
   driver: z.literal("pansou").optional(), manifest: ConnectorManifestSchema, definition: JsonSourceDefinitionSchema.optional(), hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
+  mediaScope: z.array(ConnectorChannelSchema).min(1).max(7).optional(),
   lastHealth: healthSchema.optional(), lastProbe: healthSchema.optional(),
   lastSubtitleSearch: healthSchema.optional(), lastSubtitleFetch: healthSchema.optional(),
   createdAt: z.string(), updatedAt: z.string(),
-}).refine(({ baseUrl, origin, definition, manifest, networkClass, hasToken, driver }) => {
+}).refine(({ baseUrl, origin, definition, manifest, mediaScope, networkClass, hasToken, driver }) => {
   try {
+    if (mediaScope?.some(c => !manifest.capabilities.media.includes(c))) return false;
     if (driver && (!networkClass || definition || !isDeepStrictEqual(manifest, PANSOU_MANIFEST))) return false;
     if (definition && (!networkClass || !isDeepStrictEqual(sourceManifest(definition), manifest) ||
       (definition.auth !== "none") !== hasToken)) return false;
@@ -465,6 +486,8 @@ export async function addOrUpdateConnector(
   const existing = registry?.items.find(sameSource);
   if (opts.test && (!registry || (opts.replace
     ? existing?.id !== opts.replace.id || existing.rev !== opts.replace.rev : existing))) return conflict;
+  const mediaScope = installationScope(opts, existing);
+  if (mediaScope === null) return invalidScope;
   const limit = { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个资源连接器。` } as const;
   if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS) return limit;
 
@@ -483,11 +506,13 @@ export async function addOrUpdateConnector(
     ...opts, ...((driver || opts.test) && existing?.networkClass ? { expectedNetworkClass: existing.networkClass } : {}),
   });
   if (!probed.ok) return { ok: false, message: probed.message };
+  if (mediaScope?.some(c => !probed.manifest.capabilities.media.includes(c))) return invalidScope;
   const now = new Date().toISOString();
   const id = existing?.id ?? randomUUID();
   const item: StoredConnectorItem = {
     id, rev: (existing?.rev ?? 0) + 1, baseUrl, origin: probed.origin, enabled: existing?.enabled ?? true,
     manifest: probed.manifest, networkClass: probed.networkClass, ...(driver ? { driver } : {}),
+    ...(mediaScope ? { mediaScope } : {}),
     hasToken, lastProbe: probeOk(now), createdAt: existing?.createdAt ?? now, updatedAt: now,
   };
   let check: DiscoveryCheck | undefined;
@@ -586,6 +611,9 @@ export async function saveJsonSource(
   if (!replace && registry.items.some(sameSource)) return { ok: false, message: "已接入该来源，请在原来源中更新。" };
   if (!replace && registry.items.length >= MAX_CONNECTORS) return { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个来源。` };
   const previous = prior?.definition;
+  const mediaScope = installationScope(opts, prior);
+  if (mediaScope === null || mediaScope?.some(c => !definition.channels.includes(c)) ||
+      (mediaScope && test.data.channels?.some(c => !mediaScope.includes(c)))) return invalidScope;
   const changed = previous && !isDeepStrictEqual(previous, definition);
   if (changed && !newerRelease(definition.version, previous.version)) {
     return { ok: false, message: "新定义的版本必须高于当前版本。" };
@@ -613,8 +641,9 @@ export async function saveJsonSource(
   } catch {
     return { ok: false, message: "无法确认服务的网络地址。请检查地址和网络范围。" };
   }
+  const channels = test.data.channels ?? mediaScope;
   const provider = new ExternalConnectorProvider({
-    ...opts, baseUrl, definition, ...(test.data.channels ? { channels: test.data.channels } : {}), expectedOrigin: origin, expectedNetworkClass: networkClass,
+    ...opts, baseUrl, definition, ...(channels ? { channels } : {}), expectedOrigin: origin, expectedNetworkClass: networkClass,
     connectorId: id, connectorLabel: manifest.name, revision, ...(token ? { bearerToken: token } : {}),
   });
   const { keyword, mediaContext, episode } = test.data;
@@ -623,7 +652,7 @@ export async function saveJsonSource(
   if (observation.status === "skipped") return { ok: false, message: "测试条件不符合定义，请核对作品类型、编号和季集。" };
   const matched = [...new Set(result.candidates.flatMap(c => c.type === "manual" ? [] : [c.type]))];
   const check = { sourceId: id, media: { ...observation, matched } };
-  const requiredChannels = opts?.test ? (test.data.channels ?? []) : (test.data.channels?.length ? test.data.channels : definition.channels);
+  const requiredChannels = channels ?? (opts?.test ? [] : definition.channels);
   const partialAllowed = canAcceptPartialInstall(check.media, requiredChannels, prior);
   if (opts?.test && (!(observation.status === "found" || partialAllowed) || !test.data.channels?.length ||
     test.data.channels.some(channel => !matched.includes(channel)))) {
@@ -647,6 +676,7 @@ export async function saveJsonSource(
   })!;
   const item: StoredConnectorItem = {
     id, rev: revision, baseUrl, origin, networkClass, manifest, definition, enabled: prior?.enabled ?? true, hasToken: !!token,
+    ...(mediaScope ? { mediaScope } : {}),
     createdAt: prior?.createdAt ?? now, updatedAt: now,
     lastHealth,
   };
@@ -733,6 +763,7 @@ export async function reprobeConnector(repo: RegistryWriter, accountId: string, 
   }
   return updateItem(repo, accountId, connectorId, (current, now) => {
     if (current.rev !== item.rev) return null;
+    if (current.mediaScope?.some(c => !probed.manifest.capabilities.media.includes(c))) return null;
     const changed = current.networkClass !== probed.networkClass || !isDeepStrictEqual(current.manifest, probed.manifest);
     const lastHealth = pruneMediaHealth(current.lastHealth, current.manifest.capabilities.media, probed.manifest.capabilities.media);
     const { lastHealth: _prevHealth, ...rest } = current;

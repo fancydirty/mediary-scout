@@ -38,10 +38,11 @@ import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
-import { listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
+import { installedCapabilities, listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
 import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
 import { isSourceSetupHost } from "../../lib/source-setup-host";
 import { SourceSetup } from "../../components/settings/source-setup";
+import { SourceSetupLink } from "../../components/source-setup-link";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
 import { ServiceBlock } from "../../components/service-block";
 import { AgentMemoryNotes, AgentMemoryStats } from "../../components/agent-memory-panel";
@@ -473,7 +474,9 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
     readConnectorBindings(repo, accountId), repo.listConnectedStorages(accountId), hasLegacyDiscoveryConfigHint(accountId), headers(),
   ]);
   // Only the public installation and the affected drive labels may cross into client props.
-  const connectors = bindings.map(({ item }) => item);
+  const connectors = bindings.map(({ item }) => ({
+    ...item, manifest: { ...item.manifest, capabilities: installedCapabilities(item) },
+  }));
   const sources = bindings.map(binding => ({ ...binding.item, missingCredential: missingSourceKey(binding) }));
   const hasIndex = !!(prowlarr.baseURL && prowlarr.apiKey);
   const states = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))].map(provider => ({
@@ -500,7 +503,12 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
 
   return (
     <section className="m2-card m2-form-col scroll-mt-24" id="sources">
-      <h2 className="m2-card-title">片源</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="m2-card-title">片源</h2>
+        {!repair && !missing.length && states.some(d => d.state === "ready") && (
+          <SourceSetupLink state="repair" />
+        )}
+      </div>
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
       <SourceSetup desktop={resolveIsDesktop()} local={!!control && isSourceSetupHost(new URL(control).hostname)}
         missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
@@ -528,7 +536,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
             details={
               <>
                 <p className="m-0">
-                  Prowlarr 是索引器聚合器：用它把你的公共/私有种子站统一成一个 API，找片时会把磁力候选与网盘搜索结果合并挑选。磁力靠网盘秒传瞬时转存。不填则仅使用上方已接入的资源连接器。留空 API Key 不改动已保存的值。
+                  巡影只使用能提取磁力哈希的种子结果。仅有下载地址或 Usenet 条目时，网盘无法使用。更换服务地址时请重新填写密钥。
                 </p>
                 <p className="m-0">
                   了解 Prowlarr{" "}
@@ -539,7 +547,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
               </>
             }
           >
-            <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
+            <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} configured={hasIndex} />
           </ServiceBlock>
         ) : null}
       </SourceSetup>

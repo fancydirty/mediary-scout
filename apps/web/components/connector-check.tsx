@@ -3,7 +3,7 @@
 import { useState, useTransition, type FormEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ConnectorChannel, DiscoveryObservation } from "@media-track/workflow";
-import { verifyConnectorAction } from "../app/actions";
+import { verifyConnectorAction, verifyProwlarrAction } from "../app/actions";
 import type { StoredConnectorItem } from "../lib/connector-registry";
 import type { DiscoveryCheck } from "../lib/discovery-verification";
 import { runAction } from "../lib/run-action";
@@ -18,6 +18,8 @@ const reasons: Record<string, string> = {
   auth: "请检查访问密钥", auth_failed: "请检查访问密钥", missing_credential: "请重新填写密钥",
   CONNECTOR_AUTH: "请检查访问密钥", CONNECTOR_BAD_HITS: "没有符合请求格式的结果",
   CONNECTOR_UNREACHABLE: "暂时无法连接", CONNECTOR_INVALID_JSON: "返回格式有误",
+  PROWLARR_AUTH_FAILED: "请检查 API Key", PROWLARR_BAD_RESPONSE: "返回格式有误",
+  PROWLARR_UNREACHABLE: "请检查服务连接和已启用的种子索引器", no_magnet: "已返回条目，但没有可用磁力",
   timeout: "查询超时", rate_limited: "查询过于频繁", unsupported_type: "不支持这类作品",
   no_source: "没有可用的上游", unsupported_context: "需补充作品信息", incompatible_text: "正文不符合文本字幕格式",
   no_sample: "没有样本", truncated: "只取得部分结果", invalid_hits: "部分条目格式有误", upstream: "上游服务异常",
@@ -75,7 +77,7 @@ export function testQuery(form: FormData) {
 }
 
 export function TestQueryFields({ pending, submitText, note, showContext }: {
-  pending: boolean; submitText: string; note: string; showContext: boolean;
+  pending: boolean; submitText: string; note: string; showContext: boolean | null;
 }) {
   const [advanced, setAdvanced] = useState(showContext);
   return (
@@ -88,7 +90,7 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
         <Button type="submit" disabled={pending}>{pending ? "检测中…" : submitText}</Button>
       </div>
       <p className="m2-pref-note">{note}</p>
-      <details className="group/help mt-2" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
+      {showContext !== null && <details className="group/help mt-2" open={!!advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
         <summary className="m2-quiet-disclosure"><ChevronRight size={15} aria-hidden />按作品编号或季集检测</summary>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
           <label className="min-w-0"><span className="m2-field-label">作品类型</span>
@@ -105,14 +107,14 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
             </label>
           ))}
         </div>
-      </details>
+      </details>}
     </>
   );
 }
 
-export function ConnectorCheckForm({ item }: { item: StoredConnectorItem }) {
+export function ConnectorCheckForm({ item }: { item: StoredConnectorItem | "prowlarr" }) {
   const router = useRouter();
-  const { mediaQuery, subtitleQuery, subtitles } = item.manifest.capabilities;
+  const { mediaQuery, subtitleQuery, subtitles } = item === "prowlarr" ? {} : item.manifest.capabilities;
   const [pending, start] = useTransition();
   const [check, setCheck] = useState<DiscoveryCheck>();
   const [error, setError] = useState("");
@@ -123,20 +125,22 @@ export function ConnectorCheckForm({ item }: { item: StoredConnectorItem }) {
     setError("");
     if (query.error) { setError(query.error); return; }
     start(async () => {
-      const result = await runAction(() => verifyConnectorAction(item.id, item.rev, query.input), setError);
+      const result = await runAction(() => item === "prowlarr" ? verifyProwlarrAction(query.input.keyword)
+        : verifyConnectorAction(item.id, item.rev, query.input), setError);
       if (!result.ok) return;
       if (!result.value.ok) { setError(result.value.message); return; }
       setCheck(result.value.check);
-      router.refresh();
+      if (item !== "prowlarr") router.refresh();
     });
   }
 
   return (
-    <form onSubmit={submit} aria-label="检测来源" className="mt-4" onChange={() => { setCheck(undefined); setError(""); }}>
+    <form onSubmit={submit} aria-label={item === "prowlarr" ? "检测磁力搜索" : "检测来源"} className="mt-4" onChange={() => { setCheck(undefined); setError(""); }}>
       <fieldset className="min-w-0" disabled={pending}>
         <TestQueryFields pending={pending} submitText="开始检测"
-          showContext={Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types)}
-          note={subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。"} />
+          showContext={item === "prowlarr" ? null : Boolean(mediaQuery?.requires?.length || mediaQuery?.types || subtitleQuery?.requires?.length || subtitleQuery?.types)}
+          note={item === "prowlarr" ? "只检测已保存的服务能否返回磁力候选。不会核对作品或转存。"
+            : subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。"} />
       </fieldset>
       {error && <p className="mt-2 text-sm text-[var(--m2-danger)]" role="alert">{error}</p>}
       {check && <DiscoveryResults check={check} />}

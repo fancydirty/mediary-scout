@@ -85,6 +85,7 @@ describe("cinema-managed actions", () => {
     ["inspect source definition", () => actions.previewSourceAction({ kind: "url", value: "https://example.invalid/definitions.json" })],
     ["install source definition", () => actions.installSourceAction({ definition: "{}", baseUrl: "https://example.invalid", test: { keyword: "example" } })],
     ["verify media response", () => actions.verifyConnectorAction("connector", 1, { keyword: "example" })],
+    ["test saved magnetic search", () => actions.verifyProwlarrAction("example")],
     ["toggle connector", () => actions.toggleConnectorAction({ connectorId: "connector", enabled: false })],
     ["probe connector", () => actions.reprobeConnectorAction("connector")],
     ["remove connector", () => actions.removeConnectorAction("connector")],

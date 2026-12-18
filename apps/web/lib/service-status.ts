@@ -121,7 +121,7 @@ export function prowlarrPills(input: { baseURL: string; apiKeySet: boolean; from
   const hasUrl = nonBlank(input.baseURL);
   const first: ServicePill =
     hasUrl && input.apiKeySet
-      ? { label: "已接入", tone: "on" }
+      ? { label: "已配置", tone: "neutral" }
       : hasUrl || input.apiKeySet
         ? { label: "配置不全", tone: "warn" }
         : { label: "未接入", tone: "off" };

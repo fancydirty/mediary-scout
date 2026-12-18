@@ -84,6 +84,28 @@ export async function verifyConnectorAction(connectorId: string, revision: numbe
   });
 }
 
+export async function verifyProwlarrAction(keyword: string) {
+  return connectorActionForOwner(async (repo, accountId) => {
+    const { ConnectorSearchRequestSchema } = await import("@media-track/workflow");
+    const { getAccountScopedSettings, getProwlarrConfig } = await import("../lib/workflow-runtime");
+    const { claimProbe } = await import("../lib/connector-registry");
+    const { verifyDiscoverySource } = await import("../lib/discovery-verification");
+    const parsed = ConnectorSearchRequestSchema.safeParse({ keyword });
+    if (!parsed.success) return { ok: false, message: "请输入有效的测试片名。" } as const;
+    const settings = getAccountScopedSettings(accountId, repo);
+    const { baseURL, apiKey } = await getProwlarrConfig(settings);
+    if (!baseURL || !apiKey) return { ok: false, message: "请先保存地址与密钥。" } as const;
+    if (!claimProbe(accountId)) return { ok: false, message: "检测过于频繁，请稍后重试。" } as const;
+    const check = await verifyDiscoverySource({ connectors: [], prowlarr: { baseURL, apiKey } },
+      "prowlarr", { keyword: parsed.data.keyword }, ["magnet"]);
+    const current = await getProwlarrConfig(settings);
+    if (current.baseURL !== baseURL || current.apiKey !== apiKey || !await canManageCinema(accountId, repo)) {
+      return { ok: false, message: "配置已变化，请重新检测。" } as const;
+    }
+    return { ok: true, check } as const;
+  }, "preview");
+}
+
 export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
   return connectorActionForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
 }

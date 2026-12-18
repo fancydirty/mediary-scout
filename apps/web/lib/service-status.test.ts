@@ -206,9 +206,9 @@ describe("prowlarrPills（输入 = getProwlarrConfig 的生效值）", () => {
   const MAGNET_ONLY: ServicePill = { label: "仅磁力盘", tone: "neutral" };
   it.each<Case<typeof prowlarrPills>>([
     {
-      name: "URL + key → 已接入 (on)，仅磁力盘 恒在最后",
+      name: "URL + key 只证明已配置，不能代替实际查询",
       input: { baseURL: "http://x:9696", apiKeySet: true, fromEnv: false },
-      want: [{ label: "已接入", tone: "on" }, MAGNET_ONLY],
+      want: [{ label: "已配置", tone: "neutral" }, MAGNET_ONLY],
     },
     {
       name: "只有 URL → 配置不全 (warn)",
@@ -228,7 +228,7 @@ describe("prowlarrPills（输入 = getProwlarrConfig 的生效值）", () => {
     {
       name: "有一项来自 env → 状态、来自环境变量、仅磁力盘",
       input: { baseURL: "http://prowlarr:9696", apiKeySet: true, fromEnv: true },
-      want: [{ label: "已接入", tone: "on" }, ENV, MAGNET_ONLY],
+      want: [{ label: "已配置", tone: "neutral" }, ENV, MAGNET_ONLY],
     },
     {
       name: "env 只补了一半 → 配置不全 + 来自环境变量 + 仅磁力盘",

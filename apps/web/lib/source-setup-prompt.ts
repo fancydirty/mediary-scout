@@ -1,7 +1,7 @@
 import { isSourceSetupHost } from "./source-setup-host";
 
 // Immutable guide and skill travel together, including on builds made from a non-default branch.
-export const SOURCE_KIT_REVISION = "187778eb4bb953fe26ff8253b45ccc34726057e0";
+export const SOURCE_KIT_REVISION = "a8cee385f8bfbdee9ab17bca360f6df1a2776831";
 const guide = "https://raw.githubusercontent.com/fancydirty/mediary-scout/" + SOURCE_KIT_REVISION + "/docs/agent-setup.md";
 
 export function sourceSetupPrompt(repair: boolean, pairing?: { origin: string; ticket: string }) {

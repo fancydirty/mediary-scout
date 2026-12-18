@@ -143,8 +143,10 @@ describe("ProwlarrResourceProvider default transport", () => {
     expect(empty.candidates).toEqual([]);
     expect(empty.id).not.toBe(bad.id);
     expect(lookupImpl).toHaveBeenCalledWith("indexer.invalid", { all: true });
-    expect(lookupImpl).toHaveBeenCalledTimes(2);
-    expect(requests).toHaveBeenLastCalledWith(`indexer.invalid:${port}`, "key-test", "GET", "/prowlarr/api/v1/search?query=A+%26+B&type=search");
+    expect(lookupImpl).toHaveBeenCalledTimes(3);
+    const search = "/prowlarr/api/v1/search?query=A+%26+B&type=search&indexerIds=-2";
+    expect(requests.mock.calls).toEqual([search, search, "/prowlarr/api/v1/indexerstatus"].map(path =>
+      [`indexer.invalid:${port}`, "key-test", "GET", path]));
   });
 
   it("returns an empty unhealthy snapshot instead of hanging when Prowlarr never responds", async () => {

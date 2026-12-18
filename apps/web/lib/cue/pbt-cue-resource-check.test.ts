@@ -140,6 +140,55 @@ it("does not claim a signed-out drive or a magnet-only manager can search a Quar
   expect(await lookup()).toMatchObject({ sourceSetup: "configure", status: "unconfigured" });
 });
 
+it("tries the verified original title only on a usable magnet route after a semantic miss", async () => {
+  const requested: string[] = [];
+  let type = "normal";
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    if (req.headers["x-api-key"] !== "private-index") return res.writeHead(401).end();
+    if (url.pathname === "/api/v1/indexerstatus") return res.end("[]");
+    if (url.pathname !== "/api/v1/search") return res.writeHead(404).end();
+    const keyword = url.searchParams.get("query")!;
+    requested.push(keyword);
+    if (type === "auth") return res.writeHead(401).end();
+    if (type === "download-only") return res.end(JSON.stringify([{ protocol: "torrent", title: "下载地址", downloadUrl: "https://example.invalid/dl" }]));
+    if (keyword === movie.title && type === "empty") return res.end("[]");
+    res.end(JSON.stringify([{ protocol: "torrent", title: keyword === movie.title ? "无关热门榜" : "Studio Feature 2025",
+      infoHash: "f".repeat(40), indexerId: 1 }]));
+  });
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const socket = upstream.address();
+    if (!socket || typeof socket === "string") throw new Error("No fixture socket");
+    vi.stubEnv("PROWLARR_BASE_URL", "http://127.0.0.1:" + socket.port);
+    vi.stubEnv("PROWLARR_API_KEY", "private-index");
+    await drive("pan115");
+    await drive("quark");
+    const target = { ...movie, originalTitle: "Studio Feature" };
+    await fc.assert(fc.asyncProperty(fc.constantFrom("normal", "empty", "already", "download-only", "auth", "other-drive"), async mode => {
+      requested.length = 0;
+      type = mode;
+      const check = tools(mode === "normal" ? ["[]", "[1]"] : "[1]", [target], target, mode === "other-drive" ? "quark" : "pan115");
+      const result = await check.lookup();
+      if (mode === "other-drive") {
+        expect(result).toMatchObject({ status: "unconfigured" });
+        expect(requested).toEqual([]);
+      } else if (mode === "auth" || mode === "download-only") {
+        expect(result).toMatchObject({ count: 0, sourceSetup: "repair" });
+        expect(requested).toEqual([movie.title]);
+      } else {
+        expect(result).toMatchObject({ status: "found", count: 1 });
+        expect(requested).toEqual(mode === "already" ? [movie.title] : [movie.title, target.originalTitle]);
+      }
+      expect(JSON.stringify(result)).not.toMatch(/private-index|无关热门榜|Studio Feature/);
+      expect(state.dispatch).not.toHaveBeenCalled();
+    }), { numRuns: 10, examples: [["normal"], ["empty"], ["already"], ["auth"], ["download-only"], ["other-drive"]] });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+  }
+});
+
 it("keeps episode and movie source checks on the selected drive when another drive can use magnets", async () => {
   const show = { ...movie, mediaType: "tv" as const, seasonNumber: 1 };
   const title = { id: "tv42", tmdbId: 42, type: "tv" as const, title: show.title, originalTitle: "Fixture", year: 2025, aliases: [] };

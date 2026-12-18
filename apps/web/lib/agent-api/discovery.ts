@@ -5,7 +5,7 @@ import {
   type ConnectorChannel, type DiscoveryObservation, type DiscoveryOrigin, type PersistedWorkflowRunSnapshot, type ResourceSearchInput,
 } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
-import { readConnectorBindings, claimProbe, missingSourceKey, type ConnectorHealth } from "../connector-registry";
+import { readConnectorBindings, claimProbe, installedCapabilities, missingSourceKey, type ConnectorHealth } from "../connector-registry";
 import { isDemoMode } from "../demo-mode";
 import { discoverySources, mediaProvider, type DiscoverySources } from "../discovery-sources";
 import { verifyDiscoverySource } from "../discovery-verification";
@@ -113,12 +113,13 @@ function describeSources(sources: DiscoverySources) {
   return [
     ...sources.connectors.map(binding => {
       const { item, bearerToken } = binding;
-      const lastMedia = describeLastMedia(item.lastHealth, item.manifest.capabilities.media);
+      const capabilities = installedCapabilities(item);
+      const lastMedia = describeLastMedia(item.lastHealth, capabilities.media);
       return {
         id: item.id, revision: item.rev, name: publicLabel(item.manifest.name, [bearerToken]),
         kind: item.driver ?? (item.definition ? "http-json" : "connector"),
         ...(item.definition ? { definitionId: item.definition.id } : {}),
-        enabled: item.enabled, capabilities: item.manifest.capabilities, version: item.manifest.version,
+        enabled: item.enabled, capabilities, version: item.manifest.version,
         ...(item.enabled && missingSourceKey(binding) ? { issue: "missing_credential" } : {}),
         ...(item.lastProbe ? { lastProbe: item.lastProbe.status } : {}),
         ...(lastMedia ? { lastMedia } : {}),

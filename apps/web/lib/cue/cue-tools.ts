@@ -360,7 +360,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         }
         const result = await checkCueMovieResources({
           repo, accountId, storageId: scope.connectedStorageId,
-          target: { mediaType: "movie", title: media.title, tmdbId: media.tmdbId, year: media.year },
+          target: { mediaType: "movie", title: media.title, originalTitle: media.originalTitle, tmdbId: media.tmdbId, year: media.year },
           allowProxyStreams: opts.direct?.allowProxyStreams ?? false,
           ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal } : {}),
         });
@@ -388,7 +388,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
         const result = await checkCueResources({
           repo, accountId, storageId: scope.connectedStorageId,
           target: { ...input, mediaType: media.mediaType },
-          verifiedMedia: { title: media.title, year: media.year },
+          verifiedMedia: { title: media.title, originalTitle: media.originalTitle, year: media.year },
           ...(opts.direct ? { model: opts.direct.model(), signal: opts.direct.signal, allowProxyStreams: opts.direct.allowProxyStreams } : {}),
         });
         if ("checkedAt" in result) {
@@ -476,6 +476,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
             candidateId: c.id,
             tmdbId: c.tmdbId,
             title: c.title,
+            ...(c.originalTitle?.trim() && c.originalTitle.length <= 256 ? { originalTitle: c.originalTitle } : {}),
             year: c.year,
             mediaType: c.mediaType,
             posterPath: c.posterPath,

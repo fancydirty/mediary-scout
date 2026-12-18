@@ -1,12 +1,13 @@
 import { generateText, type LanguageModel } from "ai";
-import { createAgentModel, isUserVisibleWorkflowKind, type ConnectedStorage, type ResourceProvider, type WorkflowRepository } from "@media-track/workflow";
+import { createAgentModel, isUserVisibleWorkflowKind, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
 import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup } from "@media-track/workflow/sync";
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
 import { getCinemaRole } from "../sync/access";
 import { portableDriveKey } from "../sync/drive-policy";
 import { lookupCueResourcesViaHost } from "../sync/viewer-lookup";
-import { getAccountScopedSettings, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
+import { getAccountScopedSettings, getProwlarrConfig, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
+import { discoverySources, mediaProvider } from "../discovery-sources";
 import { inspectCueSources, usableCueDrive, type SourceSetup } from "./source-setup";
 
 export type CueResourceTarget = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
@@ -18,6 +19,7 @@ interface MovieTarget {
   tmdbId: number;
   mediaType: "movie";
   title: string;
+  originalTitle?: string | undefined;
   year?: number | null | undefined;
 }
 
@@ -141,42 +143,59 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   const provider = input.provider ?? await getWorkerResourceProvider(settings, providers, accountId, repo, { readOnly: true, signal });
   signal?.throwIfAborted();
   const isMovie = target.mediaType === "movie";
-  const snapshot = await provider.search({
-    keyword: identity.title, ...(!isMovie ? { episode: target.episodeNumber } : {}),
+  const query = {
+    ...(!isMovie ? { episode: target.episodeNumber } : {}),
     mediaContext: { tmdbId: target.tmdbId, mediaType: target.mediaType, ...(!isMovie ? { season: target.seasonNumber } : {}),
       ...(identity.year && identity.year > 0 ? { year: identity.year } : {}) },
-  });
+  };
+  const snapshot = await provider.search({ ...query, keyword: identity.title });
   signal?.throwIfAborted();
   if (snapshot.provider === "unconfigured") {
     const { sourceSetup } = await inspectCueSources(repo, accountId, drives);
     return { status: "unconfigured", count: 0, sourceSetup };
   }
-  const status = snapshot.sourceHealth?.status ?? "healthy";
-  if (status === "skipped") return { status: "inconclusive", count: 0 };
-  if (!snapshot.candidates.length) {
-    if (status === "healthy") return { status: "empty", count: 0 };
-    if (status === "degraded") return { status: "inconclusive", count: 0 };
-    return { status: "unavailable", count: 0, sourceSetup: "repair" };
-  }
-  const model = input.model ?? createAgentModel({ ...await resolveAgentModelConfig(settings), providerName: "mediary-cue" });
+  let model = input.model;
+  let batches = 3;
+  let complete = true;
   const batchSize = 100;
-  const limit = Math.min(snapshot.candidates.length, 3 * batchSize);
-  let complete = status === "healthy" && limit === snapshot.candidates.length;
-  for (let offset = 0; offset < limit; offset += batchSize) {
+  async function review(result: ResourceSnapshot): Promise<SearchEvidence> {
     signal?.throwIfAborted();
-    const titles = snapshot.candidates.slice(offset, offset + batchSize).map(c => {
-      let label = c.title.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/giu, "…");
-      for (const secret of [c.providerPayload.password, c.providerPayload.infoHash]) {
-        if (typeof secret === "string" && secret) label = label.replaceAll(secret, "…");
-      }
-      if (label.length > 180 || !label.trim()) complete = false;
-      return label.slice(0, 180);
-    });
-    const count = await matchCandidates(model, identity, titles, signal);
-    if (count) return { status: "found", count, ...(!complete || offset + batchSize < limit ? { partial: true as const } : {}) };
-    if (count === null) complete = false;
+    const status = result.sourceHealth?.status ?? "healthy";
+    if (status === "skipped") return { status: "inconclusive", count: 0,
+      ...(result.sourceHealth?.reason === "no_magnet" ? { sourceSetup: "repair" as const } : {}) };
+    if (!result.candidates.length && status !== "healthy" && status !== "degraded") {
+      return { status: "unavailable", count: 0, sourceSetup: "repair" };
+    }
+    const limit = Math.min(result.candidates.length, batches * batchSize);
+    complete &&= status === "healthy" && limit === result.candidates.length;
+    for (let offset = 0; offset < limit; offset += batchSize) {
+      signal?.throwIfAborted();
+      model ??= createAgentModel({ ...await resolveAgentModelConfig(settings), providerName: "mediary-cue" });
+      const titles = result.candidates.slice(offset, offset + batchSize).map(c => {
+        let label = c.title.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/giu, "…");
+        for (const secret of [c.providerPayload.password, c.providerPayload.infoHash]) {
+          if (typeof secret === "string" && secret) label = label.replaceAll(secret, "…");
+        }
+        if (label.length > 180 || !label.trim()) complete = false;
+        return label.slice(0, 180);
+      });
+      batches--;
+      const count = await matchCandidates(model, identity, titles, signal);
+      if (count) return { status: "found", count, ...(!complete || offset + batchSize < limit ? { partial: true as const } : {}) };
+      if (count === null) complete = false;
+    }
+    return { status: complete ? "empty" : "inconclusive", count: 0 };
   }
-  return { status: complete ? "empty" : "inconclusive", count: 0 };
+  const first = await review(snapshot);
+  const original = identity.originalTitle?.trim();
+  // Some indexers return a generic chart for localized queries. Retry the
+  // verified name on that route only, within the same semantic review budget.
+  if (!batches || first.status === "found" || !original || original.length > 256 ||
+    original.toLowerCase() === identity.title.trim().toLowerCase() ||
+    !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) return first;
+  signal?.throwIfAborted();
+  const index = mediaProvider(discoverySources([], await getProwlarrConfig(settings)), ["magnet"], signal);
+  return index ? review(await index.search({ ...query, keyword: original })) : first;
 }
 
 /** The caller supplies a verified server-side movie. Episode sync receipts
@@ -202,7 +221,7 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
     });
     try {
       return answer(await searchEvidence(input, local.drives, target,
-        { title: target.title, originalTitle: local.originalTitle, year: target.year ?? local.year }));
+        { title: target.title, originalTitle: local.originalTitle || target.originalTitle, year: target.year ?? local.year }));
     } catch {
       signal?.throwIfAborted();
       return answer({ status: "unavailable", count: 0 });
@@ -227,7 +246,7 @@ function isValidSeasonBounds(
 export async function checkCueResources(input: LookupOptions & {
   target: CueResourceTarget; nativePlayback?: boolean;
   localOnly?: boolean;
-  verifiedMedia?: { title: string; year?: number | null | undefined } | undefined;
+  verifiedMedia?: { title: string; originalTitle?: string | undefined; year?: number | null | undefined } | undefined;
 }): Promise<CueResourceAnswer> {
   const { accountId, repo, target, signal } = input;
   const allowProxyStreams = input.allowProxyStreams ?? true;
@@ -346,7 +365,7 @@ export async function checkCueResources(input: LookupOptions & {
     try {
       const identity = {
         title: siblingTitle?.title ?? verifiedTitle!.title.trim(),
-        originalTitle: siblingTitle?.originalTitle,
+        originalTitle: siblingTitle?.originalTitle || verifiedTitle?.originalTitle,
         year: verifiedTitle?.year ?? siblingTitle?.year,
         episode: code,
       };

@@ -7,8 +7,11 @@ import { saveProwlarrConfigAction, clearProwlarrConfigAction } from "../app/acti
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
+import { ConnectorCheckForm } from "./connector-check";
 
-export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { baseURL: string; apiKeySet: boolean }) {
+export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configured }: {
+  baseURL: string; apiKeySet: boolean; configured: boolean;
+}) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [baseURL, setBaseURL] = useState(initialBaseURL);
@@ -103,6 +106,7 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet }: { bas
         ) : null}
         {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
       </div>
+      {configured && !isPending && !apiKey && baseURL === initialBaseURL && <ConnectorCheckForm item="prowlarr" />}
     </div>
   );
 }

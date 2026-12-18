@@ -3,7 +3,7 @@ import {
   type ConnectorChannel, type ConnectorSubtitleProviderOptions, type DiscoveryObservation,
   type ResourceProvider, type WorkflowRepository,
 } from "@media-track/workflow";
-import { type readConnectorBindings, recordConnectorSearchHealth, type ConnectorCheck, type StoredConnectorItem } from "./connector-registry";
+import { installedCapabilities, type readConnectorBindings, recordConnectorSearchHealth, type ConnectorCheck, type StoredConnectorItem } from "./connector-registry";
 
 export type ConnectorBinding = Awaited<ReturnType<typeof readConnectorBindings>>[number];
 
@@ -52,7 +52,7 @@ export function mediaProvider(sources: DiscoverySources, allowed: readonly Conne
   for (const binding of sources.connectors) {
     const { item } = binding;
     if (!item.enabled) continue;
-    const { media, mediaQuery } = item.manifest.capabilities;
+    const { media, mediaQuery } = installedCapabilities(item);
     const channels = allowed.filter(channel => media.includes(channel));
     if (!channels.length) continue;
     providers.push({

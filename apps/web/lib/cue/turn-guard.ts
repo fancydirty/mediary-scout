@@ -23,6 +23,7 @@ export const VerifiedCueMediaSchema = z.object({
   tmdbId: z.number().int().positive(),
   mediaType: z.enum(["movie", "tv", "anime"]),
   title: z.string().min(1).optional(),
+  originalTitle: z.string().trim().min(1).max(256).optional(),
   year: z.number().int().nullish(),
   posterPath: z.string().nullish(),
   backdropPath: z.string().nullish(),

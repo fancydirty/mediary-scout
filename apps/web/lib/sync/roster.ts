@@ -5,7 +5,7 @@ import {
   type DevicePayload, type DevicePresence, type RosterDevice, type SyncEnvelope, type VaultKeys,
 } from "@media-track/workflow/sync";
 import type { SyncDeviceRole, SyncGroupView } from "../sync-types";
-import { loadEnabledConnectorsWithSecrets, probeSource } from "../connector-registry";
+import { installedCapabilities, loadEnabledConnectorsWithSecrets, probeSource } from "../connector-registry";
 import { hasUsableCredential, portableDriveKey } from "./drive-policy";
 
 export interface PresenceCache { supported: boolean; serverTime: number; fetchedAtMs: number; devices: DevicePresence[] }
@@ -47,12 +47,13 @@ async function reachableChannels(deviceId: string, connectors: Awaited<ReturnTyp
     const { item } = binding;
     // A JSON mapping has no manifest endpoint. Never send a made-up search
     // (or its key) to infer readiness for an unattended host takeover.
-    if (item.definition || !item.manifest.capabilities.media.length) return;
+    const media = installedCapabilities(item).media;
+    if (item.definition || !media.length) return;
     const response = await probeSource(item.baseUrl, item.driver, binding, {
       ...(item.networkClass ? { expectedNetworkClass: item.networkClass } : {}),
     });
     if (response.ok) for (const channel of response.manifest.capabilities.media) {
-      if (item.manifest.capabilities.media.includes(channel)) channels.add(channel);
+      if (media.includes(channel)) channels.add(channel);
     }
   });
   if (prowlarr.baseURL && prowlarr.apiKey) {
@@ -82,7 +83,7 @@ export async function localDeviceProfile(repo: WorkflowRepository, accountId: st
   ]);
   const verify = standby && verifyStandby && !runtime.isFakeWorkflowAdapter();
   const supported = verify ? await reachableChannels(config.deviceId, connectors, prowlarr)
-    : new Set(connectors.flatMap(({ item }) => item.manifest.capabilities.media));
+    : new Set(connectors.flatMap(({ item }) => installedCapabilities(item).media));
   if (!verify && prowlarr.baseURL && prowlarr.apiKey) supported.add("magnet");
   return { ...profile, acquireTargets: drives.flatMap(drive => {
     if (drive.status !== "active" || !hasUsableCredential(drive.provider, drive.payload)) return [];
