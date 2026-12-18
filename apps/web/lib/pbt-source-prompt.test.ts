@@ -37,3 +37,12 @@ it("never copies an arbitrary host, URL fragment, session secret or page-provide
     expect(isSourceSetupHost("localhost/" + s)).toBe(false);
   }));
 });
+
+it("asks for a coverage check and a measured repair without suggesting a service", () => {
+  for (const target of [undefined, { origin: "http://127.0.0.1:3300", ticket: "A".repeat(43) }]) {
+    const prompt = sourceSetupPrompt(true, target);
+    for (const goal of ["电影", "剧集", "动画", "保留", "另接", "前后"]) expect(prompt).toContain(goal);
+    expect(prompt).toContain("不要获取影片或改动网盘");
+    expect(prompt).toContain("已有服务够用就停");
+  }
+});
