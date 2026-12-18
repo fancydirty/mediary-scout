@@ -15,6 +15,21 @@ import {
 const root = new URL("../../../skills/mediary-sources/", import.meta.url);
 const run = promisify(execFile);
 
+it("rejects a live, reparented connector that still belongs to the assistant's Linux session", async () => {
+  const guide = await readFile(new URL("references/deploy.md", root), "utf8");
+  const check = guide.match(/\x60{3}sh\s+(ps -p "\$SERVICE_PID"[^\n]*)\s*\x60{3}/)?.[1];
+  expect(check).toBeDefined();
+  expect(await readFile(new URL("SKILL.md", root), "utf8")).toContain("references/deploy.md#核对服务生命周期");
+  if (process.platform === "win32") return;
+  // Replay the Linux ps columns, including a missing listener and a zombie.
+  const observe = (row: string) => run("sh", ["-c", `ps() { printf '%s\\n' "$ROW"; }\n${check}`],
+    { env: { PATH: process.env.PATH, SERVICE_PID: "501", ROW: row } });
+  await expect(observe("501 1 501 Ss")).resolves.toMatchObject({ stderr: "" });
+  for (const row of ["501 1 420 S", "501 1 501 Zs", "420 1 420 Ss", ""]) {
+    await expect(observe(row)).rejects.toMatchObject({ code: 1 });
+  }
+});
+
 it("checks a definition against independent upstream data, including optional zeroes, without echoing the data", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mediary-mapping-"));
   const path = join(dir, "definition.json");
