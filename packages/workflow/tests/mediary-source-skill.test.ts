@@ -144,6 +144,10 @@ it("runs the published loopback checks against real requests and rejects mislead
     if (input.keyword === "测试翻页") return reply({ status: "ok", results: [share,
       { ...share, title: mode === "duplicate-page" ? share.title : "第二页样片", url: share.url + "3" }] });
     if (input.keyword === "测试翻页中断") return reply({ status: mode === "false-complete" ? "ok" : "degraded", reason: "timeout", results: [share] });
+    if (input.keyword === "蓝色灯塔") return reply({ status: "ok", results: [
+      { ...share, title: "蓝色灯塔的幕后" },
+      { ...share, title: mode === "keyword-only" ? "蓝色灯塔的幕后" : "The Blue Beacon", url: share.url + "4" },
+    ] });
     if (input.keyword === "部分") return reply({ status: "degraded", reason: "truncated", results: [share] });
     if (mode === "empty") return reply({ status: "ok", results: [] });
     if (mode === "wrong-channel") return reply({ status: "ok", results: [magnet] });
@@ -184,9 +188,10 @@ it("runs the published loopback checks against real requests and rejects mislead
     const pages = [
       { request: { keyword: "测试翻页", channels: ["115"] }, expect: { status: "ok", counts: { "115": 2 }, includesTitle: "第二页样片" } },
       { request: { keyword: "测试翻页中断", channels: ["115"] }, expect: { status: "degraded", reason: "timeout", counts: { "115": 1 } } },
+      { request: { keyword: "蓝色灯塔", channels: ["115"] }, expect: { status: "ok", counts: { "115": 2 }, includesTitle: "The Blue Beacon" } },
     ];
     await check([...all, ...pages]);
-    for (mode of ["duplicate-page", "false-complete"]) await expect(check([...all, ...pages])).rejects.toMatchObject({ code: 1 });
+    for (mode of ["duplicate-page", "false-complete", "keyword-only"]) await expect(check([...all, ...pages])).rejects.toMatchObject({ code: 1 });
     mode = "normal";
     for (const kind of ["empty", "wrong-channel", "html", "redirect", "keyword-as-label"]) {
       mode = kind;
@@ -211,6 +216,7 @@ it("runs the published loopback checks against real requests and rejects mislead
     const guide = await readFile(new URL("references/verify.md", root), "utf8");
     const examples = Array.from(guide.matchAll(/```json\s+([\s\S]+?)\s*```/g), m => JSON.parse(m[1]!));
     expect(examples).toHaveLength(2);
+    expect(examples[0]).toContainEqual(pages[2]);
     for (const [index, sample] of examples.entries()) {
       mode = index === 0 ? "media-example" : "caption-example";
       expect((await check(sample)).stdout.trim().split("\n")).toHaveLength(sample.length);
