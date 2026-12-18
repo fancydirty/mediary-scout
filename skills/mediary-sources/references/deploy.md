@@ -35,12 +35,11 @@
 
 ### 按需核对原生协议兼容
 
-仅当用户已经明确指定某个服务、巡影 `doctor` 清单中已有非通用协议的已装来源，或你完成[自主调研与选型](research.md)并明确选定了具体服务后，再按本次指南相同的提交号 `$REV` 读取官方仓库的技术兼容参考：
+只核对当前服务。用户已明确指定、或你完成[自主调研与选型](research.md)后，使用已确定项目的英文短名小写作为 `$KIND`。检查已安装的非通用协议时，直接使用 `doctor` 返回的 `kind`。只接受 2–32 位小写字母和数字，首位是字母。沿用本次指南的提交号 `$REV`。
 
-- `https://raw.githubusercontent.com/fancydirty/mediary-scout/$REV/docs/sources.md`（内置协议兼容章节）
-- `https://raw.githubusercontent.com/fancydirty/mediary-scout/$REV/docs/agent-api.md`（内置原生协议参数章节）
+`https://raw.githubusercontent.com/fancydirty/mediary-scout/$REV/docs/source-protocols/$KIND.md`
 
-核对巡影是否已内置该服务的原生接入、认证字段、诊断项或管理配置入口；若已原生兼容就直接复用，无需重复编写转换层。**尚未确定具体服务前，不要提前读取特定协议文档，也不要据此反推选型。**
+只读对应这一个地址，核实接入方式、认证和诊断项。不要枚举目录、浏览兼容清单或其他协议，也不要据此反推选型。已有原生兼容就直连，无需编写转换层。404 仅表示这版没有对应说明，继续核对服务自身的公开接口，按通用协议或来源定义接入。
 
 有密钥时通过受限环境在本机构造标准输入，不把密钥写进命令参数、普通文件、日志、聊天或可分享定义。公网凭据仅用 HTTPS。缺少凭据时请主人在服务方登录或巡影设置里填写。巡影令牌、网盘 Cookie 和第三方服务凭据不能混用。
 

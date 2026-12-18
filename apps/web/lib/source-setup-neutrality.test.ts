@@ -23,7 +23,7 @@ function listManifestFiles(agentSetupMd: string): string[] {
 // Use ASCII alphanumeric lookarounds instead of \b so underscore-joined error codes and snapshot
 // prefixes (e.g. PROWLARR_AUTH_FAILED, prowlarr_*) are also caught.
 const HISTORICAL_UPSTREAMS: RegExp =
-  /(?<![a-z0-9])(?:pansou|panSouAccount|tgReachable|prowlarr|haisou|assrt|subdl)(?![a-z0-9])|盘搜|海搜|射手网|fish2018|252035|idatariver|geilijiasu|api-shoulei-ssl/giu;
+  /(?<![a-z0-9])(?:pansou|panSouAccount|tgReachable|prowlarr|cloudsaver|animegarden|bitmagnet|haisou|assrt|subdl)(?![a-z0-9])|盘搜|海搜|射手网|fish2018|252035|idatariver|geilijiasu|api-shoulei-ssl/giu;
 
 const SCRIPT_ONLY_LEAKS: RegExp =
   /(?<![a-z0-9])(?:pluginCount|channelCount)(?![a-z0-9])|fromCharCode|fromCodePoint|\batob\s*\(|Buffer\.from\([^)]*["'](?:base64|base64url|hex)["']\)/g;
@@ -194,16 +194,31 @@ describe("source setup neutrality", () => {
     const sources = splitBeforeHeading(readRepoFile("docs/sources.md"), "## 已支持的内置协议兼容");
     expect(sources).not.toBeNull();
     expect(findHistoricalMentions("docs/sources.md (onboarding)", sources!.before)).toEqual([]);
-    for (const required of ['kind: "pansou"', "panSouAccount", "pluginCount", "prowlarr", "PUT /api/agent/config"]) {
-      expect(sources!.after).toContain(required);
-    }
-
     const agentApi = splitBeforeHeading(readRepoFile("docs/agent-api.md"), "### 内置原生协议参数");
     expect(agentApi).not.toBeNull();
     expect(findHistoricalMentions("docs/agent-api.md (generic)", agentApi!.before)).toEqual([]);
-    for (const required of ['kind: "pansou"', "panSouAccount", "prowlarr"]) {
-      expect(agentApi!.after).toContain(required);
+    for (const kind of ["pansou", "prowlarr"]) {
+      expect(sources!.after).toContain("source-protocols/" + kind + ".md");
+      expect(agentApi!.after).toContain("source-protocols/" + kind + ".md");
     }
+  });
+
+  it("does not disclose unrelated services while looking up a protocol already in the inventory", () => {
+    const index = readRepoFile("skills/mediary-sources/references/deploy.md");
+    expect(index).toContain("/$REV/docs/source-protocols/$KIND.md");
+    for (const path of ["docs/agent-setup.md", ...listWorktreeSkillFiles(rootPath)]) {
+      expect(readRepoFile(path), path).not.toMatch(/\bdocs\/(?:sources|agent-api)\.md/);
+    }
+    const pan = readRepoFile("docs/source-protocols/pansou.md");
+    const magnetic = readRepoFile("docs/source-protocols/prowlarr.md");
+    for (const required of ['kind: "pansou"', "panSouAccount", "pluginCount", "channelCount", "tgReachable"]) {
+      expect(pan).toContain(required);
+    }
+    for (const required of ["prowlarr", "PUT /api/agent/config", "indexerIds=-2", "magnet"]) {
+      expect(magnetic).toContain(required);
+    }
+    expect(pan).not.toMatch(/prowlarr|cloudsaver|indexerIds/i);
+    expect(magnetic).not.toMatch(/pansou|panSouAccount|盘搜|pluginCount|tgReachable|cloudsaver/i);
   });
 
   it("uses only generic protocol kinds in install JSON examples and keeps the bundled sample valid", () => {

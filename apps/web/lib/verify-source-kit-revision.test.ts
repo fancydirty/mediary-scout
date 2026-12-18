@@ -27,6 +27,7 @@ function createFixtureRepo() {
     cpSync(resolve(repoRoot, rel), dest);
   }
   cpSync(resolve(repoRoot, "skills/mediary-sources"), resolve(dir, "skills/mediary-sources"), { recursive: true });
+  cpSync(resolve(repoRoot, "docs/source-protocols"), resolve(dir, "docs/source-protocols"), { recursive: true });
 
   const promptPath = resolve(dir, "apps/web/lib/source-setup-prompt.ts");
   const guidePath = resolve(dir, "docs/agent-setup.md");
@@ -95,6 +96,19 @@ describe("extractPinnedRevision (TypeScript AST)", () => {
 });
 
 describe("verifySourceKitRevision", () => {
+  it("pins each on-demand protocol independently of the initial download", () => {
+    const { dir, commitAll } = createFixtureRepo();
+    const before = verifySourceKitRevision({ repoRoot: dir });
+    expect(before.extraRevDocs).toEqual(["docs/source-protocols/pansou.md", "docs/source-protocols/prowlarr.md"]);
+    const path = "docs/source-protocols/prowlarr.md";
+    writeFileSync(resolve(dir, path), "drift");
+    commitAll("modified reference");
+    for (const snapshot of [null, "HEAD"]) {
+      const result = verifySourceKitRevision({ repoRoot: dir, snapshot });
+      expect(result.failures).toContainEqual(expect.stringContaining(path));
+    }
+  });
+
   it("verifies baseline, blocks comment spoofing, catches tracked dotfiles, supports non-ASCII names, and allows rebased identical commits", () => {
     const { dir, git, promptPath, guidePath, commitAll, setPin, base, normalPrompt } = createFixtureRepo();
 

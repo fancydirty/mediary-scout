@@ -201,7 +201,7 @@ export async function discoveryHost(useLocalFile) {
       if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) throw new HostError("invalid_desktop_manifest");
       return { baseUrl: target.origin, token, desktop: true };
     }
-    // Explicitly authorized handwritten Docker connection file (docs/agent-api.md):
+    // Explicitly authorized handwritten Docker connection file:
     // no version field, non-loopback HTTPS or LAN/Tailscale HTTP root origin, 0600 file.
     if (!(target.protocol === "https:" || target.local || target.tailscale)) throw new HostError("target_not_local");
     const trimmed = typeof token === "string" ? token.trim() : "";

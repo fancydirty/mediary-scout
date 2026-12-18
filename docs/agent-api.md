@@ -119,7 +119,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 ### 内置原生协议参数
 
-> 本节仅在用户已明确指定、主机已有对应安装，或已完成独立调研并选定对应服务后按需查阅，不作为片源推荐。完整说明见 [sources.md#已支持的内置协议兼容](sources.md#已支持的内置协议兼容)。
+以下说明仅供已有服务或已确定接入方案时核对协议。按当前服务选择对应的一份。
 
-- **PanSou**：`POST /api/agent/sources` 还接受 `kind: "pansou"`。除顶层 `accessKey` 外，也可互斥传 `panSouAccount: {"username":"…","password":"…"}`。首次添加时已命中目标但结果不完整可以保留，核对 `check.media.status`、`matched` 与 `diagnostics`（`pluginCount`、`channelCount`、`tgReachable`）。
-- **Prowlarr** 在清单中使用固定 ID `prowlarr`，`verify` 直接查询磁力候选，不走 `POST /api/agent/sources`。主机用 `indexerIds=-2` 限定种子索引器，读取 `indexerstatus`，发现临时停用时再核对 `indexer`。这些只读接口都应允许访问。状态无法核实或仍有启用的种子索引器处于退避期时，保留已取得的候选并报告查询不完整。具备管理授权且可恢复原配置时通过 `PUT /api/agent/config` 的 `prowlarr` 字段配置。仅配对或只读权限时须在主机设置页管理。
+- [PanSou 的接入、认证与部分结果](source-protocols/pansou.md)
+- [Prowlarr 的磁力检测与索引器权限](source-protocols/prowlarr.md)

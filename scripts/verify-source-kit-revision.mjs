@@ -19,8 +19,12 @@ function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 });
 }
 
-function gitPaths(cwd, ...args) {
-  return git(cwd, ...args, "--", kit).toString().split("\0").filter(Boolean).sort();
+function directoryFiles(cwd, directory, rev) {
+  const paths = (...args) => git(cwd, ...args, "--", directory).toString().split("\0").filter(Boolean).sort();
+  if (rev) return paths("ls-tree", "-r", "-z", "--name-only", rev);
+  const tracked = paths("ls-files", "-z", "--cached");
+  const untracked = paths("ls-files", "-z", "--others", "--exclude-standard");
+  return [...new Set([...tracked, ...untracked.filter(path => !path.includes("/."))])].sort();
 }
 
 // Read bytes in one process per revision. The batch header gives a byte length,
@@ -49,9 +53,7 @@ function readFiles(cwd, revision, paths) {
 }
 
 export function listWorktreeSkillFiles(cwd = root) {
-  const tracked = gitPaths(cwd, "ls-files", "-z", "--cached");
-  const untracked = gitPaths(cwd, "ls-files", "-z", "--others", "--exclude-standard");
-  return [...new Set([...tracked, ...untracked.filter(path => !path.includes("/."))])].sort();
+  return directoryFiles(cwd, kit, null);
 }
 
 /** @param {string} markdown */
@@ -104,8 +106,7 @@ export function extractPinnedRevision(source) {
 export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {}) {
   if (snapshot === "") throw Error("Missing commit for --snapshot");
   const target = snapshot && git(repoRoot, "rev-parse", "--verify", "--end-of-options", snapshot + "^{commit}").toString().trim();
-  const committed = rev => gitPaths(repoRoot, "ls-tree", "-r", "-z", "--name-only", rev);
-  const files = target ? committed(target) : listWorktreeSkillFiles(repoRoot);
+  const files = directoryFiles(repoRoot, kit, target);
   const current = readFiles(repoRoot, target, [prompt, guide, ...files]);
   const pinnedRev = extractPinnedRevision(current.get(prompt).toString());
   try {
@@ -117,7 +118,7 @@ export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {
   const manifest = parseManifest(current.get(guide).toString());
   if (!manifest) throw Error("Missing download manifest in " + guide);
   const listed = manifest.map(path => kit + path);
-  const pinned = committed(pinnedRev);
+  const pinned = directoryFiles(repoRoot, kit, pinnedRev);
   const failures = [];
   if (new Set(listed).size !== listed.length) failures.push("Duplicate paths in " + guide);
   for (const file of new Set([...listed, ...files, ...pinned])) {
@@ -131,6 +132,13 @@ export function verifySourceKitRevision({ repoRoot = root, snapshot = null } = {
     for (const match of current.get(path).toString().matchAll(revUrl)) {
       const ref = match[1].replace(/[.,;:]$/, "");
       if (ref.endsWith("/")) continue;
+      if (ref === "docs/source-protocols/$KIND.md") {
+        const folder = "docs/source-protocols/";
+        const refs = [...directoryFiles(repoRoot, folder, target), ...directoryFiles(repoRoot, folder, pinnedRev)];
+        if (!refs.length) failures.push("Missing protocol guides: " + folder);
+        for (const file of refs) extra.add(file);
+        continue;
+      }
       if (ref.startsWith("/") || ref.includes("\\") || ref.split("/").includes("..")) throw Error("Invalid $REV path");
       if (!ref.startsWith(kit)) extra.add(ref);
     }
