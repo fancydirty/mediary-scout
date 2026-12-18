@@ -14,6 +14,7 @@ import {
 import {
   NO_SEARCH_SOURCE_MESSAGE,
   discoveryChannelsForStorageBrand,
+  queryExclusion,
   resolveWorkflowSearchAdapter,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createBootstrapPan115CookieStorageExecutor,
@@ -150,6 +151,7 @@ import {
   installedCapabilities,
   listConnectorsForUi,
   loadEnabledConnectorsWithSecrets,
+  missingSourceKey,
   readConnectorBindings,
 } from "./connector-registry";
 import { discoverySources, mediaProvider, subtitleOptions } from "./discovery-sources";
@@ -3731,18 +3733,28 @@ export async function getWorkerResourceProvider(
     const writer = !options?.readOnly && repo && accountId ? { repo, accountId } : undefined;
     const selected = mediaProvider(discoverySources(connectors, prowlarr), allowedTypes, options?.signal, writer);
     if (!selected) return unconfiguredResourceProvider;
-    // Acquisition enriches its verified target once per run. Cue only needs a
-    // metadata lookup for a source that actually requires that identity.
-    if (!options?.readOnly || !connectors.some(({ item }) => item.manifest.capabilities.mediaQuery?.requires?.includes("imdbId"))) return selected;
+    // A v1 magnet connector can use IMDb for some upstreams while still
+    // accepting keyword-only searches. Match acquisition's verified identity.
+    if (!options?.readOnly || !connectors.length) return selected;
     const scoped = settings;
     return { async search(input) {
       const context = input.mediaContext;
-      if (context && !context.imdbId) {
+      if (context && !context.imdbId && connectors.some(binding => {
+        if (missingSourceKey(binding)) return false;
+        const { item } = binding;
+        const { media, mediaQuery } = installedCapabilities(item);
+        const excluded = queryExclusion(mediaQuery, input);
+        if (excluded) return excluded.missing?.length === 1 && excluded.missing[0] === "imdbId";
+        if (item.driver || (item.definition && !item.definition.request.fields.imdbId)) return false;
+        return allowedTypes.includes("magnet") && media.includes("magnet");
+      })) {
+        options.signal?.throwIfAborted();
         try {
           const metadata = createTmdbMetadataProvider(await getTmdbAccesses(scoped));
           const { imdbId } = await metadata.getExternalIds(context.mediaType === "movie" ? "movie" : "tv", context.tmdbId);
           if (imdbId && /^tt[0-9]{7,12}$/.test(imdbId)) input = { ...input, mediaContext: { ...context, imdbId } };
         } catch { /* The provider reports the missing field; other sources remain eligible. */ }
+        options.signal?.throwIfAborted();
       }
       return selected.search(input);
     } };
