@@ -38,6 +38,7 @@
 |---|---|---|
 | macOS（Apple 芯片） | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | 已签名公证，直接打开 |
 | Windows（x64） | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | 未签名，SmartScreen 弹窗时点「仍要运行」 |
+| [ReMynd](https://remyndai.com) | - | 为你的 Mac 和 AI Agent 打造的本地照相记忆桌面应用。 |
 
 安装后打开 → 在设置里连网盘、填 AI 模型 → 搜片点「获取」。有新版本时应用会提示你下载。
 
