@@ -31,7 +31,10 @@
     "WAFFO_MERCHANT_ID": "MER_4XNDR15LYZPCUbUPbuR6R7",
     "WAFFO_STORE_ID": "STO_2YoKt7X1hcSrtPfxI861v6",
     "WAFFO_PRODUCT_MONTH": "PROD_31eSOz6AcM4qc8JZCdxsVY",
-    "WAFFO_PRODUCT_YEAR": "PROD_79sFjiouHrTNto3aeCMcf8"
+    "WAFFO_PRODUCT_YEAR": "PROD_79sFjiouHrTNto3aeCMcf8",
+    "SYNC_KEK_VERSION": "1",
+    "LEASE_KID": "test-1",
+    "LEASE_AUDIENCE": "sync-test"
   },
   // Do not emit request logs or traces for this service.
   "observability": { "enabled": false }

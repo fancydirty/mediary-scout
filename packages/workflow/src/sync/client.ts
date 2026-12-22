@@ -8,6 +8,9 @@ export const SYNC_ERROR_CODES = [
   "not_vault_owner", "assignment_changed", "unauthorized", "bad_request", "not_found", "conflict", "vault_reset",
   "device_limit_reached", "device_evicted", "device_unregistered", "payment_required",
   "rate_limited", "busy", "at_capacity", "mailbox_full", "internal_error",
+  "forbidden", "needs_host", "release_host_first", "cinema_wiping", "cinema_not_ready",
+  "ticket_expired", "otp_expired", "invalid_code", "intent_expired", "unavailable", "blob_size_mismatch",
+  "invalid_email", "mail_unavailable", "json_required", "too_large",
 ] as const;
 export type SyncErrorCode = typeof SYNC_ERROR_CODES[number];
 

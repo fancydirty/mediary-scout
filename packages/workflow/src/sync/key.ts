@@ -117,33 +117,47 @@ export async function sha256Hex(textOrBytes: string | Uint8Array): Promise<strin
   return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export interface VaultKeys {
+export interface CinemaKeys {
   vaultId: string;
-  authToken: string;
-  authHash: string;
   kId: CryptoKey;
   kRecord: Uint8Array;
   kBlob: Uint8Array;
+}
+export interface VaultKeys extends CinemaKeys {
+  authToken: string;
+  authHash: string;
 }
 
 export function importHkdf(raw: Uint8Array): Promise<CryptoKey> {
   return globalThis.crypto.subtle.importKey("raw", new Uint8Array(raw), "HKDF", false, ["deriveBits", "deriveKey"]);
 }
 
-export async function deriveVaultKeys(masterBytes: Uint8Array): Promise<VaultKeys> {
+async function derivation(masterBytes: Uint8Array) {
   if (masterBytes.byteLength !== 32) throw new TypeError("A master sync key must be 32 bytes");
   const subtle = globalThis.crypto.subtle;
   const master = await importHkdf(masterBytes);
   const salt = new Uint8Array(await subtle.digest("SHA-256", utf8.encode(PROTOCOL)));
-  const derive = async (purpose: string, length = 256) => new Uint8Array(await subtle.deriveBits(
+  return async (purpose: string, length = 256) => new Uint8Array(await subtle.deriveBits(
     { name: "HKDF", hash: "SHA-256", salt, info: utf8.encode(`${PROTOCOL}/${purpose}`) }, master, length,
   ));
-  const [vault, token, identity, kRecord, kBlob] = await Promise.all([
-    derive("vault-id", 128), derive("auth-token"), derive("entity-id"), derive("record-root"), derive("blob-root"),
+}
+
+async function cinemaKeys(derive: Awaited<ReturnType<typeof derivation>>): Promise<CinemaKeys> {
+  const [vault, identity, kRecord, kBlob] = await Promise.all([
+    derive("vault-id", 128), derive("entity-id"), derive("record-root"), derive("blob-root"),
   ]);
+  const kId = await globalThis.crypto.subtle.importKey("raw", identity, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return { vaultId: encodeBits(vault, BASE32, 5).toLowerCase(), kId, kRecord, kBlob };
+}
+
+/** Managed cinemas share the record and blob domains, never a derived bearer. */
+export async function deriveCinemaKeys(masterBytes: Uint8Array): Promise<CinemaKeys> {
+  return cinemaKeys(await derivation(masterBytes));
+}
+
+export async function deriveVaultKeys(masterBytes: Uint8Array): Promise<VaultKeys> {
+  const derive = await derivation(masterBytes);
+  const [keys, token] = await Promise.all([cinemaKeys(derive), derive("auth-token")]);
   const authToken = bytesToBase64Url(token);
-  const [authHash, kId] = await Promise.all([
-    sha256Hex(authToken), subtle.importKey("raw", identity, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
-  ]);
-  return { vaultId: encodeBits(vault, BASE32, 5).toLowerCase(), authToken, authHash, kId, kRecord, kBlob };
+  return { ...keys, authToken, authHash: await sha256Hex(authToken) };
 }

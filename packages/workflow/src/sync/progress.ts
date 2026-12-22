@@ -2,6 +2,7 @@ import {
   computeResumeFloorSeconds, hasReachedWatchedThreshold, PLAYBACK_RESUME_MIN_SECONDS, PLAYBACK_TICKS_PER_SECOND,
 } from "../playback-thresholds.js";
 import { progressLogicalKey, toMediaNamespace, type Hlc, type SyncMediaType } from "./identity.js";
+import { cinemaProgressKey } from "./cinema-records.js";
 import type { ProgressPayload } from "./merge.js";
 import { authorReplicaRecord, type ReplicaRow, type ReplicaStore } from "./replica.js";
 
@@ -103,12 +104,13 @@ export function planProgress(input: PlaybackProgressInput & { nowMs: number }, h
 }
 
 /** Atomically author a player sample and its clock. Sampling cadence belongs to the player. */
-export async function authorPlaybackProgress({ store, deviceId, nowMs = Date.now(), ...input }: PlaybackProgressInput & {
-  store: ReplicaStore; deviceId: string; nowMs?: number;
+export async function authorPlaybackProgress({ store, deviceId, nowMs = Date.now(), personal = false, ...input }: PlaybackProgressInput & {
+  store: ReplicaStore; deviceId: string; nowMs?: number; personal?: boolean;
 }): Promise<ReplicaRow<"progress"> | null> {
   const { mediaType, tmdbId, seasonNumber, episodeNumber } = progressIdentity(input);
   return authorReplicaRecord({ store, deviceId, nowMs, coll: "progress",
-    logicalKey: progressLogicalKey(toMediaNamespace(mediaType), tmdbId, seasonNumber, episodeNumber),
+    logicalKey: personal ? cinemaProgressKey(deviceId, { mediaType, tmdbId, seasonNumber, episodeNumber })
+      : progressLogicalKey(toMediaNamespace(mediaType), tmdbId, seasonNumber, episodeNumber),
     payload: (hlc, previous) => planProgress({ ...input, nowMs }, hlc, previous?.envelope.payload ?? null),
   });
 }

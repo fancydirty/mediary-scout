@@ -1,0 +1,343 @@
+import { withRequestTimeout } from "../fetch-with-timeout.js";
+import { readResponseBytes } from "../web-response.js";
+import type { Surface } from "./access.js";
+import {
+  MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type MediarySyncHttpClient,
+  type SyncBatchResult, type SyncBatchWrite, type SyncChangesPage, type SyncErrorCode, type SyncSingleWriteResult,
+} from "./client.js";
+import {
+  startLeaseClock, verifyDeviceLease, type LeaseAnchor, type LeaseBinding, type LeaseClock, type LeasePublicKeys,
+  type SignedDeviceLease, type VerifiedDeviceLease,
+} from "./device-lease.js";
+import {
+  cinemaProofFields, installationNonce, signInstallation, type CinemaIdentity, type InstallationProof,
+} from "./installation.js";
+import { base64UrlToBytes, deriveCinemaKeys, sha256Hex, type CinemaKeys } from "./key.js";
+
+type NativeSurface = Exclude<Surface, "portal">;
+type Purpose = "login" | "switch_host" | "wipe_cinema" | "delete_account";
+export interface CinemaSnapshot {
+  accountId: string; incarnation: string; hostEpoch: number; ownerSlot: string | null; ready: boolean;
+}
+export interface CinemaAccount {
+  surface: NativeSurface; accountState: string; serverTime: number; passEnd: number;
+  rights: { mayBill: boolean; mayRequestOwnDeletion: boolean };
+  sessionToken?: string; actionChallenge?: string; revision?: number; cinema?: CinemaSnapshot;
+}
+export interface OtpChallenge { challengeId: string; expiresAt: number; resendAt: number; scope?: string }
+export interface CinemaIntent { cinemaIntent: string; expiresAt: number; purpose: "switch_host" | "wipe_cinema" }
+export interface AccountDeletionIntent {
+  deletionIntent: string; operationId: string; receipt: string; revision: number; expiresAt: number;
+}
+interface Grant extends CinemaIdentity {
+  vaultId: string; deviceId: string; role: LeaseBinding["role"]; generation: string; ownerSlot: string; ready: boolean;
+  deviceSessionToken: string; sessionEnd: number; serverTime: number; lease: SignedDeviceLease; masterKey: string;
+}
+export interface DeviceGrant extends Grant {
+  keys: CinemaKeys; verifiedLease: VerifiedDeviceLease; anchor: LeaseAnchor | null;
+}
+export interface DeviceStatus {
+  accountState: "needs_host" | "expired" | "preparing"; role: LeaseBinding["role"]; hostEpoch: number;
+  ownerSlot: string | null; incarnation: string; ready: boolean; serverTime: number;
+}
+export interface CinemaRoster {
+  serverTime: number; hostEpoch: number; ownerSlot: string | null; maxDevices: number;
+  devices: { slot: string; kind: NativeSurface; role: LeaseBinding["role"]; createdAt: number; lastSeenAt: number; ownerVerified?: boolean }[];
+}
+type Existing = CinemaSnapshot & { existing: true };
+export interface V2Options {
+  installation: InstallationProof;
+  surface: NativeSurface;
+  audience: "sync-test" | "sync";
+  publicKeys: LeasePublicKeys;
+  transport?: typeof fetch;
+  /** Native distribution channel, independent of the installed device role. */
+  platform?: "ios" | "android";
+  scope?: string;
+  clock?: () => LeaseClock;
+  timeFloor?: () => number;
+}
+export type CinemaDataClient = Pick<MediarySyncHttpClient, "vaultId" | "status" | "changes" | "pushBatch" |
+  "putRecord" | "deleteRecord" | "headBlob" | "getBlob" | "putBlob" | "deleteBlob"> & {
+  managedDevice: string;
+  request(item: SyncBatchWrite): Promise<SyncSingleWriteResult>;
+};
+type Action = {
+  token?: string; identity?: CinemaIdentity; body?: unknown; binary?: Uint8Array; cas?: boolean;
+};
+const text = new TextDecoder("utf-8", { fatal: true });
+const opaque = (value: string) => {
+  if (!/^[\w-]{43}$/.test(value)) throw new TypeError("Invalid opaque identifier");
+  return value;
+};
+const malformed = () => new TypeError("Invalid cinema response");
+const bearer = (headers: Headers, token: string) => headers.set("Authorization", "Bearer " + token);
+const controlToken = (s: CinemaAccount) => {
+  if (!s.sessionToken || !/^ms2_[\w-]{43}$/.test(s.sessionToken)) throw new TypeError("Missing control session");
+  return s.sessionToken;
+};
+
+/** Fixed endpoints and pinned lease keys come from the build. Neither a QR
+ * ticket nor a failed/redirected request can select another origin or v1. */
+export class MediarySyncV2Client {
+  readonly #origin: string;
+  readonly #opts: V2Options;
+  #scope: string | undefined;
+
+  constructor(opts: V2Options) {
+    if (opts.audience !== "sync-test" && opts.audience !== "sync") throw new TypeError("Missing sync environment");
+    this.#origin = opts.audience === "sync-test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
+    this.#opts = { ...opts, publicKeys: { ...opts.publicKeys } };
+    this.#scope = opts.scope;
+  }
+
+  private headers() {
+    const h = new Headers({ "X-Mediary-Client-Proof": this.#opts.installation.clientProof });
+    if (this.#opts.platform) h.set("X-Mediary-Platform", this.#opts.platform);
+    if (this.#scope) h.set("X-Mediary-Scope", this.#scope);
+    return h;
+  }
+
+  private send<T>(method: string, path: string, headers: Headers, body: RequestInit["body"] = null, cas = false): Promise<T> {
+    const blob = path.startsWith("/v2/blobs/");
+    const transport = this.#opts.transport ?? ((target, request) => fetch(target, request));
+    const cancelUnread = (response: Response) => {
+      const stream = response.body;
+      if (stream && !stream.locked) {
+        try { void stream.cancel().catch(() => undefined); } catch { /* cancellation is best effort */ }
+      }
+    };
+    return withRequestTimeout(blob ? 60_000 : 30_000, undefined, async signal => {
+      const response = await transport(this.#origin + path, { method, headers, body, redirect: "error", credentials: "omit", signal });
+      const onAbort = () => cancelUnread(response);
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (signal.aborted) {
+          cancelUnread(response);
+          throw signal.reason;
+        }
+        if (response.redirected || response.type === "opaqueredirect") throw malformed();
+        if (method === "HEAD" && (response.status === 404 || response.ok)) return response.ok as T;
+        const rawCode = response.headers.get("X-Mediary-Sync-Error");
+        if (!response.ok && !(cas && response.status === 409 && !rawCode)) {
+          const code = SYNC_ERROR_CODES.find(item => item === rawCode) as SyncErrorCode | undefined;
+          throw new SyncHttpError(response.status, response.headers.get("Retry-After"), code ?? null);
+        }
+        if (response.status === 204) return undefined as T;
+        if (blob && method === "GET") return await readResponseBytes(response, MAX_ENCRYPTED_BLOB_BYTES, { signal }) as T;
+        const page = path.startsWith("/v2/changes?") || path === "/v2/records:batch";
+        const bytes = await readResponseBytes(response, page ? 54 * 1024 * 1024 : 300 * 1024, { signal });
+        let value;
+        try { value = JSON.parse(text.decode(bytes)); } catch { throw malformed(); }
+        if (!response.ok && (value?.ok !== false || !("conflict" in value) || !Number.isSafeInteger(value.serverTime))) {
+          throw new SyncHttpError(response.status, null);
+        }
+        return value as T;
+      } catch (error) {
+        cancelUnread(response);
+        throw error;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    });
+  }
+
+  private sign(...args: (number | string)[]) {
+    return signInstallation(this.#opts.installation, this.#origin, ...args);
+  }
+
+  async sendOtp(purpose: Purpose, target: string | CinemaAccount): Promise<OtpChallenge> {
+    const h = this.headers();
+    h.set("Content-Type", "application/json");
+    if (purpose === "login") {
+      if (typeof target !== "string") throw new TypeError("Missing email");
+      h.delete("X-Mediary-Scope");
+    } else {
+      if (typeof target === "string") throw new TypeError("Missing control session");
+      const session = await this.me(target);
+      bearer(h, controlToken(session));
+      h.set("X-Mediary-Challenge", session.actionChallenge!);
+      h.set("X-Mediary-Signature", await this.sign("otp/send", purpose, session.actionChallenge!));
+    }
+    const sent = await this.send<OtpChallenge>("POST", "/v2/otp/send", h, JSON.stringify({
+      surface: this.#opts.surface, clientProof: this.#opts.installation.clientProof, purpose,
+      ...(typeof target === "string" ? { email: target } : {}),
+    }));
+    if (purpose === "login") this.#scope = sent.scope;
+    return sent;
+  }
+
+  verifyOtp(purpose: "login", sent: OtpChallenge, code: string): Promise<CinemaAccount>;
+  verifyOtp(purpose: "delete_account", sent: OtpChallenge, code: string, account: CinemaAccount): Promise<AccountDeletionIntent>;
+  verifyOtp(purpose: "switch_host" | "wipe_cinema", sent: OtpChallenge, code: string, account: CinemaAccount): Promise<CinemaIntent>;
+  async verifyOtp(purpose: Purpose, sent: OtpChallenge, code: string, account?: CinemaAccount) {
+    const h = this.headers();
+    if (account) bearer(h, controlToken(account));
+    h.set("Content-Type", "application/json");
+    h.set("X-Mediary-Signature", await this.sign("otp/verify", purpose, sent.challengeId, code));
+    return this.send<CinemaAccount | AccountDeletionIntent | CinemaIntent>("POST", "/v2/otp/verify", h,
+      JSON.stringify({ surface: this.#opts.surface, clientProof: this.#opts.installation.clientProof,
+        purpose, challengeId: sent.challengeId, code }));
+  }
+
+  async me(account: CinemaAccount): Promise<CinemaAccount> {
+    const h = this.headers(), sessionToken = controlToken(account);
+    bearer(h, sessionToken);
+    return { ...await this.send<CinemaAccount>("GET", "/v2/me", h), sessionToken };
+  }
+
+  async logout(account: CinemaAccount) {
+    const h = this.headers(), s = await this.me(account);
+    bearer(h, controlToken(s));
+    h.set("X-Mediary-Challenge", s.actionChallenge!);
+    h.set("X-Mediary-Signature", await this.sign("logout", s.actionChallenge!));
+    return this.send<void>("POST", "/v2/logout", h);
+  }
+
+  async deleteAccount(account: CinemaAccount, intent: AccountDeletionIntent) {
+    const { deletionIntent, operationId, revision } = intent;
+    const h = this.headers();
+    bearer(h, controlToken(account));
+    h.set("Content-Type", "application/json");
+    h.set("X-Mediary-Deletion-Intent", deletionIntent);
+    h.set("Idempotency-Key", operationId);
+    h.set("X-Mediary-Signature", await this.sign("account/delete", deletionIntent, operationId, revision));
+    return this.send<{ receipt: string; acceptedAt: number }>("DELETE", "/v2/account", h, JSON.stringify({ confirm: true, revision }));
+  }
+
+  deletionStatus(receipt: string) {
+    const h = this.headers();
+    h.set("Authorization", "Receipt " + receipt);
+    return this.send<{ state: "queued" | "sweeping" | "done" }>("GET", "/v2/account/deletion", h);
+  }
+
+  private async signed<T>(method: string, path: string, action: Action) {
+    const headers = this.headers(), nonce = installationNonce();
+    headers.set("X-Mediary-Nonce", nonce);
+    const { challenge } = await this.send<{ challenge: string }>("POST", "/v2/devices/challenge", headers);
+    if (typeof challenge !== "string" || challenge.length > 220 || challenge.split(".")[1] !== nonce) throw malformed();
+    headers.delete("X-Mediary-Nonce");
+    headers.set("X-Mediary-Challenge", challenge);
+    if (action.token) bearer(headers, action.token);
+    if (action.identity) {
+      const { accountId, slot, incarnation, hostEpoch } = action.identity;
+      headers.set("X-Mediary-Account", accountId);
+      headers.set("X-Mediary-Device", opaque(slot));
+      headers.set("X-Mediary-Incarnation", incarnation);
+      headers.set("X-Mediary-Host-Epoch", String(hostEpoch));
+    }
+    const body = action.binary ? new Uint8Array(action.binary) : action.body === undefined ? null : JSON.stringify(action.body);
+    if (body !== null) headers.set("Content-Type", action.binary ? "application/octet-stream" : "application/json");
+    headers.set("X-Mediary-Digest", await sha256Hex(body ?? ""));
+    headers.set("X-Mediary-Signature", await this.sign(...await cinemaProofFields(method, path, headers)));
+    const anchor = this.#opts.clock ? startLeaseClock(this.#opts.clock(), this.#opts.timeFloor?.()) : null;
+    const result = await this.send<T>(method, path, headers, body, action.cas);
+    return { result, challenge, anchor };
+  }
+
+  private async call<T>(method: string, path: string, action: Action): Promise<T> {
+    return (await this.signed<T>(method, "/v2/" + path, action)).result;
+  }
+
+  private async issue<T extends Existing | DeviceStatus = never>(
+    path: string, action: Action, allow?: "existing" | "status",
+  ): Promise<DeviceGrant | T> {
+    const { result, challenge, anchor } = await this.signed<Grant | T>("POST", "/v2/" + path, action);
+    if (allow === "existing" && result && typeof result === "object" && "existing" in result && result.existing === true) {
+      return result as T;
+    }
+    if (allow === "status" && result && typeof result === "object" && "accountState" in result && typeof result.accountState === "string") {
+      return result as T;
+    }
+    if (!result || typeof result !== "object" || "existing" in result || "accountState" in result) throw malformed();
+    const grantResult = result as Grant;
+    const { accountId, slot, deviceId, generation, incarnation, hostEpoch, role, lease, masterKey } = grantResult;
+    if (!accountId || slot !== deviceId || generation !== incarnation || !grantResult.ownerSlot ||
+        (role === "host") !== (grantResult.ownerSlot === slot) || (this.#opts.surface === "mobile" && role !== "viewer") ||
+        (this.#opts.surface === "nas" && role !== "host") || (role !== "host" && grantResult.ready !== true) ||
+        (action.identity && (accountId !== action.identity.accountId || slot !== action.identity.slot ||
+          incarnation !== action.identity.incarnation))) throw malformed();
+    const verifiedLease = await verifyDeviceLease(lease, this.#opts.publicKeys, {
+      aud: this.#opts.audience, account: accountId, device: opaque(slot), generation, epoch: hostEpoch, role,
+      session: await sha256Hex(opaque(grantResult.deviceSessionToken)),
+    }, challenge);
+    if (!verifiedLease || grantResult.serverTime !== verifiedLease.iat || grantResult.sessionEnd !== verifiedLease.sessionEnd) throw malformed();
+    const keys = await deriveCinemaKeys(base64UrlToBytes(opaque(masterKey)));
+    if (keys.vaultId !== grantResult.vaultId) throw malformed();
+    return { ...grantResult, keys, verifiedLease, anchor };
+  }
+
+  start(account: CinemaAccount, consent: { sharingVersion: 1; library: "local" }) {
+    return this.issue<Existing>("cinema/start", { token: controlToken(account), body: consent }, "existing");
+  }
+  join(account: CinemaAccount, consent: { sharingVersion: 1; library: "cloud-only" | "merge"; expectedIncarnation?: string }) {
+    return this.issue("devices/join", { token: controlToken(account), body: consent });
+  }
+  redeem(ticket: string) {
+    return this.issue("quick-logins/redeem", { body: { ticket: opaque(ticket), kind: this.#opts.surface } });
+  }
+  refresh(identity: CinemaIdentity) {
+    return this.issue<DeviceStatus>("devices/refresh", { identity }, "status");
+  }
+  /** Resolve a lost switch response using the snapshot sent with that request. */
+  async recoverHost(previous: CinemaSnapshot) {
+    const result = await this.issue<DeviceStatus>("devices/refresh", { body: { accountId: previous.accountId,
+      expectedIncarnation: previous.incarnation, expectedHostEpoch: previous.hostEpoch, expectedOwnerSlot: previous.ownerSlot } }, "status");
+    if (result.role !== "host" || result.incarnation !== previous.incarnation || result.hostEpoch <= previous.hostEpoch ||
+        ("accountId" in result && result.accountId !== previous.accountId)) throw malformed();
+    return result;
+  }
+  ready(grant: DeviceGrant) {
+    return this.call<{ readyAt: number }>("POST", "cinema/ready", { identity: grant, token: grant.deviceSessionToken,
+      body: { expectedIncarnation: grant.incarnation, expectedHostEpoch: grant.hostEpoch } });
+  }
+  quickLogin(grant: DeviceGrant) {
+    return this.call<{ ticket: string; expiresAt: number }>("POST", "quick-logins", { identity: grant, token: grant.deviceSessionToken });
+  }
+  revokeQuickLogin(grant: DeviceGrant) {
+    return this.call<{ revoked: true }>("DELETE", "quick-logins", { identity: grant, token: grant.deviceSessionToken });
+  }
+  switchHost(account: CinemaAccount, intent: CinemaIntent, current: CinemaSnapshot, confirmation: { prepared: true; replaceHost?: boolean }) {
+    return this.issue("host/switch", { token: controlToken(account), body: { cinemaIntent: intent.cinemaIntent,
+      expectedIncarnation: current.incarnation, expectedHostEpoch: current.hostEpoch, expectedOwnerSlot: current.ownerSlot,
+      ...confirmation } });
+  }
+  wipe(account: CinemaAccount, intent: CinemaIntent, expectedIncarnation: string, confirm: true) {
+    return this.call<{ acceptedAt: number; state: "wiping" }>("DELETE", "cinema/data", { token: controlToken(account),
+      body: { cinemaIntent: intent.cinemaIntent, expectedIncarnation, confirm } });
+  }
+  devices(who: CinemaIdentity | CinemaAccount) {
+    return this.call<CinemaRoster>("GET", "devices", "slot" in who ? { identity: who } : { token: controlToken(who) });
+  }
+  remove(who: CinemaIdentity | CinemaAccount, slot: string) {
+    return this.call<{ evicted: true }>("DELETE", "devices/" + opaque(slot),
+      "slot" in who ? { identity: who } : { token: controlToken(who) });
+  }
+
+  data(grant: DeviceGrant): CinemaDataClient {
+    const auth = { identity: grant, token: grant.deviceSessionToken };
+    const blob = (id: string) => "blobs/" + opaque(id);
+    const record = (coll: string, ek: string) => "records/" + encodeURIComponent(coll) + "/" + opaque(ek);
+    return {
+      vaultId: grant.vaultId, managedDevice: grant.slot,
+      status: () => this.call("GET", "status", auth),
+      changes: (since = 0, limit = SYNC_BATCH_LIMIT) => {
+        if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(limit) || limit < 1 || limit > SYNC_BATCH_LIMIT) {
+          throw new RangeError("Invalid sync page parameters");
+        }
+        return this.call<SyncChangesPage>("GET", "changes?since=" + since + "&limit=" + limit, auth);
+      },
+      pushBatch: (items, expectedIncarnation) => this.call<SyncBatchResult>("POST", "records:batch",
+        { ...auth, body: { items, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
+      putRecord: (coll, ek, write, expectedIncarnation) => this.call<SyncSingleWriteResult>("PUT", record(coll, ek),
+        { ...auth, cas: true, body: { ...write, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
+      deleteRecord: (coll, ek, write) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
+        { ...auth, cas: true, body: write }),
+      request: item => this.call("POST", "requests", { ...auth, cas: true, body: item }),
+      headBlob: id => this.call("HEAD", blob(id), auth),
+      getBlob: id => this.call("GET", blob(id), auth),
+      putBlob: (id, bytes) => this.call("PUT", blob(id), { ...auth, binary: bytes }),
+      deleteBlob: id => this.call("DELETE", blob(id), auth),
+    };
+  }
+}

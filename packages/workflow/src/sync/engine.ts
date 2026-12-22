@@ -5,8 +5,9 @@ import {
 import { MAX_ENCRYPTED_BLOB_BYTES, MediarySyncHttpClient, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
 import { assertDeviceNotTombstoned, openSyncBlob, openSyncRecord, sealSyncBlob, sealSyncRecord, SyncCryptoError, type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
-import { advanceHlcLocal, deriveBlobId, deriveDeviceSlot, deriveEntityKey, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
-import { sha256Hex, type VaultKeys } from "./key.js";
+import { advanceHlcLocal, compareHlc, deriveBlobId, deriveDeviceSlot, deriveEntityKey, deviceShortId, isHlc, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
+import { sha256Hex, type CinemaKeys } from "./key.js";
+import type { CinemaDataClient } from "./v2-client.js";
 import {
   detectWorkspaceConflict, mergeSyncEnvelope, type DevicePayload, type LeasePayload,
   type SubtitlePayload, type WorkspaceConflict, type WorkspacePayload,
@@ -35,20 +36,21 @@ const vaultResetError = () => new SyncVaultResetError("Remote sync vault was wip
 export function mapSyncHttpError(error: unknown): unknown {
   if (!(error instanceof SyncHttpError)) return error;
   if ((error.status === 403 || error.status === 410) && error.code === "device_evicted") return evictedDeviceError();
-  if (error.status === 403 && error.code === "device_limit_reached") return new SyncDeviceLimitError("The sync group has reached its device limit");
+  if ((error.status === 403 || error.status === 409) && error.code === "device_limit_reached") return new SyncDeviceLimitError("The sync group has reached its device limit");
   if (error.status === 402 || error.code === "payment_required") return new SyncPaymentRequiredError("Sync requires an active subscription");
   return error;
 }
 
 function failSyncWrite(error: unknown): never {
   const mapped = mapSyncHttpError(error);
-  if (mapped instanceof SyncHttpError && mapped.status === 409) throw vaultResetError();
+  if (mapped instanceof SyncHttpError && mapped.status === 409 &&
+      (mapped.code === null || mapped.code === "conflict" || mapped.code === "vault_reset")) throw vaultResetError();
   throw mapped;
 }
 
 export interface SyncCycleOptions {
-  client: MediarySyncHttpClient;
-  keys: VaultKeys;
+  client: MediarySyncHttpClient | CinemaDataClient;
+  keys: CinemaKeys;
   adapter: SyncStorageAdapter;
   deviceId: string;
   pageSize?: number;
@@ -86,12 +88,35 @@ function subtitleHash(coll: SyncCollection, envelope: SyncEnvelope): string | nu
 
 const exportEnvelope = (coll: SyncCollection, envelope: SyncEnvelope) => coll === "drive" ? sanitizeDriveEnvelope(envelope) : envelope;
 
-async function recordWrite(keys: VaultKeys, coll: SyncCollection, ek: string, expectedRev: number, envelope: SyncEnvelope): Promise<SyncBatchWrite> {
+function compactOwnManagedProgress(client: SyncCycleOptions["client"], coll: SyncCollection, envelope: SyncEnvelope): SyncEnvelope {
+  if (!("managedDevice" in client) || coll !== "progress" ||
+      !envelope.logicalKey.startsWith(`personal:${client.managedDevice}:`) ||
+      !envelope.mergeState?.length ||
+      !envelope.mergeState.every(version => version.deviceId === client.managedDevice)) {
+    return envelope;
+  }
+  const { mergeState, ...rest } = envelope;
+  let hlc = rest.hlc;
+  for (const version of mergeState) {
+    if (compareHlc(version.hlc, hlc) > 0) hlc = version.hlc;
+  }
+  if (!rest.deleted && rest.payload && typeof rest.payload === "object") {
+    const resetAt = (rest.payload as { resetAt?: unknown }).resetAt;
+    if (typeof resetAt === "string" && isHlc(resetAt) && compareHlc(resetAt, hlc) > 0) {
+      hlc = resetAt.endsWith(`-${deviceShortId(client.managedDevice)}`)
+        ? resetAt
+        : receiveHlcRemote(hlc, resetAt, 0, client.managedDevice);
+    }
+  }
+  return { ...rest, hlc };
+}
+
+async function recordWrite(keys: CinemaKeys, coll: SyncCollection, ek: string, expectedRev: number, envelope: SyncEnvelope): Promise<SyncBatchWrite> {
   const ct = await sealSyncRecord(keys, { ...envelope, coll, ek, targetRev: expectedRev + 1 });
   return { coll, ek, expectedRev, deleted: envelope.deleted, hlc: envelope.hlc, device: envelope.deviceId, ct };
 }
 
-async function recordEnvelope(keys: VaultKeys, coll: SyncCollection, ek: string, record: SyncStoredRecord): Promise<SyncEnvelope> {
+async function recordEnvelope(keys: CinemaKeys, coll: SyncCollection, ek: string, record: SyncStoredRecord): Promise<SyncEnvelope> {
   const { v: _version, coll: _coll, ...envelope } = await openSyncRecord(keys, { ...record, coll, ek });
   return envelope;
 }
@@ -133,7 +158,8 @@ async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: Page
   const localEnvelope = local && exportEnvelope(coll, local.envelope);
   // Lease state is server-authoritative. Never synthesize or re-push a merged lease.
   const remoteEnvelope = exportEnvelope(coll, decoded);
-  const envelope = localEnvelope && coll !== "lease" ? mergeSyncEnvelope(coll, localEnvelope, remoteEnvelope) : remoteEnvelope;
+  const merged = localEnvelope && coll !== "lease" ? mergeSyncEnvelope(coll, localEnvelope, remoteEnvelope) : remoteEnvelope;
+  const envelope = compactOwnManagedProgress(client, coll, merged);
   if (coll === "workspace" && localEnvelope) {
     const conflict = detectWorkspaceConflict(localEnvelope as SyncEnvelope<WorkspacePayload>, remoteEnvelope as SyncEnvelope<WorkspacePayload>);
     if (conflict) work.workspaceConflicts.push(conflict);
@@ -155,7 +181,7 @@ async function ensureRemoteBlob(
     } catch (error) {
       // HEAD deliberately responds 401, not 404, before lazy vault creation.
       // Only a fresh authenticated status asserting absence permits an upload.
-      if (!(error instanceof SyncHttpError) || error.status !== 401 || (await client.status()).exists) throw error;
+      if ("managedDevice" in client || !(error instanceof SyncHttpError) || error.status !== 401 || (await client.status()).exists) throw error;
     }
   }
   const source = await adapter.readBlob?.(sha256);
@@ -184,7 +210,8 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
   // Server hints may lower the v1 limit, not make an oversized item poison its whole batch.
   const maxRecordBytes = Math.min(options.maxRecordBytes ?? MAX_RECORD_BYTES, MAX_RECORD_BYTES);
   assertVault(options);
-  const slot = { deviceSlot: await deriveDeviceSlot(keys.kId, deviceId) };
+  if ("managedDevice" in client && client.managedDevice !== deviceId) throw new TypeError("Wrong cinema installation");
+  const slot = { deviceSlot: "managedDevice" in client ? client.managedDevice : await deriveDeviceSlot(keys.kId, deviceId) };
   const ownEvictedAt = async () => deviceEvictedAt((await adapter.getLocalRecord("device", deviceId))?.envelope);
   const checkpoint = await adapter.loadCheckpoint();
   let { cursor, hlc, incarnation = null } = checkpoint;
@@ -211,6 +238,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
   };
   do {
     const page = await client.changes(cursor, pageSize, slot).catch((error: unknown) => { throw mapSyncHttpError(error); });
+    if ("managedDevice" in client && (!page.exists || page.device !== "live")) throw evictedDeviceError();
     if (page.device === "evicted") throw evictedDeviceError();
     if (firstPage && typeof (await ownEvictedAt()) === "number") throw evictedDeviceError();
     if ((cursor > 0 || incarnation) && (!page.exists || (incarnation && page.incarnation && page.incarnation !== incarnation))) {
@@ -234,6 +262,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
           }
         }
       }
+      if ("managedDevice" in client) throw evictedDeviceError();
       const claimed = await client.claimDevice(slot.deviceSlot, incarnation).catch(failSyncWrite);
       if (incarnation && claimed.incarnation && claimed.incarnation !== incarnation) throw vaultResetError();
       if (claimed.device.evictedAt != null) throw evictedDeviceError();

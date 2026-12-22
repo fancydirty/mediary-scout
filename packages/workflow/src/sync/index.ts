@@ -1,4 +1,9 @@
 export * from "./adapter.js";
+export * from "./access.js";
+export * from "./device-lease.js";
+export * from "./installation.js";
+export * from "./v2-client.js";
+export * from "./cinema-records.js";
 export * from "./client.js";
 export * from "./codec.js";
 export * from "./engine.js";
@@ -9,7 +14,7 @@ export {
 } from "./replica.js";
 export * from "./identity.js";
 export {
-  base64UrlToBytes, bytesToBase64Url, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,
+  base64UrlToBytes, bytesToBase64Url, deriveCinemaKeys, type CinemaKeys, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,
   parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, sha256Hex, type SyncPairing, type VaultKeys,
 } from "./key.js";
 export * from "./merge.js";

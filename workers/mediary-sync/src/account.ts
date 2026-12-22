@@ -1,11 +1,13 @@
 import { deleteAccount, deletionStatus, type Background } from "./account-deletion.js";
 import { installation, OPAQUE_ID } from "./auth.js";
-import { billingConfig, waffoConfig, type BillingBindings } from "./billing-env.js";
+import { billingConfig, unavailable, waffoConfig, type BillingBindings } from "./billing-env.js";
+import { cinemaPath, handleCinema } from "./cinema.js";
 import { badRequest, describeControl, forbidden, logout, mayBill, requireControl } from "./control.js";
 import { isObject, readJson } from "./handler.js";
 import { createOrder, getOrders } from "./orders.js";
 import { sendOtp, verifyOtp } from "./otp.js";
 import { webhook } from "./pass-reconcile.js";
+import { selectTenant } from "./review-tenant.js";
 import { HttpError } from "./store.js";
 
 // V2 is kept out of the v1 mobile-testing bundle and never inherits its CORS.
@@ -23,16 +25,20 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
     const key = request.method + " " + url.pathname;
     const hook = key === "POST /v2/billing/waffo/webhook";
     const order = /^\/v2\/orders(?:\/([\w-]{1,128})(\/check)?)?$/.exec(url.pathname);
-    const config = billingConfig(env);
-    if (url.origin !== config.origin) throw forbidden();
-    const waffo = hook || order ? waffoConfig(env) : null;
-    if (hook && waffo) return webhook(request, config.db, waffo, clock);
+    if (cinemaPath.test(url.pathname) && env.MEDIARY_SYNC_ENV === undefined) throw unavailable();
+    const root = billingConfig(env);
+    if (url.origin !== root.origin) throw forbidden();
+    if (hook) return webhook(request, root.db, waffoConfig(env), clock);
+    const config = await selectTenant(request, env, root, clock());
     const origin = request.headers.get("Origin");
     if (origin !== null && origin !== config.origin) throw forbidden();
+    if (cinemaPath.test(url.pathname)) return handleCinema(request, env, config, clock, ctx);
     const before = url.searchParams.get("before");
     if (url.hash || (url.search && (key !== "GET /v2/orders" || url.searchParams.size !== 1 ||
         !before || !OPAQUE_ID.test(before)))) throw badRequest();
-    if (order && waffo) {
+    if (order) {
+      if (config.review) throw forbidden();
+      const waffo = waffoConfig(env);
       const ref = order[1];
       const check = Boolean(order[2]);
       const create = key === "POST /v2/orders";
@@ -65,9 +71,11 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
     }
     const body = hasBody ? await readJson(request, 4096, isLogout) : {};
     if (!isObject(body)) throw badRequest();
+    const tenant = key === "POST /v2/otp/send" && body.purpose === "login"
+      ? await selectTenant(request, env, root, clock(), body) : config;
     const client = await installation(key.startsWith("POST /v2/otp/") ? body.clientProof :
-      request.headers.get("X-Mediary-Client-Proof"), config.sessionKey);
-    if (key === "POST /v2/otp/send") return sendOtp(request, body, config, client, clock);
+      request.headers.get("X-Mediary-Client-Proof"), tenant.sessionKey);
+    if (key === "POST /v2/otp/send") return sendOtp(request, body, tenant, client, clock);
     if (key === "POST /v2/otp/verify") return verifyOtp(request, body, config, client, clock);
     const session = await requireControl(request, config, client, clock());
     if (key === "DELETE /v2/account") return deleteAccount(request, body, config, session, client, clock, ctx);
@@ -80,10 +88,14 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
   try { response = await route(); }
   catch (error) {
     const safe = error instanceof HttpError ? error : new HttpError(503, "unavailable", 5);
-    response = Response.json({ error: safe.code }, { status: safe.status });
+    response = Response.json({ error: safe.code }, { status: safe.status, headers: { "X-Mediary-Sync-Error": safe.code } });
     if (safe.retryAfter !== undefined) response.headers.set("Retry-After", String(safe.retryAfter));
   }
   response.headers.set("Cache-Control", "no-store");
   response.headers.set("X-Content-Type-Options", "nosniff");
+  if (request.method === "HEAD" && response.body) {
+    await response.body.cancel();
+    return new Response(null, { status: response.status, headers: response.headers });
+  }
   return response;
 }

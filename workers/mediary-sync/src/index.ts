@@ -6,6 +6,7 @@ import { createD1Store, hasBillingSchema, type D1Database } from "./d1-store.js"
 import { handleSync, HEADERS } from "./handler.js";
 import { reconcileDue } from "./pass-reconcile.js";
 import { servePortal } from "./portal.js";
+import { maintainReviews } from "./review-tenant.js";
 import type { BlobBucket } from "./store.js";
 
 export interface Env extends BillingBindings {
@@ -37,6 +38,7 @@ async function scheduledMaintenance(env: Env, now: number, cron?: string) {
     work.push(maintain(createD1Store(env.DB, schema), env.BLOBS, now, { managed: runManaged, clock }));
   }
   if (runManaged && env.WAFFO_ENVIRONMENT !== undefined) work.push(reconcileDue(env, now, clock));
+  if (runManaged) work.push(maintainReviews(env, billingConfig(env), now, clock));
   const results = await Promise.allSettled(work);
   if (results.some(r => r.status === "rejected")) throw new Error("Maintenance incomplete");
   if (configError !== undefined) throw configError;

@@ -18,12 +18,13 @@ export const badRequest = () => new HttpError(400, "bad_request");
 export interface Control {
   id: string; email_tag: string; email_box: number[] | Uint8Array; revision: number; vault_id: string | null;
   expires_at: number; owner_slot: string | null; ready_at: number | null; wiping: number | null;
+  incarnation: string | null; host_epoch: number | null;
   client_tag: string; surface: Surface; digest: string; session_end: number;
 }
 
 export function sessionQuery(config: BillingConfig, digest: string, clientTag: string, now: number) {
   return config.db.prepare(`SELECT a.id,a.email_tag,a.email_box,a.revision,a.vault_id,a.expires_at,
-      v.owner_slot,v.ready_at,v.wiping,s.client_tag,s.surface,s.digest,s.expires_at session_end
+      v.owner_slot,v.ready_at,v.wiping,v.incarnation,v.host_epoch,s.client_tag,s.surface,s.digest,s.expires_at session_end
     FROM login_sessions s JOIN sync_accounts a ON s.account_id=a.id LEFT JOIN vaults v ON v.id=a.vault_id
     WHERE s.digest=? AND s.client_tag=? AND s.revoked_at IS NULL AND s.verified_at<=? AND s.expires_at>? AND a.deleted_at IS NULL`)
     .bind(digest, clientTag, now, now);
@@ -70,6 +71,7 @@ export async function requireControl(request: Request, config: BillingConfig, cl
   const digest = await sessionDigest(config, token);
   const session = await sessionQuery(config, digest, client.tag, now).first<Control>();
   if (!session || (session.surface === "portal") !== Boolean(web.length)) throw unauthorized();
+  if (config.review && (!sameHash(config.review.tag, session.email_tag) || now >= config.review.until)) throw unauthorized();
   checkSurface(request, config, session.surface, await mac(config.sessionKey, "csrf", digest));
   return session;
 }
@@ -89,6 +91,10 @@ export async function describeControl(config: BillingConfig, session: Control, n
     purgeAt: session.vault_id && session.expires_at ? session.expires_at + RETENTION_MS : null,
     email: await controlEmail(config, session), sessionExpiresAt: session.session_end,
     actionChallenge: `${now}.${nonce}.${signature}`,
+    ...(session.surface !== "portal" && session.vault_id ? { cinema: {
+      accountId: session.id, incarnation: session.incarnation, hostEpoch: session.host_epoch,
+      ownerSlot: session.owner_slot, ready: session.ready_at !== null,
+    } } : {}),
     ...(session.surface === "portal" ? { csrfToken: await mac(config.sessionKey, "csrf", session.digest) } : {}),
   };
 }

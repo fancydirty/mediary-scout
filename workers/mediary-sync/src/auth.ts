@@ -42,7 +42,7 @@ export async function mac(secret: string, ...fields: (string | number)[]) {
   return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function boxKey(secret: string) {
+export async function boxKey(secret: string) {
   // Secrets are opaque strings. Normalize the dedicated high-entropy secret to
   // an AES-256 key without assuming a Wrangler-specific text encoding.
   return crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", encoder.encode(secret)),

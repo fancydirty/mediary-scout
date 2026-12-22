@@ -4,7 +4,8 @@ import { SyncHttpError, type MediarySyncHttpClient } from "./client.js";
 import { openSyncRecord, sealSyncRecord, type SyncEnvelope } from "./codec.js";
 import { mapSyncHttpError, SyncVaultResetError } from "./engine.js";
 import { advanceHlcLocal, deriveEntityKey, type Hlc } from "./identity.js";
-import type { VaultKeys } from "./key.js";
+import type { CinemaKeys } from "./key.js";
+import type { CinemaDataClient } from "./v2-client.js";
 
 export const ACQUIRE_TICKET_TTL_MS = 600_000;
 export const ACQUIRE_TICKET_RENEW_AT_MS = 300_000;
@@ -117,8 +118,8 @@ export type CasLeaseOutcome =
   | { ok: false; current: { rev: number; envelope: SyncEnvelope } | null; serverTime: number; incarnation: string | null };
 
 export async function casLeaseRecord(options: {
-  client: MediarySyncHttpClient;
-  keys: VaultKeys;
+  client: MediarySyncHttpClient | CinemaDataClient;
+  keys: CinemaKeys;
   deviceId: string;
   logicalKey: string;
   expectedRev: number;
@@ -154,7 +155,8 @@ export async function casLeaseRecord(options: {
   const write = { expectedRev, deleted, hlc, device: deviceId, ct,
     ...(logicalKey === CINEMA_KEY && expectedRev === 0 && !deleted ? { initializeCinema: true } : {}) };
   const { handoff } = options;
-  const result = await (handoff
+  if (handoff && "managedDevice" in client) throw new TypeError("Use the verified host switch operation");
+  const result = await (handoff && "handoff" in client
     ? client.handoff({ ...write, coll: "lease", ek }, handoff.previousSlot, handoff.nextSlot, handoff.incarnation)
     : client.putRecord("lease", ek, write, incarnation)).catch(fail);
   if (incarnation !== null && (result.incarnation !== undefined ? result.incarnation !== incarnation : !result.ok && result.conflict === null)) {

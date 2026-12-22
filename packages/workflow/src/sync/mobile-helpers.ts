@@ -1,5 +1,6 @@
 import { isFreeLlmPreset as isSharedFreePreset } from "../model-gate-shared.js";
 import type { DevicePresence } from "./client.js";
+import { cinemaExecutorsV2 } from "./cinema.js";
 import type { SyncEnvelope } from "./codec.js";
 import { isSyncDriveProvider } from "./drive.js";
 import { acquireTicketLogicalKey, deriveDeviceSlot, leaseLogicalKey, MAX_GROUP_DEVICES, titleLogicalKey, toMediaNamespace } from "./identity.js";
@@ -152,6 +153,9 @@ export async function buildPortableRoster(input: {
   presence?: { supported: boolean; serverTime: number; devices: readonly DevicePresence[] } | null | undefined;
   patrolLease?: SyncEnvelope | null | undefined;
   fallbackNowMs?: number | undefined;
+  /** Managed device IDs are the server-assigned slots. Only the current
+   * server pointer can designate an executor, regardless of profile claims. */
+  cinema?: { ownerSlot: string | null; hostEpoch: number };
 }): Promise<{ items: PortableRosterItem[]; executors: RosterDevice[]; usedSlots: number; maxSlots: typeof MAX_GROUP_DEVICES; presenceSupported: boolean }> {
   const { kId, selfDeviceId, deviceEnvelopes, presence, patrolLease } = input;
   const serverNow = presence?.serverTime ?? input.fallbackNowMs ?? Date.now();
@@ -174,9 +178,12 @@ export async function buildPortableRoster(input: {
   const items: PortableRosterItem[] = [];
   const executors: RosterDevice[] = [];
   const matched = new Set<string>();
-  const joined = await Promise.all([...profiles.values()].map(async ({ profile }) => ({ profile, slot: await deriveDeviceSlot(kId, profile.deviceId) })));
+  const joined = await Promise.all([...profiles.values()].map(async ({ profile }) => ({
+    profile, slot: input.cinema ? profile.deviceId : await deriveDeviceSlot(kId, profile.deviceId),
+  })));
   for (const { profile, slot } of joined) {
     const observed = presenceBySlot.get(slot);
+    if (input.cinema && (!presence?.supported || !observed)) continue;
     matched.add(slot);
     if (profile.evictedAt != null || observed?.evictedAt != null) continue;
     const lastSeenAt = observed?.lastSeenAt ?? null;
@@ -191,11 +198,22 @@ export async function buildPortableRoster(input: {
     const { slot, lastSeenAt } = device;
     if (matched.has(slot) || device.evictedAt != null) continue;
     const tier = classifyDevicePresence(lastSeenAt, serverNow);
-    items.push({ id: `slot:${slot}`, slot, label: "同步组设备", platformKind: "unknown", role: "follower",
-      unprofiled: true, self: false, holdsPatrol: false, acquireTargets: [], presenceTier: tier, lastSeenAt, online: tier === "online" });
+    items.push({ id: input.cinema ? slot : `slot:${slot}`, slot, label: "同步组设备", platformKind: "unknown", role: "follower",
+      unprofiled: true, self: !!input.cinema && slot === selfDeviceId, holdsPatrol: false, acquireTargets: [], presenceTier: tier, lastSeenAt, online: tier === "online" });
   }
   const presenceSupported = presence?.supported ?? false;
   // D1 owns capacity even if an encrypted profile is missing, stale, or evicted.
   const usedSlots = presenceSupported ? [...presenceBySlot.values()].filter(d => d.evictedAt == null).length : items.length;
+  if (input.cinema) {
+    const { hostEpoch, ownerSlot } = input.cinema;
+    const assigned = cinemaExecutorsV2(executors, Number.isSafeInteger(hostEpoch) && hostEpoch > 0 ? ownerSlot : null);
+    for (const item of items) {
+      const current = assigned.find(d => d.slot === item.slot);
+      item.role = current?.role ?? "follower";
+      item.acquireTargets = current?.acquireTargets ?? [];
+      item.holdsPatrol = item.role === "primary" && item.holdsPatrol;
+    }
+    return { items, executors: assigned, usedSlots, maxSlots: MAX_GROUP_DEVICES, presenceSupported };
+  }
   return { items, executors, usedSlots, maxSlots: MAX_GROUP_DEVICES, presenceSupported };
 }

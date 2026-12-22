@@ -89,12 +89,14 @@ it("does not switch installations, surface, session, purpose or address when reu
   expect((await app.verify(deletion, "login")).status).toBe(410);
   expect((await app.verify(deletion, "delete_account", s2)).status).toBe(410);
   for (const purpose of ["wipe_cinema", "switch_host"] as const) {
-    expect((await app.verify(deletion, purpose, s)).status).toBe(410);
-    f.advance();
-    const different = await app.send(purpose, await app.refresh(s));
-    expect((await app.verify(different, "delete_account", s)).status).toBe(410);
-    const result = await app.verify(different, purpose, s);
-    expect(await result.json()).toEqual({ verified: true, purpose, serverTime: f.clock.now });
+    const beforeMail = f.deliveries.length;
+    const beforeBuckets = count("otp_window");
+    const blocked = await app.sendRequest(purpose, await app.refresh(s));
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({ error: "needs_host" });
+    expect((await app.verify(deletion, purpose, s)).status).toBe(409);
+    expect(f.deliveries).toHaveLength(beforeMail);
+    expect(count("otp_window")).toBe(beforeBuckets);
   }
   expect(count("deletion_intents")).toBe(0);
   expect((await app.verify(deletion, "delete_account", s)).status).toBe(200);
@@ -263,4 +265,39 @@ it("does not consume a known mobile login if the session insert silently affects
 it("detects guard CHECK failures wrapped in a D1_ERROR cause chain", () => {
   expect(guardMiss(new Error("D1_ERROR", { cause: new Error("CHECK constraint failed: n=1: SQLITE_CONSTRAINT") }))).toBe(true);
   expect(guardMiss(new Error("D1_ERROR", { cause: new Error("CHECK constraint failed: attempts BETWEEN 0 AND 5") }))).toBe(false);
+});
+
+it("rejects switch_host and wipe_cinema OTP requests for mobile/portal, no cinema, and wiping cinema before mailing or charging", async () => {
+  const desktop = await device(f, "desktop");
+  const desktopSession = await desktop.login();
+  f.advance();
+  const phone = await device(f, "mobile");
+  const phoneSession = await phone.login();
+  f.advance();
+  const web = await device(f, "portal");
+  const webSession = await web.login();
+  const mailCount = f.deliveries.length;
+  const bucketCount = count("otp_window");
+  for (const purpose of ["switch_host", "wipe_cinema"] as const) {
+    const mRes = await phone.sendRequest(purpose, phoneSession);
+    expect(mRes.status).toBe(403);
+    expect(await mRes.json()).toEqual({ error: "forbidden" });
+    const wRes = await web.sendRequest(purpose, webSession);
+    expect(wRes.status).toBe(403);
+    expect(await wRes.json()).toEqual({ error: "forbidden" });
+    const dRes = await desktop.sendRequest(purpose, desktopSession);
+    expect(dRes.status).toBe(409);
+    expect(await dRes.json()).toEqual({ error: "needs_host" });
+  }
+  f.sql.prepare("INSERT INTO vaults(id,auth_hash,incarnation,created_at,last_seen_at,wiping) VALUES('v1','!managed','inc1',?,?,0)")
+    .run(f.clock.now, f.clock.now);
+  f.sql.prepare("UPDATE sync_accounts SET vault_id='v1',master_box='box',kek_version=1").run();
+  f.sql.prepare("UPDATE vaults SET wiping=1 WHERE id='v1'").run();
+  for (const purpose of ["switch_host", "wipe_cinema"] as const) {
+    const wipingRes = await desktop.sendRequest(purpose, desktopSession);
+    expect(wipingRes.status).toBe(409);
+    expect(await wipingRes.json()).toEqual({ error: "cinema_wiping" });
+  }
+  expect(f.deliveries).toHaveLength(mailCount);
+  expect(count("otp_window")).toBe(bucketCount);
 });

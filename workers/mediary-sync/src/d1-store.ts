@@ -34,6 +34,41 @@ export async function hasBillingSchema(db: D1Database): Promise<boolean> {
   return true;
 }
 
+// Both protocols share the same revision, sequence, tombstone and conflict
+// semantics. Authorization is supplied by the caller in the same D1 batch.
+export function recordCas(db: D1Database, vaultId: string, items: RecordInput[], now: number,
+  writeAccess: string, writeKey: Value[]) {
+  const stmt = (sql: string, ...values: Value[]) => db.prepare(sql).bind(...values);
+  const statements: D1PreparedStatement[] = [];
+  for (const item of items) {
+    // The INSERT path is legal only at rev 0. For existing rows, the
+    // upsert's compare and trigger-based sequence allocation are atomic.
+    statements.push(stmt(`INSERT INTO records (vault_id, coll, ek, rev, seq, deleted, hlc, device, ct, updated_at)
+      SELECT v.id, ?, ?, 1, v.next_seq + 1, ?, ?, ?, ?, ? FROM vaults v WHERE ${writeAccess}
+        AND (? = 0 OR EXISTS (SELECT 1 FROM records WHERE vault_id = v.id AND coll = ? AND ek = ?))
+      ON CONFLICT(vault_id, coll, ek) DO UPDATE SET rev = records.rev + 1, seq = excluded.seq,
+        deleted = excluded.deleted, hlc = excluded.hlc, device = excluded.device,
+        ct = excluded.ct, updated_at = excluded.updated_at
+      WHERE records.rev = ? RETURNING rev, seq`, item.coll, item.ek, Number(item.deleted),
+    item.hlc, item.device, item.ct, now, ...writeKey, item.expectedRev, item.coll, item.ek, item.expectedRev));
+    // SQLite changes() counts the preceding top-level statement, not the
+    // trigger. Read conflict ciphertext inside the very same transaction.
+    statements.push(stmt(`SELECT ${recordFields} FROM records
+      WHERE vault_id = ? AND coll = ? AND ek = ? AND changes() = 0
+        AND EXISTS (SELECT 1 FROM vaults v WHERE ${writeAccess})`, vaultId, item.coll, item.ek, ...writeKey));
+  }
+  return statements;
+}
+
+export function casOutcomes(items: RecordInput[], results: D1Result<unknown>[]) {
+  return items.map((_, i): CasResult => {
+    const write = results[i * 2]?.results[0] as { rev: number; seq: number } | undefined;
+    if (write) return { ok: true, rev: write.rev, seq: write.seq };
+    const current = results[i * 2 + 1]?.results[0] as RecordRow | undefined;
+    return { ok: false, conflict: current ? envelope(current) : null };
+  });
+}
+
 export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
   // Deletion detaches the account before it can release the old R2 prefix.
   // Apply the same predicate to v1 access, both legacy GC gates and old locks.
@@ -219,23 +254,7 @@ export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
         if (owner.initialize) writeKey.push(items[0]!.ek);
       }
       const statements = [stmt(`SELECT incarnation FROM vaults v WHERE ${writeAccess}`, ...writeKey)];
-      for (const item of items) {
-        // The INSERT path is legal only at rev 0. For existing rows, the
-        // upsert's compare and trigger-based sequence allocation are atomic.
-        statements.push(stmt(`INSERT INTO records (vault_id, coll, ek, rev, seq, deleted, hlc, device, ct, updated_at)
-          SELECT v.id, ?, ?, 1, v.next_seq + 1, ?, ?, ?, ?, ? FROM vaults v WHERE ${writeAccess}
-            AND (? = 0 OR EXISTS (SELECT 1 FROM records WHERE vault_id = v.id AND coll = ? AND ek = ?))
-          ON CONFLICT(vault_id, coll, ek) DO UPDATE SET rev = records.rev + 1, seq = excluded.seq,
-            deleted = excluded.deleted, hlc = excluded.hlc, device = excluded.device,
-            ct = excluded.ct, updated_at = excluded.updated_at
-          WHERE records.rev = ? RETURNING rev, seq`, item.coll, item.ek, Number(item.deleted),
-        item.hlc, item.device, item.ct, now, ...writeKey, item.expectedRev, item.coll, item.ek, item.expectedRev));
-        // SQLite changes() counts the preceding top-level statement, not the
-        // trigger. Read conflict ciphertext inside the very same transaction.
-        statements.push(stmt(`SELECT ${recordFields} FROM records
-          WHERE vault_id = ? AND coll = ? AND ek = ? AND changes() = 0
-            AND EXISTS (SELECT 1 FROM vaults v WHERE ${writeAccess})`, key.id, item.coll, item.ek, ...writeKey));
-      }
+      statements.push(...recordCas(db, key.id, items, now, writeAccess, writeKey));
       if (owner?.initialize) {
         statements.push(stmt(`UPDATE vaults AS v SET cinema_ek = ? WHERE ${writeAccess}
           AND EXISTS (SELECT 1 FROM records r WHERE r.vault_id = v.id AND r.coll = 'lease' AND r.ek = ? AND r.deleted = 0)`,
@@ -251,12 +270,7 @@ export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
       const vault = results[0]?.results[0] as Pick<Vault, "incarnation"> | undefined;
       if (!vault && owner) throw notVaultOwner();
       if (!vault) return null;
-      return { incarnation: vault.incarnation, results: items.map((_, i): CasResult => {
-        const write = results[i * 2 + 1]?.results[0] as { rev: number; seq: number } | undefined;
-        if (write) return { ok: true, rev: write.rev, seq: write.seq };
-        const current = results[i * 2 + 2]?.results[0] as RecordRow | undefined;
-        return { ok: false, conflict: current ? envelope(current) : null };
-      }) };
+      return { incarnation: vault.incarnation, results: casOutcomes(items, results.slice(1)) };
     },
     getBlob: (vaultId, blobId) => stmt(`SELECT size_bytes FROM blobs WHERE vault_id = ? AND blob_id = ?`,
       vaultId, blobId).first<BlobRow>(),

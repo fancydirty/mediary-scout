@@ -26,7 +26,7 @@ const notFound = () => new HttpError(404, "not_found");
 const json = (value: object, status = 200) => Response.json(value, { status });
 
 // Keep peak response memory bounded when a page contains many large envelopes.
-function jsonList(before: string, entries: Iterable<object>, after: string): Response {
+export function jsonList(before: string, entries: Iterable<object>, after: string): Response {
   const encoder = new TextEncoder();
   const iterator = (function* () {
     yield before;
@@ -84,7 +84,7 @@ function isLabel(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 64;
 }
 
-function itemInput(raw: unknown, path?: { coll: string; ek: string; tombstone: boolean }): RecordInput {
+export function itemInput(raw: unknown, path?: { coll: string; ek: string; tombstone: boolean }): RecordInput {
   if (!isObject(raw)) throw badRequest();
   const { expectedRev, hlc, device, ct } = raw;
   const coll = path?.coll ?? raw.coll;
@@ -99,7 +99,7 @@ function itemInput(raw: unknown, path?: { coll: string; ek: string; tombstone: b
   return { coll, ek, expectedRev, deleted, hlc, device, ct };
 }
 
-function queryInt(params: URLSearchParams, key: string, fallback: number, min: number, max: number): number {
+export function queryInt(params: URLSearchParams, key: string, fallback: number, min: number, max: number): number {
   const values = params.getAll(key);
   if (!values.length) return fallback;
   const value = values[0] ?? "";

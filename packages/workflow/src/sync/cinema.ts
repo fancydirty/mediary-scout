@@ -29,8 +29,14 @@ export function readCinemaPolicy(record?: Pick<SyncEnvelope, "logicalKey" | "del
   return p as CinemaPolicy;
 }
 
-/** Membership survives a sleep. Only an explicitly designated standby may
- * take new work in the host's absence. A legacy roster keeps its v1 rules. */
+/** The server's current pointer alone assigns work. An offline host queues
+ * requests until it returns or the holder completes an explicit handoff. */
+export function cinemaExecutorsV2(roster: readonly RosterDevice[], ownerSlot: string | null): RosterDevice[] {
+  return roster.map(d => d.slot === ownerSlot && d.platformKind !== "mobile" && d.evictedAt == null
+    ? { ...d, role: "primary" } : { ...d, role: "follower", holdsPatrol: false, acquireTargets: [] });
+}
+
+/** @deprecated Legacy v1 roster only, until the existing callers switch. */
 export function cinemaExecutors(roster: RosterDevice[], policy?: CinemaPolicy | null): RosterDevice[] {
   if (!policy) return roster;
   const hostOnline = roster.some(d => d.deviceId === policy.hostId && d.online && d.evictedAt == null);

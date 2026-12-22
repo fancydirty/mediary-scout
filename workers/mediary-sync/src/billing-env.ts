@@ -24,9 +24,28 @@ export interface BillingBindings {
   WAFFO_PRODUCT_MONTH?: string;
   WAFFO_PRODUCT_YEAR?: string;
   WAFFO_PRIVATE_KEY?: string;
+  SYNC_KEK_VERSION?: string;
+  SYNC_KEK?: string;
+  SYNC_KEK_PREVIOUS?: string;
+  LEASE_KID?: string;
+  LEASE_AUDIENCE?: string;
+  LEASE_ED25519_PRIVATE_KEY?: string;
+  APPLE_REVIEW_ENABLED?: string;
+  APPLE_REVIEW_FROM?: string;
+  APPLE_REVIEW_UNTIL?: string;
+  APPLE_REVIEW_EMAIL_TAG?: string;
+  APPLE_REVIEW_CODE_MAC?: string;
+  APPLE_REVIEW_DB?: D1Database;
+  APPLE_REVIEW_BLOBS?: BlobBucket;
+  PLAY_REVIEW_ENABLED?: string;
+  PLAY_REVIEW_EMAIL_TAG?: string;
+  PLAY_REVIEW_CODE_MAC?: string;
+  PLAY_REVIEW_DB?: D1Database;
+  PLAY_REVIEW_BLOBS?: BlobBucket;
 }
 
-const unavailable = () => new HttpError(503, "unavailable", 60);
+export const unavailable = () => new HttpError(503, "unavailable", 60);
+export const strong = (key?: string): key is string => typeof key === "string" && key.length >= 32 && !/\s/.test(key);
 
 function allowlist(value?: string) {
   if (!value?.trim()) throw unavailable();
@@ -43,17 +62,22 @@ export function billingConfig(env: BillingBindings) {
     RATE_LIMIT_KEY: rateKey, SESSION_KEY: sessionKey, RESEND_API_KEY: resend } = env;
   if (mode === undefined) throw new HttpError(404, "not_found");
   const expected = mode === "test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
-  const strong = (key?: string): key is string => typeof key === "string" && key.length >= 32 && !/\s/.test(key);
   if ((mode !== "test" && mode !== "prod") || origin !== expected || env.MEDIARY_SYNC_REQUIRE_DEVICE !== "1" ||
       !DB?.prepare || !DB.batch || !BLOBS?.list || !BLOBS.delete || (EMAIL !== undefined && !EMAIL?.send) ||
       from !== "noreply@mail.mediaryscout.app" || !/^[1-9]\d*$/.test(String(budget)) || !Number.isSafeInteger(Number(budget)) ||
       !strong(indexKey) || !strong(boxKey) || !strong(otpKey) || !strong(rateKey) || !strong(sessionKey) ||
       new Set([indexKey, boxKey, otpKey, rateKey, sessionKey]).size !== 5 ||
       (resend !== undefined && !resend.trim())) throw unavailable();
-  return { db: DB, bucket: BLOBS, email: EMAIL, from, resend, mode, origin, budget: Number(budget),
+  const reserved = [
+    { platform: "ios", tag: env.APPLE_REVIEW_EMAIL_TAG, codeMac: env.APPLE_REVIEW_CODE_MAC },
+    { platform: "android", tag: env.PLAY_REVIEW_EMAIL_TAG, codeMac: env.PLAY_REVIEW_CODE_MAC },
+  ] as const;
+  return { db: DB, bucket: BLOBS, email: EMAIL, from, resend, mode, origin, budget: Number(budget), reserved,
     indexKey, boxKey, otpKey, rateKey, sessionKey, recipients: mode === "test" ? allowlist(env.TEST_EMAIL_ALLOWLIST) : null };
 }
-export type BillingConfig = ReturnType<typeof billingConfig>;
+export type BillingConfig = ReturnType<typeof billingConfig> & {
+  review?: { platform: "ios" | "android"; tag: string; scope: string; codeMac: string; until: number };
+};
 
 // A partially configured cashier must never disable login or account deletion.
 export function waffoConfig(env: BillingBindings) {
