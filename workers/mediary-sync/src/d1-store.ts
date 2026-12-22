@@ -1,3 +1,5 @@
+import { batch } from "./d1-batch.js";
+import { maintainManaged } from "./retention.js";
 import {
   EVICTED_SLOT_RETENTION_MS, MAX_EVICTED_SLOTS_PER_VAULT, MAX_VAULTS, MAX_VAULT_BLOB_BYTES, MINUTE,
   PRESENCE_COALESCE_MS, STALE_LOCK_MS, notVaultOwner, WRITE_LIMIT, busy, deviceEvicted, deviceLimitReached, envelope, mailboxFull,
@@ -6,8 +8,8 @@ import {
 
 // Minimal structural subsets of the Cloudflare binding, like scout-connect.
 // No read-replica session: authorization and cursors must all use the primary.
-type Value = number | string | null;
-interface D1Result<T> { results: T[]; success: boolean; meta: { changes: number } }
+type Value = number | string | Uint8Array | null;
+export interface D1Result<T> { results: T[]; success: boolean; meta: { changes: number } }
 export interface D1PreparedStatement {
   bind(...values: Value[]): D1PreparedStatement;
   first<T>(): Promise<T | null>;
@@ -19,21 +21,30 @@ export interface D1Database {
 }
 
 const vaultFields = "auth_hash, incarnation, owner_slot, next_seq, record_count, record_bytes, blob_bytes";
-const notWiping = `v.wiping = 0 AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
-const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
 const ownerIsLive = `EXISTS (SELECT 1 FROM device_slots d WHERE d.vault_id = v.id
   AND d.slot = v.owner_slot AND d.evicted_at IS NULL)`;
 const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
 const deviceFields = "slot, created_at, last_seen_at, evicted_at";
-const locked = `EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ?)`;
+// An unconfigured self-host may still be running the original five migrations.
+// Never infer a legacy schema from a DB error or a partial migration.
+export async function hasBillingSchema(db: D1Database): Promise<boolean> {
+  const result = await db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('sync_accounts','erase_jobs')").first<{ n: number }>();
+  if (result?.n === 0) return false;
+  if (result?.n !== 2) throw new Error("Incomplete billing schema");
+  return true;
+}
 
-export function createD1Store(db: D1Database): SyncStore {
+export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
+  // Deletion detaches the account before it can release the old R2 prefix.
+  // Apply the same predicate to v1 access, both legacy GC gates and old locks.
+  const legacy = billingSchema ? `NOT EXISTS (SELECT 1 FROM sync_accounts a WHERE a.vault_id=v.id)
+    AND NOT EXISTS (SELECT 1 FROM erase_jobs j WHERE j.vault_id=v.id AND j.state<>'done')` : "1";
+  const notWiping = `v.wiping = 0 AND ${legacy} AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
+  const access = `v.id = ? AND v.auth_hash = ? AND ${notWiping}`;
+  const locked = `EXISTS (SELECT 1 FROM vault_locks l JOIN vaults v ON v.id=l.vault_id
+    WHERE l.vault_id = ? AND l.owner = ? AND ${legacy})`;
   const stmt = (sql: string, ...values: Value[]) => db.prepare(sql).bind(...values);
-  const transaction = async (statements: D1PreparedStatement[]) => {
-    const results = await db.batch<unknown>(statements);
-    if (results.some(r => !r.success)) throw new Error("D1 transaction failed");
-    return results;
-  };
+  const transaction = (statements: D1PreparedStatement[]) => batch(db, statements);
   const all = async <T>(statement: D1PreparedStatement) => {
     const result = await statement.all<T>();
     if (!result.success) throw new Error("D1 statement failed");
@@ -44,7 +55,7 @@ export function createD1Store(db: D1Database): SyncStore {
      RETURNING ${vaultFields}, 0 AS wiping`, now, key.id, key.authHash,
   );
   const getVault = (id: string) => stmt(
-    `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping FROM vaults v WHERE id = ?`, id,
+    `SELECT ${vaultFields}, NOT (${notWiping}) AS wiping, NOT (${legacy}) AS managed FROM vaults v WHERE id = ?`, id,
   );
 
   // Keep all live slots in the capped roster. Polls also reserve a place within
@@ -55,6 +66,9 @@ export function createD1Store(db: D1Database): SyncStore {
   key.id, key.id, key.authHash, callerSlot);
 
   return {
+    async maintainManaged(bucket, now, clock) {
+      if (billingSchema) await maintainManaged(db, bucket, now, clock);
+    },
     getVault: (id) => getVault(id).first<Vault>(),
     async createVault(key, now) {
       // Cap check and INSERT are one write statement, not a count read followed
@@ -248,7 +262,7 @@ export function createD1Store(db: D1Database): SyncStore {
       vaultId, blobId).first<BlobRow>(),
     async insertBlob(lock, blobId, size, now) {
       const result = await all(stmt(`INSERT INTO blobs (vault_id, blob_id, size_bytes, created_at)
-        SELECT id, ?, ?, ? FROM vaults WHERE id = ? AND blob_bytes + ? <= ? AND ${locked}
+        SELECT id, ?, ?, ? FROM vaults WHERE id = ? AND wiping = 0 AND blob_bytes + ? <= ? AND ${locked}
         ON CONFLICT(vault_id, blob_id) DO NOTHING RETURNING size_bytes`, blobId, size, now,
       lock.vaultId, size, MAX_VAULT_BLOB_BYTES, lock.vaultId, lock.owner));
       return result.results.length === 1;
@@ -262,7 +276,7 @@ export function createD1Store(db: D1Database): SyncStore {
       const staleLockCutoff = now - STALE_LOCK_MS;
       const result = await all(stmt(`INSERT INTO vault_locks (vault_id, owner, kind, acquired_at)
         SELECT v.id, ?, ?, ? FROM vaults v WHERE v.id = ? AND v.auth_hash = ?
-          AND (? = 'wipe' OR v.wiping = 0)
+          AND ${legacy} AND (? = 'wipe' OR v.wiping = 0)
           AND (? IS NULL OR v.wiping = 1 OR v.last_seen_at < ? OR EXISTS (
             SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
           ))
@@ -276,7 +290,7 @@ export function createD1Store(db: D1Database): SyncStore {
       await all(stmt("DELETE FROM vault_locks WHERE vault_id = ? AND owner = ?", lock.vaultId, lock.owner));
     },
     async markWiping(lock) {
-      const result = await all(stmt(`UPDATE vaults SET wiping = 1, owner_slot = NULL WHERE id = ? AND EXISTS (
+      const result = await all(stmt(`UPDATE vaults AS v SET wiping = 1, owner_slot = NULL WHERE id = ? AND ${legacy} AND EXISTS (
         SELECT 1 FROM vault_locks WHERE vault_id = ? AND owner = ? AND kind = 'wipe'
       ) RETURNING id`, lock.vaultId, lock.vaultId, lock.owner));
       if (!result.results.length) throw busy();
@@ -292,7 +306,7 @@ export function createD1Store(db: D1Database): SyncStore {
     async staleVaults(cutoff, staleLockCutoff, afterId, limit) {
       const result = await all<{ id: string; auth_hash: string }>(stmt(
         `SELECT v.id, v.auth_hash FROM vaults v
-         WHERE (v.wiping = 1 OR v.last_seen_at < ? OR EXISTS (
+         WHERE ${legacy} AND (v.wiping = 1 OR v.last_seen_at < ? OR EXISTS (
            SELECT 1 FROM vault_locks l WHERE l.vault_id = v.id AND l.kind = 'wipe' AND l.acquired_at <= ?
          )) AND v.id > ? ORDER BY v.id LIMIT ?`,
         cutoff, staleLockCutoff, afterId, limit,

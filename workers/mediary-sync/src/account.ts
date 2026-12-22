@@ -1,0 +1,58 @@
+import { deleteAccount, deletionStatus, type Background } from "./account-deletion.js";
+import { installation } from "./auth.js";
+import { billingConfig, type BillingBindings } from "./billing-env.js";
+import { badRequest, describeControl, forbidden, logout, requireControl } from "./control.js";
+import { isObject, readJson } from "./handler.js";
+import { sendOtp, verifyOtp } from "./otp.js";
+import { HttpError } from "./store.js";
+
+// V2 is kept out of the v1 mobile-testing bundle and never inherits its CORS.
+// Wire contract (executable examples in billing-fixture.ts)
+//   clientProof = raw P-256 public key, unpadded base64url. Send in OTP
+//   JSON or X-Mediary-Client-Proof for other authenticated operations.
+//   X-Mediary-Signature = base64url ECDSA-SHA256 (raw r||s) on UTF-8
+//   JSON.stringify(["mediary-sync-v2", origin, ...fields]). The operation
+//   fields are checked by requireSignature or actionProof at each call site.
+//   Portal POST/DELETE use exact Origin and X-Mediary-CSRF ("login" before
+//   authentication, then csrfToken). Native clients use Bearer sessionToken.
+export async function handleAccount(request: Request, env: BillingBindings, ctx?: Background, clock = Date.now) {
+  async function route(): Promise<Response> {
+    const config = billingConfig(env);
+    const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
+    if (url.origin !== config.origin || (origin !== null && origin !== config.origin)) throw forbidden();
+    if (url.search || url.hash) throw badRequest();
+    const key = request.method + " " + url.pathname;
+    if (key === "GET /v2/account/deletion") return deletionStatus(request, config, clock());
+    if (!["POST /v2/otp/send", "POST /v2/otp/verify", "GET /v2/me", "POST /v2/logout", "DELETE /v2/account"].includes(key)) {
+      throw new HttpError(404, "not_found");
+    }
+    const isLogout = key === "POST /v2/logout";
+    const hasBody = request.method !== "GET" && (!isLogout || request.body !== null);
+    if (hasBody && !isLogout && request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      throw new HttpError(415, "json_required");
+    }
+    const body = hasBody ? await readJson(request, 4096, isLogout) : {};
+    if (!isObject(body)) throw badRequest();
+    const client = await installation(key.startsWith("POST /v2/otp/") ? body.clientProof :
+      request.headers.get("X-Mediary-Client-Proof"), config.sessionKey);
+    if (key === "POST /v2/otp/send") return sendOtp(request, body, config, client, clock);
+    if (key === "POST /v2/otp/verify") return verifyOtp(request, body, config, client, clock);
+    const session = await requireControl(request, config, client, clock());
+    if (key === "DELETE /v2/account") return deleteAccount(request, body, config, session, client, clock, ctx);
+    if (Object.keys(body).length) throw badRequest();
+    if (key === "POST /v2/logout") return logout(request, config, client, session, clock());
+    return Response.json(await describeControl(config, session, clock()));
+  }
+
+  let response;
+  try { response = await route(); }
+  catch (error) {
+    const safe = error instanceof HttpError ? error : new HttpError(503, "unavailable", 5);
+    response = Response.json({ error: safe.code }, { status: safe.status });
+    if (safe.retryAfter !== undefined) response.headers.set("Retry-After", String(safe.retryAfter));
+  }
+  response.headers.set("Cache-Control", "no-store");
+  response.headers.set("X-Content-Type-Options", "nosniff");
+  return response;
+}

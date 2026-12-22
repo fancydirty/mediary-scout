@@ -17,6 +17,7 @@ export default tseslint.config(
       "**/node_modules/**",
       ".omo/**",
       ".worktrees/**",
+      "scratchpad/**",
       "**/*.js",
       "**/*.cjs",
       "**/*.mjs",

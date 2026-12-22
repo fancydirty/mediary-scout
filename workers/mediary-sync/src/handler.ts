@@ -10,7 +10,7 @@ import {
 const VAULT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/;
 const CIPHERTEXT = /^[A-Za-z0-9_-]+$/;
 const QUOTA = { maxRecords: MAX_RECORDS, maxBlobBytes: MAX_VAULT_BLOB_BYTES };
-const HEADERS = {
+export const HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, PUT, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Mediary-Device",
@@ -61,7 +61,7 @@ function boundedBody(request: Request, max: number): Response {
   })));
 }
 
-async function readJson(request: Request, maxBytes: number, allowEmpty = false): Promise<unknown> {
+export async function readJson(request: Request, maxBytes: number, allowEmpty = false): Promise<unknown> {
   // Never buffer an unbounded request body inside a 128 MiB Worker isolate.
   if (allowEmpty && !request.body) return {};
   const text = await boundedBody(request, maxBytes).text();
@@ -76,7 +76,7 @@ function deviceHeader(request: Request): string | undefined {
   return value;
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -111,7 +111,7 @@ function queryInt(params: URLSearchParams, key: string, fallback: number, min: n
 }
 
 function verify(vault: Vault, key: VaultKey): Vault {
-  if (!sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
+  if (vault.managed || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
   if (vault.wiping) throw busy();
   return vault;
 }
@@ -126,12 +126,13 @@ type EntitlementOp = "create_vault" | "claim_device";
 export interface SyncOptions {
   entitlement?: (input: { vaultId: string; op: EntitlementOp }) => Promise<"ok" | "payment_required">;
   requireDeviceHeader?: boolean;
+  requestStartedAt?: number;
 }
 
 export async function handleSync(
   request: Request, store: SyncStore, bucket: BlobBucket, time?: number, options?: SyncOptions,
 ): Promise<Response> {
-  const serverTime = time ?? Date.now();
+  const serverTime = time ?? options?.requestStartedAt ?? Date.now();
   // A body may take a long time to arrive. Start the lock clock when acquiring it.
   const lockTime = time === undefined ? () => Math.max(serverTime, Date.now()) : () => serverTime;
   async function route(): Promise<Response> {
@@ -167,7 +168,7 @@ export async function handleSync(
     const key = { id, authHash: await requestHash(request) };
     const initial = await store.getVault(id);
     if (initial) {
-      if (!sameHash(initial.auth_hash, key.authHash)) throw unauthorized();
+      if (initial.managed || !sameHash(initial.auth_hash, key.authHash)) throw unauthorized();
       if (initial.wiping && !isVaultDelete) throw busy();
     }
     const callerSlot = deviceHeader(request);
@@ -392,7 +393,7 @@ export async function handleSync(
       if (!initial) throw unauthorized();
       const checkWipeAccess = async () => {
         const vault = await store.getVault(id);
-        if (!vault || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
+        if (!vault || vault.managed || !sameHash(vault.auth_hash, key.authHash)) throw unauthorized();
         return vault;
       };
       const checkOwner = (vault: Vault) => {

@@ -79,7 +79,13 @@ export async function requireTouched(store: SyncStore, key: VaultKey, now: numbe
   throw unauthorized();
 }
 
-export async function maintain(store: SyncStore, bucket: BlobBucket, now: number): Promise<void> {
+export async function maintain(store: SyncStore, bucket: BlobBucket, now: number,
+  options: { managed?: boolean; clock?: () => number } = {}): Promise<void> {
+  // A failed managed job must not starve unrelated legacy vaults, or vice versa.
+  let failed = false;
+  if (options.managed !== false) {
+    try { await store.maintainManaged?.(bucket, now, options.clock ?? (() => now)); } catch { failed = true; }
+  }
   // Bound per-run work; further eligible rows are picked up on subsequent runs.
   for (let i = 0; i < 20; i++) {
     if (!await store.prune(now - 90 * DAY, Math.floor(now / MINUTE), now - EVICTED_SLOT_RETENTION_MS)) break;
@@ -87,7 +93,6 @@ export async function maintain(store: SyncStore, bucket: BlobBucket, now: number
   const cutoff = now - 180 * DAY;
   const staleLockCutoff = now - STALE_LOCK_MS;
   let after = "";
-  let failed = false;
   for (let i = 0; i < 10; i++) {
     const stale = await store.staleVaults(cutoff, staleLockCutoff, after, 20);
     for (const vault of stale) {

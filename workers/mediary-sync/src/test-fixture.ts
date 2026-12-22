@@ -24,6 +24,12 @@ class Prepared implements D1PreparedStatement {
 
   bind(...values: Array<string | number | null>) { return new Prepared(this.db, this.sql, values); }
   execute<T>() {
+    // Mirror Cloudflare D1's SQLite limits (100 bind params, low compound SELECT cap)
+    // so queries that fail on real edge D1 fail locally in tests first.
+    if (this.values.length > 100) throw new Error("D1_ERROR: too many SQL variables");
+    if ((this.sql.match(/\b(?:UNION|INTERSECT|EXCEPT)\b/gi)?.length ?? 0) >= 5) {
+      throw new Error("D1_ERROR: too many terms in compound SELECT: SQLITE_ERROR");
+    }
     const statement = this.db.prepare(this.sql);
     if (statement.reader) {
       const results = statement.all(...this.values) as T[];

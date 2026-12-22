@@ -31,6 +31,7 @@ export interface Vault {
   record_bytes: number;
   blob_bytes: number;
   wiping: number;
+  managed?: number;
 }
 export interface RecordInput {
   coll: string;
@@ -109,6 +110,7 @@ export interface SyncStore {
   markWiping(lock: VaultLock): Promise<void>;
   removeVault(lock: VaultLock): Promise<void>;
   staleVaults(cutoff: number, staleLockCutoff: number, afterId: string, limit: number): Promise<Array<{ id: string; auth_hash: string }>>;
+  maintainManaged?(bucket: BlobBucket, now: number, clock: () => number): Promise<void>;
   prune(tombstonesBefore: number, windowMinute: number, evictedSlotsBefore?: number): Promise<boolean>;
 }
 export interface VaultLock { vaultId: string; owner: string }
