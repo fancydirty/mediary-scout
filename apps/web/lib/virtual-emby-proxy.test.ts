@@ -743,4 +743,96 @@ describe("streamProxiedSubtitle", () => {
     });
     expect(expandedRes.status).toBe(502);
   });
+
+  it("aborts chunked stream immediately without returning 206 when already aborted, and errors reader without hanging on mid-stream abort", async () => {
+    const chunkSize = 16 * 1024 * 1024;
+    const preAborted = new AbortController();
+    let upstreamCancelled = false;
+    const preAbortFetch = vi.fn(async () => {
+      preAborted.abort(new DOMException("cancelled before header return", "AbortError"));
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            upstreamCancelled = true;
+          },
+        }),
+        {
+          status: 206,
+          headers: {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": `bytes 0-${chunkSize - 1}/${chunkSize * 2}`,
+            "Content-Length": String(chunkSize),
+          },
+        },
+      );
+    });
+
+    await expect(
+      streamProxiedDownload({
+        method: "GET",
+        rangeHeader: `bytes=0-${chunkSize * 2 - 1}`,
+        signal: preAborted.signal,
+        link: { url: "https://dl.example/video.mkv", headers: {}, supportsRedirect: false },
+        storageId: "cs_1",
+        fileId: "fid_pre",
+        resolveFreshLink: vi.fn(),
+        cache: new DriveDownloadLinkCache(),
+        fetchImpl: preAbortFetch,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(upstreamCancelled).toBe(true);
+
+    const midAbort = new AbortController();
+    const midAbortFetch = vi.fn(async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull() {
+            return new Promise<void>(() => undefined);
+          },
+        }),
+        {
+          status: 206,
+          headers: {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": `bytes 0-${chunkSize - 1}/${chunkSize * 2}`,
+            "Content-Length": String(chunkSize),
+          },
+        },
+      ),
+    );
+    const res = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: `bytes=0-${chunkSize * 2 - 1}`,
+      signal: midAbort.signal,
+      link: { url: "https://dl.example/video2.mkv", headers: {}, supportsRedirect: false },
+      storageId: "cs_1",
+      fileId: "fid_mid",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: midAbortFetch,
+    });
+    expect(res.status).toBe(206);
+    const reader = res.body!.getReader();
+    const readPromise = reader.read();
+    midAbort.abort(new DOMException("cut off", "AbortError"));
+    await expect(readPromise).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("allows streamProxiedSubtitle callers to override Cache-Control to private, no-store", async () => {
+    const res = await streamProxiedSubtitle({
+      method: "GET",
+      link: { url: "https://cdn.example/no-store.srt", headers: {}, supportsRedirect: true },
+      storageId: "s1",
+      fileId: "f_nostore",
+      fileName: "sub.srt",
+      isText: true,
+      contentType: "text/plain; charset=utf-8",
+      cacheControl: "private, no-store",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response("1\n00:00:00,000 --> 00:00:01,000\nHi\n", { status: 200 })),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+  });
 });

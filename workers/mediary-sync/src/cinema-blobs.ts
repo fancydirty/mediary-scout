@@ -1,7 +1,7 @@
 import { blobKey } from "./blobs.js";
 import { consumeProof, signedBody, type CinemaRequest } from "./cinema-proof.js";
 import { dataBatch, dataSession, type DataSession } from "./cinema-session.js";
-import { badRequest } from "./control.js";
+import { badRequest, forbidden } from "./control.js";
 import { batch, guard } from "./d1-batch.js";
 import { busy, HttpError, mailboxFull, MAX_BLOB_BYTES, MAX_VAULT_BLOB_BYTES, STALE_LOCK_MS } from "./store.js";
 
@@ -24,7 +24,7 @@ async function lockBlob(c: CinemaRequest, m: DataSession) {
 
 export async function cinemaBlob(c: CinemaRequest, id: string) {
   const method = c.request.method, writing = method === "PUT" || method === "DELETE";
-  const m = await dataSession(c, writing);
+  const m = await dataSession(c, method === "DELETE" ? true : method === "PUT" ? "blob-put" : false);
   const { db, bucket } = c.config;
   const bytes = await signedBody(c, method === "PUT" ? MAX_BLOB_BYTES : 0);
   if (method === "PUT" && !bytes.length) throw badRequest();
@@ -53,6 +53,7 @@ export async function cinemaBlob(c: CinemaRequest, id: string) {
         if (!object || object.size !== size) throw new HttpError(404, "not_found");
         delivery = new Response(stream, { headers: { "Content-Type": "application/octet-stream", "Content-Length": String(size) } });
       } else if (method === "PUT") {
+        if (m.actual_role !== "host" && size !== null) throw forbidden();
         if (size === null && current.blob_bytes + bytes.length > MAX_VAULT_BLOB_BYTES) throw mailboxFull();
         const previous = size === null ? null : await bucket.head(key);
         if (size !== null) await dataBatch(c, m, [fence()]);

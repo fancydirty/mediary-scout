@@ -1,0 +1,159 @@
+import type { WorkflowRepository } from "@media-track/workflow";
+import {
+  buildMobileAcquireOrder, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
+  isTicketClaimLive, parseAcquireTicket, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
+  type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope,
+} from "@media-track/workflow/sync";
+import { CONFIG_KEY } from "./projection";
+import { commitRuntimeRecord } from "./repository-adapter";
+import { hasUsableCredential, objectValue, portableDriveKey } from "./drive-policy";
+import {
+  localTicket, reconcileOrderTickets, routeOrder, ticketKeyFor,
+  type AcquisitionOrder, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
+} from "./acquisition-router";
+import { CinemaError } from "./v2-access";
+
+export const WRITE_TTL = 90_000;
+export interface HostTicket {
+  holderDeviceId: string; hostEpoch: number; expiresAt: number; orderId: string;
+  drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
+}
+interface HostContext {
+  repo: WorkflowRepository; accountId: string; grant: DeviceGrant; client: CinemaDataClient;
+}
+export async function readHostTicket(repo: WorkflowRepository, accountId: string) {
+  const row = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: "patrol" });
+  const envelope: SyncEnvelope<HostTicket> | undefined = row && JSON.parse(row.envelopeJson);
+  return { row, ticket: envelope?.deleted ? null : envelope?.payload ?? null };
+}
+
+/** The signed data session fences the CAS at the Worker. A forced successor
+ * must still respect the last *issued* write window of the previous host. */
+export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTicket, "drainedTo" | "completed" | "times">>) {
+  const { grant, repo, client, accountId } = ctx;
+  if (grant.role !== "host" || grant.ownerSlot !== grant.slot) throw new CinemaError("host_required", 403);
+  const { serverTime, incarnation } = await client.status();
+  if (incarnation !== grant.incarnation || serverTime >= grant.verifiedLease.exp) throw new CinemaError("assignment_changed");
+  const { row, ticket } = await readHostTicket(repo, accountId);
+  const own = ticket?.holderDeviceId === grant.slot && ticket.hostEpoch === grant.hostEpoch;
+  if (ticket && ticket.expiresAt > serverTime && !own) return null;
+  if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2) return ticket;
+  const payload: HostTicket = {
+    holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
+    orderId: own && ticket.expiresAt > serverTime ? ticket.orderId : installationNonce(),
+    expiresAt: update?.drainedTo ? serverTime : Math.min(serverTime + WRITE_TTL, grant.verifiedLease.exp),
+    completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
+  };
+  const result = await casLeaseRecord({ client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",
+    expectedRev: row?.remoteRev ?? 0, expectedIncarnation: grant.incarnation, next: { payload }, serverTimeHint: serverTime });
+  if (!result.ok) return null; // Pull the winner on the next cycle.
+  const expectedConfig = await repo.getAccountSetting(accountId, CONFIG_KEY);
+  if (!expectedConfig) throw new CinemaError("local_changed");
+  await commitRuntimeRecord({ repo, accountId, expectedConfig, coll: "lease", prior: row ?? undefined, remoteRev: result.rev,
+    acknowledged: true, envelope: { logicalKey: "patrol", deviceId: grant.slot, hlc: result.hlc, deleted: false, payload } });
+  return payload;
+}
+
+export async function dispatchRequest({ client, grant }: HostContext, driveKey: string, order: AcquisitionOrder, now: number):
+Promise<RemoteAcquisitionReceipt> {
+  const { target, op } = order;
+  if (op === "patrol" || order.automatic) throw new CinemaError("host_required", 403);
+  const request = await cinemaRequest(grant, { ...target, driveKey, op,
+    ...(op === "replace" ? { existingTitleId: target.candidateId } : {}),
+    ...(op === "track_series" ? { anchorSeasonNumber: target.seasonNumber ?? 1 } : {}),
+    ...(order.note ? { note: order.note } : {}) }, now);
+  const result = await client.request(request);
+  if (!result.ok) throw new CinemaError("request_conflict");
+  return { status: "queued_waiting_for_peer", ticketKey: ticketKeyFor(driveKey, target), waitingFor: [] };
+}
+
+/** One executor and one epoch per order. The immutable request cannot name a
+ * workflow, supply its own execution receipt, or extend the patrol deadline. */
+export async function hostOrders(ctx: HostContext, execute: (t: AcquireTicketPayload) => Promise<LocalAcquisitionResult>) {
+  const { grant, repo, client, accountId } = ctx;
+  const { slot: deviceId, hostEpoch, ownerSlot } = grant;
+  const drives = await repo.listConnectedStorages(accountId);
+  const self: RosterDevice = { deviceId, label: "影院主机", role: "primary", v: 1, slot: deviceId,
+    lastSeenAt: grant.serverTime, online: true, presence: "online", holdsPatrol: true, platformKind: "server",
+    routingProtocol: 1, joinedAt: grant.serverTime, acquireTargets: drives.flatMap(d => {
+      const driveKey = portableDriveKey(d.provider, d.providerUid);
+      return driveKey && d.status === "active" && hasUsableCredential(d.provider, d.payload)
+        ? [{ driveKey, channels: [d.provider] }] : [];
+    }) };
+  const roster = cinemaExecutorsV2([self], ownerSlot);
+  const config = async () => {
+    const raw = await repo.getAccountSetting(accountId, CONFIG_KEY);
+    const state = objectValue(raw);
+    if (!raw || state.configGeneration !== hostEpoch || state.deviceId !== deviceId ||
+        grant.role !== "host" || ownerSlot !== deviceId) throw new CinemaError("assignment_changed");
+    return { raw, state, held: (state.heldTickets ?? {}) as Record<string, HeldTicket> };
+  };
+  const update = async (key: string, nonce: string, next?: HeldTicket) => {
+    const { raw, state, held } = await config();
+    if (held[key]?.claimNonce !== nonce) throw new CinemaError("assignment_changed");
+    if (next) held[key] = next;
+    else delete held[key];
+    if (!await repo.compareAndSetAccountSetting(accountId, CONFIG_KEY, raw, JSON.stringify({ ...state, heldTickets: held }))) {
+      throw new CinemaError("local_changed");
+    }
+  };
+  const runtime: OrderRuntime = {
+    repo, accountId, deviceId, deviceLabel: self.label, roster, hostEpoch, connection: { client, keys: grant.keys, deviceId },
+    status: () => client.status(), execute,
+    held: async () => (await config()).held,
+    saveHeld: (key, held) => update(key, held.claimNonce, held),
+    forgetHeld: (key, nonce) => update(key, nonce),
+    async remember(key, envelope, remoteRev, claim) {
+      const { raw, state, held } = await config();
+      const prior = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: key });
+      if (claim) held[key] = claim;
+      await commitRuntimeRecord({ repo, accountId, expectedConfig: raw, coll: "lease", prior: prior ?? undefined,
+        remoteRev, acknowledged: true, envelope, ...(claim ? { nextConfig: JSON.stringify({ ...state, heldTickets: held }) } : {}) });
+    },
+  };
+  return runtime;
+}
+
+export async function acceptRequests(runtime: OrderRuntime) {
+  const { repo, accountId, hostEpoch } = runtime;
+  const rows = await repo.listSyncStateRecords!(accountId);
+  const seen = new Set(rows.filter(r => r.coll === "request_receipt").map(r => r.logicalKey));
+  for (const r of rows) {
+    if (r.coll !== "lease" || !r.logicalKey.startsWith("request:") || seen.has(r.logicalKey)) continue;
+    let envelope: SyncEnvelope;
+    let p: Record<string, unknown>;
+    let order: ReturnType<typeof buildMobileAcquireOrder>;
+    try {
+      envelope = JSON.parse(r.envelopeJson) as SyncEnvelope;
+      p = objectValue(envelope.payload);
+      if (envelope.deleted || p.kind !== "request" || p.requestedBy !== envelope.deviceId || p.hostEpoch !== hostEpoch ||
+          typeof p.requestId !== "string" || cinemaRequestKey(envelope.deviceId, p.requestId) !== r.logicalKey) continue;
+      order = buildMobileAcquireOrder(p.order as MobileAcquireOrderInput);
+    } catch {
+      await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
+      continue;
+    }
+    const current = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: order.logicalKey });
+    const ticket = current && localTicket(current);
+    if (ticket?.requestId !== p.requestId) {
+      if (ticket?.state === "queued" || ticket?.state === "claimed") continue;
+      const result = await routeOrder({ ...runtime, request: { id: p.requestId, by: envelope.deviceId } },
+        order.driveKey, order, () => { throw new CinemaError("unbound_request"); });
+      if (result.status === "unsupported") continue;
+    }
+    await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
+  }
+  await reconcileOrderTickets(runtime);
+}
+
+export async function checkOrder(runtime: OrderRuntime, runId: string, now: number) {
+  const held = Object.entries(await runtime.held()).find(([, binding]) => binding.workflowRunId === runId);
+  if (!held) return true; // Locally scheduled patrol work is fenced by lease:patrol.
+  const [logicalKey, binding] = held;
+  const current = await runtime.repo.getSyncStateRecord!({ accountId: runtime.accountId, coll: "lease", logicalKey });
+  const record = current && JSON.parse(current.envelopeJson) as SyncEnvelope;
+  const ticket = record && parseAcquireTicket(record);
+  return !!ticket && isTicketClaimLive(ticket, now) && ticket.holderDeviceId === runtime.deviceId &&
+    ticket.claimNonce === binding.claimNonce && objectValue(record?.payload).hostEpoch === runtime.hostEpoch &&
+    objectValue(record?.payload).orderId === ticket.requestId;
+}

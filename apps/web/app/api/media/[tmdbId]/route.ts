@@ -1,3 +1,4 @@
+import { mediaDenial } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia, tailnetPath } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
 import { canManageCinema } from "../../../../lib/sync/access";
@@ -118,6 +119,8 @@ export async function GET(
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
 
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   const { tmdbId: rawId } = await context.params;
   const tmdbId = Number(rawId);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) {

@@ -8,6 +8,8 @@ import {
   ipcMain,
   nativeImage,
   net,
+  powerMonitor,
+  safeStorage,
   shell,
   type MenuItemConstructorOptions,
 } from "electron";
@@ -39,7 +41,9 @@ import {
   writeAgentManifest,
 } from "./agent-manifest.js";
 import { APP_ID } from "./app-identity.js";
-import { linkTarget } from "./external-links.js";
+import { linkTarget, mayOpenExternal } from "./external-links.js";
+import { attachPlaybackAuthority, isLocalPlaybackUrl } from "./playback-cutoff.js";
+import { attachProtectedKeys } from "./sync-keys.js";
 import {
   RELEASES_LATEST_URL,
   decideUpdateNotice,
@@ -69,6 +73,8 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let serverBooted = false;
 const mpvManager = new MpvPlayerManager();
+let playback: ReturnType<typeof attachPlaybackAuthority> | undefined;
+let clearQueue: (() => void) | undefined;
 const playerResources = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..", ".player");
 // A newer published release, once a check has found one (tray item + notification).
 let offeredUpdate: LatestRelease | null = null;
@@ -151,9 +157,19 @@ if (!gotLock) {
 }
 
 async function bootstrap(): Promise<void> {
+  // Only the single-instance owner reaches bootstrap. A crash can leave
+  // subtitle files behind even after the protected catalog was purged.
+  rmSync(subtitleTempRoot(), { recursive: true, force: true });
   registerDevicePreferenceIpcHandlers();
   registerMpvIpcHandlers();
   const url = await startServer();
+  powerMonitor.on("resume", () => {
+    playback?.cutoff.wake();
+    void playback?.authorize();
+  });
+  app.on("browser-window-focus", () => {
+    if (playback?.cutoff.viewer) void playback.authorize();
+  });
   createWindow(url);
   createTray();
   startUpdateChecks();
@@ -309,6 +325,10 @@ function isLoopbackBaseUrl(rawUrl: string | null): rawUrl is string {
   }
 }
 
+function subtitleTempRoot() {
+  return path.join(app.getPath("userData"), ".mpv-temporary-subtitles");
+}
+
 /**
  * Pre-fetch matched subtitles from the local loopback server using `serverAgentToken`
  * into a per-session `0o700` temp directory with real file extensions (`.ass`/`.srt`/`.sup`).
@@ -321,6 +341,7 @@ function prefetchSubtitlesForMpv(
   const files: MpvLocalSubtitleFile[] = [];
   const base = serverBaseUrl;
   const cancel = new AbortController();
+  const permit = playback?.cutoff.signal;
   let dir: string | undefined;
   const cleanup = () => {
     cancel.abort();
@@ -330,7 +351,8 @@ function prefetchSubtitlesForMpv(
   };
   if (!subs?.length || !isLoopbackBaseUrl(base)) return { files, cleanup };
   try {
-    dir = mkdtempSync(path.join(os.tmpdir(), "mediary-mpv-subs-"));
+    mkdirSync(subtitleTempRoot(), { recursive: true, mode: 0o700 });
+    dir = mkdtempSync(path.join(subtitleTempRoot(), "session-"));
   } catch {
     return { files, cleanup };
   }
@@ -344,17 +366,17 @@ function prefetchSubtitlesForMpv(
   for (const [i, sub] of ordered.entries()) {
     const localPath = path.join(dir, `${String(i).padStart(2, "0")}.${sub.ext}`);
     const ready = previous.then(async () => {
-      if (cancel.signal.aborted) return false;
+      if (cancel.signal.aborted || !permit || permit.aborted || !playback?.cutoff.allowed()) return false;
       const res = await net.fetch(`${base}api/subtitles/${encodeURIComponent(sub.id)}`, {
         headers, redirect: "manual",
-        signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(8_000)]),
+        signal: AbortSignal.any([cancel.signal, permit, AbortSignal.timeout(8_000)]),
       });
       if (res.status !== 200 || Number(res.headers.get("content-length")) > MAX_SUBTITLE_BYTES) {
         await res.body?.cancel();
         return false;
       }
       const arr = await res.arrayBuffer();
-      if (cancel.signal.aborted || !arr.byteLength || arr.byteLength > MAX_SUBTITLE_BYTES) return false;
+      if (cancel.signal.aborted || permit.aborted || !playback?.cutoff.allowed() || !arr.byteLength || arr.byteLength > MAX_SUBTITLE_BYTES) return false;
       writeFileSync(localPath, Buffer.from(arr), { mode: 0o600 });
       return true;
     }).catch(() => false);
@@ -370,8 +392,24 @@ function sendMpvEventToRenderer(ev: MpvUiEvent): void {
   }
 }
 
+function cutoffPlayback() {
+  playRequestSeq++;
+  clearQueue?.();
+  clearQueue = undefined;
+  void mpvManager.stop({ cutoff: true });
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("mediary:playback-cutoff");
+    sendMpvEventToRenderer({ type: "ended", reason: "sync_locked" });
+    void mainWindow.webContents.session.clearCache().catch(() => {});
+  }
+}
+
 function registerMpvIpcHandlers(): void {
-  ipcMain.handle("mediary:mpv-status", () => {
+  const requireWindow = (event: Electron.IpcMainInvokeEvent) =>
+    assertDevicePreferenceSender(event, mainWindow?.webContents, serverBaseUrl);
+  ipcMain.handle("mediary:mpv-status", async event => {
+    requireWindow(event);
+    if (!await playback?.authorize(false)) return { available: false, binary: null, installHint: "需要联网确认通行证" };
     const binary = resolveMpvBinary({ resourcesPath: playerResources });
     return {
       available: binary !== null,
@@ -380,13 +418,16 @@ function registerMpvIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle("mediary:mpv-stop", async () => {
+  ipcMain.handle("mediary:mpv-stop", async event => {
+    requireWindow(event);
     playRequestSeq += 1;
+    clearQueue?.();
     await mpvManager.stop();
     return { ok: true };
   });
 
-  ipcMain.handle("mediary:mpv-play", async (_event, input: MpvLaunchRequest) => {
+  ipcMain.handle("mediary:mpv-play", async (event, input: MpvLaunchRequest) => {
+    requireWindow(event);
     if (isQuitting) {
       return { ok: false, error: "应用正在退出" };
     }
@@ -402,10 +443,17 @@ function registerMpvIpcHandlers(): void {
     }
 
     const reqSeq = ++playRequestSeq;
+    const authority = playback;
+    if (!authority || !await authority.authorize() || reqSeq !== playRequestSeq ||
+        (authority.cutoff.viewer && !isLocalPlaybackUrl(input.url, serverBaseUrl))) {
+      return { ok: false, error: "需要重新确认播放权限" };
+    }
+    const permit = authority.cutoff.signal;
+    const authorized = () => !permit.aborted && authority.cutoff.allowed();
     const playbackPreferences = localPreferencesForRuntime();
     const safeSubtitles = sanitizeSubtitleRefs(input.subtitles);
     const prefetched = prefetchSubtitlesForMpv(safeSubtitles, playbackPreferences.subtitles);
-    const safeHeaders = filterAllowedMpvHeaders(input.headers);
+    const safeHeaders = authority.cutoff.viewer ? undefined : filterAllowedMpvHeaders(input.headers);
     const startSeconds =
       typeof input.startSeconds === "number" && Number.isFinite(input.startSeconds) && input.startSeconds >= 0
         ? input.startSeconds
@@ -446,20 +494,24 @@ function registerMpvIpcHandlers(): void {
     };
 
     const sanitizedQueue = sanitizeQueueTracks(input.queue);
+    clearQueue?.();
+    clearQueue = () => { sanitizedQueue.length = 0; };
     let queueCursor = 0;
 
     return mpvManager.launch(launchRequest, {
+      authorize: authorized,
       binaryPath: binary,
       resourcesPath: playerResources,
       userAgent: `MediaryDesktop/${app.getVersion()}`,
       playbackPreferences,
       onCleanup: prefetched.cleanup,
       resolveNextTrack: async () => {
-        if (isQuitting || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length) {
+        if (isQuitting || !authorized() || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length ||
+            !await authority.authorize() || !authorized() || reqSeq !== playRequestSeq) {
           return null;
         }
         const nextItem = sanitizedQueue[queueCursor++];
-        if (!nextItem) return null;
+        if (!nextItem || (authority.cutoff.viewer && !isLocalPlaybackUrl(nextItem.url, serverBaseUrl))) return null;
         const nextPrefetched = prefetchSubtitlesForMpv(nextItem.subtitles, playbackPreferences.subtitles);
         return {
           track: {
@@ -473,6 +525,7 @@ function registerMpvIpcHandlers(): void {
         sendMpvEventToRenderer(ev);
       },
       onProgress: async (ev) => {
+        if (!authorized()) return;
         const activeTmdbId = ev.track?.tmdbId ?? launchRequest.tmdbId;
         const activeMediaType = ev.track?.mediaType ?? launchRequest.mediaType;
         if (!isLoopbackBaseUrl(serverBaseUrl) || !activeTmdbId || !activeMediaType) {
@@ -505,7 +558,7 @@ function registerMpvIpcHandlers(): void {
             headers,
             body: JSON.stringify(payload),
             redirect: "manual",
-            signal: AbortSignal.timeout(3_500),
+            signal: AbortSignal.any([permit, AbortSignal.timeout(3_500)]),
           });
         } catch {
           // Best-effort sync
@@ -540,11 +593,13 @@ async function startServer(): Promise<string> {
     // The standalone server reads BUILD_COMMIT relative to its own folder; Next's server.js also chdirs there, this just does not depend on it.
     cwd: path.dirname(entry),
     env: {
-      ...buildServerEnv({ port, sqlitePath, baseEnv: process.env }),
+      ...buildServerEnv({ port, sqlitePath, baseEnv: process.env, packaged: app.isPackaged }),
       MEDIA_TRACK_AGENT_TOKEN: agentToken,
     },
-    stdio: "inherit",
+    stdio: ["inherit", "inherit", "inherit", "ipc"],
   });
+  attachProtectedKeys(serverProc, safeStorage, path.join(app.getPath("userData"), ".sync-keys"));
+  playback = attachPlaybackAuthority(serverProc, cutoffPlayback);
   serverProc.on("exit", (code) => {
     const wasBooted = serverBooted;
     serverProc = null;
@@ -632,12 +687,18 @@ function createWindow(url: string): void {
     },
   });
   const serverOrigin = new URL(url).origin;
+  const external = (target: string) => {
+    if (mayOpenExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer)) {
+      void shell.openExternal(target).catch(() => undefined);
+    }
+  };
   // Links out of the app (GitHub, installer downloads) open in the system
   // browser; Electron would otherwise open them in a new app window.
   mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
     const kind = linkTarget(target, serverOrigin);
-    if (kind === "external") void shell.openExternal(target).catch(() => undefined);
-    return kind === "app" ? { action: "allow" } : { action: "deny" };
+    if (kind === "external") external(target);
+    else if (kind === "app") void mainWindow?.loadURL(target);
+    return { action: "deny" };
   });
   mainWindow.webContents.on("will-navigate", (event) => {
     const kind = linkTarget(event.url, serverOrigin);
@@ -645,7 +706,7 @@ function createWindow(url: string): void {
     // and other schemes are dropped; http(s) elsewhere opens in the system browser.
     if (kind === "app") return;
     event.preventDefault();
-    if (kind === "external") void shell.openExternal(event.url).catch(() => undefined);
+    if (kind === "external") external(event.url);
   });
   mainWindow.on("close", (event) => {
     const decision = onWindowClose({

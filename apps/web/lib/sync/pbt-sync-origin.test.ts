@@ -1,0 +1,497 @@
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type Database from "better-sqlite3";
+import pg from "pg";
+import { afterEach, expect, it, vi } from "vitest";
+import fc from "fast-check";
+import {
+  DEFAULT_ACCOUNT_ID as profile, createSqliteWorkflowRepository, PostgresWorkflowRepository,
+  DriveDownloadLinkCache, buildDriveDownloadCacheKey, type WorkflowRepository, type SyncProjectionCommit, type StorageExecutor,
+} from "@media-track/workflow";
+import { ManagedCinema, MOUNT_KEY } from "./v2";
+import { newKeyId, protectedFiles, syncBuild } from "./v2-protection";
+import { originRecords, previewLibrary } from "./partition";
+import { Projection } from "./projection";
+import { guardedStorage } from "./v2-runtime";
+import { mediaDenial } from "./v2-access";
+import { WRITE_TTL } from "./v2-host";
+
+vi.mock("server-only", () => ({}));
+// The Worker owns its D1/R2 test bindings. Keep them outside the Next build
+// graph and depend only on the fixture contract exercised here.
+interface CinemaFixture {
+  transport: typeof fetch; publicKeys: Record<string, string>; clock: { now: number }; sql: Database.Database;
+  routes: string[]; count(table: string): number; advance(ms?: number): void; pay(ref?: string): void; refund(ref?: string): void;
+  close(): Promise<void>;
+}
+const { cinemaFixture, fixtureCode } = await vi.importActual<{
+  cinemaFixture(): Promise<CinemaFixture>; fixtureCode(f: CinemaFixture): string;
+}>("../../../../workers/mediary-sync/src/cinema-fixture.ts");
+const { address, second } = await vi.importActual<{ address: string; second: string }>("../../../../workers/mediary-sync/src/billing-fixture.ts");
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
+const date = "2026-10-10T10:00:00.000Z";
+const fileId = "986654321234567890";
+
+async function seed(repo: WorkflowRepository, first: number, count: number, id: string) {
+  const local = id === "local";
+  await repo.upsertConnectedStorage({ accountId: profile, id, provider: "pan115", providerUid: id,
+    payload: { cookie: "UID=" + id + "; CID=isolated-s4" }, rootCid: fileId, createdAt: date });
+  const expected = await repo.readSyncProjection!(profile);
+  const changes: SyncProjectionCommit["changes"][number][] = [];
+  for (let i = first; i < first + count; i++) {
+    const title = { type: local ? "anime" : "tv", tmdbId: i, id: "tmdb_tv_" + i,
+      title: "同名", originalTitle: "Same", year: 2026, aliases: [] };
+    const season = { id: title.id + "_s1", mediaTitleId: title.id, seasonNumber: 1, status: "active",
+      totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "tmdb", qualityPreference: "any", storageDirectoryId: fileId };
+    changes.push({ table: "media_titles", after: { id: title.id, payload: JSON.stringify(title) } },
+      { table: "tracked_seasons", after: { id: season.id, media_title_id: title.id, account_id: profile,
+        connected_storage_id: id, payload: JSON.stringify(season) } },
+      { table: "episode_states", after: { tracked_season_id: season.id, episode_code: "S01E01", connected_storage_id: id,
+        payload: JSON.stringify({ trackedSeasonId: season.id, episodeCode: "S01E01", obtained: true, verifiedFileIds: [fileId] }) } },
+      { table: "episode_copies", after: { tracked_season_id: season.id, storage_id: id, episode_code: "S01E01",
+        file_ids: JSON.stringify([fileId]), size_bytes: "4294967296", quality: "4k", recorded_at: date,
+        run_id: "fixture", file_status: "present", subtitle_files: "[]" } });
+  }
+  expect(await repo.commitSyncProjection!({ accountId: profile, expected, changes, states: [] })).not.toBeNull();
+  await repo.upsertPlaybackProgress!({ accountId: profile, mediaType: "tv", tmdbId: 66, seasonNumber: 1, episodeNumber: 1,
+    durationTicks: 36000, positionTicks: local ? 25000 : 12000, played: false, playCount: 0, lastPlayedAt: date });
+  await repo.setAccountSettingsBatch!(profile, [
+    { key: "quality_preference", value: "high" },
+    { key: "cue:ws:index", value: JSON.stringify([{ path: "memories/taste.md", kind: "memory", title: "口味", slug: "taste" }]) },
+    { key: "cue:ws:mem:taste", value: "# 口味\n" + id },
+    { key: "cue:ws:mem:unindexed", value: "DO_NOT_UPLOAD" },
+    { key: "cue:chat", value: "DO_NOT_UPLOAD" },
+    { key: "discovery:v1:registry", value: JSON.stringify({ items: [{ id: "88545ea6-5491-4a6c-9bd2-56646cc72dc4",
+      baseUrl: "http://192.168.1.4", networkClass: "private", hasToken: true }] }) },
+  ]);
+}
+
+async function setup(count = 324, forceDesktop = false) {
+  const f = await cinemaFixture();
+  const folder = await mkdtemp(join(tmpdir(), "mediary-s4-"));
+  cleanups.push(() => f.close(), () => rm(folder, { recursive: true, force: true }));
+  function device(name: string, connectionString?: string, original?: PostgresWorkflowRepository) {
+    const dataDir = join(folder, name);
+    const path = join(folder, name + ".sqlite");
+    const local = original ?? createSqliteWorkflowRepository({ path });
+    const keys = protectedFiles(join(dataDir, "keys"));
+    const faults = { crash: false, offline: false, boot: "system", elapsed: 0, wall: 0, status: 0 };
+    const orders: string[] = [];
+    const open = (source: WorkflowRepository = local) => new ManagedCinema({ local: source, profile, dataDir, keys, ...(connectionString ? { connectionString } : {}),
+      surface: connectionString ? "nas" : "desktop", audience: "sync-test", publicKeys: f.publicKeys,
+      transport: (url, init) => faults.offline ? Promise.reject(new TypeError("offline")) :
+        faults.status ? Promise.resolve(new Response(null, { status: faults.status })) : f.transport(url, init),
+      execute: async ticket => { orders.push(ticket.requestId); return { status: "already_tracked", workflowRunId: null }; },
+      clock: () => ({ boot: faults.boot, clock: "suspend-aware", elapsed: f.clock.now + faults.elapsed,
+        wall: f.clock.now + faults.wall, includesSleep: true }),
+      afterDestroyKey: () => { if (faults.crash) throw new Error("simulated crash"); },
+    });
+    const s = open();
+    cleanups.push(() => local.close(), () => s.close());
+    return { s, local, open, dataDir, faults, path, orders };
+  }
+  const connectionString = forceDesktop ? undefined : process.env.MEDIARY_S4_TEST_POSTGRES;
+  let original: PostgresWorkflowRepository | undefined;
+  if (connectionString) {
+    const schema = "s4_" + crypto.randomUUID().replaceAll("-", "");
+    const admin = new pg.Pool({ connectionString });
+    await admin.query("CREATE SCHEMA " + schema);
+    cleanups.push(async () => { await admin.query("DROP SCHEMA " + schema + " CASCADE"); await admin.end(); });
+    original = new PostgresWorkflowRepository(new pg.Pool({ connectionString, options: "-c search_path=" + schema }));
+  }
+  const host = device("home", connectionString, original);
+  await seed(host.local, 66, count, "cloud");
+  await login(host.s, f);
+  f.pay();
+  await host.s.action({ op: "start", driveModes: { cloud: "synced" } });
+  expect((await host.s.summary()).role).toBe("host");
+  return { f, host, device };
+}
+
+async function login(service: ManagedCinema, f: CinemaFixture, email = address) {
+  f.advance();
+  await service.action({ op: "send", email });
+  const reply = await service.action({ op: "verify", code: fixtureCode(f) });
+  expect(JSON.stringify(reply)).not.toMatch(/masterKey|sessionToken|clientProof|privateKey|deviceSessionToken/i);
+}
+
+const titles = async (repo: WorkflowRepository) => (await repo.readSyncProjection!(profile)).media_titles.length;
+const progress = async (repo: WorkflowRepository) => (await repo.listPlaybackProgress!(profile))[0]!;
+const localData = async (repo: WorkflowRepository) => new Projection(profile, await repo.readSyncProjection!(profile)).collect();
+
+it("uses TMDB namespace and ID, never the display title, to count dual origins", () => {
+  fc.assert(fc.property(fc.array(fc.record({ id: fc.integer({ min: 1, max: 20 }),
+    type: fc.constantFrom("movie", "tv", "anime"), local: fc.boolean() }), { maxLength: 100 }), rows => {
+    const source = (local: boolean) => rows.filter(r => r.local === local)
+      .map(r => ({ payload: JSON.stringify({ type: r.type, tmdbId: r.id, title: "同名" }) }));
+    const ns = (r: typeof rows[number]) => (r.type === "movie" ? "m" : "t") + r.id;
+    const all = new Set(rows.map(ns)), a = new Set(rows.filter(r => r.local).map(ns)), b = new Set(rows.filter(r => !r.local).map(ns));
+    expect(previewLibrary(source(true), source(false))).toEqual({ local: a.size, remote: b.size,
+      overlap: [...a].filter(x => b.has(x)).length, merged: all.size });
+  }), { seed: 520401, numRuns: 160 });
+});
+
+it("mounts a real 86 + 324 - 21 replica, keeps both drive copies, and never exports the original on exit", async () => {
+  const { f, host, device } = await setup();
+  const guest = device("guest");
+  await seed(guest.local, 1, 86, "local");
+  await login(guest.s, f);
+  const { preview } = await guest.s.action({ op: "preview" });
+  expect(preview).toMatchObject({ local: 86, remote: 324, overlap: 21, merged: 389 });
+  expect(await titles(guest.s.repository)).toBe(86);
+  await expect(guest.s.action({ op: "join", choice: "merge", revision: preview!.revision, driveModes: {} }))
+    .rejects.toMatchObject({ code: "drive_consent_required" });
+  await guest.s.action({ op: "join", choice: "merge", revision: preview!.revision, driveModes: { local: "local_override" } });
+  const work = guest.s.repository;
+  expect(await titles(work)).toBe(389);
+  expect(await titles(guest.local)).toBe(86);
+  expect((await progress(work)).positionTicks).toBe(12000);
+  expect((await progress(guest.local)).positionTicks).toBe(25000);
+  const data = await localData(work);
+  expect([...data.values()].filter(r => r.coll === "copy" && r.key.startsWith("tv:66:"))).toHaveLength(2);
+  expect([...data.values()].filter(r => r.coll === "workspace")).toHaveLength(2);
+  expect(JSON.stringify([...data.values()])).not.toContain("DO_NOT_UPLOAD");
+  const refs = await originRecords(work, profile);
+  expect(refs.filter(r => r.coll === "title" && r.key === "tv:66").map(r => r.origin).sort()).toEqual(["local", "remote"]);
+  expect(refs.filter(r => r.coll === "drive").every(r => r.sourceDevice && r.sourceRevision && r.credentialRef)).toBe(true);
+  expect((await work.listEpisodeCopies!("tmdb_tv_66_s1")).map(c => c.fileIds)).toEqual([[fileId], [fileId]]);
+  await work.upsertPlaybackProgress!({ ...await progress(work), positionTicks: 19600 });
+  await guest.s.action({ op: "sync" });
+  await host.s.action({ op: "sync" });
+  expect((await progress(host.s.repository)).positionTicks).toBe(19600);
+  // Owner-verified desktop viewer publishes the 65 merged new titles directly without switching host.
+  expect(await titles(host.s.repository)).toBe(389);
+  const preHandoff = device("pre-handoff-readback");
+  const preQuick = await host.s.action({ op: "quick" });
+  await preHandoff.s.action({ op: "redeem", ticket: preQuick.quick!.ticket });
+  expect(await titles(preHandoff.s.repository)).toBe(389);
+  const preLocalDrive = await preHandoff.s.repository.findConnectedStorageByUid("pan115", "local");
+  expect(preLocalDrive?.payload).not.toHaveProperty("cookie");
+  await host.s.repository.upsertPlaybackProgress!({ ...await progress(host.s.repository), positionTicks: 4500 });
+  await host.s.action({ op: "sync" });
+  await guest.s.action({ op: "sync" });
+  expect((await progress(work)).positionTicks).toBe(4500);
+  expect(await titles(host.s.repository)).toBe(389);
+  const slot = (await guest.s.summary()).devices!.find(d => d.self)!.slot;
+  f.advance();
+  await guest.s.action({ op: "challenge", purpose: "switch_host" });
+  await host.s.action({ op: "drain", target: slot });
+  expect((await guest.s.action({ op: "switch", mode: "handoff", code: fixtureCode(f), confirm: true })).role).toBe("host");
+  const another = device("readback");
+  const quick = await guest.s.action({ op: "quick" });
+  await another.s.action({ op: "redeem", ticket: quick.quick!.ticket });
+  expect(await titles(another.s.repository)).toBe(389);
+  const restoredLocalDrive = await another.s.repository.findConnectedStorageByUid("pan115", "local");
+  expect(restoredLocalDrive?.payload).not.toHaveProperty("cookie");
+  expect(await host.s.gate()).toBe(false);
+  expect((await host.s.action({ op: "check" })).role).not.toBe("host");
+  const before = f.count("records");
+  await guest.s.action({ op: "leave" });
+  expect(f.count("records")).toBe(before);
+  expect(await titles(work)).toBe(86);
+  expect((await progress(work)).positionTicks).toBe(25000);
+  expect(await titles(host.local)).toBe(324);
+}, 60_000);
+
+it("seals local storage on cloud-only and completes purge_pending before reads after a crash", async () => {
+  const { f, device } = await setup();
+  const guest = device("cloudOnly");
+  await seed(guest.local, 1, 86, "local");
+  await login(guest.s, f);
+  const { preview } = await guest.s.action({ op: "preview" });
+  const seq = () => Number(f.sql.prepare("SELECT next_seq FROM vaults").pluck().get());
+  const before = seq();
+  await guest.s.action({ op: "join", choice: "cloud-only", revision: preview!.revision, driveModes: {} });
+  expect(await titles(guest.s.repository)).toBe(324);
+  expect(await titles(guest.local)).toBe(86);
+  expect(seq()).toBe(before);
+  const dir = guest.s.directory!;
+  const key = guest.s.partitionId!;
+  expect((await stat(join(guest.dataDir, "keys", key))).mode & 0o777).toBe(0o600);
+  expect((await readFile(join(dir, "cinema.sqlite"))).includes("CID=isolated-s4")).toBe(false);
+  await writeFile(join(dir, "leftover"), "thumbnail");
+  guest.faults.crash = true;
+  await expect(guest.s.action({ op: "leave" })).rejects.toThrow("simulated crash");
+  expect(JSON.parse((await guest.local.getAccountSetting(profile, MOUNT_KEY))!).phase).toBe("purge_pending");
+  await expect(stat(join(guest.dataDir, "keys", key))).rejects.toMatchObject({ code: "ENOENT" });
+  await guest.s.close();
+  guest.faults.crash = false;
+  const reopened = createSqliteWorkflowRepository({ path: guest.path });
+  const restarted = guest.open(reopened);
+  cleanups.push(() => reopened.close(), () => restarted.close());
+  expect(await titles(restarted.repository)).toBe(86);
+  await expect(stat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(seq()).toBe(before);
+  expect(await originRecords(restarted.repository, profile)).toHaveLength(0);
+  await login(restarted, f, second);
+  expect(await titles(restarted.repository)).toBe(86);
+  expect((await restarted.summary()).role).toBe("standalone");
+}, 60_000);
+
+it("empty restore, rewraps, token refresh and a switch to local login cannot mint local credentials", async () => {
+  const { f, device } = await setup();
+  const empty = device("empty");
+  await login(empty.s, f);
+  await empty.s.action({ op: "preview" });
+  expect(await titles(empty.s.repository)).toBe(324);
+  const [shared] = await empty.s.repository.listConnectedStorages(profile);
+  expect(shared!.payload).toMatchObject({ cookie: expect.any(String) });
+  await fc.assert(fc.asyncProperty(fc.array(fc.string({ maxLength: 24 }), { minLength: 1, maxLength: 5 }), async shells => {
+    for (const shell of shells) await empty.s.repository.upsertConnectedStorage({
+      ...shared!, payload: { cookie: "rotated-" + shell, meta: { origin: "local", credentialRef: "local", epoch: 74 } },
+    });
+    expect(await empty.local.listConnectedStorages(profile)).toEqual([]);
+  }), { seed: 520402, numRuns: 12 });
+  await empty.s.action({ op: "drive", storageId: shared!.id, mode: "local_override" });
+  expect((await empty.s.repository.listConnectedStorages(profile))[0]?.payload).not.toHaveProperty("cookie");
+  await expect(empty.s.repository.upsertConnectedStorage(shared!)).rejects.toThrow();
+  await expect(empty.s.registerLogin({ ...shared!, payload: { cookie: "Cookie: CID=isolated-s4; UID=cloud", meta: { origin: "local" } } }))
+    .rejects.toMatchObject({ code: "independent_login_required" });
+  await empty.s.action({ op: "leave" });
+  expect(await titles(empty.s.repository)).toBe(0);
+  expect(await empty.local.listConnectedStorages(profile)).toEqual([]);
+}, 60_000);
+
+class TestDrive {
+  writes = 0;
+  async createDirectory() { this.writes++; return fileId; }
+  async removeDirectory() { this.writes++; return { removed: true }; }
+}
+function executor(s: ManagedCinema) {
+  const target = new TestDrive();
+  const store = guardedStorage(target as unknown as StorageExecutor, s.repository);
+  return { target, write: () => store.createDirectory({ name: "fixture", parentId: fileId }), remove: () => store.removeDirectory(fileId) };
+}
+
+it("drains before handoff, fences the old host, accepts a viewer order exactly once and respects the fault takeover window", async () => {
+  const { f, host, device } = await setup(3, true);
+  const guest = device("new");
+  await login(guest.s, f);
+  const added = await guest.s.action({ op: "preview" });
+  const slot = added.devices!.find(d => d.self)!.slot;
+  expect(added).toMatchObject({ role: "viewer", epoch: 1, mayDispatch: true, mayRunCinemaJobs: false });
+  const old = executor(host.s), viewer = executor(guest.s);
+  await expect(old.write()).resolves.toBe(fileId);
+  await expect(viewer.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
+  expect((await guest.s.route("115:cloud", { op: "track_movie",
+    target: { tmdbId: 73, mediaType: "movie", title: "订单", candidateId: "tmdb_movie_73" } },
+  async () => { throw new Error("Viewer executed an order"); })).status).toBe("queued_waiting_for_peer");
+  await host.s.action({ op: "sync" });
+  await host.s.action({ op: "sync" });
+  expect(host.orders).toHaveLength(1);
+  const receipt = await host.s.repository.getSyncStateRecord!({ accountId: profile, coll: "lease", logicalKey: "acquire:115:cloud:movie:73" });
+  expect(JSON.parse(receipt!.envelopeJson).payload).toMatchObject({ orderId: host.orders[0], hostEpoch: 1, state: "done" });
+  f.advance();
+  await guest.s.action({ op: "challenge", purpose: "switch_host" });
+  const handoff = { op: "switch", mode: "handoff", code: fixtureCode(f), confirm: true } as const;
+  await expect(guest.s.action(handoff)).rejects.toMatchObject({ code: "drain_required" });
+  await host.s.action({ op: "drain", target: slot });
+  await expect(old.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
+  expect(await guest.s.action(handoff)).toMatchObject({ role: "host", epoch: 2, mayRunCinemaJobs: true });
+  expect(await host.s.action({ op: "check" })).toMatchObject({ role: "viewer", epoch: 2, mayRunCinemaJobs: false });
+  await expect(old.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
+  expect(old.target.writes).toBe(1);
+  const current = executor(guest.s);
+  await expect(current.write()).resolves.toBe(fileId);
+  expect((await host.s.summary()).mayBill).toBe(false);
+  await login(host.s, f);
+  f.advance();
+  await host.s.action({ op: "challenge", purpose: "switch_host" });
+  await guest.s.action({ op: "sync" });
+  guest.faults.offline = true;
+  expect(await host.s.action({ op: "switch", mode: "takeover", confirm: true, code: fixtureCode(f) }))
+    .toMatchObject({ role: "host", epoch: 3, mayRunCinemaJobs: false });
+  const recovered = executor(host.s);
+  await expect(recovered.write()).rejects.toMatchObject({ code: "write_ticket_required" });
+  guest.faults.offline = false;
+  await expect(current.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
+  expect((await guest.s.summary()).role).toBe("viewer");
+  f.advance(WRITE_TTL - 1);
+  expect((await host.s.action({ op: "check" })).mayRunCinemaJobs).toBe(false);
+  f.advance(1);
+  expect((await host.s.action({ op: "sync" })).mayRunCinemaJobs).toBe(true);
+  await expect(recovered.remove()).resolves.toEqual({ removed: true });
+  await expect(current.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
+  expect((await guest.s.action({ op: "check" })).role).toBe("viewer");
+  expect(current.target.writes).toBe(1);
+  expect(f.routes.every(r => r.includes(" /v2/"))).toBe(true);
+}, 30000);
+
+it("keeps transport failures distinct from expiry and seals on suspend, rollback, reboot, refund and eviction", async () => {
+  const { f, host, device } = await setup(3);
+  const guest = device("viewer");
+  await login(guest.s, f);
+  const active = await guest.s.action({ op: "preview" });
+  const seat = active.devices!.find(d => d.self)!.slot;
+  expect(await mediaDenial(guest.s.repository, "emby")).toMatchObject({ status: 403 });
+  expect(await mediaDenial(host.s.repository, "emby")).toBeNull();
+  const signal = guest.s.signal;
+  for (const status of [429, 503, 500]) {
+    guest.faults.status = status;
+    const lost = await guest.s.action({ op: "check" });
+    expect(lost).toMatchObject({ online: false, access: { view: "cinema" } });
+    expect(signal.aborted).toBe(false);
+  }
+  guest.faults.status = 0;
+  guest.faults.offline = true;
+  guest.faults.wall = -3600000;
+  expect((await guest.s.action({ op: "sync" })).access).toEqual({ view: "locked", cause: "recheck" });
+  expect(signal.aborted).toBe(true);
+  guest.faults.offline = false;
+  guest.faults.wall = 0;
+  await guest.s.action({ op: "check" });
+  guest.faults.offline = true;
+  guest.faults.elapsed = 86_399_999;
+  expect(await mediaDenial(guest.s.repository)).toBeNull();
+  guest.faults.elapsed++;
+  expect((await guest.s.action({ op: "sync" })).access).toEqual({ view: "locked", cause: "recheck" });
+  await expect(titles(guest.s.repository)).rejects.toMatchObject({ status: 403 });
+  guest.faults.boot = "other";
+  guest.faults.elapsed = 0;
+  expect((await guest.s.decision()).access).toEqual({ view: "locked", cause: "recheck" });
+  guest.faults.offline = false;
+  f.advance(86_400_000);
+  expect((await guest.s.action({ op: "check" })).role).toBe("viewer");
+  f.refund();
+  expect((await guest.s.action({ op: "check" })).access).toEqual({ view: "locked", cause: "expired" });
+  expect((await host.s.action({ op: "check" })).access).toEqual({ view: "solo", scope: "current-host", cloud: false });
+  expect(await mediaDenial(host.s.repository, "emby")).toBeNull();
+  expect(await host.s.maySchedule()).toBe(true);
+  expect(await titles(host.s.repository)).toBe(3);
+  f.pay("renew");
+  expect(await guest.s.action({ op: "check" })).toMatchObject({ role: "viewer", mayRunCinemaJobs: false, access: { view: "cinema" } });
+  expect(await titles(guest.s.repository)).toBe(3);
+  await login(host.s, f);
+  await host.s.action({ op: "remove", slot: seat });
+  expect((await guest.s.action({ op: "check" })).access).toEqual({ view: "locked", cause: "removed" });
+  expect(guest.s.partitionId).toBeUndefined();
+  await expect(guest.s.action({ op: "check" })).rejects.toMatchObject({ code: "login_required" });
+}, 30000);
+
+it("requires per-identity consent for all six drives and retains only subsequent independent logins", async () => {
+  const { f, host, device } = await setup(1, true);
+  const guest = device("six");
+  const connected = [
+    ["pan115", { cookie: "UID=x; SEID=private" }], ["quark", { cookie: "__uid=quark; __kps=private" }],
+    ["uc", { cookie: "__uid=uc; __kps=private" }], ["pan123", { token: "private" }],
+    ["guangya", { accessToken: "private", refreshToken: "refresh" }],
+    ["tianyi", { accessToken: "private", refreshToken: "refresh", sessionKey: "ephemeral" }],
+  ] as const;
+  for (const [provider, payload] of connected) await guest.local.upsertConnectedStorage({
+    id: provider, provider, providerUid: fileId, payload, accountId: profile, createdAt: date,
+  });
+  await login(guest.s, f);
+  const p = (await guest.s.action({ op: "preview" })).preview!;
+  const choices = Object.fromEntries(connected.map(([provider]) => [provider, "local_override" as const]));
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...connected), async ([provider]) => {
+    const modes = { ...choices };
+    delete modes[provider];
+    await expect(guest.s.action({ op: "join", choice: "merge", revision: p.revision, driveModes: modes }))
+      .rejects.toMatchObject({ code: "drive_consent_required" });
+  }), { seed: 520403, numRuns: 20 });
+  await guest.s.action({ op: "join", choice: "merge", revision: p.revision, driveModes: choices });
+  expect(await guest.s.repository.listConnectedStorages(profile)).toHaveLength(7);
+  const drives = [...(await localData(guest.s.repository)).values()].filter(r => r.coll === "drive");
+  expect(drives.filter(d => !!(d.payload as { credential?: unknown }).credential).map(r => r.key)).toEqual(["115:cloud"]);
+  const shared = (await guest.s.repository.findConnectedStorageByUid("pan115", "cloud"))!;
+  await guest.s.action({ op: "drive", storageId: shared.id, mode: "local_override" });
+  await guest.s.registerLogin({ ...shared, payload: { cookie: "UID=cloud; SEID=independent" } });
+  await guest.s.action({ op: "sync" });
+  await guest.s.action({ op: "leave" });
+  const independent = (await guest.local.findConnectedStorageByUid("pan115", "cloud"))!;
+  expect(independent.payload).toEqual({ cookie: "UID=cloud; SEID=independent" });
+  expect(independent.rootCid).toBeNull();
+  expect(await titles(guest.local)).toBe(0);
+  expect((await host.s.repository.findConnectedStorageByUid("pan115", "cloud"))!.payload)
+    .toMatchObject({ cookie: "UID=cloud; CID=isolated-s4" });
+}, 30000);
+
+it("invalidates stale previews, drops a cancelled candidate, and does not restore another account's namespace", async () => {
+  const { f, device } = await setup(2);
+  const guest = device("cancel");
+  await seed(guest.local, 1, 2, "local");
+  await login(guest.s, f);
+  const p = (await guest.s.action({ op: "preview" })).preview!;
+  expect(f.count("v2_members")).toBe(2);
+  await guest.local.setAccountSetting(profile, "quality_preference", "medium");
+  await expect(guest.s.action({ op: "join", choice: "cloud-only", revision: p.revision, driveModes: {} }))
+    .rejects.toMatchObject({ code: "preview_changed" });
+  await guest.s.action({ op: "cancel" });
+  expect(f.count("v2_members")).toBe(1);
+  expect(await guest.s.repository.getAccountSetting(profile, "quality_preference")).toBe("medium");
+  await login(guest.s, f, second);
+  expect((await guest.s.summary()).enabled).toBe(false);
+  expect((await guest.s.repository.listConnectedStorages(profile)).map(s => s.id)).toEqual(["local"]);
+}, 30000);
+
+it("refuses unsafe key storage and ignores endpoint overrides outside the controlled build", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mediary-keys-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const id = newKeyId();
+  const keys = protectedFiles(root);
+  await keys("create", id);
+  await chmod(join(root, id), 0o644);
+  await expect(keys("get", id)).rejects.toThrow("Protected");
+  await keys("destroy", id);
+  await expect(keys("get", id)).rejects.toThrow();
+  await expect(keys("create", "../x")).rejects.toThrow();
+  const override = { MEDIARY_SYNC_URL: "https://sync-test.mediaryscout.app", LEASE_PUBLIC_KEYS: '{"k":"test"}' };
+  expect(syncBuild({ ...override, NODE_ENV: "production" })).toEqual({ audience: "sync", publicKeys: {} });
+  expect(syncBuild({ ...override, NODE_ENV: "test" })).toEqual({ audience: "sync-test", publicKeys: { k: "test" } });
+  expect(syncBuild({ ...override, NODE_ENV: "test", MEDIARY_SYNC_URL: "https://arbitrary.example" }).audience).toBe("sync");
+});
+
+it("authenticates persisted evidence after a process restart and refuses even a warm link on a refund", async () => {
+  const { f, device } = await setup(2, true);
+  const guest = device("reload");
+  await login(guest.s, f);
+  const first = await guest.s.action({ op: "preview" });
+  expect(first.access.view).toBe("cinema");
+  await expect(guest.s.action({ op: "send", email: second })).rejects.toMatchObject({ code: "leave_before_switch" });
+  await guest.s.close();
+  const reopened = createSqliteWorkflowRepository({ path: guest.path });
+  const resumed = guest.open(reopened);
+  cleanups.push(() => reopened.close(), () => resumed.close());
+  guest.faults.offline = true;
+  expect(await resumed.summary()).toMatchObject({ online: false, access: { view: "cinema", role: "viewer" } });
+  expect(await titles(resumed.repository)).toBe(2);
+  guest.faults.offline = false;
+  await resumed.action({ op: "check" });
+  const storage = (await resumed.repository.listConnectedStorages(profile))[0]!;
+  const cache = new DriveDownloadLinkCache();
+  const key = buildDriveDownloadCacheKey({ storageId: storage.id, fileId, provider: storage.provider });
+  cache.set(key, { url: "https://example.test/media", headers: {}, supportsRedirect: true });
+  const { resolveCachedDriveDownloadLink } = await import("../virtual-emby-proxy");
+  const resolve = () => resolveCachedDriveDownloadLink({ repository: resumed.repository, storage, fileId, cache });
+  await expect(resolve()).resolves.toMatchObject({ supportsRedirect: true });
+  const current = resumed.signal;
+  f.refund();
+  await expect(resolve()).rejects.toThrow();
+  expect(current.aborted).toBe(true);
+  expect((await resumed.decision()).access).toEqual({ view: "locked", cause: "expired" });
+  expect(await mediaDenial(resumed.repository)).toMatchObject({ status: 402 });
+}, 30000);
+
+it("a matching local drive and a cloud drive keep their identities but never share a credential after opt-out", async () => {
+  const { f, device } = await setup(1, true);
+  const guest = device("conflict");
+  await guest.local.upsertConnectedStorage({ id: "own", provider: "pan115", providerUid: "cloud", accountId: profile,
+    createdAt: date, payload: { cookie: "UID=cloud; SEID=owner-only" } });
+  await login(guest.s, f);
+  const p = (await guest.s.action({ op: "preview" })).preview!;
+  expect(p.drives).toMatchObject([{ id: "own", conflict: true }]);
+  await guest.s.action({ op: "join", choice: "merge", revision: p.revision, driveModes: { own: "local_override" } });
+  const before = await originRecords(guest.s.repository, profile);
+  expect(before.find(r => r.origin === "remote" && r.coll === "drive")?.credentialRef).toBeNull();
+  expect(before.find(r => r.origin === "local" && r.coll === "drive")?.credentialRef).toBeTruthy();
+  const row = await guest.s.repository.getSyncStateRecord!({ accountId: profile, coll: "drive", logicalKey: "115:cloud" });
+  expect(row?.envelopeJson).not.toContain("isolated-s4");
+  expect(row?.envelopeJson).not.toContain("owner-only");
+  await guest.s.action({ op: "sync" });
+  const own = await guest.s.repository.findConnectedStorageByUid("pan115", "cloud");
+  expect(own?.payload).toEqual({ cookie: "UID=cloud; SEID=owner-only" });
+  await guest.s.action({ op: "leave" });
+  expect((await guest.s.repository.findConnectedStorageByUid("pan115", "cloud"))?.id).toBe("own");
+});

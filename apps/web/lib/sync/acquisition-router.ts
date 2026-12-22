@@ -66,6 +66,8 @@ export interface OrderRuntime {
   deviceLabel: string;
   roster: readonly RosterDevice[];
   canFinishHeld?: boolean;
+  hostEpoch?: number;
+  request?: { id: string; by: string };
   connection: Pick<Parameters<typeof casLeaseRecord>[0], "client" | "keys" | "deviceId">;
   status: () => Promise<SyncVaultStatus>;
   held: () => Promise<Record<string, HeldTicket>>;
@@ -114,15 +116,17 @@ Promise<{ result: T } | { updated: AcquireTicketPayload; receipt: CasSuccess }> 
   for (let round = 0; round < 5; round++) {
     const decision = decide({ ticket, now });
     if ("result" in decision) return decision;
-    const receipt = await casLeaseRecord({ ...runtime.connection, logicalKey: key, expectedRev, next: { payload: decision.write },
+    const next = runtime.hostEpoch === undefined ? decision.write :
+      { ...decision.write, hostEpoch: runtime.hostEpoch, orderId: decision.write.requestId };
+    const receipt = await casLeaseRecord({ ...runtime.connection, logicalKey: key, expectedRev, next: { payload: next },
       prevHlc: hlc, serverTimeHint: now, expectedIncarnation: incarnation });
     if (receipt.ok) {
       const held = decision.hold ? {
         rev: receipt.rev, hlc: receipt.hlc, claimNonce: decision.write.claimNonce!, workflowRunId: null,
         localDeadlineMs: receipt.requestStartedAt + Math.max(0, decision.write.expiresAt! - receipt.serverTime),
       } : undefined;
-      await runtime.remember(key, { logicalKey: key, hlc: receipt.hlc, deviceId: runtime.deviceId, deleted: false, payload: decision.write }, receipt.rev, held);
-      return { updated: decision.write, receipt };
+      await runtime.remember(key, { logicalKey: key, hlc: receipt.hlc, deviceId: runtime.deviceId, deleted: false, payload: next }, receipt.rev, held);
+      return { updated: next, receipt };
     }
     now = receipt.serverTime;
     incarnation = receipt.incarnation;
@@ -148,7 +152,12 @@ function terminal(ticket: AcquireTicketPayload, state: "done" | "failed" | "canc
 }
 
 const matches = (ticket: AcquireTicketPayload | null, runtime: OrderRuntime, nonce: string): ticket is AcquireTicketPayload =>
-  !!ticket && ticket.state === "claimed" && ticket.holderDeviceId === runtime.deviceId && ticket.claimNonce === nonce;
+  !!ticket && sameOrderEpoch(runtime, ticket) && ticket.state === "claimed" && ticket.holderDeviceId === runtime.deviceId && ticket.claimNonce === nonce;
+
+function sameOrderEpoch(runtime: OrderRuntime, ticket: AcquireTicketPayload) {
+  const bound = ticket as AcquireTicketPayload & { hostEpoch?: number; orderId?: string };
+  return runtime.hostEpoch === undefined || (bound.hostEpoch === runtime.hostEpoch && bound.orderId === ticket.requestId);
+}
 
 async function settle(runtime: OrderRuntime, key: string, nonce: string, state: "done" | "failed", code: TicketOutcomeCode,
   message: string, workflowRunId?: string | null) {
@@ -216,8 +225,11 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
   order: AcquisitionOrder, runLocal: () => Promise<T>): Promise<T | RemoteAcquisitionReceipt | AcquisitionRefusal> {
   const key = ticketKeyFor(driveKey, order.target);
   const plan = planOrder(runtime.deviceId, driveKey, runtime.roster);
-  const requestId = globalThis.crypto.randomUUID();
+  const requestId = runtime.request?.id ?? globalThis.crypto.randomUUID();
   const result = await changeTicket<RemoteAcquisitionReceipt | AcquisitionRefusal>(runtime, key, ({ ticket, now }) => {
+    if (ticket && (ticket.state === "queued" || ticket.state === "claimed") && !sameOrderEpoch(runtime, ticket)) {
+      return { result: { status: "unsupported", message: "上一台主机的任务结果尚未确认，已暂停重复获取。" } };
+    }
     if (ticket?.state === "claimed") {
       // Never replace a claim just because its lease expired. Only the executor
       // reconciler can take it over, and only when the previous holder is offline.
@@ -235,14 +247,15 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     if (plan.kind === "no_capable_device") return { result: { status: "unsupported", code: plan.reason, message: unavailable[plan.reason] } };
     const next: AcquireTicketPayload = { kind: "acquire", v: 1, requestId, op: order.op, driveKey,
       titleKey: titleLogicalKey(toMediaNamespace(order.target.mediaType), order.target.tmdbId), target: order.target,
-      ...(order.note ? { note: order.note } : {}), requestedBy: runtime.deviceId, requestedAt: now,
+      ...(order.note ? { note: order.note } : {}), requestedBy: runtime.request?.by ?? runtime.deviceId, requestedAt: now,
       targetDeviceId: plan.kind === "dispatch" ? plan.to.deviceId : null,
       state: "queued", holderDeviceId: null, claimNonce: null, expiresAt: null, attempt: 0 };
     return plan.kind === "claim_self" ? { write: claim(next, runtime.deviceId, now), hold: true } : { write: next };
   });
   if ("result" in result) return result.result;
   if (result.updated.state === "claimed") {
-    if (result.updated.requestId === requestId) return executeClaim(runtime, key, result.updated, runLocal);
+    if (result.updated.requestId === requestId) return executeClaim(runtime, key, result.updated,
+      runtime.request ? () => runtime.execute(result.updated) as Promise<T> : runLocal);
     // The pending order could be a different operation on the same title.
     // Execute its original payload, never substitute the new caller's input.
     const previous = await executeClaim(runtime, key, result.updated, () => runtime.execute(result.updated));
@@ -307,13 +320,17 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
   for (const row of await records(runtime)) {
     const pending = localTicket(row);
     if (!pending || (pending.state !== "queued" && pending.state !== "claimed")) continue;
+    // An expired claim is not evidence that the drive rejected its request.
+    // Preserve the old receipt for reconciliation instead of retrying on a
+    // different host with a new epoch.
+    if (!sameOrderEpoch(runtime, pending)) continue;
     const ranked = rankExecutors(pending.driveKey, runtime.roster);
     if (pending.state === "claimed" && (pending.holderDeviceId === self.deviceId ||
         runtime.roster.some(d => d.deviceId === pending.holderDeviceId && d.online && d.role === "primary"))) continue;
     if (!ranked.some(d => d.deviceId === self.deviceId)) continue;
     const preferred = ranked[0]?.online && ranked[0].deviceId === self.deviceId;
     const result = await changeTicket(runtime, row.logicalKey, ({ ticket, now }) => {
-      if (!ticket || ticket.requestId !== pending.requestId) return { result: false };
+      if (!ticket || !sameOrderEpoch(runtime, ticket) || ticket.requestId !== pending.requestId) return { result: false };
       if (ticket.state === "claimed" && !isTicketClaimLive(ticket, now) && preferred &&
           !runtime.roster.some(d => d.deviceId === ticket.holderDeviceId && d.online && d.role === "primary")) {
         return ticket.attempt >= 3

@@ -1,3 +1,4 @@
+import { mediaSignal, mediaDenial, subtitleRoot } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   CONNECTOR_SYNTHETIC_MAX_ID,
@@ -40,6 +41,8 @@ export async function GET(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request);
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const keyword = (request.nextUrl.searchParams.get("q") ?? "").trim();
   if (!keyword) {
@@ -67,7 +70,7 @@ export async function GET(request: NextRequest) {
     ...(mediaTypeParam ? { mediaType: mediaTypeParam } : {}),
     ...(seasonParam !== null ? { seasonNumber: seasonParam } : {}),
     ...(episodeParam ? { episodeNumber: episodeParam } : {}),
-    signal: request.signal,
+    signal: mediaSignal(getWorkflowRepository(), request.signal),
   });
   if (!provider) {
     return NextResponse.json({ candidates: [] }, { headers: SUBTITLE_NO_STORE });
@@ -81,6 +84,8 @@ export async function POST(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   let body: Record<string, unknown>;
   try {
@@ -168,7 +173,7 @@ export async function POST(request: NextRequest) {
   const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(matchEpisodeCode ?? rawEpisodeCode)?.[1]);
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   const provider = createSubtitleProviderFromConfig({
-    ...subtitleCfg, tmdbId, mediaType, signal: request.signal,
+    ...subtitleCfg, tmdbId, mediaType, signal: mediaSignal(getWorkflowRepository(), request.signal),
     ...(seasonNumber !== null ? { seasonNumber } : {}),
     ...(episodeNumber !== null ? { episodeNumber } : {}),
   });
@@ -198,7 +203,7 @@ export async function POST(request: NextRequest) {
     }
 
     result = await ingestAssrtSubtitlePackage({
-      repository,
+      ...subtitleRoot(repository), repository,
       accountId: auth.accountId,
       tmdbId,
       mediaType,

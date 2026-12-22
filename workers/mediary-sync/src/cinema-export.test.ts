@@ -100,7 +100,14 @@ describe("emitted sync.js against Worker /v2", () => {
     expect((await lease(h.session, h.client))?.payload.holderDeviceId).toBe(h.session.deviceId);
     for (const [g, client] of [[phone, p.client], [standby, d.client], [viewer, scan.client]] as const) {
       await expect(lease(g, client)).rejects.toMatchObject({ status: 403 });
-      await expect(client.data(g).putBlob(sync.installationNonce(), subtitle)).rejects.toMatchObject({ status: 403 });
+      // Owner-verified desktop standby may upload a new blob (§2.3) but never overwrite or delete.
+      if (g === standby) {
+        const existingBlobId = await sync.deriveBlobId(g.keys.kId, sha256);
+        await expect(client.data(g).putBlob(existingBlobId, subtitle)).rejects.toMatchObject({ status: 403 });
+        await expect(client.data(g).deleteBlob(existingBlobId)).rejects.toMatchObject({ status: 403 });
+      } else {
+        await expect(client.data(g).putBlob(sync.installationNonce(), subtitle)).rejects.toMatchObject({ status: 403 });
+      }
     }
     const intent = await d.intent("switch_host", owner);
     const next = await d.client.switchHost(owner, intent, standby, { prepared: true });

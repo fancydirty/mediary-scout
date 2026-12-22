@@ -1,3 +1,4 @@
+import { managedFor, mediaDenial, mediaSignal } from "../../../../../lib/sync/v2-access";
 import { connection, type NextRequest } from "next/server";
 import { resolveScopedPlayback } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../lib/demo-mode";
@@ -22,6 +23,10 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
   const ticket = query.get("ticket");
   if (!ticket) return new Response(null, { status: 401, headers: noStore });
   const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
+  if (denial) return denial;
+  const service = managedFor(repository);
+  const signal = mediaSignal(repository, request.signal);
   const cache = getDownloadLinkCache();
   const excludeCopyKeys = new Set<string>();
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt++) {
@@ -30,8 +35,15 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
       userAgent: request.headers.get("user-agent") ?? undefined, excludeCopyKeys,
     }, {
       repository, catalogCache: getVirtualEmbyCatalogCache(), allowProxyStreams: true,
-      resolveDownloadLink: input => resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
+      resolveDownloadLink: async input => {
+        const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository });
+        // A viewer's mpv stays on the revocable loopback stream even on
+        // providers that normally hand off with a 302.
+        return service?.role === "viewer" || service?.role === "standby" ? { ...link, supportsRedirect: false } : link;
+      },
     });
+    const refused = await mediaDenial(repository);
+    if (refused || signal.aborted) return refused ?? new Response(null, { status: 403, headers: noStore });
     if (result.kind === "json") return new Response(null, { status: result.status, headers: noStore });
     if (result.kind === "redirect") {
       return new Response(null, { status: 302, headers: { ...noStore, Location: result.location } });

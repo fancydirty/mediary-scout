@@ -1,3 +1,4 @@
+import { mediaDenial, subtitleRoot } from "../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   MAX_SUBTITLE_ARCHIVE_BYTES,
@@ -22,6 +23,8 @@ export async function GET(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request);
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const tmdbId = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
   const mediaType = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
@@ -53,6 +56,8 @@ export async function POST(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -129,7 +134,7 @@ export async function POST(request: NextRequest) {
   let result: Awaited<ReturnType<typeof ingestUploadedSubtitlePayload>>;
   try {
     result = await ingestUploadedSubtitlePayload({
-      repository,
+      ...subtitleRoot(repository), repository,
       accountId: auth.accountId,
       tmdbId,
       mediaType,

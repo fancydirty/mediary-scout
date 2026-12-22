@@ -38,7 +38,7 @@ export function assertActive(c: Cinema, now: number, host = false) {
 
 /** Select through the permanent installation binding even after the data
  * token has expired or been cleared. Only a valid P-256 proof gets here. */
-export async function installationMember(c: CinemaRequest, data = false, hostOnly = false): Promise<Member> {
+export async function installationMember(c: CinemaRequest, data = false, hostOnly: boolean | "blob-put" = false): Promise<Member> {
   const { config, request, client } = c;
   const account = request.headers.get("X-Mediary-Account"), slot = request.headers.get("X-Mediary-Device");
   const incarnation = request.headers.get("X-Mediary-Incarnation"), epoch = request.headers.get("X-Mediary-Host-Epoch");
@@ -62,7 +62,10 @@ export async function installationMember(c: CinemaRequest, data = false, hostOnl
   if (incarnation !== m.incarnation) throw new HttpError(409, "vault_reset");
   if (data && !m.session_hash && m.host_epoch !== Number(epoch)) throw changed();
   if (hash && !m.session_hash) throw unauthorized();
-  if (hostOnly && m.actual_role !== "host") throw forbidden();
+  if (hostOnly === true && m.actual_role !== "host") throw forbidden();
+  if (hostOnly === "blob-put" && m.actual_role !== "host" && !(m.owner_verified === 1 && m.kind === "desktop")) {
+    throw forbidden();
+  }
   if (data) {
     if (Number(epoch) !== m.host_epoch) throw changed();
     assertActive(m, c.clock(), m.actual_role === "host");
@@ -73,7 +76,7 @@ export async function installationMember(c: CinemaRequest, data = false, hostOnl
   return m;
 }
 
-export async function dataSession(c: CinemaRequest, hostOnly = false) {
+export async function dataSession(c: CinemaRequest, hostOnly: boolean | "blob-put" = false) {
   const member = await installationMember(c, true, hostOnly);
   if (!member.session_hash || !member.session_until) throw unauthorized();
   return member as DataSession;

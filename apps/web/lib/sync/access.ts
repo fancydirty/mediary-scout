@@ -1,6 +1,7 @@
 import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm, type CinemaPolicy, type SyncEnvelope } from "@media-track/workflow/sync";
 import type { CinemaRole } from "../sync-types";
+import { managedFor, permits } from "./v2-access";
 import { credentialMode, DRIVE_MODES_KEY, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 
 export const CINEMA_MANAGED_MESSAGE = "请在影院主机上更改这项设置。";
@@ -29,7 +30,15 @@ async function repository(repo?: WorkflowRepository) {
 }
 
 export async function getCinemaAccess(accountId: string, repo?: WorkflowRepository) {
-  const raw = await (await repository(repo)).getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
+  const db = await repository(repo);
+  const managed = managedFor(db);
+  await managed?.start();
+  if (managed?.attached) {
+    const decision = await managed.decision();
+    const role: CinemaRole = permits(decision) ? managed.role : "quarantined";
+    return { role, sharedTimes: undefined };
+  }
+  const raw = await db.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
   const config = raw ? JSON.parse(raw) as CinemaMembership : null;
   if (raw && typeof config?.enabled !== "boolean") throw new Error("无法确认本机在影院中的身份。");
   const role = cinemaRole(config);

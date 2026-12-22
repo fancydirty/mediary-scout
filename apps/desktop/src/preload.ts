@@ -70,6 +70,19 @@ if (process.platform === "darwin") {
   }, { once: true });
 }
 
+ipcRenderer.on("mediary:playback-cutoff", () => {
+  if (navigator.mediaSession) {
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = "none";
+  }
+  for (const element of document.querySelectorAll<HTMLMediaElement>("video,audio")) {
+    element.pause();
+    element.removeAttribute("src");
+    element.load();
+  }
+  if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
+});
+
 contextBridge.exposeInMainWorld("mediaryDesktop", {
   isDesktop: true,
   getDevicePreferences: async (): Promise<DevicePreferences> =>

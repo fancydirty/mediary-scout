@@ -1,5 +1,6 @@
+import { managedFor, mediaDenial, mediaSignal, subtitleRoot } from "../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../lib/tailnet-media";
-import { NextResponse, type NextRequest } from "next/server";
+import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   handleVirtualEmbyRequest,
   isDriveFileNotFoundError,
@@ -163,7 +164,11 @@ async function dispatch(
     return new Response(null, { status: 204, headers: corsHeaders });
   }
 
+  await connection();
   const repository = getWorkflowRepository();
+  const denied = await mediaDenial(repository, "emby");
+  if (denied) return denied;
+  const signal = mediaSignal(repository, request.signal);
   // Short-circuit BEFORE reading request body when the Virtual Emby server is disabled.
   if (!(await isVirtualEmbyEnabled(repository))) {
     return NextResponse.json(
@@ -206,13 +211,13 @@ async function dispatch(
       {
         repository,
         resolveDownloadLink: (input) =>
-          resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
+          resolveCachedDriveDownloadLink({ ...input, cache, signal, repository }),
         listDirectoryTree: (input) =>
           listCachedDriveDirectoryTree({
             storage: input.storage,
             directoryId: input.directoryId,
             ...(input.cacheOnly ? { cacheOnly: true } : {}),
-            signal: request.signal,
+            signal,
           }),
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
@@ -222,6 +227,12 @@ async function dispatch(
       },
     );
 
+    const lost = await mediaDenial(repository, "emby");
+    if (lost || signal.aborted) return lost ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    const managedAttached = !!managedFor(repository)?.attached;
+    const abortedResponse = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    const imageCacheControl = managedAttached ? "private, no-store" : "public, max-age=31536000, immutable";
+    const subtitleCacheControl = managedAttached ? "private, no-store" : "private, max-age=300";
     switch (result.kind) {
       case "json":
         if (
@@ -255,13 +266,14 @@ async function dispatch(
           const imgCache = getLocalTmdbImageCache();
           if (isHead) {
             const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
+            if (signal.aborted) return abortedResponse();
             if (head.kind === "ok") {
               return new Response(null, {
                 status: 200,
                 headers: mergeHeaders(corsHeaders, {
                   "Content-Type": head.contentType,
                   ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
-                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "Cache-Control": imageCacheControl,
                   "X-Content-Type-Options": "nosniff",
                   "Content-Security-Policy": "sandbox",
                   "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
@@ -279,13 +291,14 @@ async function dispatch(
               result.tmdbImage.size,
               result.tmdbImage.fileName,
             );
+            if (signal.aborted) return abortedResponse();
             if (cachedImg.kind === "ok") {
               return new Response(new Uint8Array(cachedImg.data), {
                 status: 200,
                 headers: mergeHeaders(corsHeaders, {
                   "Content-Type": cachedImg.contentType,
                   "Content-Length": String(cachedImg.data.byteLength),
-                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "Cache-Control": imageCacheControl,
                   "X-Content-Type-Options": "nosniff",
                   "Content-Security-Policy": "sandbox",
                   "X-Image-Cache":
@@ -302,9 +315,14 @@ async function dispatch(
           }
           // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
         }
+        if (signal.aborted) return abortedResponse();
         return new Response(null, {
           status: result.status,
-          headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
+          headers: mergeHeaders(corsHeaders, {
+            Location: result.location,
+            ...(result.headers ?? {}),
+            ...(managedAttached ? { "Cache-Control": "private, no-store" } : {}),
+          }),
         });
       case "proxy": {
         if (!allowProxyStreams) {
@@ -324,7 +342,7 @@ async function dispatch(
         try {
           return await streamProxiedSubtitle({
             method: request.method,
-            signal: request.signal,
+            signal,
             link: result.link,
             storageId: result.storage.id,
             fileId: result.fileId,
@@ -333,9 +351,10 @@ async function dispatch(
             contentType: result.contentType,
             cache,
             corsHeaders,
+            cacheControl: subtitleCacheControl,
             resolveFreshLink: (signal) =>
               resolveCachedDriveDownloadLink({
-                storage: result.storage,
+                repository, storage: result.storage,
                 fileId: result.fileId,
                 cache,
                 signal,
@@ -357,8 +376,10 @@ async function dispatch(
       case "local-subtitle": {
         try {
           const data = await readLocalSubtitleFile({
+            ...subtitleRoot(repository),
             storageKey: result.subtitle.storageKey,
           });
+          if (signal.aborted) return abortedResponse();
           if (!data) {
             return new Response("External subtitle file not found on local storage", {
               status: 404,
@@ -372,7 +393,7 @@ async function dispatch(
             "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeName)}`,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": subtitleCacheControl,
           });
           const isHead = request.method.toUpperCase() === "HEAD";
           return new Response(isHead ? null : new Uint8Array(data), {
@@ -380,6 +401,7 @@ async function dispatch(
             headers,
           });
         } catch {
+          if (signal.aborted) return abortedResponse();
           return new Response("Local subtitle unavailable", {
             status: 500,
             headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),

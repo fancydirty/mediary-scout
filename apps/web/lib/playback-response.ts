@@ -1,3 +1,4 @@
+import { mediaSignal, mediaDenial } from "../lib/sync/v2-access";
 import { isDriveFileNotFoundError, type VirtualEmbyResult, type WorkflowRepository } from "@media-track/workflow";
 import {
   getDownloadLinkCache, getVirtualEmbyCatalogCache, resolveCachedDriveDownloadLink, streamProxiedDownload,
@@ -13,6 +14,8 @@ export async function proxyVideoOrRetry(
   excludeCopyKeys: Set<string>,
   corsHeaders: Record<string, string> = {},
 ) {
+  const denied = await mediaDenial(repository);
+  if (denied) return denied;
   const cache = getDownloadLinkCache();
   const catalogCache = getVirtualEmbyCatalogCache();
   const userAgent = request.headers.get("user-agent") ?? undefined;
@@ -20,7 +23,7 @@ export async function proxyVideoOrRetry(
     return await streamProxiedDownload({
       method: request.method,
       rangeHeader: request.headers.get("range"),
-      signal: request.signal,
+      signal: mediaSignal(repository, request.signal),
       link: result.link,
       storageId: result.storage.id,
       fileId: result.fileId,
@@ -28,7 +31,7 @@ export async function proxyVideoOrRetry(
       corsHeaders,
       resolveFreshLink: (signal) =>
         resolveCachedDriveDownloadLink({
-          storage: result.storage,
+          repository, storage: result.storage,
           fileId: result.fileId,
           ...(userAgent ? { userAgent } : {}),
           cache,

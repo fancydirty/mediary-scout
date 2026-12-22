@@ -15,6 +15,7 @@ import { CONFIG_KEY, Projection, entity, isShareablePublicConnector, projectEpis
 import { objectValue } from "./drive-policy";
 import { cinemaRole, type CinemaMembership } from "./access";
 import { applyWorkspaceProjection } from "./workspace";
+import { householdKey, referencesOf, sourceWrites, withoutDriveCredentials } from "./partition";
 
 const payloadHash = (payload: unknown) => wireHash(canonicalJsonStringify(payload));
 const envelopeHash = (envelope: SyncEnvelope) => payloadHash(envelope);
@@ -24,6 +25,9 @@ const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, seas
 const UNPROJECTED = null;
 const retiredPreferences = new Set(["daily_sweep_times", "patrol_concurrency", "subtitle_preference", "virtual_emby_enabled"]);
 const primaryMobileRecord = (coll: string, key: string) => coll === "setting" && isPrimaryMobileSettingKey(key);
+const personal = (coll: string, key: string) => coll === "progress" || (coll === "setting" &&
+  (householdKey(key) === "quality_preference" || householdKey(key) === "preferred_language"));
+const ownerMergeCollections = new Set<SyncCollection>(["title", "season", "episode", "copy", "subtitle", "workspace", "drive"]);
 const hostPublished = (coll: string, key: string) =>
   coll === "drive" || coll === "connector" || coll === "connector_secret" || coll === "memory" ||
   (coll === "setting" && (key === "agent_memory_enabled" || key === "drive_order" || isPrimaryMobileSettingKey(key)));
@@ -62,9 +66,11 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   private states = new Map<string, SyncStateRow>();
   private checkpoint!: SyncCheckpoint;
   private readonly rootDir: string;
+  private origins: ReturnType<typeof referencesOf> = [];
 
   constructor(private readonly repo: WorkflowRepository, private readonly accountId: string,
     private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string;
+      managed?: { role: "host" | "viewer" | "standby"; now: () => number; pullOnly?: boolean; ownerVerified?: boolean; surface?: "desktop" | "nas" };
       primaryMobileSettings?: (previousRuns: unknown, previousFeed?: unknown) => Promise<ReadonlyMap<string, string>> }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
@@ -75,6 +81,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   async loadCheckpoint(): Promise<SyncCheckpoint> {
     const [rows, states] = await Promise.all([this.repo.readSyncProjection!(this.accountId), this.repo.listSyncStateRecords!(this.accountId)]);
     this.projection = new Projection(this.accountId, rows);
+    if (this.options?.managed) this.origins = referencesOf(states);
     this.states = new Map(states.flatMap(row => isSyncCollection(row.coll) ? [[entity(row.coll, row.logicalKey), row]] : []));
     const config = this.config();
     let hlc = isHlc(config.hlc) ? config.hlc : null;
@@ -95,7 +102,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     this.checkpoint = { cursor, hlc, incarnation };
     const writes: SyncStateWrite[] = [];
     const current = this.projection.collect();
-    const nextClock = () => (hlc = advanceHlcLocal(hlc, Date.now(), this.deviceId));
+    const nextClock = () => (hlc = advanceHlcLocal(hlc, this.options?.managed?.now() ?? Date.now(), this.deviceId));
     const mobileSettings = this.canAuthorMobileSettings() ? this.options!.primaryMobileSettings! : undefined;
     if (mobileSettings) {
       const activeRow = this.states.get(entity("setting", MOBILE_ACTIVE_RUNS_SETTING_KEY));
@@ -122,10 +129,17 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       }
     }
     const changedEpisodes = new Map<SyncStateWrite, string>();
+    const household = this.household();
+    const imports = new Map(this.origins.filter(r => r.origin === "local" && personal(r.coll, r.key))
+      .map(r => [r.coll + "\0" + r.key, r.sourceRevision]));
     for (const [id, data] of current) {
-      if (!this.canAuthor(data.coll, data.key)) continue;
-      const prior = this.states.get(id);
+      const scoped = this.options?.managed && personal(data.coll, data.key);
+      const key = scoped ? `personal:${this.deviceId}:${data.key}` : data.key;
+      const prior = this.states.get(entity(data.coll, key));
+      if (!this.canAuthor(data.coll, key) && !this.canAuthorMergeInsert(data.coll, key, prior)) continue;
       let projectionHash = payloadHash(data.payload);
+      if (scoped && !prior && (household.get(id)?.baseline === projectionHash ||
+          (this.options?.managed?.role !== "host" && imports.get(id) === projectionHash))) continue;
       const previous = prior && decode(prior);
       const override = data.coll === "drive" && this.projection.driveMode(data.key) === "local_override";
       const prev = previous && override ? scrubOwnDriveCredentials(previous, this.deviceId) : previous;
@@ -144,7 +158,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         payload = { ...appendWorkspaceAncestor(prev?.payload as WorkspacePayload | null | undefined, next.content, next.contentHash), path: data.key, ...(next.locked !== undefined ? { locked: next.locked } : {}) };
       } else if (data.coll === "progress") {
         const current = payload as ProgressPayload;
-        const previous = prev?.payload as ProgressPayload | null | undefined;
+        const previous = (household.get(id)?.envelope.payload ?? prev?.payload) as ProgressPayload | null | undefined;
         // A new epoch cuts off both watched and high-water position witnesses.
         const reset = previous && (current.played !== previous.played || BigInt(current.positionTicks) < BigInt(previous.positionTicks));
         const resetAt = reset ? clock : current.resetAt ?? previous?.resetAt ?? (!previous && current.played ? clock : null);
@@ -162,7 +176,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       } else if (data.coll === "episode") {
         payload = projectEpisodeChanges(payload as EpisodePayload, prev?.payload as EpisodePayload | null, clock);
       }
-      const authored: SyncEnvelope = { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload };
+      const authored: SyncEnvelope = { logicalKey: key, hlc: clock, deviceId: this.deviceId, deleted: false, payload };
       const envelope = prev ? mergeSyncEnvelope(data.coll, prev, authored) : authored;
       const write = this.state(data.coll, envelope, projectionHash, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null);
       writes.push(write);
@@ -178,6 +192,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     for (const [id, prior] of this.states) {
       if (!isSyncCollection(prior.coll) || prior.coll === "lease" || prior.coll === "device" || current.has(id) || prior.projectionHash == null ||
           !this.canAuthor(prior.coll, prior.logicalKey) || primaryMobileRecord(prior.coll, prior.logicalKey)) continue;
+      if (this.options?.managed && current.has(entity(prior.coll, householdKey(prior.logicalKey)))) continue;
       const prev = decode(prior);
       if (prev.deleted) continue;
       writes.push(this.state(prior.coll, { logicalKey: prior.logicalKey, hlc: nextClock(), deviceId: this.deviceId, deleted: true, payload: null }, null,
@@ -211,6 +226,12 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   // Pulling a mirrored setting must not make this device an author. Apply
   // this rule to local edits, tombstones, pre-upgrade dirty rows AND merges.
   private canAuthor(coll: string, key: string): boolean {
+    const managed = this.options?.managed;
+    if (managed) {
+      if (managed.pullOnly || coll === "muse_msg" || coll === "muse_thread") return false;
+      if (personal(coll, key)) return key.startsWith(`personal:${this.deviceId}:`);
+      if (managed.role !== "host") return false;
+    }
     if (coll === "setting") {
       if (retiredPreferences.has(key)) return false;
       if (isPrimaryMobileSettingKey(key)) return this.canAuthorMobileSettings();
@@ -218,6 +239,34 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     if (!hostPublished(coll, key)) return true;
     const config = this.config();
     return !config.enabled || cinemaRole(config as unknown as CinemaMembership) === "host";
+  }
+
+  private canAuthorMergeInsert(coll: string, key: string, prior?: SyncStateRow): boolean {
+    const managed = this.options?.managed;
+    if (!managed || managed.pullOnly || managed.role === "host" || managed.ownerVerified !== true || managed.surface !== "desktop") return false;
+    if (!ownerMergeCollections.has(coll as SyncCollection) || personal(coll, key)) return false;
+    if (prior && (prior.remoteRev !== 0 || decode(prior).deleted)) return false;
+    return true;
+  }
+
+  // Each slot owns only its own progress CAS. The SQL view joins all slots
+  // using the portable resetAt rules without echoing another slot's edit.
+  private household(batch?: SyncApplyBatch) {
+    const view = new Map<string, { envelope: SyncEnvelope; baseline: string | null | undefined }>();
+    if (!this.options?.managed) return view;
+    const incoming = new Set(batch?.records.map(r => entity(r.coll, r.envelope.logicalKey)));
+    const add = (coll: string, value: SyncEnvelope, baseline?: string | null) => {
+      if (coll !== "progress" && coll !== "setting" || !personal(coll, value.logicalKey)) return;
+      const logicalKey = householdKey(value.logicalKey);
+      const id = entity(coll, logicalKey);
+      const prior = view.get(id)?.envelope;
+      const next = { ...value, logicalKey };
+      const envelope = prior ? mergeSyncEnvelope(coll, prior, next) : next;
+      view.set(id, { envelope, baseline });
+    };
+    for (const [id, r] of this.states) if (!incoming.has(id) && personal(r.coll, r.logicalKey)) add(r.coll, decode(r), r.projectionHash);
+    for (const r of batch?.records ?? []) add(r.coll, r.envelope);
+    return view;
   }
 
   private state(coll: SyncCollection, envelope: SyncEnvelope, projectionHash: string | null,
@@ -245,8 +294,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const dirty: LocalSyncRecord[] = [];
     const projected = this.projection.collect();
     for (const [id, row] of this.states) if (isSyncCollection(row.coll) && row.localHash !== row.pushedHash) {
-      if (!this.canAuthor(row.coll, row.logicalKey)) continue;
+      const mergeInsert = this.canAuthorMergeInsert(row.coll, row.logicalKey, row);
+      if (!this.canAuthor(row.coll, row.logicalKey) && !mergeInsert) continue;
       const record = localRecord(row.coll, row);
+      if (mergeInsert && (record.remoteRev !== 0 || record.envelope.deleted || record.envelope.deviceId !== this.deviceId || record.envelope.mergeState)) continue;
       // A pre-upgrade dirty row must not leak credentials even if it no longer
       // has a projection baseline from which to author a tombstone.
       if (!record.envelope.deleted && (row.coll === "connector" || row.coll === "connector_secret")) {
@@ -286,13 +337,14 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     let leaseUpdate: { observedLease: { holderDeviceId: string | null; expiresAtMs: number | null }; leaseGrant?: null; leaseValidUntilLocalMs?: null } | undefined;
     const config = this.config();
     const storedGrant = config.leaseGrant as LeaseGrant | null;
-    const cinema = incoming.get(entity("lease", CINEMA_KEY));
+    const cinema = this.options?.managed ? undefined : incoming.get(entity("lease", CINEMA_KEY));
     const policy = readCinemaPolicy(cinema?.envelope);
     if (cinema && !policy) throw new Error("Invalid cinema assignment");
     const priorCinema = (config as unknown as CinemaMembership).cinema;
     const newCinema = cinema && policy && cinema.remoteRev > (priorCinema?.rev ?? 0)
       ? { ...policy, rev: cinema.remoteRev } : null;
     for (const [id, { coll, envelope }] of work) {
+      if (this.options?.managed && personal(coll, envelope.logicalKey)) continue;
       if (coll === "workspace") {
         workspace.push({ path: envelope.logicalKey, payload: envelope.deleted ? null : envelope.payload as WorkspacePayload,
           updatedAt: updatedAt(envelope.hlc) });
@@ -316,20 +368,30 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     }
     applyWorkspaceProjection(this.projection.settings, workspace, batch.workspaceConflicts);
     // A direct preference on this page takes precedence over the derived MEMORY defaults.
-    for (const [id, { coll, envelope }] of work) if (coll === "setting") this.projection.apply(coll, envelope, current.get(id));
+    for (const [id, { coll, envelope }] of work) if (coll === "setting" && !(this.options?.managed && personal(coll, envelope.logicalKey))) {
+      this.projection.apply(coll, envelope, current.get(id));
+    }
+    const household = this.household(batch);
+    for (const { coll, envelope } of incoming.values()) if (this.options?.managed && personal(coll, envelope.logicalKey)) {
+      const id = entity(coll, householdKey(envelope.logicalKey));
+      this.projection.apply(coll, household.get(id)!.envelope, current.get(id));
+    }
     const projected = this.projection.collect();
     const writes: SyncStateWrite[] = [];
     for (const [id, record] of incoming) {
       const coll = record.coll;
       let { envelope } = record;
       if (coll === "drive" && this.projection.driveMode(envelope.logicalKey) === "local_override") {
-        envelope = scrubOwnDriveCredentials(envelope, this.deviceId);
+        envelope = this.options?.managed ? withoutDriveCredentials(envelope) : scrubOwnDriveCredentials(envelope, this.deviceId);
         // The core reuses this object for an immediate CAS retry. Keep the remote
         // hash so scrubbing a previously published self credential remains dirty.
         record.envelope = envelope;
         record.localHash = envelopeHash(envelope);
+        if (this.options?.managed && envelope.deviceId !== this.deviceId) {
+          record.pushedHash = record.localHash;
+        }
       }
-      const data = projected.get(id);
+      const data = projected.get(this.options?.managed ? entity(coll, householdKey(envelope.logicalKey)) : id);
       const prior = this.states.get(id);
       // An ack/peer observation must not reset a locally computed baseline:
       // otherwise every self-echo or second Primary generates another upload.
@@ -342,7 +404,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     // its projection baseline without inventing a local author or erasing evidence.
     for (const [id, row] of this.states) {
       if (incoming.has(id)) continue;
-      const old = current.get(id), next = projected.get(id);
+      const visible = this.options?.managed && isSyncCollection(row.coll) ? entity(row.coll, householdKey(row.logicalKey)) : id;
+      const old = current.get(visible), next = projected.get(visible);
       if (!old && !next) continue;
       const baseline = next ? payloadHash(next.payload) : UNPROJECTED;
       if (row.projectionHash !== baseline) writes.push({ ...row, projectionHash: baseline, expectedLocalHash: row.localHash });
@@ -384,11 +447,14 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     // `before.account_settings` includes the config row, so the repository also
     // checks it in the same transaction as projections and the checkpoint.
     this.projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, ...checkpoint, incarnation: checkpoint.incarnation ?? null, ...configUpdate }));
-    const next = await this.repo.commitSyncProjection!({ accountId: this.accountId, expected: this.projection.before, changes: this.projection.changes(), states });
+    const refs = this.options?.managed ? sourceWrites(this.accountId, this.deviceId, states, this.projection, this.origins) : [];
+    const next = await this.repo.commitSyncProjection!({ accountId: this.accountId, expected: this.projection.before,
+      changes: this.projection.changes(), states: [...states, ...refs] });
     if (!next) {
       throw new SyncLocalRaceError();
     }
     for (const row of states) this.states.set(entity(row.coll as SyncCollection, row.logicalKey), row);
+    if (refs.length) this.origins.push(...referencesOf(refs));
     this.checkpoint = checkpoint;
     this.projection = new Projection(this.accountId, next);
   }

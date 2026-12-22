@@ -20,6 +20,7 @@ import type {
 import { DRIVE_MODES_KEY, credentialEpoch, credentialMode, drivePolicy, hasUsableCredential, isPortableDriveKey, objectValue, portableDriveKey, receiveDriveCredential, toDbProvider, type DriveModes } from "./drive-policy";
 import { CONFIG_KEY, Projection } from "./projection";
 import { cinemaRole, CINEMA_MANAGED_MESSAGE, type CinemaMembership } from "./access";
+import { managedFor } from "./v2-access";
 import { commitRuntimeRecord, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { baseProfile, buildRoster, deviceProfile, estimatedServerTime, localDeviceProfile, platformKind, type PresenceCache } from "./roster";
 import {
@@ -94,6 +95,9 @@ async function context(accountId?: string, repo?: WorkflowRepository): Promise<A
 }
 
 async function readConfig({ repo, accountId }: AccountContext) {
+  const service = managedFor(repo);
+  await service?.start();
+  if (service?.managed) return { raw: null, config: null };
   const raw = await repo.getAccountSetting(accountId, CONFIG_KEY);
   const config: LocalConfig | null = raw ? {
     configGeneration: 0, incarnation: null, leaseValidUntilLocalMs: null,
@@ -519,7 +523,8 @@ export async function routeMediarySyncAcquisition<T extends LocalAcquisitionResu
   const ctx = input.repo ? { accountId: input.accountId, repo: input.repo } : await context(input.accountId);
   return serial(ctx.accountId, async () => {
     let config = await configOf(ctx);
-    if (!config?.enabled) return config?.evictionNotice?.quarantined
+    const managed = managedFor(ctx.repo);
+    if (!config?.enabled && !managed?.attached) return config?.evictionNotice?.quarantined
       ? { status: "unsupported", message: QUARANTINED_ACQUISITION_MESSAGE } : input.runLocal();
     try {
       const order = await input.prepare();
@@ -529,12 +534,15 @@ export async function routeMediarySyncAcquisition<T extends LocalAcquisitionResu
       const drive = (await ctx.repo.listConnectedStorages(ctx.accountId)).find(d => d.id === workspace.id);
       const driveKey = drive && portableDriveKey(drive.provider, drive.providerUid);
       if (!driveKey) return { status: "unsupported", code: "drive_not_on_primary", message: "找不到这项任务对应的网盘，请在同步组中连接网盘后重试。" };
+      if (managed?.attached) return await managed.route(driveKey, order, input.runLocal);
+      if (!config) throw new SyncLocalRaceError();
       const conn = await connection(config);
       // Publish user_messages before offering a replacement to a remote worker.
       if ((order.op === "replace" && !order.automatic) ||
           (config.cinema && isProcessor(config) && needsRefresh(config))) config = await syncReplica(ctx, config, conn);
       return await routeOrder(await orderRuntime(ctx, config, conn), driveKey, order, input.runLocal);
     } catch (error) {
+      if (!config || managed?.attached) return { status: "unsupported", message: "请先联网确认影院主机和通行证状态。" };
       const refused = await recordCycleFailure(ctx, config, error);
       return { status: "unsupported", message: isEvicted(error) ? QUARANTINED_ACQUISITION_MESSAGE : refused.message };
     }
@@ -544,6 +552,16 @@ export async function routeMediarySyncAcquisition<T extends LocalAcquisitionResu
 export async function isMediarySyncAcquisitionHeldByPeer(accountId: string, storageId: string | null, target: AcquisitionOrder["target"]): Promise<boolean> {
   const ctx = await context(accountId);
   const config = await configOf(ctx);
+  const managed = managedFor(ctx.repo);
+  if (managed?.attached) {
+    if (!await managed.gate()) return true;
+    const drive = (await ctx.repo.listConnectedStorages(accountId)).find(d => d.id === storageId);
+    const driveKey = drive && portableDriveKey(drive.provider, drive.providerUid);
+    if (!driveKey || target.tmdbId < 1) return false;
+    const key = ticketKeyFor(driveKey, target);
+    const ticket = localTicket(await ctx.repo.getSyncStateRecord?.({ accountId, coll: "lease", logicalKey: key }) ?? undefined);
+    return ticket?.state === "claimed" || ticket?.state === "queued";
+  }
   if (!config?.enabled) return config?.evictionNotice?.quarantined === true;
   if (!isProcessor(config)) return true;
   const drive = (await ctx.repo.listConnectedStorages(accountId)).find(d => d.id === storageId);
@@ -620,7 +638,7 @@ async function snapshot(ctx: AccountContext, probeRemote = false): Promise<SyncS
     cinemaRole: cinemaRole(config), ...(config?.enabled && config.cinema ? { cinema: {
       hostId: config.cinema.hostId, standbyIds: config.cinema.standbyIds, times: config.cinema.times, rev: config.cinema.rev,
     } } : {}),
-    ...(!enabled ? { hasLocalLibrary: await hasLocalLibrary(ctx) } : {}),
+    ...(!enabled && !managedFor(ctx.repo)?.managed ? { hasLocalLibrary: await hasLocalLibrary(ctx) } : {}),
     vaultId: enabled ? config?.vaultId ?? null : null,
     maskedKey: keyParts ? `MS1-${keyParts[1]}-••••-••••-${keyParts.at(-1)}` : null, cursor: config?.cursor ?? 0,
     lastSyncAt: config?.lastSyncAt ?? null, lastSyncResult: config?.lastSyncResult ?? null, remoteQuota,
@@ -654,11 +672,16 @@ function reportError(error: unknown): Failure {
   return failure("sync_failed", "同步组操作失败，请检查配置后重试。");
 }
 
-async function action<T>(accountId: string | undefined, run: (ctx: AccountContext) => Promise<T>): Promise<T | Failure> {
+async function action<T>(accountId: string | undefined, run: (ctx: AccountContext) => Promise<T>, allowManaged = false): Promise<T | Failure> {
   if (isDemoMode()) return failure("demo_mode", "演示模式不支持修改同步组。");
   try {
     const ctx = await context(accountId);
-    return await serial(ctx.accountId, () => run(ctx));
+    return await serial(ctx.accountId, async () => {
+      const service = managedFor(ctx.repo);
+      await service?.start();
+      if (service?.managed && !allowManaged) return failure("managed_cinema", "请使用影院账号管理设备。");
+      return run(ctx);
+    });
   } catch (error) { return reportError(error); }
 }
 
@@ -994,7 +1017,16 @@ async function cycle(ctx: AccountContext, primaryOnly = false, replicaOnly = fal
 }
 
 export async function runMediarySyncNow(accountId?: string, options?: { primaryOnly?: boolean; replicaOnly?: boolean }): Promise<SyncActionResult> {
-  return action(accountId, ctx => cycle(ctx, options?.primaryOnly, options?.replicaOnly));
+  return action(accountId, async ctx => {
+    const managed = managedFor(ctx.repo);
+    if (managed?.attached) {
+      if (options?.primaryOnly && managed.role !== "host") return hostRequired();
+      const result = await managed.action({ op: "sync" });
+      if (result.access.view !== "cinema" || !result.online) return notEnabled();
+      return success(ctx);
+    }
+    return cycle(ctx, options?.primaryOnly, options?.replicaOnly);
+  }, true);
 }
 
 export async function runMediarySyncTickIfDue(): Promise<void> {
@@ -1004,6 +1036,12 @@ export async function runMediarySyncTickIfDue(): Promise<void> {
   tickCheckedAt = Date.now();
   const task = (async () => {
     const { repo } = await context(DEFAULT_ACCOUNT_ID);
+    const service = managedFor(repo);
+    await service?.start();
+    if (service?.managed) {
+      if (service.attached && service.role !== "standalone") await service.action({ op: "sync" });
+      return;
+    }
     const accounts = await repo.listAccounts();
     await Promise.all([...new Set([DEFAULT_ACCOUNT_ID, ...accounts.map(a => a.id)])].map(async accountId => {
       if (Date.now() - (lastTick.get(accountId) ?? -Infinity) < TICK_INTERVAL_MS) return;
@@ -1028,6 +1066,9 @@ export interface CinemaSchedule {
 
 export async function getCinemaSchedule(): Promise<CinemaSchedule | null> {
   const ctx = await context(DEFAULT_ACCOUNT_ID);
+  const managed = managedFor(ctx.repo);
+  await managed?.start();
+  if (managed?.attached) return managed.schedule(await (await import("../workflow-runtime")).getDailySweepTimes(ctx.repo));
   return serial(ctx.accountId, async () => {
     let config = await configOf(ctx);
     if (!config?.enabled || !patrolLeaseDeadline(config)) return null;
@@ -1041,6 +1082,9 @@ export async function getCinemaSchedule(): Promise<CinemaSchedule | null> {
 
 export async function completeCinemaSchedule(schedule: CinemaSchedule, date: string, slots: string[]): Promise<boolean> {
   const ctx = await context(DEFAULT_ACCOUNT_ID);
+  const managed = managedFor(ctx.repo);
+  await managed?.start();
+  if (managed?.attached) return managed.completeSchedule(schedule.generation, date, slots);
   return serial(ctx.accountId, async () => {
     let config = await configOf(ctx);
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1062,6 +1106,12 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
   const ctx = await context(accountId);
   return serial(accountId, async () => {
     const config = await configOf(ctx);
+    const managed = managedFor(ctx.repo);
+    if (managed?.attached) {
+      if (!await managed.gate()) return { allowed: false, reason: "not_primary" };
+      const deadline = managed.writeDeadline;
+      return deadline ? { allowed: true, leaseDeadlineMs: deadline } : { allowed: true };
+    }
     if (!config?.enabled) return config?.evictionNotice?.quarantined ? { allowed: false, reason: "not_primary" } : { allowed: true };
     if (isProcessor(config)) {
       const recent = leaseChecks.get(accountId);
@@ -1090,17 +1140,24 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
 }
 
 export async function isMediarySyncFollower(accountId = DEFAULT_ACCOUNT_ID, repo?: WorkflowRepository): Promise<boolean> {
-  const config = await configOf(await context(accountId, repo));
+  const ctx = await context(accountId, repo);
+  const config = await configOf(ctx);
+  const service = managedFor(ctx.repo);
+  if (service?.attached) return !await service.maySchedule();
   return !!config?.enabled && !isProcessor(config);
 }
 
 export async function isMediarySyncQuarantined(accountId?: string, repo?: WorkflowRepository): Promise<boolean> {
-  const config = await configOf(await context(accountId, repo));
+  const ctx = await context(accountId, repo);
+  const config = await configOf(ctx);
+  const service = managedFor(ctx.repo);
+  if (service?.attached) return (await service.decision()).access.view === "locked";
   return !config?.enabled && config?.evictionNotice?.quarantined === true;
 }
 
 export async function isMediarySyncEnabled(accountId: string, repo?: WorkflowRepository): Promise<boolean> {
-  return !!(await configOf(await context(accountId, repo)))?.enabled;
+  const ctx = await context(accountId, repo);
+  return !!(await configOf(ctx))?.enabled || managedFor(ctx.repo)?.attached === true;
 }
 
 /** Admit a reserved run, renewing its claim when the local deadline has expired. */
@@ -1112,6 +1169,8 @@ export function canStartMediarySyncWorkflowRun(accountId: string, workflowRunId:
 export async function canStartMediarySyncWorkflowRunUnderLock(accountId: string, workflowRunId: string): Promise<boolean> {
   const ctx = await context(accountId);
   let config = await configOf(ctx);
+  const service = managedFor(ctx.repo);
+  if (service?.attached) return service.gate(workflowRunId);
   if (!config?.enabled) return !config?.evictionNotice?.quarantined;
   try {
     const conn = await connection(config);

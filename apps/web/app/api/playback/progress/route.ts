@@ -1,3 +1,4 @@
+import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -108,6 +109,8 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   let rawBody: unknown;
   try {
     rawBody = await request.json();
@@ -224,7 +227,7 @@ export async function POST(request: NextRequest) {
     request.headers.get("x-mediary-session")?.trim() ||
     request.headers.get("user-agent")?.trim().slice(0, 64) ||
     "default";
-  const watermarkKey = `${accountId}:${mediaType}:${tmdbId}:${normSeason}:${normEpisode}:${clientScope}`;
+  const watermarkKey = `${managedFor(repo)?.partitionId ?? "local"}:${accountId}:${mediaType}:${tmdbId}:${normSeason}:${normEpisode}:${clientScope}`;
 
   const existing = repo.getPlaybackProgress
     ? (await repo.getPlaybackProgress({

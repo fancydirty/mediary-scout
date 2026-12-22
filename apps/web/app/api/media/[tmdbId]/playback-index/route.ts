@@ -1,8 +1,9 @@
+import { mediaDenial } from "../../../../../lib/sync/v2-access";
 import { after, connection, NextResponse, type NextRequest } from "next/server";
 import { isSameOriginMutation } from "../../../../../lib/subtitle-api-auth";
 import { canManageCinema } from "../../../../../lib/sync/access";
 import { isDemoMode } from "../../../../../lib/demo-mode";
-import { getCurrentAccountId } from "../../../../../lib/workflow-runtime";
+import { getCurrentAccountId, getWorkflowRepository } from "../../../../../lib/workflow-runtime";
 import {
   getVirtualEmbyBackfillStatus,
   startVirtualEmbyBackfill,
@@ -20,6 +21,8 @@ export async function POST(request: NextRequest, context: { params: Promise<{ tm
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   if (!isSameOriginMutation(request) || !await canManageCinema(accountId)) {
     return NextResponse.json({ error: "请在影院主机上操作。" }, { status: 403, headers: { "Cache-Control": "no-store" } });
   }
@@ -65,6 +68,8 @@ export async function GET(_request: NextRequest) {
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   const snapshot = await getVirtualEmbyBackfillStatus(accountId);
   return NextResponse.json({ snapshot }, { headers: { "Cache-Control": "no-store" } });
 }

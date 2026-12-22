@@ -1,3 +1,4 @@
+import { mediaDenial } from "../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../lib/demo-mode";
 import { getSearchView } from "../../../lib/search-page";
@@ -49,6 +50,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
 
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const statusKeys = new Set(request.nextUrl.searchParams.getAll("status"));

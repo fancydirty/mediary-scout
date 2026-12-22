@@ -1,3 +1,4 @@
+import { mediaDenial, managedFor } from "../lib/sync/v2-access";
 /**
  * Zero-buffering HTTP Range proxy + singleton download-link cache for Virtual Emby.
  *
@@ -32,7 +33,7 @@ import {
   DriveDownloadLinkCache,
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
   VirtualEmbyCatalogCache,
-  type ConnectedStorage,
+  type ConnectedStorage, type WorkflowRepository,
   type DriveDownloadLink,
   type PackageTreeFile,
 } from "@media-track/workflow";
@@ -160,6 +161,7 @@ function getGuardedProxyAgent(): Agent {
 
 /** Resolve a drive download link through the shared singleflight TTL cache. */
 export async function resolveCachedDriveDownloadLink(input: {
+  repository?: WorkflowRepository;
   storage: ConnectedStorage;
   fileId: string;
   userAgent?: string;
@@ -167,13 +169,17 @@ export async function resolveCachedDriveDownloadLink(input: {
   signal?: AbortSignal;
 }): Promise<DriveDownloadLink> {
   const cache = input.cache ?? getDownloadLinkCache();
+  const service = managedFor(input.repository);
+  if (service?.attached) await service.playbackPermit(true);
+  if (await mediaDenial(input.repository)) throw new Error("Playback unavailable");
+  const signal = service?.signal;
   const key = buildDriveDownloadCacheKey({
     storageId: input.storage.id,
     provider: input.storage.provider,
     fileId: input.fileId,
     ...(input.userAgent ? { userAgent: input.userAgent } : {}),
   });
-  return cache.getOrResolve(
+  const result = await cache.getOrResolve(
     key,
     async (sharedSignal) => {
       const executor = createPlaybackExecutorForStorage(input.storage);
@@ -186,8 +192,10 @@ export async function resolveCachedDriveDownloadLink(input: {
         signal: sharedSignal,
       });
     },
-    input.signal,
+    signal ? AbortSignal.any(input.signal ? [signal, input.signal] : [signal]) : input.signal,
   );
+  if (signal?.aborted || await mediaDenial(input.repository)) throw new Error("Playback unavailable");
+  return result;
 }
 
 export type ProxyFetchFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -650,6 +658,7 @@ export async function streamProxiedDownload(input: {
       );
       let nextByte = firstContentRange.start + currentChunkRemaining;
       let cancelled = false;
+      let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
 
       const closeCurrentChunk = async (abortReason?: unknown) => {
         const r = currentReader;
@@ -668,16 +677,26 @@ export async function streamProxiedDownload(input: {
       };
 
       const onRequestAbort = () => {
+        if (cancelled) return;
         cancelled = true;
-        streamAbort.abort(input.signal?.reason);
-        void closeCurrentChunk(input.signal?.reason);
-      };
-      if (input.signal) {
-        if (input.signal.aborted) {
-          onRequestAbort();
-        } else {
-          input.signal.addEventListener("abort", onRequestAbort, { once: true });
+        const reason = input.signal?.reason ?? new Error("Playback aborted");
+        streamAbort.abort(reason);
+        void closeCurrentChunk(reason);
+        const ctrl = streamControllerRef;
+        streamControllerRef = null;
+        try {
+          ctrl?.error(reason);
+        } catch {
+          // Stream may already be closed or errored.
         }
+      };
+      if (input.signal?.aborted) {
+        const reason = input.signal.reason ?? new Error("Playback aborted");
+        await closeCurrentChunk(reason);
+        throw reason;
+      }
+      if (input.signal) {
+        input.signal.addEventListener("abort", onRequestAbort, { once: true });
       }
       const releaseStreamAbort = () => {
         if (input.signal) {
@@ -742,12 +761,24 @@ export async function streamProxiedDownload(input: {
       };
 
       const chunkedStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          streamControllerRef = c;
+          if (cancelled) {
+            streamControllerRef = null;
+            try {
+              c.error(input.signal?.reason ?? new Error("Playback aborted"));
+            } catch {
+              // Already closed or errored.
+            }
+          }
+        },
         async pull(streamController) {
           try {
             while (true) {
               if (cancelled) return;
               if (!currentReader) {
                 if (nextByte > clientEnd) {
+                  streamControllerRef = null;
                   releaseStreamAbort();
                   streamController.close();
                   return;
@@ -761,6 +792,7 @@ export async function streamProxiedDownload(input: {
               const reader = currentReader!;
               const { done, value } = await reader.read();
               if (done) {
+                if (cancelled) return;
                 const leftover = currentChunkRemaining;
                 if (leftover > 0) {
                   currentController?.abort(new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range"));
@@ -773,6 +805,7 @@ export async function streamProxiedDownload(input: {
                   throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
                 }
                 if (nextByte > clientEnd) {
+                  streamControllerRef = null;
                   releaseStreamAbort();
                   streamController.close();
                   return;
@@ -790,6 +823,7 @@ export async function streamProxiedDownload(input: {
               return;
             }
           } catch (error) {
+            streamControllerRef = null;
             streamAbort.abort(error);
             await closeCurrentChunk(error);
             releaseStreamAbort();
@@ -800,6 +834,7 @@ export async function streamProxiedDownload(input: {
         },
         async cancel(reason) {
           cancelled = true;
+          streamControllerRef = null;
           streamAbort.abort(reason);
           await closeCurrentChunk(reason);
           releaseStreamAbort();
@@ -923,6 +958,7 @@ export async function streamProxiedSubtitle(input: {
   cache?: DriveDownloadLinkCache;
   fetchImpl?: ProxyFetchFn;
   corsHeaders?: Record<string, string>;
+  cacheControl?: string;
   maxBytes?: number;
 }): Promise<Response> {
   const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
@@ -962,7 +998,7 @@ export async function streamProxiedSubtitle(input: {
 
   const { upstream, controller, cleanup } = attempt;
   const outHeaders = new Headers(input.corsHeaders);
-  outHeaders.set("Cache-Control", "private, max-age=300");
+  outHeaders.set("Cache-Control", input.cacheControl ?? "private, max-age=300");
   outHeaders.set("X-Content-Type-Options", "nosniff");
   outHeaders.set("Content-Security-Policy", "sandbox");
 

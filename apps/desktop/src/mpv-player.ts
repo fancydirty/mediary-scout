@@ -828,6 +828,8 @@ export class MpvIpcClient {
 }
 
 export interface MpvLaunchOptions {
+  /** A live capability from the main process, never from the renderer. */
+  authorize?: () => boolean;
   binaryPath?: string;
   resourcesPath?: string;
   customBinaryPath?: string;
@@ -881,6 +883,7 @@ function appendCacheBustAttempt(rawUrl: string, attempt: number): string {
 
 export class MpvPlayerManager {
   private session: ActiveSession | null = null;
+  private readonly stopping = new Set<ActiveSession>();
   private stoppingPromise: Promise<void> | null = null;
   private nextSessionId = 1;
   private launchGeneration = 0;
@@ -973,6 +976,7 @@ export class MpvPlayerManager {
    * Skips `quitWaitMs` when IPC was never connected (no 1.5s dead wait on rapid switch).
    */
   private async stopSessionInternal(active: ActiveSession, flushTimeoutMs: number): Promise<void> {
+    this.stopping.add(active);
     if (this.session?.id === active.id) {
       this.session = null;
     }
@@ -1013,7 +1017,7 @@ export class MpvPlayerManager {
       }
     };
 
-    const stopJob = run();
+    const stopJob = run().finally(() => this.stopping.delete(active));
     // Only register on `stoppingPromise` if nothing else is already registered
     if (!this.stoppingPromise) {
       this.stoppingPromise = stopJob;
@@ -1036,9 +1040,28 @@ export class MpvPlayerManager {
    *  2. Send IPC `quit` (if connected) -> `SIGTERM` -> `SIGKILL`
    *  3. Close socket, unlink POSIX socket, and clean up temp subtitle files
    */
-  async stop(opts?: { flushTimeoutMs?: number }): Promise<void> {
+  async stop(opts?: { flushTimeoutMs?: number; cutoff?: boolean }): Promise<void> {
     // Public stop invalidates any in-flight launch waiting to spawn
     this.launchGeneration += 1;
+    if (opts?.cutoff) {
+      // No progress flush or quit grace can extend a viewer's deadline.
+      // This includes an old mpv still flushing during a track switch.
+      const sessions = new Set(this.stopping);
+      if (this.session) sessions.add(this.session);
+      this.session = null;
+      for (const active of sessions) {
+        active.abortController.abort();
+        active.onProgress = undefined;
+        active.endedEventEmitted = true;
+        if (active.proc.exitCode === null && active.proc.signalCode === null) {
+          try { active.proc.kill("SIGKILL"); } catch { /* may have exited concurrently */ }
+        }
+        active.ipc.close();
+        this.cleanupSessionFiles(active);
+      }
+      await Promise.all([...sessions].map(active => this.waitForProcessExit(active.proc, 1_000)));
+      return;
+    }
 
     if (this.stoppingPromise) {
       await this.stoppingPromise;
@@ -1053,6 +1076,11 @@ export class MpvPlayerManager {
     request: MpvLaunchRequest,
     options: MpvLaunchOptions = {},
   ): Promise<{ ok: true; binary: string } | { ok: false; error: string }> {
+    const authorized = () => options.authorize?.() !== false;
+    if (!authorized()) {
+      options.onCleanup?.();
+      return { ok: false, error: "需要联网确认通行证" };
+    }
     const binary =
       options.binaryPath ??
       resolveMpvBinary({
@@ -1093,7 +1121,7 @@ export class MpvPlayerManager {
       }
     }
 
-    if (myGen !== this.launchGeneration) {
+    if (myGen !== this.launchGeneration || !authorized()) {
       options.onCleanup?.();
       return { ok: false, error: "已切换至新的播放任务" };
     }
@@ -1292,7 +1320,7 @@ export class MpvPlayerManager {
 
       const track = activeTrack;
       const load = ++subtitleLoad;
-      const current = () => load === subtitleLoad && track === activeTrack &&
+      const current = () => authorized() && load === subtitleLoad && track === activeTrack &&
         !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
       const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
       if (!current()) return;
@@ -1373,7 +1401,7 @@ export class MpvPlayerManager {
     };
 
     const attemptStreamRecovery = async () => {
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || !authorized()) return;
       if (urlRefreshRetries >= maxRetries || !ipc.connected) {
         failStreamAndQuit("桌面播放器加载视频失败，请重试或选择其他片源。");
         return;
@@ -1402,6 +1430,7 @@ export class MpvPlayerManager {
           3_000,
         );
         await resetSubtitleTracks();
+        if (!authorized() || abortController.signal.aborted) return;
         await ipc.sendCommand(["loadfile", freshUrl, "replace"], 5_000);
       } catch {
         failStreamAndQuit("桌面播放器重试加载片源失败，请重试或选择其他片源。");
@@ -1411,7 +1440,7 @@ export class MpvPlayerManager {
     let advancingTrack = false;
 
     ipc.onEvent((msg) => {
-      if (this.session?.id !== sessionId || session.endedEventEmitted) return;
+      if (this.session?.id !== sessionId || session.endedEventEmitted || !authorized()) return;
       if (msg.event === "property-change" && msg.name === "track-list") watchSubtitle?.(msg.data);
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
@@ -1447,6 +1476,7 @@ export class MpvPlayerManager {
           await this.flushFinalProgress(session, 2_500);
           if (
             options.resolveNextTrack &&
+            authorized() &&
             ipc.connected &&
             !abortController.signal.aborted &&
             this.session?.id === sessionId
@@ -1454,6 +1484,7 @@ export class MpvPlayerManager {
             const nextResolved = await options.resolveNextTrack().catch(() => null);
             if (
               nextResolved &&
+              authorized() &&
               isAllowedMpvMediaUrl(nextResolved.track.url) &&
               ipc.connected &&
               !abortController.signal.aborted &&
@@ -1504,6 +1535,7 @@ export class MpvPlayerManager {
                 );
                 await ipc.sendCommand(["set_property", "sub-delay", 0], 3_000);
                 await resetSubtitleTracks();
+                if (!authorized() || abortController.signal.aborted) return;
                 await ipc.sendCommand(["loadfile", nextResolved.track.url, "replace"], 5_000);
                 return;
               } catch {
@@ -1612,6 +1644,7 @@ export class MpvPlayerManager {
       }
 
       // 2-argument `loadfile <url> replace` works across ALL mpv versions (0.35 through 0.42+)!
+      if (!authorized() || abortController.signal.aborted) throw new Error("Playback authorization changed");
       await ipc.sendCommand(["loadfile", request.url, "replace"]);
 
       if (myGen !== this.launchGeneration || this.session?.id !== sessionId) {

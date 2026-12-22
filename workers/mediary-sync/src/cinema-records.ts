@@ -107,9 +107,24 @@ function requestIntent(record: OpenedSyncRecord, m: DataSession, rev: number) {
   return true;
 }
 
+const MERGE_PUBLISH_COLLECTIONS = new Set<string>(["title", "season", "episode", "copy", "subtitle", "workspace", "drive"]);
+const WORKSPACE_MEMORY_PATH = /^memories\/[a-z0-9][a-z0-9-]{1,47}\.md$/;
+const validWorkspaceKey = (key: string) => key === "SOUL.md" || key === "MEMORY.md" || WORKSPACE_MEMORY_PATH.test(key);
+const canOwnerDesktopPublishMerge = (m: DataSession, requests: boolean) =>
+  !requests && m.actual_role !== "host" && m.owner_verified === 1 && m.kind === "desktop";
+
 async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordInput[], requests: boolean) {
   if (m.actual_role === "host" && !requests) return [];
-  if (items.some(i => i.device !== m.slot || (requests ? i.coll !== "lease" : i.coll !== "progress" && i.coll !== "setting"))) {
+  const mergeDesktop = canOwnerDesktopPublishMerge(m, requests);
+  if (items.some(i => {
+    if (i.device !== m.slot) return true;
+    if (requests) return i.coll !== "lease";
+    if (i.coll === "progress" || i.coll === "setting") return false;
+    if (mergeDesktop && MERGE_PUBLISH_COLLECTIONS.has(i.coll)) {
+      return i.expectedRev !== 0 || i.deleted;
+    }
+    return true;
+  })) {
     throw forbidden();
   }
   const { keys, rewrap } = await openMaster(c.config, m);
@@ -118,9 +133,21 @@ async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordIn
       const { coll } = item;
       if (!isSyncCollection(coll)) throw forbidden();
       const record = await openSyncRecord(keys, { ...item, coll, rev: item.expectedRev + 1 });
-      if (record.mergeState || record.deviceId !== m.slot || !record.hlc.endsWith("-" + deviceShortId(m.slot)) ||
-          !(requests ? requestIntent(record, m, item.expectedRev)
-            : coll === "progress" ? progress(record, m.slot) : preference(record, m.slot))) throw forbidden();
+      if (record.mergeState || record.deviceId !== m.slot || !record.hlc.endsWith("-" + deviceShortId(m.slot))) {
+        throw forbidden();
+      }
+      if (requests) {
+        if (!requestIntent(record, m, item.expectedRev)) throw forbidden();
+      } else if (coll === "progress") {
+        if (!progress(record, m.slot)) throw forbidden();
+      } else if (coll === "setting") {
+        if (!preference(record, m.slot)) throw forbidden();
+      } else if (mergeDesktop && MERGE_PUBLISH_COLLECTIONS.has(coll)) {
+        if (record.deleted || item.expectedRev !== 0 || !isObject(record.payload)) throw forbidden();
+        if (coll === "workspace" && !validWorkspaceKey(record.logicalKey)) throw forbidden();
+      } else {
+        throw forbidden();
+      }
     }
   } catch { throw forbidden(); }
   return rewrap;

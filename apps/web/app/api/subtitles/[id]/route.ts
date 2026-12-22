@@ -1,3 +1,4 @@
+import { managedFor, mediaSignal, mediaDenial, subtitleRoot } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -84,6 +85,8 @@ export async function GET(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { allowBearerRead: true });
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
@@ -111,13 +114,13 @@ export async function GET(
     const ctx: VirtualEmbyContext = {
       repository,
       resolveDownloadLink: (link: { storage: ConnectedStorage; fileId: string }) =>
-        resolveCachedDriveDownloadLink({ ...link, signal: request.signal, cache: getDownloadLinkCache() }),
+        resolveCachedDriveDownloadLink({ repository, ...link, signal: mediaSignal(getWorkflowRepository(), request.signal), cache: getDownloadLinkCache() }),
       listDirectoryTree: ({ storage, directoryId, cacheOnly }) =>
         listCachedDriveDirectoryTree({
           storage,
           directoryId,
           ...(cacheOnly !== undefined ? { cacheOnly } : {}),
-          signal: request.signal,
+          signal: mediaSignal(getWorkflowRepository(), request.signal),
         }),
       catalogCache: getVirtualEmbyCatalogCache(),
     };
@@ -136,7 +139,7 @@ export async function GET(
     const spec = getSubtitleFormatSpec(resolved.ext)!;
     const upstream = await streamProxiedSubtitle({
       method: "GET",
-      signal: request.signal,
+      signal: mediaSignal(getWorkflowRepository(), request.signal),
       link: resolved.link,
       storageId: token.s,
       fileId: token.f,
@@ -145,7 +148,7 @@ export async function GET(
       contentType: spec.contentType,
       resolveFreshLink: (signal) =>
         resolveCachedDriveDownloadLink({
-          storage: resolved.storage,
+          repository, storage: resolved.storage,
           fileId: token.f,
           signal,
           cache: getDownloadLinkCache(),
@@ -167,7 +170,7 @@ export async function GET(
     const etag = `"drive-v1-${Buffer.from(`${token.s}:${token.m}:${token.f}`).toString("base64url")}-${format || resolved.ext}"`;
     const commonDriveHeaders = {
       ETag: etag,
-      "Cache-Control": "private, max-age=300",
+      "Cache-Control": managedFor(repository)?.attached ? "private, no-store" : "private, max-age=300",
       "Content-Security-Policy": "sandbox",
       "X-Content-Type-Options": "nosniff",
     };
@@ -240,7 +243,7 @@ export async function GET(
 
   // Read & validate backing file BEFORE honoring If-None-Match (304) so missing/removed
   // or oversized subtitle files always return 404 instead of stale 304 responses.
-  const bytes = await readLocalSubtitleFile({ storageKey: record.storageKey });
+  const bytes = await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey });
   if (!bytes) {
     return NextResponse.json(
       { error: "字幕文件已丢失" },
@@ -251,7 +254,7 @@ export async function GET(
   const etag = `"${SUBTITLE_TRANSFORM_ETAG_VERSION}-${record.sha256}-${format || record.ext}"`;
   const commonHeaders = {
     ETag: etag,
-    "Cache-Control": "private, max-age=300",
+    "Cache-Control": managedFor(repository)?.attached ? "private, no-store" : "private, max-age=300",
     "Content-Security-Policy": "sandbox",
     "X-Content-Type-Options": "nosniff",
   };
@@ -338,6 +341,8 @@ export async function PATCH(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const contentType = request.headers.get("content-type") ?? "";
   if (contentType && !contentType.toLowerCase().includes("application/json")) {
@@ -455,7 +460,7 @@ export async function PATCH(
         const tree = await listCachedDriveDirectoryTree({
           storage,
           directoryId: dirState.season.storageDirectoryId.trim(),
-          signal: request.signal,
+          signal: mediaSignal(getWorkflowRepository(), request.signal),
         });
         if (!tree || tree.length === 0) return false;
         const discovered = discoverCopyDirectoryMetadata({
@@ -553,6 +558,8 @@ export async function DELETE(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
@@ -566,7 +573,7 @@ export async function DELETE(
 
   const repository = getWorkflowRepository();
   const deleted = await deleteLocalSubtitleFileAndRecord({
-    repository,
+    ...subtitleRoot(repository), repository,
     accountId: auth.accountId,
     id: trimmed,
   });

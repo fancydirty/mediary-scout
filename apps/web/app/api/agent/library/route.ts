@@ -1,3 +1,4 @@
+import { mediaDenial } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
@@ -9,6 +10,8 @@ export async function GET(request: NextRequest) {
   if (denied) {
     return denied;
   }
+  const denial = await mediaDenial(getWorkflowRepository());
+  if (denial) return denial;
   const accountId = await getOwnerAccountId();
   const storageId = new URL(request.url).searchParams.get("storageId");
   const scope = { accountId, connectedStorageId: storageId || null };

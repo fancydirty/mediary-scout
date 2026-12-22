@@ -106,9 +106,9 @@ it.each(["viewer", "standby"] as const)("checks the decrypted %s batch before CA
     await record(guest, "lease", "cinema:v1", { hostId: me }),
     await record(guest, "lease", "acquire:115:one:movie:54", { state: "done" }),
     await record(guest, "connector_secret", "private", { token: "fixture" }),
-    await record(guest, "drive", "115:one", { provider: "115", credential: "fixture" }),
-    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md" }),
-    await record(guest, "title", "movie:54", { title: "other" }),
+    await record(guest, "drive", "115:one", { provider: "115", credential: "fixture" }, 1),
+    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md" }, 1),
+    await record(guest, "title", "movie:54", { title: "other" }, 1),
     await record(guest, "progress", f.sync.cinemaProgressKey(other, movie), null),
     await f.sync.cinemaRequest(guest, order, f.clock.now),
   ];
@@ -582,4 +582,81 @@ it("restricts early-return shapes in MediarySyncV2Client.issue() per endpoint", 
     { accountId: h.session.accountId, incarnation: h.session.incarnation, hostEpoch: h.session.hostEpoch, ownerSlot: h.session.ownerSlot, ready: true },
     { prepared: true })).rejects.toThrow("Invalid cinema response");
   await expect(d2.client.start(h.account, { sharingVersion: 1, library: "local" })).rejects.toThrow("Invalid cinema response");
+});
+
+it("permits owner-verified desktop viewers to insert merged new library records and new blobs only", async () => {
+  const h = await f.cinema();
+  const host = h.client.data(h.session);
+  const existingBlob = await movieBlob(h.session);
+  await host.putBlob(existingBlob.id, existingBlob.wire);
+  const existingTitle = await record(h.session, "title", "movie:54", { title: "Existing" });
+  await host.pushBatch([existingTitle]);
+
+  // 1. Owner-verified desktop viewer
+  const ownerDesktop = await f.app("desktop");
+  const guest = await ownerDesktop.client.join(await ownerDesktop.login(), { sharingVersion: 1, library: "merge" });
+  expect(guest.role).toBe("viewer");
+  const desktopData = ownerDesktop.client.data(guest);
+
+  // Positive: insert-only non-delete records across the 7 merge collections + valid workspace paths
+  const newSubtitleBytes = new TextEncoder().encode("new subtitle for merge");
+  const newSubtitleSha = await f.sync.sha256Hex(newSubtitleBytes);
+  const newBlobId = await f.sync.deriveBlobId(guest.keys.kId, newSubtitleSha);
+  const newBlobWire = await f.sync.sealSyncBlob(guest.keys, newBlobId, newSubtitleBytes);
+  expect((await desktopData.putBlob(newBlobId, newBlobWire)).sizeBytes).toBe(newBlobWire.length);
+
+  const inserts = [
+    await record(guest, "title", "tv:99", { title: "Merged Show", type: "tv", tmdbId: 99 }),
+    await record(guest, "season", "tv:99:s1:115:local", { titleKey: "tv:99", driveKey: "115:local", seasonNumber: 1 }),
+    await record(guest, "episode", "tv:99:s1:115:local", { episodes: {} }),
+    await record(guest, "copy", "tv:99:s1:115:local:S01E01", { fileIds: ["1"] }),
+    await record(guest, "subtitle", `tv:99:s1:S01E01:${newSubtitleSha}`, { sha256: newSubtitleSha }),
+    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md", content: "soul", contentHash: "h" }),
+    await record(guest, "workspace", "MEMORY.md", { path: "MEMORY.md", content: "mem", contentHash: "h" }),
+    await record(guest, "workspace", "memories/taste-conflict-12345678.md", { path: "memories/taste-conflict-12345678.md", content: "c", contentHash: "h" }),
+    await record(guest, "drive", "115:local", { provider: "115", providerUid: "local", credentialEpoch: 0 }),
+  ];
+  expect((await desktopData.pushBatch(inserts)).results.every(r => r.ok)).toBe(true);
+
+  // Negative: updates (expectedRev > 0), deletes, forbidden collections, invalid workspace keys, blob overwrite/delete
+  const other = h.session.slot;
+  const deniedRecords = [
+    await record(guest, "title", "movie:54", { title: "Overwrite" }, 1),
+    await record(guest, "title", "tv:100", null, 0),
+    await record(guest, "title", "tv:99", null, 1),
+    await record(guest, "drive", "115:local", { provider: "115", providerUid: "local" }, 1),
+    await record(guest, "workspace", "memories/../evil.md", { path: "memories/../evil.md" }),
+    await record(guest, "workspace", "other.md", { path: "other.md" }),
+    await record(guest, "lease", "patrol", { holderDeviceId: guest.slot }),
+    await record(guest, "connector", "88545ea6-5491-4a6c-9bd2-56646cc72dc4", { id: "88545ea6-5491-4a6c-9bd2-56646cc72dc4" }),
+    await record(guest, "connector_secret", "88545ea6-5491-4a6c-9bd2-56646cc72dc4", { token: "x" }),
+    await record(guest, "title", "tv:101", { title: "Spoof" }, 0, other),
+    { ...await record(guest, "title", "tv:101", { title: "Spoof" }, 0, other), device: guest.slot },
+  ];
+  for (const bad of deniedRecords) {
+    await expect(desktopData.pushBatch([bad])).rejects.toMatchObject({ status: 403 });
+  }
+  await expect(desktopData.putBlob(existingBlob.id, existingBlob.wire)).rejects.toMatchObject({ status: 403 });
+  await expect(desktopData.putBlob(newBlobId, newBlobWire)).rejects.toMatchObject({ status: 403 });
+  await expect(desktopData.deleteBlob(newBlobId)).rejects.toMatchObject({ status: 403 });
+
+  // 2. QR desktop viewer (owner_verified = 0) stays strictly denied
+  const qrDesktop = await f.app("desktop");
+  const qrTicket = (await h.client.quickLogin(h.session)).ticket;
+  const qrGuest = await qrDesktop.client.redeem(qrTicket);
+  const qrData = qrDesktop.client.data(qrGuest);
+  const qrBlobBytes = new TextEncoder().encode("qr subtitle");
+  const qrBlobId = await f.sync.deriveBlobId(qrGuest.keys.kId, await f.sync.sha256Hex(qrBlobBytes));
+  const qrBlobWire = await f.sync.sealSyncBlob(qrGuest.keys, qrBlobId, qrBlobBytes);
+  await expect(qrData.pushBatch([await record(qrGuest, "title", "tv:200", { title: "QR blocked" })])).rejects.toMatchObject({ status: 403 });
+  await expect(qrData.putBlob(qrBlobId, qrBlobWire)).rejects.toMatchObject({ status: 403 });
+  await expect(qrData.deleteBlob(newBlobId)).rejects.toMatchObject({ status: 403 });
+
+  // 3. Owner-verified mobile viewer (kind = "mobile") stays strictly denied
+  const ownerMobile = await f.app("mobile");
+  const mobileGuest = await ownerMobile.client.join(await ownerMobile.login(), { sharingVersion: 1, library: "cloud-only" });
+  const mobileData = ownerMobile.client.data(mobileGuest);
+  await expect(mobileData.pushBatch([await record(mobileGuest, "title", "tv:201", { title: "Mobile blocked" })])).rejects.toMatchObject({ status: 403 });
+  await expect(mobileData.putBlob(qrBlobId, qrBlobWire)).rejects.toMatchObject({ status: 403 });
+  await expect(mobileData.deleteBlob(newBlobId)).rejects.toMatchObject({ status: 403 });
 });

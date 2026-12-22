@@ -12,7 +12,13 @@ export function pickFreePort(): Promise<number> {
   });
 }
 
-export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
+export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv; packaged?: boolean }): NodeJS.ProcessEnv {
+  const base = { ...input.baseEnv };
+  if (input.packaged) {
+    delete base.MEDIARY_SYNC_URL;
+    delete base.LEASE_PUBLIC_KEYS;
+    delete base.MEDIARY_SYNC_TEST_BUILD;
+  }
   return {
     // Real-product adapter DEFAULTS (mirror the container's docker-compose env) so a
     // fresh desktop is ready for real integrations rather than fake data. Resource
@@ -26,7 +32,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     MEDIA_TRACK_WORKFLOW_ADAPTER: "connector",
     MEDIA_TRACK_STORAGE_ADAPTER: "115",
     MEDIA_TRACK_AGENT_ADAPTER: "vercel-ai",
-    ...input.baseEnv,
+    ...base,
     // Desktop-ESSENTIAL keys — always win over baseEnv (a stray env must never
     // redirect the DB path or the chosen port, or break the spawned-as-Node contract).
     ELECTRON_RUN_AS_NODE: "1",
@@ -36,6 +42,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     MEDIA_TRACK_DATA_DIR: path.dirname(input.sqlitePath),
     // Desktop shell identity, including desktop-specific update handling.
     MEDIA_TRACK_DESKTOP: "1",
+    MEDIARY_SYNC_DESKTOP_PIPE: "1",
   };
 }
 

@@ -168,6 +168,8 @@ import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurr
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
 import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
+import { managedFor, subtitleRoot } from "./sync/v2-access";
+import { createProfile, guardedStorage } from "./sync/v2-runtime";
 import { credentialEpoch, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
@@ -221,8 +223,9 @@ export function getWorkflowRepository(): WorkflowRepository {
     // unchanged: without the SQLite path, it still resolves the Postgres repo.
     const sqlitePath = process.env.MEDIA_TRACK_SQLITE_PATH?.trim();
     repository = sqlitePath
-      ? createSqliteWorkflowRepository({ path: sqlitePath })
-      : createPostgresWorkflowRepositorySync({ connectionString: postgresConnectionString() });
+      ? createProfile(() => createSqliteWorkflowRepository({ path: sqlitePath }), sqlitePath)
+      : createProfile(() => createPostgresWorkflowRepositorySync({ connectionString: postgresConnectionString() }),
+        undefined, postgresConnectionString());
   }
   return repository;
 }
@@ -570,6 +573,7 @@ export function getAccountScopedSettings(
  */
 export async function getActiveWorkspaceScope(storageId?: string): Promise<WorkflowScope> {
   const accountId = await getCurrentAccountId();
+  await managedFor(getWorkflowRepository())?.currentRepository();
   if (storageId === undefined) {
     return { accountId, connectedStorageId: null };
   }
@@ -919,7 +923,7 @@ export async function untrackTrackedTitle(
           }
           try {
             const deleted = await deleteLocalSubtitleFileAndRecord({
-              repository: repo,
+              ...subtitleRoot(repo), repository: repo,
               accountId: scope.accountId,
               id: sub.id,
               ...(options.subtitlesRootDir !== undefined
@@ -1221,6 +1225,14 @@ export async function recoverOrphanedRuns(): Promise<number> {
  */
 export async function runStartupMigrations(): Promise<void> {
   try {
+    const managed = managedFor(getWorkflowRepository());
+    await managed?.start();
+    if (managed?.attached) {
+      // Never import an environment cookie, recover queued runs or start
+      // patrol against a not-yet-verified cinema after a restart.
+      if (managed.role !== "standalone") await managed.action({ op: "sync" });
+      return;
+    }
     const result = await migrateLegacyCookieToDefaultAccount({
       repository: getWorkflowRepository(),
       env: process.env,
@@ -2080,24 +2092,41 @@ export function getVirtualEmbyTmdbImageBaseUrl(
 }
 
 const globalForImageCache = globalThis as typeof globalThis & {
-  __mediaryLocalTmdbImageCache?: LocalTmdbImageCache;
+  __mediaryLocalTmdbImageCache?: {
+    cache: LocalTmdbImageCache;
+    rootDir: string;
+    signal: AbortSignal | undefined;
+  };
 };
 
 /** Shared singleton persistent-volume TMDB image cache used by `/api/tmdb-image` and
  *  Virtual Emby `/Items/{id}/Images/{type}` (direct-first with 10-min GFW cooldown,
  *  falling back to `tmdb-proxy` once and storing permanently in `/app/data/image-cache/`). */
 export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): LocalTmdbImageCache {
-  if (!globalForImageCache.__mediaryLocalTmdbImageCache) {
-    const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
-    const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
-    globalForImageCache.__mediaryLocalTmdbImageCache = new LocalTmdbImageCache({
-      rootDir: resolveLocalImageCacheRootDir(env),
+  const mounted = managedFor(repository);
+  const directory = mounted?.activeDirectory;
+  const signal = mounted?.signal;
+  const rootDir = resolveLocalImageCacheRootDir(directory ? { ...env, MEDIA_TRACK_DATA_DIR: directory } : env);
+  const cached = globalForImageCache.__mediaryLocalTmdbImageCache;
+  if (cached && cached.rootDir === rootDir && cached.signal === signal) {
+    return cached.cache;
+  }
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  const entry = {
+    rootDir,
+    signal,
+    cache: new LocalTmdbImageCache({
+      rootDir,
+      ...(directory && signal ? { fetchFn: (url, init) => fetch(url, { ...init,
+        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }) } : {}),
       maxBytes: resolveLocalImageCacheMaxBytes(env),
       proxyBaseOrigin: proxyBase,
       ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
-    });
-  }
-  return globalForImageCache.__mediaryLocalTmdbImageCache;
+    }),
+  };
+  globalForImageCache.__mediaryLocalTmdbImageCache = entry;
+  return entry.cache;
 }
 
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
@@ -3871,7 +3900,7 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
     (cid): cid is string => Boolean(cid),
   );
   const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
-  return createExecutorForBrand({
+  return guardedStorage(createExecutorForBrand({
     provider: storage.provider,
     cookie,
     ...(credential !== null ? { credential } : {}),
@@ -3880,7 +3909,7 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
     ...(brand?.authKind === "token"
       ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
       : {}),
-  });
+  }), repository);
 }
 
 /** Build a gently-paced StorageExecutor for bulk read-only library indexing (e.g.
@@ -3892,7 +3921,7 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
     (cid): cid is string => Boolean(cid),
   );
   const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
-  return createExecutorForBrand({
+  return guardedStorage(createExecutorForBrand({
     provider: storage.provider,
     cookie,
     ...(credential !== null ? { credential } : {}),
@@ -3905,7 +3934,7 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
     ...(brand?.authKind === "token"
       ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) }) }
       : {}),
-  });
+  }), repository);
 }
 
 /** 维护类写执行器：与扫描执行器同凭证/同作用域，115 节奏 500ms、API 上限 120。 */
@@ -3915,7 +3944,7 @@ export function createLibraryCleanupExecutorForStorage(storage: ConnectedStorage
     (cid): cid is string => Boolean(cid),
   );
   const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
-  return createExecutorForBrand({
+  return guardedStorage(createExecutorForBrand({
     provider: storage.provider,
     cookie,
     ...(credential !== null ? { credential } : {}),
@@ -3928,7 +3957,7 @@ export function createLibraryCleanupExecutorForStorage(storage: ConnectedStorage
     ...(brand?.authKind === "token"
       ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
       : {}),
-  });
+  }), repository);
 }
 
 /**
@@ -3968,7 +3997,7 @@ async function provisionDriveCategoryDirs(
     ...customDirNamesFromEnv(process.env),
     storage: {
       listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-      createDirectory: (dir) => executor.createDirectory(dir),
+      createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
     },
   });
 }
@@ -3996,8 +4025,10 @@ function makeTokenPersister(
   provider: string,
   guard?: { expectedEpoch: number },
 ): (creds: unknown) => Promise<void> {
+  const partition = managedFor(repository)?.signal;
   return async (creds) => withMediarySyncAccountLock(accountId, async () => {
     try {
+      if (partition?.aborted) return;
       const blob = (creds ?? {}) as Record<string, unknown>;
       const repository = getWorkflowRepository();
       const drive = (await repository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
@@ -4016,6 +4047,7 @@ function makeTokenPersister(
       }
       if (guard && credentialEpoch(drive.payload) !== guard.expectedEpoch) return;
       const payload = refreshedTokenPayload(provider, blob, objectValue(drive.payload));
+      if (partition?.aborted) return;
       await repository.upsertConnectedStorage({
         id: drive.id,
         accountId,
@@ -4562,6 +4594,8 @@ async function probeStorageConnection(
  * Cheap + non-throwing.
  */
 export async function workerHasConfiguredDrive(): Promise<boolean> {
+  const managed = managedFor(repository);
+  if (managed?.attached && !await managed.maySchedule()) return false;
   if ((process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake") !== "115") {
     return true; // fake/dev executor never needs a cookie
   }
@@ -4601,6 +4635,18 @@ function createUnconfiguredStorageExecutor(): StorageExecutor {
 }
 
 async function getWorkerStorageExecutor(
+  accountId: string = DEFAULT_ACCOUNT_ID,
+  connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
+): Promise<StorageExecutor> {
+  const repo = getWorkflowRepository();
+  const signal = managedFor(repo)?.signal;
+  const storage = await buildWorkerStorageExecutor(accountId, connectedStorageId, options);
+  if (signal?.aborted) throw new Error(CINEMA_MANAGED_MESSAGE);
+  return guardedStorage(storage, repo);
+}
+
+async function buildWorkerStorageExecutor(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
   options?: { strictId?: boolean },
@@ -4648,7 +4694,7 @@ async function getWorkerStorageExecutor(
     // placeholder so outer callers (runScheduledType3, runNextQueuedWorkflow) don't
     // crash on "PAN115_COOKIE is required" or "MEDIA_TRACK_115_WRITE_SCOPE_REQUIRED"
     // when a DB-hydrated pan115.cookie mirror exists without env write-scope CIDs.
-    if (!connectedStorageId && hasUsableLegacyEnv115(accountId, await getWorkflowRepository().listConnectedStorages(accountId), process.env)) {
+    if (!managedFor(repository)?.attached && !connectedStorageId && hasUsableLegacyEnv115(accountId, await getWorkflowRepository().listConnectedStorages(accountId), process.env)) {
       return createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
     }
     return createUnconfiguredStorageExecutor();
@@ -5055,6 +5101,7 @@ let pan115CookieHydrated = false;
 
 /** DB cookie (newer truth from QR connect) wins over the .env bootstrap. */
 export async function hydratePan115CookieFromDb(): Promise<void> {
+  if (managedFor(repository)?.attached) return;
   if (pan115CookieHydrated) {
     return;
   }
@@ -5291,6 +5338,14 @@ export class StorageOwnedByOtherAccountError extends Error {
 /** A same-account re-login is the re-bind a 掉线 card asks for (「重新绑定即恢复」): store the
  *  fresh credential and bring the drive back. The upsert deliberately keeps the status,
  *  so the unfreeze is explicit here; until it runs, patrol and acquisition skip the drive. */
+// Only a completed brand login reaches this path. Background token rotation
+// stays on the ordinary update API and can never create an independent login.
+async function storeDriveLogin(repo: WorkflowRepository, row: Parameters<WorkflowRepository["upsertConnectedStorage"]>[0]) {
+  const service = managedFor(repo);
+  if (service?.attached) return service.registerLogin(row);
+  return repo.upsertConnectedStorage(row);
+}
+
 async function refreshConnectedStorage(
   repository: ReturnType<typeof getWorkflowRepository>,
   existing: { id: string; status: "active" | "frozen" },
@@ -5301,7 +5356,7 @@ async function refreshConnectedStorage(
     if (latest && latest.accountId !== row.accountId) throw new StorageOwnedByOtherAccountError();
     if (!await canRefreshCinemaDrive(row.accountId, latest?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
     const payload = objectValue(row.payload);
-    await repository.upsertConnectedStorage({ ...row, id: latest?.id ?? row.id,
+    await storeDriveLogin(repository, { ...row, id: latest?.id ?? row.id,
       rootCid: latest ? latest.rootCid : row.rootCid ?? null, moviesCid: latest ? latest.moviesCid : row.moviesCid ?? null,
       tvCid: latest ? latest.tvCid : row.tvCid ?? null, animeCid: latest ? latest.animeCid : row.animeCid ?? null,
       payload: { ...payload, meta: { ...objectValue(payload.meta), credentialEpoch: credentialEpoch(latest?.payload, 0) + 1 } },
@@ -5390,7 +5445,7 @@ async function bindTokenConnectedStorage(input: {
     console.error(`[media-track] ${provider} directory provision failed (will store without CIDs): ${String(error)}`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
-  await repository.upsertConnectedStorage({
+  await storeDriveLogin(repository, {
     id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
@@ -5477,7 +5532,7 @@ async function bindPan115ConnectedStorage(input: {
           // listChildDirectories = single-level, root-safe (find-or-create reads
           // the account root's children; recursive listSubdirectories is guarded).
           listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-          createDirectory: (dir) => executor.createDirectory(dir),
+          createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
         },
       });
       cids = {
@@ -5490,7 +5545,7 @@ async function bindPan115ConnectedStorage(input: {
       console.error(`[media-track] 115 directory provision failed (will use env fallback): ${String(error)}`);
     }
   }
-  await repository.upsertConnectedStorage({
+  await storeDriveLogin(repository, {
     id: await driveStorageIdForBinding(repository, input.accountId, "pan115", providerUid, `cs_${providerUid}`),
     accountId: input.accountId,
     provider: "pan115",
@@ -5528,7 +5583,7 @@ export async function completePan115QrLogin(input: {
   // Back-compat: single-user (default account) still mirrors the cookie into the
   // global setting + env so the legacy env path keeps working. Multi-user accounts
   // do NOT pollute the shared global cookie.
-  if (accountId === DEFAULT_ACCOUNT_ID && await canManageCinema(accountId, repository)) {
+  if (accountId === DEFAULT_ACCOUNT_ID && !managedFor(repository)?.attached && await canManageCinema(accountId, repository)) {
     await repository.setSetting(PAN115_COOKIE_KEY, result.cookie);
     await repository.setSetting(
       PAN115_META_KEY,
@@ -5636,14 +5691,14 @@ async function connectCloudFamilyCookie(
       ...customDirNamesFromEnv(process.env),
       storage: {
         listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-        createDirectory: (dir) => executor.createDirectory(dir),
+        createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
       },
     });
   } catch (error) {
     console.error(`[media-track] ${label} directory provision failed (will store without CIDs): ${String(error)}`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
-  await repository.upsertConnectedStorage({
+  await storeDriveLogin(repository, {
     id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
