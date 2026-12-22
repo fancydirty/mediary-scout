@@ -47,7 +47,7 @@ function jsonList(before: string, entries: Iterable<object>, after: string): Res
   }), { headers: { "Content-Type": "application/json" } });
 }
 
-function boundedBody(request: Request, max: number): Response {
+export function boundedBody(request: Request, max: number): Response {
   const declared = request.headers.get("Content-Length");
   if (declared && Number(declared) > max) throw tooLarge();
   if (!request.body) throw badRequest();

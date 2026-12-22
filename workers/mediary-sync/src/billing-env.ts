@@ -18,6 +18,12 @@ export interface BillingBindings {
   RATE_LIMIT_KEY?: string;
   SESSION_KEY?: string;
   RESEND_API_KEY?: string;
+  WAFFO_ENVIRONMENT?: "test" | "prod";
+  WAFFO_MERCHANT_ID?: string;
+  WAFFO_STORE_ID?: string;
+  WAFFO_PRODUCT_MONTH?: string;
+  WAFFO_PRODUCT_YEAR?: string;
+  WAFFO_PRIVATE_KEY?: string;
 }
 
 const unavailable = () => new HttpError(503, "unavailable", 60);
@@ -48,3 +54,14 @@ export function billingConfig(env: BillingBindings) {
     indexKey, boxKey, otpKey, rateKey, sessionKey, recipients: mode === "test" ? allowlist(env.TEST_EMAIL_ALLOWLIST) : null };
 }
 export type BillingConfig = ReturnType<typeof billingConfig>;
+
+// A partially configured cashier must never disable login or account deletion.
+export function waffoConfig(env: BillingBindings) {
+  const { WAFFO_ENVIRONMENT: environment, WAFFO_MERCHANT_ID: merchantId, WAFFO_STORE_ID: storeId,
+    WAFFO_PRODUCT_MONTH: month, WAFFO_PRODUCT_YEAR: year, WAFFO_PRIVATE_KEY: privateKey } = env;
+  if ((environment !== "test" && environment !== "prod") || environment !== env.MEDIARY_SYNC_ENV ||
+      !merchantId?.trim() || !storeId?.trim() || !month?.trim() || !year?.trim() || !privateKey?.trim() ||
+      month === year || [merchantId, storeId, month, year].some(value => /\s/.test(value))) throw unavailable();
+  return { environment, merchantId, storeId, month, year, privateKey };
+}
+export type WaffoConfig = ReturnType<typeof waffoConfig>;

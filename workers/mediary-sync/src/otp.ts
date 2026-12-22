@@ -50,8 +50,12 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
   const purpose = purposeOf(body.purpose);
   const session = purpose === "login" ? null : await requireControl(request, config, client, clock());
   const surface = session?.surface ?? body.surface;
+  // Order history, return links and deletion are lookups. Bind this narrower
+  // mode into the encrypted challenge so verify can't turn it into sign-up.
+  const existingOnly = body.existingOnly === true;
   if (!isSurface(surface) || (body.surface !== undefined && surface !== body.surface) ||
-      Object.keys(body).some(k => !["email", "surface", "clientProof", "purpose"].includes(k))) throw badRequest();
+      ("existingOnly" in body && (!existingOnly || surface !== "portal" || purpose !== "login")) ||
+      Object.keys(body).some(k => !["email", "surface", "clientProof", "purpose", "existingOnly"].includes(k))) throw badRequest();
   if (!session) checkSurface(request, config, surface, null);
   if (session && "email" in body) throw badRequest();
   const email = session ? await controlEmail(config, session) : normalizeEmail(body.email);
@@ -61,7 +65,7 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
   if (session && !sameHash(tag, session.email_tag)) throw unauthorized();
   // Verification needs no second plaintext email. The opaque challenge
   // carries it to the client encrypted. D1 holds only the keyed challenge ID.
-  const challengeId = base64Url(await seal(config.boxKey, JSON.stringify({ email, surface }),
+  const challengeId = base64Url(await seal(config.boxKey, JSON.stringify({ email, surface, ...(existingOnly ? { existingOnly } : {}) }),
     ...challengeContext(config, purpose, client, session)));
   const id = await mac(config.otpKey, "challenge-id", challengeId);
   const code = generateCode();
@@ -98,11 +102,12 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
 }
 
 async function login(config: BillingConfig, client: Installation, email: string, tag: string, surface: Surface,
-  now: number, writes: D1PreparedStatement[], commit: Awaited<ReturnType<typeof otpLimits>>) {
+  now: number, writes: D1PreparedStatement[], commit: Awaited<ReturnType<typeof otpLimits>>, existingOnly = false) {
   const { db } = config;
   const sessionToken = "ms2_" + randomToken();
   const digest = await sessionDigest(config, sessionToken);
-  if (surface !== "mobile") {
+  const lookup = surface === "mobile" || existingOnly;
+  if (!lookup) {
     const id = crypto.randomUUID();
     const box = await seal(config.boxKey, email, "email", config.mode, id, tag);
     writes.push(db.prepare(`INSERT INTO sync_accounts(id,email_tag,email_box,created_at)
@@ -111,15 +116,14 @@ async function login(config: BillingConfig, client: Installation, email: string,
   writes.push(db.prepare(`INSERT INTO login_sessions(digest,account_id,client_tag,surface,verified_at,expires_at)
     SELECT ?,id,?,?,?,? FROM sync_accounts WHERE email_tag=? AND deleted_at IS NULL`)
     .bind(digest, client.tag, surface, now, now + SESSION_MS, tag));
-  // Zero rows is legitimate only for an unknown mobile email. Never mistake
-  // a lost insert for that case after a known holder already spent an OTP.
-  writes.push(surface === "mobile" ? db.prepare(`INSERT INTO sync_guard
+  // Zero rows is legitimate only for a verified lookup of an unknown email.
+  writes.push(lookup ? db.prepare(`INSERT INTO sync_guard
     SELECT changes()=EXISTS(SELECT 1 FROM sync_accounts WHERE email_tag=? AND deleted_at IS NULL)`).bind(tag) : guard(db));
   writes.push(sessionQuery(config, digest, client.tag, now));
   const result = await commit(writes);
   const session = result.at(-1)!.results[0] as Control | undefined;
   if (!session) {
-    if (surface !== "mobile") throw new Error("Control session unavailable");
+    if (!lookup) throw new Error("Control session unavailable");
     return Response.json({ surface, accountState: "unknown", passEnd: 0, serverTime: now,
       rights: { mayRequestOwnDeletion: false, mayBill: false } });
   }
@@ -137,7 +141,7 @@ export async function verifyOtp(request: Request, body: Record<string, unknown>,
       Object.keys(body).some(k => !["surface", "clientProof", "purpose", "challengeId", "code"].includes(k))) throw badRequest();
   const session = purpose === "login" ? null : await requireControl(request, config, client, clock());
   await requireSignature(request, client, "otp/verify", purpose, challengeId, code);
-  let challenge: { email: string; surface: Surface };
+  let challenge: { email: string; surface: Surface; existingOnly?: boolean };
   try {
     challenge = JSON.parse(await openBox(config.boxKey, fromBase64Url(challengeId, 600),
       ...challengeContext(config, purpose, client, session)));
@@ -180,7 +184,7 @@ export async function verifyOtp(request: Request, body: Record<string, unknown>,
     await commit(writes);
     throw new HttpError(401, "invalid_code");
   }
-  if (!session) return login(config, client, email, tag, surface, now, writes, commit);
+  if (!session) return login(config, client, email, tag, surface, now, writes, commit, challenge.existingOnly);
   if (purpose === "delete_account") {
     const proof = await deletionIntent(config, session, id, now);
     await commit([...writes, ...proof.writes]);

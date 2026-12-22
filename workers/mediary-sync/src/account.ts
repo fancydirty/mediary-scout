@@ -1,9 +1,11 @@
 import { deleteAccount, deletionStatus, type Background } from "./account-deletion.js";
-import { installation } from "./auth.js";
-import { billingConfig, type BillingBindings } from "./billing-env.js";
-import { badRequest, describeControl, forbidden, logout, requireControl } from "./control.js";
+import { installation, OPAQUE_ID } from "./auth.js";
+import { billingConfig, waffoConfig, type BillingBindings } from "./billing-env.js";
+import { badRequest, describeControl, forbidden, logout, mayBill, requireControl } from "./control.js";
 import { isObject, readJson } from "./handler.js";
+import { createOrder, getOrders } from "./orders.js";
 import { sendOtp, verifyOtp } from "./otp.js";
+import { webhook } from "./pass-reconcile.js";
 import { HttpError } from "./store.js";
 
 // V2 is kept out of the v1 mobile-testing bundle and never inherits its CORS.
@@ -17,12 +19,41 @@ import { HttpError } from "./store.js";
 //   authentication, then csrfToken). Native clients use Bearer sessionToken.
 export async function handleAccount(request: Request, env: BillingBindings, ctx?: Background, clock = Date.now) {
   async function route(): Promise<Response> {
-    const config = billingConfig(env);
     const url = new URL(request.url);
-    const origin = request.headers.get("Origin");
-    if (url.origin !== config.origin || (origin !== null && origin !== config.origin)) throw forbidden();
-    if (url.search || url.hash) throw badRequest();
     const key = request.method + " " + url.pathname;
+    const hook = key === "POST /v2/billing/waffo/webhook";
+    const order = /^\/v2\/orders(?:\/([\w-]{1,128})(\/check)?)?$/.exec(url.pathname);
+    const config = billingConfig(env);
+    if (url.origin !== config.origin) throw forbidden();
+    const waffo = hook || order ? waffoConfig(env) : null;
+    if (hook && waffo) return webhook(request, config.db, waffo, clock);
+    const origin = request.headers.get("Origin");
+    if (origin !== null && origin !== config.origin) throw forbidden();
+    const before = url.searchParams.get("before");
+    if (url.hash || (url.search && (key !== "GET /v2/orders" || url.searchParams.size !== 1 ||
+        !before || !OPAQUE_ID.test(before)))) throw badRequest();
+    if (order && waffo) {
+      const ref = order[1];
+      const check = Boolean(order[2]);
+      const create = key === "POST /v2/orders";
+      if (!create && request.method !== (check ? "POST" : "GET")) throw new HttpError(404, "not_found");
+      const client = await installation(request.headers.get("X-Mediary-Client-Proof"), config.sessionKey);
+      const session = await requireControl(request, config, client, clock());
+      if (!mayBill(session)) throw forbidden();
+      if (create) {
+        if (request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+          throw new HttpError(415, "json_required");
+        }
+        const body = await readJson(request, 4096);
+        if (!isObject(body)) throw badRequest();
+        return createOrder(request, body, config, waffo, session, client, clock);
+      }
+      if (check && request.body) {
+        const body = await readJson(request, 256, true);
+        if (!isObject(body) || Object.keys(body).length) throw badRequest();
+      }
+      return getOrders(config, waffo, session, clock, ref, check, before ?? undefined);
+    }
     if (key === "GET /v2/account/deletion") return deletionStatus(request, config, clock());
     if (!["POST /v2/otp/send", "POST /v2/otp/verify", "GET /v2/me", "POST /v2/logout", "DELETE /v2/account"].includes(key)) {
       throw new HttpError(404, "not_found");

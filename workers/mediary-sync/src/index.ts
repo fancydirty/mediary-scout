@@ -4,6 +4,8 @@ import { billingConfig, type BillingBindings } from "./billing-env.js";
 import { maintain } from "./blobs.js";
 import { createD1Store, hasBillingSchema, type D1Database } from "./d1-store.js";
 import { handleSync, HEADERS } from "./handler.js";
+import { reconcileDue } from "./pass-reconcile.js";
+import { servePortal } from "./portal.js";
 import type { BlobBucket } from "./store.js";
 
 export interface Env extends BillingBindings {
@@ -20,7 +22,7 @@ async function detectBillingSchema(db: D1Database): Promise<boolean> {
   return present;
 }
 
-async function scheduledMaintenance(env: Env, now: number) {
+async function scheduledMaintenance(env: Env, now: number, cron?: string) {
   const managed = env.MEDIARY_SYNC_ENV !== undefined;
   let configError: unknown;
   if (managed) {
@@ -29,9 +31,14 @@ async function scheduledMaintenance(env: Env, now: number) {
   const schema = await detectBillingSchema(env.DB);
   if (managed && !schema && configError === undefined) configError = new Error("Missing billing schema");
   const runManaged = managed && configError === undefined;
-  await maintain(createD1Store(env.DB, schema), env.BLOBS, now, {
-    managed: runManaged, clock: () => Math.max(now, Date.now()),
-  });
+  const clock = () => Math.max(now, Date.now());
+  const work: Promise<unknown>[] = [];
+  if (cron !== "*/5 * * * *") {
+    work.push(maintain(createD1Store(env.DB, schema), env.BLOBS, now, { managed: runManaged, clock }));
+  }
+  if (runManaged && env.WAFFO_ENVIRONMENT !== undefined) work.push(reconcileDue(env, now, clock));
+  const results = await Promise.allSettled(work);
+  if (results.some(r => r.status === "rejected")) throw new Error("Maintenance incomplete");
   if (configError !== undefined) throw configError;
 }
 
@@ -39,6 +46,7 @@ export default {
   async fetch(request: Request, env: Env, ctx?: Background): Promise<Response> {
     const requestStartedAt = Date.now();
     const path = new URL(request.url).pathname;
+    if (path === "/checkout" || path === "/orders" || path === "/delete-account") return servePortal(request, env);
     if (path.startsWith("/v2/")) return handleAccount(request, env, ctx);
     const storageFree = request.method === "OPTIONS" || path === "/v1/hello";
     const needsProbe = !storageFree && path.startsWith("/v1/") && env.MEDIARY_SYNC_ENV === undefined;
@@ -54,8 +62,8 @@ export default {
       });
     }
   },
-  scheduled(event: { scheduledTime: number }, env: Env, ctx: Background): void {
-    ctx.waitUntil(scheduledMaintenance(env, event.scheduledTime).catch(() => {
+  scheduled(event: { scheduledTime: number; cron?: string }, env: Env, ctx: Background): void {
+    ctx.waitUntil(scheduledMaintenance(env, event.scheduledTime, event.cron).catch(() => {
       throw new Error("Mediary Sync maintenance incomplete");
     }));
   },

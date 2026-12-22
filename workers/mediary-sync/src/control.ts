@@ -74,13 +74,17 @@ export async function requireControl(request: Request, config: BillingConfig, cl
   return session;
 }
 
+export function mayBill(session: Control) {
+  return session.surface === "desktop" || session.surface === "nas" || session.surface === "portal";
+}
+
 export async function describeControl(config: BillingConfig, session: Control, now: number) {
   const accountState = session.wiping ? "wiping" : !session.expires_at ? "inactive" : session.expires_at <= now ? "expired"
     : !session.owner_slot ? "needs_host" : session.ready_at === null ? "preparing" : "active";
   const nonce = randomToken();
   const signature = await mac(config.sessionKey, "action", session.digest, now, nonce);
   return {
-    surface: session.surface, rights: { mayRequestOwnDeletion: true, mayBill: session.surface !== "mobile" },
+    surface: session.surface, rights: { mayRequestOwnDeletion: true, mayBill: mayBill(session) },
     accountState, passEnd: session.expires_at, serverTime: now, revision: session.revision,
     purgeAt: session.vault_id && session.expires_at ? session.expires_at + RETENTION_MS : null,
     email: await controlEmail(config, session), sessionExpiresAt: session.session_end,
@@ -93,7 +97,7 @@ export async function describeControl(config: BillingConfig, session: Control, n
 // Logout and re-verification use a short session challenge from /me. Reuse the
 // window table for a short-lived, unlinkable replay marker, consumed on commit.
 export async function actionProof(request: Request, config: BillingConfig, session: Control, client: Installation,
-  now: number, ...action: string[]) {
+  now: number, ...action: (string | number)[]) {
   const challenge = request.headers.get("X-Mediary-Challenge") ?? "";
   const match = /^(\d{1,16})\.([A-Za-z0-9_-]{43})\.([a-f0-9]{64})$/.exec(challenge);
   const issued = Number(match?.[1]);
