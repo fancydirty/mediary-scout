@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, DEFAULT_ACCOUNT_ID as accountId, SYNC_LOCAL_CONFIG_KEY as configKey,
   type WorkflowRepository, type NotificationEvent, type WorkflowRun } from "@media-track/workflow";
 import {
-  EnvelopeReplicaAdapter, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY,
+  EnvelopeReplicaAdapter, openSyncRecord, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY,
   MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileActiveRuns, parseMobileFeedDigest, parseMobileSyncedLlm, runSyncCycle,
 } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
@@ -50,7 +50,7 @@ async function setup() {
 }
 
 describe("managed Sync service", { timeout: 15000 }, () => {
-  it("publishes host-only mobile snapshots through the encrypted Worker and keeps idle cycles read-only", async () => {
+  it("publishes host-only mobile snapshots through the encrypted v2 mailbox and keeps idle cycles read-only", async () => {
     const { service, runtime, repo, home, test } = await setup();
     const now = Date.parse(time);
     const iso = (delta: number) => new Date(now + delta).toISOString();
@@ -194,7 +194,11 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(home.s.role).toBe("viewer");
     expect(await service.runMediarySyncNow(accountId, { primaryOnly: true })).toMatchObject({ ok: false });
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("follower-only");
-    expect(test.f.sql.prepare("SELECT ct FROM records").all().some(r => JSON.stringify(r).includes("follower-only"))).toBe(false);
+    const records = [...test.f.box.records.values()];
+    expect(records.length).toBeGreaterThan(0);
+    expect(records.some(r => r.ct.includes("follower-only"))).toBe(false);
+    const opened = await Promise.all(records.map(r => openSyncRecord(keys, r)));
+    expect(JSON.stringify(opened).includes("follower-only")).toBe(false);
   });
 
   it("restores an empty desktop before queue admission and never lets it run patrol", async () => {
@@ -364,7 +368,7 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     await expect(home.s.action({ op: "join", choice: "merge", revision: preview.revision, driveModes: { cs: "synced" } }))
       .rejects.toMatchObject({ code: "preview_changed" });
     await home.s.action({ op: "cancel" });
-    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.devices.size).toBe(1);
     expect(await home.local.listConnectedStorages(accountId)).toHaveLength(2);
   });
 
@@ -444,15 +448,15 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     const cancelled = await home.proof(purpose);
     await home.s.action({ op: "discard-intent", proof: cancelled });
     await expect(home.s.action({ op, proof: cancelled, confirm: true })).rejects.toMatchObject({ code: "challenge_required" });
-    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.devices.size).toBe(1);
     const proof = await home.proof(purpose);
-    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.devices.size).toBe(1);
     const reply = await home.s.action({ op, proof, confirm: true });
     expect(reply.enabled).toBe(false);
     expect(JSON.stringify(reply)).not.toMatch(/receipt"|@|sessionToken|masterKey/);
-    await test.f.flush();
-    expect(test.f.count("vaults")).toBe(0);
-    expect(test.f.count("sync_accounts")).toBe(purpose === "wipe_cinema" ? 1 : 0);
+    test.f.flush();
+    expect(test.f.hasCinema).toBe(false);
+    expect(test.f.accounts.size).toBe(purpose === "wipe_cinema" ? 1 : 0);
     if (op === "delete-account") {
       expect(reply.deletion).toBe("queued");
       await home.s.close();
@@ -490,7 +494,7 @@ describe("managed Sync service", { timeout: 15000 }, () => {
       const response = await test.f.transport(url, init);
       if (init?.method === "DELETE" && String(url).endsWith("/v2/account")) {
         deletes++;
-        await test.f.flush();
+        test.f.flush();
         throw new Error("test connection reset");
       }
       return response;
@@ -517,7 +521,7 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(snapshot.deletionPending).toBe(true);
     expect(snapshot.deletion).toBeUndefined();
     test.transport.mockImplementation(test.f.transport);
-    await test.f.flush();
+    test.f.flush();
     expect(await home.s.action({ op: "deletion-status" })).toMatchObject({ deletion: "done", enabled: false });
     expect(test.f.routes.filter(r => r === "DELETE /v2/account")).toHaveLength(1);
   });
@@ -529,8 +533,8 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     test.f.advance(301000);
     await expect(home.s.action({ op: "delete-account", confirm: true, proof })).rejects.toMatchObject({ code: "intent_expired" });
     expect(await home.s.summary()).toMatchObject({ deletionPending: false, enabled: true });
-    expect(test.f.count("sync_accounts")).toBe(1);
-    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.accounts.size).toBe(1);
+    expect(test.f.devices.size).toBe(1);
   });
 
   it("does not freeze a newer credential that arrived during the explicit probe", async () => {

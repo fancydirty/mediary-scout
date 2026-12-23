@@ -1,7 +1,6 @@
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type Database from "better-sqlite3";
 import pg from "pg";
 import { afterEach, expect, it, vi } from "vitest";
 import fc from "fast-check";
@@ -19,18 +18,10 @@ import { WRITE_TTL } from "./v2-host";
 import { deviceSummary, deviceWarning } from "./device-summary";
 import { managedFixture } from "./test-worker";
 
+import { address, cinemaFixture, fixtureCode, second, type CinemaFixture } from "../../../../packages/workflow/tests/fixtures/cinema.js";
+
 vi.mock("server-only", () => ({}));
-// The Worker owns its D1/R2 test bindings. Keep them outside the Next build
-// graph and depend only on the fixture contract exercised here.
-interface CinemaFixture {
-  transport: typeof fetch; publicKeys: Record<string, string>; clock: { now: number }; sql: Database.Database;
-  routes: string[]; count(table: string): number; advance(ms?: number): void; pay(ref?: string): void; refund(ref?: string): void;
-  close(): Promise<void>;
-}
-const { cinemaFixture, fixtureCode } = await vi.importActual<{
-  cinemaFixture(): Promise<CinemaFixture>; fixtureCode(f: CinemaFixture): string;
-}>("../../../../workers/mediary-sync/src/cinema-fixture.ts");
-const { address, second } = await vi.importActual<{ address: string; second: string }>("../../../../workers/mediary-sync/src/billing-fixture.ts");
+
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
 const date = "2026-10-10T10:00:00.000Z";
@@ -175,10 +166,12 @@ it("keeps the mounted host usable when a phone has already deleted the account a
   test.f.advance();
   const challenge = await phone.client.sendOtp("delete_account", account);
   const proof = await phone.client.verifyOtp("delete_account", challenge, test.code(), account);
-  await phone.client.deleteAccount(account, proof);
-  await test.f.flush();
-  expect(test.f.count("sync_accounts")).toBe(0);
-  expect(test.f.count("vaults")).toBe(0);
+  const accepted = await phone.client.deleteAccount(account, proof);
+  expect((await phone.client.deletionStatus(accepted.receipt)).state).toBe("queued");
+  test.f.flush();
+  expect((await phone.client.deletionStatus(accepted.receipt)).state).toBe("done");
+  expect(test.f.accounts.size).toBe(0);
+  expect(test.f.hasCinema).toBe(false);
   // The old proof can no longer be matched. A generic 401 is not evidence
   // of vault erasure or permission to export a paid copy on leave.
   await expect(home.s.action({ op: "check" })).rejects.toMatchObject({ status: 401 });
@@ -262,9 +255,7 @@ it("retains host titles, copies and progress only on vault erasure or confirmed 
         const removed = ["retention", "vault_reset", "missing_vault", "device_evicted"].includes(event);
         if (event === "retention") {
           f.advance((30 + 180) * day);
-          f.sql.prepare(`INSERT INTO erase_jobs(id,vault_id,incarnation,revision,reason,state,requested_at)
-            SELECT 'retention',v.id,v.incarnation,a.revision,'retention','queued',?
-            FROM sync_accounts a JOIN vaults v ON a.vault_id=v.id`).run(f.clock.now);
+          f.state.wiping = true;
           await home.s.action({ op: "check" });
         } else if (event === "missing_vault") {
           transport.mockImplementation((url, init) => String(url).endsWith("/v2/status")
@@ -376,9 +367,9 @@ it("mounts a real 86 + 324 - 21 replica, keeps both drive copies, and never expo
   expect(restoredLocalDrive?.payload).not.toHaveProperty("cookie");
   expect(await host.s.gate()).toBe(false);
   expect((await host.s.action({ op: "check" })).role).not.toBe("host");
-  const before = f.count("records");
+  const before = f.box.records.size;
   await guest.s.action({ op: "leave" });
-  expect(f.count("records")).toBe(before);
+  expect(f.box.records.size).toBe(before);
   expect(await titles(work)).toBe(86);
   expect((await progress(work)).positionTicks).toBe(25000);
   expect(await titles(host.local)).toBe(324);
@@ -390,7 +381,7 @@ it("seals local storage on cloud-only and completes purge_pending before reads a
   await seed(guest.local, 1, 86, "local");
   await login(guest.s, f);
   const { preview } = await guest.s.action({ op: "preview" });
-  const seq = () => Number(f.sql.prepare("SELECT next_seq FROM vaults").pluck().get());
+  const seq = () => f.box.nextSeq;
   const before = seq();
   await guest.s.action({ op: "join", choice: "cloud-only", revision: preview!.revision, driveModes: {} });
   expect(await titles(guest.s.repository)).toBe(324);
@@ -549,7 +540,7 @@ it("keeps transport failures distinct from expiry and seals on suspend, rollback
   expect(await mediaDenial(host.s.repository, "emby")).toBeNull();
   expect(await host.s.maySchedule()).toBe(true);
   expect(await titles(host.s.repository)).toBe(3);
-  f.pay("renew");
+  f.pay();
   expect(await guest.s.action({ op: "check" })).toMatchObject({ role: "viewer", mayRunCinemaJobs: false, access: { view: "cinema" } });
   expect(await titles(guest.s.repository)).toBe(3);
   await login(host.s, f);
@@ -603,12 +594,12 @@ it("invalidates stale previews, drops a cancelled candidate, and does not restor
   await seed(guest.local, 1, 2, "local");
   await login(guest.s, f);
   const p = (await guest.s.action({ op: "preview" })).preview!;
-  expect(f.count("v2_members")).toBe(2);
+  expect(f.devices.size).toBe(2);
   await guest.local.setAccountSetting(profile, "quality_preference", "medium");
   await expect(guest.s.action({ op: "join", choice: "cloud-only", revision: p.revision, driveModes: {} }))
     .rejects.toMatchObject({ code: "preview_changed" });
   await guest.s.action({ op: "cancel" });
-  expect(f.count("v2_members")).toBe(1);
+  expect(f.devices.size).toBe(1);
   expect(await guest.s.repository.getAccountSetting(profile, "quality_preference")).toBe("medium");
   await login(guest.s, f, second);
   expect((await guest.s.summary()).enabled).toBe(false);

@@ -18,7 +18,7 @@ afterEach(async () => { for (const dispose of clean.splice(0).reverse()) await d
 
 // Replay both local adapter formats under the authorized publisher. An
 // independent mobile slot cannot publish a drive and is checked separately.
-it("converges Web and mobile adapter records through the real v2 mailbox, unfreezes a rotated shared drive, and excludes a local_override credential", async () => {
+it("converges Web and mobile adapter records through the in-memory v2 mailbox, unfreezes a rotated shared drive, and excludes a local_override credential", async () => {
   const db = new Database(":memory:");
   clean.push(() => { db.close(); });
   const repo = new SqliteWorkflowRepository(db);

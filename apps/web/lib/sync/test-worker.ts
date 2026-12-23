@@ -1,36 +1,16 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type Database from "better-sqlite3";
 import { vi } from "vitest";
 import { createSqliteWorkflowRepository, DEFAULT_ACCOUNT_ID, type WorkflowRepository } from "@media-track/workflow";
-import type { DeviceGrant, MediarySyncV2Client } from "@media-track/workflow/sync";
+import { address, cinemaFixture, fixtureCode, type CinemaFixture } from "../../../../packages/workflow/tests/fixtures/cinema.js";
 import { ManagedCinema } from "./v2";
 import { protectedFiles } from "./v2-protection";
 import type { DriveModes } from "./drive-policy";
 
-interface Fixture {
-  publicKeys: Record<string, string>; transport: typeof fetch; routes: string[]; clock: { now: number };
-  sql: Database.Database; bucket: { objects: Map<string, ArrayBuffer> };
-  app(kind?: "desktop" | "mobile" | "nas"): Promise<{
-    client: MediarySyncV2Client; login(): ReturnType<MediarySyncV2Client["me"]>;
-  }>;
-  cinema(surface?: "desktop" | "nas"): Promise<{ client: MediarySyncV2Client; session: DeviceGrant }>;
-  count(table: string): number; advance(ms?: number): void; pay(ref?: string): void; refund(ref?: string): void;
-  close(): Promise<void>; flush(): Promise<void>;
-}
-
-/** Real v2 Worker, real SQLite partitions, private per-installation test keys.
- * No hooks are installed on the production transport or endpoint selection. */
+/** Signed v2 client requests, memory transport and real local SQLite partitions. */
 export async function managedFixture() {
-  const { cinemaFixture, fixtureCode } = await vi.importActual<{
-    cinemaFixture(): Promise<Fixture>; fixtureCode(f: Fixture): string;
-  }>("../../../../workers/mediary-sync/src/cinema-fixture.ts");
-  const { address } = await vi.importActual<{ address: string }>("../../../../workers/mediary-sync/src/billing-fixture.ts");
-  const f = await cinemaFixture();
-  if (vi.isFakeTimers()) Object.defineProperty(f.clock, "now", {
-    get: () => new Date().getTime(), set: (now: number) => vi.setSystemTime(now),
-  });
+  const f: CinemaFixture = await cinemaFixture();
   const directory = mkdtempSync(join(tmpdir(), "mediary-s5-"));
   const cleanup: Array<() => Promise<void> | void> = [];
   const transport = vi.fn<typeof fetch>((url, init) => f.transport(url, init));

@@ -34,7 +34,7 @@ describe("generated @mediary/core package", () => {
   }, 30_000);
   afterAll(async () => { if (temp) await rm(temp, { recursive: true, force: true }); });
 
-  it("has isolated ESM exports, reproducible bytes, and a runnable real-Worker testing subpath", async () => {
+  it("has isolated ESM exports, reproducible bytes, and a runnable in-memory testing subpath", async () => {
     const pkg = JSON.parse(await readFile(join(out, "package.json"), "utf8"));
     expect(pkg).toMatchObject({ name: "@mediary/core", type: "module", dependencies: {},
       exports: { "./sync": { default: "./sync.js" }, "./direct-play": { default: "./direct-play.js" }, "./testing": { default: "./testing.js" } },
@@ -56,6 +56,42 @@ describe("generated @mediary/core package", () => {
     expect(check.stdout.trim()).toBe("__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__ function 404");
     await expect(exec(process.execPath, [exporter, "--out", join(temp, "unmarked")])).rejects.toThrow(/Refusing unmarked/);
   }, 30_000);
+
+  it("runs the emitted client against the memory transport without shipping service code", async () => {
+    const forbidden = /node:sqlite|CREATE (?:TABLE|TRIGGER)|createD1Store|D1Database|WAFFO_PRIVATE_KEY|LEASE_ED25519_PRIVATE_KEY|OTP_HMAC_KEY|SYNC_KEK|@waffo|deliverOtp|leasePublicKey|servePortal|review-tenant/;
+    for (const name of await readdir(out)) {
+      if (!name.endsWith(".js") && !name.endsWith(".d.ts")) continue;
+      expect(forbidden.test(await readFile(join(out, name), "utf8")), name).toBe(false);
+    }
+    const sync = await importOutput<Sync>(join(out, "sync.js"));
+    const testing = await importOutput<typeof import("../src/mobile-testing/index.js")>(join(out, "testing.js"));
+    const now = 1_800_000_000_000;
+    const fixture = testing.createInProcessSyncWorker({ clock: () => now });
+    try {
+      const options = { transport: fixture.transport, publicKeys: await fixture.publicKeys, audience: "sync-test" } as const;
+      const host = new sync.MediarySyncV2Client({ ...options, installation: await sync.createInstallationProof(), surface: "desktop" });
+      const phone = new sync.MediarySyncV2Client({ ...options, installation: await sync.createInstallationProof(), surface: "mobile" });
+      const challenge = await host.sendOtp("login", "fixture@example.org");
+      const account = await host.verifyOtp("login", challenge, fixture.state.code);
+      fixture.state.passEnd = now + 86_400_000;
+      const session = await host.start(account, { sharingVersion: 1, library: "local" });
+      if ("existing" in session) throw new Error("Test mailbox must start empty");
+      await host.ready(session);
+      const ticket = await host.quickLogin(session);
+      const viewer = await phone.redeem(ticket.ticket);
+      expect(viewer.verifiedLease.role).toBe("viewer");
+      const row = await sync.cinemaRecord(session.keys, "title", { logicalKey: "movie:42",
+        deviceId: session.slot, hlc: sync.advanceHlcLocal(null, now, session.slot),
+        deleted: false, payload: { fileId: "987654321234567891" } });
+      const wire = host.data(session);
+      expect((await wire.pushBatch([row])).results).toEqual([{ ok: true, rev: 1, seq: 1 }]);
+      expect((await wire.pushBatch([row])).results[0]).toMatchObject({ ok: false, conflict: { rev: 1, seq: 1 } });
+      const page = await phone.data(viewer).changes();
+      expect(page.nextSeq).toBe(1);
+      expect(await sync.openSyncRecord(viewer.keys, page.changes[0]!)).toMatchObject({ payload: { fileId: "987654321234567891" } });
+      await expect(phone.data(viewer).pushBatch([row])).rejects.toMatchObject({ status: 403 });
+    } finally { fixture.close(); }
+  });
 
   it.each(["directory", "unowned file"])("rejects a colliding %s without writing anything", async kind => {
     const target = join(temp, kind);
@@ -200,7 +236,7 @@ describe("generated @mediary/core package", () => {
 });
 
 it("rejects the negative AST fixtures before they can enter an export", async () => {
-  const { assertPortableJavaScript } = await importOutput<{ assertPortableJavaScript: (source: string, path: string) => Set<string> }>(exporter);
+  const { assertPortableJavaScript } = await importOutput<{ assertPortableJavaScript: (source: string, path: string, options?: { testing: boolean }) => Set<string> }>(exporter);
   for (const [source, message] of [
     ["export const x = Buffer.from('x')", /free identifier Buffer/],
     ["export const host = global;", /free identifier global/],
@@ -214,6 +250,11 @@ it("rejects the negative AST fixtures before they can enter an export", async ()
     ["export const x = new RegExp('(?<=x)y')", /lookbehind/],
     ["export const x = import.meta.url", /import.meta/],
     ["export const x = '__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__'", /sentinel/],
-  ] as const) expect(() => assertPortableJavaScript(source, "bad.js")).toThrow(message);
+  ] as const) {
+    expect(() => assertPortableJavaScript(source, "bad.js")).toThrow(message);
+    if (!source.includes("TESTING_ONLY")) expect(() => assertPortableJavaScript(source, "testing.js", { testing: true })).toThrow(message);
+  }
+  expect(() => assertPortableJavaScript("process.getBuiltinModule('node:sqlite')", "testing.js", { testing: true }))
+    .toThrow(/free identifier process/);
   expect(() => assertPortableJavaScript("const Buffer = 1; export const data = { Buffer, process: 'a field' }", "ok.js")).not.toThrow();
 });

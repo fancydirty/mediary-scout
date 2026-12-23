@@ -20,7 +20,7 @@ const LOCK_NAME = /^\.mediary-core-lock(?:-[a-f0-9-]{36})?$/;
 const MANIFEST = "BUILD_INFO.json";
 const GENERATOR = "@mediary/core-exporter";
 const SCHEMA_VERSION = 1;
-const CORE_PATHS = ["packages/workflow", "workers/mediary-sync/schema.sql", "workers/mediary-sync/src", "scripts/export-mobile-core.mjs"];
+const CORE_PATHS = ["packages/workflow", "scripts/export-mobile-core.mjs"];
 const SENTINEL = "__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__";
 const LIMIT = 600 * 1024;
 const FILES = { sync: "sync/index.ts", "direct-play": "direct-play/index.ts", testing: "mobile-testing/index.ts" };
@@ -57,23 +57,21 @@ export function assertPortableJavaScript(code, file, { testing = false } = {}) {
     if (["ImportDeclaration", "ExportNamedDeclaration", "ExportAllDeclaration", "ImportExpression"].includes(node.type) && node.source) {
       checkImport(node.source);
     }
-    if (!testing) {
-      if (node.type === "MetaProperty") fail("import.meta is unavailable on Hermes");
-      const checkMember = (object, name) => {
-        if (globalName(object) === "AbortSignal" && (name === "timeout" || name === "any")) fail(`AbortSignal.${name} is unavailable on Hermes`);
-        if (globals.has(object.name) && banned.has(name)) fail(`non-portable global ${name}`);
-      };
-      if (node.type === "MemberExpression") checkMember(node.object, member(node));
-      const pattern = node.type === "VariableDeclarator" ? node.id : node.type === "AssignmentExpression" ? node.left : undefined;
-      const source = node.init ?? node.right;
-      if (pattern?.type === "ObjectPattern" && source) {
-        for (const property of pattern.properties) if (property.type === "Property") {
-          checkMember(source, property.key.value ?? (property.computed ? undefined : property.key.name));
-        }
+    if (node.type === "MetaProperty") fail("import.meta is unavailable on Hermes");
+    const checkMember = (object, name) => {
+      if (globalName(object) === "AbortSignal" && (name === "timeout" || name === "any")) fail(`AbortSignal.${name} is unavailable on Hermes`);
+      if (globals.has(object.name) && banned.has(name)) fail(`non-portable global ${name}`);
+    };
+    if (node.type === "MemberExpression") checkMember(node.object, member(node));
+    const pattern = node.type === "VariableDeclarator" ? node.id : node.type === "AssignmentExpression" ? node.left : undefined;
+    const source = node.init ?? node.right;
+    if (pattern?.type === "ObjectPattern" && source) {
+      for (const property of pattern.properties) if (property.type === "Property") {
+        checkMember(source, property.key.value ?? (property.computed ? undefined : property.key.name));
       }
-      if (lookbehind(node.regex?.pattern) || ((node.type === "CallExpression" || node.type === "NewExpression") &&
-          globalName(node.callee) === "RegExp" && lookbehind(node.arguments[0]?.value))) fail("regex lookbehind is unavailable on Hermes");
     }
+    if (lookbehind(node.regex?.pattern) || ((node.type === "CallExpression" || node.type === "NewExpression") &&
+        globalName(node.callee) === "RegExp" && lookbehind(node.arguments[0]?.value))) fail("regex lookbehind is unavailable on Hermes");
     for (const child of Object.values(node)) {
       if (Array.isArray(child)) {
         for (const item of child) if (item?.type) visit(item);
@@ -81,10 +79,8 @@ export function assertPortableJavaScript(code, file, { testing = false } = {}) {
     }
   }
   visit(ast);
-  if (!testing) {
-    const scope = analyze(ast, { sourceType: "module", ecmaVersion: 2020 });
-    for (const { identifier } of scope.globalScope.through) if (banned.has(identifier.name)) fail(`free identifier ${identifier.name}`);
-  }
+  const scope = analyze(ast, { sourceType: "module", ecmaVersion: 2020 });
+  for (const { identifier } of scope.globalScope.through) if (banned.has(identifier.name)) fail(`free identifier ${identifier.name}`);
   return imports;
 }
 
@@ -171,25 +167,11 @@ async function inventory(directory, prefix = "", publishing = false) {
   return files;
 }
 
-const RAW_SCHEMA = "\0mediary-sync-schema-raw:";
-const withRawSchema = {
-  name: "mobile-test-worker-schema",
-  resolveId(source, importer) {
-    const normalized = source.replaceAll("\\", "/");
-    if (importer && normalized.endsWith("/mediary-sync/schema.sql?raw")) {
-      return RAW_SCHEMA + resolve(dirname(importer), normalized.slice(0, -4));
-    }
-  },
-  async load(id) {
-    if (id.startsWith(RAW_SCHEMA)) return `export default ${JSON.stringify(await readFile(id.slice(RAW_SCHEMA.length), "utf8"))};`;
-  },
-};
-
 async function bundle(directory) {
   await build({ cwd: ROOT, config: false, entry: Object.fromEntries(Object.entries(FILES).map(([name, path]) =>
     [name, join(ROOT, "packages/workflow/src", path)])),
     outDir: directory, platform: "neutral", format: "esm", target: "es2020", dts: true,
-    logLevel: "error", report: false, clean: false, plugins: [withRawSchema],
+    logLevel: "error", report: false, clean: false,
   });
   const files = await inventory(directory);
   let portableBytes = 0;
@@ -357,10 +339,9 @@ async function main() {
     clearTimeout(pending);
     pending = setTimeout(() => { dirty = true; void rebuild(); }, 150);
   };
-  for (const directory of ["packages/workflow/src", "packages/workflow/tests/fixtures", "workers/mediary-sync/src"]) {
+  for (const directory of ["packages/workflow/src", "packages/workflow/tests/fixtures"]) {
     watch(join(ROOT, directory), { recursive: true }, changed);
   }
-  watch(join(ROOT, "workers/mediary-sync"), (_, filename) => { if (!filename || filename === "schema.sql") changed(); });
   await rebuild();
 }
 

@@ -180,7 +180,7 @@ describe("portable envelope replica", () => {
     expect(await adapter.listDirtyRecords()).toHaveLength(2);
   });
 
-  it.each([1, 2])("reclaims a real mailbox subtitle blob only after the last of %s references is removed", async count => {
+  it.each([1, 2])("reclaims a subtitle blob in the test mailbox only after the last of %s references is removed", async count => {
     const { worker, keys, client } = await wire();
     const local = replica();
     const bytes = Uint8Array.of(1, 2, 3);

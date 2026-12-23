@@ -1,0 +1,305 @@
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_GROUP_DEVICES, advanceHlcLocal, cinemaRecord, cinemaRequest, cinemaRequestKey, deriveBlobId, installationNonce,
+  type DeviceGrant, type MobileAcquireOrderInput,
+} from "../src/sync/index.js";
+import { MemoryMailbox } from "../src/mobile-testing/mailbox.js";
+import { address, cinemaFixture, fixtureCode, type CinemaFixture } from "./fixtures/cinema.js";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function setupCinema(surface: "desktop" | "nas" = "desktop") {
+  const f = await cinemaFixture();
+  cleanups.push(() => f.close());
+  const host = await f.app(surface);
+  const owner = await host.login();
+  f.pay();
+  const session = await host.client.start(owner, { sharingVersion: 1, library: "local" });
+  if ("existing" in session) throw new Error("Expected fresh cinema");
+  await host.client.ready(session);
+  return { f, host, owner, session };
+}
+
+type FixtureApp = Awaited<ReturnType<CinemaFixture["app"]>>;
+
+async function fillSeats(f: CinemaFixture, host: { client: FixtureApp["client"]; session: DeviceGrant }) {
+  const viewers: { app: FixtureApp; grant: DeviceGrant }[] = [];
+  while (f.devices.size < MAX_GROUP_DEVICES) {
+    const app = await f.app("mobile");
+    const ticket = await host.client.quickLogin(host.session);
+    const grant = await app.client.redeem(ticket.ticket);
+    viewers.push({ app, grant });
+  }
+  expect(f.devices.size).toBe(MAX_GROUP_DEVICES);
+  return viewers;
+}
+
+const sampleOrder: MobileAcquireOrderInput = {
+  op: "track_movie",
+  driveKey: "115:u1",
+  mediaType: "movie",
+  tmdbId: 603,
+  title: "The Matrix",
+};
+
+describe("mobile-testing sync transport & mailbox protocol fidelity", () => {
+  it("#1 allows replaceHost and NAS switch handover at 5/5 seats without evicting the old host on failure", async () => {
+    // Case A: desktop host at full capacity; non-replace switch fails and leaves old host untouched.
+    const desk = await setupCinema("desktop");
+    await fillSeats(desk.f, { client: desk.host.client, session: desk.session });
+    const newcomer = await desk.f.app("desktop");
+    const newcomerAccount = await newcomer.login();
+    const staleIntent = await newcomer.client.verifyOtp(
+      "switch_host",
+      await newcomer.client.sendOtp("switch_host", newcomerAccount),
+      fixtureCode(desk.f),
+      newcomerAccount,
+    );
+    await expect(newcomer.client.switchHost(newcomerAccount, staleIntent, desk.session, { prepared: true }))
+      .rejects.toMatchObject({ status: 409, code: "device_limit_reached" });
+    expect(desk.f.devices.size).toBe(MAX_GROUP_DEVICES);
+    expect(desk.f.devices.get(desk.session.slot)?.role).toBe("host");
+
+    // Failed stale switch must also leave old host untouched when replaceHost is true.
+    const intent2 = await newcomer.client.verifyOtp(
+      "switch_host",
+      await newcomer.client.sendOtp("switch_host", newcomerAccount),
+      fixtureCode(desk.f),
+      newcomerAccount,
+    );
+    await expect(
+      newcomer.client.switchHost(
+        newcomerAccount,
+        intent2,
+        { ...desk.session, hostEpoch: desk.session.hostEpoch + 1 },
+        { prepared: true, replaceHost: true },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "assignment_changed" });
+    expect(desk.f.devices.size).toBe(MAX_GROUP_DEVICES);
+    expect(desk.f.devices.get(desk.session.slot)?.role).toBe("host");
+
+    // Valid replaceHost at 5/5 frees the old desktop host seat atomically.
+    const promoted = await newcomer.client.switchHost(newcomerAccount, intent2, desk.session, { prepared: true, replaceHost: true });
+    expect(promoted.role).toBe("host");
+    expect(desk.f.devices.size).toBe(MAX_GROUP_DEVICES);
+    expect(desk.f.devices.has(desk.session.slot)).toBe(false);
+    expect(desk.f.devices.get(promoted.slot)?.role).toBe("host");
+
+    // Case B: NAS host at full capacity; handover frees old NAS slot even without replaceHost.
+    const nas = await setupCinema("nas");
+    await fillSeats(nas.f, { client: nas.host.client, session: nas.session });
+    const nasNext = await nas.f.app("nas");
+    const nasAccount = await nasNext.login();
+    const nasIntent = await nasNext.client.verifyOtp(
+      "switch_host",
+      await nasNext.client.sendOtp("switch_host", nasAccount),
+      fixtureCode(nas.f),
+      nasAccount,
+    );
+    const nasPromoted = await nasNext.client.switchHost(nasAccount, nasIntent, nas.session, { prepared: true });
+    expect(nasPromoted.role).toBe("host");
+    expect(nas.f.devices.size).toBe(MAX_GROUP_DEVICES);
+    expect(nas.f.devices.has(nas.session.slot)).toBe(false);
+    expect(nas.f.devices.get(nasPromoted.slot)?.role).toBe("host");
+  });
+
+  it("#2 stores OTP expiresAt (10 min) and rejects expired challenges with 410 otp_expired", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const client = (await f.app("desktop")).client;
+    const sent = await client.sendOtp("login", address);
+    expect(sent.expiresAt).toBe(f.clock.now + 10 * 60_000);
+    f.advance(10 * 60_000);
+    await expect(client.verifyOtp("login", sent, fixtureCode(f)))
+      .rejects.toMatchObject({ status: 410, code: "otp_expired" });
+
+    // Even after a later request, retrying the deleted expired challenge still fails.
+    await expect(client.verifyOtp("login", sent, fixtureCode(f)))
+      .rejects.toMatchObject({ status: 400, code: "invalid_code" });
+
+    // Just before 10 min still succeeds.
+    const fresh = await client.sendOtp("login", address);
+    f.advance(10 * 60_000 - 1);
+    const account = await client.verifyOtp("login", fresh, fixtureCode(f));
+    expect(account.email).toBe(address);
+  });
+
+  it("#3 preserves since cursor when since exceeds mailbox head on an empty changes page", async () => {
+    const box = new MemoryMailbox();
+    expect(box.page(new URLSearchParams({ since: "42", limit: "10" }))).toEqual({
+      changes: [],
+      nextSeq: 42,
+      hasMore: false,
+    });
+
+    const { host, session } = await setupCinema();
+    const row = await cinemaRecord(session.keys, "title", {
+      logicalKey: "movie:1",
+      deviceId: session.slot,
+      hlc: advanceHlcLocal(null, Date.now(), session.slot),
+      deleted: false,
+      payload: { ok: true },
+    });
+    expect((await host.client.data(session).pushBatch([row])).results[0]).toMatchObject({ ok: true, seq: 1 });
+    const page = await host.client.data(session).changes(99, 10);
+    expect(page).toMatchObject({ changes: [], nextSeq: 99, hasMore: false });
+  });
+
+  it("#4 reissues a grant when the original host retries start after a lost response, returning existing only to other installations", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const host = await f.app("desktop");
+    const owner = await host.login();
+    f.pay();
+    const first = await host.client.start(owner, { sharingVersion: 1, library: "local" });
+    if ("existing" in first) throw new Error("Expected initial grant");
+    expect(first.ready).toBe(false);
+
+    // Retry from the same installation reissues a usable grant.
+    const retried = await host.client.start(owner, { sharingVersion: 1, library: "local" });
+    if ("existing" in retried) throw new Error("Expected reissued grant for original host");
+    expect(retried.slot).toBe(first.slot);
+    expect(retried.incarnation).toBe(first.incarnation);
+    await expect(host.client.ready(retried)).resolves.toMatchObject({ readyAt: f.clock.now });
+
+    // Another installation of the same owner receives existing: true.
+    const other = await f.app("desktop");
+    const otherOwner = await other.login();
+    const existing = await other.client.start(otherOwner, { sharingVersion: 1, library: "local" });
+    expect(existing).toMatchObject({ existing: true, ownerSlot: first.slot, ready: true });
+  });
+
+  it("#5 rejects removing the active host slot with 409 release_host_first without creating a dangling ownerSlot", async () => {
+    const { f, host, owner, session } = await setupCinema();
+    const [viewer] = await fillSeats(f, { client: host.client, session });
+    await expect(host.client.remove(owner, session.slot))
+      .rejects.toMatchObject({ status: 409, code: "release_host_first" });
+    await expect(host.client.remove(session, session.slot))
+      .rejects.toMatchObject({ status: 409, code: "release_host_first" });
+    expect(f.devices.has(session.slot)).toBe(true);
+    expect(f.devices.get(session.slot)?.role).toBe("host");
+
+    // Removing a non-host seat still succeeds.
+    await expect(host.client.remove(owner, viewer!.grant.slot)).resolves.toEqual({ evicted: true });
+    expect(f.devices.has(viewer!.grant.slot)).toBe(false);
+  });
+
+  it("#6 enforces coll=lease, sender ownership, and expectedRev=0 on data().request()", async () => {
+    const { f, host, session } = await setupCinema();
+    const [viewer] = await fillSeats(f, { client: host.client, session });
+    const viewerData = viewer!.app.client.data(viewer!.grant);
+    const now = f.clock.now;
+
+    // Cannot write arbitrary collections via /v2/requests.
+    const wrongColl = await cinemaRecord(viewer!.grant.keys, "title", {
+      logicalKey: "movie:603",
+      deviceId: viewer!.grant.slot,
+      hlc: advanceHlcLocal(null, now, viewer!.grant.slot),
+      deleted: false,
+      payload: { forged: true },
+    });
+    await expect(viewerData.request(wrongColl)).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    const hostWrongColl = await cinemaRecord(session.keys, "title", {
+      logicalKey: "movie:603",
+      deviceId: session.slot,
+      hlc: advanceHlcLocal(null, now, session.slot),
+      deleted: false,
+      payload: { forged: true },
+    });
+    await expect(host.client.data(session).request(hostWrongColl)).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(f.box.records.size).toBe(0);
+
+    // Cannot spoof another device's slot inside the decrypted request.
+    const spoofedId = installationNonce();
+    const spoofed = await cinemaRecord(viewer!.grant.keys, "lease", {
+      logicalKey: cinemaRequestKey(session.slot, spoofedId),
+      deviceId: viewer!.grant.slot,
+      hlc: advanceHlcLocal(null, now, viewer!.grant.slot),
+      deleted: false,
+      payload: { v: 1, kind: "request", requestId: spoofedId, requestedBy: session.slot, hostEpoch: session.hostEpoch, order: sampleOrder },
+    });
+    await expect(viewerData.request(spoofed)).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(f.box.records.size).toBe(0);
+
+    // Cannot submit non-zero expectedRev or deleted tombstone.
+    const badRev = await cinemaRecord(viewer!.grant.keys, "lease", {
+      logicalKey: cinemaRequestKey(viewer!.grant.slot, installationNonce()),
+      deviceId: viewer!.grant.slot,
+      hlc: advanceHlcLocal(null, now, viewer!.grant.slot),
+      deleted: false,
+      payload: { v: 1, kind: "request", requestId: installationNonce(), requestedBy: viewer!.grant.slot, hostEpoch: session.hostEpoch, order: sampleOrder },
+    }, 1);
+    await expect(viewerData.request(badRev)).rejects.toMatchObject({ status: 400, code: "bad_request" });
+    const tombstoned = await cinemaRecord(viewer!.grant.keys, "lease", {
+      logicalKey: cinemaRequestKey(viewer!.grant.slot, installationNonce()),
+      deviceId: viewer!.grant.slot,
+      hlc: advanceHlcLocal(null, now, viewer!.grant.slot),
+      deleted: true,
+      payload: null,
+    });
+    await expect(viewerData.request(tombstoned)).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(f.box.records.size).toBe(0);
+
+    // Legitimate request from viewer succeeds, and retry with same requestId returns 409 conflict.
+    const valid = await cinemaRequest(viewer!.grant, sampleOrder, now);
+    await expect(viewerData.request(valid)).resolves.toMatchObject({ ok: true, rev: 1, seq: 1 });
+    await expect(viewerData.request(valid)).resolves.toMatchObject({ ok: false, conflict: { rev: 1, device: viewer!.grant.slot, deleted: false } });
+  });
+
+  it("#7 clears passEnd on delete_account while keeping passEnd on wipe_cinema", async () => {
+    // wipe_cinema preserves passEnd.
+    const wipe = await setupCinema();
+    const paidUntil = wipe.f.state.passEnd;
+    const wipeIntent = await wipe.host.client.verifyOtp(
+      "wipe_cinema",
+      await wipe.host.client.sendOtp("wipe_cinema", wipe.owner),
+      fixtureCode(wipe.f),
+      wipe.owner,
+    );
+    await wipe.host.client.wipe(wipe.owner, wipeIntent, wipe.session.incarnation, true);
+    wipe.f.flush();
+    expect(wipe.f.state.passEnd).toBe(paidUntil);
+    const afterWipe = await wipe.host.client.me(wipe.owner);
+    expect(afterWipe.accountState).toBe("active");
+    expect(afterWipe.passEnd).toBe(paidUntil);
+
+    // delete_account clears passEnd so re-login with the same email cannot reuse it.
+    const del = await setupCinema();
+    const delIntent = await del.host.client.verifyOtp(
+      "delete_account",
+      await del.host.client.sendOtp("delete_account", del.owner),
+      fixtureCode(del.f),
+      del.owner,
+    );
+    await del.host.client.deleteAccount(del.owner, delIntent);
+    del.f.flush();
+    expect(del.f.state.passEnd).toBe(0);
+    const relogin = await del.host.login();
+    expect(relogin.accountState).toBe("inactive");
+    expect(relogin.passEnd).toBe(0);
+    await expect(del.host.client.start(relogin, { sharingVersion: 1, library: "local" }))
+      .rejects.toMatchObject({ status: 402, code: "payment_required" });
+  });
+
+  it("#8 overwrites blob bytes and returns new size on host duplicate PUT while rejecting viewer overwrite", async () => {
+    const { f, host, session } = await setupCinema();
+    const [viewer] = await fillSeats(f, { client: host.client, session });
+    const hostData = host.client.data(session);
+    const viewerData = viewer!.app.client.data(viewer!.grant);
+    const blobId = await deriveBlobId(session.keys.kId, "a".repeat(64));
+
+    const firstBytes = new Uint8Array([1, 2, 3, 4]);
+    const secondBytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3]);
+    expect(await hostData.putBlob(blobId, firstBytes)).toMatchObject({ ok: true, sizeBytes: 4 });
+    expect(await hostData.getBlob(blobId)).toEqual(firstBytes);
+
+    expect(await hostData.putBlob(blobId, secondBytes)).toMatchObject({ ok: true, sizeBytes: 7 });
+    expect(await hostData.getBlob(blobId)).toEqual(secondBytes);
+
+    await expect(viewerData.putBlob(blobId, new Uint8Array([0]))).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(await hostData.getBlob(blobId)).toEqual(secondBytes);
+  });
+});

@@ -24,24 +24,9 @@ import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter"
 import { CinemaError, managedSession } from "./v2-access";
 import type { OrderRuntime } from "./acquisition-router";
 
-vi.mock("server-only", () => ({}));
+import { address, cinemaFixture, fixtureCode } from "../../../../packages/workflow/tests/fixtures/cinema.js";
 
-interface CinemaFixture {
-  transport: typeof fetch;
-  publicKeys: Record<string, string>;
-  clock: { now: number };
-  advance(ms?: number): void;
-  pay(ref?: string): void;
-  refund(ref?: string): void;
-  close(): Promise<void>;
-}
-const { cinemaFixture, fixtureCode } = await vi.importActual<{
-  cinemaFixture(): Promise<CinemaFixture>;
-  fixtureCode(f: CinemaFixture): string;
-}>("../../../../workers/mediary-sync/src/cinema-fixture.ts");
-const { address } = await vi.importActual<{ address: string }>(
-  "../../../../workers/mediary-sync/src/billing-fixture.ts",
-);
+vi.mock("server-only", () => ({}));
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {

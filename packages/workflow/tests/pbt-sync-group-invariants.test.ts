@@ -547,7 +547,7 @@ describe("sync group wire contract", () => {
     await expect(client.headBlob("short")).rejects.toThrow(TypeError);
   });
 
-  it("occupies a real viewer seat only with a grant and denies a sixth", async () => {
+  it("occupies a viewer seat only with a grant and denies a sixth", async () => {
     const fixture = await workerCinema();
     try {
       for (let i = 0; i < 4; ++i) {

@@ -132,8 +132,9 @@ async function createClusterHarness() {
   }
 
   async function markStandby(slot: string) {
-    const changed = test.f.sql.prepare("UPDATE device_slots SET standby=1,session_hash=NULL,session_until=NULL,session_role=NULL WHERE slot=?").run(slot);
-    expect(changed.changes).toBe(1);
+    const seat = test.f.devices.get(slot);
+    if (!seat) throw new Error("Missing standby seat");
+    seat.role = "standby";
     expect((await devices.standby.s.action({ op: "sync" })).role).toBe("standby");
   }
   async function handoff(from: DeviceTag, to: DeviceTag) {
@@ -277,7 +278,7 @@ afterEach(() => {
   vi.resetModules();
 });
 
-// Each case starts independent SQLite replicas and the Worker. Leave time
+// Each case starts independent SQLite replicas and a v2 test transport. Leave time
 // for their cold imports without relaxing the per-receipt or query deadline.
 describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { timeout: 15_000 }, () => {
   it("routes both viewer and unpromoted standby episode & latest-episode lookups to the online official host without leaking extra fields, running local search, or creating orders", async () => {

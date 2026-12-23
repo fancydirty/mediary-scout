@@ -152,7 +152,7 @@ it("I4: invalid_grant and peer disappearance go only to local health; newer peer
   }), { seed, numRuns: 100 });
 });
 
-it("I5: a real mailbox converges across replicas after local rotations racing a peer replay", async () => {
+it("I5: the in-memory mailbox converges across replicas after local rotations racing a peer replay", async () => {
   await fc.assert(fc.asyncProperty(epoch, token, fc.boolean(), async (credentialEpoch, newToken, pullPeerFirst) => {
     const worker = await workerCinema();
     try {

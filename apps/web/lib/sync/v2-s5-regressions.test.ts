@@ -35,24 +35,9 @@ import { CONFIG_KEY } from "./projection";
 import { managedSession } from "./v2-access";
 import type { OrderRuntime } from "./acquisition-router";
 
-vi.mock("server-only", () => ({}));
+import { address, cinemaFixture, fixtureCode, type CinemaFixture } from "../../../../packages/workflow/tests/fixtures/cinema.js";
 
-interface CinemaFixture {
-  transport: typeof fetch;
-  publicKeys: Record<string, string>;
-  clock: { now: number };
-  advance(ms?: number): void;
-  pay(ref?: string): void;
-  count(table: string): number;
-  close(): Promise<void>;
-}
-const { cinemaFixture, fixtureCode } = await vi.importActual<{
-  cinemaFixture(): Promise<CinemaFixture>;
-  fixtureCode(f: CinemaFixture): string;
-}>("../../../../workers/mediary-sync/src/cinema-fixture.ts");
-const { address } = await vi.importActual<{ address: string }>(
-  "../../../../workers/mediary-sync/src/billing-fixture.ts",
-);
+vi.mock("server-only", () => ({}));
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -95,7 +80,7 @@ async function startHost(service: ManagedCinema, f: CinemaFixture, driveModes: R
 }
 
 describe("Stage S5 regressions", () => {
-  it("C-H1: Worker allows tombstone on viewer cueQueryKey while keeping expired live write 403", async () => {
+  it("C-H1: v2 accepts a tombstone on viewer cueQueryKey while keeping expired live write 403", async () => {
     const { f, service } = await makeHost();
     await startHost(service, f);
     const viewer = await makeHost({ f });
@@ -272,7 +257,7 @@ describe("Stage S5 regressions", () => {
     });
     expect(await local.getPlaybackProgress!(movie)).toBeNull();
     expect(await service.summary()).toMatchObject({ deletionPending: false, enabled: true });
-    expect(f.count("sync_accounts")).toBe(1);
+    expect(f.accounts.size).toBe(1);
   });
 
   it("B-H2: host leave() preserves remoteReleasePending even when logout succeeds online", async () => {
@@ -340,7 +325,7 @@ describe("Stage S5 regressions", () => {
     f.pay();
     await expect(service.action({ op: "start", driveModes: {} })).rejects.toMatchObject({ code: "missing_subtitle" });
     expect(startCalls).toBe(0);
-    expect(f.count("v2_members")).toBe(0);
+    expect(f.devices.size).toBe(0);
   });
 
   it("B-H3: re-entering start while preparing finishes import and mounts host without already_exists", async () => {

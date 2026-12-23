@@ -80,7 +80,7 @@ function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: st
   return repo.setAccountSetting(accountId, `cue:ws:mem:${name}`, content);
 }
 
-describe("two SQLite replicas through the real Worker", () => {
+describe("two SQLite replicas through the in-memory v2 mailbox", () => {
   it("keeps a PanSou login local even at a public HTTPS origin", async () => {
     const { a, b, cycleA, cycleB } = await setupSync();
     const { addOrUpdateConnector, readConnectorBindings, resetConnectorProbeRateLimitForTests } = await import("../connector-registry");
@@ -509,7 +509,7 @@ describe("two SQLite replicas through the real Worker", () => {
 
   const syncPgUrl = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL ||
     (process.env.MEDIA_TRACK_CI_REQUIRE_POSTGRES === "1" ? process.env.MEDIA_TRACK_POSTGRES_URL : undefined);
-  it.runIf(!!syncPgUrl)("converges between SQLite and PostgreSQL on the same Worker", async () => {
+  it.runIf(!!syncPgUrl)("converges between SQLite and PostgreSQL on the same in-memory v2 mailbox", async () => {
     const { a, rootB, cycleA, run } = await setupSync();
     const connectionString = syncPgUrl!;
     const schema = `sync_${randomUUID().replace(/-/g, "")}`;

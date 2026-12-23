@@ -250,7 +250,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     if (scenario === "evicted") {
       expect(await isMediarySyncQuarantined(b.accountId, b.repo)).toBe(true);
       expect(result.access).toEqual({ view: "locked", cause: "removed" });
-      expect(fixture.count("v2_members")).toBe(1);
+      expect(fixture.devices.size).toBe(1);
     }
     if (scenario === "owner-left") expect(result.access).toEqual({ view: "locked", cause: "needs-host" });
   });
@@ -278,7 +278,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     for (const d of viewers) await d.s.action({ op: "redeem", ticket: (await a.s.action({ op: "quick" })).quick!.ticket });
     const newcomer = replica("新设备");
     await expect(newcomer.join()).rejects.toMatchObject({ code: "device_limit_reached" });
-    expect(fixture.count("v2_members")).toBe(5);
+    expect(fixture.devices.size).toBe(5);
     const former = await viewers[0]!.slot();
     await a.s.action({ op: "remove", slot: former });
     expect((await viewers[0]!.s.action({ op: "check" })).access).toEqual({ view: "locked", cause: "removed" });
@@ -299,7 +299,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     if (op === "patrol") expect(await a.s.gate()).toBe(false);
     if (op === "quick") await expect(a.s.action({ op: "quick" })).rejects.toThrow();
     expect((await b.s.action({ op: "check" })).access).toEqual({ view: "locked", cause: "expired" });
-    fixture.pay("renew");
+    fixture.pay();
     expect((await b.s.action({ op: "check" })).role).toBe("viewer");
     expect(await b.slot()).toBe(previous);
   });

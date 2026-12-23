@@ -21,7 +21,7 @@ it("binds each new QR to an active host and a single 120s window, revocable befo
     if (revoke) await host.s.action({ op: "revoke-quick" });
     else test.f.advance(120000);
     await expect(phone.client.redeem(ticket)).rejects.toMatchObject({ code: "ticket_expired" });
-    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.devices.size).toBe(1);
     expect(test.f.routes.join(" ")).not.toContain(ticket);
   }), { numRuns: 16, seed: 520510 });
 });
@@ -58,7 +58,7 @@ it("refuses to issue a QR at capacity even if the local roster is stale", async 
   }
   expect(guests.at(-1)?.devices).toHaveLength(5);
   await expect(host.s.action({ op: "quick" })).rejects.toMatchObject({ code: "device_limit_reached" });
-  expect(test.f.count("quick_logins")).toBe(0);
+  expect(test.f.hasTicket).toBe(false);
   await host.s.action({ op: "remove", slot: guests[1]!.devices!.find(d => d.self)!.slot });
   expect((await host.s.action({ op: "quick" })).quick).toBeDefined();
 });

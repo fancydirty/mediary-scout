@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import { cinemaFixture } from "./cinema.js";
 import {
   createInstallationProof, installationNonce, MediarySyncV2Client, type CinemaDataClient, type DeviceGrant, type CinemaKeys,
 } from "../../src/sync/index.js";
@@ -37,19 +38,7 @@ export function testWire(keys: Pick<CinemaKeys, "vaultId">, data: typeof fetch, 
     deleteBlob: async id => (await wire).deleteBlob(id) };
 }
 
-// Load through Vitest to avoid dragging the Worker's platform types into
-// either the root TypeScript build or Next's client module graph.
-interface Fixture {
-  transport: typeof fetch; publicKeys: Record<string, string>; bucket: { objects: Map<string, ArrayBuffer> };
-  cinema(): Promise<{ session: DeviceGrant; client: MediarySyncV2Client; installation: Awaited<ReturnType<typeof createInstallationProof>> }>;
-  app(kind: "mobile"): Promise<{ client: MediarySyncV2Client }>;
-  advance(ms: number): void;
-  close(): Promise<void>;
-}
-
 export async function workerCinema() {
-  const { cinemaFixture } = await vi.importActual<{ cinemaFixture(): Promise<Fixture> }>(
-    "../../../../workers/mediary-sync/src/cinema-fixture.ts");
   const worker = await cinemaFixture();
   const host = await worker.cinema();
   const transport = vi.fn(worker.transport);
@@ -60,5 +49,5 @@ export async function workerCinema() {
     const grant = await viewer.client.redeem((await host.client.quickLogin(host.session)).ticket);
     return viewer.client.data(grant);
   }
-  return { keys: host.session.keys, client, phone, transport, advance: worker.advance, blobs: worker.bucket.objects, close: worker.close };
+  return { keys: host.session.keys, client, phone, transport, advance: worker.advance, blobs: worker.blobs, close: worker.close };
 }

@@ -11,18 +11,21 @@ it.each(["desktop", "nas"] as const)("only includes the one-time handoff in the 
   test = await managedFixture();
   const app = test.device(surface);
   await app.login();
+  const tickets = new Set<string>();
   for (const plan of ["month", "year"] as const) {
     const reply = await app.s.action({ op: "checkout", plan });
     const url = new URL(reply.checkout!);
     expect(url.origin + url.pathname + url.search).toBe("https://sync-test.mediaryscout.app/checkout?plan=" + plan);
     expect(url.hash).toMatch(/^#t=[\w-]{43}$/);
+    tickets.add(url.hash.slice(3));
     expect(JSON.stringify(test.f.routes)).not.toContain(url.hash.slice(3));
     expect(deviceSummary(reply)).not.toHaveProperty("checkout");
     expect(await app.s.accountView()).not.toHaveProperty("checkout");
   }
-  expect(test.f.count("checkout_handoffs")).toBe(2);
-  expect(test.f.count("device_slots")).toBe(0);
-  expect(test.f.count("pass_orders")).toBe(0);
+  expect(tickets.size).toBe(2);
+  expect(test.f.routes.filter(r => r === "POST /v2/checkout/handoff")).toHaveLength(2);
+  expect(test.f.devices.size).toBe(0);
+  expect(test.f.routes.some(r => r.startsWith("POST /v2/orders"))).toBe(false);
   expect(managedAction.safeParse({ op: "checkout", plan: "year#t=untrusted" }).success).toBe(false);
 });
 

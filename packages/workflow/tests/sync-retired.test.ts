@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { expect, it } from "vitest";
 import * as sync from "../src/sync/index.js";
 
@@ -20,12 +20,16 @@ it("retires browser invitations without removing current Sync device onboarding"
   expect(existsSync("apps/web/app/login/pairing.ts")).toBe(false);
   expect(existsSync("apps/web/app/api/sync/v2/route.ts")).toBe(true);
 });
-it("keeps no fallback in the runtime or Worker", () => {
+it("keeps the private Sync service out of the public workers tree", () => {
+  // Include symlinks, even dangling ones.
+  expect(readdirSync("workers")).not.toContain("mediary-sync");
+});
+it("keeps no fallback in the client runtime", () => {
   for (const path of ["apps/web/components/settings/phone-pairing.tsx", "apps/web/lib/sync/cinema-link.ts", "apps/web/app/api/sync/mutation.ts"]) {
     expect(existsSync(path)).toBe(false);
   }
   for (const path of ["apps/web/lib/sync/index.ts", "apps/web/lib/sync-types.ts", "packages/workflow/src/sync/client.ts",
-    "packages/workflow/src/sync/key.ts", "workers/mediary-sync/src/handler.ts", "workers/mediary-sync/src/d1-store.ts"]) {
+    "packages/workflow/src/sync/key.ts"]) {
     expect(readFileSync(path, "utf8"), path).not.toMatch(/collectLink|offerLink|offerCinemaLink|\/v1\/links|MS1-|keyOrUri|maskedKey|serverUrl|defaultServerUrl|isCustomServerUrl|auth-token/);
   }
 });
