@@ -13,7 +13,7 @@ import {
   SYNC_LOCAL_CONFIG_KEY,
 } from "@media-track/workflow";
 import { remoteBrowsers, revokeRemoteBrowsers } from "./remote-identity";
-import { TAILNET_DEVICE_PREFIX } from "./request-boundary";
+import type { RemoteIngressOptions } from "./remote-ingress";
 import { TailnetAccess, decodeTailnetState, supportsTailnet } from "./tailnet-access";
 
 const lan = "http://192.168.0.55:3300";
@@ -63,13 +63,14 @@ async function fixture() {
     });
   await repo.setAccountPassword(owner, "hash");
   const helpers: Helper[] = [];
+  const gates: RemoteIngressOptions[] = [];
   const closes = vi.fn(async () => {});
   const service = new TailnetAccess({
     directory,
     repo,
     port: 3000,
     binary: "no-secret",
-    ingress: async () => ({ port: 3421, close: closes }),
+    ingress: async opts => { gates.push(opts); return { port: 3421, close: closes }; },
     start: () => {
       const h = new Helper();
       helpers.push(h);
@@ -86,7 +87,7 @@ async function fixture() {
     expect(cfg.secret).toMatch(/^[a-zA-Z0-9_-]{43}$/);
     return h;
   };
-  return { repo, helpers, closes, service, launch, directory };
+  return { repo, helpers, closes, service, launch, directory, gates };
 }
 
 it("starts only with an explicit Docker capability and never during a build, demo or on desktop", () => {
@@ -126,8 +127,6 @@ it("does not store auth links or accept stale updates after local cancellation o
       h.state({ phase: "online", address: ip });
       await tick();
       expect(service.status()).not.toHaveProperty("authUrl");
-      const pair = await service.issuePairing();
-      expect(pair.url.startsWith(ip + "/login#pair=")).toBe(true);
       if (change === "password") await repo.setAccountPassword(owner, "");
       if (change === "handoff" || change === "eviction")
         await repo.setAccountSetting(
@@ -141,7 +140,11 @@ it("does not store auth links or accept stale updates after local cancellation o
         );
       if (change === "cancel") await service.disable();
       else await service.reconcile();
-      expect(service.pairingStatus()).toBeNull();
+      if (change === "password") {
+        expect(service.status().enabled).toBe(true);
+        expect(h.killed).toBe(false);
+        return;
+      }
       expect(h.killed).toBe(true);
       expect(service.status()).toMatchObject({ phase: "off", enabled: false });
       expect(JSON.parse(await readFile(onDisk, "utf8")).enabled).toBe(false);
@@ -155,7 +158,7 @@ it("does not store auth links or accept stale updates after local cancellation o
 });
 
 it("HTTPS needs explicit permission and a helper-approved certificate name", async () => {
-  const { service, helpers, launch } = await fixture();
+  const { service, helpers, launch, gates } = await fixture();
   const first = await launch();
   first.state({ phase: "online", address: ip, canHttps: false });
   await tick();
@@ -165,34 +168,38 @@ it("HTTPS needs explicit permission and a helper-approved certificate name", asy
   await tick();
   const second = await launch(true);
   expect(first.killed).toBe(true);
-  second.state({ phase: "online", address: tls, canHttps: true });
+  const accepts = gates.at(-1)!.tailnet!.accepts;
+  second.state({ phase: "needs-https", ipAddress: ip, canHttps: true });
+  await tick();
+  expect(accepts(ip)).toBe(true);
+  expect(accepts(tls)).toBe(false);
+  second.state({ phase: "online", address: tls, ipAddress: ip, canHttps: true });
   await tick();
   expect(service.status().address).toBe(tls);
   await service.enable(lan, true);
   expect(helpers).toHaveLength(2);
-  expect((await service.issuePairing()).url.startsWith(tls + "/login#pair=")).toBe(true);
-  expect(await service.whileDisabled(async () => true)).toBe(false);
+  expect(accepts(ip) && accepts(tls)).toBe(true);
+  second.state({ phase: "reconnecting", ipAddress: ip });
+  await tick();
+  expect(accepts(tls)).toBe(false);
+  expect(accepts(ip)).toBe(true);
   await service.disable();
-  expect(await service.whileDisabled(async () => true)).toBe(true);
+  expect(accepts(ip)).toBe(false);
 });
 
-it("each switch revokes only its own signed browsers", async () => {
+it("never requires a password and leaves public sessions alone", async () => {
   const { service, repo, launch } = await fixture();
+  await repo.setAccountPassword(owner, "");
   await launch();
-  const entry = { accountId: owner, createdAt: "2026-01-01", expiresAt: "2100-01-01" };
-  await repo.createSession({ ...entry, id: "original", remoteDevice: "Safari" });
-  await repo.createSession({ ...entry, id: "private", remoteDevice: TAILNET_DEVICE_PREFIX + "Safari" });
-  expect((await remoteBrowsers(repo, true)).map((d) => d.label)).toEqual(["Safari"]);
-  const p = await remoteBrowsers(repo);
-  expect(p).toHaveLength(1);
-  await revokeRemoteBrowsers(repo, p[0]!.key, true);
-  expect(await repo.getSession("original")).toBeTruthy();
-  await revokeRemoteBrowsers(repo);
-  expect(await repo.getSession("private")).toBeTruthy();
-  await repo.createSession({ ...entry, id: "reconnected", remoteDevice: "Firefox" });
+  expect((await repo.getAccountById(owner))?.passwordHash).toBe("");
+  const entry = { accountId: owner, createdAt: "2026-01-01", expiresAt: "2100-01-01", remoteDevice: "Safari" };
+  await repo.createSession({ ...entry, id: "first", remoteEntry:"opentunnel", remoteOrigin:"https://a.example" });
+  await repo.createSession({ ...entry, id: "second", remoteEntry:"proxy", remoteOrigin:"https://b.example" });
   await service.disable();
-  expect(await repo.getSession("private")).toBeFalsy();
-  expect(await repo.getSession("reconnected")).toBeTruthy();
+  expect(await remoteBrowsers(repo)).toHaveLength(2);
+  await revokeRemoteBrowsers(repo,{entry:"opentunnel"});
+  expect(await repo.getSession("first")).toBeNull();
+  expect(await repo.getSession("second")).toBeTruthy();
 });
 
 it("rejects unrelated control URLs, private service names and downgrades", () => {
@@ -219,18 +226,16 @@ it("reconnecting or restarting the helper without disabling never signs out a br
   const h = await launch();
   h.state({ phase: "online", address: ip });
   await tick();
-  const code = await service.issuePairing();
   await repo.createSession({
     accountId: owner,
     id: "retained",
-    remoteDevice: TAILNET_DEVICE_PREFIX + "Safari",
+    remoteDevice: "Safari", remoteEntry: "proxy", remoteOrigin: "https://a.example",
     createdAt: "2026-01-01",
     expiresAt: "2100-01-01",
   });
   h.state({ phase: "reconnecting", address: ip });
   await tick();
   expect(service.status().address).toBe(ip);
-  expect(service.pairingStatus()?.key).toBe(code.key);
   h.kill();
   await tick();
   expect(service.status().phase).toBe("error");

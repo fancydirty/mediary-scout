@@ -1,1 +1,4 @@
-<svg width="32" height="32" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"><circle cx="16" cy="16" r="16" fill="#1ED760"/><g transform="translate(4,4)" fill="none" stroke="#0B3B1E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m14.31 8 5.74 9.94"/><path d="M9.69 8h11.48"/><path d="m7.38 12 5.74-9.94"/><path d="M9.69 16 3.95 6.06"/><path d="M14.31 16H2.83"/><path d="m16.62 12-5.74 9.94"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+<title>巡影 Mediary</title>
+<path fill="#35D477" d="M5 88V27C5 12 16.88 7.22 29 14.21L46 24.03V49.13L28 38.74V61.5C28 74.72 20.15 79.25 5 88Z M95 88V27C95 12 83.12 7.22 71 14.21L54 24.03V49.13L72 38.74V61.5C72 74.72 79.85 79.25 95 88Z M38 55.1Q38 51.3 41.29 53.2L62.95 65.7Q66.24 67.6 62.95 69.5L41.29 82Q38 83.9 38 80.1Z"/>
+</svg>

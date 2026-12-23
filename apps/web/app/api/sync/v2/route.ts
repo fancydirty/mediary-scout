@@ -1,6 +1,5 @@
 import { connection, type NextRequest } from "next/server";
 import { SYNC_ERROR_CODES, SyncHttpError } from "@media-track/workflow/sync";
-import { tailnetPath } from "../../../../lib/tailnet-media";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
@@ -13,7 +12,7 @@ const denied = (code: string, status: number) => Response.json({ ok: false, code
 
 async function handle(request?: NextRequest) {
   await connection();
-  if (isDemoMode() || request && tailnetPath(request.headers) || ["mobile", "portal"].includes(process.env.MEDIA_TRACK_PLATFORM_KIND ?? "")) return denied("unavailable", 403);
+  if (isDemoMode() || ["mobile", "portal"].includes(process.env.MEDIA_TRACK_PLATFORM_KIND ?? "")) return denied("unavailable", 403);
   if (request && request.method !== "GET" && !isSameOriginMutation(request)) return denied("cross_origin", 403);
   try {
     if (!await resolveCurrentIsOwner()) return denied("unauthorized", 401);

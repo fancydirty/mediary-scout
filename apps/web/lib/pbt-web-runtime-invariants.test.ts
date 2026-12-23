@@ -21,6 +21,7 @@ import {
 import { loadCueWorkspace, manageCueFile } from "./cue/cue-workspace";
 import * as runtime from "./workflow-runtime";
 
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("./workflow-runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("./workflow-runtime")>(),
   hasLoginPassword: vi.fn(),
@@ -417,20 +418,20 @@ it("allows only same-origin, non-demo password mutations with the required local
       return { ok: true };
     });
     const unset = vi.mocked(runtime.clearSingleUserPassword).mockReset().mockImplementation(async () => { stored = null; });
-    const response = await POST(new NextRequest("http://instance.example/api/auth/password", {
+    const response = await POST(new NextRequest("http://192.168.1.2/api/auth/password", {
       method: "POST",
       headers: {
-        host: "instance.example", origin: sameOrigin ? "http://instance.example" : "http://other.example",
+        host: "192.168.1.2", origin: sameOrigin ? "http://192.168.1.2" : "http://other.example",
         "content-type": "application/json", ...(cloudflareHeader ? { [cloudflareHeader]: "present" } : {}),
       },
       body: JSON.stringify(clear ? { clear: true } : { password: "new-password" }),
     }));
     const forbidden = !sameOrigin || demoMode || (hasPassword === false && cloudflareHeader !== null);
-    const allowed = !forbidden && (hasPassword === false || isAuthenticated);
+    const allowed = !forbidden && hasPassword !== "unknown" && isAuthenticated;
     expect(set).toHaveBeenCalledTimes(Number(allowed && !clear));
     expect(unset).toHaveBeenCalledTimes(Number(allowed && clear));
     expect(stored).toBe(allowed ? (clear ? null : "new-password") : initial);
-    expect(response.status).toBe(allowed ? 200 : forbidden ? 403 : 401);
+    expect(response.status).toBe(allowed ? 200 : forbidden ? 403 : hasPassword === "unknown" ? 503 : 401);
   }), options);
 });
 

@@ -1,7 +1,5 @@
 "use server";
 
-import { assertHostSettingsAccess } from "../lib/tailnet-settings";
-
 import { isDemoMode } from "../lib/demo-mode";
 import { isAutoUpdateTime } from "../lib/auto-update-schedule";
 import { invalidateReleaseFeedCache } from "../lib/release-feed-server";
@@ -25,7 +23,6 @@ export async function startUpdateAction(
   message: string;
   reason?: "no_updater" | "busy" | "needs_recovery" | "serving_unknown" | "bad_tag" | "unreachable" | "denied" | "stale";
 }> {
-  await assertHostSettingsAccess();
   if (isDemoMode() || !(await resolveCurrentIsOwner()))
     return { ok: false, message: "没有权限。", reason: "denied" };
   // Only the release the view itself offers — never an arbitrary string from the client,
@@ -47,7 +44,6 @@ export async function startUpdateAction(
 
 /** The 「每天自动更新」 switch and its hour, whole hours in Beijing time. */
 export async function saveAutoUpdateAction(enabled: boolean, time: string): Promise<{ ok: boolean; message: string }> {
-  await assertHostSettingsAccess();
   if (isDemoMode() || !(await resolveCurrentIsOwner())) return { ok: false, message: "没有权限。" };
   if (!isAutoUpdateTime(time)) return { ok: false, message: "时间只能选整点。" };
   const { getWorkflowRepository, AUTO_UPDATE_ENABLED_SETTING_KEY, AUTO_UPDATE_TIME_SETTING_KEY } = await import(
@@ -72,7 +68,6 @@ let lastManualCheck = 0;
  *  At most once a minute: a refill costs up to 11 GitHub calls, and anonymous calls
  *  are limited to 60 an hour per IP. */
 export async function checkForUpdatesAction(): Promise<void> {
-  await assertHostSettingsAccess();
   if (isDemoMode() || !(await resolveCurrentIsOwner())) return;
   if (Date.now() - lastManualCheck < 60_000) return;
   lastManualCheck = Date.now();

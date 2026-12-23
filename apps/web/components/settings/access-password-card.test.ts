@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { AccessPasswordCard, submitAccessPasswordRequest } from "./access-password-card";
-import { shouldShowSignOut } from "../account-identity-loader";
+vi.mock("../../lib/use-router", () => ({ useRouter: () => ({refresh:vi.fn()}) }));
 
 const sectionState = vi.hoisted(() => ({
   headers: new Headers(),
@@ -27,6 +27,8 @@ vi.mock("../../lib/settings-attention-server", () => ({
 }));
 
 vi.mock("../../lib/workflow-runtime", () => ({
+  currentBrowser: vi.fn(async () => null),
+  getWorkflowRepository: () => ({ listRemoteSessions: async () => [] }),
   hasLoginPassword: vi.fn(async () => sectionState.passwordSet),
 }));
 
@@ -35,24 +37,24 @@ describe("AccessPasswordCard", () => {
     const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: false }));
     expect(html).toContain('id="access-password"');
     expect(html).toContain('data-testid="access-password-card"');
-    expect(html).toContain("当前未设置访问密码");
-    expect(html).toContain("设置访问密码");
-    expect(html).not.toContain("清除密码");
+    expect(html).toContain("尚未设置");
+    expect(html).toContain("设置密码");
+    expect(html).not.toContain("清除访问密码");
     expect(html).not.toContain("局域网与外网均可直接访问");
   });
 
   it("renders update and clear actions when password is already set", () => {
     const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true }));
-    expect(html).toContain("已启用外网访问密码");
-    expect(html).toContain("修改密码");
-    expect(html).toContain("清除密码");
+    expect(html).toContain("已设置 · 公网与反代共用");
+    expect(html).toContain("重设密码");
+    expect(html).toContain("清除访问密码");
   });
 
   it("requires shutting down remote access before clearing the password", () => {
     const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true, remoteEnabled: true }));
-    expect(html).toContain("修改密码");
-    expect(html).toContain("关闭远程访问");
-    expect(html).not.toContain(">清除密码</button>");
+    expect(html).toContain("重设密码");
+    expect(html).toContain("关闭 OpenTunnel");
+    expect(html).not.toContain(">清除访问密码</button>");
   });
 
   it("submits password set, clear, and maps 401/403/415/network errors accurately", async () => {
@@ -80,7 +82,7 @@ describe("AccessPasswordCard", () => {
     });
     expect(okClear).toMatchObject({ ok: true, passwordSet: false });
     if (okClear.ok) {
-      expect(okClear.notice).toContain("外网访问需先回局域网重新设置密码");
+      expect(okClear.notice).toContain("公网访问已锁定");
     }
 
     const err401 = await submitAccessPasswordRequest({
@@ -95,7 +97,7 @@ describe("AccessPasswordCard", () => {
     });
     expect(err403).toEqual({
       ok: false,
-      error: "此操作仅允许同源请求，并且首次设置只能在局域网完成。",
+      error: "请从本机、局域网或 Tailscale 私网首次设置密码。",
     });
 
     const err415 = await submitAccessPasswordRequest({
@@ -129,13 +131,13 @@ describe("AccessPasswordSection fail-closed auth guard", () => {
     sectionState.passwordSet = false;
   });
 
-  it("keeps the legacy owner form but hides password management over OpenTunnel", async () => {
+  it("allows password management for an authenticated owner through both public entrances", async () => {
     sectionState.passwordSet = true;
     const { AccessPasswordSection } = await import("./access-password-section");
     sectionState.headers = new Headers({ "cf-ray": "legacy" });
     expect(await AccessPasswordSection()).not.toBeNull();
     sectionState.headers = new Headers({ "x-mediary-remote": "opentunnel" });
-    expect(await AccessPasswordSection()).toBeNull();
+    expect(await AccessPasswordSection()).not.toBeNull();
   });
 
   it("returns null in demo mode", async () => {
@@ -157,15 +159,15 @@ describe("AccessPasswordSection fail-closed auth guard", () => {
     const el = await AccessPasswordSection();
     expect(el).not.toBeNull();
     const html = renderToStaticMarkup(el as React.ReactElement);
-    expect(html).toContain("已启用外网访问密码");
+    expect(html).toContain("已设置 · 公网与反代共用");
   });
 });
 
-describe("shouldShowSignOut", () => {
-  it("shows sign-out only when password is enabled AND a valid session exists", () => {
-    expect(shouldShowSignOut({ passwordSet: false, hasSession: false })).toBe(false);
-    expect(shouldShowSignOut({ passwordSet: false, hasSession: true })).toBe(false);
-    expect(shouldShowSignOut({ passwordSet: true, hasSession: false })).toBe(false);
-    expect(shouldShowSignOut({ passwordSet: true, hasSession: true })).toBe(true);
-  });
+
+it("offers the browser lock only in a password session, before password and other devices", () => {
+  const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true,
+    current: { entry: "proxy", remember: false }, devices: [{ key: "ref", label:"Chrome", entry:"opentunnel",
+      origin:"https://a.example", createdAt:"2026-10-02", expiresAt:"2026-10-03" }] }));
+  expect(html).toMatch(/锁定此浏览器.*只锁住当前浏览器，不影响云端同步和播放器。.*实例访问密码.*其他已解锁的浏览器.*Chrome.*OpenTunnel/);
+  expect(renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet:true }))).not.toContain("锁定此浏览器");
 });

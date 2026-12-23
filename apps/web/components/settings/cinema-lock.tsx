@@ -33,7 +33,7 @@ export function CinemaLock() {
   const [title, text] = lockCopy(cause, mobile);
   const Mark = cause === "expired" ? CirclePause : CloudOff;
   return details ? <MobileAccount back={() => show(false)} /> : <main className={"m2-cinema-lock" + (mobile ? " is-mobile" : "")}>
-    <header><MediaryWordmark />
+    <header><MediaryWordmark compact />
       {!gone && <button disabled={!!busy} onClick={() => {
         if (mobile) { show(true); void run({ op: "read" }); }
         else open("account");
@@ -76,7 +76,7 @@ export function MobileAccount({ back }: { back: () => void }) {
   else if (s.access.view === "locked") syncStatusText = lockCopy(s.access.cause, true)[0] ?? "同步已暂停";
   const accountFailed = !account && !busy && Boolean(error);
   return <main className="m2-mobile-account">
-    <header><button onClick={back}><ChevronLeft size={18} />设置</button><MediaryWordmark /></header>
+    <header><button onClick={back}><ChevronLeft size={18} />设置</button><MediaryWordmark compact /></header>
     <h1>账号与同步</h1>
     {accountFailed ? (
       <div className="m2-pref-row">

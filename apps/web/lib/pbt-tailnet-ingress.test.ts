@@ -1,115 +1,150 @@
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import fc from "fast-check";
-import { buildThrottleKey } from "./login-throttle";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { openRemoteIngress, type RemoteIngressHandle } from "./remote-ingress";
-import { authorizeRemoteRequest, localControlOrigin } from "./remote-identity";
-import { isRemoteRequest, sessionCookieName } from "./request-boundary";
+import { localControlOrigin } from "./remote-identity";
+import { isRemoteRequest } from "./request-boundary";
 import { allowsTailnetMedia, tailnetPath } from "./tailnet-media";
 
 const handles: RemoteIngressHandle[] = [];
 const servers: http.Server[] = [];
-const secret = "n".repeat(43);
-const ip = "100.88.1.2";
+const secret = randomBytes(32).toString("base64url");
+const ip = "http://100.88.1.2";
+const dns = "https://mediary.home.ts.net";
+const target = "/%73ettings?q=%2f%2B&v=1&v=2";
 afterEach(async () => {
-  await Promise.all(handles.splice(0).map((h) => h.close()));
+  await Promise.all(handles.splice(0).map(h => h.close()));
   for (const server of servers.splice(0)) server.close();
 });
 
-async function start(tailnet: boolean) {
-  const host = tailnet ? ip : "test.example.org";
-  const calls: Headers[] = [];
-  const server = http.createServer((req, res) => {
-    calls.push(new Headers(req.headers as Record<string, string>));
-    if (req.url === "/move")
-      res.setHeader("location", "http://127.0.0.1:" + (server.address() as { port: number }).port + "/home");
+function sign(origin = ip, path = "direct", method = "GET", body = Buffer.alloc(0), time = Date.now(), url = target) {
+  const timestamp = String(time), nonce = randomBytes(16).toString("hex"), peer = "100.90.1.42";
+  const hash = ["GET","HEAD","OPTIONS"].includes(method) ? "-" : createHash("sha256").update(body).digest("hex");
+  const signature = createHmac("sha256", secret).update(
+    ["mediary-tailnet-v1", origin, method, url, peer, path, timestamp, nonce, hash].join("\n")).digest("hex");
+  return { "x-mediary-origin": origin, "x-mediary-path": path, "x-mediary-peer": peer,
+    "x-mediary-timestamp": timestamp, "x-mediary-nonce": nonce, "x-mediary-body-sha256": hash, "x-mediary-signature": signature };
+}
+
+async function start() {
+  const calls: { headers: Headers; url: string; body: Buffer }[] = [];
+  const origins = new Set([ip]);
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ headers: new Headers(req.headers as Record<string,string>), url: req.url!, body: Buffer.concat(chunks) });
     res.end("ok");
   });
   servers.push(server);
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
   const ingress = await openRemoteIngress({
     port: (server.address() as { port: number }).port,
-    hostname: host,
-    ...(tailnet ? { tailnet: { secret, protocol: "http" as const } } : {}),
-    authorize: (req) => authorizeRemoteRequest(req, async () => true),
+    tailnet: { secret, accepts: origin => origins.has(origin) },
+    authorize: async () => true,
   });
   handles.push(ingress);
-  const send = (headers: Record<string, string>, path = "/emby/Items/Counts") =>
-    new Promise<{ status: number; location?: string | undefined }>((resolve, reject) => {
-      const call = http.get(
-        { host: "127.0.0.1", port: ingress.port, path, headers: { host, ...headers } },
-        (res) => {
-          res.resume();
-          res.once("end", () => resolve({ status: res.statusCode!, location: res.headers.location }));
-        },
-      );
+  const send = (headers: Record<string,string|string[]>, method = "GET", body?: Buffer, url = target, origin = ip) =>
+    new Promise<number>((resolve, reject) => {
+      const call = http.request({ host:"127.0.0.1", port:ingress.port, method, path:url,
+        headers:{ host:new URL(origin).host, origin, ...headers } }, res => {
+        res.resume();
+        res.once("end", () => resolve(res.statusCode!));
+      });
       call.once("error", reject);
+      if (body) call.write(body);
+      call.end();
     });
-  return { send, calls };
+  return { calls, send, origins };
 }
 
-it("private media capability never grants LAN control, even through an existing public gateway", async () => {
-  const tail = await start(true),
-    publicGate = await start(false);
-  await fc.assert(
-    fc.asyncProperty(
-      fc.constantFrom("direct", "peer-relay", "private-derp", "derp", "unknown", "DIRECT", "direct, derp"),
-      async (path) => {
-        const headers = {
-          "x-mediary-link": secret,
-          "x-mediary-path": path,
-          "x-mediary-remote": "tailscale",
-          "x-mediary-proof": "forged",
-        };
-        expect(allowsTailnetMedia(new Headers(headers))).toBe(false);
-        expect((await publicGate.send(headers)).status).toBe(200);
-        const ordinary = publicGate.calls.at(-1)!;
-        expect(tailnetPath(ordinary)).toBeNull();
-        expect(ordinary.has("x-mediary-link")).toBe(false);
-        expect((await tail.send(headers)).status).toBe(200);
-        const reached = tail.calls.at(-1)!;
-        expect(reached.has("x-mediary-link")).toBe(false);
-        expect(reached.get("x-forwarded-proto")).toBe("http");
-        expect(isRemoteRequest(reached)).toBe(true);
-        expect(sessionCookieName(reached)).toBe("mt_tailnet_session");
-        expect(localControlOrigin(reached)).toBeNull();
-        expect(allowsTailnetMedia(reached)).toBe(["direct", "peer-relay", "private-derp"].includes(path));
-      },
-    ),
-    {
-      examples: [["direct"], ["peer-relay"], ["private-derp"], ["derp"], ["unknown"], ["direct, derp"]],
-      numRuns: 18,
-    },
-  );
+it("authenticates the original target and both current listeners, independent of media capability", async () => {
+  const { calls, send, origins } = await start();
+  expect(await send(sign(dns), "GET", undefined, target, dns)).toBe(403);
+  expect(await send(sign())).toBe(200);
+  origins.add(dns);
+  await fc.assert(fc.asyncProperty(fc.constantFrom(ip,dns),
+    fc.constantFrom("direct","peer-relay","private-derp","derp","unknown"), async (origin, path) => {
+      const fields = sign(origin, path);
+      expect(await send(fields, "GET", undefined, target, origin)).toBe(200);
+      const {headers, url} = calls.at(-1)!;
+      expect(url).toBe(target.replace("%73", "s"));
+      for (const key of Object.keys(fields)) expect(headers.has(key)).toBe(false);
+      expect(isRemoteRequest(headers)).toBe(true);
+      expect(localControlOrigin(headers)).toBeNull();
+      expect(tailnetPath(headers)).toBe(path);
+      expect(allowsTailnetMedia(headers)).toBe(["direct","peer-relay","private-derp"].includes(path));
+    }), { examples: [[ip,"derp"],[dns,"unknown"],[ip,"direct"],[dns,"private-derp"],[ip,"peer-relay"]] });
+  origins.delete(dns);
+  expect(await send(sign(dns), "GET", undefined, target, dns)).toBe(403);
+  expect(await send(sign())).toBe(200);
 });
 
-it("only the parent bridge forwards authenticated requests for its own host and scheme", async () => {
-  const { send, calls } = await start(true);
-  const headers = { "x-mediary-link": secret, "x-mediary-path": "direct" };
-  expect((await send({ "x-mediary-link": "bad" })).status).toBe(403);
-  expect((await send({})).status).toBe(403);
-  expect((await send({ ...headers, host: "third.example" })).status).toBe(421);
-  expect((await send({ ...headers, origin: "https://" + ip }, "/api/auth/bootstrap")).status).toBe(403);
-  expect((await send(headers, "/settings")).status).toBe(303);
-  expect((await send({ ...headers, cookie: "__Host-mt_session=from-tunnel" }, "/settings")).status).toBe(303);
-  const signed = { ...headers, cookie: "mt_tailnet_session=private", origin: "http://" + ip };
-  for (const path of ["/api/auth/password", "/api/remote-access", "/api/tailnet", "/api/sync/v2"]) {
-    expect((await send(signed, path)).status).toBe(403);
+it("requires all seven fields exactly once, rejects mismatches and consumes a nonce only after verification", async () => {
+  const {calls, send} = await start();
+  for (const key of Object.keys(sign())) {
+    const fields: Record<string,string> = sign();
+    const value = fields[key]!;
+    delete fields[key];
+    expect(await send(fields)).toBe(403);
+    expect(await send({...fields,[key]:[value,value]})).toBe(403);
+    expect(await send({...fields,[key]:value+"0"})).toBe(403);
   }
+  for (const delta of [-31000,31000]) expect(await send(sign(ip,"direct","GET",undefined,Date.now()+delta))).toBe(403);
+  expect(await send(sign(ip,"DIRECT"))).toBe(403);
+  expect(await send({...sign(),host:"external.example"})).toBe(421);
+  expect(await send({...sign(),origin:dns})).toBe(403);
+  const signed = sign();
+  expect(await send(signed,"GET",undefined,target+"x")).toBe(403);
+  expect(await send(signed,"HEAD")).toBe(403);
   expect(calls).toHaveLength(0);
-  expect(await send(signed, "/move")).toMatchObject({ status: 200, location: "http://" + ip + "/home" });
-  expect(localControlOrigin(new Headers({ host: ip }))).toBeNull();
+  expect((await Promise.all([send(signed),send(signed)])).sort()).toEqual([200,403]);
+  expect(calls).toHaveLength(1);
 });
 
-it("uses only the trusted bridge peer for the private login bucket", async () => {
-  const { send, calls } = await start(true);
-  for (const peer of ["100.88.1.43", "100.88.1.44", "100.88.1.43"]) {
-    await send({ "x-mediary-link": secret, "x-mediary-peer": peer, "x-forwarded-for": "203.0.113.10" });
+it("verifies chunked entities including empty writes before upstream, with a hard 32 MiB cap", async () => {
+  const {calls,send} = await start();
+  for (const method of ["GET","HEAD","OPTIONS"]) {
+    expect(await send({...sign(ip,"direct",method),"content-length":"1"},method,Buffer.from("1"))).toBe(400);
   }
-  const keys = calls.map((h) => buildThrottleKey(h, ""));
-  expect(keys).toHaveLength(3);
-  expect(keys[0]).toBe(keys[2]);
-  expect(keys[0]).not.toEqual(keys[1]);
-  expect(keys[0]).not.toContain("100.88");
-  expect(buildThrottleKey(new Headers({ "x-mediary-peer": "invented" }), "")).toBe("|unknown");
+  expect(await send({...sign(ip,"direct","POST"),"content-length":String(32*1024*1024+1)},"POST")).toBe(413);
+  expect(calls).toHaveLength(0);
+  for (const method of ["POST","PATCH","PUT","DELETE"]) {
+    const body = randomBytes(131073);
+    const signed = sign(ip,"unknown",method,body);
+    const before = calls.length;
+    const headers = {...signed, "transfer-encoding":"chunked"};
+    expect(await send(headers,method,Buffer.from("different"))).toBe(403);
+    expect(calls).toHaveLength(before);
+    expect(await send(headers,method,body)).toBe(200);
+    expect(calls.at(-1)!.body.equals(body)).toBe(true);
+    expect(await send(sign(ip,"derp",method),method)).toBe(200);
+  }
 });
+
+it("retains a nonce through the inclusive end of a future stamp's validity window", async () => {
+  const { send, calls } = await start();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const future = sign(ip, "direct", "GET", undefined, now + 30000);
+    expect(await send(future)).toBe(200);
+    expect(await send(sign(ip, "direct", "GET", undefined, now - 30000))).toBe(200);
+    clock.mockReturnValue(now + 60000);
+    expect(await send(future)).toBe(403);
+    expect(await send(sign(ip, "direct", "GET", undefined, now + 30000))).toBe(200);
+    expect(await send(sign(ip, "direct", "GET", undefined, now + 29999))).toBe(403);
+    expect(calls).toHaveLength(3);
+  } finally { clock.mockRestore(); }
+});
+
+it("bounds streamed uploads even without Content-Length", async () => {
+  const {send, calls} = await start();
+  const bytes = Buffer.alloc(32 * 1024 * 1024 + 1, 65);
+  const payload = bytes.subarray(0,-1);
+  const fields = { ...sign(ip, "direct", "POST", payload), "transfer-encoding":"chunked" };
+  expect(await send(fields, "POST", bytes)).toBe(413);
+  expect(calls).toHaveLength(0);
+  expect(await send(fields, "POST", payload)).toBe(200);
+  expect(calls[0]!.body.equals(payload)).toBe(true);
+}, 15000);

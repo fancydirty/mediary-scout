@@ -1,31 +1,54 @@
+import { normalizeEmbyOrigin } from "./emby-endpoints";
+import { resolveRequestOriginOrNull } from "./request-origin";
+
 /** Trusted ingress adds a restriction. No incoming header can grant LAN access. */
 export const REMOTE_INGRESS_HEADER = "x-mediary-remote";
 export const REMOTE_INGRESS_VALUE = "opentunnel";
 export const TAILNET_INGRESS = "tailscale";
-export const TAILNET_COOKIE = "mt_tailnet_session";
-export const TAILNET_TLS_COOKIE = "__Host-mt_tailnet_session";
-export const TAILNET_DEVICE_PREFIX = "Tailscale · ";
 export const REMOTE_SESSION_COOKIE = "__Host-mt_session";
-
-export function sessionScope(headers: Pick<Headers, "has" | "get">) {
-  return headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS ? "tailscale" as const : headers.has(REMOTE_INGRESS_HEADER);
-}
-
-// Never accept a parent-domain cookie on a shared tunnel domain. Existing
-// self-hosted LAN and Connect logins retain their original cookie name.
-export function sessionCookieName(headers: Pick<Headers, "has" | "get">) {
-  if (headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS) {
-    return headers.get("x-forwarded-proto") === "http" ? TAILNET_COOKIE : TAILNET_TLS_COOKIE;
-  }
-  return headers.has(REMOTE_INGRESS_HEADER) ? REMOTE_SESSION_COOKIE : "mt_session";
-}
+export const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
+export type BrowserScope = { remoteEntry: "opentunnel" | "proxy"; remoteOrigin: string };
+type Fields = Pick<Headers, "has" | "get">;
 
 export function fromCloudflare(headers: Pick<Headers, "has">) {
   return headers.has("cf-ray") || headers.has("cdn-loop") || headers.has("cf-connecting-ip");
 }
 
-export function isRemoteRequest(headers: Pick<Headers, "has">) {
-  return headers.has(REMOTE_INGRESS_HEADER) || fromCloudflare(headers);
+function localHost(host: string) {
+  const origin = normalizeEmbyOrigin("http://" + host, "lan");
+  return !!origin && !/^(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[fd7a:115c:a1e0:|\[::ffff:64[4-7])/i.test(new URL(origin).hostname);
+}
+
+// Next fills x-forwarded-host/proto/for even on a direct connection. A
+// conflicting or unattributable proxy chain never establishes LAN trust.
+export function isRemoteRequest(h: Fields) {
+  if (h.has(REMOTE_INGRESS_HEADER) || fromCloudflare(h) || h.has("forwarded") || h.has("via") || h.has("x-real-ip")) return true;
+  const host = h.get("host");
+  const forwarded = h.get("x-forwarded-host");
+  if (!host || !localHost(host) || (forwarded !== null && forwarded.toLowerCase() !== host.toLowerCase())) return true;
+  const proto = h.get("x-forwarded-proto");
+  if (proto !== null && proto !== "http" && proto !== "https") return true;
+  const peer = h.get("x-forwarded-for")?.trim().replace(/^::ffff:(?=\d+\.)/i, "");
+  return peer !== undefined && (!/^[0-9a-f:.]+$/i.test(peer) || !localHost(peer.includes(":") ? "[" + peer + "]" : peer));
+}
+
+export function publicScope(h: Fields): BrowserScope | null {
+  const entry = h.get(REMOTE_INGRESS_HEADER);
+  if (entry !== "opentunnel" && entry !== "proxy" && !(entry === null && fromCloudflare(h))) return null;
+  const origin = resolveRequestOriginOrNull(h);
+  if (!origin || !origin.startsWith("https://") || new URL(origin).host !== h.get("host")?.toLowerCase()) return null;
+  if (entry === "proxy" && origin !== process.env.MEDIA_TRACK_PROXY_ORIGIN) return null;
+  return { remoteEntry: entry === "opentunnel" ? entry : "proxy", remoteOrigin: origin };
+}
+
+export function sessionCookieName(h: Fields) {
+  return isRemoteRequest(h) ? REMOTE_SESSION_COOKIE : "mt_session";
+}
+
+export function singleCookie(h: Fields) {
+  const prefix = sessionCookieName(h) + "=";
+  const values = h.get("cookie")?.split(";").map(v => v.trim()).filter(v => v.startsWith(prefix));
+  return values?.length === 1 ? values[0]!.slice(prefix.length) : undefined;
 }
 
 // Built-in Virtual Emby server paths: native players authenticate via Emby tokens or

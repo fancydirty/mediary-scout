@@ -462,7 +462,7 @@ describe("remote-ingress property invariants", () => {
         }
 
         if (expectedOk && isMutating && !isEmby) {
-          if (s.secFetchSite === "cross-site" || s.secFetchSite === "same-site" || s.refererKind === "foreign") {
+          if (!isSameOrigin || s.secFetchSite === "cross-site" || s.secFetchSite === "same-site" || s.refererKind === "foreign") {
             expectedOk = false;
           }
         } else if (expectedOk && isMutating && isEmby && s.originKind === "absent") {

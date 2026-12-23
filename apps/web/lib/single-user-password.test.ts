@@ -55,8 +55,8 @@ describe("single-user password gate", () => {
       expect(rt.isRemoteRequest(new Headers({ "cf-ray": "8f3-abc" }))).toBe(true);
       expect(rt.isRemoteRequest(new Headers({ "cdn-loop": "cloudflare" }))).toBe(true);
       expect(rt.isRemoteRequest(new Headers({ "cf-connecting-ip": "1.2.3.4" }))).toBe(true);
-      expect(rt.isRemoteRequest(new Headers({ "user-agent": "curl" }))).toBe(false); // LAN 无 CF 头
-      expect(rt.isRemoteRequest(new Headers())).toBe(false);
+      expect(rt.isRemoteRequest(new Headers({ host: "192.168.0.1", "user-agent": "curl" }))).toBe(false); // LAN 无 CF 头
+      expect(rt.isRemoteRequest(new Headers())).toBe(true);
     },
     CRYPTO_TIMEOUT_MS,
   );

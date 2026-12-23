@@ -1,17 +1,22 @@
-import { createHmac } from "node:crypto";
+import { bridgeVerifier, readBridgeBody, type TailnetBridge } from "./tailnet-bridge";
 import { stampTailnetHeaders } from "./tailnet-media";
 import http, { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { type Socket } from "node:net";
-import { pipeline } from "node:stream";
+import { pipeline, Readable } from "node:stream";
 import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE, resolveVirtualEmbyRoute } from "./request-boundary";
 export { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE };
 
-export interface RemoteIngressOptions {
+export type RemoteIngressOptions = ({
   /** The SDK cannot tell us its hostname until the first certificate has been issued. */
   hostname: string | (() => string | undefined);
+  tailnet?: never;
+  proxy?: { port: number; bind: "127.0.0.1" | "0.0.0.0" };
+} | {
+  hostname?: never;
+  tailnet: TailnetBridge;
+  proxy?: never;
+}) & {
   port: number;
-  /** Only set for a dedicated loopback listener owned by the tsnet child. */
-  tailnet?: { secret: string; protocol: "http" | "https" };
   authorize: (req: IncomingMessage) => Promise<boolean | "login">;
 }
 
@@ -29,7 +34,7 @@ const HOP_HEADERS = new Set([
   "te", "trailer", "transfer-encoding", "upgrade", "expect",
 ]);
 const INTERNAL = new Set([
-  "via", "x-matched-path", "x-now-route-matches", REMOTE_INGRESS_HEADER, "x-mediary-link", "x-mediary-proof", "x-mediary-path", "x-mediary-peer",
+  "via", "x-matched-path", "x-now-route-matches", REMOTE_INGRESS_HEADER,
 ]);
 const INBOUND = new Set([
   ...INTERNAL, "x-mediary-video", "forwarded", "x-real-ip", "x-client-ip", "x-remote-ip", "x-remote-addr", "x-originating-ip",
@@ -174,7 +179,7 @@ function checkOrigin(headers: NonNullable<ReturnType<typeof parseHeaders>>, meth
   if (action && (method !== "POST" || origin !== expected || (site && site !== "same-origin"))) return reject(403);
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
     if ((!emby || !origin) && site && site !== "same-origin" && site !== "none") return reject(403);
-    if (!emby && referer && referer.origin !== expected) return reject(403);
+    if (!emby && (origin !== expected || referer && referer.origin !== expected)) return reject(403);
   }
   return { ok: true as const, origin, foreign };
 }
@@ -207,6 +212,7 @@ export function validateAndSanitizeRequest(input: {
   const forwardHeaders: Record<string, string> = Object.create(null);
   for (const [key, values] of fields) {
     if (hop.has(key) || INBOUND.has(key) || INTERNAL_REQUEST.test(key)) continue;
+    if (key.startsWith("x-mediary-") && key !== "x-mediary-session" && key !== "x-mediary-view") continue;
     if (key === "host" || key === "origin" || key === "content-length") continue;
     if (source.foreign && key === "cookie") continue;
     forwardHeaders[key] = values.join(key === "cookie" ? "; " : ", ");
@@ -255,6 +261,7 @@ export function sanitizeUpstreamResponseHeaders(input: {
   const headers: OutgoingHttpHeaders = Object.create(null);
   for (const [key, values] of parsed.fields) {
     if (parsed.hop.has(key) || OUTBOUND.has(key) || INTERNAL_RESPONSE.test(key)) continue;
+    if (key.startsWith("x-mediary-") && !["x-mediary-video", "x-mediary-session", "x-mediary-view"].includes(key)) continue;
     if (key === "content-length") {
       if (statusCode >= 200 && statusCode !== 204 && statusCode !== 304) headers[key] = String(parsed.length);
     } else if (key === "location" || key === "content-location" || key === "x-action-redirect") {
@@ -275,26 +282,11 @@ function closeAfterReply(socket: Socket) {
   socket.once("close", () => clearTimeout(timer));
 }
 
-/** Only the SDK targets this loopback listener. The upstream is fixed and
- * separate from the LAN port, even for requests that supply proxy headers. */
+/** Only the explicitly configured reverse-proxy listener can bind beyond loopback. */
 export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<RemoteIngressHandle> {
   const { tailnet } = opts;
-  const protocol = tailnet?.protocol ?? "https";
-  if (tailnet && tailnet.secret.length !== 43) throw new RangeError("Invalid bridge configuration");
-  const pin = (host: string) => {
-    if (tailnet && protocol === "http") {
-      const url = new URL("http://" + host);
-      const parts = host.split(".");
-      if (url.hostname !== host || parts.length !== 4 || parts[0] !== "100" ||
-          !/^100\.\d+\.\d+\.\d+$/.test(host) || Number(parts[1])<64 || Number(parts[1])>127) {
-        throw new RangeError("Invalid private address");
-      }
-      return host;
-    }
-    if (tailnet && !host.endsWith(".ts.net")) throw new RangeError("Invalid private name");
-    return normalizeAllowedHostname(host);
-  };
-  let pinned = typeof opts.hostname === "string" ? pin(opts.hostname) : undefined;
+  const verify = tailnet && bridgeVerifier(tailnet);
+  let pinned = typeof opts.hostname === "string" ? normalizeAllowedHostname(opts.hostname) : undefined;
   const { port, authorize } = opts;
   if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof authorize !== "function") {
     throw new RangeError("Invalid remote ingress configuration");
@@ -321,42 +313,54 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
 
   async function handle(req: IncomingMessage, res: ServerResponse, expectContinue: boolean) {
     if (rejected.has(req.socket)) return;
+    const bridge = verify?.(req);
+    if (tailnet && !bridge) return deny(req, res, 403);
+    const protocol = bridge?.origin.startsWith("http:") ? "http" : "https";
     if (!pinned && typeof opts.hostname === "function") {
       const hostname = opts.hostname();
-      if (hostname) pinned = pin(hostname);
+      if (hostname) pinned = normalizeAllowedHostname(hostname);
     }
-    const expectedHostname = pinned;
+    const expectedHostname = bridge ? new URL(bridge.origin).hostname : pinned;
     if (closing || !expectedHostname) return deny(req, res, 503);
-    if (tailnet && req.headers["x-mediary-link"] !== tailnet.secret) return deny(req, res, 403);
     const validated = validateAndSanitizeRequest({
       method: req.method, rawUrl: req.url, rawHeaders: req.rawHeaders,
       httpVersionMajor: req.httpVersionMajor, httpVersionMinor: req.httpVersionMinor, expectedHostname, protocol,
     });
     if (!validated.ok) return deny(req, res, validated.status);
-    // Authorize the canonical request without letting callbacks change what is sent.
-    if (tailnet) {
-      stampTailnetHeaders(validated.forwardHeaders, req.headers["x-mediary-path"]);
-      const peer=req.headers["x-mediary-peer"];
-      if (typeof peer === "string") {
-        validated.forwardHeaders["x-mediary-peer"] = createHmac("sha256",tailnet.secret).update(peer).digest("hex").slice(0,24);
+    let body: Buffer[] | undefined;
+    if (bridge) {
+      if (bridge.digest !== "-") {
+        const checked = await readBridgeBody(req, bridge.digest, () => { if (expectContinue) res.writeContinue(); });
+        if (typeof checked === "number") return deny(req, res, checked);
+        body = checked.chunks;
+        validated.forwardHeaders["content-length"] = String(checked.length);
       }
+      if (!bridge.consume()) return deny(req, res, 403);
+      stampTailnetHeaders(validated.forwardHeaders, bridge.path);
+    } else if (opts.proxy) {
+      validated.forwardHeaders[REMOTE_INGRESS_HEADER] = "proxy";
     }
     req.url = validated.target;
     req.headers = { ...validated.forwardHeaders };
     req.rawHeaders = Object.entries(req.headers).flat().filter((v): v is string => typeof v === "string");
     let verdict;
     try { verdict = await authorize(req); } catch { verdict = false; }
-    if (req.destroyed || res.destroyed || res.writableEnded || rejected.has(req.socket)) return;
+    if ((req.destroyed && !req.complete) || res.destroyed || res.writableEnded || rejected.has(req.socket)) return;
     if (closing) return deny(req, res, 503);
     if (verdict === "login" && ["GET", "HEAD"].includes(validated.method)) {
       res.writeHead(303, { location: "/login", "cache-control": "no-store", "referrer-policy": "no-referrer" });
       return res.end();
     }
     if (verdict !== true) return deny(req, res, 403);
-    if (expectContinue) res.writeContinue();
+    if (bridge && !tailnet?.accepts(bridge.origin)) return deny(req, res, 403);
+    if (expectContinue && !body) res.writeContinue();
 
+    // Canonicalize native player aliases here. A Next rewrite based on the
+    // external https scheme would try TLS against the plain HTTP loopback.
+    const alias = resolveVirtualEmbyRoute(validated.pathname);
+    const target = alias && alias !== "pass" ? alias + validated.search : validated.target;
     const upstream = http.request({
-      host: LOOPBACK, port, method: validated.method, path: validated.target,
+      host: LOOPBACK, port, method: validated.method, path: target,
       headers: validated.forwardHeaders, agent,
     });
     const abort = () => { req.unpipe(upstream); upstream.destroy(); };
@@ -372,6 +376,7 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
         response.destroy();
         return deny(req, res, 502);
       }
+      if (!validated.pathname.startsWith("/_next/static/")) result.headers["cache-control"] = "private, no-store";
       res.writeHead(statusCode, result.headers);
       res.flushHeaders();
       if (validated.method === "HEAD" || statusCode < 200 || statusCode === 204 || statusCode === 304) {
@@ -384,7 +389,8 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
       // be distinguishable from successful EOF for media and Cue streams.
       pipeline(response, res, () => {});
     });
-    if (validated.hasBody && !req.readableEnded) req.pipe(upstream);
+    if (body) Readable.from(body).pipe(upstream);
+    else if (validated.hasBody && !req.readableEnded) req.pipe(upstream);
     else upstream.end();
   }
 
@@ -413,12 +419,12 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
   server.on("upgrade", (_, socket) => rejectSocket(socket as Socket, 400));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, LOOPBACK, () => { server.off("error", reject); resolve(); });
+    server.listen(opts.proxy?.port ?? 0, opts.proxy?.bind ?? LOOPBACK, () => { server.off("error", reject); resolve(); });
   });
   const bound = server.address();
-  if (!bound || typeof bound === "string" || bound.address !== LOOPBACK) {
+  if (!bound || typeof bound === "string" || bound.address !== (opts.proxy?.bind ?? LOOPBACK)) {
     server.close();
-    throw new Error("Cannot bind to loopback");
+    throw new Error("Unexpected listener address");
   }
   return {
     port: bound.port,

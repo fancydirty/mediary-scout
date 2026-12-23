@@ -14,7 +14,11 @@ it.each(retired)("does not expose retired %s from the portable entry", name => {
 it.each(["pair", "link", "rotate", "reveal", "enable", "role", "cinema", "unlink", "evict-device",
   "dismiss-notice", "drive-mode", "sync-now", "cancel-order"])("does not bundle the old /api/sync/%s route", action => {
   expect(existsSync("apps/web/app/api/sync/" + action + "/route.ts")).toBe(false);
-  expect(existsSync("apps/web/app/api/auth/pair/route.ts")).toBe(true);
+});
+it("retires browser invitations without removing current Sync device onboarding", () => {
+  expect(existsSync("apps/web/app/api/auth/pair/route.ts")).toBe(false);
+  expect(existsSync("apps/web/app/login/pairing.ts")).toBe(false);
+  expect(existsSync("apps/web/app/api/sync/v2/route.ts")).toBe(true);
 });
 it("keeps no fallback in the runtime or Worker", () => {
   for (const path of ["apps/web/components/settings/phone-pairing.tsx", "apps/web/lib/sync/cinema-link.ts", "apps/web/app/api/sync/mutation.ts"]) {

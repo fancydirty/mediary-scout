@@ -1066,7 +1066,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         );
       });
 
-      it("sets a generated password only once and never replaces a configured one", async () => {
+      it("sets an initial password only once and never replaces a configured one", async () => {
         const repo = await fresh();
         await ensureDefaultAccount(repo);
         const attempts = await Promise.all(["first", "second"].map(hash => repo.setInitialPassword("acct_default", hash)));
@@ -1076,11 +1076,23 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.setInitialPassword("absent", "ignored")).toBe(false);
       });
 
+      it("revokes every browser at reset and rejects stale concurrent logins", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const session = { id: "here", accountId: "acct_default", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
+        await repo.setAccountPassword(session.accountId, "before");
+        expect(await repo.createSession(session, "before")).toBe(true);
+        await repo.setAccountPassword(session.accountId, "after");
+        expect(await repo.getSession("here")).toBeNull();
+        expect(await repo.createSession(session, "before")).toBe(false);
+        expect(await repo.getSession("here")).toBeNull();
+      });
+
       it("lists only live remote browsers for this account, keeping legacy sessions separate", async () => {
         const repo = await fresh();
         const base = { accountId: "acct_x", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
         await repo.createSession({ ...base, id: "existing" });
-        const current = { ...base, id: "here", remoteDevice: "Safari · iPhone" };
+        const current = { ...base, id: "here", remoteDevice: "Safari · iPhone", remoteOrigin: "https://cinema.example", remoteEntry: "proxy" as const };
         await repo.createSession(current);
         await repo.createSession({ ...current, id: "peer", accountId: "acct_y" });
         await repo.createSession({ ...current, id: "past", expiresAt: "2026-01-02" });

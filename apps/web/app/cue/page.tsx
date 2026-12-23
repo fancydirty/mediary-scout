@@ -1,9 +1,8 @@
-import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
+import { allowsTailnetMedia } from "../../lib/tailnet-media";
 import { Suspense } from "react";
 import { headers } from "next/headers";
 import { isRemoteRequest } from "../../lib/workflow-runtime";
 import { connection } from "next/server";
-import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
 import { CueChatClient } from "../../components/cue/cue-chat-client";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
@@ -39,7 +38,7 @@ async function CueSurface({
   const allowProxyStreams = !isRemoteRequest(mediaHeaders) || allowsTailnetMedia(mediaHeaders);
   const [hasSpaceAttention, initialHistory] = await Promise.all([
     getHasSpaceAttention(storageId),
-    loadCueHistoryData({ storageId, daily: true, allowProxyStreams, hideSourceControls: !!tailnetPath(mediaHeaders) }),
+    loadCueHistoryData({ storageId, daily: true, allowProxyStreams }),
   ]);
   const initialNowIso = new Date().toISOString();
   return (
@@ -47,11 +46,6 @@ async function CueSurface({
       active="cue"
       storageId={storageId}
       hasSpaceAttention={hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       <CueChatClient
         key={storageId ?? "default"}

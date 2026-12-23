@@ -32,6 +32,13 @@ export async function register(): Promise<void> {
   const { startChannelSupervisor } = await import("./lib/channel-supervisor");
   startChannelSupervisor();
   // A broken or offline optional tunnel must never prevent local access.
+  if (process.env.MEDIA_TRACK_PROXY_ORIGIN) {
+    try {
+      await (await import("./lib/proxy-ingress")).startProxyIngress();
+    } catch {
+      console.warn("[proxy-ingress] Could not start the dedicated HTTPS proxy upstream");
+    }
+  }
   if (process.env.MEDIA_TRACK_REMOTE_ACCESS === "1") {
     try {
       (await import("./lib/remote-access")).remoteAccess();

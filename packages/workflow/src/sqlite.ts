@@ -480,6 +480,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   private ensureMigrations(): void {
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     if (!sessionCols.some(c => c.name === "remote_device")) this.db.exec("ALTER TABLE sessions ADD COLUMN remote_device TEXT");
+    this.db.transaction(() => {
+      for (const column of ["remote_entry", "remote_origin"]) {
+        if (!sessionCols.some(c => c.name === column)) this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
+      }
+      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL");
+    })();
     const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
     if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
     const copyCols = new Set(
@@ -2104,30 +2110,38 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    return !!hash && this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
-      .run(hash, accountId).changes === 1;
+    return this.db.transaction(() => {
+      if (!hash || !this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
+          .run(hash, accountId).changes) return false;
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+      return true;
+    })();
   }
 
   async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
     return this.db.prepare(
-      `SELECT id, account_id AS accountId, expires_at AS expiresAt, created_at AS createdAt, remote_device AS remoteDevice
+      `SELECT id, account_id AS accountId, expires_at AS expiresAt, created_at AS createdAt, remote_device AS remoteDevice, remote_origin AS remoteOrigin, remote_entry AS remoteEntry
        FROM sessions WHERE account_id = ? AND expires_at > ? AND remote_device IS NOT NULL ORDER BY created_at DESC`,
     ).all(accountId, now) as Session[];
   }
 
-  async createSession(session: Session): Promise<void> {
-    this.db
-      .prepare("INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device) VALUES (?, ?, ?, ?, ?)")
-      .run(session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null);
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
+    return this.db.prepare(
+      `INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry)
+       SELECT ?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)`,
+    ).run(session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null,
+      session.remoteOrigin ?? null, session.remoteEntry ?? null, expectedHash ?? null, session.accountId, expectedHash ?? null).changes === 1;
   }
 
   async getSession(id: string): Promise<Session | null> {
     const row = this.db
-      .prepare("SELECT id, account_id, expires_at, created_at, remote_device FROM sessions WHERE id = ?")
+      .prepare("SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry FROM sessions WHERE id = ?")
       .get(id) as Record<string, unknown> | undefined;
     return row
       ? {
           ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+          ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+          ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
           id: String(row.id),
           accountId: String(row.account_id),
           expiresAt: String(row.expires_at),
@@ -2154,9 +2168,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    this.db
-      .prepare("UPDATE accounts SET password_hash = ? WHERE id = ?")
-      .run(passwordHash, accountId);
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ?").run(passwordHash, accountId);
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+    })();
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {

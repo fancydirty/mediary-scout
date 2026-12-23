@@ -543,6 +543,12 @@ describe("openRemoteIngress — loopback integration & security", () => {
       );
     });
 
+    const root = await sendHttpRequest({
+      port: ingress.port, method: "GET", path: "/System/Info/Public?a=%2F%2b",
+      headers: { Host: HOSTNAME },
+    });
+    expect(JSON.parse(root.body.toString()).path).toBe("/emby/System/Info/Public?a=%2F%2b");
+
     // Preflight on root-aliased Virtual Emby route
     const preflight = await sendHttpRequest({
       port: ingress.port,

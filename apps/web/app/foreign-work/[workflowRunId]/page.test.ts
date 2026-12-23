@@ -26,10 +26,6 @@ vi.mock("../../../components/cinema-shell", () => ({
   CinemaShell: ({ children }: { children: unknown }) => children,
 }));
 
-vi.mock("../../../components/account-identity-loader", () => ({
-  AccountIdentityLoader: () => null,
-}));
-
 vi.mock("../../../components/foreign-work-import-form", () => ({
   ForeignWorkImportForm: () => null,
 }));

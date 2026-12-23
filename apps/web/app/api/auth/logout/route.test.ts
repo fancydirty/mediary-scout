@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("../../../../lib/workflow-runtime", () => ({
   SESSION_COOKIE_NAME: "mt_session",
   isCookieSecure: vi.fn(() => false),
@@ -36,12 +37,12 @@ describe("POST /api/auth/logout", () => {
         "x-mediary-remote": "opentunnel", cookie: "mt_session=legacy; __Host-mt_session=remote",
       },
     }));
-    expect(runtime.logoutSession).toHaveBeenCalledWith("remote");
+    expect(runtime.logoutSession).toHaveBeenCalledWith("remote", { remoteEntry: "opentunnel", remoteOrigin: "https://private.example" });
     expect(res.cookies.get("__Host-mt_session")?.value).toBe("");
     expect(res.cookies.get("mt_session")).toBeUndefined();
   });
 
-  it("accepts same-origin empty POST without Content-Type (matching account-identity.tsx) and clears cookie", async () => {
+  it("accepts same-origin empty POST without Content-Type and clears cookie", async () => {
     const req = new NextRequest("http://localhost:3000/api/auth/logout", {
       method: "POST",
       headers: {
@@ -54,5 +55,15 @@ describe("POST /api/auth/logout", () => {
     expect(res.status).toBe(200);
     expect(runtime.logoutSession).toHaveBeenCalledWith("session-abc");
     expect(res.cookies.get("mt_session")?.value).toBe("");
+  });
+  it("does not clear the cookie or acknowledge a failed revocation", async () => {
+    vi.mocked(runtime.logoutSession).mockRejectedValueOnce(new Error("unavailable"));
+    const res = await POST(new NextRequest("https://private.example/api/auth/logout", { method:"POST", headers:{
+      host:"private.example", origin:"https://private.example", "x-forwarded-proto":"https",
+      "x-mediary-remote":"opentunnel", cookie:"__Host-mt_session=remote",
+    }}));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ok:false});
+    expect(res.headers.has("set-cookie")).toBe(false);
   });
 });

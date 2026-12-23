@@ -1,5 +1,5 @@
 import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
-import { allowsTailnetMedia, tailnetPath } from "../../../../lib/tailnet-media";
+import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
 import { canManageCinema } from "../../../../lib/sync/access";
 import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
@@ -543,7 +543,7 @@ export async function GET(
       subtitles: formattedSubtitles,
       progressByEpisode,
       isDemo: demo,
-      canConfigureSources: manager && !tailnetPath(mediaHeaders),
+      canConfigureSources: manager,
       virtualEmbyEnabled: mode === "server",
       desktopPlayback: mode === "desktop",
       ...(autoplayNext !== undefined ? { autoplayNext } : {}),

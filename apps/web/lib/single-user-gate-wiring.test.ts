@@ -137,7 +137,7 @@ describe("single-user gate wiring (failure paths)", () => {
     "LAN + 密码状态读失败 → 保持开放（不因读不到就把本地用户锁死）",
     async () => {
       vi.doMock("next/headers", () => ({
-        headers: async () => new Headers({ "user-agent": "curl" }), // 无 CF 头 = LAN
+        headers: async () => new Headers({ host:"localhost:3000", "user-agent": "curl" }), // 无 CF 头 = LAN
         cookies: async () => ({ get: () => undefined }),
       }));
       const rt = await boot();
@@ -265,7 +265,7 @@ describe("未设密码 + 远程 = 必须 fail-closed（移除 Access 后的公�
     "接线：未设密码 + 局域网 → 仍然直通 acct_default（不得回归）",
     async () => {
       vi.doMock("next/headers", () => ({
-        headers: async () => new Headers({ "user-agent": "curl" }), // 无 CF 头 = LAN
+        headers: async () => new Headers({ host:"localhost:3000", "user-agent": "curl" }), // 无 CF 头 = LAN
         cookies: async () => ({ get: () => undefined }),
       }));
       const rt = await boot();

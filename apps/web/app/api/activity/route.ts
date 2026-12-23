@@ -17,7 +17,7 @@ export async function GET(request: NextRequest) {
   const requested = request.nextUrl.searchParams.get("w") || undefined;
   const base = await resolveGlobalWorkspace(undefined);
   try {
-    const cinemaDevices = await shellSummary(repository, base.accountId, request.headers);
+    const cinemaDevices = await shellSummary(repository, base.accountId);
     const reply = (view: { active: unknown[]; recentCompleted: unknown[] }) => NextResponse.json({ ...view, cinemaDevices },
       { headers: { "Cache-Control": "private, no-store" } });
     if (cinemaDevices?.access.view === "locked") return reply({ active: [], recentCompleted: [] });

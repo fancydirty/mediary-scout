@@ -37,7 +37,6 @@ export function SettingsTabs(props: {
   playback: ReactNode;
   sync: ReactNode;
   viewer?: boolean;
-  privateViewer?: boolean;
   cue: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
@@ -83,12 +82,10 @@ export function SettingsTabs(props: {
     };
   }, []);
 
-  const requested = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash, props.viewer);
-  const active = props.privateViewer && requested !== "cue" ? "playback" : requested;
+  const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash, props.viewer);
   const isDesktopRail = useIsDesktop(1025);
 
-  const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer)
-    .filter(tab => !props.privateViewer || tab.id === "playback" || tab.id === "cue");
+  const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer);
 
   useEffect(() => {
     if (!hash) return;
@@ -150,10 +147,10 @@ export function SettingsTabs(props: {
   const panels: Array<{ id: SettingsTabId; content: ReactNode }> = [
     ...(!props.viewer ? [{ id: "drives" as const, content: props.drives }] : []),
     { id: "playback", content: props.playback },
-    ...(!props.privateViewer ? [{ id: "sync" as const, content: props.sync }] : []),
+    { id: "sync" as const, content: props.sync },
     { id: "cue", content: active === "cue" ? props.cue : null },
     ...(!props.viewer ? [{ id: "patrol" as const, content: props.patrol }] : []),
-    ...(!props.privateViewer ? [{ id: "update" as const, content: props.update }] : []),
+    { id: "update" as const, content: props.update },
   ];
 
   // WAI-ARIA tabs pattern: same-page state, not page navigation — so

@@ -735,16 +735,14 @@ function createWindow(url: string): void {
   void mainWindow.loadURL(url);
 }
 
-// A 22×22 monochrome "play" glyph as a macOS template image (black + alpha; the OS
-// recolors it for light/dark menu bars). Embedded as a data URL so the tray is VISIBLE
-// with no external asset / packaging step — close-to-tray is the primary lifecycle, so
-// an invisible icon would make the app inoperable.
-const TRAY_ICON_DATA_URL =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAAN0lEQVR42mNgGAUDCf7T0uD/tDSY6hb8x4FpZvB/WhpMkQX/aWX4gBo8NCJv8GeQoVMIjQLqAABeq02ztviApQAAAABJRU5ErkJggg==";
+// Embedded so closing the window always leaves an accessible tray.
+const TRAY_TEMPLATE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAACXBIWXMAAAPoAAAD6AG1e1JrAAABIklEQVR4nNXUwSpEURzH8Q8LiZRsCJMFNSw0zVKz5A3kSWZHFPEYViMlz2ChrGh2KBazmwcQtkO3ztXpdmfmmhH51W/zv7/ft3vOuffwn7WCAxxiEyMFOklmC0fYx3I2UMU7PiLfodYDWguZuPOGShy6zARSd3COUpQthVmnS+ciBj93CaVOVjMbnF1Z1k8xuN0nnHgpuF+u/WfgZgFwcxDwWviU7nPAyZnshMxA4ERjqGMuuB5mhgVXMS9fQ4EbeMUuxn8CXI7A6ayF7ahX/i64g+kccOorTGIm5w/sCb6OnjVy7oO96JK6KQp+wXoOOHmzMyxm9rkSOj3BD1jNFE9xiw3dlXQe88AtHGMipzSFUf2VdE8C60sLBYpF9ZOsX9Qn0eTU7Oxc8HUAAAAASUVORK5CYII=";
+const TRAY_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAFiVAABYlQHZbTfTAAACQklEQVR4nO2WPW8TQRCGN5EAEagIH0GiQECVIgrcrB0kSgQUVDR0BAlkiSCKEHtmQ8HBT6AFKn4CH0oTpaCgsoLxjM1HAwiokJImKSIRHdoj55zP9vkuFycUHmmb1TvvPNqZ21ul+vFfhacGgI0GMQV/1ehsVj+nXjoX+OlqCTpqR8U9CEKvtZAXXsD0Hhivpa1tc0CwEvXTgi/HKjMHWhOEnreKQyBCC/lqcaxbYaux2lgvpqdNSRMyfUgzrsUl+YtxXQu9OF+ZORotbD1A6AkI/Ungs6brZriRrMVc6ZrUdBq4pAUnN/Nx8t9ecg/NeDkEQDdTJfvHiHOhfs+lzbc1Q/03hZ0GsDX7AMlOwE4s45vULbA5MV9Wihbgqq+pmYuakbsBAONnzaWrG1/H6rYB2HDKhT2+lul3G4BlLYbOfLm3L9jfdoAgxhdnj0TvAbvXEPQSYNwW8tSAShA9AdCMiyBYdoQu7AoACNU3TehV/iOd7DEArXQCCAA10yOn7A61AtBKZgAQ+hEPEOjwZ47pRng+NNOv7ABM80kAGovxcUi7kL0FTHcSATCug+Az59P9wyHt3UwAwCSj4u7tBgBMb+3bLzoD9lICxtqWAIDxK1TNqahpEwDTd2BzPe5ecLh4WjN9SwUATPNaiiPtDO2p2MkHoYcT76b3dyrcBFF/cDw6D20BQHAJuDSlPHewk1mOzaXcBzyh0obnDm7MxHILgGa6bR+b+ersMdXjCB6vOcZbjU37l1M7HLtRsx+qXfwF3o/wnxtKdsoAAAAASUVORK5CYII=";
 
 function createTray(): void {
-  const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
-  icon.setTemplateImage(true); // macOS: auto-recolor for the menu bar
+  const mac = process.platform === "darwin";
+  const icon = nativeImage.createFromDataURL(mac ? TRAY_TEMPLATE : TRAY_ICON);
+  if (mac) icon.setTemplateImage(true);
   tray = new Tray(icon);
   tray.setToolTip("巡影 · Mediary Scout");
   refreshTray();

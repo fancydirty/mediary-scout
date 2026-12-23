@@ -697,7 +697,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getAccountByUsername(username: string): Promise<Account | null>;
   getAccountById(id: string): Promise<Account | null>;
   listAccounts(): Promise<Account[]>;
-  createSession(session: Session): Promise<void>;
+  /** Issue only if the hash observed before scrypt still matches. */
+  createSession(session: Session, expectedHash?: string): Promise<boolean>;
   listRemoteSessions(accountId: string, now: string): Promise<Session[]>;
   /** Atomic initial setup. Never replace an operator's existing password. */
   setInitialPassword(accountId: string, hash: string): Promise<boolean>;
@@ -706,7 +707,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** §7 bootstrap: claim the seeded acct_default in place (set username+hash);
    *  is_owner stays true. Used when the first user adopts an existing instance. */
   adoptDefaultAccount(input: { username: string; passwordHash: string }): Promise<void>;
-  /** Set ONLY the password hash (self change / owner reset / CLI escape hatch). */
+  /** Change the password and revoke all web sessions atomically. */
   setAccountPassword(accountId: string, passwordHash: string): Promise<void>;
   /** Revoke an account's sessions (after reset/change); optionally keep one. */
   deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void>;
@@ -1580,12 +1581,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
     const account = this.accounts.get(accountId);
     if (!account || account.passwordHash || !hash) return false;
-    this.accounts.set(accountId, { ...account, passwordHash: hash });
+    await this.setAccountPassword(accountId, hash);
     return true;
   }
 
-  async createSession(session: Session): Promise<void> {
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
+    if (expectedHash !== undefined && this.accounts.get(session.accountId)?.passwordHash !== expectedHash) return false;
     this.sessions.set(session.id, { ...session });
+    return true;
   }
 
   async getSession(id: string): Promise<Session | null> {
@@ -1618,6 +1621,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const acct = this.accounts.get(accountId);
     if (acct) {
       this.accounts.set(accountId, { ...acct, passwordHash });
+      await this.deleteSessionsForAccount(accountId);
     }
   }
 

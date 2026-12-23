@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 vi.mock("../../../../lib/workflow-runtime", () => ({
   SESSION_COOKIE_NAME: "mt_session",
@@ -54,5 +55,14 @@ describe("POST /api/auth/login", () => {
     expect(res.status).toBe(200);
     expect(runtime.loginAccount).toHaveBeenCalledTimes(1);
     expect(res.headers.get("set-cookie")).toContain("mt_session=signed-token");
+  });
+  it("does not issue a session when password state is unknown or when a duration is malformed", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValueOnce("unknown");
+    expect((await POST(post())).status).toBe(503);
+    const malformed = new NextRequest("http://localhost:3000/api/auth/login", {
+      method:"POST", headers:post().headers, body:JSON.stringify({password:"sample", remember:"true"}),
+    });
+    expect((await POST(malformed)).status).toBe(400);
+    expect(runtime.loginAccount).not.toHaveBeenCalled();
   });
 });

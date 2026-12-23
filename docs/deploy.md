@@ -15,7 +15,7 @@ Mediary Scout 有两种部署方式:
 
 ---
 
-> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 播放 → 远程访问** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
+> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 更新与安全 → 远程访问** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
 
 一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、远程访问、升级和备份。
 
@@ -48,7 +48,7 @@ Mediary Scout 有两种部署方式:
 ## 建议问(有默认,但确认偏好)
 2. **只在局域网用,还是出门也要用?**
    - 只在局域网(默认——同一 WiFi 下的设备打开 `http://<主机IP>:3000`)
-   - OpenTunnel（公网 HTTPS 地址，需在家里主动开启，支持四盘直连）
+   - OpenTunnel（公网 HTTPS 地址，需主动开启，支持四盘直连）
    - Tailscale（私网访问，设备直连或走私人中继时支持六盘）
 3. **要连接哪块网盘？** 可选夸克、UC、115、光鸭、123 或天翼。要使用自动追踪，再配置用户自己的资源连接器。
 
@@ -64,8 +64,8 @@ Mediary Scout 有两种部署方式:
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
 - 单用户单实例：局域网内免密访问。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
-- 选 OpenTunnel 时，由用户在可信局域网的「设置 → 播放 → 远程访问」开启。不要代用户在聊天里传密码、二维码或登录链接。
-- 选择 Tailscale 时，由用户从局域网「设置 → 播放 → Tailscale 私网」完成授权。观看设备需连接同一私网。不要代替用户在聊天里传授权链接、登录码或设备凭据。
+- 选 OpenTunnel 时，由用户在「设置 → 更新与安全 → 远程访问」开启。不要在聊天里传密码。
+- 选择 Tailscale 时，由用户从「设置 → 更新与安全 → 远程访问 → Tailscale 私网」完成授权。观看设备需连接同一私网。不要代替用户在聊天里传授权链接、登录码或设备凭据。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
 - 确认跑起来,报出网址,并告诉用户:以后在「设置 → 更新与安全」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
 ````
@@ -230,38 +230,57 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 局域网内用浏览器打开 `http://<主机局域网IP>:3000`。如配置过 `WEB_PORT`，请填写实际端口。**不要把这个端口映射到公网**。
 
-### OpenTunnel 公网访问
+### 访问锁
 
-Docker 主机默认关闭公网入口。在可信局域网中用主机 IP 打开 **设置 → 播放 → 远程访问**，打开开关并确认。主机会通过 [OpenTunnel](https://github.com/anomalyco/opentunnel) 建立一个 HTTPS 地址，无需注册账号、配置域名或开放路由器端口。主机需要保持在线，域名、中继服务和证书续期依赖第三方服务。
+在 **设置 → 更新与安全** 管理访问锁、远程访问和更新。本机和局域网直接进入。内置 Tailscale 验真后免密进入。OpenTunnel 与自建公网反代共用实例访问密码。**四个入口进入后都拥有完整站主权限**，可管理网盘、模型凭证、片源、追更、设备和同步，也可重设密码、启停远程入口。浏览器不占同步设备名额，独立同步客户端的角色不变。
 
-- **浏览器**　原有访问密码继续有效。首次开启时如果没有密码，巡影会自动生成一个，只显示一次。也可在局域网点「扫码登录」，用自己的手机扫码并确认。二维码和登录链接只能使用一次，关闭弹窗或两分钟后失效，请勿转发。
-- **设备管理**　网页登录可保留 30 天。在局域网打开「已登录的浏览器」可单独撤销。关闭远程访问会断开隧道并撤销这些浏览器的授权，保留隧道身份与地址供下次开启。已经取得网盘直链的播放器可能继续播放到直链过期。
-- **播放器**　在同一页的「私人影院直连服务」选择「公网」，复制地址、用户名和访问密钥。公网支持 115、123、光鸭和天翼直连。夸克与 UC 需要家庭局域网、Tailscale 设备直连或私人中继。详见[虚拟 Emby](virtual-emby.md)。
-
-在 `.env` 设置 `MEDIA_TRACK_LAN_ORIGIN=http://<局域网IP>:<端口>` 可指定播放器使用的内网地址。只允许局域网访问的安装可用 `MEDIA_TRACK_REMOTE_ACCESS=0` 停用该功能。若希望以后恢复功能时仍然关闭，先在设置页关掉开关。修改环境变量后需重建 Web 容器。
+- 首次设密请从本机、局域网或已连接的内置 Tailscale 打开 **访问锁 → 实例访问密码**。公网未设密码时只显示指引。
+- 默认「本次访问（最长 8 小时）」使用会话 Cookie。浏览器可能恢复上次会话。选「在此浏览器保留 30 天」可持久解锁。两者都从解锁时计时，不随使用续期。
+- 公网解锁后可选「锁定此浏览器」，只撤销当前会话。同源标签页会一起遮挡。断网时请在遮挡页重试，直到确认锁定。展开浏览器列表可按入口和地址逐个撤销。
+- 重设或清除密码将撤销**所有**网页会话，包括发起改密的浏览器。清密前先关闭 OpenTunnel。自建反代回到未设密指引，Tailscale 仍可用。锁定或改密不会退出同步、删除设备或轮换独立播放器密钥。已签发的网盘直链可能继续有效到期。
+- 升级前备份数据库与数据卷，确认能从本机或局域网进入。升级保留密码、节点身份和域名，旧网页会话和临时邀请失效。回退前先关闭旧版不兼容的入口并重设密码，保留局域网恢复路径。Go 和 Web 必须使用同一版本。
 
 ### Tailscale 私有组网
 
-Docker 版内置 [tsnet](https://tailscale.com/docs/features/tsnet)，巡影在私网里是独立设备。默认关闭。无需给 NAS 另装 Tailscale，也无需开放公网端口、挂载 TUN 或给容器特权。
+Docker 版内置 [tsnet](https://tailscale.com/docs/features/tsnet)，默认关闭。巡影在私网中是独立节点，无需挂载 TUN 或给容器特权。
 
-1. 在家里用主机的局域网 IP 打开 **设置 → 播放 → Tailscale 私网**。打开开关，点击 **前往 Tailscale 授权**。确认设备名和所属网络。如果网络需要管理员审批，在设备管理页批准这台新设备。
-2. 在手机、电脑或电视上登录 Tailscale，连接同一个私网。打开巡影显示的私网地址。网页用访问密码登录，也能在局域网点 **扫码登录**，用自己的手机扫描并确认。登录码仅一次有效，两分钟后过期。公网与私网的浏览器授权可分别撤销。
-3. 第三方播放器使用 **私人影院直连服务 → 服务器地址 → Tailscale**。复制显示的完整地址，使用页面上的用户名和访问密钥。请勿把网页登录地址或登录码当成服务器密码。
+1. 在 **设置 → 更新与安全 → 远程访问 → Tailscale 私网** 打开开关，点击 **前往 Tailscale 授权**，确认设备与网络。如需审批，请在 Tailscale 管理台批准该节点。
+2. 在手机、电脑或电视连接同一私网，打开巡影的 `http://100.x.y.z`（80 端口）。设备间连接由 WireGuard 加密。**免密进入，拥有完整站主权限。请只将可信设备加入私网。与他人共享时，请用 [Tailscale ACL](https://tailscale.com/docs/features/access-control/acls) 限制巡影端口的访问。**
+3. 如需 HTTPS，请在 Tailscale 管理台开启 MagicDNS 与 HTTPS，再选择「启用 HTTPS 域名」。证书就绪后，`https://…ts.net`（443 端口）与私网 IP 可同时使用。等待证书期间 IP 仍可用。设备域名会出现在公开的证书透明度日志中。
 
-默认地址是 `http://100.x.y.z`（80 端口），仅在私网内监听。HTTP 本身不提供 TLS，设备间的连接由 Tailscale 的 WireGuard 加密。打开地址前先确认设备已连上 Tailscale。iPhone 可在 [VPN On Demand](https://tailscale.com/docs/features/client/ios-vpn-on-demand) 里设置离家自动连接，其他 VPN 可能影响自动连接。
+关闭开关会中断该入口，保留节点身份。要彻底移除设备，请在 Tailscale 管理台操作。可用 `MEDIA_TRACK_TAILNET=0` 停用此功能。宿主机自行组网的地址不具备内置桥接凭据。
 
-如果播放器要求 HTTPS，或主机设置了 `MEDIA_TRACK_COOKIE_SECURE=1`，请在 Tailscale 管理台允许 MagicDNS 和 HTTPS，再在巡影 **连接说明** 中选择 **使用 HTTPS 域名**（443 端口）。签发证书会将该设备域名永久写入公开的证书透明度日志，服务仍只在私网内开放。切换地址后更新播放器地址并重新登录浏览器。
+### OpenTunnel 公网访问
 
-- 115、123、光鸭、天翼由网盘直接向播放器发送视频。夸克、UC 通过家庭主机串流，受家庭上行带宽影响。
-- [设备直连、Peer Relay 和公共 DERP](https://tailscale.com/docs/reference/connection-types) 会随网络变化。巡影按当前设备判断路径。设备直连、私网设备中继或可确认的自建中继可用六盘。公共中继和路径未确认时仅开放四盘直连。播放途中退回公共中继会停止主机代理的视频。恢复直连后可重新播放。
-- 主机可在 **Tailscale 私网** 查看最近一次访问的连接方式。各观看设备的实际路径可能不同。关闭开关会断开节点并撤销私网浏览器登录，保留本机设备身份，便于重新开启。要从网络移除设备，请在 Tailscale 管理台操作。
-- 可用 `MEDIA_TRACK_TAILNET=0` 停用此功能。原宿主机自行组网的地址和端口不经过内置节点，无法提供上述路径判断。请勿将局域网端口或外部反代直接开放给不受信任的用户。
+Docker 主机默认关闭公网入口。在 **设置 → 更新与安全 → 远程访问 → OpenTunnel 公网** 打开开关。尚未设密时，先自定并保存实例访问密码。主机通过 [OpenTunnel](https://github.com/anomalyco/opentunnel) 建立 HTTPS 地址，依赖第三方域名、中继与证书服务。无需开放路由器端口。
+
+关闭开关将断开隧道并撤销此入口的浏览器授权，自建反代会话不受影响。重新开启时保留原地址。可在 `.env` 用 `MEDIA_TRACK_REMOTE_ACCESS=0` 停用该功能。若希望恢复功能时保持关闭，请先关闭开关。
 
 ### 自建反代与原有 Cloudflare 入口
 
-普通反代（Nginx、Caddy、Traefik、FRP、NAS 网关等）直连 Web 端口时，巡影无法单凭域名识别外网用户。请在反代层启用前置鉴权，或改用上方的访问方式。
+**反代必须连接专用公网入口。不要把局域网端口作为公网回源。** 在部署目录的 `.env` 设置外部 HTTPS 来源，使用小写域名，无路径、端口或尾斜杠。未设置时不开启专用入口。
 
-原有 Cloudflare Tunnel 可继续使用。应先在局域网打开 **设置 → 更新与安全 → 访问密码** 完成设密，确保入站请求带有 Cloudflare 代理头，或使用 Cloudflare Access。切换到 OpenTunnel 不会自动删除原有隧道。如果原连接器还承担其他服务，可在确认新地址可用后，仅为这个实例设置 `MEDIA_TRACK_RETIRE_CF_WEB=1` 并重建 Web 容器。巡影会对带 Cloudflare 标记的请求返回 404，包括虚拟 Emby。移除该变量并重建即可恢复。
+```dotenv
+MEDIA_TRACK_PROXY_ORIGIN=https://cinema.example.org
+MEDIA_TRACK_PROXY_PORT=3301
+MEDIA_TRACK_PROXY_BIND=0.0.0.0
+```
+
+默认监听容器内 `127.0.0.1:3301`。上例的 `0.0.0.0` 用于容器间连接，只让可信反代所在的隔离网络访问，不要对公网发布端口。重建 Web 容器后，将同一容器网络中的 Cloudflare Tunnel、Caddy 或 Nginx 指向 `http://web:3301`，保留精确的外部 Host、Origin 和请求路径，关闭私有页面缓存。例如 Caddy 配置如下。
+
+```caddyfile
+cinema.example.org {
+    reverse_proxy web:3301
+}
+```
+
+若反代运行在宿主机，在 Compose 的 web 服务下额外映射 `127.0.0.1:3301:3301`，回源使用 `http://127.0.0.1:3301`。上游拒绝不匹配的 Host，并清除来路不明的转发头。旧部署请保留原有前置鉴权，先验证匿名访问只到门禁、登录与锁定可用，再切换流量。旧 Cloudflare 入口可用 `MEDIA_TRACK_RETIRE_CF_WEB=1` 停用，含虚拟 Emby。修改环境变量后重建 Web 容器。
+
+可设置 `MEDIA_TRACK_LAN_ORIGIN=http://<局域网IP>:<端口>` 指定播放器和片源配置助手可达的局域网地址。助手仍需在主机或内网运行，并单独获得限时授权。公网地址不能代替助手的内网连接。
+
+### 播放路径
+
+**设置 → 播放 → 私人影院直连服务** 提供独立的播放器地址、用户名和密钥。详见[虚拟 Emby](virtual-emby.md)。115、123、光鸭和天翼走 302 直连。局域网与 Tailscale 设备直连、Peer Relay、可确认的自建 DERP 还支持夸克、UC 代理流。公共 DERP、路径未知、OpenTunnel 与自建反代仅支持四盘直连。路径变化时会中断不再允许的代理流，管理权限不变。
 
 ## 安全
 
@@ -271,7 +290,7 @@ Docker 版内置 [tsnet](https://tailscale.com/docs/features/tsnet)，巡影在�
 
 ## 忘记访问密码怎么办
 
-本项目不发邮件，无需配 SMTP。如果在局域网内，直接打开「设置 → 更新与安全 → 访问密码」即可修改密码。清除密码前请先在「播放」中关闭 OpenTunnel 和 Tailscale。如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
+从本机、局域网或已连接的 Tailscale 打开「设置 → 更新与安全 → 访问锁」即可重设密码。仍解锁的公网浏览器也可重设。如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
 
 ```bash
 printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo

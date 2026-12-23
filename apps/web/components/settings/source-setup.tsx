@@ -33,8 +33,8 @@ function remember(ticket?: string) {
   try { if (ticket) sessionStorage.setItem(slot, ticket); else sessionStorage.removeItem(slot); } catch { /* optional reload recovery */ }
 }
 
-export function SourceSetup({ desktop, local, missing, repair, children, configured, publicSearch }: {
-  desktop: boolean; local: boolean; missing: string[]; repair: boolean; children: ReactNode; configured: boolean; publicSearch?: boolean;
+export function SourceSetup({ desktop, agentOrigin, missing, repair, children, configured, publicSearch }: {
+  desktop: boolean; agentOrigin: string | null; missing: string[]; repair: boolean; children: ReactNode; configured: boolean; publicSearch?: boolean;
 }) {
   const router = useRouter();
   const [grant, setGrant] = useState<Grant>();
@@ -53,12 +53,12 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
   const offer = needsSetup || !!active;
 
   useEffect(() => {
-    if (desktop || !local) return;
+    if (desktop || !agentOrigin) return;
     let cached: string | null = null;
     try { cached = sessionStorage.getItem(slot); } catch { return; }
     if (!cached || !/^[\w-]{43}$/.test(cached)) return;
     setGrant({ ticket: cached, status: "waiting" });
-  }, [desktop, local]);
+  }, [desktop, agentOrigin]);
 
   useEffect(() => {
     if (!desktop || !prompt) return;
@@ -120,7 +120,7 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
           const next = active ?? await pair("begin");
           if (current !== generation.current) return;
           setGrant(next); remember(next.ticket);
-          text = sourceSetupPrompt(repair, { origin: window.location.origin, ticket: next.ticket });
+          text = sourceSetupPrompt(repair, { origin: agentOrigin!, ticket: next.ticket });
         }
         setPrompt(text);
       }
@@ -170,7 +170,7 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
                     `现在就能让 Cue 联网找片、获取。要在${provider || "已连接的网盘"}定时追更，请接入搜索服务。` :
                     `为${provider || "已连接的网盘"}接入搜索服务后，找片和追更就可以直接交给 Cue。`}
                 </p>
-                {(desktop || local) ? (
+                {(desktop || agentOrigin) ? (
                   <>
                     <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-2">
                       <Button disabled={busy} onClick={() => void interact("copy")}>
@@ -185,12 +185,12 @@ export function SourceSetup({ desktop, local, missing, repair, children, configu
                     {show && <textarea ref={promptField} readOnly value={prompt} onFocus={event => event.currentTarget.select()}
                       aria-label="给编程助手的指令" rows={5} className="m2-input mt-3 w-full resize-y text-[13px]" />}
                     <p className="m2-pref-note mt-2" role="status">
-                      {ticket ? "将指令粘贴到编程助手，10 分钟内回到这里核对号码。指令含局域网地址和配对编号，不含访问密钥。" :
-                        copied ? "粘贴到这台电脑上的 DeepSeek Harness、Claude Code 或 Codex，配置完成后回到这里。" :
-                          "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。"}
+                      {ticket ? "将指令粘贴到编程助手，10 分钟内回到这里核对号码。请确保助手能连接指令中的主机地址。" :
+                        copied ? "粘贴到可连接影院主机的编程助手，配置完成后回到这里。" :
+                          agentOrigin?.startsWith("http://127.") ? "请在影院主机或容器内运行助手。也可通过 MEDIA_TRACK_LAN_ORIGIN 指定助手能连接的局域网地址。" : "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。"}
                     </p>
                   </>
-                ) : <p className="m2-pref-note">请通过主机的局域网 IP 打开此页，才能授权编程助手。</p>}
+                ) : <p className="m2-pref-note">暂时无法确认助手可用的主机地址，仍可手动配置。</p>}
               </>
             )}
             {grant?.status === "expired" && <p role="status" className="m2-pref-note">配对已过期，请重新复制指令。</p>}

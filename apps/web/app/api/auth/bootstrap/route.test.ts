@@ -20,7 +20,7 @@ import * as runtime from "../../../../lib/workflow-runtime";
 
 const TUNNEL = { "cf-ray": "8f3-abc", "cf-connecting-ip": "203.0.113.7" };
 const get = (headers: Record<string, string> = {}) =>
-  GET(new NextRequest("http://localhost:3000/api/auth/bootstrap", { headers }));
+  GET(new NextRequest("http://localhost:3000/api/auth/bootstrap", { headers: {host:"localhost:3000",...headers} }));
 
 describe("GET /api/auth/bootstrap", () => {
   beforeEach(() => {
@@ -28,17 +28,15 @@ describe("GET /api/auth/bootstrap", () => {
   });
 
   it("tells the login page whether the visitor came through the tunnel (single user)", async () => {
-    expect(await (await get(TUNNEL)).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: true });
-    expect(await (await get()).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: false });
+    expect(await (await get(TUNNEL)).json()).toMatchObject({ passwordSet: false, remote: true });
+    expect(await (await get()).json()).toMatchObject({ passwordSet: false, remote: false });
   });
 
-  it("offers QR login only at the OpenTunnel address", async () => {
-    for (const headers of [{}, TUNNEL]) {
-      expect((await (await get(headers)).json()).browserPairing).toBe(false);
-    }
+  it("fails closed when the password state cannot be read", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValueOnce("unknown");
     const response = await get({ "x-mediary-remote": "opentunnel" });
+    expect(response.status).toBe(503);
     expect(response.headers.get("cache-control")).toContain("no-store");
-    expect(await response.json()).toMatchObject({ browserPairing: true, remote: true });
+    expect(await response.json()).toEqual({ passwordSet: "unknown", remote: true });
   });
-
 });

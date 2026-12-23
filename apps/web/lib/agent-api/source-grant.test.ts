@@ -278,3 +278,21 @@ it("never commits an installation if the owner cancels while the host is searchi
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+it.each(["tailscale", "opentunnel", "proxy"])("approves from %s but binds the agent proof to the configured LAN origin", async entry => {
+  const { stampTailnetHeaders } = await import("../tailnet-media");
+  const external = entry === "tailscale" ? "http://100.72.1.3" : "https://cinema.example";
+  vi.stubEnv("MEDIA_TRACK_LAN_ORIGIN", address);
+  vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "https://cinema.example");
+  const headers: Record<string,string> = { host: new URL(external).host, origin: external, "x-mediary-remote": entry,
+    "x-forwarded-proto": new URL(external).protocol.slice(0,-1) };
+  if (entry === "tailscale") stampTailnetHeaders(headers, "derp");
+  const start = await browserCall({ operation: "begin" }, "", headers);
+  const ticket = (await read(start,200)).ticket;
+  const bound = start.headers.get("set-cookie")!.split(";")[0]!;
+  const code = (await read(await claim(ticket),200)).code;
+  await read(await browserCall({operation:"approve",ticket,code},bound),403);
+  await read(await browserCall({operation:"approve",ticket,code},bound,headers),200);
+  expect(await check("sources",key)).toBeNull();
+  expect(await check("sources",key,headers)).not.toBeNull();
+});

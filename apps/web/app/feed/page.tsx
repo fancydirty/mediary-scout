@@ -1,9 +1,8 @@
 import { headers } from "next/headers";
-import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
+import { allowsTailnetMedia } from "../../lib/tailnet-media";
 import { isRemoteRequest } from "../../lib/request-boundary";
 import { Suspense } from "react";
 import { connection } from "next/server";
-import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
 import { FeedClient } from "../../components/feed/feed-client";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
@@ -35,17 +34,12 @@ function FeedShellFallback() {
 async function FeedSurface() {
   await connection();
   const hdrs = await headers();
-  const data = await getFeedPageData(!isRemoteRequest(hdrs) || allowsTailnetMedia(hdrs), !!tailnetPath(hdrs));
+  const data = await getFeedPageData(!isRemoteRequest(hdrs) || allowsTailnetMedia(hdrs));
 
   return (
     <CinemaShell
       active="feed"
       hasSpaceAttention={data.hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       <NotificationsSeenMarker />
       <FeedClient initialData={data} />

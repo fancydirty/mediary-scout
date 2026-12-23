@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 vi.mock("../../../../lib/workflow-runtime", async () => {
   const actual = await vi.importActual<typeof import("../../../../lib/workflow-runtime")>(
@@ -56,7 +57,7 @@ describe("POST /api/auth/password", () => {
     vi.mocked(runtime.hasLoginPassword).mockResolvedValue(false);
     const res = await POST(post());
     expect(res.status).toBe(200);
-    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse");
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse", true);
   });
 
   it("lets a signed-in owner change an existing password over the tunnel", async () => {

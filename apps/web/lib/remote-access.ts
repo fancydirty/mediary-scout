@@ -3,13 +3,12 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import path from "node:path";
 import type { OpenTunnelPromiseClient } from "@opentunnel/client";
 import { DEFAULT_ACCOUNT_ID, type WorkflowRepository } from "@media-track/workflow";
-import { normalizeEmbyOrigin } from "./emby-endpoints";
 import { isDemoMode } from "./demo-mode";
 import { resolveIsDesktop } from "./playback-mode";
-import { authorizeRemoteRequest, BrowserPairing, browserLabel, revokeRemoteBrowsers, setGeneratedPasswordIfNeeded } from "./remote-identity";
+import { advertisedLanOrigin, authorizeRemoteRequest, browserLabel, revokeRemoteBrowsers } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
 import { canManageCinema } from "./sync/access";
-import { clearSingleUserPassword, createLoginSession, getWorkflowRepository, loginAccount, logoutSession, resolveSessionAccountId } from "./workflow-runtime";
+import { clearSingleUserPassword, getWorkflowRepository, loginAccount, logoutSession, resolveSessionAccountId } from "./workflow-runtime";
 
 export type RemotePhase = "off" | "starting" | "online" | "reconnecting" | "error";
 export interface RemoteStatus {
@@ -66,7 +65,6 @@ export class RemoteAccess {
   private phase: RemotePhase = "off";
   private config: LocalConfig | undefined;
   private readonly file: string;
-  private readonly pairing = new BrowserPairing();
   private work: Promise<void> = Promise.resolve();
   private live: { dismiss: () => Promise<void> } | null = null;
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -93,7 +91,7 @@ export class RemoteAccess {
       enabled: c?.enabled === true,
       phase: this.phase,
       address: c?.enabled && c.hostname ? `https://${c.route}.${c.hostname}` : null,
-      lan: normalizeEmbyOrigin(process.env.MEDIA_TRACK_LAN_ORIGIN, "lan") ?? normalizeEmbyOrigin(c?.lan, "lan"),
+      lan: advertisedLanOrigin(process.env.MEDIA_TRACK_LAN_ORIGIN) ?? advertisedLanOrigin(c?.lan),
     };
   }
 
@@ -173,7 +171,7 @@ export class RemoteAccess {
             return false;
           }
           const verdict = await authorizeRemoteRequest(req, async cookie =>
-            (await resolveSessionAccountId(cookie, true)) === DEFAULT_ACCOUNT_ID);
+            (await resolveSessionAccountId(cookie, { remoteEntry: "opentunnel", remoteOrigin: "https://" + hostname })) === DEFAULT_ACCOUNT_ID);
           return current() && verdict;
         },
       });
@@ -227,37 +225,31 @@ export class RemoteAccess {
     return answer;
   }
 
-  enable(origin: string) {
+  enable(origin: string | null) {
     return this.serial(async () => {
-      const lan = normalizeEmbyOrigin(origin, "lan");
-      if (!lan || !await canManageCinema(DEFAULT_ACCOUNT_ID, this.deps.repo)) throw new Error("local owner required");
-      // A power failure between persisting "off" and deleting old sessions
-      // must never re-authorize those browsers on the next explicit enable.
-      if (!this.config?.enabled) await revokeRemoteBrowsers(this.deps.repo);
+      if (!await this.authorizedOwner()) throw new Error("Host and password required");
+      if (!this.config?.enabled) await revokeRemoteBrowsers(this.deps.repo, { entry: "opentunnel" });
       const next = this.config ?? { enabled: false, route: randomBytes(16).toString("hex") };
-      const localOnly = /^(?:localhost$|.*\.localhost$|127\.|\[::1\]$)/.test(new URL(lan).hostname);
-      // Commit the operator's explicit choice before touching the password.
-      // No listener opens before the database succeeds. On an interrupted
-      // first setup, restore() sees no password and retires this consent.
-      this.store({ ...next, enabled: true, ...(localOnly ? {} : { lan }) });
-      let password;
-      try { password = await setGeneratedPasswordIfNeeded(this.deps.repo); }
-      catch (error) {
-        if (!next.enabled) await this.turnOff();
-        throw error;
-      }
+      const lan = advertisedLanOrigin(origin);
+      this.store({ ...next, enabled: true, ...(lan && { lan }) });
       this.restore();
-      return password;
     });
   }
 
-  login(password: string, throttleKey: string, origin: string | null, userAgent: string) {
+  login(password: string, throttleKey: string, origin: string, userAgent: string, remember: boolean) {
     // Serialize session creation with consent and revocation. A slow password
     // check must not create a new trusted session after the switch is turned off.
     return this.serial(async () => {
       const { address, phase } = this.status();
       if (!origin || origin !== address || phase !== "online" || !await this.checkOwner()) return null;
-      return loginAccount("", password, throttleKey, browserLabel(userAgent));
+      const result = await loginAccount("", password, throttleKey, {
+        remoteDevice: browserLabel(userAgent), remoteEntry: "opentunnel", remoteOrigin: origin, remember,
+      });
+      if (result.ok && (this.phase !== "online" || this.status().address !== origin || !await this.checkOwner())) {
+        await logoutSession(result.signedCookie, { remoteEntry: "opentunnel", remoteOrigin: origin });
+        return null;
+      }
+      return result;
     });
   }
 
@@ -278,13 +270,12 @@ export class RemoteAccess {
       // Even a read-only volume must not leave a running bridge exposed.
       if (this.config) this.config.enabled = false;
       try { await this.shutdown(); }
-      finally { await revokeRemoteBrowsers(this.deps.repo); }
+      finally { await revokeRemoteBrowsers(this.deps.repo, { entry: "opentunnel" }); }
     }
   }
 
   async shutdown() {
     this.generation++;
-    this.pairing.clear();
     clearTimeout(this.retryTimer);
     this.phase = "off";
     const live = this.live;
@@ -292,36 +283,6 @@ export class RemoteAccess {
     await live?.dismiss();
   }
 
-  issuePairing() {
-    return this.serial(async () => {
-      const { address, phase } = this.status();
-      const owner = await this.checkOwner();
-      if (!address || phase !== "online" || !owner?.passwordHash) throw new Error("unavailable");
-      return this.pairing.issue(address, owner.passwordHash);
-    });
-  }
-
-  pairingStatus() { return this.pairing.status(); }
-
-  cancelPairing(key: string) {
-    return this.serial(async () => this.pairing.clear(key));
-  }
-
-  pair(code: string, origin: string, userAgent: string) {
-    return this.serial(async () => {
-      const { address, phase } = this.status();
-      const owner = await this.checkOwner();
-      if (address !== origin || phase !== "online" || !owner?.passwordHash ||
-          !this.pairing.take(code, origin, owner.passwordHash)) return null;
-      const cookie = await createLoginSession(DEFAULT_ACCOUNT_ID, browserLabel(userAgent));
-      if ((await this.deps.repo.getAccountById(DEFAULT_ACCOUNT_ID))?.passwordHash !== owner.passwordHash) {
-        await logoutSession(cookie);
-        return null;
-      }
-      this.pairing.confirm(code);
-      return cookie;
-    });
-  }
 }
 
 // Next bundles instrumentation, route handlers and Server Components separately.

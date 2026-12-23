@@ -13,6 +13,7 @@ vi.mock("../lib/workflow-runtime", () => {
     }
   }
   return {
+    requireAuthenticatedAccountId: async () => "acct_default",
     importForeignWorkFiles: (...args: unknown[]) => importForeignWorkFiles(...args),
     isUpdateInProgress: () => isUpdateInProgress(),
     UpdateInProgressError,

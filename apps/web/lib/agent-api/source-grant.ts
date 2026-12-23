@@ -4,7 +4,7 @@ import { z } from "zod";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
 import { isDemoMode } from "../demo-mode";
 import { resolveIsDesktop } from "../playback-mode";
-import { localControlOrigin } from "../remote-identity";
+import { localControlOrigin, sourceAgentOrigin } from "../remote-identity";
 import { resolveRequestOriginOrNull } from "../request-origin";
 import { isSourceSetupHost } from "../source-setup-host";
 import { isSameOriginMutation } from "../subtitle-api-auth";
@@ -28,6 +28,7 @@ type Stage = { status: "waiting" } | { status: "finished" }
   | { status: "approved"; proof: Buffer };
 interface Grant {
   origin: string;
+  agentOrigin: string;
   owner: string;
   browser: Buffer;
   ticket: Buffer;
@@ -52,13 +53,16 @@ function localPeer(value: string) {
 
 function originFor(req: NextRequest, browser: boolean) {
   if (isDemoMode() || resolveIsDesktop()) return null;
+  if (browser) {
+    const origin = resolveRequestOriginOrNull(req.headers);
+    return sourceAgentOrigin(req.headers) && isSameOriginMutation(req) && req.headers.get("origin") === origin ? origin : null;
+  }
   const origin = localControlOrigin(req.headers);
   if (!origin || origin !== resolveRequestOriginOrNull(req.headers) || !isSourceSetupHost(new URL(origin).hostname)) return null;
   for (const header of ["x-forwarded-for", "x-real-ip"]) {
     const peers = req.headers.get(header);
     if (peers !== null && !peers.split(",").every(localPeer)) return null;
   }
-  if (browser) return isSameOriginMutation(req) && req.headers.get("origin") === origin ? origin : null;
   return req.headers.has("origin") || req.headers.has("sec-fetch-site") ? null : origin;
 }
 
@@ -88,7 +92,7 @@ export function isSourceSetupBearer(req: NextRequest) {
 export async function hasSourceGrant(req: NextRequest): Promise<boolean> {
   const grant = live();
   const proof = proofFor(req);
-  if (!proof || grant?.stage.status !== "approved" || grant.origin !== originFor(req, false) ||
+  if (!proof || grant?.stage.status !== "approved" || grant.agentOrigin !== originFor(req, false) ||
     !timingSafeEqual(grant.stage.proof, digest(proof))) return false;
   const owner = await currentOwner(false);
   // Recheck identity and expiry after the last await. Approval is never
@@ -120,7 +124,7 @@ function browserStep(req: NextRequest, origin: string, owner: string, input: z.i
     const ticket = nonce();
     const secret = nonce();
     const expires = Date.now() + WAIT_MS;
-    state[SESSION] = { origin, owner, expires, ticket: digest(ticket), browser: digest(secret), stage: { status: "waiting" } };
+    state[SESSION] = { origin, agentOrigin: sourceAgentOrigin(req.headers)!, owner, expires, ticket: digest(ticket), browser: digest(secret), stage: { status: "waiting" } };
     const response = reply({ status: "waiting", ticket, expiresAt: new Date(expires).toISOString() });
     response.cookies.set(cookieName, secret, { path: "/api/settings/source-setup", httpOnly: true,
       secure: origin.startsWith("https:"), sameSite: "strict", maxAge: (WAIT_MS + ACCESS_MS) / 1000 });
@@ -142,7 +146,7 @@ async function agentStep(req: NextRequest, origin: string, input: z.infer<typeof
   const grant = live();
   if (!grant || !timingSafeEqual(grant.ticket, digest(input.ticket))) return expired();
   const token = proofFor(req);
-  if (!token || token.endsWith(input.ticket) || grant.origin !== origin) return deny();
+  if (!token || token.endsWith(input.ticket) || grant.agentOrigin !== origin) return deny();
   const owner = await currentOwner(false);
   if (grant !== live() || grant.stage.status === "finished") return expired();
   if (grant.owner !== owner) return deny();

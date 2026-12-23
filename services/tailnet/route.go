@@ -26,7 +26,6 @@ const (
 	privateDERP      route = "private-derp"
 	derp             route = "derp"
 	unknown          route = "unknown"
-	secretHeader           = "X-Mediary-Link"
 	pathHeader             = "X-Mediary-Path"
 	streamHeader           = "X-Mediary-Video"
 	streamInterval         = 750 * time.Millisecond
@@ -123,9 +122,19 @@ func (s *guardedStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func newProxy(target, secret, host string, initial, check lookup) http.Handler {
+func newProxy(target, secret, origin string, initial, check lookup) http.Handler {
+	endpoint, err := url.Parse(origin)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" || origin != endpoint.Scheme+"://"+endpoint.Hostname() {
+		panic("invalid listener origin")
+	}
+	host := endpoint.Hostname()
+	https := endpoint.Scheme == "https"
+	port := ":80"
+	if https {
+		port = ":443"
+	}
 	dest, err := url.Parse(target)
-	if err != nil || dest.Scheme != "http" || dest.Hostname() != "127.0.0.1" || dest.Port() == "" || host == "" || secret == "" {
+	if err != nil || dest.Scheme != "http" || dest.Hostname() != "127.0.0.1" || dest.Port() == "" || secret == "" {
 		panic("invalid local ingress")
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: 16, DisableCompression: true, IdleConnTimeout: 30 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
@@ -137,26 +146,22 @@ func newProxy(target, secret, host string, initial, check lookup) http.Handler {
 			p.Out.URL.Host = dest.Host
 			p.Out.URL.RawQuery = p.In.URL.RawQuery
 			p.Out.Host = host
-			p.Out.Header.Del("X-Mediary-Remote")
-			p.Out.Header.Del("X-Mediary-Proof")
-			p.Out.Header.Del(streamHeader)
-			p.Out.Header.Set(secretHeader, secret)
-			p.Out.Header.Set("X-Mediary-Peer", p.In.Context().Value(peerKey{}).(netip.Addr).String())
-			p.Out.Header.Set(pathHeader, string(p.In.Context().Value(routeKey{}).(route)))
+			p.Out.Trailer = nil
+			stripInbound(p.Out.Header)
+			bridge := p.In.Context().Value(bridgeKey{}).(bridgeRequest)
+			bridge.sign(p.Out, secret, origin, p.In.RequestURI)
 		},
 		ModifyResponse: func(res *http.Response) error {
 			// An explicit media marker covers arbitrary container/MIME types.
 			// A video response is still protected if a proxy loses the marker.
 			marked := res.Header.Get(streamHeader) == "1" || strings.HasPrefix(
 				strings.ToLower(res.Header.Get("Content-Type")), "video/")
-			res.Header.Del(streamHeader)
-			res.Header.Del(secretHeader)
-			res.Header.Del(pathHeader)
-			res.Header.Del("X-Mediary-Peer")
+			stripInternal(res.Header)
 			if marked && (res.StatusCode == http.StatusOK || res.StatusCode == http.StatusPartialContent) && res.Request.Method != http.MethodHead {
 				ctx := res.Request.Context()
-				ip := ctx.Value(peerKey{}).(netip.Addr)
-				if !ctx.Value(routeKey{}).(route).streams() || !check(ctx, ip).streams() {
+				bridge := ctx.Value(bridgeKey{}).(bridgeRequest)
+				ip := bridge.peer
+				if !bridge.path.streams() || !check(ctx, ip).streams() {
 					return errRouteChanged
 				}
 				res.Body = newGuardedStream(ctx, res.Body, ip, check)
@@ -172,25 +177,25 @@ func newProxy(target, secret, host string, initial, check lookup) http.Handler {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		port := ":80"
-		if r.TLS != nil {
-			port = ":443"
-		}
-		if !strings.EqualFold(r.Host, host) && !strings.EqualFold(r.Host, host+port) {
+		if (r.TLS != nil) != https || (!strings.EqualFold(r.Host, host) && !strings.EqualFold(r.Host, host+port)) {
 			w.WriteHeader(421)
 			return
 		}
 		addr, e := netip.ParseAddrPort(r.RemoteAddr)
-		if e != nil || r.URL.IsAbs() || r.Method == "CONNECT" || !strings.HasPrefix(r.RequestURI, "/") || strings.HasPrefix(r.RequestURI, "//") || r.Header.Get("Upgrade") != "" {
+		if e != nil || r.RequestURI != r.URL.RequestURI() || r.URL.IsAbs() || r.Method == "CONNECT" || !strings.HasPrefix(r.RequestURI, "/") || strings.HasPrefix(r.RequestURI, "//") || r.Header.Get("Upgrade") != "" {
 			w.WriteHeader(400)
 			return
 		}
+		bodyHash, cleanup, status := bindBody(r)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
 		ip := addr.Addr().Unmap()
-		ctx := context.WithValue(r.Context(), peerKey{}, ip)
-		ctx = context.WithValue(ctx, routeKey{}, initial(ctx, ip))
-		proxy.ServeHTTP(w, r.WithContext(ctx))
+		bridge := bridgeRequest{peer: ip, path: initial(r.Context(), ip), bodyHash: bodyHash}
+		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), bridgeKey{}, bridge)))
 	})
 }
-
-type peerKey struct{}
-type routeKey struct{}

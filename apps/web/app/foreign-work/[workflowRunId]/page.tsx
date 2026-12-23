@@ -2,7 +2,6 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { ArrowLeft, Film, Home, TriangleAlert } from "lucide-react";
-import { AccountIdentityLoader } from "../../../components/account-identity-loader";
 import { CinemaShell } from "../../../components/cinema-shell";
 import { ForeignWorkImportForm } from "../../../components/foreign-work-import-form";
 import { getHasSpaceAttention } from "../../../lib/cinema-library";
@@ -68,11 +67,6 @@ async function ForeignWorkSurface({
       active="feed"
       storageId={workspace.activeStorageId}
       hasSpaceAttention={hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       <div className="m2-container pt-8 pb-16">
         <div className="mx-auto mb-6 flex w-full max-w-[820px] flex-wrap items-center gap-2.5">

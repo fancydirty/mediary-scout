@@ -55,7 +55,7 @@ docker compose up -d
 | 适合 | 自己用，Mac / Windows | NAS、服务器，常开 |
 | 播放 | 本机播放器 | 网页、外部播放器、可选虚拟 Emby |
 | 定时追踪 | 启动时合并补跑当天已错过的巡检 | 可全天运行 |
-| 手机、出门访问 | 仅本机 | OpenTunnel 扫码登录或[内置 Tailscale 私网](docs/deploy.md#tailscale-私有组网) |
+| 手机、出门访问 | 仅本机 | OpenTunnel 密码解锁或[内置 Tailscale 私网](docs/deploy.md#tailscale-私有组网) |
 
 **本分支的 2.0 连好网盘就能让 Cue 找片、交办获取。** 按需使用 [Exa 免密联网补查](docs/web-research.md)，公共额度有限。定时追更需要[接入自己的搜索服务](docs/sources.md)。整理、播放已有媒体无需配置片源。
 

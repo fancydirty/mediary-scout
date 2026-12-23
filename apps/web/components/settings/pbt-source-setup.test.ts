@@ -43,7 +43,7 @@ function reset() {
 }
 afterEach(reset);
 
-const props = { desktop: false, local: true, repair: false, missing: ["夸克网盘"], configured: false, children: "手动接入" };
+const props = { desktop: false, agentOrigin: "http://192.168.2.3:3000", repair: false, missing: ["夸克网盘"], configured: false, children: "手动接入" };
 function render() {
   index = 0;
   const tree = SourceSetup(props);
@@ -72,7 +72,7 @@ it("keeps polling the original ticket through batched preview, hide and repeated
     const ticket = "A".repeat(43);
     const requests: Array<{ path: string; operation?: string; ticket?: string }> = [];
     let pending = false;
-    vi.stubGlobal("window", { location: { origin: "http://192.168.2.3:3000" } });
+    vi.stubGlobal("window", { location: { origin: "https://cinema.example" } });
     vi.stubGlobal("sessionStorage", { getItem: () => null, setItem: vi.fn() });
     vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
       const data = JSON.parse(String(init.body)) as { operation?: string; ticket?: string };
@@ -103,16 +103,16 @@ it("keeps polling the original ticket through batched preview, hide and repeated
     expect(requests.some(r => r.operation === "status" && r.ticket === ticket)).toBe(true);
     expect(requests.every(r => r.operation === "begin" || (r.operation === "status" && r.ticket === ticket))).toBe(true);
     expect(copy).toHaveBeenCalledTimes(1 + clicks.filter(toggle => !toggle).length);
-    expect(copy.mock.calls.every(([value]) => value.includes(ticket))).toBe(true);
+    expect(copy.mock.calls.every(([value]) => value.includes(ticket) && value.includes(props.agentOrigin) && !value.includes("cinema.example"))).toBe(true);
   }), { examples: [[[true]], [[false, true]]], numRuns: 12 });
 });
 
-it("does not ask a viewer to pair from a remote connection, or a configured owner to repeat setup", () => {
+it("does not offer a prompt without a verified helper address, or a configured owner to repeat setup", () => {
   const output = (extra: Partial<typeof props>) => {
     reset();
     return renderToStaticMarkup(createElement(SourceSetup, { ...props, ...extra }));
   };
-  expect(output({ local: false })).not.toContain("复制给编程助手");
+  expect(output({ agentOrigin: "" })).not.toContain("复制给编程助手");
   expect(output({ missing: [], configured: true })).not.toContain("复制给编程助手");
   expect(output({ desktop: true })).toContain("复制给编程助手");
   expect(output({ desktop: true, repair: true })).toContain("检查片源");

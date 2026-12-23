@@ -1,40 +1,41 @@
 import { afterEach, expect, it, vi } from "vitest";
-import {
-  clearTmdbApiKeyAction,
-  regenerateVirtualEmbyTokenAction,
-  removeConnectorAction,
-  setVirtualEmbyEnabledAction,
-  unbindStorageAction,
-} from "./actions";
+import { DEFAULT_ACCOUNT_ID } from "@media-track/workflow";
+import { stampTailnetHeaders } from "../lib/tailnet-media";
+import { clearTmdbApiKeyAction, regenerateVirtualEmbyTokenAction, removeConnectorAction,
+  setVirtualEmbyEnabledAction, unbindStorageAction } from "./actions";
 import { saveAutoUpdateAction, startUpdateAction } from "./update-actions";
+import { getWorkflowRepository, TMDB_API_KEY_SETTING_KEY } from "../lib/workflow-runtime";
 
+const state = vi.hoisted(() => ({ headers: new Headers(), update: vi.fn(async () => ({ok:true})) }));
 vi.mock("server-only", () => ({}));
-vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-mediary-remote": "tailscale" }) }));
-vi.mock("../lib/workflow-runtime", () => ({
-  requireAuthenticatedAccountId: async () => "acct_default",
-  getWorkflowRepository: () => {
-    throw new Error("should not reach host settings");
-  },
-}));
-vi.mock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: async () => true }));
+vi.mock("next/headers", () => ({ headers: async () => state.headers }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("../lib/update-view-server", () => ({ loadUpdateView: async () => ({ available: { tag: "test" } }) }));
-vi.mock("../lib/updater-client", () => ({
-  requestUpdate: async () => {
-    throw new Error("should not reach updater");
-  },
-}));
-afterEach(() => vi.unstubAllEnvs());
+vi.mock("../lib/updater-client", () => ({ requestUpdate: state.update }));
+afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
-it("blocks host settings at the Server Action boundary even with an owner's browser session", async () => {
-  vi.stubEnv("MEDIA_TRACK_TAILNET", "1");
-  for (const access of [
-    () => setVirtualEmbyEnabledAction(false),
-    () => regenerateVirtualEmbyTokenAction(),
-    () => unbindStorageAction("owned"),
-    () => removeConnectorAction("test"),
-    () => clearTmdbApiKeyAction(),
-    () => startUpdateAction("test"),
-    () => saveAutoUpdateAction(true, "04:00"),
-  ])
-    await expect(access()).rejects.toThrow("局域网");
+it.each(["direct", "peer-relay", "private-derp", "derp", "unknown"])("grants host actions only after verification, independent of the %s media path", async path => {
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE","0");
+  const repo = getWorkflowRepository();
+  await repo.setAccountSetting(DEFAULT_ACCOUNT_ID, TMDB_API_KEY_SETTING_KEY, "placeholder");
+  const raw = { host: "100.77.1.9", "x-mediary-remote":"tailscale", "x-mediary-route":path };
+  state.headers = new Headers(raw);
+  expect((await setVirtualEmbyEnabledAction(false)).ok).toBe(false);
+  expect((await regenerateVirtualEmbyTokenAction()).ok).toBe(false);
+  expect((await unbindStorageAction("owned")).ok).toBe(false);
+  expect((await removeConnectorAction("test")).ok).toBe(false);
+  expect((await clearTmdbApiKeyAction()).success).toBe(false);
+  expect((await startUpdateAction("test")).ok).toBe(false);
+  expect((await saveAutoUpdateAction(true,"04:00")).ok).toBe(false);
+  expect(await repo.getAccountSetting(DEFAULT_ACCOUNT_ID, TMDB_API_KEY_SETTING_KEY)).toBe("placeholder");
+  expect(state.update).not.toHaveBeenCalled();
+  stampTailnetHeaders(raw,path);
+  state.headers = new Headers(raw);
+  expect((await clearTmdbApiKeyAction()).success).toBe(true);
+  expect(await repo.getAccountSetting(DEFAULT_ACCOUNT_ID, TMDB_API_KEY_SETTING_KEY)).toBe("");
+  expect((await setVirtualEmbyEnabledAction(false)).ok).toBe(true);
+  expect((await saveAutoUpdateAction(true,"04:00")).ok).toBe(true);
+  expect((await startUpdateAction("test")).ok).toBe(true);
+  expect(state.update).toHaveBeenCalledTimes(1);
 });

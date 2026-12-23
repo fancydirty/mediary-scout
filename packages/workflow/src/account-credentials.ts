@@ -27,7 +27,9 @@ export interface Account {
 
 /** A login session row; the signed httpOnly cookie carries its id. */
 export interface Session {
-  /** Only browser sessions issued at this instance's OpenTunnel entrance. */
+  /** Legacy sessions without both fields cannot unlock a public entrance. */
+  remoteEntry?: "opentunnel" | "proxy";
+  remoteOrigin?: string;
   remoteDevice?: string;
   id: string;
   accountId: string;

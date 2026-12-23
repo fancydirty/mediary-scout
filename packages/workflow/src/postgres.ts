@@ -216,6 +216,9 @@ const SCHEMA = `
     created_at text NOT NULL
   );
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_device text;
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_entry text;
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_origin text;
+  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL;
   CREATE TABLE IF NOT EXISTS connected_storages (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -2004,41 +2007,51 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
     if (!hash) return false;
-    await this.ensureSchema();
-    const updated = await this.pool.query(
-      "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId],
-    );
-    return updated.rowCount === 1;
+    return this.withTransaction(async client => {
+      const updated = await client.query(
+        "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId]);
+      if (!updated.rowCount) return false;
+      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+      return true;
+    });
   }
 
   async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
     await this.ensureSchema();
     const result = await this.pool.query<Session>(
-      `SELECT id, account_id AS "accountId", expires_at AS "expiresAt", created_at AS "createdAt", remote_device AS "remoteDevice"
+      `SELECT id, account_id AS "accountId", expires_at AS "expiresAt", created_at AS "createdAt", remote_device AS "remoteDevice", remote_origin AS "remoteOrigin", remote_entry AS "remoteEntry"
        FROM sessions WHERE account_id = $1 AND expires_at > $2 AND remote_device IS NOT NULL ORDER BY created_at DESC`,
       [accountId, now],
     );
     return result.rows;
   }
 
-  async createSession(session: Session): Promise<void> {
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
     await this.ensureSchema();
-    await this.pool.query(
-      "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device) VALUES ($1, $2, $3, $4, $5)",
-      [session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null],
+    // FOR SHARE serializes a successful insert with the password UPDATE. Its
+    // following DELETE sees this insert even when the reset had to wait.
+    const result = await this.pool.query(
+      `INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry)
+       SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $8::text IS NULL OR EXISTS (
+         SELECT 1 FROM accounts WHERE id = $2 AND password_hash = $8 FOR SHARE)`,
+      [session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null,
+        session.remoteOrigin ?? null, session.remoteEntry ?? null, expectedHash ?? null],
     );
+    return result.rowCount === 1;
   }
 
   async getSession(id: string): Promise<Session | null> {
     await this.ensureSchema();
     const result = await this.pool.query(
-      "SELECT id, account_id, expires_at, created_at, remote_device FROM sessions WHERE id = $1",
+      "SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry FROM sessions WHERE id = $1",
       [id],
     );
     const row = result.rows[0];
     return row
       ? {
           ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+          ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+          ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
           id: String(row.id),
           accountId: String(row.account_id),
           expiresAt: String(row.expires_at),
@@ -2069,8 +2082,10 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    await this.ensureSchema();
-    await this.pool.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
+    await this.withTransaction(async client => {
+      await client.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
+      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+    });
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {

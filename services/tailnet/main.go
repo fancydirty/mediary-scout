@@ -1,4 +1,4 @@
-// Command mediary-tailnet owns one unprivileged, tailnet-only HTTP listener.
+// Command mediary-tailnet owns the tailnet-only HTTP and optional TLS listeners.
 // Its local parent provides the loopback target on stdin and owns its lifetime.
 // Stdout is a private control pipe, never an application log.
 package main
@@ -38,10 +38,11 @@ type config struct {
 	HTTPS     bool   `json:"https"`
 }
 type status struct {
-	Phase    string `json:"phase"`
-	AuthURL  string `json:"authUrl,omitempty"`
-	Address  string `json:"address,omitempty"`
-	CanHTTPS bool   `json:"canHttps,omitempty"`
+	Phase     string `json:"phase"`
+	AuthURL   string `json:"authUrl,omitempty"`
+	Address   string `json:"address,omitempty"`
+	IPAddress string `json:"ipAddress,omitempty"`
+	CanHTTPS  bool   `json:"canHttps,omitempty"`
 }
 
 func main() {
@@ -81,16 +82,21 @@ func address(st *ipnstate.Status, https bool) status {
 		name := strings.TrimSuffix(st.Self.DNSName, ".")
 		available := st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled &&
 			strings.HasSuffix(name, ".ts.net") && slices.Contains(st.CertDomains, name)
-		if https {
-			if !available {
-				return status{Phase: "needs-https"}
-			}
-			return status{Phase: "online", Address: "https://" + name, CanHTTPS: true}
-		}
+		var ipAddress string
 		for _, ip := range st.TailscaleIPs {
 			if netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
-				return status{Phase: "online", Address: "http://" + ip.String(), CanHTTPS: available}
+				ipAddress = "http://" + ip.String()
+				break
 			}
+		}
+		if https {
+			if !available {
+				return status{Phase: "needs-https", IPAddress: ipAddress}
+			}
+			return status{Phase: "online", Address: "https://" + name, IPAddress: ipAddress, CanHTTPS: true}
+		}
+		if ipAddress != "" {
+			return status{Phase: "online", Address: ipAddress, IPAddress: ipAddress, CanHTTPS: available}
 		}
 	}
 	return status{Phase: "starting"}
@@ -99,8 +105,9 @@ func address(st *ipnstate.Status, https bool) status {
 // A temporary control-plane outage alone does not break local WireGuard
 // connectivity. Keep the listener, but continue checking each media path.
 func continueListener(old, next status) status {
-	if next.Phase == "reconnecting" && old.Address != "" {
+	if next.Phase == "reconnecting" && (old.Address != "" || old.IPAddress != "") {
 		next.Address = old.Address
+		next.IPAddress = old.IPAddress
 		next.CanHTTPS = old.CanHTTPS
 	}
 	return next
@@ -167,6 +174,58 @@ func (r *routes) initial(ctx context.Context, ip netip.Addr) route {
 	return path
 }
 
+// The only production listen function is tsnet.Server.Listen. Each origin has
+// its own server so changing DNS or certificate state cannot drop IP streams.
+type privateListeners struct {
+	servers     map[string]*http.Server
+	listen      func(string, string) (net.Listener, error)
+	certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	handler     func(string) http.Handler
+	errs        chan error
+}
+
+func (ls *privateListeners) update(ctx context.Context, next status) error {
+	for origin, s := range ls.servers {
+		if origin != next.IPAddress && origin != next.Address {
+			_ = s.Close()
+			delete(ls.servers, origin)
+		}
+	}
+	for _, origin := range []string{next.IPAddress, next.Address} {
+		if origin == "" || ls.servers[origin] != nil {
+			continue
+		}
+		port := ":80"
+		name, secure := strings.CutPrefix(origin, "https://")
+		if secure {
+			port = ":443"
+		}
+		ln, err := ls.listen("tcp", port)
+		if err != nil {
+			return err
+		}
+		if secure {
+			ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if !strings.EqualFold(hi.ServerName, name) {
+					return nil, errors.New("unexpected service name")
+				}
+				return ls.certificate(hi)
+			}})
+		}
+		server := &http.Server{Handler: ls.handler(origin), ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 120 * time.Second, IdleTimeout: 75 * time.Second, MaxHeaderBytes: 16 * 1024}
+		ls.servers[origin] = server
+		go func() {
+			if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				select {
+				case ls.errs <- err:
+				case <-ctx.Done():
+				}
+			}
+		}()
+	}
+	return nil
+}
+
 func run(ctx context.Context, cfg config) error {
 	if err := os.MkdirAll(cfg.Directory, 0700); err != nil {
 		return err
@@ -180,16 +239,28 @@ func run(ctx context.Context, cfg config) error {
 	paths := routes{lc: lc, warmed: make(map[netip.Addr]time.Time)}
 	dest := "http://127.0.0.1:" + strconv.Itoa(cfg.Port)
 	out := json.NewEncoder(os.Stdout)
-	var server *http.Server
-	closeServer := func() {
-		if server != nil {
-			_ = server.Close()
-			server = nil
-		}
+	listeners := privateListeners{
+		servers: make(map[string]*http.Server), listen: srv.Listen, certificate: lc.GetCertificate, errs: make(chan error, 2),
+		handler: func(origin string) http.Handler {
+			return newProxy(dest, cfg.Secret, origin, paths.initial, paths.current)
+		},
 	}
-	defer closeServer()
+	defer listeners.update(ctx, status{})
 	var last status
-	errs := make(chan error, 1)
+	publish := func(current status) error {
+		if current == last {
+			return nil
+		}
+		if err := listeners.update(ctx, current); err != nil {
+			return err
+		}
+		if err := out.Encode(current); err != nil {
+			return err
+		}
+		last = current
+		return nil
+	}
+	var retryCert time.Time
 	for ctx.Err() == nil {
 		child, stop := context.WithTimeout(ctx, 4*time.Second)
 		st, e := lc.StatusWithoutPeers(child)
@@ -199,54 +270,27 @@ func run(ctx context.Context, cfg config) error {
 			current = status{Phase: "reconnecting"}
 		}
 		current = continueListener(last, current)
-		if current.Address != last.Address {
-			closeServer()
-			if current.Address != "" {
-				u, err := url.Parse(current.Address)
-				if err != nil {
-					return err
-				}
-				port := ":80"
-				if cfg.HTTPS {
-					// A certificate domain being allowed does not guarantee issuance.
-					// Don't advertise an HTTPS origin until its first cert is ready.
-					obtain, done := context.WithTimeout(ctx, 90*time.Second)
-					_, _, issueErr := lc.CertPair(obtain, u.Hostname())
-					done()
-					if issueErr != nil {
-						return issueErr
-					}
-					port = ":443"
-				}
-				ln, err := srv.Listen("tcp", port)
-				if err != nil {
-					return err
-				}
-				if cfg.HTTPS {
-					ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-						if !strings.EqualFold(hi.ServerName, u.Hostname()) {
-							return nil, errors.New("unexpected service name")
-						}
-						return lc.GetCertificate(hi)
-					}})
-				}
-				handler := newProxy(dest, cfg.Secret, u.Hostname(), paths.initial, paths.current)
-				server = &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 75 * time.Second, MaxHeaderBytes: 16 * 1024}
-				go func(s *http.Server, l net.Listener) {
-					if err := s.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-						select {
-						case errs <- err:
-						case <-ctx.Done():
-						}
-					}
-				}(server, ln)
-			}
-		}
-		if current != last {
-			if err := out.Encode(current); err != nil {
+		if name, https := strings.CutPrefix(current.Address, "https://"); https && current.Address != last.Address {
+			// Keep the IP usable while the first certificate is pending, unavailable
+			// or rate-limited. Never advertise the DNS address until issuance succeeds.
+			pending := status{Phase: "needs-https", IPAddress: current.IPAddress, CanHTTPS: true}
+			if err := publish(pending); err != nil {
 				return err
 			}
-			last = current
+			if time.Now().Before(retryCert) {
+				current = pending
+			} else {
+				obtain, done := context.WithTimeout(ctx, 90*time.Second)
+				_, _, issueErr := lc.CertPair(obtain, name)
+				done()
+				if issueErr != nil {
+					retryCert = time.Now().Add(time.Minute)
+					current = pending
+				}
+			}
+		}
+		if err := publish(current); err != nil {
+			return err
 		}
 		interval := time.Second
 		if current.Phase == "online" {
@@ -255,7 +299,7 @@ func run(ctx context.Context, cfg config) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-errs:
+		case err := <-listeners.errs:
 			return err
 		case <-time.After(interval):
 		}

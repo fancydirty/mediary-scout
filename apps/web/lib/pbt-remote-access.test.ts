@@ -1,12 +1,12 @@
+import type { RemoteIngressOptions } from "./remote-ingress";
 import { EventEmitter, on } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import fc from "fast-check";
-import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, verifyPassword } from "@media-track/workflow";
-import { BrowserPairing, PAIR_WINDOW_MS, authorizeRemoteRequest, localControlOrigin, revokeRemoteBrowsers, remoteBrowsers } from "./remote-identity";
+import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
+import { advertisedLanOrigin, authorizeRemoteRequest, localControlOrigin, revokeRemoteBrowsers, remoteBrowsers } from "./remote-identity";
 import { RemoteAccess, supportsRemoteAccess } from "./remote-access";
 import type { OpenTunnelClientEvent, OpenTunnelPromiseClient } from "@opentunnel/client";
 
@@ -44,36 +44,13 @@ describe("remote access", () => {
     }
   });
 
-  it("an invitation is bound to the active hostname, password and a single exchange", () => {
-    fc.assert(fc.property(fc.integer({ min: 0, max: PAIR_WINDOW_MS - 1 }), fc.string({maxLength: 30}), (delta, junk) => {
-      const codes = new BrowserPairing();
-      const first = codes.issue(origin, "hash", 1);
-      const {url,expires,key} = codes.issue(origin, "hash", 10);
-      const code = url.split("#pair=")[1]!;
-      codes.clear(first.key);
-      expect(codes.status(10)).toEqual({ key, confirmed: false });
-      expect(key).not.toBe(code);
-      expect(url.split("#")[0]).toBe(origin + "/login");
-      expect(codes.take(first.url.split("=")[1]!,origin,"hash",10)).toBe(false);
-      expect(codes.take(code,origin,"new-hash",10)).toBe(false);
-      expect(codes.take(code,origin + ".elsewhere","hash",10)).toBe(false);
-      expect(codes.take(junk,origin,"hash",10)).toBe(false);
-      expect(codes.take(code,origin,"hash",10+delta)).toBe(true);
-      expect(codes.take(code,origin,"hash",10+delta)).toBe(false);
-      codes.confirm(code);
-      expect(codes.status(10+delta)).toEqual({ key, confirmed: true });
-      expect(codes.status(expires)).toBeNull();
-      const cancelled = codes.issue(origin,"hash",10);
-      codes.clear(cancelled.key);
-      expect(codes.take(cancelled.url.split("=")[1]!,origin,"hash",11)).toBe(false);
-      const another = codes.issue(origin,"hash",10);
-      expect(codes.take(another.url.split("=")[1]!,origin,"hash",expires)).toBe(false);
-    }));
-  });
-
-  it("only a local browser can control this installation", () => {
+  it("only a local browser can update the saved LAN address", () => {
     const local = {host:"192.168.3.19:3300"};
     expect(localControlOrigin(new Headers(local))).toBe(lan);
+    expect(advertisedLanOrigin(lan)).toBe(lan);
+    for (const address of ["http://localhost:3000", "http://127.0.0.1", "https://cinema.example", "http://100.70.4.8"]) {
+      expect(advertisedLanOrigin(address)).toBeNull();
+    }
     for (const extra of [{"x-mediary-remote":"opentunnel"},{"cf-ray":"here"},{"host":"external.example"}]) {
       expect(localControlOrigin(new Headers({...local,...extra}))).toBeNull();
     }
@@ -89,8 +66,8 @@ describe("remote access", () => {
     expect(await test("/login","POST",{"next-action":"job"})).toBe(false);
     expect(await test("/_next/static/a.js")).toBe(true);
     expect(await test("/api/agent/run")).toBe(false);
-    expect(await test("/api/auth/password","POST",{cookie:"__Host-mt_session=verified"})).toBe(false);
-    expect(await test("/api/remote-access","POST",{cookie:"__Host-mt_session=verified"})).toBe(false);
+    expect(await test("/api/auth/password","POST",{cookie:"__Host-mt_session=verified"})).toBe(true);
+    expect(await test("/api/remote-access","POST",{cookie:"__Host-mt_session=verified"})).toBe(true);
     expect(await test("/Videos/ep/stream")).toBe(true);
     expect(await test("/settings","GET",{cookie:"mt_session=verified"})).toBe("login");
     expect(await test("/settings","GET",{cookie:"__Host-mt_session=bad"})).toBe("login");
@@ -112,7 +89,7 @@ async function fixture() {
   const hostname = "abc123def456.opentunnel.xyz";
   const ensure = vi.fn(async () => identity = { hostname });
   const closeGate = vi.fn(async () => {});
-  const ingress = vi.fn(async (_options: { hostname: string | (() => string | undefined) }) => ({ port: 4661, close: closeGate }));
+  const ingress = vi.fn(async (_options: RemoteIngressOptions) => ({ port: 4661, close: closeGate }));
   let stream = new EventEmitter();
   const connect = vi.fn(async (options: { routes: Record<string,string>; signal: AbortSignal }) => {
     const [route] = Object.keys(options.routes);
@@ -149,18 +126,21 @@ it("consent starts one bridge, reuses the original identity, rejects late events
   a.restore();
   expect(a.status().phase).toBe("off");
   expect(f.ensure).not.toHaveBeenCalled();
-  const [pass,next] = await Promise.all([a.enable(lan), a.enable(lan)]);
-  expect(pass?.length).toBeGreaterThanOrEqual(20);
-  expect(next).toBeNull();
+  await expect(a.enable(lan)).rejects.toThrow();
+  expect(f.connect).not.toHaveBeenCalled();
+  expect((await f.repo.getAccountById(DEFAULT_ACCOUNT_ID))?.passwordHash).toBe("");
+  await f.repo.setAccountPassword(DEFAULT_ACCOUNT_ID,"owner-password");
+  await Promise.all([a.enable(lan),a.enable(null)]);
+  expect(a.status().lan).toBe(lan);
   await nextTurn();
   expect(f.ingress).toHaveBeenCalledTimes(1);
   expect(f.connect.mock.calls[0]![0]).not.toMatchObject({ onRouteConflict: "fail" });
   expect(f.ensure).toHaveBeenCalledTimes(1);
   const account = await f.repo.getAccountById(DEFAULT_ACCOUNT_ID);
-  expect(await verifyPassword(pass!,account!.passwordHash)).toBe(true);
+  expect(account!.passwordHash).toBe("owner-password");
   const file=path.join(f.directory,"access.json");
   expect((await stat(file)).mode & 0o077).toBe(0);
-  expect(await readFile(file,"utf8")).not.toContain(pass);
+  expect(await readFile(file,"utf8")).not.toContain("owner-password");
   const before=a.status();expect(before.phase).toBe("online");
   expect(before.address).toMatch(/^https:\/\/[a-f0-9]{32}\.abc123def456\.opentunnel\.xyz$/);
   f.event({type:"disconnected",reason:"transport"});await nextTurn();expect(a.status().phase).toBe("reconnecting");
@@ -205,21 +185,22 @@ it("revocation exposes neither session id nor another installation's users",asyn
   const now = Date.now();
   const legacy={accountId:DEFAULT_ACCOUNT_ID,id:"kept",expiresAt:new Date(now+30000).toISOString(),createdAt:new Date(now).toISOString()};
   await f.repo.createSession(legacy);
-  await f.repo.createSession({...legacy,id:"sess_private",remoteDevice:"Browser"});
+  await f.repo.createSession({...legacy,id:"sess_private",remoteDevice:"Browser",remoteEntry:"proxy",remoteOrigin:origin});
   const devices=await remoteBrowsers(f.repo);
   expect(devices).toHaveLength(1);expect(JSON.stringify(devices)).not.toContain("sess_private");
-  await revokeRemoteBrowsers(f.repo,devices[0]!.key);
+  await revokeRemoteBrowsers(f.repo,{key:devices[0]!.key});
   expect(await remoteBrowsers(f.repo)).toEqual([]);
   expect(await f.repo.getSession(legacy.id)).toBeTruthy();
 });
 
-it("never leaves an undisclosed random password behind if the volume refuses a write", async () => {
+it("keeps owner credentials unchanged if the volume refuses a write", async () => {
   const f = await fixture();
   const access = f.make();
+  await f.repo.setAccountPassword(DEFAULT_ACCOUNT_ID,"owner");
   // A directory in place of the file fails even when tests run as root.
   await mkdir(path.join(f.directory, "access.json"));
   await expect(access.enable(lan)).rejects.toThrow();
-  expect((await f.repo.getAccountById(DEFAULT_ACCOUNT_ID))?.passwordHash).toBe("");
+  expect((await f.repo.getAccountById(DEFAULT_ACCOUNT_ID))?.passwordHash).toBe("owner");
   expect(access.status().enabled).toBe(false);
   expect(f.connect).not.toHaveBeenCalled();
 });
@@ -230,20 +211,18 @@ const memberships = [
   { enabled: false, evictionNotice: { quarantined: true } },
 ];
 
-it.each(memberships)("retires consent, invitations and only tunnel logins after a role loss (%j)", async membership => {
+it.each(memberships)("retires consent and only tunnel logins after a role loss (%j)", async membership => {
   const f = await fixture();
   const accountId = DEFAULT_ACCOUNT_ID;
   const access = f.make();
   await f.repo.setAccountPassword(accountId, "hash");
   await access.enable(lan);
   await nextTurn();
-  await access.issuePairing();
   const session = { accountId, createdAt: "2026-01-01", expiresAt: "2100-01-01" };
   await f.repo.createSession({ ...session, id: "legacy" });
-  await f.repo.createSession({ ...session, id: "trusted", remoteDevice: "Web" });
+  await f.repo.createSession({ ...session, id: "trusted", remoteDevice: "Web", remoteEntry: "opentunnel", remoteOrigin: access.status().address! });
   await f.repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(membership));
-  await expect(access.issuePairing()).rejects.toThrow();
-  expect(access.pairingStatus()).toBeNull();
+  await access.reconcile();
   expect(access.status()).toMatchObject({ enabled: false, phase: "off", address: null });
   expect(f.closeGate).toHaveBeenCalled();
   expect(await f.repo.getSession("trusted")).toBeNull();

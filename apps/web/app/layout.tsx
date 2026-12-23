@@ -2,13 +2,14 @@ import { Suspense } from "react";
 import { connection } from "next/server";
 import { headers } from "next/headers";
 import { shellSummary } from "../lib/sync/shell-summary";
-import { getCurrentAccountId, getWorkflowRepository } from "../lib/workflow-runtime";
+import { getCurrentAccountId, getWorkflowRepository, currentBrowser } from "../lib/workflow-runtime";
 import type { Metadata } from "next";
 import { Analytics } from "@vercel/analytics/next";
 import "@fontsource-variable/geist";
 import "@fontsource-variable/fraunces";
 import "./mediary-2.css";
-import { AccountIdentityLoader } from "../components/account-identity-loader";
+import { BrowserLock } from "../components/browser-lock";
+import { deviceKey } from "../lib/remote-identity";
 import { CinemaPersistentShell } from "../components/cinema-shell";
 import { isDemoMode } from "../lib/demo-mode";
 
@@ -57,12 +58,14 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
 
 async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
   await connection();
+  let browser;
   let summary: Awaited<ReturnType<typeof shellSummary>>;
   if (isDemoMode()) {
     summary = null;
   } else {
     try {
-      summary = await shellSummary(getWorkflowRepository(), await getCurrentAccountId(), await headers());
+      browser = await currentBrowser(await headers());
+      summary = await shellSummary(getWorkflowRepository(), browser?.accountId ?? await getCurrentAccountId());
     } catch {
       return (
         <main className="m2-cinema-lock">
@@ -77,10 +80,10 @@ async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
       );
     }
   }
-  return (
-    <CinemaPersistentShell initialDevices={summary}
-      accountSlot={<Suspense fallback={null}><AccountIdentityLoader /></Suspense>}>
-      {summary?.access.view === "locked" ? null : children}
-    </CinemaPersistentShell>
-  );
+  const shell = <CinemaPersistentShell initialDevices={summary}>
+    {summary?.access.view === "locked" ? null : children}
+  </CinemaPersistentShell>;
+  return browser
+    ? <BrowserLock sessionKey={deviceKey(browser.id)} expiresAt={browser.expiresAt}>{shell}</BrowserLock>
+    : shell;
 }

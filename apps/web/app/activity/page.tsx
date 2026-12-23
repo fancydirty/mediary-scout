@@ -1,6 +1,5 @@
 import { Suspense } from "react";
 import { connection } from "next/server";
-import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
 import { ActivityFeed } from "../../components/activity-feed";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
@@ -44,11 +43,6 @@ async function ActivitySurface({ searchParams }: { searchParams: Promise<{ w?: s
       active="none"
       storageId={workspace.activeStorageId}
       hasSpaceAttention={hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       <div className="m2-container">
         <h1 className="m2-display mx-auto mt-0 mb-6 w-full max-w-[860px] text-2xl font-semibold text-[var(--m2-ink)]">

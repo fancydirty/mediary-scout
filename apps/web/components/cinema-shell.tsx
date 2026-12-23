@@ -57,16 +57,15 @@ export function deriveCinemaNavTab(pathname: string | null | undefined): CinemaN
   return "none";
 }
 
-export function CinemaPersistentShell({ initialDevices, children, accountSlot }: {
+export function CinemaPersistentShell({ initialDevices, children }: {
   initialDevices?: Status;
-  accountSlot?: ReactNode;
   children: ReactNode;
 }) {
   const pathname = usePathname();
   if (pathname?.startsWith("/login") && initialDevices?.access.view !== "locked") return <>{children}</>;
   return <CinemaAccountProvider initial={initialDevices}>
     <CinemaBoundary>
-      {pathname === "/welcome" ? children : <PersistentShell accountSlot={accountSlot}>{children}</PersistentShell>}
+      {pathname === "/welcome" ? children : <PersistentShell>{children}</PersistentShell>}
     </CinemaBoundary>
   </CinemaAccountProvider>;
 }
@@ -93,10 +92,8 @@ function CinemaBoundary({ children }: { children: ReactNode }) {
 }
 
 function PersistentShell({
-  accountSlot,
   children,
 }: {
-  accountSlot?: ReactNode;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -111,7 +108,6 @@ function PersistentShell({
           active={active}
           pathname={pathname}
           hasSpaceAttention={hasAttention}
-          accountSlot={accountSlot}
         >
           {children}
         </CinemaShellFrame>
@@ -126,13 +122,11 @@ export function CinemaShell({
   active,
   storageId,
   hasSpaceAttention,
-  accountSlot,
   children,
 }: {
   active: CinemaNavTab;
   storageId?: string | undefined;
   hasSpaceAttention?: boolean | undefined;
-  accountSlot?: ReactNode;
   children: ReactNode;
 }) {
   const setAttention = useContext(CinemaPersistentContext);
@@ -149,7 +143,6 @@ export function CinemaShell({
         active={active}
         storageId={storageId}
         hasSpaceAttention={hasSpaceAttention ?? false}
-        accountSlot={accountSlot}
       >
         {children}
       </CinemaShellFrame>
@@ -165,14 +158,12 @@ function CinemaShellFrame({
   pathname,
   storageId,
   hasSpaceAttention,
-  accountSlot,
   children,
 }: {
   active: CinemaNavTab;
   pathname?: string | null | undefined;
   storageId?: string | undefined;
   hasSpaceAttention: boolean;
-  accountSlot?: ReactNode;
   children: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
@@ -295,7 +286,6 @@ function CinemaShellFrame({
               value ? "devices" : current === "devices" ? null : current)} />
             <ActivityIsland storageId={storageId} snapshot={snapshot} open={island === "activity"} onOpenChange={value =>
               setIsland(current => value ? "activity" : current === "activity" ? null : current)} />
-            {accountSlot ? <div className="flex shrink-0 items-center">{accountSlot}</div> : null}
           </div>
         </div>
       </header>

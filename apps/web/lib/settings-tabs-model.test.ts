@@ -30,6 +30,7 @@ describe("resolveSettingsTab", () => {
   });
 
   it("访问密码锚点映射到更新与安全 tab", () => {
+    for (const anchor of ["#tailnet", "#remote-access"]) expect(resolveSettingsTab("playback", {update:true}, anchor)).toBe("update");
     expect(resolveSettingsTab(null, { update: true }, "#access-password")).toBe("update");
     expect(resolveSettingsTab(null, {}, "#access-password")).toBe("drives");
   });

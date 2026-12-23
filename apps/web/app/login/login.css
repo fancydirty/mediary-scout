@@ -1,0 +1,53 @@
+.m2-gate :is(.entry-line,.password-label,.pw-line,.keep label){display:flex;align-items:center}
+.m2-gate button{cursor:pointer}
+.m2-gate .recovery{min-height:34px}
+.m2-gate .recovery:hover{color:var(--m2-accent-text)}
+.m2-gate{position:relative;isolation:isolate;display:grid;align-items:center;min-height:100svh;background:#0b0d0c;overflow:hidden;
+ padding:118px clamp(42px,10.3vw,178px) 88px;color:#f3f5f4}
+.gate-sky{position:absolute;z-index:-1;inset:0;background:linear-gradient(90deg,#0b0d0c 0%,#0b0d0cee 17%,#0b0d0c98 32%,transparent 60%),
+ linear-gradient(0deg,#0b0d0c99,transparent 24%),url("/cinema-sky.avif") 50% 50% / cover no-repeat}
+.m2-gate header{position:absolute;top:34px;left:var(--m2-page-gutter);display:flex;align-items:center}
+.m2-gate header button{padding:0;display:flex;color:#fff;min-height:37px}
+.m2-gate header .m2-wordmark{width:184px}
+.gate-content{min-width:0;width:100%;max-width:366px;position:relative;padding-block:6px}
+.entry-line{gap:7px;color:#bac7c0;font-size:13px;font-weight:530;letter-spacing:.015em}
+.m2-gate h1{font-size:clamp(32px,3vw,44px);font-weight:650;line-height:1.28;letter-spacing:-.035em;margin:13px 0 0;text-wrap:balance}
+.gate-note{font-size:16px;color:#c6cec9;line-height:1.85;margin-top:20px;text-wrap:pretty}
+.pw{margin-top:29px}
+.password-label{justify-content:space-between;gap:14px;margin:0 0 6px;font-size:14px;font-weight:540}
+.password-label .recovery{font-size:13px;color:var(--m2-ink-2)}
+.pw-line{position:relative;margin-bottom:12px}
+.pw-line input{min-height:53px;font-size:16px;background:#161c19db;border-color:#414d47;padding-inline:16px 54px;border-radius:13px}
+.pw-line input::placeholder{font-size:15px;color:#939f98}
+.pw-line button{position:absolute;right:4px;color:#b5c1ba;height:44px;width:44px;display:grid;place-content:center;border-radius:9px}
+.pw-line button:hover{color:#fff;background:#ffffff0a}
+.keep{padding:0;margin:14px 0 18px;border:0;min-inline-size:0}
+.keep label{color:#c8d0ca;gap:11px;min-height:36px;font-size:14px;cursor:pointer;line-height:1.5}
+.keep label:has(input:checked){color:#f3f5f4}
+.keep input{accent-color:var(--m2-accent);width:17px;height:17px;cursor:pointer}
+.cta{width:100%;min-height:48px;font-size:14px;margin-top:13px}
+.pw .cta{min-height:51px;margin-top:0;gap:10px;font-size:15px;letter-spacing:.01em}
+.field-error{font-size:14px;color:#ffa699;margin:8px 0 0}
+@media(max-width:1120px){
+ .m2-gate{padding-inline:8vw}.gate-sky{background-position:57% 50%}
+ .gate-sky:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#0b0d0cc9 0%,#0b0d0ca3 46%,transparent 64%)}
+}
+@media(max-width:800px){
+ .m2-gate{display:flex;align-items:center;flex-direction:column;padding:clamp(160px,34svh,307px) 25px 38px;justify-content:flex-start}
+ .m2-gate header{top:20px;left:23px}.m2-gate header .m2-wordmark{width:155px}
+ .gate-sky{height:clamp(244px,45svh,402px);background:linear-gradient(0deg,#0b0d0c 0%,#0b0d0cdd 9%,transparent 53%),linear-gradient(120deg,#0b0d0c82,transparent 60%),url("/cinema-sky.avif") 75% 50%/cover no-repeat}
+ .gate-sky:after{background:linear-gradient(180deg,#0b0d0c42,transparent 42%)}
+ .m2-gate h1{font-size:33px;margin:11px 0 6px}.gate-note{font-size:14px}
+ .pw{margin-top:21px}.keep label{min-height:40px}.keep{margin-block:12px 17px}
+}
+@media(max-width:360px){
+ .m2-gate{padding-inline:19px}.m2-gate h1{font-size:28px}.keep label{font-size:13px}
+ .m2-gate header{left:19px;top:15px}.m2-gate header .m2-wordmark{width:148px}
+}
+@media(max-height:690px) and (min-width:801px){.m2-gate{padding-block:78px 32px}.m2-gate header{top:20px}.m2-gate h1{font-size:32px}.pw{margin-top:12px}}
+@media(max-height:735px) and (max-width:800px){.m2-gate{padding-top:clamp(118px,27svh,195px);padding-bottom:20px}.gate-sky{height:clamp(203px,37svh,265px)}.m2-gate h1{font-size:28px}.pw{margin-top:15px}.keep{margin-block:7px 12px}}
+@media(prefers-reduced-motion:no-preference){
+ .gate-content{animation:m2-gate-lift .32s var(--m2-ease-out) both}.gate-sky{animation:m2-gate-fade .62s ease-out}
+ @keyframes m2-gate-lift{from{opacity:0;transform:translateY(7px)}}
+ @keyframes m2-gate-fade{from{opacity:.3}}
+}

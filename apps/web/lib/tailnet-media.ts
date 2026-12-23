@@ -19,18 +19,17 @@ function parse(value: unknown): TailnetPath {
 // authenticated loopback bridge can mint a route for a single request.
 export function stampTailnetHeaders(headers: Record<string, string>, path: unknown) {
   headers[REMOTE_INGRESS_HEADER] = TAILNET_INGRESS;
-  headers["x-mediary-path"] = parse(path);
+  headers["x-mediary-route"] = parse(path);
   headers["x-mediary-proof"] = proof();
 }
 
+export function verifiedTailnet(headers: Pick<Headers, "has" | "get">) {
+  return headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS &&
+    !fromCloudflare(headers) && headers.get("x-mediary-proof") === proof();
+}
+
 export function tailnetPath(headers: Pick<Headers, "has" | "get">): TailnetPath | null {
-  if (
-    headers.get(REMOTE_INGRESS_HEADER) !== TAILNET_INGRESS ||
-    fromCloudflare(headers) ||
-    headers.get("x-mediary-proof") !== proof()
-  )
-    return null;
-  return parse(headers.get("x-mediary-path"));
+  return verifiedTailnet(headers) ? parse(headers.get("x-mediary-route")) : null;
 }
 
 export function allowsTailnetMedia(headers: Pick<Headers, "has" | "get">) {

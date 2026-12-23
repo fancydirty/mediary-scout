@@ -12,17 +12,16 @@ const now = 1_800_000_000_000;
 const host: DeviceSource = { scope: "isolated-qa", revision: 1, enabled: true, surface: "desktop", role: "host",
   localLabel: "书房", lastSuccessAt: now, serverNow: now, observedAt: now, phase: "mounted", online: true, passEnd: now + 1,
   access: { view: "cinema", role: "host", epoch: 1, until: now + 1 }, mayRequestOwnDeletion: true, mayBill: true };
-const shell = (state: DeviceSource | null, slot = false) => renderToStaticMarkup(createElement(CinemaPersistentShell, {
-  initialDevices: state && deviceSummary(state), children: "fixture library", accountSlot: slot ? "test account" : null,
+const shell = (state: DeviceSource | null) => renderToStaticMarkup(createElement(CinemaPersistentShell, {
+  initialDevices: state && deviceSummary(state), children: "fixture library",
 }));
 
 describe("primary cinema shell", () => {
-  it.each([true, false])("keeps search, devices, activity and optional account in order (%s), without a fifth tab", slot => {
-    const html = shell(host, slot);
+  it("keeps search, devices and activity in order without an account or fifth tab", () => {
+    const html = shell(host);
     const dom = html.slice(html.indexOf("m2-topbar-right"), html.indexOf("</header>"));
     expect(dom).toMatch(/搜片名.*影院设备.*通知与获取队列/);
-    expect(dom.includes("test account")).toBe(slot);
-    if (slot) expect(dom.indexOf("test account")).toBeGreaterThan(dom.indexOf("通知与获取队列"));
+    expect(dom).not.toContain("退出登录");
     expect(html.match(/m2-mobile-tab\b/g)).toHaveLength(4);
     expect(dom.match(/m2-device-warning/g)).toHaveLength(1);
     expect(html).not.toMatch(/开通多端同步|MS1-|订单|显示快捷登录二维码|fixture@/);

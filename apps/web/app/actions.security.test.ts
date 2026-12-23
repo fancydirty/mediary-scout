@@ -103,6 +103,13 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
     else delete process.env.MEDIA_TRACK_DEMO_MODE;
   });
 
+  it("refuses unauthenticated server writes before saving an owner configuration", async () => {
+    authenticated = false;
+    const result = await actions.saveProwlarrConfigAction({ baseURL: "http://192.168.1.50:9696", apiKey: "fixture" });
+    expect(result.success).toBe(false);
+    expect(await repo.getAccountSetting(currentAccountId, rt.PROWLARR_BASE_URL_SETTING_KEY)).toBeNull();
+  });
+
   describe("Prowlarr owner guard, SSRF protection, and cross-origin key wipe", () => {
     it("blocks non-owner accounts from saving or clearing Prowlarr config in multi-user mode", async () => {
       currentAccountId = "acct_member";

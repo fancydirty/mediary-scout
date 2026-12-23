@@ -62,10 +62,6 @@ vi.mock("../../components/cinema-shell", () => ({
   CinemaShell: ({ children }: { children: unknown }) => children,
 }));
 
-vi.mock("../../components/account-identity-loader", () => ({
-  AccountIdentityLoader: () => null,
-}));
-
 type SettingsElement = ReactElement<Record<string, unknown>>;
 
 function findSettingsElement(node: unknown, matches: (el: SettingsElement) => boolean): SettingsElement | undefined {
@@ -133,7 +129,7 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
 });
 
 describe("SettingsPage sync slot", () => {
-  it("keeps private browser settings separate from the host that serves them",async()=>{
+  it("shows every host tab through verified Tailscale",async()=>{
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();
     const {stampTailnetHeaders} = await import("../../lib/tailnet-media");
@@ -144,8 +140,8 @@ describe("SettingsPage sync slot", () => {
       const page = SettingsPage({searchParams:Promise.resolve({})});
       const component = findSettingsElement(page,el=>typeof el.type==="function" && el.type.name==="DeviceSettingsTabs");
       if(!component || typeof component.type!=="function") throw new Error("Expected device tabs");
-      const restricted = await (component.type as (props: unknown)=>Promise<ReactElement>)(component.props);
-      expect(restricted.props).toMatchObject({privateViewer:true,viewer:true,drives:null,sync:null,patrol:null,update:null});
+      const full = await (component.type as (props: unknown)=>Promise<ReactElement>)(component.props);
+      expect(full.props).toMatchObject({viewer:false,drives:expect.anything(),sync:expect.anything(),patrol:expect.anything(),update:expect.anything()});
     } finally { requestHeaders.value=new Headers(); }
   });
 
@@ -198,7 +194,12 @@ describe("SettingsPage sync slot", () => {
       const content = await (section.type as (props: unknown) => Promise<ReactElement>)(section.props);
       const player = findSettingsElement(content, el => el.type === PlaybackPreferences);
       const access = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "RemoteAccessSection");
-      expect(!!access).toBe(!desktop);
+      expect(access).toBeUndefined();
+      const tabs = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
+      const update = tabs?.props.update;
+      if (!isValidElement<{children: ReactElement<{children: ReactElement}>[]}>(update)) throw Error("Missing update tab");
+      expect(update.props.children.map(slot => (slot.props.children.type as {name:string}).name))
+        .toEqual(["AccessPasswordSection","RemoteAccessSection","UpdateSection"]);
       const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
       const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
       expect(player?.props.desktop).toBe(desktop);

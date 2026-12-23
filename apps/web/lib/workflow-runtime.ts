@@ -1,4 +1,5 @@
-import { isRemoteRequest, REMOTE_INGRESS_HEADER, sessionCookieName, sessionScope, TAILNET_DEVICE_PREFIX, TAILNET_INGRESS } from "./request-boundary";
+import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, type BrowserScope } from "./request-boundary";
+import { verifiedTailnet } from "./tailnet-media";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
@@ -230,30 +231,15 @@ export function getWorkflowRepository(): WorkflowRepository {
   return repository;
 }
 
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-
-/** Create a session row + signed httpOnly cookie value for an account. */
-export async function createLoginSession(accountId: string, remoteDevice?: string): Promise<string> {
-  const repository = getWorkflowRepository();
-  const sessionId = generateSessionId();
-  const nowMs = Date.now();
-  await repository.createSession({
-    id: sessionId,
-    accountId,
-    ...(remoteDevice ? { remoteDevice } : {}),
-    expiresAt: new Date(nowMs + SESSION_TTL_MS).toISOString(),
-    createdAt: new Date(nowMs).toISOString(),
-  });
-  return signSession(sessionId, await getSessionSecret());
-}
+type BrowserLogin = BrowserScope & { remoteDevice: string; remember: boolean };
 
 /** Authenticate the single default account and start a session. */
 export async function loginAccount(
   username: string,
   password: string,
   throttleKey?: string,
-  remoteDevice?: string,
-): Promise<{ ok: true; accountId: string; signedCookie: string } | { ok: false; error: string }> {
+  browser?: BrowserLogin,
+): Promise<{ ok: true; accountId: string; signedCookie: string; expiresAt: string } | { ok: false; error: string }> {
   // 无显式 throttleKey 时（库级调用，无请求上下文）退化为仅按身份。
   // 单用户模式忽略用户名（永远是 acct_default），故身份用常量——否则换个
   // 用户名就换一个桶，限流可被直接绕过。
@@ -287,25 +273,27 @@ export async function loginAccount(
   // 先建 session 再清限流桶：建 session 可能抛（DB 故障、取密钥失败），
   // 那种情况下这次登录并未成功，桶必须保留，否则服务端间歇故障期间
   // 反复尝试就能一直重置退避。
-  const signedCookie = await createLoginSession(account.id, remoteDevice);
-  // A reset may have invalidated sessions while scrypt was running.
-  if (remoteDevice && (await repo.getAccountById(account.id))?.passwordHash !== hash) {
-    await logoutSession(signedCookie);
-    return { ok: false, error: "访问密码已改变，请重新登录。" };
-  }
+  const id = generateSessionId();
+  const signedCookie = signSession(id, await getSessionSecret());
+  const createdAt = Date.now();
+  const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : 8 * 3600) * 1000).toISOString();
+  const issued = await repo.createSession({
+    id, accountId: account.id, createdAt: new Date(createdAt).toISOString(), expiresAt,
+    ...(browser && { remoteDevice: browser.remoteDevice, remoteEntry: browser.remoteEntry, remoteOrigin: browser.remoteOrigin }),
+  }, hash);
+  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
   recordLoginSuccess(key);
-  return { ok: true, accountId: account.id, signedCookie };
+  return { ok: true, accountId: account.id, signedCookie, expiresAt };
 }
 
-/** Destroy the session behind a signed cookie (logout). Best-effort. */
-export async function logoutSession(signedCookie: string | undefined): Promise<void> {
-  if (!signedCookie) {
-    return;
-  }
-  const sessionId = verifySession(signedCookie, await getSessionSecret());
-  if (sessionId) {
-    await getWorkflowRepository().deleteSession(sessionId);
-  }
+export async function logoutSession(signedCookie: string | undefined, scope?: BrowserScope): Promise<void> {
+  if (!signedCookie) return;
+  const id = verifySession(signedCookie, await getSessionSecret());
+  if (!id) return;
+  const repo = getWorkflowRepository();
+  const row = await repo.getSession(id);
+  if (row && row.accountId === DEFAULT_ACCOUNT_ID && row.remoteEntry === scope?.remoteEntry &&
+      row.remoteOrigin === scope?.remoteOrigin) await repo.deleteSession(id);
 }
 
 /**
@@ -329,22 +317,23 @@ export async function hasLoginPassword(): Promise<LoginPasswordState> {
 
 /** 单用户模式设置/更新登录密码（`acct_default`）。设置后远程访问即需登录。 */
 export async function setSingleUserPassword(
-  newPassword: string,
+  newPassword: string, initial = false,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (newPassword.length < 6) {
     return { ok: false, error: "密码至少 6 位。" };
   }
   const repo = getWorkflowRepository();
-  await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, await hashPassword(newPassword));
-  await repo.deleteSessionsForAccount(DEFAULT_ACCOUNT_ID); // 改密即踢掉全部旧 session
+  const hash = await hashPassword(newPassword);
+  if (initial) {
+    if (!await repo.setInitialPassword(DEFAULT_ACCOUNT_ID, hash)) return { ok: false, error: "密码已设置，请刷新后重试。" };
+  } else await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, hash);
   return { ok: true };
 }
 
-/** 单用户模式清除登录密码（回到全开放态）。 */
+/** 清除后公网拒绝新会话。 */
 export async function clearSingleUserPassword(): Promise<void> {
   const repo = getWorkflowRepository();
   await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "");
-  await repo.deleteSessionsForAccount(DEFAULT_ACCOUNT_ID);
 }
 
 /** Whether `accountId` holds owner privileges (implicit true in single-user mode,
@@ -371,10 +360,8 @@ export function isCookieSecure(request: {
   headers: { get(name: string): string | null };
   nextUrl?: { protocol?: string };
 }): boolean {
-  if (request.headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS) {
-    return request.headers.get("x-forwarded-proto") !== "http" || process.env.MEDIA_TRACK_COOKIE_SECURE === "1";
-  }
-  if (request.headers.get(REMOTE_INGRESS_HEADER) != null) return true;
+  if (request.headers.get(REMOTE_INGRESS_HEADER) != null || request.headers.get("cf-ray") != null ||
+      request.headers.get("cf-connecting-ip") != null || request.headers.get("cdn-loop") != null) return true;
   const explicit = process.env.MEDIA_TRACK_COOKIE_SECURE?.trim();
   if (explicit === "0") return false;
   if (explicit === "1") return true;
@@ -463,26 +450,29 @@ export async function getSessionSecret(): Promise<string> {
     return stored;
   }
   const generated = randomBytes(32).toString("hex");
-  await repository.setSetting(SESSION_SECRET_SETTING_KEY, generated);
-  sessionSecretCache = generated;
-  return generated;
+  if (!repository.setSettingIfAbsent) throw new Error("Missing session secret store");
+  sessionSecretCache = await repository.setSettingIfAbsent(SESSION_SECRET_SETTING_KEY, generated);
+  return sessionSecretCache;
 }
 
-/** Resolve a signed session cookie value to its account id, or null if the
- *  signature is bad, the session is unknown, or it has expired. */
-export async function resolveSessionAccountId(signedCookie: string, requireRemoteDevice: boolean | "tailscale" = false): Promise<string | null> {
-  const secret = await getSessionSecret();
-  const sessionId = verifySession(signedCookie, secret);
-  if (!sessionId) {
-    return null;
-  }
-  const session = await getWorkflowRepository().getSession(sessionId);
-  if (!session || (requireRemoteDevice && !session.remoteDevice) ||
-      (requireRemoteDevice === "tailscale") !== !!session.remoteDevice?.startsWith(TAILNET_DEVICE_PREFIX) ||
-      isSessionExpired(session.expiresAt, new Date().toISOString())) {
-    return null;
-  }
-  return session.accountId;
+export async function browserSession(signed: string, scope: BrowserScope) {
+  const id = verifySession(signed, await getSessionSecret());
+  if (!id) return null;
+  const row = await getWorkflowRepository().getSession(id);
+  if (!row || row.accountId !== DEFAULT_ACCOUNT_ID || !row.remoteDevice ||
+      row.remoteOrigin !== scope.remoteOrigin || row.remoteEntry !== scope.remoteEntry ||
+      !Number.isFinite(Date.parse(row.expiresAt)) || isSessionExpired(row.expiresAt, new Date().toISOString())) return null;
+  return row;
+}
+
+export async function resolveSessionAccountId(signed: string, scope: BrowserScope) {
+  return (await browserSession(signed, scope))?.accountId ?? null;
+}
+
+export async function currentBrowser(h: Headers) {
+  const scope = publicScope(h);
+  const cookie = singleCookie(h);
+  return scope && cookie ? browserSession(cookie, scope) : null;
 }
 
 /**
@@ -986,35 +976,8 @@ export async function getRegisteredDriveCount(): Promise<number> {
 
 export { isRemoteRequest } from "./request-boundary";
 
-/**
- * 单用户账号判定（纯函数，本 plan 的安全核心）。**LAN 开放、远程一律需 session。**
- *
- * 远程判定不看密码状态。旧实现第一行是
- * `if (hasPassword === false) return DEFAULT_ACCOUNT_ID`，于是一台尚未设密码的
- * 实例对**公网匿名访客**完全敞开：经隧道进来即拿到 `acct_default`，可读整个
- * 媒体库、五个网盘的凭据与 LLM key，并且能写——`requireAuthenticatedAccountId()`
- * 只拦哨兵，而那条路径压根产不出哨兵。有 Cloudflare Access 挡在前面时这尚可
- * 存活；Access 一移除它就是个活的公网洞，故改为「远程无条件需要 session」。
- *
- * `hasPassword` 因此**不再参与判定**，但**刻意保留**在入参里：
- *  1. 调用方与测试都在传它，删掉是无谓的破坏性改动；
- *  2. 后续 plan 需要据此区分「该显示登录框」还是「该显示设置密码表单」；
- *  3. 留着它能让这段注释持续提醒：任何想用它放宽远程的改动都是在重开这个洞。
- * 未设密码的实例远程会被挡在 `/login`，那里提供设置密码表单（见 app/login/page.tsx），
- * 不会把站主锁死。
- *
- * `"unknown"`（状态读取失败）同样无需特判：远程本来就要 session，局域网本来就放行。
- *
- * 远程放行只认 `acct_default`：同一个库可能残留多用户时期的账号
- * （数据库可能残留旧版账号），那些账号的 session
- * 不该在单用户模式下被当作站主，况且改密/清密只会吊销 `acct_default` 的 session，
- * 吊销不掉它们。
- *
- * 抽成纯函数是为了能确定性覆盖全部「内外 × 有无 session」组合——
- * Emby/Jellyfin 的事故正是内外判定出错，这段逻辑必须可被精确测试。
- */
+/** Public requests always require a default-account session, even before first setup. */
 export function resolveSingleUserAccount(opts: {
-  /** 已不参与判定（远程一律需 session）。保留原因见上方 JSDoc。 */
   hasPassword: LoginPasswordState;
   isRemote: boolean;
   sessionAccountId: string | null;
@@ -1027,26 +990,19 @@ export function resolveSingleUserAccount(opts: {
 }
 
 export async function getCurrentAccountId(): Promise<string> {
-  const hasPassword = await hasLoginPassword();
-  let hdrs: Headers;
-  let sessionCookie: string | undefined;
+  let h: Headers;
   try {
-    const { cookies, headers } = await import("next/headers");
-    hdrs = await headers();
-    sessionCookie = (await cookies()).get(sessionCookieName(hdrs))?.value;
+    h = await (await import("next/headers")).headers();
   } catch {
+    // The in-process worker has no Next request scope.
     return DEFAULT_ACCOUNT_ID;
   }
-  if (!isRemoteRequest(hdrs)) return DEFAULT_ACCOUNT_ID;
-  let sessionAccountId: string | null = null;
-  if (sessionCookie) {
-    try {
-      sessionAccountId = await resolveSessionAccountId(sessionCookie, sessionScope(hdrs));
-    } catch {
-      return UNAUTHENTICATED_ACCOUNT_ID;
-    }
+  if (isDemoMode() || !isRemoteRequest(h) || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
+  try {
+    return (await currentBrowser(h))?.accountId ?? UNAUTHENTICATED_ACCOUNT_ID;
+  } catch {
+    return UNAUTHENTICATED_ACCOUNT_ID;
   }
-  return resolveSingleUserAccount({ hasPassword, isRemote: true, sessionAccountId });
 }
 
 /**

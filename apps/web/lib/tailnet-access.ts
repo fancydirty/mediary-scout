@@ -7,28 +7,15 @@ import { DEFAULT_ACCOUNT_ID, type WorkflowRepository } from "@media-track/workfl
 import { normalizeEmbyOrigin } from "./emby-endpoints";
 import { isDemoMode } from "./demo-mode";
 import { resolveIsDesktop } from "./playback-mode";
-import {
-  authorizeRemoteRequest,
-  BrowserPairing,
-  browserLabel,
-  revokeRemoteBrowsers,
-  setGeneratedPasswordIfNeeded,
-} from "./remote-identity";
+import { advertisedLanOrigin } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
-import { TAILNET_DEVICE_PREFIX } from "./request-boundary";
 import { canManageCinema } from "./sync/access";
 import type { TailnetPath } from "./tailnet-media";
-import {
-  createLoginSession,
-  getWorkflowRepository,
-  loginAccount,
-  logoutSession,
-  resolveSessionAccountId,
-} from "./workflow-runtime";
+import { getWorkflowRepository } from "./workflow-runtime";
 
 type Phase = "off" | "starting" | "login" | "approval" | "online" | "needs-https" | "reconnecting" | "error";
 type Config = { enabled: boolean; https: boolean; lan?: string };
-type State = { phase: Phase; authUrl?: string; address?: string; canHttps?: boolean };
+type State = { phase: Phase; authUrl?: string; address?: string; ipAddress?: string; canHttps?: boolean };
 export interface TailnetStatus extends Config, State {
   lastPath?: TailnetPath;
 }
@@ -53,19 +40,22 @@ export function decodeTailnetState(line: string, https: boolean): State {
   switch (data.phase) {
     case "starting":
     case "approval":
-    case "needs-https":
       return { phase: data.phase };
     case "login":
       if (data.authUrl && /^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]{8,128}$/.test(data.authUrl))
         return { phase: "login", authUrl: data.authUrl };
       break;
+    case "needs-https":
     case "reconnecting":
     case "online": {
-      if (data.phase === "reconnecting" && !data.address) return { phase: "reconnecting" };
-      const address = normalizeEmbyOrigin(data.address, "tailscale");
-      if (address && address.startsWith(https ? "https://" : "http://") && address === data.address)
-        return { phase: data.phase, address, canHttps: data.canHttps === true };
-      break;
+      const { address, ipAddress, phase } = data;
+      if (ipAddress !== undefined && (!ipAddress?.startsWith("http://") ||
+          normalizeEmbyOrigin(ipAddress, "tailscale") !== ipAddress)) break;
+      if (address !== undefined && (!address?.startsWith(https ? "https://" : "http://") ||
+          normalizeEmbyOrigin(address, "tailscale") !== address)) break;
+      if (phase === "needs-https" && (!https || address)) break;
+      if (phase === "online" && !address || !https && ipAddress && address !== ipAddress) break;
+      return { phase, ...(ipAddress && { ipAddress }), ...(address && { address }), canHttps: data.canHttps === true };
     }
   }
   throw new Error("Unexpected Tailscale state");
@@ -91,7 +81,7 @@ function restoreConfig(file: string): Config {
     const c = JSON.parse(readFileSync(file, "utf8")) as Config;
     if (typeof c.enabled !== "boolean" || typeof c.https !== "boolean")
       throw new Error("Invalid Tailscale configuration");
-    const lan = normalizeEmbyOrigin(c.lan, "lan");
+    const lan = advertisedLanOrigin(c.lan);
     return { enabled: c.enabled, https: c.https, ...(lan && { lan }) };
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { enabled: false, https: false };
@@ -103,7 +93,6 @@ export class TailnetAccess {
   private config: Config;
   private state: State = { phase: "off" };
   private readonly file: string;
-  private readonly pairing = new BrowserPairing();
   private pending: Promise<void> = Promise.resolve();
   private generation = 0;
   private retry?: ReturnType<typeof setTimeout>;
@@ -141,14 +130,13 @@ export class TailnetAccess {
     return {
       ...this.config,
       ...this.state,
-      ...(this.state.phase === "online" &&
+      ...((this.state.address || this.state.ipAddress) &&
         this.last &&
         Date.now() - this.last.at < 90000 && { lastPath: this.last.path }),
     };
   }
   private async authorized() {
-    const user = await this.deps.repo.getAccountById(owner);
-    return user?.passwordHash && (await canManageCinema(owner, this.deps.repo)) ? user : null;
+    return !!await this.deps.repo.getAccountById(owner) && await canManageCinema(owner, this.deps.repo);
   }
   async reconcile() {
     return this.serial(async () => {
@@ -178,22 +166,18 @@ export class TailnetAccess {
     const secret = randomBytes(32).toString("base64url");
     const https = this.config.https;
     const gate = await (this.deps.ingress ?? openRemoteIngress)({
-      hostname: () => (this.state.address ? new URL(this.state.address).hostname : undefined),
       port,
-      tailnet: { secret, protocol: https ? "https" : "http" },
-      authorize: async (req) => {
-        if (!current() || !this.online()) return false;
-        if (!(await this.authorized())) {
+      tailnet: { secret, accepts: origin => current() &&
+        (origin === this.state.ipAddress || origin === this.state.address) },
+      authorize: async req => {
+        if (!current()) return false;
+        if (!await this.authorized()) {
           await this.reconcile();
           return false;
         }
-        const allowed = await authorizeRemoteRequest(
-          req,
-          async (cookie) => (await resolveSessionAccountId(cookie, "tailscale")) === owner,
-        );
-        if (!current() || !this.online()) return false;
-        if (allowed === true) this.last = { path: req.headers["x-mediary-path"] as TailnetPath, at: Date.now() };
-        return allowed;
+        if (!current()) return false;
+        this.last = { path: req.headers["x-mediary-route"] as TailnetPath, at: Date.now() };
+        return true;
       },
     });
     if (!current()) {
@@ -229,16 +213,11 @@ export class TailnetAccess {
     };
     const active = { stop };
     this.active = active;
-    let address: string | undefined;
     control.on("line", (line) => {
       if (!current()) return;
       try {
         const next = decodeTailnetState(line, https);
-        if (next.address) {
-          if (address && address !== next.address) throw new Error("private address changed");
-          address = next.address;
-          this.failures = 0;
-        } else this.pairing.clear();
+        if (next.address || next.ipAddress) this.failures = 0;
         this.state = next;
       } catch {
         this.state = { phase: "error" };
@@ -254,33 +233,22 @@ export class TailnetAccess {
     if (current()) throw new Error("Tailscale helper stopped");
   }
 
-  enable(origin: string, https = false) {
+  enable(origin: string | null, https = false) {
     return this.serial(async () => {
-      const lan = normalizeEmbyOrigin(origin, "lan");
-      if (!lan || !(await canManageCinema(owner, this.deps.repo))) throw new Error("Host required");
+      const lan = advertisedLanOrigin(origin) ?? this.config.lan;
+      if (!await this.authorized()) throw new Error("Host required");
       const retry = this.config.enabled && this.config.https === https;
-      if (retry && (this.active || this.state.phase === "starting")) return null;
+      if (retry && (this.active || this.state.phase === "starting")) return;
       if (https && !this.config.https && !this.state.canHttps) throw new Error("Enable HTTPS in Tailscale first");
-      const previous = this.config;
       if (this.active || this.config.enabled) await this.shutdown();
-      if (!retry) await revokeRemoteBrowsers(this.deps.repo, undefined, true);
-      const localOnly = /^(?:localhost$|.*\.localhost$|127\.|\[::1\]$)/.test(new URL(lan).hostname);
-      this.store({ enabled: true, https, ...(!localOnly && { lan }) });
-      try {
-        const password = await setGeneratedPasswordIfNeeded(this.deps.repo);
-        this.restore();
-        return password;
-      } catch (e) {
-        this.store({ ...previous, enabled: false });
-        throw e;
-      }
+      this.store({ enabled: true, https, ...(lan && { lan }) });
+      this.restore();
     });
   }
 
   async shutdown() {
     this.generation++;
     clearTimeout(this.retry);
-    this.pairing.clear();
     this.last = undefined;
     this.state = { phase: "off" };
     const active = this.active;
@@ -292,60 +260,11 @@ export class TailnetAccess {
       if (this.config.enabled) this.store({ ...this.config, enabled: false });
     } finally {
       this.config.enabled = false;
-      try {
-        await this.shutdown();
-      } finally {
-        await revokeRemoteBrowsers(this.deps.repo, undefined, true);
-      }
+      await this.shutdown();
     }
   }
   disable() {
     return this.serial(() => this.turnOff());
-  }
-  whileDisabled(run: () => Promise<boolean>) {
-    return this.serial(async () => !this.config.enabled && run());
-  }
-
-  private online(origin?: string | null) {
-    return (
-      this.config.enabled &&
-      (this.state.phase === "online" || this.state.phase === "reconnecting") &&
-      !!this.state.address &&
-      (origin === undefined || this.state.address === origin)
-    );
-  }
-  login(password: string, throttleKey: string, origin: string | null, agent: string) {
-    return this.serial(async () => {
-      if (!origin || !this.online(origin) || !(await this.authorized())) return null;
-      return loginAccount("", password, throttleKey, TAILNET_DEVICE_PREFIX + browserLabel(agent));
-    });
-  }
-  issuePairing() {
-    return this.serial(async () => {
-      const user = await this.authorized();
-      if (!this.online() || !user?.passwordHash) throw new Error("Not available");
-      return this.pairing.issue(this.state.address!, user.passwordHash);
-    });
-  }
-  pairingStatus() {
-    return this.pairing.status();
-  }
-  cancelPairing(key: string) {
-    return this.serial(async () => this.pairing.clear(key));
-  }
-  pair(code: string, origin: string, agent: string) {
-    return this.serial(async () => {
-      const user = await this.authorized();
-      if (!this.online(origin) || !user?.passwordHash || !this.pairing.take(code, origin, user.passwordHash))
-        return null;
-      const signed = await createLoginSession(owner, TAILNET_DEVICE_PREFIX + browserLabel(agent));
-      if (!this.online(origin) || (await this.authorized())?.passwordHash !== user.passwordHash) {
-        await logoutSession(signed);
-        return null;
-      }
-      this.pairing.confirm(code);
-      return signed;
-    });
   }
 }
 

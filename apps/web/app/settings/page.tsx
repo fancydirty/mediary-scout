@@ -18,7 +18,6 @@ import {
   TriangleAlert,
   Tv,
 } from "lucide-react";
-import { AccountIdentityLoader } from "../../components/account-identity-loader";
 import { CinemaShell } from "../../components/cinema-shell";
 import { CompanionChannelsSection } from "../../components/settings/companion-channels-section";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
@@ -27,7 +26,7 @@ import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
 import { RemoteAccessPanel } from "../../components/settings/remote-access-panel";
 import { remoteAccess } from "../../lib/remote-access";
-import { localControlOrigin, remoteBrowsers } from "../../lib/remote-identity";
+import { sourceAgentOrigin } from "../../lib/remote-identity";
 import { composeEmbyEndpoints } from "../../lib/emby-endpoints";
 import { LibraryCalibrationPanel } from "../../components/settings/library-calibration-panel";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
@@ -40,7 +39,6 @@ import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
 import { installedCapabilities, listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
 import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
-import { isSourceSetupHost } from "../../lib/source-setup-host";
 import { SourceSetup } from "../../components/settings/source-setup";
 import { SourceSetupLink } from "../../components/source-setup-link";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
@@ -184,6 +182,7 @@ export default function SettingsPage({
                 </>}
                 update={<>
                   <Suspense fallback={null}><AccessPasswordSection /></Suspense>
+                  <Suspense fallback={null}><RemoteAccessSection /></Suspense>
                   <Suspense fallback={null}><UpdateSection /></Suspense>
                 </>}
               />
@@ -214,12 +213,10 @@ export default function SettingsPage({
 async function DeviceSettingsTabs({ services, ...props }: React.ComponentProps<typeof SettingsTabs> & { services: React.ReactNode }) {
   await connection();
   const role = await getCinemaRole(await getCurrentAccountId(), getWorkflowRepository());
-  const privateViewer = !!tailnetPath(await headers());
-  const viewer = privateViewer || (role !== "host" && role !== "standalone");
+  const viewer = role !== "host" && role !== "standalone";
   // Omit the server sections entirely so hidden forms do not fetch credentials
   // or start their own channel polling on a viewing device.
-  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()} privateViewer={privateViewer}
-    sync={privateViewer ? null : props.sync} update={privateViewer ? null : props.update}
+  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()}
     drives={viewer ? null : props.drives} patrol={viewer ? null : props.patrol}
     cue={<>{props.cue}{viewer ? null : services}</>} />;
 }
@@ -254,9 +251,7 @@ async function SettingsWorkspaceShell({
   children: React.ReactNode;
 }) {
   await connection();
-  // Fail-closed gate for the entire /settings page: proxy.ts only checks cookie presence,
-  // so a remote caller carrying a forged/expired mt_session cookie must be redirected here
-  // before any settings section renders or reads global/env configuration.
+  // Recheck ownership before reading any settings or credentials.
   if (!isDemoMode() && !(await resolveCurrentIsOwner())) {
     redirect("/login");
   }
@@ -268,11 +263,6 @@ async function SettingsWorkspaceShell({
       active="settings"
       storageId={workspace.activeStorageId}
       hasSpaceAttention={hasSpaceAttention}
-      accountSlot={
-        <Suspense fallback={null}>
-          <AccountIdentityLoader />
-        </Suspense>
-      }
     >
       {children}
     </CinemaShell>
@@ -491,7 +481,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
     ? usableCueDrive(selected) && ["ready", "repair"].includes(sourceSetupForDrive(selected.provider, sources, hasIndex))
     : states.some(d => d.state === "ready" || d.state === "repair"));
   const repair = requestedCheck || (!missing.length && states.some(d => d.state === "repair"));
-  const control = localControlOrigin(hdrs);
+  const control = sourceAgentOrigin(hdrs);
   const prowlarrBaseURL = prowlarrDb.baseURL ?? "";
   const prowlarrApiKeySet = Boolean(prowlarrDb.apiKey);
   const prowlarrFromEnv =
@@ -511,7 +501,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
         )}
       </div>
       <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
-      <SourceSetup desktop={resolveIsDesktop()} local={!!control && isSourceSetupHost(new URL(control).hostname)}
+      <SourceSetup desktop={resolveIsDesktop()} agentOrigin={control}
         publicSearch={canUseExaMcp()} missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
         <ServiceBlock
           id="source-list"
@@ -903,14 +893,12 @@ async function PlaybackSection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const desktop = resolveIsDesktop();
   const repository = getWorkflowRepository();
-  const manager = !tailnetPath(await headers()) && await canManageCinema(accountId, repository);
+  const manager = await canManageCinema(accountId, repository);
   const autoplay = !desktop || (await repository.getSetting(DESKTOP_AUTOPLAY_KEY)) !== "0";
   return (
     <>
       <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
       {manager && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>}
-      {!desktop && <Suspense fallback={<SectionSkeleton />}><RemoteAccessSection /></Suspense>}
-      {!desktop && <Suspense fallback={<SectionSkeleton />}><TailnetSection /></Suspense>}
       {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
       {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
@@ -925,51 +913,34 @@ async function CalibrationSection({ accountId }: { accountId: string }) {
 
 async function RemoteAccessSection() {
   await connection();
-  const [account, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
-  if (tailnetPath(hdrs)) return null;
-  if (!account || account === "acct_unauthenticated") return null;
-  let status;
+  if (resolveIsDesktop() || isDemoMode() || !await resolveCurrentIsOwner()) return null;
+  const repo = getWorkflowRepository();
+  if (!await canManageCinema(await getCurrentAccountId(), repo)) return null;
   try {
-    status = await remoteAccess()?.reconcile();
+    const [privateState, publicState, passwordSet, h] = await Promise.all([
+      tailnetAccess()?.reconcile(), remoteAccess()?.reconcile(), hasLoginPassword(), headers(),
+    ]);
+    const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
+    return <section id="remote-access" className="m2-access">
+      <h2 className="m2-card-title">远程访问</h2>
+      {privateState && <RemoteAccessPanel kind="tailscale" initial={privateState} current={entry === "tailscale"} />}
+      {publicState && <RemoteAccessPanel kind="opentunnel" initial={publicState} current={entry === "opentunnel"} passwordSet={passwordSet} />}
+      <details className="m2-access-fold">
+        <summary>使用自建反代<ChevronRight size={16} /></summary>
+        <p className="m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
+      </details>
+    </section>;
   } catch {
     return <p role="alert" className="m2-pref-note">暂时读不到远程访问配置，请检查主机数据目录。</p>;
-  }
-  if (!status) return null;
-  const repository = getWorkflowRepository();
-  const local = !!localControlOrigin(hdrs);
-  if (!status.enabled && (!local || !await canManageCinema(account, repository))) return null;
-  const devices = local ? await remoteBrowsers(repository) : [];
-  return <RemoteAccessPanel initial={{ ...status, devices }} local={local} passwordSet={await hasLoginPassword() !== false} />;
-}
-
-async function TailnetSection() {
-  await connection();
-  const [account, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
-  const local = !!localControlOrigin(hdrs);
-  const path = tailnetPath(hdrs);
-  if (!account || account === "acct_unauthenticated" || (!local && !path)) return null;
-  const repo = getWorkflowRepository();
-  try {
-    const service = tailnetAccess();
-    if (!service) return null;
-    const state = await service.reconcile();
-    if (!state.enabled && (!local || !await canManageCinema(account, repo))) return null;
-    // One-time authorization links only go to the LAN owner's uncached control request.
-    const { authUrl: _auth, lan: _lan, ...status } = state;
-    const devices = local ? await remoteBrowsers(repo, true) : [];
-    return <RemoteAccessPanel kind="tailscale" initial={{ ...status, ...(path && { lastPath: path }), devices }}
-      local={local} passwordSet={await hasLoginPassword() !== false} />;
-  } catch {
-    return <p role="alert" className="m2-pref-note">暂时读不到 Tailscale 配置，请检查主机数据目录。</p>;
   }
 }
 
 async function VirtualEmbySection() {
   await connection();
   const [accountId, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
-  const isOwner = !tailnetPath(hdrs) && accountId !== "acct_unauthenticated";
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const repository = getWorkflowRepository();
+  const isOwner = await resolveCurrentIsOwner();
   const isRemote = isRemoteRequest(hdrs);
   const [enabled, account, summaryState] = await Promise.all([
     isVirtualEmbyEnabled(repository),
@@ -992,16 +963,14 @@ async function VirtualEmbySection() {
   try { access = remoteAccess()?.status(); } catch { /* Keep existing addresses usable on a volume error. */ }
   const privateEntry = !!tailnetPath(hdrs);
   let privateAccess;
-  if (privateEntry || localControlOrigin(hdrs)) {
-    try { privateAccess = tailnetAccess()?.status(); } catch { /* Other addresses remain available. */ }
-  }
+  try { privateAccess = tailnetAccess()?.status(); } catch { /* Other addresses remain available. */ }
   const endpoints = composeEmbyEndpoints({
     isRemote,
     isTailnet: privateEntry,
     requestOrigin: initialServerUrl,
     lan: access?.lan ?? privateAccess?.lan,
-    public: access?.address,
-    tailscale: privateAccess?.phase === "online" ? privateAccess.address : null,
+    public: access?.address ?? process.env.MEDIA_TRACK_PROXY_ORIGIN,
+    tailscale: privateAccess?.address ?? privateAccess?.ipAddress,
   });
 
   return (

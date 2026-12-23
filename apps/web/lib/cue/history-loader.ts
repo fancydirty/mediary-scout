@@ -156,7 +156,6 @@ export async function loadCueHistoryData(options?: {
   storageId?: string | undefined;
   daily?: boolean;
   allowProxyStreams?: boolean;
-  hideSourceControls?: boolean;
   before?: { createdAt: string; id: string } | undefined;
   limit?: number | undefined;
 }): Promise<CueHistoryPayload> {
@@ -289,7 +288,7 @@ export async function loadCueHistoryData(options?: {
 
   const [storages, canConfigureSources] = await Promise.all([
     authed ? repo.listConnectedStorages(accountId) : [],
-    authed && !demo && !options?.hideSourceControls
+    authed && !demo
       ? (await import("../sync/access")).canManageCinema(accountId, repo).catch(() => false) : false,
   ]);
   if (canConfigureSources) {
