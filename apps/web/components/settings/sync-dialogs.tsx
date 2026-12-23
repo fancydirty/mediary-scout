@@ -11,6 +11,8 @@ import { QuickLoginCode, QuickLoginScanner } from "./quick-login";
 import { submitSyncRequest, useCinemaAccount, type SyncScreen } from "./sync-client";
 import { checkoutTarget, PASS_PLANS, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
 import { SyncRoster } from "./sync-roster";
+import { TvPairingDialog } from "./sync-tv";
+import type { DeviceSummary } from "../../lib/sync/device-summary";
 
 const providers: Record<string, string> = { pan115: "115", quark: "夸克", uc: "UC", guangya: "光鸭", pan123: "123", tianyi: "天翼" };
 type Modes = Record<string, SyncDriveCredentialMode>;
@@ -82,6 +84,11 @@ export function consentSignature(drives: DriveChoice[], modes: Modes, hasCinema:
   const sorted = drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]).sort(([a], [b]) => a!.localeCompare(b!));
   return JSON.stringify({ hasCinema: Boolean(hasCinema), drives: sorted });
 }
+export function staleSyncSuccess(step: Step, summary: DeviceSummary | null | undefined) {
+  return step === "done" && (!summary?.active || summary.expired || !summary.passEnd ||
+    summary.passEnd <= summary.serverNow || summary.accountState === "expired" || summary.accountState === "evicted");
+}
+
 function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => void }) {
   const { summary: s, account, run, busy, close, open, refresh, clearMessage, error } = useCinemaAccount();
   const [step, changeState] = useState<Step>(start);
@@ -105,6 +112,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     start === "account" || start === "roster" || start === "checkout";
   const active = useRef(true);
   const disabled = !!busy;
+  const stale = staleSyncSuccess(step, s);
+  useEffect(() => { if (stale) close(); }, [stale, close]);
 
   useEffect(() => {
     if (account?.accountState === "wiping" || account?.accountState === "preparing") {
@@ -142,7 +151,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     });
   }, [step, previousEnd, s?.mayBill, s?.surface]);
 
-  if (!s) return null;
+  if (!s || stale) return null;
   const mobile = s.surface === "mobile";
   const mayBill = !mobile && s.mayBill;
   const machine = s.surface === "nas" ? "这台 NAS " : "这台电脑";
@@ -191,7 +200,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       if (!data || !active.current) return;
       if (data.enabled) {
         const checked = await run({ op: "check" });
-        if (checked) { close(); refresh(); }
+        if (checked && start === "tv") change("tv");
+        else if (checked) { close(); refresh(); }
         else if (active.current) change("account");
       } else if (mobile) { close(); refresh(); }
       else if (data.accountState === "wiping" || data.accountState === "preparing") change("waiting");
@@ -312,6 +322,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     disabled={disabled} onClick={() => void cancel()}>{title}</button>;
   const safeAction = remove ? "保留账号" : "取消";
   switch (step) {
+    case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
     case "quick": return <QuickLoginCode />;
     case "receipt": return <Receipt />;
     case "scan": return <QuickLoginScanner busy={disabled} onEmail={() => open("email")} onTicket={ticket => {

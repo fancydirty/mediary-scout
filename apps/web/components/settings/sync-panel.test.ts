@@ -6,7 +6,11 @@ import { managedSession } from "../../lib/sync/v2-access";
 import { deviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { CinemaAccountProvider, submitSyncRequest, syncError } from "./sync-client";
-import { consentSignature, DriveChoices, leaveLabel } from "./sync-dialogs";
+import { consentSignature, DriveChoices, leaveLabel, staleSyncSuccess } from "./sync-dialogs";
+import { normalizeTvCode, needsTvReplacement, TvSeats } from "./sync-tv";
+import { buildRoster } from "../../lib/sync/roster";
+import { managedAction } from "../../lib/sync/v2-actions";
+import type { TvPairingPreview } from "@media-track/workflow/sync";
 import { normalizeCode } from "./sync-otp";
 import { CinemaLock, lockCopy, MobileAccount } from "./cinema-lock";
 import { CinemaWelcome } from "./cinema-welcome";
@@ -135,6 +139,7 @@ describe("v2 account and device controls", () => {
     expect(render({ ...solo, legacy: true })).toMatch(/旧开发版同步已停止.*邮箱不能恢复旧云端副本/);
     const offline = render({ ...active, offline: true, online: false } as AccountView);
     expect(offline).not.toContain("显示快捷登录二维码");
+    expect(offline).not.toContain("添加设备");
     expect(offline).toContain("上次同步记录");
     expect(offline).toContain("请先刷新状态");
     expect(offline).toContain("刷新状态");
@@ -204,4 +209,54 @@ it("A-M9: MobileAccount displays lockCopy cause for non-expired locked states", 
   const html = render(locked, createElement(MobileAccount, { back: vi.fn() }));
   expect(html).toContain(lockCopy("recheck", true)[0]);
   expect(html).not.toContain("同步已暂停");
+});
+
+it("dismisses done on a live refund, eviction or missing pass without dismissing an ongoing checkout", () => {
+  const success = deviceSummary(active);
+  expect(staleSyncSuccess("done", success)).toBe(false);
+  for (const next of [
+    deviceSummary({ ...active, hostExpired: true, access: { view: "solo", scope: "current-host", cloud: false } }),
+    deviceSummary({ ...active, access: { view: "locked", cause: "removed" } }),
+    { ...success, passEnd: null }, { ...success, passEnd: now },
+    { ...success, accountState: "expired" }, { ...success, accountState: "evicted" },
+  ]) {
+    expect(staleSyncSuccess("done", next)).toBe(true);
+    expect(staleSyncSuccess("waiting", next)).toBe(false);
+  }
+});
+it("keeps TV approval available at capacity and reuses the same TV without a replacement", () => {
+  const devices = active.devices!.map((d, i) => ({ ...d, kind: i === 4 ? "tv" : d.kind }));
+  const view = { ...active, devices };
+  const html = render(view);
+  expect(html).toContain("添加电视");
+  expect(html).toContain("电视 5");
+  expect(html).not.toContain("显示快捷登录二维码");
+  expect(render(guest)).not.toContain("添加电视");
+  expect(render({ ...view, surface: "mobile" })).not.toContain("添加电视");
+  expect(render({ ...view, draining: true })).not.toContain("添加电视");
+  expect(deviceSummary(view)).toMatchObject({ canAddTv: true, canIssue: false });
+  expect(buildRoster(view).group.devices.at(-1)).toMatchObject({ platformKind: "tv", canAcquire: false, role: "follower" });
+  const p: TvPairingPreview = { pairId: "p".repeat(43), deviceName: "客厅电视", checkDigits: "0042",
+    expiresAt: now + 120000, serverTime: now, reviewTag: "b".repeat(64), maxDevices: 5, existingSlot: null,
+    devices: devices.map(({ lastSeenAt, slot, kind }, i) => ({ slot, lastSeenAt, createdAt: now,
+      kind: kind as "desktop" | "mobile" | "tv", role: i ? "viewer" : "host", replaceable: i > 1 })) };
+  const seats = () => renderToStaticMarkup(createElement(TvSeats, { preview: p, selected: null, select: vi.fn(), disabled: false }));
+  expect(needsTvReplacement(p)).toBe(true);
+  expect(seats()).toContain("已满 5 台，请选择要替换的设备");
+  expect(seats().match(/type="radio"/g)).toHaveLength(5);
+  expect(seats().match(/disabled=""/g)).toHaveLength(2);
+  expect(seats()).not.toContain("checked=");
+  p.existingSlot = devices[4]!.slot;
+  p.devices[4]!.replaceable = false;
+  expect(needsTvReplacement(p)).toBe(false);
+  expect(seats()).not.toContain("radio");
+  expect(seats()).toContain("电视 5 · 本次连接");
+  expect(seats()).not.toContain("电视 5 · 当前设备");
+  expect(seats()).toContain(" · 影院主机");
+  expect(seats()).toContain(" · 当前设备");
+});
+it("accepts only the eight TV letters and never interprets other strings as a short code", () => {
+  const parse = (raw: string) => managedAction.safeParse({ op: "tv-preview", userCode: normalizeTvCode(raw) }).success;
+  expect(parse(" bcdF-ghjk ")).toBe(true);
+  for (const bad of ["bcdfghj", "bcdfghjkL", "12345678", "MSTV1.abc", "ABCDFGHJ", "BCDFGHßJ"]) expect(parse(bad)).toBe(false);
 });

@@ -4,7 +4,7 @@ export type SyncDeviceRole = "primary" | "follower";
 
 export type SyncDriveCredentialMode = "synced" | "local_override";
 
-export type SyncDevicePlatformKind = "server" | "desktop" | "mobile";
+export type SyncDevicePlatformKind = "server" | "desktop" | "mobile" | "tv";
 
 export type SyncDevicePresenceTier = "online" | "recent" | "offline" | "unknown";
 

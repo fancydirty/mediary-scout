@@ -14,7 +14,8 @@ export function classifyDevicePresence(lastSeenAt: number | null | undefined, re
   return "offline";
 }
 
-export interface RosterDevice extends DevicePayload {
+export interface RosterDevice extends Omit<DevicePayload, "platformKind"> {
+  platformKind: SyncPlatformKind | "tv";
   slot: string;
   online: boolean;
   presence: PresenceTier;
@@ -28,9 +29,9 @@ export type OrderPlan =
   | { kind: "queue"; waitingFor: RosterDevice[] }
   | { kind: "no_capable_device"; reason: "no_primary" | "drive_not_on_primary" | "no_connector_in_group" };
 
-const kindRank: Record<SyncPlatformKind, number> = { server: 0, desktop: 1, mobile: 9 };
+const kindRank: Record<RosterDevice["platformKind"], number> = { server: 0, desktop: 1, mobile: 9, tv: 9 };
 const score = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-const isLivePrimary = (d: RosterDevice) => d.evictedAt == null && d.role === "primary" && d.platformKind !== "mobile";
+const isLivePrimary = (d: RosterDevice) => (d.evictedAt === null || d.evictedAt === undefined) && d.role === "primary" && (d.platformKind === "server" || d.platformKind === "desktop");
 
 export function rankExecutors(driveKey: string, roster: readonly RosterDevice[]): RosterDevice[] {
   return roster.filter(d => isLivePrimary(d) && d.acquireTargets.some(t => t.driveKey === driveKey && t.channels.length > 0))

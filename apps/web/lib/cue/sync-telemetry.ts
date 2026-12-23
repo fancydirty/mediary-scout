@@ -6,7 +6,7 @@ export function sanitizeSyncLabelForPrompt(label: string, fallback: string): str
   return clean(label) || clean(fallback);
 }
 
-const platform = { server: "服务器", desktop: "电脑", mobile: "手机" } as const;
+const platform = { server: "服务器", desktop: "电脑", mobile: "手机", tv: "电视" } as const;
 const presence = { online: "在线", recent: "最近在线", offline: "离线", unknown: "状态未知" } as const;
 const orderState = { running: "处理中", dispatched: "已交给主处理设备", waiting_for_device: "等待设备上线" } as const;
 const label = (device: Pick<SyncDeviceView, "label">) => sanitizeSyncLabelForPrompt(device.label, "同步组设备");
@@ -47,7 +47,7 @@ export async function loadCueSyncTelemetrySection(accountId: string): Promise<st
   const { thisDevice, devices, activeOrders } = facts;
   const primary = thisDevice.role === "primary" && thisDevice.platformKind !== "mobile";
   const peers = devices.filter(device => !device.isSelf).map(device =>
-    `"${device.label}"（${device.role === "primary" && device.platformKind !== "mobile" ? "主处理" : platform[device.platformKind]} · ${presence[device.presence]}）`);
+    `"${device.label}"（${device.role === "primary" && device.platformKind !== "mobile" && device.platformKind !== "tv" ? "主处理" : platform[device.platformKind]} · ${presence[device.presence]}）`);
   return [heading,
     `本机："${thisDevice.label}" · ${platform[thisDevice.platformKind]} · ${primary ? "主处理设备" : "观影设备（获取和换源自动交给主处理设备）"}`,
     `同步组其他设备：${peers.join("、") || "暂无其他设备"}`,

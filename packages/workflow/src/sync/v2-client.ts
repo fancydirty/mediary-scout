@@ -1,6 +1,6 @@
 import { withRequestTimeout } from "../fetch-with-timeout.js";
 import { readResponseBytes } from "../web-response.js";
-import type { SyncCollection } from "./identity.js";
+import { MAX_GROUP_DEVICES, type SyncCollection } from "./identity.js";
 import type { Surface } from "./access.js";
 import {
   MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type SyncWrite, type SyncVaultStatus,
@@ -43,9 +43,19 @@ export interface DeviceStatus {
   accountState: "needs_host" | "expired" | "preparing"; role: LeaseBinding["role"]; hostEpoch: number;
   ownerSlot: string | null; incarnation: string; ready: boolean; serverTime: number;
 }
+export type Kind = NativeSurface | "tv";
 export interface CinemaRoster {
   serverTime: number; hostEpoch: number; ownerSlot: string | null; maxDevices: number;
-  devices: { slot: string; kind: NativeSurface; role: LeaseBinding["role"]; createdAt: number; lastSeenAt: number; ownerVerified?: boolean }[];
+  devices: { slot: string; kind: Kind; role: LeaseBinding["role"]; createdAt: number; lastSeenAt: number; ownerVerified?: boolean }[];
+}
+export type TvPairingLookup = { userCode: string; pairId?: never } | { pairId: string; userCode?: never };
+export interface TvPairingPreview {
+  pairId: string; deviceName: string; checkDigits: string; expiresAt: number; serverTime: number;
+  reviewTag: string; maxDevices: typeof MAX_GROUP_DEVICES; existingSlot: string | null;
+  devices: (Omit<CinemaRoster["devices"][number], "ownerVerified"> & { replaceable: boolean })[];
+}
+export interface TvPairingDecision {
+  pairId: string; reviewTag: string; decision: "approve" | "deny"; replaceSlot: string | null;
 }
 type Existing = CinemaSnapshot & { existing: true };
 export interface V2Options {
@@ -368,6 +378,37 @@ export class MediarySyncV2Client {
   }
   revokeQuickLogin(grant: DeviceGrant) {
     return this.call<{ revoked: true }>("DELETE", "quick-logins", { identity: grant, token: grant.deviceSessionToken });
+  }
+  async previewTvPairing(account: CinemaAccount, lookup: TvPairingLookup): Promise<TvPairingPreview> {
+    const result = await this.call<TvPairingPreview>("POST", "tv-pairings/preview",
+      { token: controlToken(account), body: lookup });
+    if (!result || typeof result !== "object" || !nonEmptyString(result.pairId) || !nonEmptyString(result.deviceName) ||
+        [...result.deviceName].length > 48 || typeof result.checkDigits !== "string" || !/^\d{4}$/.test(result.checkDigits) ||
+        typeof result.reviewTag !== "string" || !/^[a-f0-9]{64}$/.test(result.reviewTag) || !Number.isSafeInteger(result.serverTime) ||
+        !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= result.serverTime ||
+        result.expiresAt - result.serverTime > 120_000 || result.maxDevices !== MAX_GROUP_DEVICES || !Array.isArray(result.devices) || !result.devices.length ||
+        result.devices.length > MAX_GROUP_DEVICES) throw malformed();
+    // Project the wire response explicitly. No control/session fields cross the host proxy.
+    const devices = result.devices.map((entry: unknown) => {
+      if (!entry || typeof entry !== "object") throw malformed();
+      const { slot, kind, role, createdAt, lastSeenAt, replaceable } = entry as Record<string, unknown>;
+      if (!nonEmptyString(slot) || typeof kind !== "string" || !["nas", "desktop", "mobile", "tv"].includes(kind) || !isRole(role) ||
+          (role === "host" && kind !== "desktop" && kind !== "nas") || (kind === "tv" && role !== "viewer") ||
+          typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
+          typeof lastSeenAt !== "number" || !Number.isSafeInteger(lastSeenAt) ||
+          typeof replaceable !== "boolean" || (role === "host" && replaceable)) throw malformed();
+      return { slot: opaque(slot), kind: kind as Kind, role, createdAt, lastSeenAt, replaceable };
+    });
+    const { pairId, deviceName, checkDigits, expiresAt, serverTime, reviewTag, existingSlot } = result;
+    if (new Set(devices.map(d => d.slot)).size !== devices.length || devices.filter(d => d.role === "host").length !== 1 ||
+        (existingSlot !== null && !devices.some(d => d.kind === "tv" && d.slot === existingSlot))) throw malformed();
+    return { pairId: opaque(pairId), deviceName, checkDigits, expiresAt, serverTime, reviewTag, maxDevices: MAX_GROUP_DEVICES, devices, existingSlot };
+  }
+  async decideTvPairing(account: CinemaAccount, decision: TvPairingDecision) {
+    const result = await this.call<{ state: "approved" | "denied" }>("POST", "tv-pairings/decide",
+      { token: controlToken(account), body: decision });
+    if (result?.state !== (decision.decision === "approve" ? "approved" : "denied")) throw malformed();
+    return { state: result.state };
   }
   switchHost(account: CinemaAccount, intent: CinemaIntent, current: CinemaSnapshot, confirmation: { prepared: true; replaceHost?: boolean }) {
     return this.issue("host/switch", { token: controlToken(account), body: { cinemaIntent: intent.cinemaIntent,

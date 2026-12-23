@@ -9,7 +9,7 @@ const minute = 60_000;
 const origin = resolveSyncOrigin("sync-test");
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 type Device = CinemaRoster["devices"][number] & { proof: string; token: string };
-type Login = { email: string; surface: Device["kind"]; proof: string; sessionExpiresAt: number };
+type Login = { email: string; surface: Exclude<Device["kind"], "tv">; proof: string; sessionExpiresAt: number };
 type Challenge = Pick<Login, "email" | "surface" | "proof"> & { purpose: string; code: string; expiresAt: number };
 
 /** One disposable test household. Only HTTP replies and observable client state
@@ -106,6 +106,7 @@ export function createInProcessSyncWorker(options: { clock?: () => number } = {}
       passEnd: state.passEnd, accountState: state.passEnd > serverTime ? "active" : "inactive",
     });
     if (route === "POST /v2/otp/send") {
+      if (!["nas", "desktop", "mobile"].includes(body.surface)) return forbidden();
       if (body.clientProof !== proof || (body.purpose !== "login" && !control)) return unauthorized();
       const challengeId = nonce();
       const expiresAt = serverTime + 10 * minute;
@@ -231,6 +232,7 @@ export function createInProcessSyncWorker(options: { clock?: () => number } = {}
       if (!cinema.ready) return reject(409, "cinema_not_ready");
       if (body.expectedIncarnation && body.expectedIncarnation !== cinema.incarnation) return stale();
       if (route.endsWith("/redeem")) {
+        if (body.kind !== "desktop" && body.kind !== "mobile") return forbidden();
         if (!quick || quick.ticket !== body.ticket || quick.expiresAt <= serverTime) return reject(410, "ticket_expired");
         quick = undefined;
       } else if (!control) return unauthorized();

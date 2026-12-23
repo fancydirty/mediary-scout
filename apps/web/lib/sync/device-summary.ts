@@ -38,6 +38,7 @@ export function deviceLabel(kind: string, index: number) {
   let type = "电脑";
   if (kind === "nas") type = "NAS";
   else if (kind === "mobile") type = "手机";
+  else if (kind === "tv") type = "电视";
   return index > 0 ? type + " " + index : type;
 }
 
@@ -58,6 +59,8 @@ export function deviceSummary(source: DeviceSource) {
     presence: active && fresh ? classifyDevicePresence(d.lastSeenAt, serverNow) : "unknown" as const,
   })).sort((a, b) => Number(b.self) - Number(a.self));
   const holder = source.mayRequestOwnDeletion;
+  const readyHost = active && fresh && surface !== "mobile" && role === "host" && !source.draining &&
+    roster.some(d => d.self && d.role === "host") && (source.passEnd ?? 0) > serverNow;
   return {
     scope: source.scope, revision: source.revision, phase, enabled, surface, localLabel, role,
     access, lastSuccessAt, observedAt, serverNow, fresh, active, expired, roster, used, limit: MAX_GROUP_DEVICES,
@@ -65,8 +68,8 @@ export function deviceSummary(source: DeviceSource) {
     deletionPending: !!source.deletionPending, legacy: !!source.legacy, hasCinema: !!source.hasCinema, hasLocalLibrary: !!source.hasLocalLibrary,
     hasLocalDrives: !!source.hasLocalDrives, needsEmail: !!source.needsEmail, draining: !!source.draining,
     holder, mayBill: surface !== "mobile" && holder && source.mayBill,
-    canIssue: active && fresh && role === "host" && !source.draining && used > 0 && used < MAX_GROUP_DEVICES &&
-      roster.some(d => d.self && d.role === "host") && (source.passEnd ?? 0) > serverNow,
+    canIssue: readyHost && used < MAX_GROUP_DEVICES,
+    canAddTv: readyHost,
   };
 }
 

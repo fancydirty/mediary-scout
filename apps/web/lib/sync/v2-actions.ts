@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { TvPairingPreview } from "@media-track/workflow/sync";
 import type { DeviceSource } from "./device-summary";
 import type { preview } from "./partition";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../sync-types";
@@ -23,6 +24,13 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("leave") }),
   z.strictObject({ op: z.literal("drive"), storageId: id, mode }),
   z.strictObject({ op: z.literal("cancel-order"), key: z.string().regex(/^[a-f0-9]{64}$/) }),
+  z.strictObject({ op: z.literal("tv-preview"), userCode: z.string().regex(/^[BCDFGHJKLMNPQRSTVWXZ]{8}$/) }),
+  z.strictObject({ op: z.literal("tv-decide"), pairId: slot, reviewTag: z.string().regex(/^[a-f0-9]{64}$/),
+    decision: z.enum(["approve", "deny"]), replaceSlot: slot.nullable() })
+    .refine(v => v.decision !== "deny" || v.replaceSlot === null, {
+      message: "replaceSlot must be null when denying",
+      path: ["replaceSlot"],
+    }),
   z.strictObject({ op: z.literal("quick") }),
   z.strictObject({ op: z.literal("revoke-quick") }),
   z.strictObject({ op: z.literal("redeem"), ticket: slot }),
@@ -49,6 +57,8 @@ export type DriveChoice = { storageId: string; provider: string; label: string; 
 export interface ManagedReply extends ManagedSummary {
   preview?: ReturnType<typeof preview>;
   quick?: { ticket: string; expiresAt: number };
+  tvPreview?: TvPairingPreview;
+  tvDecision?: "approved" | "denied";
   resendAt?: number;
   proof?: string;
   deletion?: "queued" | "sweeping" | "done";

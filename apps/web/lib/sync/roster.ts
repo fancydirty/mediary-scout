@@ -13,15 +13,16 @@ export function buildRoster(state: ManagedSummary) {
   const summary = deviceSummary(state);
   const roster: RosterDevice[] = (state.devices ?? []).map((d, index) => {
     const presence = summary.active && summary.fresh ? classifyDevicePresence(d.lastSeenAt, state.serverNow) : "unknown";
-    const role = d.role === "host" ? "primary" : "follower";
+    const role = d.role === "host" && (d.kind === "nas" || d.kind === "desktop") ? "primary" : "follower";
     let platformKind: RosterDevice["platformKind"] = "desktop";
     if (d.kind === "mobile") platformKind = "mobile";
     else if (d.kind === "nas") platformKind = "server";
+    else if (d.kind === "tv") platformKind = "tv";
     return { v: 1, slot: d.slot, deviceId: d.slot, label: d.self ? state.localLabel : deviceLabel(d.kind, index + 1),
       role,
       platformKind,
       acquireTargets: [], routingProtocol: 1, joinedAt: 0, online: presence === "online", presence, lastSeenAt: d.lastSeenAt,
-      holdsPatrol: d.role === "host" && d.self && state.mayRunCinemaJobs };
+      holdsPatrol: role === "primary" && d.self && state.mayRunCinemaJobs };
   });
   const group: SyncGroupView = {
     liveCount: roster.length, maxDevices: MAX_GROUP_DEVICES, full: roster.length >= MAX_GROUP_DEVICES,

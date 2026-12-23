@@ -9,6 +9,8 @@ import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobi
 import { managedFixture, type ManagedFixture } from "./test-worker";
 import { managedAction } from "./v2-actions";
 import { MOUNT_KEY } from "./v2";
+import { deviceSummary } from "./device-summary";
+import { staleSyncSuccess } from "../../components/settings/sync-dialogs";
 
 const time = "2026-03-11T12:00:00.000Z";
 let test: ManagedFixture;
@@ -632,5 +634,32 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     if (peerTokenValid) expect(result.message).toContain("并验证连接正常");
     expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ status: result.status,
       frozenAt: peerTokenValid ? null : expect.any(String), payload: { refreshToken: "peer-refresh", meta: { credentialEpoch: 3 } } });
+  });
+
+  it.each(["evicted", "wiping"] as const)("preserves explicit %s accountState while local lease and passEnd are still unexpired", async state => {
+    const { home, test } = await setup();
+    await home.start();
+    const initial = await home.s.summary();
+    expect(initial.access.view).toBe("cinema");
+    expect(initial.passEnd).toBeGreaterThan(initial.serverNow);
+    await home.s.action({ op: "send", email: (await home.s.accountView()).email! });
+    const baseTransport = test.f.transport;
+    test.transport.mockImplementation(async (url, init) => {
+      const response = await baseTransport(url, init);
+      if (String(url).endsWith("/v2/otp/verify") && response.ok) {
+        const body = await response.json();
+        return Response.json({ ...body, accountState: state });
+      }
+      return response;
+    });
+    const { fixtureCode } = await import("../../../../packages/workflow/tests/fixtures/cinema.js");
+    await home.s.action({ op: "verify", code: fixtureCode(test.f) });
+    const next = await home.s.summary();
+    expect(next.access.view).toBe("cinema");
+    expect(next.passEnd).toBeGreaterThan(next.serverNow);
+    expect(next.accountState).toBe(state);
+    if (state === "evicted") {
+      expect(staleSyncSuccess("done", deviceSummary(next))).toBe(true);
+    }
   });
 });

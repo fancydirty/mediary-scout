@@ -4,11 +4,57 @@ import { isDemoMode } from "../../../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import { isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { CinemaError, managedFor } from "../../../../lib/sync/v2-access";
-import { managedAction } from "../../../../lib/sync/v2-actions";
+import { managedAction, type ManagedReply, type ManagedSummary } from "../../../../lib/sync/v2-actions";
 import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 
 const headers = { "Cache-Control": "private, no-store" };
 const denied = (code: string, status: number) => Response.json({ ok: false, code }, { status, headers });
+
+function tvActionView(result: ManagedReply, op: "tv-preview" | "tv-decide"): ManagedSummary & Pick<ManagedReply, "tvPreview" | "tvDecision"> {
+  return {
+    scope: result.scope,
+    revision: result.revision,
+    surface: result.surface,
+    phase: result.phase,
+    enabled: result.enabled,
+    localLabel: result.localLabel,
+    role: result.role,
+    access: result.access,
+    online: result.online,
+    observedAt: result.observedAt,
+    serverNow: result.serverNow,
+    lastSuccessAt: result.lastSuccessAt,
+    passEnd: result.passEnd,
+    ...(result.hostExpired !== undefined ? { hostExpired: result.hostExpired } : {}),
+    ...(result.purgeAt !== undefined ? { purgeAt: result.purgeAt } : {}),
+    ...(result.accountState !== undefined ? { accountState: result.accountState } : {}),
+    mayBill: result.mayBill,
+    mayRequestOwnDeletion: result.mayRequestOwnDeletion,
+    ...(result.legacy !== undefined ? { legacy: result.legacy } : {}),
+    ...(result.deletionPending !== undefined ? { deletionPending: result.deletionPending } : {}),
+    ...(result.hasCinema !== undefined ? { hasCinema: result.hasCinema } : {}),
+    ...(result.hasLocalLibrary !== undefined ? { hasLocalLibrary: result.hasLocalLibrary } : {}),
+    ...(result.hasLocalDrives !== undefined ? { hasLocalDrives: result.hasLocalDrives } : {}),
+    ...(result.draining !== undefined ? { draining: result.draining } : {}),
+    ...(result.needsEmail !== undefined ? { needsEmail: result.needsEmail } : {}),
+    ...(result.devices !== undefined ? {
+      devices: result.devices.map(d => ({
+        slot: d.slot,
+        kind: d.kind,
+        role: d.role,
+        self: d.self,
+        lastSeenAt: d.lastSeenAt,
+        ...(d.ownerVerified !== undefined ? { ownerVerified: d.ownerVerified } : {}),
+      })),
+    } : {}),
+    mayDispatch: result.mayDispatch,
+    mayRunCinemaJobs: result.mayRunCinemaJobs,
+    epoch: result.epoch,
+    ...(result.remoteReleasePending !== undefined ? { remoteReleasePending: result.remoteReleasePending } : {}),
+    ...(op === "tv-preview" && result.tvPreview !== undefined ? { tvPreview: result.tvPreview } : {}),
+    ...(op === "tv-decide" && result.tvDecision !== undefined ? { tvDecision: result.tvDecision } : {}),
+  };
+}
 
 async function handle(request?: NextRequest) {
   await connection();
@@ -34,7 +80,11 @@ async function handle(request?: NextRequest) {
     const body = await readBoundedBodyBytes(request, 8192).then(bytes => JSON.parse(new TextDecoder().decode(bytes))).catch(() => null);
     const parsed = managedAction.safeParse(body);
     if (!parsed.success || parsed.data.op === "revoke-quick") return denied("invalid_input", 400);
+    if ((parsed.data.op === "tv-preview" || parsed.data.op === "tv-decide") && !scope) return denied("partition_changed", 409);
     const result = await service.action(parsed.data, scope);
+    if (parsed.data.op === "tv-preview" || parsed.data.op === "tv-decide") {
+      return Response.json({ ok: true, status: tvActionView(result, parsed.data.op) }, { headers });
+    }
     const status = await service.accountView(result);
     return Response.json({ ok: true, status }, { headers, status: parsed.data.op === "delete-account" ? 202 : 200 });
   } catch (err) {

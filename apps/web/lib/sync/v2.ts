@@ -409,7 +409,9 @@ export class ManagedCinema {
       needsEmail: !holder && (!!auth?.account || !!m?.ownerVerified),
       hasCinema: !!m || !!auth?.account?.cinema, hasLocalLibrary: !!auth?.localLibrary, hasLocalDrives: !!auth?.localDrives,
       draining: !!auth?.draining, deletionPending: this.deletionPending,
-      ...(auth?.account && holder ? { accountState: auth.account.accountState } : {}),
+      ...(auth?.account && holder ? { accountState: expired ? "expired"
+        : auth.account.accountState === "evicted" || auth.account.accountState === "wiping" ? auth.account.accountState
+        : access.view === "cinema" ? "active" : auth.account.accountState } : {}),
       ...(this.disk.remoteReleasePending ? { remoteReleasePending: true } : {}),
       ...(auth?.devices && access.view !== "locked" ? { devices: auth.devices.map(d => ({
         slot: d.slot, kind: d.kind, role: d.role, self: d.slot === m?.slot, lastSeenAt: d.lastSeenAt,
@@ -1104,6 +1106,26 @@ export class ManagedCinema {
           throw new CinemaError("order_not_queued");
         }
         break;
+      }
+      case "tv-preview": case "tv-decide": {
+        const { decision: authorization } = this.inspect();
+        if (this.disk.phase !== "mounted" || auth.draining || !auth.member?.ready ||
+            this.role !== "host" || authorization.access.view !== "cinema") throw unavailable();
+        const account = this.owner();
+        if (account.surface !== this.options.surface || !authorization.mayRequestOwnDeletion) {
+          throw new CinemaError("email_required", 401);
+        }
+        const client = await this.client();
+        if (a.op === "tv-preview") {
+          const tvPreview = await client.previewTvPairing(account, { userCode: a.userCode });
+          if (!tvPreview.devices.some(d => d.role === "host" && d.slot === auth.member?.slot && !d.replaceable)) {
+            throw new CinemaError("assignment_changed");
+          }
+          return { tvPreview };
+        }
+        const { pairId, reviewTag, decision, replaceSlot } = a;
+        const reply = await client.decideTvPairing(account, { pairId, reviewTag, decision, replaceSlot });
+        return { tvDecision: reply.state };
       }
       case "quick": case "revoke-quick": {
         if (this.role !== "host" || !auth.member?.ready || !await this.refresh()) throw unavailable();

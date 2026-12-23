@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { staleSyncSuccess } from "../../components/settings/sync-dialogs";
 import { deviceSummary, deviceWarning, newerSummary, type DeviceSource } from "./device-summary";
 
 const now = 1_820_000_000_000;
@@ -39,6 +40,20 @@ describe("local cinema device summary", () => {
       const incoming = deviceSummary(sample({ revision: revision + 2 }));
       expect(newerSummary(current, incoming, before.scope)).toBe(switched ? current : incoming);
     }), { seed, numRuns: 400 });
+  });
+
+  it("retires an open payment receipt when a later summary invalidates the pass or seat", () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: week }), fc.integer({ min: 2, max: 10000 }),
+      fc.constantFrom("expired", "evicted", "no-pass", "cutoff"), (remaining, revision, reason) => {
+        const before = deviceSummary(sample({ passEnd: now + remaining }));
+        const patch: Partial<DeviceSource> = reason === "expired" ? { hostExpired: true, access: { view: "solo", scope: "current-host", cloud: false } }
+          : reason === "evicted" ? { access: { view: "locked", cause: "removed" } }
+          : { passEnd: reason === "no-pass" ? null : now };
+        const next = newerSummary(before, deviceSummary(sample({ revision, ...patch })), before.scope);
+        expect(staleSyncSuccess("done", before)).toBe(false);
+        expect(staleSyncSuccess("done", next)).toBe(true);
+        expect(staleSyncSuccess("waiting", next)).toBe(false);
+      }), { seed, numRuns: 100 });
   });
 
   it("counts occupied seats independent of presence and only exposes the minimum local projection", () => {

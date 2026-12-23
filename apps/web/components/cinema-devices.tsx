@@ -2,7 +2,7 @@
 
 import { useRef } from "react";
 import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
-  ScanLine, Server, Smartphone, X } from "lucide-react";
+  ScanLine, Server, Smartphone, TvMinimal, X } from "lucide-react";
 import { deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
@@ -12,9 +12,11 @@ export const presenceLabel = { online: "在线", recent: "近期活跃", offline
 export const deviceIcon = (kind: string, role: string) => {
   if (kind === "nas") return Server;
   if (kind === "mobile") return Smartphone;
+  if (kind === "tv") return TvMinimal;
   return role === "host" ? Monitor : Laptop;
 };
 export const roleLabel = (kind: string, role: string) => {
+  if (kind === "tv") return "电视";
   if (role === "host") return "影院主机";
   if (role === "standby") return "备用观影电脑";
   if (role === "standalone") return kind === "mobile" ? "手机" : "本机独立使用 · 永久免费";
@@ -138,9 +140,14 @@ export function CinemaDevices({ visible, toggle, storageId }: {
               <button disabled={!!busy} onClick={() => void run({ op: "sync" })}><RefreshCw size={14}
                 className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
             </div>
-            {s.canIssue && <Button className="mb-[18px] w-full" variant="secondary" disabled={!!busy} onClick={() => action("quick")}><QrCode size={17} />显示快捷登录二维码</Button>}
+            {(s.canIssue || s.canAddTv) && <div className="mb-4 flex flex-wrap gap-2">
+              {s.canAddTv && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
+                <TvMinimal size={17} aria-hidden />添加电视</Button>}
+              {s.canIssue && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
+                <QrCode size={17} aria-hidden />显示快捷登录二维码</Button>}
+            </div>}
             {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
-            {full && host && <p className="m2-device-note">已满 {s.limit} 台，请先移除一台不用的设备。</p>}
+            {full && s.canAddTv && <p className="m2-device-note">已满 {s.limit} 台。添加电视时可选择替换一台设备。</p>}
           </>}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>

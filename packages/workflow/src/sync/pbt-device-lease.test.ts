@@ -7,7 +7,7 @@ import {
 } from "./device-lease.js";
 import { evaluateSyncAccess, type SyncAccessInput } from "./access.js";
 import { cinemaExecutorsV2 } from "./cinema.js";
-import type { RosterDevice } from "./routing.js";
+import { planOrder, type RosterDevice } from "./routing.js";
 
 const hour = 3_600_000, day = 24 * hour, zero = 1_800_000_000_000;
 const binding = { aud: "sync-test", account: "example", device: "screen-A", role: "viewer",
@@ -188,6 +188,9 @@ describe("common access decisions", () => {
       platformKind: "desktop", acquireTargets: [{ driveKey: "test", channels: ["test"] }] }));
     expect(cinemaExecutorsV2(roster, "primary").map(d => d.role)).toEqual(["primary", "follower"]);
     expect(cinemaExecutorsV2(roster, null).every(d => d.role === "follower")).toBe(true);
+    const tv = { ...roster[0]!, platformKind: "tv" as const, online: true, holdsPatrol: true };
+    expect(cinemaExecutorsV2([tv], tv.slot)[0]).toMatchObject({ role: "follower", holdsPatrol: false, acquireTargets: [] });
+    expect(planOrder(tv.slot, "test", [tv])).toEqual({ kind: "no_capable_device", reason: "no_primary" });
   });
 });
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket } from "lucide-react";
+import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
 import { deviceSummary, deviceWarning } from "../../lib/sync/device-summary";
@@ -100,9 +100,12 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         <SyncRoster status={status} />
         {s.draining ? <div className="m2-pref-row"><p>已暂停接单，等待新主机完成验证。</p>
           <Button size="sm" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button></div>
-          : host && <div className="m2-pref-row">
-            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。请先移除一台不用的设备。` : "扫一扫即可登录，仅限一次，2 分钟内有效。"}</p></div>
-            {s.canIssue && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("quick")}><QrCode size={16} />显示快捷登录二维码</Button>}
+          : (s.canAddTv || s.canIssue) && <div className="m2-pref-row">
+            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。添加电视时可选择替换一台设备。` : "电视用短码连接。手机或电脑可用快捷登录二维码。"}</p></div>
+            <div className="flex flex-wrap gap-2">
+              {s.canAddTv && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("tv")}><TvMinimal size={16} aria-hidden />添加电视</Button>}
+              {s.canIssue && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("quick")}><QrCode size={16} />显示快捷登录二维码</Button>}
+            </div>
           </div>}
       </>}
       {s.holder && status.drives.length > 0 && <DriveSharing status={status} />}

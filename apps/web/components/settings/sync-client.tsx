@@ -6,7 +6,7 @@ import { deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 
-export type SyncScreen = "email" | "scan" | "consent" | "account" | "quick" | "checkout" | "leave" | "retain" |
+export type SyncScreen = "email" | "scan" | "consent" | "account" | "quick" | "tv" | "checkout" | "leave" | "retain" |
   "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster";
 export type RequestAction = ManagedAction | { op: "read" };
 export type Status = DeviceSummary | null | undefined;
@@ -127,7 +127,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       if (Date.now() < end) {
         if (Date.now() >= stale) {
           const next: DeviceSummary = { ...summary, serverNow: summary.serverNow + Date.now() - captured, fresh: false,
-            canIssue: false, roster: summary.roster.map(r => ({ ...r, presence: "unknown" })) };
+            canIssue: false, canAddTv: false, roster: summary.roster.map(r => ({ ...r, presence: "unknown" })) };
           current.current = next;
           setSummary(next);
         }
@@ -135,7 +135,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       }
       const expired = summary.passEnd != null && until >= summary.passEnd;
       const host = summary.role === "host";
-      const next: DeviceSummary = { ...summary, active: false, fresh: false, canIssue: false, expired,
+      const next: DeviceSummary = { ...summary, active: false, fresh: false, canIssue: false, canAddTv: false, expired,
         serverNow: until, roster: [], used: 0, access: host
           ? { view: "solo", scope: "current-host", cloud: false }
           : { view: "locked", cause: expired ? "expired" : "recheck" } };
@@ -160,7 +160,11 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       const live = current.current;
       if (live?.scope !== before?.scope) return null;
       if (!reply.ok) {
-        setError(syncError(reply.code));
+        const tv = action.op === "tv-preview" || action.op === "tv-decide";
+        if (tv && reply.code === "ticket_expired") setError("未确认或已失效，请核对电视上最新的短码。");
+        else if (tv && ["assignment_changed", "device_limit_reached", "conflict"].includes(reply.code)) {
+          setError("影院设备有变化，请重新输入短码并核对。");
+        } else setError(syncError(reply.code));
         if (["assignment_changed", "partition_changed", "device_evicted", "unauthorized", "device_limit_reached"].includes(reply.code)) router.refresh();
         return null;
       }
@@ -170,8 +174,12 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       current.current = next;
       setSummary(next);
       // One-use assets and confirmation handles belong to the active dialog.
-      const { proof: _proof, qr: _qr, preview: _preview, checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
-      setAccount(details);
+      // TV pairing responses intentionally omit account details (email, drives, orders).
+      if (action.op !== "tv-preview" && action.op !== "tv-decide") {
+        const { proof: _proof, qr: _qr, preview: _preview, tvPreview: _tv, tvDecision: _decision,
+          checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
+        setAccount(details);
+      }
       if (action.op === "sync") {
         setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");
       }
