@@ -22,6 +22,7 @@ describe("primary cinema shell", () => {
     const dom = html.slice(html.indexOf("m2-topbar-right"), html.indexOf("</header>"));
     expect(dom).toMatch(/搜片名.*影院设备.*通知与获取队列/);
     expect(dom).not.toContain("退出登录");
+    expect(html).not.toMatch(/<svg[^>]*\bheight="auto"/);
     expect(html.match(/m2-mobile-tab\b/g)).toHaveLength(4);
     expect(dom.match(/m2-device-warning/g)).toHaveLength(1);
     expect(html).not.toMatch(/开通多端同步|MS1-|订单|显示快捷登录二维码|fixture@/);

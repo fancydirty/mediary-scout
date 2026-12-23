@@ -59,7 +59,7 @@ export function paymentsFixture() {
   });
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const headers = new Headers(init.headers);
-    if (!headers.has("X-Signature") || !init.signal || init.redirect !== "error") throw new Error("Unbounded request");
+    if (!headers.has("X-Signature") || !init.signal || init.redirect !== "manual") throw new Error("Unbounded request");
     const body = JSON.parse(String(init.body));
     if (url.endsWith("/v1/actions/checkout/create-session")) {
       return Response.json({ data: await create(body, headers.get("X-Idempotency-Key")) });

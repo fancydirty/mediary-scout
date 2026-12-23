@@ -4,7 +4,7 @@ import type { CueExpression } from "./cue/cue-expression";
 export function MediaryWordmark({ monochrome = false, compact = false }: { monochrome?: boolean; compact?: boolean }) {
   const accent = monochrome ? "currentColor" : "var(--m2-brand-emerald)";
   return (
-    <svg className="m2-wordmark" width={compact ? 128 : 177} height="auto" viewBox="0 0 492 80"
+    <svg className="m2-wordmark" width={compact ? 128 : 177} height={compact ? 21 : 29} viewBox="0 0 492 80"
       role="img" aria-label="巡影 Mediary">
       <g transform="scale(.8)"><path fill={accent} d="M5 88V27C5 12 16.88 7.22 29 14.21L46 24.03V49.13L28 38.74V61.5C28 74.72 20.15 79.25 5 88Z M95 88V27C95 12 83.12 7.22 71 14.21L54 24.03V49.13L72 38.74V61.5C72 74.72 79.85 79.25 95 88Z M38 55.1Q38 51.3 41.29 53.2L62.95 65.7Q66.24 67.6 62.95 69.5L41.29 82Q38 83.9 38 80.1Z"/></g>
       <g fill="currentColor" fillRule="evenodd">

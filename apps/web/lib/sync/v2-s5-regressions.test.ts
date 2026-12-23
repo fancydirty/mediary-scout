@@ -546,4 +546,24 @@ describe("Stage S5 regressions", () => {
     cleanups.push(() => broken.close());
     await expect(broken.start()).rejects.toMatchObject({ code: "recheck", status: 403 });
   });
+
+  it("upgrades quick-login Desktop seat to owner_verified=1 upon verifying owner email so host drain succeeds", async () => {
+    const { f, service: host } = await makeHost();
+    await startHost(host, f);
+    const { service: desktop } = await makeHost({ f });
+    const qr = await host.action({ op: "quick" });
+    await desktop.action({ op: "redeem", ticket: qr.quick!.ticket });
+    expect((await desktop.summary()).role).toBe("viewer");
+
+    // Verify owner email on the quick-joined Desktop without leaving/rejoining.
+    f.advance(61_000);
+    await desktop.action({ op: "send", email: address });
+    await desktop.action({ op: "verify", code: fixtureCode(f) });
+
+    // Host refreshes roster and immediately initiates drain toward that Desktop.
+    await host.action({ op: "roster" });
+    const desktopSeat = (await host.summary()).devices!.find(d => !d.self);
+    expect(desktopSeat?.ownerVerified).toBe(true);
+    await expect(host.action({ op: "drain", target: desktopSeat!.slot })).resolves.toMatchObject({ draining: true });
+  });
 });

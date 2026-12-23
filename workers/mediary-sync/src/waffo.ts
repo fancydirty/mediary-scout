@@ -27,8 +27,10 @@ function client({ merchantId, privateKey, environment }: WaffoConfig) {
   const signal = AbortSignal.timeout(10_000);
   return new WaffoPancake({ merchantId, privateKey, environment,
     async fetch(input, init) {
-      const response = await fetch(input, { ...init, signal, redirect: "error" });
-      if (!response.ok) throw new Error("Cashier unavailable");
+      // Cloudflare Workers rejects redirect:"error" with TypeError; use manual
+      // and reject all 3xx / non-2xx responses explicitly without following.
+      const response = await fetch(input, { ...init, signal, redirect: "manual" });
+      if (response.status >= 300 || !response.ok) throw new Error("Cashier unavailable");
       return response;
     },
   });

@@ -109,7 +109,8 @@ export async function joinCinema(c: CinemaRequest) {
   const mergeAllowed = body.library === "merge";
   const join = (current: typeof seat) => {
     const at = c.clock(), slot = current?.slot ?? randomToken();
-    const writes = current ? [config.db.prepare(`UPDATE device_slots SET owner_verified=1,merge_allowed=? WHERE vault_id=? AND slot=?
+    const writes = current ? [config.db.prepare(`UPDATE device_slots SET owner_verified=1,
+        merge_allowed=CASE WHEN ?=1 THEN 1 ELSE merge_allowed END WHERE vault_id=? AND slot=?
       AND evicted_at IS NULL AND proof_tag=? AND kind=?`).bind(Number(mergeAllowed), state.vault_id, slot, c.client.tag, kind), guard(config.db)]
       : claim(c, state.vault_id, slot, kind, true, at, mergeAllowed);
     return issueDevice(c, state, slot, current?.actual_role ?? "viewer", master, [

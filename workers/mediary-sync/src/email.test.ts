@@ -110,8 +110,9 @@ it.each([
       expect(a.filename).not.toMatch(/[0-9]{6}/);
       expect(ids.has(a.contentId)).toBe(false);
       ids.add(a.contentId);
-      expect(a.content).toMatch(/^[A-Za-z0-9+/]+=*$/);
-      expect(a.content.startsWith(a.type === "image/png" ? "iVBORw0KGgo" : "/9j/")).toBe(true);
+      expect(a.content).toBeInstanceOf(Uint8Array);
+      const magic = a.type === "image/png" ? [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] : [0xff, 0xd8, 0xff];
+      expect(Array.from(a.content.subarray(0, magic.length))).toEqual(magic);
     }
   }
 });
@@ -178,7 +179,7 @@ it.each(["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"])("uses the same code
   expect(backup).toHaveBeenCalledTimes(1);
   const [url, init] = backup.mock.calls[0]!;
   expect(url).toBe("https://api.resend.com/emails");
-  expect(init.redirect).toBe("error");
+  expect(init.redirect).toBe("manual");
   expect(init.signal).toBeInstanceOf(AbortSignal);
   const payload = JSON.parse(String(init.body));
   expect(payload.to).toEqual([address]);
@@ -187,9 +188,13 @@ it.each(["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"])("uses the same code
     from: `巡影 Mediary <${f.env.EMAIL_FROM}>`, to: [address],
     text: primary.text, html: primary.html, subject: primary.subject,
     attachments: primary.attachments.map(({ filename, type, content, contentId }) => ({
-      filename, content_type: type, content, content_id: contentId,
+      filename, content_type: type, content: Buffer.from(content).toString("base64"), content_id: contentId,
     })),
   });
+  for (const a of payload.attachments as { type?: string; content_type: string; content: string }[]) {
+    expect(a.content).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect(a.content.startsWith(a.content_type === "image/png" ? "iVBORw0KGgo" : "/9j/")).toBe(true);
+  }
   const sent = { ...await result.json(), code: /\b\d{6}\b/.exec(payload.text)![0] };
   expect((await app.verify(sent)).status).toBe(200);
 });
@@ -306,4 +311,18 @@ it("still executes scheduled storage erasure when OTP_HMAC_KEY is invalid while 
   worker.scheduled({ scheduledTime: f.clock.now }, brokenEnv, { waitUntil: p => jobs.push(p) });
   await expect(Promise.all(jobs)).rejects.toThrow("maintenance incomplete");
   expect(f.sql.prepare("SELECT count(*) FROM vaults WHERE id='expired-vault'").pluck().get()).toBe(0);
+});
+
+it("rejects 3xx redirect responses from Resend without following redirects", async () => {
+  const backup = vi.fn(async (_url: string, init: RequestInit) => {
+    expect(init.redirect).toBe("manual");
+    return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+  });
+  vi.stubGlobal("fetch", backup);
+  f.env.EMAIL = { async send() { throw { code: "E_RATE_LIMIT_EXCEEDED" }; } };
+  f.env.RESEND_API_KEY = "test-backup";
+  const app = await device(f);
+  const res = await app.sendRequest();
+  expect(res.status).toBe(503);
+  expect(backup).toHaveBeenCalledTimes(1);
 });

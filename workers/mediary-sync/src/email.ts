@@ -7,12 +7,27 @@ export { purposes, type Purpose } from "./email-template.js";
 export const OTP_MS = 10 * MINUTE;
 export const OTP_MINUTES = OTP_MS / MINUTE;
 
-export interface EmailMessage extends ReturnType<typeof renderOtpEmail> {
+export interface EmailAttachment {
+  filename: string;
+  type: string;
+  content: Uint8Array;
+  contentId: string;
+  disposition: "inline";
+}
+export interface EmailMessage extends Omit<ReturnType<typeof renderOtpEmail>, "attachments"> {
   from: { email: string; name: string };
   to: string;
+  attachments: EmailAttachment[];
 }
 export interface EmailBinding {
   send(message: EmailMessage): Promise<{ messageId: string } | void>;
+}
+
+function decodeBase64Bytes(base64: string): Uint8Array {
+  const raw = atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
 }
 
 export function normalizeEmail(value: unknown): string {
@@ -46,9 +61,16 @@ export async function deliverOtp(
   const ttlMinutes = Math.max(1, Math.min(OTP_MINUTES, Math.floor(options.ttlMinutes ?? OTP_MINUTES)));
   // Short groups keep every possible six-digit code out of Content-IDs.
   const id = crypto.randomUUID().replaceAll("-", "").match(/.{4}/g)!.join("-");
-  const message = {
+  const rendered = renderOtpEmail(purpose, code, ttlMinutes, id + "@mail.mediaryscout.app");
+  // Cloudflare send_email binding encodes string attachments as raw UTF-8 text
+  // (double-encoding base64). Supply raw binary Uint8Array bytes for the binding,
+  // while keeping base64 strings for the Resend REST JSON fallback below.
+  const message: EmailMessage = {
     from: { email: config.from, name: "巡影 Mediary" }, to,
-    ...renderOtpEmail(purpose, code, ttlMinutes, id + "@mail.mediaryscout.app"),
+    subject: rendered.subject, text: rendered.text, html: rendered.html,
+    attachments: rendered.attachments.map(({ filename, type, content, contentId, disposition }) => ({
+      filename, type, content: decodeBase64Bytes(content), contentId, disposition,
+    })),
   };
   if (!await stillCurrent()) return "stale";
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -76,16 +98,17 @@ export async function deliverOtp(
   if (!await stillCurrent()) return "stale";
   try {
     const result = await fetch("https://api.resend.com/emails", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
       headers: { Authorization: "Bearer " + config.resend, "Content-Type": "application/json" },
       body: JSON.stringify({
-        ...message, from: `巡影 Mediary <${config.from}>`, to: [to],
-        attachments: message.attachments.map(({ filename, type, content, contentId }) => ({
+        subject: rendered.subject, text: rendered.text, html: rendered.html,
+        from: `巡影 Mediary <${config.from}>`, to: [to],
+        attachments: rendered.attachments.map(({ filename, type, content, contentId }) => ({
           filename, content_type: type, content, content_id: contentId,
         })),
       }),
     });
-    if (!result.ok) throw unavailable();
+    if (result.status >= 300 || !result.ok) throw unavailable();
     return "sent";
   } catch (error) {
     const name = error && typeof error === "object" && "name" in error ? error.name : undefined;

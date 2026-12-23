@@ -880,6 +880,24 @@ export class ManagedCinema {
     await this.activateHost();
   }
 
+  private async upgradeOwnerVerification(client: MediarySyncV2Client, account: CinemaAccount) {
+    const member = this.auth?.member;
+    if (!member || this.disk.phase !== "mounted" || this.options.surface !== "desktop" || member.ownerVerified === true) return;
+    if (account.cinema?.accountId !== member.accountId || account.cinema.incarnation !== member.incarnation) return;
+    try {
+      const grant = await client.join(account, {
+        sharingVersion: 1,
+        library: "cloud-only",
+        expectedIncarnation: member.incarnation,
+      });
+      await this.accept(grant, "mounted", true);
+    } catch (err) {
+      if (err instanceof SyncHttpError && [401, 402, 403, 409].includes(err.status)) return;
+      if (transient(err)) return;
+      throw err;
+    }
+  }
+
   private async sync(checkOnly: boolean) {
     if (!this.auth) throw unavailable();
     if (!this.auth.member) {
@@ -904,6 +922,9 @@ export class ManagedCinema {
         return;
       }
       if (this.disk.phase !== "mounted") return;
+      if (this.auth.account && !this.auth.member.ownerVerified) {
+        await this.upgradeOwnerVerification(await this.client(), this.auth.account);
+      }
       const context = await this.context();
       if (checkOnly) {
         const roster = await (await this.client()).devices(context.grant);
@@ -1023,6 +1044,7 @@ export class ManagedCinema {
         delete auth.otp;
         if (!auth.member) delete auth.devices;
         this.online = true;
+        await this.upgradeOwnerVerification(client, account);
         await this.save();
         return {};
       }
