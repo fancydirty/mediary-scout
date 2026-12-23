@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronRight, Laptop, Mail, MonitorSmartphone, Plus, QrCode, RefreshCw, ScanLine, Server, ShieldCheck } from "lucide-react";
+import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
 import { deviceSummary, deviceWarning } from "../../lib/sync/device-summary";
-import { deadline, localDate, syncTime } from "../cinema-devices";
+import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
+import { SyncShowcase } from "./sync-showcase";
 import { SyncRoster } from "./sync-roster";
 import { DriveChoices, leaveLabel } from "./sync-dialogs";
 import { useCinemaAccount } from "./sync-client";
@@ -48,7 +49,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       void run({ op: "read" });
     }
   }, [summary, status.scope, status.revision, screen, busy, run]);
-  const nas = s.surface === "nas";
+  const daysLeft = Math.ceil(((s.passEnd ?? 0) - s.serverNow) / 86_400_000);
   const host = s.role === "host";
   const solo = !s.enabled && !s.holder && !s.needsEmail && s.phase !== "preview";
   const warning = deviceWarning(s);
@@ -62,24 +63,8 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       <h2 className="m2-card-title">保留本机片库</h2>
       <p className="m2-card-note">旧开发版同步已停止。请先核对本机片库，确认后再用邮箱重新加入或新建影院。邮箱不能恢复旧云端副本。</p>
       <Button disabled={disabled} onClick={() => open("retain")}>保留本机片库并继续</Button>
-    </> : solo ? <>
-      <div className="m2-sync-head">
-        <h2 className="m2-card-title">设备与同步</h2>
-        <span>{nas ? <Server size={16} /> : <Laptop size={16} />}本机独立使用</span>
-      </div>
-      <div className="m2-sync-poster">
-        <h3>Mediary Sync</h3>
-        <p>在另一台设备上接着看。<br />最多 5 台设备共享片库、进度和 Cue 偏好。</p>
-        <Button disabled={disabled} onClick={() => open("email")}><Plus size={17} />开通多端同步</Button>
-      </div>
-      <div className="divide-y divide-rule-subtle">
-        <button className="m2-cinema-choice" disabled={disabled} onClick={() => open("email")}><Mail size={22} />
-          <span>登录已有账号<span className="m2-pref-note">使用同一个邮箱，找回已同步的片库和观看进度。</span></span><ChevronRight size={18} /></button>
-        {!nas && <button className="m2-cinema-choice" disabled={disabled} onClick={() => open("scan")}><ScanLine size={22} />
-          <span>连接已有影院<span className="m2-pref-note">扫主机的二维码，登录为观影电脑。</span></span><ChevronRight size={18} /></button>}
-      </div>
-      <p className="m2-pref-note flex items-center gap-2"><ShieldCheck size={16} />单机永久免费。同步前可逐一选择要共享的网盘。</p>
-    </> : !s.enabled ? <>
+    </> : solo ? <SyncShowcase surface={s.surface} limit={s.limit} disabled={disabled} onEmail={() => open("email")} onScan={() => open("scan")} />
+      : !s.enabled ? <>
       <h2 className="m2-card-title">{s.phase === "preview" ? "尚未确认加入影院" : "设备与同步"}</h2>
       <p className="m2-card-note">{s.accountState === "wiping" ? "正在清理云端副本。旧副本无法恢复。"
         : s.accountState === "preparing" ? "等主机准备好后重新检查。"
@@ -97,6 +82,15 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
           <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />{s.active ? "立即同步" : "重新检查状态"}
         </Button>
       </div>
+      {(s.holder || host || s.needsEmail) && s.passEnd && !s.expired && daysLeft > 0 ? <div className="pass-line m2-tabular">
+        <Ticket size={17} aria-hidden />
+        <span>{s.fresh
+          ? <>{s.surface === "mobile" ? "同步" : "同步通行证"} <b>有效至 {localDate(s.passEnd)}</b> · 还剩 {daysLeft} 天</>
+          : <>{s.surface === "mobile" ? "同步" : "同步通行证"} · 上次同步记录 <b>{localDate(s.passEnd)}</b>（请先刷新状态）</>}</span>
+        {s.fresh
+          ? s.mayBill && <button type="button" disabled={disabled} onClick={() => open("checkout")}>续费</button>
+          : <button type="button" disabled={disabled} onClick={() => void run({ op: s.active ? "sync" : "check" })}>刷新状态</button>}
+      </div> : null}
       {warning === "expired" ? <div className="m2-sync-pause" role="status">
         <h3>同步已暂停 · 本机照常可用</h3>
         <p>片库、播放、找片和追更均可继续使用。手机和观影电脑已暂停访问。</p>
@@ -124,10 +118,9 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         <MonitorSmartphone className="shrink-0" size={21} />
         <div className="min-w-0 flex-1"><h3>账号与同步</h3>
           <p className="m2-pref-note">{s.holder ? status.email : s.needsEmail ? "验证邮箱后可以管理影院" : "快捷登录 · 观影设备"}</p>
-          {s.mayBill && s.enabled && s.passEnd && !s.expired && s.fresh ? <p className="m2-pref-note">{warning ? deadline(s) : localDate(s.passEnd) + " 到期"}</p> : null}
         </div>
-        {s.mayBill && s.enabled && (s.fresh || s.expired) && <Button size="sm" variant={warning ? "primary" : "secondary"}
-          disabled={disabled} onClick={() => open("checkout")}>前往续费<ArrowUpRight size={15} /></Button>}
+        {s.mayBill && s.enabled && s.expired && <Button size="sm" variant="primary"
+          disabled={disabled} onClick={() => open("checkout")}>前往续费</Button>}
         {!s.holder && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("email")}>用邮箱登录</Button>}
       </div>
       <div className="m2-sync-actions">

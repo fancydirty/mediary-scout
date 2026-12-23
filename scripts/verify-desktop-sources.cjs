@@ -20,6 +20,9 @@ let stage = "runner checks";
 function service(requests) {
   return createServer(async (req, res) => {
     const send = data => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (req.method === "GET" && ["/manifest.json", "/.well-known/mediary-connector.json"].includes(req.url)) {
+      return res.writeHead(404).end();
+    }
     if (req.method === "GET" && req.url === "/api/health" && !req.headers.authorization) {
       return send({ status: "ok", auth_enabled: true, channels_count: 1, plugins_enabled: true, plugin_count: 1 });
     }
@@ -159,7 +162,7 @@ async function run() {
           assert.doesNotMatch(prompt, /--ticket|--admin|\b[a-f0-9]{64}\b/);
           await panel.getByRole("button", { name: "查看指令" }).click();
           assert.ok(await panel.locator("textarea[readonly]").inputValue() === prompt);
-          const install = { kind: "pansou", baseUrl, accessKey, test };
+          const install = { kind: "connector", baseUrl, accessKey, test };
           requests.reflect = true;
           const rejected = await cli("install", install, 1);
           assert.equal(rejected.saved, false);
@@ -168,7 +171,7 @@ async function run() {
           requests.reflect = false;
           const result = await cli("install", install);
           assert.ok(result.saved && result.verified && result.source.enabled);
-          assert.equal(result.source.kind, "pansou");
+          assert.equal(result.source.kind, "connector");
           sourceId = result.source.id;
           assert.ok(sourceId);
           const second = await cli("install", { kind: "connector", baseUrl: baseUrl + "/other", accessKey, test });
@@ -181,7 +184,8 @@ async function run() {
           await page.goto(manifest.baseUrl + "/settings");
         }
         stage = "installed source in settings";
-        const row = panel.locator("li").filter({ hasText: "PanSou" });
+        const row = panel.locator("li").filter({ hasText: "自定义搜索服务" });
+        assert.doesNotMatch(await panel.innerText(), /pansou|haisou/i);
         await row.getByText("已查到候选", { exact: true }).waitFor({ state: "attached" });
         assert.equal(await copy.count(), 0);
         const ready = await cli("doctor");

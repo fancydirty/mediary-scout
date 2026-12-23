@@ -1,5 +1,6 @@
+import { COMPAT_SEARCH_DRIVER } from "./runtime-policy.js";
 import { fetchJsonSource, sourceManifest, type JsonSourceDefinition } from "./json-source.js";
-import { fetchPanSou, type PanSouAccount } from "./pansou.js";
+import { fetchPanSou, PANSOU_MANIFEST, type PanSouAccount } from "./pansou.js";
 import { createHash } from "node:crypto";
 import { canonicalizeInfoHash, canonicalizeShareCandidateUrl, resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import {
@@ -36,7 +37,7 @@ export interface ExternalConnectorProviderOptions extends DiscoveryEndpointOptio
   query?: ConnectorQuery;
   requiresToken?: boolean;
   definition?: JsonSourceDefinition;
-  driver?: "pansou";
+  driver?: typeof COMPAT_SEARCH_DRIVER;
   panSouAccount?: PanSouAccount;
   /** Supply the persisted token origin when loading a previously stored credential. */
   expectedOrigin?: string;
@@ -51,9 +52,10 @@ export class ExternalConnectorProvider implements ResourceProvider {
   constructor(private readonly options: ExternalConnectorProviderOptions) {}
 
   async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
-    const source = this.options.connectorLabel ?? "Connector";
+    const label = this.options.connectorLabel;
+    const source = this.options.driver && (!label || /pansou|haisou/i.test(label)) ? PANSOU_MANIFEST.name : label ?? "Connector";
     const { revision, connectorId, definition } = this.options;
-    const panSouPage = this.options.driver === "pansou" && !input.workflowRunId;
+    const panSouPage = this.options.driver === COMPAT_SEARCH_DRIVER && !input.workflowRunId;
     const query = definition ? sourceManifest(definition).capabilities.mediaQuery : this.options.query;
     const channels = definition
       ? definition.channels.filter(c => !this.options.channels || this.options.channels.includes(c))
@@ -71,12 +73,12 @@ export class ExternalConnectorProvider implements ResourceProvider {
       sourceHealth = skippedDiscovery(source, excluded?.reason ?? (!body.success ? "unsupported_context" : "channel_mismatch"));
     } else if (this.options.requiresToken && !this.options.bearerToken && !this.options.panSouAccount) {
       sourceHealth = connectorFailure(source, new DiscoveryEndpointError("auth_failed", "访问密钥缺失，请重新填写。"));
-    } else if (this.options.panSouAccount && this.options.driver !== "pansou" || this.options.driver && definition) {
+    } else if (this.options.panSouAccount && this.options.driver !== COMPAT_SEARCH_DRIVER || this.options.driver && definition) {
       sourceHealth = connectorFailure(source, new DiscoveryEndpointError("invalid_url", "资源来源配置不匹配。"));
     } else {
       try {
         const baseUrl = normalizeDiscoveryBaseUrl(this.options.baseUrl);
-        const raw = this.options.driver === "pansou" ? await fetchPanSou(baseUrl, body.data, this.options, panSouPage)
+        const raw = this.options.driver === COMPAT_SEARCH_DRIVER ? await fetchPanSou(baseUrl, body.data, this.options, panSouPage)
           : definition ? await fetchJsonSource(definition, body.data, this.options) : await fetchDiscoveryJson(`${baseUrl}/search`, {
           ...this.options, ...DISCOVERY_LIMITS.mediaSearch,
           expectedOrigin: this.options.expectedOrigin ?? new URL(baseUrl).origin, body: body.data,

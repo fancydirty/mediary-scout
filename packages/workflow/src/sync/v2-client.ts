@@ -240,6 +240,22 @@ export class MediarySyncV2Client {
     return { ...await this.send<CinemaAccount>("GET", "/v2/me", h), sessionToken };
   }
 
+  /** Use the fresh /me challenge obtained by the checkout action. */
+  async handoff(account: CinemaAccount) {
+    const { actionChallenge } = account;
+    if (this.#opts.surface === "mobile" || account.surface !== this.#opts.surface || !account.rights.mayBill ||
+        account.accountState === "wiping" || !actionChallenge) throw new TypeError("Billing unavailable");
+    const h = this.headers();
+    bearer(h, controlToken(account));
+    h.set("Content-Type", "application/json");
+    h.set("X-Mediary-Challenge", actionChallenge);
+    h.set("X-Mediary-Signature", await this.sign("checkout/handoff", actionChallenge));
+    const result = await this.send<{ ticket: string; expiresAt: number }>("POST", "/v2/checkout/handoff", h, "{}");
+    if (!result || typeof result.ticket !== "string" || !Number.isSafeInteger(result.expiresAt) ||
+        result.expiresAt <= account.serverTime) throw malformed();
+    return { ticket: opaque(result.ticket), expiresAt: result.expiresAt };
+  }
+
   async logout(account: CinemaAccount) {
     const h = this.headers(), s = await this.me(account);
     bearer(h, controlToken(s));

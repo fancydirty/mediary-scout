@@ -1,6 +1,7 @@
 import { deleteAccount, deletionStatus, type Background } from "./account-deletion.js";
 import { installation, mac, OPAQUE_ID, sameHash } from "./auth.js";
 import { billingConfig, unavailable, waffoConfig, type BillingBindings } from "./billing-env.js";
+import { issueHandoff, redeemHandoff } from "./checkout-handoff.js";
 import { cinemaPath, handleCinema } from "./cinema.js";
 import { badRequest, describeControl, forbidden, logout, mayBill, requireControl } from "./control.js";
 import { isObject, readJson } from "./handler.js";
@@ -36,6 +37,22 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
     const before = url.searchParams.get("before");
     if (url.hash || (url.search && (key !== "GET /v2/orders" || url.searchParams.size !== 1 ||
         !before || !OPAQUE_ID.test(before)))) throw badRequest();
+    if (key === "POST /v2/checkout/handoff" || key === "POST /v2/checkout/handoff/redeem") {
+      if (config.review) throw forbidden();
+      const client = await installation(request.headers.get("X-Mediary-Client-Proof"), config.sessionKey);
+      const redeem = key.endsWith("/redeem");
+      if ((redeem || request.body) && request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        throw new HttpError(415, "json_required");
+      }
+      const body = request.body ? await readJson(request, 512, !redeem) : {};
+      if (!isObject(body)) throw badRequest();
+      if (redeem) {
+        if (Object.keys(body).some(field => field !== "ticket")) throw badRequest();
+        return redeemHandoff(request, config, client, body.ticket, clock);
+      }
+      if (Object.keys(body).length) throw badRequest();
+      return issueHandoff(request, config, client, clock);
+    }
     if (order) {
       if (config.review) throw forbidden();
       const waffo = waffoConfig(env);

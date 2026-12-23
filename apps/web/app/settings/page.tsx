@@ -37,7 +37,7 @@ import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
-import { installedCapabilities, listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
+import { connectorForUi, installedCapabilities, listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
 import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
 import { SourceSetup } from "../../components/settings/source-setup";
 import { SourceSetupLink } from "../../components/source-setup-link";
@@ -465,7 +465,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
     readConnectorBindings(repo, accountId), repo.listConnectedStorages(accountId), hasLegacyDiscoveryConfigHint(accountId), headers(),
   ]);
   // Only the public installation and the affected drive labels may cross into client props.
-  const connectors = bindings.map(({ item }) => ({
+  const connectors = bindings.map(({ item }) => connectorForUi({
     ...item, manifest: { ...item.manifest, capabilities: installedCapabilities(item) },
   }));
   const sources = bindings.map(binding => ({ ...binding.item, missingCredential: missingSourceKey(binding) }));

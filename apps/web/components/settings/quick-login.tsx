@@ -63,7 +63,7 @@ export function QuickLoginCode() {
   }, [run, scope, attempt]);
   return <div className="text-center">
     <DialogTitle>快捷登录二维码</DialogTitle>
-    <DialogDescription>在新设备上选择「连接已有影院」。扫码即可访问共享片库，请只给可信设备查看。</DialogDescription>
+    <DialogDescription>在新设备的「设备与同步」里选择「扫码加入家里的影院」。扫码即可访问共享片库，请只给可信设备查看。</DialogDescription>
     {!error && <div className="m2-sync-code">
       {qr && left ? <Image unoptimized width={224} height={224} src={qr.image} alt="一次性快捷登录二维码" /> :
         <span>{failed ? "未能获取二维码" : busy || left ? "正在准备二维码…" : "二维码已失效"}</span>}
@@ -136,8 +136,8 @@ export function QuickLoginScanner({ onTicket, onEmail, busy }: { onTicket: (tick
     return () => { window.removeEventListener("pagehide", onPageHide); release(); };
   }, [retry]);
   return <>
-    <DialogTitle>连接已有影院</DialogTitle>
-    <DialogDescription>请扫描影院主机上的快捷登录二维码。只打开影院片库，本机原库会保留。</DialogDescription>
+    <DialogTitle>扫码加入家里的影院</DialogTitle>
+    <DialogDescription>在主机的「影院设备」里显示快捷登录二维码，用这台设备扫描。二维码 2 分钟内有效，只能用一次，本机原库会保留。</DialogDescription>
     <video className="m2-sync-camera" muted playsInline ref={video} hidden={failed || used} />
     {failed && <p role="status" className="m2-pref-note">无法使用摄像头，请检查相机权限或用邮箱登录。</p>}
     <div className="m2-sync-actions">

@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { connectorFixture } from "../lib/connector-test-fixtures";
-import { observationText } from "./connector-check";
+import { DiscoveryResults, observationText } from "./connector-check";
 import { connectorLabel } from "../lib/service-status";
 import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "./connector-config-panel";
 
@@ -16,23 +16,24 @@ vi.mock("../app/actions", () => ({
 vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 describe("ConnectorConfigPanel", () => {
-  it("offers accessible address and write-only token inputs", () => {
+  it("exposes two neutral tabs and one service form, with credentials opt-in", () => {
     const html = renderToStaticMarkup(createElement(ConnectorConfigPanel, { connectors: [] }));
-    expect(html).not.toContain("正常");
-    expect(html).not.toContain('type="password"');
-    const inputs = html.match(/<input\b[^>]*>/g) ?? [];
-    const url = inputs.find((input) => input.includes('aria-label="资源连接器地址"'));
-    const key = inputs.find((input) => input.includes('aria-label="资源连接器访问密钥"'));
-    expect(url).toContain('type="url"');
-    expect(key).toContain('type="text"');
-    expect(key).toContain("m2-secret-masked");
-    for (const input of [url, key]) {
-      for (const attr of ['autoComplete="off"', 'data-1p-ignore="true"', 'data-lpignore="true"', 'data-form-type="other"']) {
-        expect(input).toContain(attr);
-      }
-    }
-    expect(html).toContain("接入连接器");
-    expect(html).not.toContain('role="switch"');
+    expect(html.match(/role="tab"/g)).toHaveLength(2);
+    expect(html).toMatch(/连接服务.*导入定义.*服务地址.*认证方式.*无需认证.*访问密钥.*账号密码.*接口格式.*自动识别（默认）.*标准连接器.*通用搜索接口.*连接服务/);
+    expect(html).not.toMatch(/pansou|haisou|type="password"|role="switch"|name="(?:key|username|password)"/i);
+    const fields = html.match(/<input\b[^>]*>/g)!;
+    expect(fields).toHaveLength(1);
+    for (const attr of ['name="baseUrl"', 'inputMode="url"', 'autoComplete="off"', 'data-1p-ignore="true"',
+      'data-lpignore="true"', 'data-form-type="other"']) expect(fields[0]).toContain(attr);
+  });
+
+  it("describes the service without disclosing the internal driver name", () => {
+    const html = renderToStaticMarkup(createElement(DiscoveryResults, { check: {
+      sourceId: "demo", diagnostics: { authEnabled: true, channelCount: 3, pluginCount: 1, tgReachable: false },
+    } }));
+    expect(html).toContain("搜索服务");
+    expect(html).toContain("需要认证 · 3 个频道 · 1 个插件 · 频道网络不可达");
+    expect(html).not.toMatch(/pansou|haisou/i);
   });
 
   it.each([["ok", "已查到候选", "ok"], ["degraded", "查询不完整", "warn"], ["fault", "片源搜索异常", "danger"]] as const)(
@@ -81,8 +82,8 @@ describe("LegacyDiscoveryUpgradeNotice", () => {
 
   it("explains env cleanup and lets the owner dismiss the hint", () => {
     const html = render(false, true, 0);
-    expect(html).toContain("PANSOU_BASE_URL");
-    expect(html).toContain("HAISOU_API_KEY");
+    expect(html).not.toMatch(/pansou|haisou/i);
+    expect(html).toContain("旧版环境变量不再用于搜索");
     expect(html).toContain("不再提示");
     expect(render(false, true, 1)).toBe("");
   });

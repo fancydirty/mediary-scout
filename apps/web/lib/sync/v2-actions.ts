@@ -36,7 +36,7 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("wipe"), proof, confirm: z.literal(true) }),
   z.strictObject({ op: z.literal("delete-account"), proof, confirm: z.literal(true) }),
   z.strictObject({ op: z.literal("deletion-status") }),
-  z.strictObject({ op: z.literal("checkout") }),
+  z.strictObject({ op: z.literal("checkout"), plan: z.enum(["year", "month"]).optional() }),
   z.strictObject({ op: z.literal("roster") }),
 ]);
 export type ManagedAction = z.infer<typeof managedAction>;
@@ -53,6 +53,7 @@ export interface ManagedReply extends ManagedSummary {
   proof?: string;
   deletion?: "queued" | "sweeping" | "done";
   checkout?: string;
+  checkoutPassEnd?: number;
 }
 export type AccountView = Omit<ManagedReply, "quick"> & {
   email?: string; drives: DriveChoice[]; orders?: SyncOrderView[]; qr?: { image: string; expiresAt: number };

@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_ACCOUNT_ID as owner, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
-import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, recordConnectorSearchHealth, reprobeConnector, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
+import { CONNECTOR_REGISTRY_KEY, listConnectorsForUi, readConnectorBindings, recordConnectorSearchHealth, removeConnector, reprobeConnector, resetConnectorProbeRateLimitForTests, setConnectorEnabled } from "../connector-registry";
 import { sourceSetupForDrive } from "../cue/source-setup";
 import { mediaProvider } from "../discovery-sources";
 import { GET as list, POST as query } from "../../app/api/agent/discovery/route";
@@ -36,6 +36,24 @@ const server = createServer(async (req, res) => {
   const parsedUrl = new URL(req.url!, "http://localhost");
   const path = parsedUrl.pathname;
   requests.push(path);
+  if (path.startsWith("/compat/")) {
+    const answer = (value: unknown) => res.end(JSON.stringify(value));
+    if (path.endsWith(".json")) return res.writeHead(404).end();
+    if (path === "/compat/api/health" && !req.headers.authorization) {
+      return answer({ status: "ok", auth_enabled: true, channels_count: 3, plugin_count: 4 });
+    }
+    if (path === "/compat/api/auth/login" && !req.headers.authorization &&
+        body.username === "fixture-user" && body.password === "fixture-password") {
+      return answer({ username: body.username, expires_at: 4_000_000_000, token: accessKey });
+    }
+    if (req.headers.authorization !== "Bearer " + accessKey) return res.writeHead(401).end();
+    if (path === "/compat/api/auth/verify") return answer({ valid: true });
+    if (path === "/compat/api/search" && body.kw === test.keyword) {
+      return answer({ code: 0, data: { total: 1, results: [{ title: "样片", channel: "local",
+        links: [{ type: "quark", url: "https://pan.quark.cn/s/Test" }] }] } });
+    }
+    return res.writeHead(400).end();
+  }
   if (req.headers.authorization !== "Bearer " + accessKey) { res.writeHead(401).end(); return; }
   const json = (data: unknown) => res.end(JSON.stringify(data));
   if (path === "/v1/manifest.json") return json({ protocol: "mediary-connector", protocolVersion: 1, name: "试映", version: "1.0.0",
@@ -350,3 +368,37 @@ it.each(["search", "recheck"])("blocks a revoked %s before processing a delayed 
     expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toEqual(before);
   }
 });
+
+it("uses the neutral install command and keeps a legacy binding usable through discovery, recheck, rotation and removal", async () => {
+  const endpoint = new URL("/compat", baseUrl).href;
+  const account = { username: "fixture-user", password: "fixture-password" };
+  const submit = (extra: object) => POST(request(save({ baseUrl: endpoint, ...extra })));
+  expect((await submit({ account })).status).toBe(400);
+  expect((await submit({ account: { ...account, password: admin }, accessKey: undefined })).status).toBe(400);
+  expect(requests).toEqual([]);
+  const installed = await submit({ account, accessKey: undefined });
+  expect(installed.status).toBe(200);
+  const result = await installed.json();
+  expect(result).toMatchObject({ source: { kind: "connector", revision: 1 }, check: { media: { status: "found", count: 1 } } });
+  expect(JSON.stringify(result)).not.toMatch(/pansou|haisou|fixture-|127\.0/i);
+  expect(requests.slice(0, 3)).toEqual(["/compat/api/health", "/compat/api/auth/login", "/compat/api/auth/verify"]);
+  expect(requests.some(path => path.endsWith(".json"))).toBe(false);
+  const { id } = result.source;
+  const persisted = JSON.parse((await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY))!);
+  expect(persisted.items[0].driver).toBe("pansou");
+  Object.assign(persisted.items[0].manifest, { id: "pansou", name: "PanSou" });
+  await repo.setAccountSetting(owner, CONNECTOR_REGISTRY_KEY, JSON.stringify(persisted));
+  const inventory = await (await list(request(undefined, reader))).json();
+  const search = await (await query(request({ operation: "search", sourceIds: [id], ...test }, reader))).json();
+  const checked = await (await POST(request({ operation: "recheck", id, rev: 1, test }))).json();
+  expect(inventory.sources).toMatchObject([{ id, kind: "connector", name: "自定义搜索服务" }]);
+  expect(search).toMatchObject({ status: "found", total: 1 });
+  expect(checked).toMatchObject({ source: { id, kind: "connector" }, check: { media: { status: "found" } } });
+  expect(JSON.stringify([inventory, search, checked])).not.toMatch(/pansou|haisou|fixture-|127\.0/i);
+  const rotated = await submit({ replace: { id, rev: 1 } });
+  expect(await rotated.json()).toMatchObject({ source: { kind: "connector", id, revision: 2 } });
+  expect(await readConnectorBindings(repo, owner)).toMatchObject([{ bearerToken: accessKey }]);
+  expect(await removeConnector(repo, owner, id)).toEqual({ ok: true });
+  expect(await repo.getAccountSetting(owner, "discovery:v1:secret:" + id)).toBe("");
+  expect(await readConnectorBindings(repo, owner)).toEqual([]);
+}, 40_000);

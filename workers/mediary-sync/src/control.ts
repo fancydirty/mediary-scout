@@ -19,12 +19,12 @@ export interface Control {
   id: string; email_tag: string; email_box: number[] | Uint8Array; revision: number; vault_id: string | null;
   expires_at: number; owner_slot: string | null; ready_at: number | null; wiping: number | null;
   incarnation: string | null; host_epoch: number | null;
-  client_tag: string; surface: Surface; digest: string; session_end: number;
+  client_tag: string; checkout_only: number; surface: Surface; digest: string; session_end: number;
 }
 
 export function sessionQuery(config: BillingConfig, digest: string, clientTag: string, now: number) {
   return config.db.prepare(`SELECT a.id,a.email_tag,a.email_box,a.revision,a.vault_id,a.expires_at,
-      v.owner_slot,v.ready_at,v.wiping,v.incarnation,v.host_epoch,s.client_tag,s.surface,s.digest,s.expires_at session_end
+      v.owner_slot,v.ready_at,v.wiping,v.incarnation,v.host_epoch,s.client_tag,s.checkout_only,s.surface,s.digest,s.expires_at session_end
     FROM login_sessions s JOIN sync_accounts a ON s.account_id=a.id LEFT JOIN vaults v ON v.id=a.vault_id
     WHERE s.digest=? AND s.client_tag=? AND s.revoked_at IS NULL AND s.verified_at<=? AND s.expires_at>? AND a.deleted_at IS NULL`)
     .bind(digest, clientTag, now, now);
@@ -73,6 +73,10 @@ export async function requireControl(request: Request, config: BillingConfig, cl
   if (!session || (session.surface === "portal") !== Boolean(web.length)) throw unauthorized();
   if (config.review && (!sameHash(config.review.tag, session.email_tag) || now >= config.review.until)) throw unauthorized();
   checkSurface(request, config, session.surface, await mac(config.sessionKey, "csrf", digest));
+  if (session.checkout_only) {
+    const path = new URL(request.url).pathname;
+    if (path !== "/v2/me" && path !== "/v2/logout" && path !== "/v2/orders" && !path.startsWith("/v2/orders/")) throw forbidden();
+  }
   return session;
 }
 
@@ -86,7 +90,7 @@ export async function describeControl(config: BillingConfig, session: Control, n
   const nonce = randomToken();
   const signature = await mac(config.sessionKey, "action", session.digest, now, nonce);
   return {
-    surface: session.surface, rights: { mayRequestOwnDeletion: true, mayBill: mayBill(session) },
+    surface: session.surface, rights: { mayRequestOwnDeletion: !session.checkout_only, mayBill: mayBill(session) },
     accountState, passEnd: session.expires_at, serverTime: now, revision: session.revision,
     purgeAt: session.vault_id && session.expires_at ? session.expires_at + RETENTION_MS : null,
     email: await controlEmail(config, session), sessionExpiresAt: session.session_end,

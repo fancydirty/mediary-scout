@@ -92,6 +92,14 @@ describe("connector registry", () => {
     expect(await listConnectorsForUi(repo, account)).toEqual([added.item]);
   });
 
+  it("neutralizes a service-supplied vendor name in public data without changing its protocol identity", async () => {
+    const opts = probe("My PanSou mirror");
+    const result = await addOrUpdateConnector(repo, account, { baseUrl }, opts);
+    if (!result.ok) throw Error(result.message);
+    expect((await listConnectorsForUi(repo, account))[0]?.manifest.name).toBe("自定义搜索服务");
+    expect((await reprobeConnector(repo, account, result.item.id, opts))).toMatchObject({ ok: true, item: { rev: 1 } });
+  });
+
   it("refuses a manifest that reflects a secret into persistent or synced metadata", async () => {
     const bearerToken = "echoed-token";
     const options = probe(bearerToken);
@@ -244,5 +252,52 @@ describe("connector registry", () => {
       second.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("supports explicit interface format selection to bypass 401/403 manifest probes or disable fallback", async () => {
+    const routes: string[] = [];
+    const lookupImpl = async () => [{ address: "93.184.216.34", family: 4 }];
+    const compatFetch: typeof fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      routes.push(path);
+      if (path.endsWith(".json")) return new Response(null, { status: 401 });
+      if (path.endsWith("/api/health")) return Response.json({ status: "ok", auth_enabled: true, channels_count: 2 });
+      if (path.endsWith("/api/auth/verify")) {
+        return new Headers(init?.headers).get("authorization") === "Bearer tok-1"
+          ? Response.json({ valid: true })
+          : new Response(null, { status: 401 });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const added = await addOrUpdateConnector(repo, account, {
+      baseUrl: "https://compat.example",
+      driver: "compat-search",
+      bearerToken: "tok-1",
+    }, { lookupImpl, fetchImpl: compatFetch });
+    expect(added.ok).toBe(true);
+    expect(routes).toEqual(["/api/health", "/api/auth/verify"]);
+
+    routes.length = 0;
+    const strictV1 = await addOrUpdateConnector(repo, account, {
+      baseUrl: "https://strict-v1.example",
+      driver: "connector",
+    }, {
+      lookupImpl,
+      fetchImpl: async url => {
+        const path = new URL(String(url)).pathname;
+        routes.push(path);
+        if (path.endsWith("/api/health")) return Response.json({ status: "ok", auth_enabled: false, channels_count: 1 });
+        return new Response(null, { status: 404 });
+      },
+    });
+    expect(strictV1.ok).toBe(false);
+    expect(routes).toEqual(["/manifest.json", "/.well-known/mediary-connector.json"]);
+
+    const rejected = await addOrUpdateConnector(repo, account, {
+      baseUrl: "https://strict-v1.example",
+      driver: "connector",
+      account: { username: "u", password: "p" },
+    }, { lookupImpl, fetchImpl: compatFetch });
+    expect(rejected).toMatchObject({ ok: false, message: expect.stringContaining("账号和密码") });
   });
 });

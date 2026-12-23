@@ -109,7 +109,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 {"operation":"install","kind":"connector","baseUrl":"https://index.example.invalid","test":{"keyword":"示例作品","channels":["quark"]}}
 ```
 
-通用协议 `kind` 支持 `connector`（标准连接器）和 `http-json`（来源定义，需另提供 `definition` 对象）。可选的 `accessKey` 只用于上游，必须通过受信任的本地输入或安全传输提交。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
+服务接入统一使用 `kind: "connector"`。匿名服务省略凭据，访问密钥传顶层 `accessKey`，账号密码传顶层 `account` 对象的 `username` 和 `password`。两种认证方式互斥，凭据只用于上游，必须通过受信任的本地输入或安全传输提交。主机会自动识别协议，返回的来源类型统一为 `connector`。导入来源定义使用 `kind: "http-json"`，另提供 `definition` 对象。测试可携带与查源相同的作品上下文。媒体必须指明目标通道，纯字幕服务省略通道并要求能读到合格的字幕正文。
 
 首次安装可选顶层 `"scope":"tested"`，只让新来源参与 `test.channels` 列出的媒体通道。要求逐项实查命中。安装回执和清单的 `capabilities.media` 反映这台主机实际启用的范围，原始声明仍用于校验变更。默认按服务完整声明接入。更新、复查和启停不传 `scope`，保留原先的范围。
 
@@ -121,7 +121,7 @@ Windows 上在 Git Bash 里跑同样的命令，或者手动把相应文件夹�
 
 ### 内置原生协议参数
 
-以下说明仅供已有服务或已确定接入方案时核对协议。按当前服务选择对应的一份。
+下列文档供核对已有服务的协议字段。自定义搜索服务在 2.0 使用上面的统一接入参数，安装与更新均使用 `kind: "connector"`。
 
-- [PanSou 的接入、认证与部分结果](source-protocols/pansou.md)
+- [自定义搜索服务的旧版协议字段](source-protocols/pansou.md)
 - [Prowlarr 的磁力检测与索引器权限](source-protocols/prowlarr.md)

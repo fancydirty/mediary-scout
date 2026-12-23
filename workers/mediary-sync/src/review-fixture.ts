@@ -40,7 +40,7 @@ export async function reviewFixture(f: CinemaFixture) {
     store.sql.prepare("INSERT INTO sync_accounts(id,email_tag,email_box,created_at,expires_at) VALUES(?,?,?,?,?)")
       .run(id, tag, box, from, from + 365 * DAY);
     const host = await f.app("nas", { platform, scope });
-    store.sql.prepare("INSERT INTO login_sessions VALUES(?,?,?,?,?,?,NULL)")
+    store.sql.prepare("INSERT INTO login_sessions(digest,account_id,client_tag,surface,verified_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,NULL)")
       .run(await sessionDigest(cfg, sessionToken), id, await mac(cfg.sessionKey, "installation", host.installation.clientProof),
         "nas", from, from + 20 * MINUTE);
     const account: CinemaAccount = { sessionToken, surface: "nas", accountState: "needs_host", passEnd: from + 365 * DAY,

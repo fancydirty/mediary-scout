@@ -323,19 +323,40 @@ async function readTestResponse(response: Response, maxBytes: number, signal: Ab
 
 export type ConnectorManifestProbeResult =
   | { ok: true; normalizedBaseUrl: string; origin: string; networkClass: DiscoveryNetworkClass; manifest: ConnectorManifest }
-  | { ok: false; reason: "invalid_url" | "ssrf_blocked" | "unreachable" | "auth_failed" | "http_error" | "invalid_manifest"; message: string; status?: number };
+  | { ok: false; reason: "invalid_url" | "ssrf_blocked" | "unreachable" | "auth_failed" | "http_error" | "invalid_manifest"; message: string; status?: number; unrecognizedAt?: DiscoveryNetworkClass };
 
-export async function probeConnectorManifest(baseUrl: string, options: DiscoveryEndpointOptions = {}): Promise<ConnectorManifestProbeResult> {
+export async function probeConnectorManifest(baseUrl: string, options: DiscoveryEndpointOptions = {},
+  discover = false): Promise<ConnectorManifestProbeResult> {
   try {
     const normalizedBaseUrl = normalizeDiscoveryBaseUrl(baseUrl);
     const origin = new URL(normalizedBaseUrl).origin;
-    const { json, networkClass } = await fetchResolvedDiscoveryJson(`${normalizedBaseUrl}/manifest.json`, {
-      ...options, ...DISCOVERY_LIMITS.manifest, expectedOrigin: origin, rejectPublicHttpToken: true,
-    });
-    const parsed = ConnectorManifestSchema.safeParse(json);
-    return parsed.success
-      ? { ok: true, normalizedBaseUrl, origin, networkClass, manifest: parsed.data }
-      : { ok: false, reason: "invalid_manifest", message: "Response does not match Mediary Connector Protocol v1" };
+    const deadline = AbortSignal.timeout(DISCOVERY_LIMITS.manifest.timeoutMs);
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    // Bind all routes of a discovery attempt to one network class, including
+    // 404/HTML responses. Each actual request still resolves and pins its socket.
+    const expected = options.expectedNetworkClass ?? (discover
+      ? (await validateAndResolveDiscoveryEndpoint(normalizedBaseUrl, { ...options, signal })).networkClass : undefined);
+    const routes = discover ? ["/manifest.json", "/.well-known/mediary-connector.json"] : ["/manifest.json"];
+    for (const path of routes) {
+      try {
+        const { json, networkClass } = await fetchResolvedDiscoveryJson(normalizedBaseUrl + path, {
+          ...options, ...DISCOVERY_LIMITS.manifest, expectedOrigin: origin, rejectPublicHttpToken: true,
+          ...(expected ? { expectedNetworkClass: expected } : {}), signal,
+        });
+        const parsed = ConnectorManifestSchema.safeParse(json);
+        if (parsed.success) return { ok: true, normalizedBaseUrl, origin, networkClass, manifest: parsed.data };
+        // A malformed or future version of the declared protocol is not an
+        // invitation to send credentials to a different API.
+        if (json && typeof json === "object" && "protocol" in json && json.protocol === "mediary-connector") {
+          return { ok: false, reason: "invalid_manifest", message: "服务声明不符合巡影连接器协议 v1，请检查服务版本。" };
+        }
+      } catch (error) {
+        if (!discover || !(error instanceof DiscoveryEndpointError) ||
+            !(error.reason === "invalid_json" || error.status === 404 || error.status === 405)) throw error;
+      }
+    }
+    return { ok: false, reason: "invalid_manifest", message: "未识别到服务声明，请检查服务根地址。",
+      ...(discover && expected ? { unrecognizedAt: expected } : {}) };
   } catch (error) {
     return discoveryProbeFailure(error);
   }

@@ -3,7 +3,7 @@ import {
   type ConnectorChannel, type ConnectorSubtitleProviderOptions, type DiscoveryObservation,
   type ResourceProvider, type WorkflowRepository,
 } from "@media-track/workflow";
-import { installedCapabilities, type readConnectorBindings, recordConnectorSearchHealth, type ConnectorCheck, type StoredConnectorItem } from "./connector-registry";
+import { connectorDisplayName, installedCapabilities, type readConnectorBindings, recordConnectorSearchHealth, type ConnectorCheck, type StoredConnectorItem } from "./connector-registry";
 
 export type ConnectorBinding = Awaited<ReturnType<typeof readConnectorBindings>>[number];
 
@@ -55,10 +55,11 @@ export function mediaProvider(sources: DiscoverySources, allowed: readonly Conne
     const { media, mediaQuery } = installedCapabilities(item);
     const channels = allowed.filter(channel => media.includes(channel));
     if (!channels.length) continue;
+    const name = connectorDisplayName(item);
     providers.push({
-      id: item.id, name: item.manifest.name,
+      id: item.id, name,
       provider: new ExternalConnectorProvider({
-        ...connectorOptions(binding, signal), connectorLabel: item.manifest.name, channels,
+        ...connectorOptions(binding, signal), connectorLabel: name, channels,
         revision: item.rev, requiresToken: item.hasToken, ...(item.definition ? { definition: item.definition } : {}), ...(mediaQuery ? { query: mediaQuery } : {}),
         onSourceHealth: (_health, observation) => recordObservation(writer, item, "lastHealth", observation),
       }),

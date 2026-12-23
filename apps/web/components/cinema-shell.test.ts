@@ -31,6 +31,13 @@ describe("primary cinema shell", () => {
     expect(shell({ ...host, role: "standalone", enabled: false })).not.toMatch(/m2-device-warning|会员|¥|续费/);
     expect(shell(null)).not.toContain("影院设备");
   });
+  it("keeps mobile account and device states free of checkout controls, even with stale billing flags", () => {
+    for (const state of [host, { ...host, enabled: false, role: "standalone" as const, mayBill: false },
+      { ...host, role: "viewer" as const, access: { view: "locked" as const, cause: "expired" as const } }]) {
+      const html = shell({ ...state, surface: "mobile" });
+      expect(html).not.toMatch(/用邮箱开通|登录已有账号|续费|开通通行证|月卡|年卡|¥|￥|支付|购买|结账|checkout/);
+    }
+  });
   it.each(["expired", "recheck", "needs-host", "removed", "wiping", "deleted"] as const)("unmounts the entire library, navigation and overlay on %s", cause => {
     const html = shell({ ...host, access: { view: "locked", cause }, role: "viewer" });
     expect(html).toContain("m2-cinema-lock");

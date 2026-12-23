@@ -52,6 +52,7 @@ export async function pruneControls(db: D1Database, now: number) {
         .bind(now - DAY, now - 60 * MINUTE, now - 10 * MINUTE),
       db.prepare(`DELETE FROM login_sessions WHERE rowid IN (SELECT rowid FROM login_sessions
         WHERE expires_at<=? OR revoked_at IS NOT NULL LIMIT ${PRUNE_LIMIT})`).bind(now),
+      db.prepare(`DELETE FROM checkout_handoffs WHERE rowid IN (SELECT rowid FROM checkout_handoffs WHERE expires_at<=? LIMIT ${PRUNE_LIMIT})`).bind(now),
       db.prepare(`DELETE FROM quick_logins WHERE rowid IN (SELECT rowid FROM quick_logins WHERE expires_at<=? LIMIT ${PRUNE_LIMIT})`).bind(now),
       db.prepare(`DELETE FROM erase_jobs WHERE rowid IN (SELECT rowid FROM erase_jobs WHERE state='done' AND done_at<=? LIMIT ${PRUNE_LIMIT})`)
         .bind(now - RECEIPT_MS),

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef } from "react";
-import { ArrowRight, ArrowUpRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
+import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
   ScanLine, Server, Smartphone, X } from "lucide-react";
 import { deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
@@ -17,7 +17,7 @@ export const deviceIcon = (kind: string, role: string) => {
 export const roleLabel = (kind: string, role: string) => {
   if (role === "host") return "影院主机";
   if (role === "standby") return "备用观影电脑";
-  if (role === "standalone") return "本机独立使用";
+  if (role === "standalone") return kind === "mobile" ? "手机" : "本机独立使用 · 永久免费";
   return kind === "mobile" ? "手机" : "观影电脑";
 };
 
@@ -48,6 +48,16 @@ function Row({ row, showPresence }: { row: DeviceRow; showPresence: boolean }) {
   </li>;
 }
 
+function Continuity() {
+  return <div className="pop-continuity m2-tabular" aria-label="双屏续看示意">
+    <div className="frame"><div className="cap"><b>电脑</b><span>间谍过家家 S1E5</span></div>
+      <div className="bar"><i /></div></div>
+    <ArrowRight size={16} aria-hidden />
+    <div className="frame"><div className="cap"><b>手机</b><span>08:12</span></div>
+      <div className="bar"><i /></div></div>
+  </div>;
+}
+
 export function CinemaDevices({ visible, toggle, storageId }: {
   visible: boolean; toggle: (next: boolean) => void; storageId?: string | undefined;
 }) {
@@ -60,6 +70,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const soon = warning === "soon";
   const full = !!s && s.used >= s.limit;
   const standalone = !s?.enabled;
+  const intro = s && standalone && !s.holder && !s.legacy && !s.needsEmail && s.phase !== "preview";
   const current: DeviceRow | null = s ? { self: true, label: s.localLabel, role: s.role, kind: s.surface, presence: "unknown" } : null;
   const rows = !current ? [] : standalone || paused || !s?.roster.length ? [current] : s.roster;
   function action(next: SyncScreen) {
@@ -93,6 +104,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={!standalone && !paused} />)}</ul>
         {!s ? <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p> : standalone ?
           <div className="m2-devices-intro">
+            {intro && s.surface !== "mobile" && <h3>合上电脑，手机接着看</h3>}
             <p>{(() => {
               if (s.legacy) return "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
               if (s.holder) {
@@ -100,11 +112,15 @@ export function CinemaDevices({ visible, toggle, storageId }: {
                 if (s.accountState === "preparing") return "影院正在准备中。完成首次同步后再检查。";
                 return s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。";
               }
-              return <>在手机或另一台电脑上接着看。<br />最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。</>;
+              if (s.surface === "mobile" || s.needsEmail) return "使用影院主机上的邮箱登录，接着看之前的片库。";
+              return <>最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。主机还是这台，负责找片和追更。</>;
             })()}</p>
+            {intro && s.surface !== "mobile" && <Continuity />}
             <Button disabled={!!busy} onClick={() => action(s.legacy ? "retain" : s.holder ? "consent" : "email")}>
-              {s.legacy ? "保留本机片库" : s.holder ? "继续设置同步" : "开通多端同步"}
+              {s.legacy ? "保留本机片库" : s.holder ? "继续设置同步" : !intro || s.surface === "mobile" ? "用邮箱登录"
+                : <><Mail size={17} aria-hidden />用邮箱开通或登录</>}
             </Button>
+            {intro && s.surface !== "mobile" && <p className="pop-note">第一次用会自动开通，已有账号会直接登录。</p>}
             {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
               <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
             )}
@@ -128,14 +144,13 @@ export function CinemaDevices({ visible, toggle, storageId }: {
           </>}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>
-      {s && <footer>
+      {s && <footer className={intro ? "is-intro" : undefined}>
         {standalone && !s.holder && !s.legacy ? <>
-          <button disabled={!!busy} onClick={() => action("email")}><Mail size={16} />登录已有账号</button>
-          {s.surface === "desktop" ? <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} />连接已有影院</button>
-            : <button onClick={manage}>设备与同步 <ArrowRight size={15} /></button>}
+          {intro && s.surface === "mobile" && <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} aria-hidden />扫码加入家里的影院</button>}
+          <button onClick={manage}>设备与同步 <ChevronRight size={15} aria-hidden /></button>
         </> : <>
           {paused && <button disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
-          <button onClick={manage}>{full && host && !paused ? "设备已满，前往管理" : host && s.holder ? "管理设备与通行证"
+          <button onClick={manage}>{full && host && !paused ? "设备已满，前往管理" : host && s.holder && s.surface !== "mobile" ? "管理设备与通行证"
             : s.holder || s.legacy ? "设备与同步" : "查看设备"}<ArrowRight size={15} /></button>
         </>}
       </footer>}

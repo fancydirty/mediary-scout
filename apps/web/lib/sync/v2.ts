@@ -1080,13 +1080,19 @@ export class ManagedCinema {
         break;
       }
       case "checkout": {
-        const session = await (await this.client()).me(this.owner());
+        const client = await this.client();
+        const session = await client.me(this.owner());
         if (!session.rights.mayBill || session.surface !== this.options.surface || session.accountState === "wiping") {
           throw new CinemaError("forbidden", 403);
         }
         auth.account = session;
         await this.save();
-        return { checkout: resolveSyncOrigin(this.options.audience) + "/checkout" };
+        const url = new URL("/checkout", resolveSyncOrigin(this.options.audience));
+        url.searchParams.set("plan", a.plan ?? "year");
+        // An older relay or a transient issue must not block a normal email checkout.
+        const handoff = await client.handoff(session).catch(() => null);
+        if (handoff) url.hash = "t=" + handoff.ticket;
+        return { checkout: url.href, checkoutPassEnd: session.passEnd };
       }
       case "cancel-order": {
         this.owner();

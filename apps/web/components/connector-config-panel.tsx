@@ -9,8 +9,7 @@ import {
   reprobeConnectorAction,
   toggleConnectorAction,
 } from "../app/actions";
-import { PanSouForm } from "./pansou-form";
-import type { ServiceInput, StoredConnectorItem } from "../lib/connector-registry";
+import type { ServiceInput, PublicConnectorItem } from "../lib/connector-registry";
 import { connectorLabel } from "../lib/service-status";
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
@@ -33,13 +32,73 @@ function ActionFeedback({ feedback }: { feedback: Feedback | null }) {
   );
 }
 
-export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnectorItem[] }) {
+function ServiceForm({ pending, onConnect, address, onCancel }: {
+  pending: boolean; onConnect: (input: ServiceInput) => void; address?: string; onCancel?: () => void;
+}) {
+  const [auth, setAuth] = useState(address ? "account" : "none");
+  const [format, setFormat] = useState<"auto" | "connector" | "compat-search">("auto");
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const read = (name: string) => String(fields.get(name) ?? "");
+    const url = read("baseUrl").trim();
+    const driver = address || auth === "account" ? "compat-search" as const
+      : format === "auto" ? undefined : format;
+    onConnect({
+      baseUrl: url.includes("://") ? url : "https://" + url,
+      ...(driver ? { driver } : {}),
+      ...(auth === "token" ? { bearerToken: read("key").trim() } : auth === "none" && address ? { bearerToken: "" } : {}),
+      ...(auth === "account" ? { account: { username: read("username").trim(), password: read("password") } } : {}),
+    });
+  }
+  return <form onSubmit={submit} aria-label={address ? "更新登录" : "连接服务"}>
+    <fieldset disabled={pending} className="min-w-0 space-y-3">
+      <div className="grid min-w-0 grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+        <label className="min-w-0"><span className="m2-field-label">服务地址</span>
+          <input className="m2-input w-full" type="text" name="baseUrl" inputMode="url" placeholder="https://example.com"
+            required maxLength={2048} defaultValue={address} readOnly={!!address} {...settingsNoAutofill} /></label>
+        <label className="min-w-0"><span className="m2-field-label">认证方式</span>
+          <select className="m2-select w-full" value={auth} onChange={e => setAuth(e.currentTarget.value)}>
+            <option value="none">无需认证</option>
+            <option value="token">访问密钥</option><option value="account">账号密码</option>
+          </select>
+        </label>
+      </div>
+      {!address && (
+        <label className="block max-w-xs"><span className="m2-field-label">接口格式</span>
+          <select className="m2-select w-full" value={auth === "account" ? "compat-search" : format}
+            disabled={auth === "account"} onChange={e => setFormat(e.currentTarget.value as "auto" | "connector" | "compat-search")}>
+            <option value="auto">自动识别（默认）</option>
+            <option value="connector">标准连接器</option>
+            <option value="compat-search">通用搜索接口</option>
+          </select>
+        </label>
+      )}
+      {auth === "account" ? <div key="account" className="grid gap-3 sm:grid-cols-2">
+        <label className="min-w-0"><span className="m2-field-label">账号</span>
+          <input className="m2-input w-full" name="username" maxLength={256} required {...settingsNoAutofill} /></label>
+        <label className="min-w-0"><span className="m2-field-label">密码</span>
+          <input className="m2-input w-full m2-secret-masked" type="text" name="password" maxLength={1024} required {...settingsNoAutofill} /></label>
+      </div> : auth === "token" && <label key="token" className="block">
+        <span className="m2-field-label">访问密钥</span>
+        <input className="m2-input w-full m2-secret-masked" type="text" name="key" pattern=".*\S.*" maxLength={2048} required {...settingsNoAutofill} />
+      </label>}
+      <p className="m2-pref-note">填写主机能访问的服务根地址。{auth === "account" ? "账号密码只保存在这台主机。" :
+        auth === "none" ? address ? "更新后会清除已有登录信息。" : "更新同一地址时会保留已有登录信息。" : "公网服务请使用 HTTPS。"}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" type="submit">{pending ? "连接中…" : address ? "更新登录" : "连接服务"}</Button>
+        {onCancel && <Button size="sm" variant="ghost" onClick={onCancel}>取消</Button>}
+      </div>
+    </fieldset>
+  </form>;
+}
+
+export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnectorItem[] }) {
   const router = useRouter();
   const [adding, setAdding] = useState(false);
   const [editor, setEditor] = useState<{ id: string; mode: "check" | "update" | "rotate" }>();
   const [menu, setMenu] = useState<string>();
   const [confirming, setConfirming] = useState<"remove" | "clear">();
-  const [bearerToken, setBearerToken] = useState("");
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [pending, startTransition] = useTransition();
 
@@ -69,31 +128,14 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
     setAdding(false);
     setFeedback(null);
     setMenu(undefined);
-    setBearerToken("");
     setEditor({ id, mode });
   }
 
-  function connectPanSou(input: ServiceInput) {
-    mutate(() => addConnectorAction(input), "已连接 PanSou。可用片名检测搜索结果。", () => {
+  function connect(input: ServiceInput) {
+    mutate(() => addConnectorAction(input), "服务已连接。可用片名检测搜索结果。", () => {
       setAdding(false);
       setEditor(undefined);
     });
-  }
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const baseUrl = String(new FormData(form).get("baseUrl") ?? "").trim();
-    const token = bearerToken.trim();
-    mutate(
-      () => addConnectorAction({ baseUrl, ...(token ? { bearerToken: token } : {}) }),
-      "已读取服务声明。可用片名检测查询结果。",
-      () => {
-        setAdding(false);
-        form.reset();
-        setBearerToken("");
-      },
-    );
   }
 
   return (
@@ -131,7 +173,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                       <PopoverContent className="w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
                         <p className="m-0 text-sm font-medium [overflow-wrap:anywhere]">{name} · v{version}</p>
                         <p className="m2-pref-note [overflow-wrap:anywhere]">{item.baseUrl}</p>
-                        <p className="m2-pref-note">{[item.hasToken ? "已配密钥" : "未配密钥", (item.driver || item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
+                        <p className="m2-pref-note">{[item.hasToken ? "已配置认证" : "无需认证", (item.compatible || item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
                         {confirming ? (
                           <div className="mt-3">
                             <p className="text-[13px]">{confirming === "remove" ? "移除来源及本机保存的密钥？" : "清除密钥后，可能无法再查询这个服务。"}</p>
@@ -139,7 +181,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                               <Button size="sm" variant="ghost" onClick={() => setConfirming(undefined)}>取消</Button>
                               <Button size="sm" variant="danger" onClick={() => confirming === "remove"
                                 ? mutate(() => removeConnectorAction(item.id), "来源已移除。")
-                                : mutate(() => addConnectorAction({ baseUrl: item.baseUrl, ...(item.driver ? { driver: item.driver } : {}), bearerToken: "" }), "密钥已清除。")}>
+                                : mutate(() => addConnectorAction({ baseUrl: item.baseUrl, ...(item.compatible ? { driver: "compat-search" as const } : {}), bearerToken: "" }), "密钥已清除。")}>
                                 {confirming === "remove" ? "确认移除" : "确认清除"}
                               </Button>
                             </div>
@@ -152,7 +194,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                                 <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "update")}>更新定义</Button>
                                 {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "rotate")}>更换密钥</Button>}
                               </>
-                            ) : item.driver === "pansou" ? (
+                            ) : item.compatible ? (
                               <>
                                 <Button className="justify-start" variant="ghost" size="sm" onClick={() => edit(item.id, "rotate")}>更新登录</Button>
                                 {item.hasToken && <Button className="justify-start" variant="ghost" size="sm" onClick={() => setConfirming("clear")}>清除登录信息</Button>}
@@ -172,8 +214,8 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
                   </div>
                 </div>
                 {showCheck && <ConnectorCheckForm key={item.rev} item={item} />}
-                {item.driver === "pansou" && mode === "rotate" && (
-                  <div className="mt-4"><PanSouForm address={item.baseUrl} pending={pending} onConnect={connectPanSou} onCancel={() => setEditor(undefined)} /></div>
+                {item.compatible && mode === "rotate" && (
+                  <div className="mt-4"><ServiceForm address={item.baseUrl} pending={pending} onConnect={connect} onCancel={() => setEditor(undefined)} /></div>
                 )}
                 {item.definition && (mode === "update" || mode === "rotate") && (
                   <div className="mt-4">
@@ -188,33 +230,17 @@ export function ConnectorConfigPanel({ connectors }: { connectors: StoredConnect
       ) : null}
       {!!connectors.length && (
         <Button variant="secondary" size="sm" aria-expanded={adding} disabled={pending} onClick={() => {
-          setFeedback(null); setEditor(undefined); setAdding(!adding); setBearerToken("");
+          setFeedback(null); setEditor(undefined); setAdding(!adding);
         }}>{adding ? "取消添加" : "添加来源"}</Button>
       )}
       {(!connectors.length || adding) && (
-        <Tabs defaultValue="service" className={connectors.length ? "mt-4" : ""} onValueChange={() => { setFeedback(null); setBearerToken(""); }}>
+        <Tabs defaultValue="service" className={connectors.length ? "mt-4" : ""} onValueChange={() => { setFeedback(null); }}>
           <TabsList className="max-w-full flex-wrap" aria-label="来源接入方式">
             <TabsTrigger value="service" disabled={pending}>连接服务</TabsTrigger>
-            <TabsTrigger value="pansou" disabled={pending}>PanSou</TabsTrigger>
             <TabsTrigger value="definition" disabled={pending}>导入定义</TabsTrigger>
           </TabsList>
           <TabsContent value="service" className="mt-4">
-            <form onSubmit={submit}>
-              <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-                <label className="min-w-0">
-                  <span className="m2-field-label">服务地址</span>
-                  <input className="m2-input w-full" type="url" name="baseUrl" aria-label="资源连接器地址" placeholder="https://example.com/connector" {...settingsNoAutofill} required disabled={pending} />
-                </label>
-                <label className="min-w-0">
-                  <span className="m2-field-label">访问密钥（可选）</span>
-                  <input className="m2-input w-full m2-secret-masked" type="text" aria-label="资源连接器访问密钥" placeholder="无鉴权留空；更新同地址时留空保留原密钥" value={bearerToken} onChange={(event) => setBearerToken(event.currentTarget.value)} {...settingsNoAutofill} disabled={pending} />
-                </label>
-                <Button variant="primary" size="sm" type="submit" className="justify-self-start" disabled={pending}>{pending ? "处理中…" : "接入连接器"}</Button>
-              </div>
-            </form>
-          </TabsContent>
-          <TabsContent value="pansou" className="mt-4">
-            <PanSouForm pending={pending} onConnect={connectPanSou} />
+            <ServiceForm pending={pending} onConnect={connect} />
           </TabsContent>
           <TabsContent value="definition" className="mt-4">
             <SourceImportForm onSaved={saved} onCancel={() => setAdding(false)} />
@@ -250,8 +276,8 @@ export function LegacyDiscoveryUpgradeNotice({
   return (
     <div className="mb-4 flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-y border-[var(--m2-rule-subtle)] py-3">
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-        <p>旧版搜索设置已停用。已有 PanSou 服务可直接连接，原来的地址和配置请先保留。</p>
-        {legacyHint.hasEnvLegacy ? <p>可从部署环境移除 <code>PANSOU_BASE_URL</code> 和 <code>HAISOU_API_KEY</code>；应用已不再读取它们来搜索。</p> : null}
+        <p>旧版搜索设置已停用。请保留原来的地址和配置，在「连接服务」中重新接入。</p>
+        {legacyHint.hasEnvLegacy ? <p>旧版环境变量不再用于搜索。确认新连接可用后，可以移除旧配置。</p> : null}
         <p>如果旧版搜索服务与巡影一起部署，请先保留原容器和配置。清理孤立容器可能会移除旧服务。</p>
         <ActionFeedback feedback={feedback} />
       </div>

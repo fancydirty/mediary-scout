@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useState, useTransition } from "react";
-import { ChevronRight, HardDrive, Mail, ScanLine } from "lucide-react";
+import { ChevronRight, HardDrive, Mail } from "lucide-react";
 import { beginStandaloneCinemaAction } from "../../app/actions";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
 import { useCinemaAccount } from "./sync-client";
@@ -70,11 +70,6 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
               onClick={() => open(summary.holder ? "consent" : "email")}>
               <Mail size={25} aria-hidden />
               <span>{summary.holder ? "继续设置同步" : "登录已有账号"}<span className="m2-pref-note">带上你的片库、观看进度和影伴记忆。</span></span>
-              <ChevronRight size={18} aria-hidden />
-            </button>}
-            {summary && desktop && !summary.holder && <button className="m2-cinema-choice" type="button" disabled={pending} onClick={() => open("scan")}>
-              <ScanLine size={25} aria-hidden />
-              <span>连接已有影院<span className="m2-pref-note">扫描主机二维码，在这台电脑上观影。</span></span>
               <ChevronRight size={18} aria-hidden />
             </button>}
           </div>

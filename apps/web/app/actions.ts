@@ -4,7 +4,7 @@ import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../lib/playback-mode";
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
-import { addOrUpdateConnector, saveJsonSource, type JsonSourceInstall, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
+import { addOrUpdateConnector, connectorResultForUi, saveJsonSource, type JsonSourceInstall, removeConnector, reprobeConnector, setConnectorEnabled } from "../lib/connector-registry";
 import type { ManualPatrolResponse } from "../lib/manual-patrol";
 import type { CandidateTrackingRequestResult, DiscoveryEligibilityFailureCode } from "../lib/workflow-runtime";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE } from "../lib/sync/access";
@@ -49,7 +49,7 @@ async function connectorActionForOwner<T>(
 }
 
 export async function addConnectorAction(input: import("../lib/connector-registry").ServiceInput) {
-  return connectorActionForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input));
+  return connectorActionForOwner((repo, accountId) => addOrUpdateConnector(repo, accountId, input).then(connectorResultForUi));
 }
 
 export async function previewSourceAction(input: import("../lib/source-import").SourceImport) {
@@ -109,11 +109,11 @@ export async function verifyProwlarrAction(keyword: string) {
 }
 
 export async function toggleConnectorAction(input: { connectorId: string; enabled: boolean }) {
-  return connectorActionForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled));
+  return connectorActionForOwner((repo, accountId) => setConnectorEnabled(repo, accountId, input.connectorId, input.enabled).then(connectorResultForUi));
 }
 
 export async function reprobeConnectorAction(connectorId: string) {
-  return connectorActionForOwner((repo, accountId) => reprobeConnector(repo, accountId, connectorId));
+  return connectorActionForOwner((repo, accountId) => reprobeConnector(repo, accountId, connectorId).then(connectorResultForUi));
 }
 
 export async function removeConnectorAction(connectorId: string) {

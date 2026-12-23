@@ -93,7 +93,7 @@ describe("PanSou service identity and credentials", () => {
     const fetchImpl = fixture([]);
     const result = await probePanSou(baseUrl + "/", { fetchImpl });
     expect(ConnectorManifestSchema.parse(PANSOU_MANIFEST)).toMatchObject({
-      name: "PanSou", capabilities: { media: [...CONNECTOR_CHANNELS], subtitles: "none" },
+      name: "自定义搜索服务", capabilities: { media: [...CONNECTOR_CHANNELS], subtitles: "none" },
     });
     expect(result).toEqual({
       ok: true, manifest: PANSOU_MANIFEST, origin: new URL(baseUrl).origin, normalizedBaseUrl: baseUrl, networkClass: "private",

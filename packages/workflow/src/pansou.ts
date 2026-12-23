@@ -17,7 +17,7 @@ import {
 
 /** Format capabilities only. Each installation has its own sources and availability. */
 export const PANSOU_MANIFEST: ConnectorManifest = {
-  protocol: "mediary-connector", protocolVersion: 1, id: "pansou", name: "PanSou", version: "1.0.0",
+  protocol: "mediary-connector", protocolVersion: 1, id: "compat-search", name: "自定义搜索服务", version: "1.0.0",
   capabilities: { media: [...CONNECTOR_CHANNELS], subtitles: "none" },
 };
 
@@ -43,7 +43,7 @@ const healthSchema = z.object({
 }).refine(h => h.plugins_enabled !== undefined || h.channels_count !== undefined || h.channels !== undefined);
 const tokenSchema = z.string().min(1).max(2048).regex(/^[\x21-\x7e]+$/);
 const sessionSchema = z.object({ username: z.string(), token: tokenSchema, expires_at: z.int().positive() });
-const authError = () => new DiscoveryEndpointError("auth_failed", "PanSou 身份验证未通过，请检查登录信息。");
+const authError = () => new DiscoveryEndpointError("auth_failed", "身份验证未通过，请检查认证方式和登录信息。");
 
 function deadline(ms: number, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(ms);
@@ -66,7 +66,7 @@ async function connect(baseUrl: string, options: PanSouOptions, signal: AbortSig
   const origin = new URL(baseUrl).origin;
   const { panSouAccount: account, bearerToken, lookupImpl, fetchImpl, expectedNetworkClass } = options;
   if (isRetiredDiscoveryBaseUrl(baseUrl) || options.expectedOrigin !== undefined && options.expectedOrigin !== origin) {
-    throw new DiscoveryEndpointError("invalid_url", "当前地址不能用作 PanSou 服务。");
+    throw new DiscoveryEndpointError("invalid_url", "当前地址不能用作搜索服务。");
   }
   if (account && (bearerToken !== undefined || !account.username?.trim() || !account.password) ||
       bearerToken !== undefined && !tokenSchema.safeParse(bearerToken).success) throw authError();
@@ -80,7 +80,7 @@ async function connect(baseUrl: string, options: PanSouOptions, signal: AbortSig
     ...transport, maxBytes: 128 * 1024, timeoutMs: DISCOVERY_LIMITS.manifest.timeoutMs,
   });
   const parsed = healthSchema.safeParse(json);
-  if (!parsed.success) throw new DiscoveryEndpointError("invalid_json", "未识别到 PanSou 服务，请检查根地址。");
+  if (!parsed.success) throw new DiscoveryEndpointError("invalid_json", "未识别到搜索服务，请检查服务根地址。");
   const h = parsed.data;
   if (account && !h.auth_enabled || h.auth_enabled && !account && !bearerToken) throw authError();
   const channelCount = h.channels_count ?? h.channels?.length;
@@ -122,7 +122,7 @@ export async function probePanSou(baseUrl: string, options: PanSouOptions = {}):
       if (!record(verified) || verified.valid !== true) throw authError();
     }
     if (hasNoPanSouSources(diagnostics)) {
-      return { ok: false, reason: "invalid_manifest", message: "该 PanSou 服务未启用任何搜索频道或插件，暂不可用于搜索。" };
+      return { ok: false, reason: "invalid_manifest", message: "该服务未启用任何搜索频道或插件，暂不可用于搜索。" };
     }
     return { ok: true, normalizedBaseUrl, origin, networkClass, manifest: PANSOU_MANIFEST, diagnostics };
   } catch (error) {
@@ -138,7 +138,7 @@ async function withSlot<T>(origin: string, signal: AbortSignal, task: () => Prom
   slots.set(origin, slot);
   if (slot.active < 2) slot.active++;
   else {
-    if (slot.waiters.size >= 32) throw new DiscoveryEndpointError("http_error", "PanSou 搜索队列已满。", 429);
+    if (slot.waiters.size >= 32) throw new DiscoveryEndpointError("http_error", "搜索队列已满。", 429);
     await new Promise<void>((resolve, reject) => {
       const start = () => {
         signal.removeEventListener("abort", cancel);

@@ -6,12 +6,13 @@ import { managedSession } from "../../lib/sync/v2-access";
 import { deviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { CinemaAccountProvider, submitSyncRequest, syncError } from "./sync-client";
-import { DriveChoices, leaveLabel } from "./sync-dialogs";
+import { consentSignature, DriveChoices, leaveLabel } from "./sync-dialogs";
 import { normalizeCode } from "./sync-otp";
 import { CinemaLock, lockCopy, MobileAccount } from "./cinema-lock";
 import { CinemaWelcome } from "./cinema-welcome";
 import { SyncPanel } from "./sync-panel";
 import { SyncSection } from "./sync-section";
+import { SyncShowcase } from "./sync-showcase";
 
 const f = vi.hoisted(() => ({ demo: vi.fn(), owner: vi.fn(), accountView: vi.fn(), repo: vi.fn() }));
 vi.mock("next/server", () => ({ connection: vi.fn().mockResolvedValue(undefined) }));
@@ -51,32 +52,74 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("v2 account and device controls", () => {
-  it("offers local, email and scan in that order on first desktop launch", () => {
+  it("offers local and email (without desktop webcam scan) on first desktop launch", () => {
     const html = render(solo, createElement(CinemaWelcome, { desktop: true }));
-    expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(3);
-    expect(html).toMatch(/在这台电脑上开始.*登录已有账号.*连接已有影院/);
+    expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(2);
+    expect(html).toMatch(/在这台电脑上开始.*登录已有账号/);
+    expect(html).not.toContain("连接已有影院");
   });
   it("has standalone choices and no remote fetch, status dot or untrusted invitation input", () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
-    expect(render(solo)).toMatch(/开通多端同步.*登录已有账号.*连接已有影院/);
-    expect(render({ ...solo, surface: "nas" })).not.toContain("连接已有影院");
-    expect(render(solo)).not.toMatch(/MS1-|邀请码|自建|恢复密钥|同步服务地址|m2-device-warning|¥|续费/);
+    const html = render(solo);
+    expect(html.match(/用邮箱开通或登录/g)).toHaveLength(1);
+    expect(html).not.toContain("扫码加入家里的影院");
+    expect(html).not.toMatch(/MS1-|邀请码|自建|恢复密钥|同步服务地址|m2-device-warning|登录已有账号|开通多端同步|夸克、UC 仅/);
+    expect(html.match(/role="tab"/g)).toHaveLength(3);
+    for (const text of ["接着看", "片库与追更", "Cue 记得你", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
+      "六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）组内共用后，手机和电脑无论在家还是出门在外都可直接播放；播放直接走你的网盘，巡影不做公网中转。"]) {
+      expect(html).toContain(text);
+    }
+    const nas = render({ ...solo, surface: "nas" });
+    expect(nas.match(/用邮箱开通或登录/g)).toHaveLength(1);
+    expect(nas).not.toContain("扫码加入家里的影院");
+    const mobile = render({ ...solo, surface: "mobile" });
+    expect(mobile).toContain("扫码加入家里的影院");
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("derives showcase capacity copy from the supplied device limit", () => {
+    const html = renderToStaticMarkup(createElement(SyncShowcase, {
+      surface: "desktop", limit: 7, disabled: false, onEmail: vi.fn(), onScan: vi.fn(),
+    }));
+    expect(html).toContain("最多 7 台设备");
+    expect(html).toContain("最多 6 台观影设备");
+    expect(html).not.toContain("最多 5 台设备");
+  });
+
+  it("invalidates consented signature when hasCinema flips even if drives stay unchanged", () => {
+    const before = consentSignature(drives, {}, false);
+    const same = consentSignature(drives, {}, false);
+    const after = consentSignature(drives, {}, true);
+    expect(after).not.toBe(before);
+    expect(same).toBe(before);
+  });
+  it("omits billing hints on mobile, even if presented with stale billing rights", () => {
+    for (const state of [solo, active, guest, { ...solo, mayBill: true }, { ...active, mayBill: false }]) {
+      const html = render({ ...state, surface: "mobile" });
+      expect(html).not.toMatch(/开通|通行证|月卡|年卡|套餐|续费|购买|付款|支付|结账|checkout|¥|￥|收银|外部浏览器/);
+    }
   });
   it("keeps all six choices distinct, including an existing local-only 123 login", () => {
     const html = renderToStaticMarkup(createElement(DriveChoices, { drives, modes: {}, disabled: false, choose: vi.fn() }));
     expect(html.match(/<select/g)).toHaveLength(6);
     expect(html.match(/value="synced" selected/g)).toHaveLength(5);
     expect(html).toContain('value="local_override" selected');
-    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "多地同时登录"]) expect(html).toContain(brand);
+    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
   });
   it("shows the actual roster, presence and only one management path at capacity", () => {
     const html = render(active);
     for (const text of ["5 / 5 台", "影院设备", "近期活跃", "在线", "离线", "状态未知", "已满 5 台", "网盘共享设置", "注销账号",
-      "退出同步组", "正在负责追更", "清空云端数据", "前往续费"]) expect(html).toContain(text);
+      "退出同步组", "正在负责追更", "清空云端数据", "同步通行证", "有效至", "还剩 10 天"]) expect(html).toContain(text);
+    expect(html.match(/>续费</g)).toHaveLength(1);
+    expect(html.indexOf("同步通行证")).toBeLessThan(html.indexOf("m2-sync-roster"));
     expect(html).not.toMatch(/slot-hidden|scope-hidden|显示快捷登录二维码|管理「书房电脑」|MS1-|邀请码/);
     expect(render({ ...active, devices: active.devices!.slice(0, 3) })).toMatch(/3 \/ 5 台.*显示快捷登录二维码/);
+  });
+  it("keeps a host's pass date after the email session expires without offering a payment action", () => {
+    const html = render({ ...active, mayRequestOwnDeletion: false, mayBill: false, needsEmail: true });
+    expect(html).toContain("还剩 10 天");
+    expect(html).not.toMatch(/续费|结账|支付|test@example/);
   });
   it.each(["viewer", "standby"] as const)("does not give a scanned %s holder actions or an email", role => {
     expect(render({ ...guest, role })).not.toMatch(/@|注销账号|前往续费|支付|通行证|清空云端|管理「|移交|设为影院主机|显示快捷登录二维码/);
@@ -90,7 +133,13 @@ describe("v2 account and device controls", () => {
     for (const s of [{ ...solo, mayRequestOwnDeletion: true, phase: "account" },
       { ...active, hostExpired: true, access: { view: "solo", scope: "current-host", cloud: false } as const }]) expect(render(s)).toContain("注销账号");
     expect(render({ ...solo, legacy: true })).toMatch(/旧开发版同步已停止.*邮箱不能恢复旧云端副本/);
-    expect(render({ ...active, offline: true, online: false } as AccountView)).not.toContain("显示快捷登录二维码");
+    const offline = render({ ...active, offline: true, online: false } as AccountView);
+    expect(offline).not.toContain("显示快捷登录二维码");
+    expect(offline).toContain("上次同步记录");
+    expect(offline).toContain("请先刷新状态");
+    expect(offline).toContain("刷新状态");
+    expect(offline).not.toContain("还剩 10 天");
+    expect(offline).not.toContain(">续费<");
   });
   it("shows all order states and limits cancellation to pending requests", () => {
     const states = ["dispatched", "waiting_for_device", "running", "done", "failed", "cancelled"] as const;

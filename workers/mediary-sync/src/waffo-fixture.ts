@@ -15,7 +15,7 @@ export const store = "STO_" + "s".repeat(22);
 export const month = "PROD_" + "m".repeat(22);
 export const year = "PROD_" + "y".repeat(22);
 export const checkoutBase = "https://pancake.waffo.ai/store/test/checkout/";
-export const revision = "2026-12-22";
+export const revision = "2026-12-24";
 const hookPath = "/v2/billing/waffo/webhook";
 
 type Fields = Record<string, unknown>;

@@ -170,7 +170,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       current.current = next;
       setSummary(next);
       // One-use assets and confirmation handles belong to the active dialog.
-      const { proof: _proof, qr: _qr, preview: _preview, checkout: _checkout, ...details } = reply.status;
+      const { proof: _proof, qr: _qr, preview: _preview, checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
       setAccount(details);
       if (action.op === "sync") {
         setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");

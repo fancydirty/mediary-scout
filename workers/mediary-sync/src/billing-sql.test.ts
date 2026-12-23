@@ -14,9 +14,9 @@ const migrations = readdirSync(dir).filter(file => file.endsWith(".sql")).sort()
 const scripts = migrations.map(file => readFileSync(new URL(file, dir), "utf8"));
 const catalog = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
 
-it("reproduces all tables, indexes, views, triggers and constraints exactly via 0001..0007", () => {
-  expect(migrations).toHaveLength(7);
-  expect(migrations.at(-1)).toBe("0007_billing_hardening.sql");
+it("reproduces all tables, indexes, views, triggers and constraints exactly via 0001..0008", () => {
+  expect(migrations).toHaveLength(8);
+  expect(migrations.at(-1)).toBe("0008_checkout_handoff.sql");
   expect(scripts.join("")).toBe(schema);
   const fresh = fixture();
   const updated = fixture("");
@@ -25,8 +25,7 @@ it("reproduces all tables, indexes, views, triggers and constraints exactly via 
     updated.sql.exec(`INSERT INTO vaults(id,auth_hash,incarnation,created_at,last_seen_at)
       VALUES('legacy','legacy','old',0,0);
       INSERT INTO device_slots(vault_id,slot,created_at,last_seen_at) VALUES('legacy','slot',0,0)`);
-    updated.sql.exec(scripts[5]!);
-    updated.sql.exec(scripts[6]!);
+    for (const script of scripts.slice(5)) updated.sql.exec(script);
     expect(updated.sql.prepare(catalog).all()).toEqual(fresh.sql.prepare(catalog).all());
     expect(updated.sql.prepare("SELECT slot,kind,proof_tag,owner_verified,merge_allowed,session_hash FROM device_slots").get())
       .toEqual({ slot: "slot", kind: null, proof_tag: null, owner_verified: 0, merge_allowed: 0, session_hash: null });

@@ -88,3 +88,84 @@ it("does not overwrite the last working login after a probe, driver or address f
   }), { examples: [["account"], ["mixed"], ["bearer"], ["scheme"], ["private"], ["retired"]], numRuns: 18 });
   expect((await reprobeConnector(repo, owner, saved.item.id, transport)).ok).toBe(true);
 });
+
+it.each([404, 200])("resolves both v1 manifest locations before accepting a compatible service (%i)", async status => {
+  const calls: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const route = new URL(String(url)).pathname;
+    calls.push(route);
+    if (route.endsWith(".json")) return new Response("<html>service</html>", { status });
+    if (route.endsWith("/health")) {
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+      return Response.json({ status: "ok", auth_enabled: false, channels_count: 5 });
+    }
+    throw Error("unexpected request");
+  };
+  const result = await addOrUpdateConnector(repo, owner, { baseUrl }, { fetchImpl, lookupImpl });
+  expect(result).toMatchObject({ ok: true, item: { driver, hasToken: false, manifest: { name: "自定义搜索服务" } } });
+  expect(calls).toEqual(["/solo/manifest.json", "/solo/.well-known/mediary-connector.json", "/solo/api/health"]);
+  expect(JSON.stringify(await listConnectorsForUi(repo, owner))).not.toMatch(/pansou|haisou/i);
+});
+
+it("prefers a well-known v1 manifest and does not cross a failed authorization or network boundary", async () => {
+  const routes: string[] = [];
+  const fetchImpl: typeof fetch = async url => {
+    const route = new URL(String(url)).pathname;
+    routes.push(route);
+    if (route === "/solo/.well-known/mediary-connector.json") return Response.json({
+      protocol: "mediary-connector", protocolVersion: 1, name: "标准服务", version: "1.0.0",
+      capabilities: { media: ["115"], subtitles: "none" },
+    });
+    return new Response(null, { status: 404 });
+  };
+  const result = await addOrUpdateConnector(repo, owner, { baseUrl }, { lookupImpl, fetchImpl });
+  expect(result).toMatchObject({ ok: true, item: { manifest: { name: "标准服务" } } });
+  expect(routes).toEqual(["/solo/manifest.json", "/solo/.well-known/mediary-connector.json"]);
+  for (const status of [401, 307, 500]) {
+    routes.length = 0;
+    const failed = await addOrUpdateConnector(repo, owner, { baseUrl: baseUrl + status, bearerToken: bearer }, {
+      lookupImpl, fetchImpl: async url => { routes.push(String(url)); return new Response(null, { status }); },
+    });
+    expect(failed.ok).toBe(false);
+    expect(routes).toHaveLength(1);
+  }
+  routes.length = 0;
+  let rebound = false;
+  const fail = await addOrUpdateConnector(repo, owner, { baseUrl: baseUrl + "-rebound", bearerToken: bearer }, {
+    lookupImpl: async () => rebound ? [{ address: "192.168.0.8", family: 4 }] : lookupImpl(),
+    fetchImpl: async url => { routes.push(String(url)); rebound = true; return new Response(null, { status: 404 }); },
+  });
+  expect(fail.ok).toBe(false);
+  expect(routes).toHaveLength(1);
+});
+
+it("detects account and access key authentication, then reads, reprobes, rotates and removes an unmodified legacy registry", async () => {
+  const calls: string[] = [];
+  const options = { lookupImpl, fetchImpl: (async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith(".json")) return new Response(null, { status: 404 });
+    return transport.fetchImpl(url, init);
+  }) as typeof fetch };
+  const saved = await addOrUpdateConnector(repo, owner, { baseUrl, account }, options);
+  if (!saved.ok) throw Error(saved.message);
+  expect(calls).toEqual(["/solo/api/health", "/solo/api/auth/login", "/solo/api/auth/verify"]);
+  const { id } = saved.item;
+  const raw = JSON.stringify({ v: 1, rev: 1, items: [{ ...saved.item, driver: "pansou",
+    manifest: { ...saved.item.manifest, id: "pansou", name: "PanSou" },
+    lastProbe: { status: "fault", observedAt: "2024-01-01", message: "PanSou 身份验证未通过。" } }] });
+  await repo.setAccountSetting(owner, CONNECTOR_REGISTRY_KEY, raw);
+  const ui = await listConnectorsForUi(repo, owner);
+  expect(ui).toMatchObject([{ id, compatible: true, manifest: { name: "自定义搜索服务" } }]);
+  expect(JSON.stringify(ui)).not.toMatch(/pansou|haisou|private-fixture/i);
+  expect(await repo.getAccountSetting(owner, CONNECTOR_REGISTRY_KEY)).toBe(raw);
+  expect(await readConnectorBindings(repo, owner)).toMatchObject([{ item: { driver }, panSouAccount: account }]);
+  expect(await reprobeConnector(repo, owner, id, options)).toMatchObject({ ok: true, item: { rev: 1 } });
+  calls.length = 0;
+  expect(await addOrUpdateConnector(repo, owner, { baseUrl, bearerToken: bearer }, options))
+    .toMatchObject({ ok: true, item: { id, driver, rev: 2 } });
+  expect(calls).toEqual(["/solo/manifest.json", "/solo/.well-known/mediary-connector.json", "/solo/api/health", "/solo/api/auth/verify"]);
+  expect(await readConnectorBindings(repo, owner)).toMatchObject([{ item: { id, driver }, bearerToken: bearer }]);
+  expect(await removeConnector(repo, owner, id)).toEqual({ ok: true });
+  expect(await repo.getAccountSetting(owner, secret(id))).toBe("");
+});

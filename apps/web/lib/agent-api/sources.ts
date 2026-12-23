@@ -1,6 +1,6 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema } from "@media-track/workflow";
+import { COMPAT_SEARCH_DRIVER, ConnectorChannelSchema, MAX_SOURCE_PACKAGE_BYTES, VerifiedMediaContextSchema } from "@media-track/workflow";
 import { BodyTooLargeError, readBoundedBodyBytes } from "../bounded-body";
 import {
   addOrUpdateConnector, installedCapabilities, panSouAccountSchema, recheckConnector, saveJsonSource, setConnectorEnabled, sourceFailureCode, type ItemResult,
@@ -29,9 +29,10 @@ const installation = {
     (episode === undefined || mediaContext?.season !== undefined)),
 };
 const command = z.union([
-  z.strictObject({ ...installation, kind: z.literal("connector") }),
+  z.strictObject({ ...installation, kind: z.literal("connector"), account: panSouAccountSchema.optional() })
+    .refine(body => !body.account || body.accessKey === undefined),
   z.strictObject({ ...installation, kind: z.literal("http-json"), definition: z.record(z.string(), z.unknown()) }),
-  z.strictObject({ ...installation, kind: z.literal("pansou"), panSouAccount: panSouAccountSchema.optional() })
+  z.strictObject({ ...installation, kind: z.literal(COMPAT_SEARCH_DRIVER), panSouAccount: panSouAccountSchema.optional() })
     .refine(body => !body.panSouAccount || body.accessKey === undefined),
   z.strictObject({ operation: z.literal("setEnabled"), ...revision.shape, enabled: z.boolean() }),
   z.strictObject({ operation: z.literal("recheck"), ...revision.shape, test: installation.test }),
@@ -47,7 +48,7 @@ function resultOf(result: ItemResult) {
   const { item, check } = result;
   // Do not serialize the binding, definition, server address or actual results.
   return reply({ ok: true, source: {
-    id: item.id, revision: item.rev, kind: item.driver ?? (item.definition ? "http-json" : "connector"),
+    id: item.id, revision: item.rev, kind: item.definition ? "http-json" : "connector",
     enabled: item.enabled, capabilities: installedCapabilities(item),
   }, ...(check ? { check } : {}) });
 }
@@ -82,7 +83,7 @@ export async function POST(request: NextRequest) {
     }
     // A credential for Mediary must never become an upstream credential.
     const keys = new Set([request.headers.get("authorization")?.slice(7), await getAgentApiToken(), process.env.MEDIA_TRACK_DISCOVERY_TOKEN?.trim()].filter(Boolean));
-    const accountLogin = body.kind === "pansou" ? body.panSouAccount : undefined;
+    const accountLogin = body.kind === "connector" ? body.account : body.kind === COMPAT_SEARCH_DRIVER ? body.panSouAccount : undefined;
     if ([body.accessKey?.trim(), accountLogin?.username, accountLogin?.password].some(v => v && keys.has(v))) {
       return reply({ error: "invalid_credential" }, 400);
     }
@@ -94,9 +95,9 @@ export async function POST(request: NextRequest) {
       ...(body.replace ? { replace: body.replace } : {}),
     }, opts));
     return resultOf(await addOrUpdateConnector(repo, account, {
-      baseUrl: body.baseUrl, ...(body.kind === "pansou" ? { driver: "pansou" as const } : {}),
+      baseUrl: body.baseUrl, ...(body.kind === COMPAT_SEARCH_DRIVER ? { driver: COMPAT_SEARCH_DRIVER } : {}),
       ...(body.accessKey !== undefined ? { bearerToken: body.accessKey } : {}),
-      ...(accountLogin ? { panSouAccount: accountLogin } : {}),
+      ...(accountLogin ? { account: accountLogin } : {}),
     }, opts));
   } catch {
     return reply({ error: "setup_failed" }, 500);

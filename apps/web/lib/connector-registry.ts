@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  CONNECTOR_CHANNELS, ConnectorChannelSchema, ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
+  COMPAT_SEARCH_DRIVER, CONNECTOR_CHANNELS, ConnectorChannelSchema, ConnectorManifestSchema, ConnectorSearchRequestSchema, ExternalConnectorProvider, JsonSourceDefinitionSchema,
   parseSourcePackage, sourceManifest, SourcePackageError, validateAndResolveDiscoveryEndpoint, type JsonSourceDefinition,
   isRetiredDiscoveryBaseUrl,
   normalizeDiscoveryBaseUrl,
@@ -35,16 +35,18 @@ type InstallOptions = ProbeOptions & { recheck?: Recheck; test?: ConnectorSearch
 type RegistryReader = Pick<WorkflowRepository, "getAccountSetting">;
 type RegistryWriter = RegistryReader & Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch">;
 type TicketSettings = Pick<WorkflowRepository, "getSetting" | "setSettingIfAbsent">;
+const healthMessage = z.string().transform(message =>
+  /pansou|haisou/i.test(message) ? "请检查搜索服务与登录信息。" : message).optional();
 const channelHealthSchema = z.object({
   status: z.enum(["ok", "degraded", "fault"]),
   outcome: z.enum(["found", "empty", "partial", "failed"]),
   observedAt: z.string(),
   matched: z.boolean().optional(),
-  message: z.string().optional(),
+  message: healthMessage,
 });
 export type ConnectorChannelHealth = z.infer<typeof channelHealthSchema>;
 const healthSchema = z.object({
-  status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: z.string().optional(),
+  status: z.enum(["ok", "degraded", "fault"]), observedAt: z.string(), message: healthMessage,
   outcome: z.enum(["found", "empty", "partial", "failed"]).optional(),
   matched: z.array(ConnectorChannelSchema).max(7).optional(),
   channels: z.partialRecord(ConnectorChannelSchema, channelHealthSchema).optional(),
@@ -63,7 +65,7 @@ export interface StoredConnectorItem {
   /** Explicit installation scope. Keep the full manifest for protocol drift checks. */
   mediaScope?: ConnectorChannel[] | undefined;
   definition?: JsonSourceDefinition | undefined;
-  driver?: "pansou" | undefined;
+  driver?: typeof COMPAT_SEARCH_DRIVER | undefined;
   hasToken: boolean;
   lastHealth?: ConnectorHealth | undefined;
   lastProbe?: ConnectorHealth | undefined;
@@ -107,9 +109,17 @@ export function sourceFailureCode(result: Failure) {
 }
 export type ItemResult = { ok: true; item: StoredConnectorItem; check?: DiscoveryCheck } | Failure;
 
+// Accept exactly the previous built-in manifest, then project its current
+// public identity in memory. Reading a registry never rewrites it or its key.
+function compatibleManifest(manifest: ConnectorManifest) {
+  if (isDeepStrictEqual(manifest, PANSOU_MANIFEST)) return true;
+  const { id, name } = manifest;
+  return id === COMPAT_SEARCH_DRIVER && name.toLowerCase() === id && isDeepStrictEqual(manifest, { ...PANSOU_MANIFEST, id, name });
+}
+
 const itemSchema = z.object({
   id: z.uuid(), rev: z.int().positive(), baseUrl: z.string(), origin: z.string(), enabled: z.boolean(),
-  driver: z.literal("pansou").optional(), manifest: ConnectorManifestSchema, definition: JsonSourceDefinitionSchema.optional(), hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
+  driver: z.literal(COMPAT_SEARCH_DRIVER).optional(), manifest: ConnectorManifestSchema, definition: JsonSourceDefinitionSchema.optional(), hasToken: z.boolean(), networkClass: z.enum(["public", "private"]).optional(),
   mediaScope: z.array(ConnectorChannelSchema).min(1).max(7).optional(),
   lastHealth: healthSchema.optional(), lastProbe: healthSchema.optional(),
   lastSubtitleSearch: healthSchema.optional(), lastSubtitleFetch: healthSchema.optional(),
@@ -117,7 +127,7 @@ const itemSchema = z.object({
 }).refine(({ baseUrl, origin, definition, manifest, mediaScope, networkClass, hasToken, driver }) => {
   try {
     if (mediaScope?.some(c => !manifest.capabilities.media.includes(c))) return false;
-    if (driver && (!networkClass || definition || !isDeepStrictEqual(manifest, PANSOU_MANIFEST))) return false;
+    if (driver && (!networkClass || definition || !compatibleManifest(manifest))) return false;
     if (definition && (!networkClass || !isDeepStrictEqual(sourceManifest(definition), manifest) ||
       (definition.auth !== "none") !== hasToken)) return false;
     return normalizeDiscoveryBaseUrl(baseUrl) === baseUrl && new URL(baseUrl).origin === origin && !isRetiredDiscoveryBaseUrl(baseUrl);
@@ -151,13 +161,33 @@ async function readRegistry(repo: RegistryReader, accountId: string) {
   // The schema strips unknown fields, including any mistakenly embedded secret.
   const registry: StoredConnectorRegistry = {
     ...parsed.data,
-    items: parsed.data.items.map(({ networkClass, ...item }) => ({ ...item, ...(networkClass ? { networkClass } : {}) })),
+    items: parsed.data.items.map(({ networkClass, ...item }) => ({
+      ...item, ...(networkClass ? { networkClass } : {}),
+      ...(item.driver ? { manifest: PANSOU_MANIFEST } : {}),
+    })),
   };
   return { raw, registry };
 }
 
-export async function listConnectorsForUi(repo: RegistryReader, accountId: string): Promise<StoredConnectorItem[]> {
-  return (await readRegistry(repo, accountId)).registry?.items ?? [];
+export type PublicConnectorItem = Omit<StoredConnectorItem, "driver"> & { compatible?: true };
+
+export function connectorDisplayName(item: StoredConnectorItem) {
+  return item.driver || /pansou|haisou/i.test(item.manifest.name) ? PANSOU_MANIFEST.name : item.manifest.name;
+}
+
+export function connectorForUi(source: StoredConnectorItem): PublicConnectorItem {
+  const { driver, ...item } = source;
+  const manifest = { ...source.manifest, name: connectorDisplayName(source) };
+  if (manifest.id && /pansou|haisou/i.test(manifest.id)) delete manifest.id;
+  return { ...item, manifest, ...(driver ? { compatible: true } : {}) };
+}
+
+export function connectorResultForUi(result: ItemResult) {
+  return result.ok ? { ...result, item: connectorForUi(result.item) } : result;
+}
+
+export async function listConnectorsForUi(repo: RegistryReader, accountId: string): Promise<PublicConnectorItem[]> {
+  return (await readRegistry(repo, accountId)).registry?.items.map(connectorForUi) ?? [];
 }
 
 async function readSecret(repo: RegistryReader, accountId: string, item: StoredConnectorItem): Promise<string | undefined> {
@@ -168,7 +198,7 @@ async function readSecret(repo: RegistryReader, accountId: string, item: StoredC
 
 async function sourceCredentials(repo: RegistryReader, accountId: string, item: StoredConnectorItem): Promise<Credentials> {
   if (!item.hasToken) return {};
-  if (item.driver === "pansou") {
+  if (item.driver === COMPAT_SEARCH_DRIVER) {
     const secret = panSouSecretSchema.safeParse(parseJson(await repo.getAccountSetting(accountId, secretKey(item.id))));
     if (!secret.success || secret.data.baseUrl !== item.baseUrl) return {};
     return secret.data.panSouAccount ? { panSouAccount: secret.data.panSouAccount } : { bearerToken: secret.data.bearerToken! };
@@ -178,14 +208,14 @@ async function sourceCredentials(repo: RegistryReader, accountId: string, item: 
 }
 
 export function missingSourceKey({ item, bearerToken, panSouAccount }: SourceBinding) {
-  return item.hasToken && !bearerToken && !(item.driver === "pansou" && panSouAccount);
+  return item.hasToken && !bearerToken && !(item.driver === COMPAT_SEARCH_DRIVER && panSouAccount);
 }
 
 export async function probeSource(baseUrl: string, driver: StoredConnectorItem["driver"], credentials: Credentials, opts?: ProbeOptions):
   Promise<ConnectorManifestProbeResult & { diagnostics?: PanSouDiagnostics }> {
   if (driver) return probePanSou(baseUrl, { ...opts, ...credentials, expectedOrigin: new URL(baseUrl).origin });
   const { bearerToken } = credentials;
-  const result = await probeConnectorManifest(baseUrl, { ...opts, ...(bearerToken ? { bearerToken } : {}) });
+  const result = await probeConnectorManifest(baseUrl, { ...opts, ...(bearerToken ? { bearerToken } : {}) }, true);
   if (result.ok && bearerToken) {
     // Unlike a local credential, a remote manifest can be displayed and replicated.
     const { name, version, id } = result.manifest;
@@ -455,7 +485,8 @@ function mergeMediaHealth(
 
 export interface ServiceInput extends Credentials {
   baseUrl: string;
-  driver?: "pansou";
+  account?: PanSouAccount;
+  driver?: typeof COMPAT_SEARCH_DRIVER | "compat-search" | "connector";
 }
 
 export async function addOrUpdateConnector(
@@ -469,44 +500,63 @@ export async function addOrUpdateConnector(
     return { ok: false, message: "请输入有效的 HTTP(S) 服务地址，不要附带登录信息、查询参数或片段。" };
   }
   if (isRetiredDiscoveryBaseUrl(baseUrl)) return { ok: false, message: "已退役的旧默认地址不能用作资源连接器。" };
-  const { driver } = input;
-  if (driver !== undefined && driver !== "pansou") return { ok: false, message: "不支持这种服务。" };
+  if (input.driver !== undefined && input.driver !== COMPAT_SEARCH_DRIVER && input.driver !== "compat-search" && input.driver !== "connector") {
+    return { ok: false, message: "不支持这种服务。" };
+  }
   if (input.bearerToken !== undefined && typeof input.bearerToken !== "string") {
-    return { ok: false, message: "Bearer Token 无效。" };
+    return { ok: false, message: "访问密钥无效。" };
   }
   const suppliedToken = input.bearerToken?.trim();
   if (suppliedToken && !tokenSchema.safeParse(suppliedToken).success) {
-    return { ok: false, message: "Bearer Token 最多 2048 个字符，且仅允许不含空白的可打印 ASCII 字符。" };
+    return { ok: false, message: "访问密钥最多 2048 个字符，且仅允许不含空白的可打印 ASCII 字符。" };
   }
-  const login = panSouAccountSchema.optional().safeParse(input.panSouAccount);
-  if (!login.success || (login.data && (!driver || suppliedToken !== undefined))) {
-    return { ok: false, message: "请核对 PanSou 账号和密码，或单独使用访问密钥。" };
+  const explicitCompat = input.driver === COMPAT_SEARCH_DRIVER || input.driver === "compat-search";
+  const explicitConnector = input.driver === "connector";
+  const login = panSouAccountSchema.optional().safeParse(input.account === undefined ? input.panSouAccount : input.account);
+  if (!login.success || (input.panSouAccount !== undefined && (input.account !== undefined || !explicitCompat)) ||
+      (explicitConnector && login.data) || (login.data && suppliedToken !== undefined)) {
+    return { ok: false, message: "请核对账号和密码，或单独使用访问密钥。" };
   }
   const { registry } = await readRegistry(repo, accountId);
-  const sameSource = (item: StoredConnectorItem) => !item.definition && item.driver === driver && item.baseUrl === baseUrl;
-  const existing = registry?.items.find(sameSource);
-  if (opts.test && (!registry || (opts.replace
-    ? existing?.id !== opts.replace.id || existing.rev !== opts.replace.rev : existing))) return conflict;
-  const mediaScope = installationScope(opts, existing);
-  if (mediaScope === null) return invalidScope;
-  const limit = { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个资源连接器。` } as const;
-  if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS) return limit;
-
   const keepKey = suppliedToken === undefined && !login.data;
-  const credentials: Credentials = keepKey && existing ? await sourceCredentials(repo, accountId, existing)
-    : login.data ? { panSouAccount: login.data } : suppliedToken ? { bearerToken: suppliedToken } : {};
-  const hasToken = !!(credentials.bearerToken || credentials.panSouAccount);
-  if (keepKey && existing?.hasToken) {
-    if (!hasToken) return { ok: false, message: missingSecretMessage };
-    if ((await readRegistry(repo, accountId)).registry?.rev !== registry?.rev) return conflict;
+  const limit = { ok: false, message: `每个账号最多添加 ${MAX_CONNECTORS} 个资源连接器。` } as const;
+  const replacing = opts.replace && registry?.items.find(item => item.id === opts.replace?.id);
+  // Choose the protocol before loading its saved credentials. In particular,
+  // never lend an existing account/password or v1 secret to the other driver.
+  async function prepare(driver: StoredConnectorItem["driver"], fallbackAt?: DiscoveryNetworkClass) {
+    const sameSource = (item: StoredConnectorItem) => !item.definition && item.driver === driver && item.baseUrl === baseUrl;
+    const existing = registry?.items.find(sameSource);
+    if (opts.test && (!registry || (opts.replace
+      ? existing?.id !== opts.replace.id || existing.rev !== opts.replace.rev : existing))) return conflict;
+    const mediaScope = installationScope(opts, existing);
+    if (mediaScope === null) return invalidScope;
+    if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS &&
+        (driver || !registry?.items.some(item => item.driver && item.baseUrl === baseUrl))) return limit;
+    if (fallbackAt && existing?.networkClass && existing.networkClass !== fallbackAt) return conflict;
+
+    const credentials: Credentials = keepKey && existing ? await sourceCredentials(repo, accountId, existing)
+      : login.data ? { panSouAccount: login.data } : suppliedToken ? { bearerToken: suppliedToken } : {};
+    const hasToken = !!(credentials.bearerToken || credentials.panSouAccount);
+    if (keepKey && existing?.hasToken) {
+      if (!hasToken) return { ok: false, message: missingSecretMessage } as const;
+      if ((await readRegistry(repo, accountId)).registry?.rev !== registry?.rev) return conflict;
+    }
+    if (!fallbackAt && !claimProbe(accountId)) return rateLimited;
+    const expectedNetworkClass = fallbackAt ?? (driver || opts.test ? existing?.networkClass : undefined);
+    const probed = await probeSource(baseUrl, driver, credentials, {
+      ...opts, ...(expectedNetworkClass ? { expectedNetworkClass } : {}),
+    });
+    if (!probed.ok) {
+      return { ok: false, message: probed.message, ...(!driver && !existing && probed.unrecognizedAt
+        ? { retryAt: probed.unrecognizedAt } : {}) } as const;
+    }
+    return { ok: true, driver, existing, sameSource, mediaScope, credentials, hasToken, probed } as const;
   }
-  if (!claimProbe(accountId)) return rateLimited;
-  // A human can authorize a v1 network change by explicitly reprobing the service.
-  // Automation and stored PanSou logins must keep their original network class.
-  const probed = await probeSource(baseUrl, driver, credentials, {
-    ...opts, ...((driver || opts.test) && existing?.networkClass ? { expectedNetworkClass: existing.networkClass } : {}),
-  });
-  if (!probed.ok) return { ok: false, message: probed.message };
+  let result = await prepare(explicitCompat || login.data || (!explicitConnector && replacing?.driver) ? COMPAT_SEARCH_DRIVER : undefined);
+  if (!explicitConnector && "retryAt" in result && result.retryAt) result = await prepare(COMPAT_SEARCH_DRIVER, result.retryAt);
+  if (!result.ok) return result;
+  const { driver, existing, sameSource, mediaScope, credentials, hasToken, probed } = result;
+  if (!existing && (registry?.items.length ?? 0) >= MAX_CONNECTORS) return limit;
   if (mediaScope?.some(c => !probed.manifest.capabilities.media.includes(c))) return invalidScope;
   const now = new Date().toISOString();
   const id = existing?.id ?? randomUUID();
@@ -745,7 +795,7 @@ export async function recheckConnector(
 }
 
 export async function reprobeConnector(repo: RegistryWriter, accountId: string, connectorId: string, probeOpts?: ProbeOptions): Promise<ItemResult> {
-  const item = (await listConnectorsForUi(repo, accountId)).find((entry) => entry.id === connectorId);
+  const item = (await readRegistry(repo, accountId)).registry?.items.find(entry => entry.id === connectorId);
   if (!item) return notFound;
   if (item.definition) return { ok: false, message: "请导入新版来源定义进行更新。" };
   const credentials = await sourceCredentials(repo, accountId, item);

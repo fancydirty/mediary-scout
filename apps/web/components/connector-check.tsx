@@ -15,8 +15,8 @@ export const channelNames: Record<ConnectorChannel, string> = {
 };
 const fields = { tmdbId: "TMDB 编号", imdbId: "IMDb 编号", year: "年份", season: "季号", episode: "集号" };
 const reasons: Record<string, string> = {
-  auth: "请检查访问密钥", auth_failed: "请检查访问密钥", missing_credential: "请重新填写密钥",
-  CONNECTOR_AUTH: "请检查访问密钥", CONNECTOR_BAD_HITS: "没有符合请求格式的结果",
+  auth: "请检查登录信息", auth_failed: "请检查登录信息", missing_credential: "请重新填写登录信息",
+  CONNECTOR_AUTH: "请检查登录信息", CONNECTOR_BAD_HITS: "没有符合请求格式的结果",
   CONNECTOR_UNREACHABLE: "暂时无法连接", CONNECTOR_INVALID_JSON: "返回格式有误",
   PROWLARR_AUTH_FAILED: "请检查 API Key", PROWLARR_BAD_RESPONSE: "返回格式有误",
   PROWLARR_UNREACHABLE: "请检查服务连接和已启用的种子索引器", no_magnet: "已返回条目，但没有可用磁力",
@@ -40,7 +40,7 @@ export function observationText(result: DiscoveryObservation, file = false) {
 export function DiscoveryResults({ check }: { check: DiscoveryCheck }) {
   const d = check.diagnostics;
   const rows = [
-    ["PanSou", d && [d.authEnabled ? "需要登录" : "无需登录", d.channelCount != null && `${d.channelCount} 个频道`,
+    ["搜索服务", d && [d.authEnabled ? "需要认证" : "无需认证", d.channelCount != null && `${d.channelCount} 个频道`,
       d.pluginCount != null && `${d.pluginCount} 个插件`, d.tgReachable === false && "频道网络不可达"].filter(Boolean).join(" · ")],
     ["服务声明", !d && (check.manifest?.status === "changed" ? "已变化，请更新声明后再试" : check.manifest?.status === "failed"
       ? reasons[check.manifest.reason ?? ""] ?? "未能读取，请检查地址与服务" : check.manifest && "已读取")],

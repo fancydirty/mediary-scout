@@ -97,7 +97,7 @@ async function simulate(steps: Step[], coverage: Set<string>) {
       if (action === "delete") {
         create();
         // The S1 intent and deletion triggers, including the real detachment.
-        sql.prepare("INSERT INTO login_sessions VALUES(?,?,'client','portal',?,?,NULL)").run(ref, account, t, t + MINUTE);
+        sql.prepare("INSERT INTO login_sessions(digest,account_id,client_tag,surface,verified_at,expires_at,revoked_at) VALUES(?,?,'client','portal',?,?,NULL)").run(ref, account, t, t + MINUTE);
         sql.prepare(`INSERT INTO otp_challenges VALUES(?,'same','digest','client','delete_account',?,?,1,?)`)
           .run(ref, t, t + 10 * MINUTE, t);
         sql.prepare(`INSERT INTO deletion_intents SELECT ?,id,?,?,revision,NULL,?,? FROM sync_accounts`)

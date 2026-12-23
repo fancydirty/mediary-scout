@@ -9,7 +9,7 @@ import { HttpError, MINUTE, unauthorized } from "./store.js";
 import { CHECKOUT_MS, checkoutSession, checkoutTarget } from "./waffo.js";
 
 export const plans = { month: { days: 30, priceCents: 1000 }, year: { days: 365, priceCents: 6800 } } as const;
-export const agreement = { termsRev: "2026-12-22", privacyRev: "2026-12-22" };
+export const agreement = { termsRev: "2026-12-24", privacyRev: "2026-12-24" };
 const pageSize = 50;
 const notFound = () => new HttpError(404, "not_found");
 const open = "state IN ('creating','pending','unknown')";

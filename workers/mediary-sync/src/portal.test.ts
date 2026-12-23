@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { wordmark } from "./portal-art.js";
+import { agreement } from "./orders.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { address, billingFixture, device, origin, type BillingFixture, type Sent } from "./billing-fixture.js";
 import worker from "./index.js";
@@ -34,6 +37,8 @@ it.each(["/checkout", "/checkout?plan=month", "/checkout?plan=year", "/checkout?
   expect(html.includes("X-Mediary-CSRF")).toBe(true);
   expect(html.includes("localStorage")).toBe(false);
   expect(html.includes(address)).toBe(false);
+  expect(html).not.toMatch(/Cloudflare|请使用同步账号的邮箱登录|先验证邮箱|网页与手机端不占设备席位|夸克、UC 仅|Waffo Pancake 收款|↗|height="auto"/);
+  expect(html).not.toContain('id="auth"');
   expect(f.sql.prepare("SELECT count(*) FROM pass_orders").pluck().get()).toBe(0);
   expect(f.deliveries).toHaveLength(0);
 });
@@ -88,4 +93,31 @@ it("can verify an existing-only portal login without provisioning an unknown add
   expect(known.headers.has("Set-Cookie")).toBe(true);
   expect((await known.json()).accountState).toBe("inactive");
   expect(f.sql.prepare("SELECT count(*) FROM sync_accounts").pluck().get()).toBe(1);
+});
+
+it("keeps the hybrid brand vector identical to the application wordmark", () => {
+  const source = readFileSync(new URL("../../../apps/web/components/mediary-brand.tsx", import.meta.url), "utf8").split("</svg>")[0]!;
+  const paths = (s: string) => Array.from(s.matchAll(/\sd="([^"]+)"/g), match => match[1]);
+  expect(paths(wordmark)).toHaveLength(9);
+  expect(paths(wordmark)).toEqual(paths(source));
+  expect(wordmark).toMatch(/width="\d+" height="\d+" viewBox="0 0 492 80"/);
+  expect(wordmark).toContain('<circle cx="71.45"');
+});
+
+it("answers eight checkout questions, states the six-drive policy and versions the exact terms shown", async () => {
+  const html = await (await get("/checkout")).text();
+  const faq = html.match(/<details[^>]*>.*?<\/details>/gs)!;
+  expect(faq).toHaveLength(8);
+  expect(agreement).toEqual({ termsRev: "2026-12-24", privacyRev: "2026-12-24" });
+  expect(html.match(/版本 2026-12-24/g)).toHaveLength(2);
+  const docs = html.match(/<dialog[^>]*>.*?<\/dialog>/gs)!;
+  expect(docs).toHaveLength(2);
+  for (const part of [faq[4]!, ...docs]) expect(part).toContain("六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）组内共用后，手机和电脑无论在家还是出门在外都可直接播放；播放直接走你的网盘，巡影不做公网中转。");
+  for (const doc of docs) {
+    for (const word of ["网页不占设备席位", "180 天", "Waffo Pancake", "不自动续费", "注销不会自动退款", "去关联"]) expect(doc).toContain(word);
+  }
+  for (const label of ["1 台主机（电脑或 NAS）＋ 最多 4 台观影设备", "权益与订单", "第三方收银服务", "第三方云服务",
+    "验证邮箱并继续", "确认验证码", "不用提前注册", "最划算", "折合每月约 ¥5.7", "到期不扣款", "还没装巡影？"]) expect(html).toContain(label);
+  expect(html).toContain('合上电脑，手机接着看<i aria-hidden="true"></i>');
+  expect(html).not.toMatch(/id="agree"[^>]*disabled|agree\.disabled|[?&]t=/);
 });

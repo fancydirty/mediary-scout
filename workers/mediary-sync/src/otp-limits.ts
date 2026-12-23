@@ -19,7 +19,7 @@ export function inboxTag(config: BillingConfig, email: string) {
   return mac(config.rateKey, "inbox", config.mode, local!.split("+")[0]! + "@" + domain);
 }
 
-function network(request: Request) {
+export function network(request: Request) {
   // Trust only the edge header. Aggregate IPv4 /24 and IPv6 /64. Canonicalize
   // compressed forms before taking the prefix. Missing IPs share a bucket.
   const ip = request.headers.get("CF-Connecting-IP") ?? "";

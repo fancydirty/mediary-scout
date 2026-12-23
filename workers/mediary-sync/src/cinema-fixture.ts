@@ -60,7 +60,7 @@ export async function cinemaFixture(sync: Portable = portable) {
       const sessionToken = "ms2_" + sync.installationNonce();
       const config = billingConfig(f.env);
       const tag = await mac(config.sessionKey, "installation", installation.clientProof);
-      f.sql.prepare("INSERT INTO login_sessions VALUES(?,?,?,?,?,?,NULL)")
+      f.sql.prepare("INSERT INTO login_sessions(digest,account_id,client_tag,surface,verified_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,NULL)")
         .run(await sessionDigest(config, sessionToken), accountId(f.sql), tag, surface, f.clock.now, f.clock.now + DAY);
       return client.me({ surface, sessionToken, accountState: "active", passEnd: 0, serverTime: 0,
         rights: { mayBill: false, mayRequestOwnDeletion: false } });
