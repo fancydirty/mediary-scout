@@ -10,13 +10,20 @@ const invalid = () => new Error("Protected Sync storage is unavailable");
 const validId = (id: string) => /^[a-f0-9]{32}$/.test(id);
 export const newKeyId = () => randomBytes(16).toString("hex");
 
+/** Production Ed25519 lease verification pins (public keys only). */
+export const PRODUCTION_LEASE_PUBLIC_KEYS: LeasePublicKeys = Object.freeze({
+  "prod-1": "1hJxV_wk0YKkwTpeege02tVo0VYg8nvRbLp5N0hyGu4",
+});
+
 export function syncBuild(env: NodeJS.ProcessEnv = process.env) {
   const controlled = env.NODE_ENV !== "production" || env.MEDIARY_SYNC_TEST_BUILD === "1";
   const test = controlled && env.MEDIARY_SYNC_URL === "https://sync-test.mediaryscout.app";
   const audience = test ? "sync-test" as const : "sync" as const;
   // Production pins are supplied in a signed release. A runtime setting can
   // neither replace them nor redirect a production installation to a test host.
-  const publicKeys: LeasePublicKeys = test && env.LEASE_PUBLIC_KEYS ? JSON.parse(env.LEASE_PUBLIC_KEYS) : {};
+  const publicKeys: LeasePublicKeys = test
+    ? (env.LEASE_PUBLIC_KEYS ? JSON.parse(env.LEASE_PUBLIC_KEYS) : {})
+    : PRODUCTION_LEASE_PUBLIC_KEYS;
   return { audience, publicKeys };
 }
 

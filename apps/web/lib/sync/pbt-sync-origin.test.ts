@@ -10,7 +10,7 @@ import {
   DriveDownloadLinkCache, buildDriveDownloadCacheKey, type WorkflowRepository, type SyncProjectionCommit, type StorageExecutor,
 } from "@media-track/workflow";
 import { ManagedCinema, MOUNT_KEY } from "./v2";
-import { newKeyId, protectedFiles, syncBuild } from "./v2-protection";
+import { newKeyId, PRODUCTION_LEASE_PUBLIC_KEYS, protectedFiles, syncBuild } from "./v2-protection";
 import { originRecords, previewLibrary } from "./partition";
 import { Projection } from "./projection";
 import { guardedStorage } from "./v2-runtime";
@@ -438,7 +438,7 @@ it("refuses unsafe key storage and ignores endpoint overrides outside the contro
   await expect(keys("get", id)).rejects.toThrow();
   await expect(keys("create", "../x")).rejects.toThrow();
   const override = { MEDIARY_SYNC_URL: "https://sync-test.mediaryscout.app", LEASE_PUBLIC_KEYS: '{"k":"test"}' };
-  expect(syncBuild({ ...override, NODE_ENV: "production" })).toEqual({ audience: "sync", publicKeys: {} });
+  expect(syncBuild({ ...override, NODE_ENV: "production" })).toEqual({ audience: "sync", publicKeys: PRODUCTION_LEASE_PUBLIC_KEYS });
   expect(syncBuild({ ...override, NODE_ENV: "test" })).toEqual({ audience: "sync-test", publicKeys: { k: "test" } });
   expect(syncBuild({ ...override, NODE_ENV: "test", MEDIARY_SYNC_URL: "https://arbitrary.example" }).audience).toBe("sync");
 });
