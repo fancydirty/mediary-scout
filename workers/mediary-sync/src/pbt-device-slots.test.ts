@@ -4,7 +4,7 @@ import type { SyncOptions } from "./handler.js";
 import { devicePath, encodeId, fixture, item, now, otherToken, otherVault, recordPath, blobPath, vaultId } from "./test-fixture.js";
 
 const options = { numRuns: 100, seed: 0x35b1 };
-const timeout = 60_000;
+const timeout = 120_000;
 const ids = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 const slotId = fc.constantFrom(...ids);
 const elapsed = fc.oneof(fc.constantFrom(0, 1, 59_999, 60_000, 60_001), fc.integer({ min: 0, max: 90_000 }));

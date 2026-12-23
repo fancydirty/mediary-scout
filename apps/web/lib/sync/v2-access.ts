@@ -79,12 +79,14 @@ export function decide(input: AccessState, lease: VerifiedDeviceLease | null, ev
   const now = check.anchor?.floor ?? 0;
   // A pass ending at this exact bound is known expired. Reaching an earlier
   // session/24h bound is only a request to reconnect.
-  const expired = check.status === "lock" && lease && now >= lease.passEnd;
+  const passEnded = check.status === "lock" && lease !== null && now >= lease.passEnd;
   const rollback = !input.online && reading.wall !== undefined && evidence?.wall !== undefined && reading.wall < evidence.wall;
-  const status = input.status === "active" && expired ? "expired" : input.status;
+  const status = input.status === "active" && passEnded ? "expired" : input.status;
   const decision = evaluateSyncAccess({ ...input, status, now,
-    lease: rollback ? "recheck" : check.status, ...(lease ? { until: lease.exp } : {}) });
-  return { decision, now, anchor: check.anchor };
+    lease: rollback && check.status === "allow" ? "recheck" : check.status, ...(lease ? { until: lease.exp } : {}) });
+  const hostExpired = decision.access.view === "solo" && decision.access.scope === "current-host" &&
+    (status === "expired" || passEnded);
+  return { decision, now, anchor: check.anchor, hostExpired };
 }
 
 export function permits(decision: Decision, operation: "media" | "emby" | "job" | "write" | "dispatch" = "media") {

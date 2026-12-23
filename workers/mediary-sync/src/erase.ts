@@ -5,6 +5,20 @@ import { STALE_LOCK_MS, type BlobBucket } from "./store.js";
 export interface EraseTarget { id: string; vault_id: string; incarnation: string }
 interface Claim extends EraseTarget { owner: string }
 
+/** Retry only jobs already admitted and frozen, without starting new retention work. */
+export async function sweepPendingErases(db: D1Database, bucket: BlobBucket, clock: () => number) {
+  const pending = await db.prepare(`SELECT id,vault_id,incarnation FROM erase_jobs j
+    WHERE state IN ('queued','sweeping') AND NOT EXISTS (
+      SELECT 1 FROM vault_locks l WHERE l.vault_id=j.vault_id AND l.acquired_at>?)
+    ORDER BY requested_at,id LIMIT 20`).bind(clock() - STALE_LOCK_MS).all<EraseTarget>();
+  if (!pending.success) throw new Error("Cannot read pending jobs");
+  let failed = false;
+  for (const job of pending.results) {
+    try { await runErase(db, bucket, job, clock); } catch { failed = true; }
+  }
+  if (failed) throw new Error("Erase maintenance incomplete");
+}
+
 // Freeze happens in erase_freeze, before any external work. A live writer must
 // drain its upload and release its lock. A dead writer fences us for 15 minutes.
 export async function claimErase(db: D1Database, job: EraseTarget, now: number): Promise<Claim | null> {

@@ -237,6 +237,9 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(await service.canCurrentDeviceRunScheduledPatrol()).toMatchObject({ allowed: false });
     home.faults.offline = false;
     expect(await home.s.action({ op: "sync" })).toMatchObject({ mayRunCinemaJobs: true });
+    test.f.refund();
+    await home.s.action({ op: "check" });
+    expect(await service.canCurrentDeviceRunScheduledPatrol()).toEqual({ allowed: true });
   });
 
   it("keeps the updater busy during the manual lease gate and rechecks the hold after it", async () => {

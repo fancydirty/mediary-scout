@@ -51,8 +51,10 @@ interface Options {
 }
 
 const expired = (err: unknown) => err instanceof SyncPaymentRequiredError || err instanceof SyncHttpError && err.status === 402;
-const revoked = (err: unknown) => err instanceof SyncDeviceEvictedError || err instanceof SyncVaultResetError ||
-  err instanceof SyncHttpError && ["device_evicted", "cinema_wiping", "vault_reset"].includes(err.code ?? "");
+const vaultErased = (err: unknown) => err instanceof SyncVaultResetError ||
+  err instanceof SyncHttpError && (err.code === "cinema_wiping" || err.code === "vault_reset");
+const revoked = (err: unknown) => vaultErased(err) || err instanceof SyncDeviceEvictedError ||
+  err instanceof SyncHttpError && err.code === "device_evicted";
 class Offline extends Error {}
 const transient = (err: unknown) => err instanceof Offline ||
   err instanceof SyncHttpError && (err.status === 408 || err.status === 429 || err.status >= 500) ||
@@ -328,11 +330,14 @@ export class ManagedCinema {
     return decision;
   }
 
-  async decision(): Promise<Decision> {
+  private async currentAccess() {
     await this.start();
-    const result = this.inspect().decision;
-    if (result.access.view === "locked" && this.db && this.disk.phase === "mounted") return this.publish();
+    const result = this.inspect();
+    if (result.decision.access.view === "locked" && this.db && this.disk.phase === "mounted") this.publish();
     return result;
+  }
+  async decision(): Promise<Decision> {
+    return (await this.currentAccess()).decision;
   }
   async playbackPermit(online: boolean) {
     await this.start();
@@ -357,6 +362,7 @@ export class ManagedCinema {
     const decision = await this.decision();
     if (!permits(decision)) throw unavailable();
     if (!this.attached || (decision.access.view === "solo" && decision.access.scope === "local")) return this.options.local;
+    if (decision.access.view === "solo" && this.disk.phase === "mounted") return this.open();
     if (!this.db) throw unavailable();
     return this.db.repo;
   }
@@ -367,11 +373,11 @@ export class ManagedCinema {
   }
 
   async summary(): Promise<ManagedSummary> {
-    const decision = await this.decision();
+    const { decision, now: trustedNow, hostExpired } = await this.currentAccess();
     const { access } = decision;
     const auth = this.auth, m = auth?.member;
-    const now = this.inspect().now || this.options.clock().wall || Date.now();
-    const expired = access.view === "solo" && access.scope === "current-host" || access.view === "locked" && access.cause === "expired";
+    const now = trustedNow || this.options.clock().wall || Date.now();
+    const expired = hostExpired || access.view === "locked" && access.cause === "expired";
     const passEnd = (expired ? auth?.expiredAt : undefined) ?? this.lease?.passEnd ?? auth?.account?.passEnd ?? null;
     const machine = hostname();
     const surface = this.options.surface;
@@ -380,7 +386,7 @@ export class ManagedCinema {
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
-      online: this.online, epoch: m?.hostEpoch ?? null, passEnd,
+      online: this.online, epoch: m?.hostEpoch ?? null, passEnd, hostExpired,
       purgeAt: expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null,
       serverNow: now, observedAt: auth?.observedAt ?? null, lastSuccessAt: auth?.lastSuccessAt ?? null,
       mayBill: decision.mayBill && !!auth?.account?.rights.mayBill, mayRequestOwnDeletion: holder,
@@ -534,11 +540,18 @@ export class ManagedCinema {
 
   private async failure(err: unknown) {
     if (!this.auth?.member || this.disk.phase === "purge_pending" || retryable(err)) return;
-    if (revoked(err)) return this.purge(true);
     this.ticket = null;
     this.online = false;
-    if (expired(err)) this.auth.status = "expired";
-    else if (!transient(err) && this.auth.status !== "expired") this.auth.status = err instanceof SyncHttpError && err.code === "needs_host" ? "needs-host" : "recheck";
+    if (revoked(err)) {
+      if (vaultErased(err) && this.role === "host" && this.disk.phase === "mounted") await this.keepHostWork(true);
+      return this.purge(true);
+    }
+    // Only a fresh assignment can undo a confirmed loss of the host role.
+    if (err instanceof SyncHttpError && err.code === "needs_host") this.auth.status = "needs-host";
+    else if (this.auth.status !== "needs-host") {
+      if (expired(err)) this.auth.status = "expired";
+      else if (!transient(err) && this.auth.status !== "expired") this.auth.status = "recheck";
+    }
     await this.save();
   }
 
@@ -717,9 +730,10 @@ export class ManagedCinema {
    * credential nor a cinema session is an admissible standalone login. */
   private async keepHostWork(skipRemoteCheck = false) {
     const m = this.auth?.member;
-    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || !this.db || !this.directory) return;
+    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || !this.directory || this.auth?.status === "needs-host") return;
+    const repo = await this.currentRepository();
     if (!skipRemoteCheck) await this.verifyHostAssignment(await this.client(), this.owner());
-    const work = await this.db.repo.readSyncProjection!(this.profile);
+    const work = await repo.readSyncProjection!(this.profile);
     const drives = work.connected_storages.map(row => ({ ...row, payload: "{}", status: "frozen",
       frozen_reason: "请在本机重新登录网盘。", frozen_at: new Date().toISOString() }));
     await importLocal({ repo: this.options.local, accountId: this.profile, device: m.slot, start: false,
@@ -758,6 +772,11 @@ export class ManagedCinema {
 
   private async leave() {
     const member = this.auth?.member;
+    // A disconnected host uses the same partition, but only confirmed expiry
+    // lets the last host keep that work after voluntarily releasing its seat.
+    if (member?.role === "host" && this.disk.phase === "mounted" && this.inspect().hostExpired) {
+      await this.keepHostWork(true);
+    }
     const identity = member && { accountId: member.accountId, incarnation: member.incarnation,
       slot: member.slot, hostEpoch: member.hostEpoch };
     const account = this.auth?.account;
@@ -973,8 +992,8 @@ export class ManagedCinema {
       case "check": case "sync": await this.sync(a.op === "check"); break;
       case "drive": {
         if (!auth.member || !this.attached || !this.db) throw unavailable();
-        const { access } = await this.decision();
-        if (access.view !== "cinema" && !(access.view === "solo" && access.scope === "current-host")) throw unavailable();
+        const { decision, hostExpired } = await this.currentAccess();
+        if (decision.access.view !== "cinema" && !hostExpired) throw unavailable();
         await changeMode(this.db.repo, this.profile, auth.member.slot, a.storageId, a.mode);
         this.invalidate();
         if (a.mode === "synced") await this.sync(false);
@@ -1152,8 +1171,8 @@ export class ManagedCinema {
       })) return false;
       const { decision, now } = this.inspect();
       if (decision.access.view === "solo" && decision.access.scope === "current-host") {
-        // Natural expiry preserves local patrol. A previously queued cinema
-        // order is never silently converted into an independent local run.
+        // A previously queued cinema order must not become a local run
+        // when its host loses the connection or its pass expires.
         if (runId && this.db) {
           const config = objectValue(await this.db.repo.getAccountSetting(this.profile, CONFIG_KEY));
           if (Object.values(objectValue(config.heldTickets)).some(item => objectValue(item).workflowRunId === runId)) return false;
@@ -1192,13 +1211,12 @@ export class ManagedCinema {
   }
 
   async registerLogin(row: UpsertConnectedStorageInput) {
-    await this.start();
-    const decision = await this.decision();
+    const { decision, hostExpired } = await this.currentAccess();
     if (!this.attached) {
       if (!permits(decision)) throw unavailable();
       return this.options.local.upsertConnectedStorage(row);
     }
-    if (!this.db || (decision.access.view !== "cinema" && !(decision.access.view === "solo" && decision.access.scope === "current-host"))) {
+    if (!this.db || (decision.access.view !== "cinema" && !hostExpired)) {
       throw unavailable();
     }
     const db = this.db.repo;

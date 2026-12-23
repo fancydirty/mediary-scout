@@ -17,25 +17,39 @@ afterEach(() => { vi.useRealTimers(); });
 it("viewer deadline survives wall clock rollback, sleep and unresponsive renderer", () => {
   vi.useFakeTimers();
   fc.assert(fc.property(fc.integer({ min: 1, max: 86_400_000 }), fc.boolean(), fc.integer({ min: 0, max: 200000 }), (ms, sleep, rollback) => {
-    let now = 0;
+    let now = 0, boot = 10_000;
     const stop = vi.fn();
-    const cutoff = new PlaybackCutoff(() => now, stop);
+    const cutoff = new PlaybackCutoff(() => now, stop, () => boot);
     const grant: PlaybackPermit = { view: "cinema", role: "viewer", deadline: ms, partition: "one", version: 1 };
     cutoff.update(grant);
     expect(cutoff.allowed()).toBe(true);
     vi.setSystemTime(Date.now() - rollback);
     now = ms - 1;
+    boot += ms - 1;
     vi.advanceTimersByTime(ms - 1);
+    expect(cutoff.allowed()).toBe(true);
     expect(stop).not.toHaveBeenCalled();
-    now = ms;
-    if (sleep) cutoff.wake();
-    else vi.advanceTimersByTime(1);
+    boot++;
+    if (sleep) cutoff.wake(); // Only the boot clock advances during suspend.
+    else { now++; vi.advanceTimersByTime(1); }
     expect(stop).toHaveBeenCalledTimes(1);
     expect(cutoff.allowed()).toBe(false);
     cutoff.update(grant);
     expect(cutoff.allowed()).toBe(false);
     cutoff.dispose();
-  }), { seed: 520411, numRuns: 100 });
+  }), { seed: 520411, numRuns: 100, examples: [[1, false, 0], [2, true, 0], [2, false, 0]] });
+});
+
+it("uses the boot deadline even before the wake notification arrives", () => {
+  vi.useFakeTimers();
+  let boot = 1000;
+  const stop = vi.fn();
+  const cutoff = new PlaybackCutoff(() => 0, stop, () => boot);
+  cutoff.update({ view: "cinema", role: "viewer", deadline: 5000, partition: "one", version: 1 });
+  boot += 5000;
+  expect(cutoff.allowed()).toBe(false);
+  expect(stop).toHaveBeenCalledOnce();
+  cutoff.dispose();
 });
 
 it("known refund, eviction, account change and invalid elapsed time invalidate even a pending next track", () => {
@@ -43,7 +57,7 @@ it("known refund, eviction, account change and invalid elapsed time invalidate e
   fc.assert(fc.property(fc.constantFrom("expired", "removed", "wiping", "recheck", "switch", "clock"), reason => {
     let now = 100;
     const stop = vi.fn();
-    const cutoff = new PlaybackCutoff(() => now, stop);
+    const cutoff = new PlaybackCutoff(() => now, stop, () => 100);
     const frame: PlaybackPermit = { view: "cinema", role: "standby", deadline: 86400100, partition: "one", version: 1 };
     cutoff.update(frame);
     const token = cutoff.signal;
@@ -61,7 +75,7 @@ it("known refund, eviction, account change and invalid elapsed time invalidate e
 it("does not kill the current host on natural expiry, but stops immediately on loss of the host assignment", () => {
   vi.useFakeTimers();
   const stop = vi.fn();
-  const cutoff = new PlaybackCutoff(() => 0, stop);
+  const cutoff = new PlaybackCutoff(() => 0, stop, () => 0);
   cutoff.update({ view: "cinema", role: "host", partition: "host", version: 1 });
   vi.advanceTimersByTime(2 * 86_400_000);
   cutoff.update({ view: "solo", partition: "host", version: 2 });
@@ -116,7 +130,7 @@ it("kills a live process before a delayed next-track callback can load or prefet
   let child: ChildProcess | undefined;
   let now = 1;
   let stopped: Promise<void> | undefined;
-  const cutoff = new PlaybackCutoff(() => now, () => { stopped = manager.stop({ cutoff: true }); });
+  const cutoff = new PlaybackCutoff(() => now, () => { stopped = manager.stop({ cutoff: true }); }, () => now);
   cutoff.update({ view: "cinema", role: "viewer", deadline: 30_000, partition: "cinema", version: 1 });
   const allow = cutoff.signal;
   const cleaned = vi.fn();

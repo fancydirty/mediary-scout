@@ -143,12 +143,34 @@ describe("common access decisions", () => {
       access: { view: "solo", scope: "current-host" }, mayDispatch: false, mayRunCinemaJobs: false });
     expect(decide({ role: "host", status: "expired", currentEpoch: 5 }).access.view).toBe("locked");
     expect(decide({ role: "host", status: "recheck", online: false })).toMatchObject({
-      access: { view: "solo", scope: "local" }, mayWriteLocalDrive: true, mayRunCinemaJobs: false });
+      access: { view: "solo", scope: "current-host" }, mayWriteLocalDrive: true, mayRunCinemaJobs: false });
     expect(decide({ surface: "mobile", role: "host" }).access.view).toBe("locked");
     expect(decide({ surface: "nas", role: "viewer" }).access.view).toBe("locked");
     expect(decide({ surface: "mobile", exited: true }).access.view).toBe("account");
     expect(decide({ exited: true }).access).toEqual({ view: "solo", scope: "local", cloud: false });
     expect(decide({ role: "host", purgePending: true }).mayWriteLocalDrive).toBe(false);
+  });
+  it("keeps the current host partition through transport and clock loss, but not an explicit denial", () => {
+    fc.assert(fc.property(fc.constantFrom("nas" as const, "desktop" as const),
+      fc.integer({ min: anchor.last - anchor.start, max: 3 * day }), fc.boolean(), (surface, elapsed, online) => {
+        const reading = { ...sample, elapsed: anchor.start + elapsed };
+        const check = checkDeviceLease(valid, anchor, reading);
+        const host = { surface, role: "host", online, lease: check.status, now: check.anchor!.floor, until: valid.exp } as const;
+        const solo = { access: { view: "solo", scope: "current-host", cloud: false },
+          mayWriteLocalDrive: true, mayDispatch: false, mayRunCinemaJobs: false };
+        if (!online || elapsed >= day) expect(decide(host)).toMatchObject(solo);
+        else expect(decide(host).access.view).toBe("cinema");
+        expect(decide({ ...host, status: "recheck" })).toMatchObject(solo);
+        expect(decide({ ...host, lease: "recheck" })).toMatchObject(solo);
+        for (const flag of ["denied", "revoked"] as const) {
+          const denied = checkDeviceLease(valid, anchor, { ...reading, [flag]: true });
+          expect(decide({ ...host, lease: denied.status, now: denied.anchor?.floor ?? 0 })).toMatchObject({
+            access: { view: "locked" }, mayWriteLocalDrive: false, mayDispatch: false, mayRunCinemaJobs: false });
+        }
+        for (const status of ["deleted", "wiping", "removed", "needs-host"] as const) {
+          expect(decide({ ...host, status }).access).toEqual({ view: "locked", cause: status });
+        }
+      }), { seed: 520523, numRuns: 64, examples: [["nas", day, true], ["desktop", day - 1, false]] });
   });
   it("runs jobs only under a current host ticket and never upgrades standby", () => {
     expect(decide({ role: "host" }).mayRunCinemaJobs).toBe(true);

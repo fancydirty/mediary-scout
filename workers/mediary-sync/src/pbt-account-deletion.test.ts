@@ -37,8 +37,7 @@ it("keeps 5-minute consent single-use, isolates receipts, and never joins a repl
         const status = await (await f.status(intent.receipt)).json();
         expect(status).toEqual({ state: "done", doneAt: f.clock.now, acceptedAt: f.clock.now, message: "账号已注销" });
         const doneAt = f.clock.now;
-        const waitForCooldown = Math.max(0, MINUTE - elapsed);
-        if (waitForCooldown) f.advance(waitForCooldown);
+        expect(f.sql.prepare("SELECT bucket FROM otp_window WHERE bucket LIKE 'mail:%' OR bucket LIKE 'inbox:%'").all()).toEqual([]);
         const fresh = await owner.login(address);
         expect(accountId(f.sql)).not.toBe(id);
         expect(settle(f.sql, "late", f.clock.now + 1)).toBe(1);

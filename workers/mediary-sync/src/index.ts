@@ -3,6 +3,7 @@ import type { Background } from "./account-deletion.js";
 import { billingConfig, type BillingBindings } from "./billing-env.js";
 import { maintain } from "./blobs.js";
 import { createD1Store, hasBillingSchema, type D1Database } from "./d1-store.js";
+import { sweepPendingErases } from "./erase.js";
 import { handleSync, HEADERS } from "./handler.js";
 import { reconcileDue } from "./pass-reconcile.js";
 import { servePortal } from "./portal.js";
@@ -36,6 +37,8 @@ async function scheduledMaintenance(env: Env, now: number, cron?: string) {
   const work: Promise<unknown>[] = [];
   if (cron !== "*/5 * * * *") {
     work.push(maintain(createD1Store(env.DB, schema), env.BLOBS, now, { managed: runManaged, clock }));
+  } else if (runManaged) {
+    work.push(sweepPendingErases(env.DB, env.BLOBS, clock));
   }
   if (runManaged && env.WAFFO_ENVIRONMENT !== undefined) work.push(reconcileDue(env, now, clock));
   if (runManaged) work.push(maintainReviews(env, billingConfig(env), now, clock));
@@ -51,11 +54,13 @@ export default {
     if (path === "/checkout" || path === "/orders" || path === "/delete-account") return servePortal(request, env);
     if (path.startsWith("/v2/")) return handleAccount(request, env, ctx);
     const storageFree = request.method === "OPTIONS" || path === "/v1/hello";
-    const needsProbe = !storageFree && path.startsWith("/v1/") && env.MEDIARY_SYNC_ENV === undefined;
+    const managed = env.MEDIARY_SYNC_ENV !== undefined;
+    const needsProbe = !storageFree && path.startsWith("/v1/") && !managed;
     try {
-      const billing = storageFree || env.MEDIARY_SYNC_ENV !== undefined || (needsProbe && await detectBillingSchema(env.DB));
+      const billing = storageFree || managed || (needsProbe && await detectBillingSchema(env.DB));
       return await handleSync(request, createD1Store(env.DB, billing), env.BLOBS, undefined, {
         requestStartedAt, requireDeviceHeader: env.MEDIARY_SYNC_REQUIRE_DEVICE !== "0",
+        ...(managed && { entitlement: async ({ op }) => op === "create_vault" ? "payment_required" : "ok" }),
       });
     } catch {
       return Response.json({ error: "unavailable" }, {

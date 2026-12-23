@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  accountId, activeCinema, address, attachCinema, billingFixture, device, expectGone, order, parallel,
+  accountId, activeCinema, address, attachCinema, billingFixture, device, expectGone, managed, order, parallel,
   seat, second, settle, type BillingFixture, type Intent,
 } from "./billing-fixture.js";
 import { maintain } from "./blobs.js";
@@ -11,6 +11,51 @@ import { now, otherVault, vaultId } from "./test-fixture.js";
 let f: BillingFixture;
 beforeEach(() => { f = billingFixture(); });
 afterEach(async () => { await f.flush(); f.close(); });
+
+it("removes only the deleted account's mail and plus-address inbox buckets in the same transaction", async () => {
+  const app = await device(f);
+  const session = await app.login();
+  const proof = await app.intent(session);
+  const buckets = f.sql.prepare("SELECT bucket FROM otp_window WHERE bucket LIKE 'mail:%' OR bucket LIKE 'inbox:%' ORDER BY bucket").pluck();
+  const mine = buckets.all();
+  expect(mine).toEqual([expect.stringMatching(/^inbox:/), expect.stringMatching(/^inbox:/),
+    expect.stringMatching(/^mail:/), expect.stringMatching(/^mail:/)]);
+  await (await device(f)).login(second);
+  const others = buckets.all().filter(b => !mine.includes(b));
+  expect(others).toHaveLength(2);
+  f.sql.exec(`CREATE TRIGGER fail_inbox BEFORE DELETE ON otp_window WHEN OLD.bucket LIKE 'inbox:%'
+    BEGIN SELECT RAISE(ABORT,'inbox fault'); END`);
+  expect((await app.remove(session, proof)).status).toBe(503);
+  expect((await app.me(session)).status).toBe(200);
+  expect(buckets.all()).toEqual([...mine, ...others].sort());
+  f.sql.exec("DROP TRIGGER fail_inbox");
+  expect((await app.remove(session, proof)).status).toBe(202);
+  expect(buckets.all()).toEqual(others);
+});
+
+it("retries queued erasure on the five-minute cron once the blob lock expires without running daily retention", async () => {
+  const app = await device(f);
+  const session = await app.login();
+  activeCinema(f.sql, accountId(f.sql), f.clock.now);
+  const proof = await app.intent(session);
+  await f.bucket.put(vaultId + "/orphan", new ArrayBuffer(1));
+  f.sql.prepare("INSERT INTO vault_locks VALUES(?,'upload','blob',?)").run(vaultId, f.clock.now);
+  expect((await app.remove(session, proof)).status).toBe(202);
+  await f.flush();
+  managed(f, otherVault, f.clock.now - 180 * DAY);
+  const tick = async (ms: number) => {
+    f.advance(ms);
+    worker.scheduled({ scheduledTime: f.clock.now, cron: "*/5 * * * *" }, f.env, f.ctx);
+    await f.flush();
+    return (await f.status(proof.receipt)).json();
+  };
+  expect(await tick(STALE_LOCK_MS - 1)).toMatchObject({ state: "queued" });
+  expect(f.bucket.objects.size).toBe(1);
+  expect(await tick(1)).toMatchObject({ state: "done", doneAt: f.clock.now });
+  expectGone(f.sql, vaultId);
+  expect(f.bucket.objects.size).toBe(0);
+  expect(f.sql.prepare("SELECT id,wiping FROM vaults").all()).toEqual([{ id: otherVault, wiping: 0 }]);
+});
 
 it("requires a successful, fresh deletion OTP in the same batch, even when five failures set spent_at", async () => {
   const app = await device(f);

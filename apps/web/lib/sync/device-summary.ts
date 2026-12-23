@@ -15,6 +15,7 @@ export interface DeviceSource {
   serverNow: number;
   lastSuccessAt: number | null;
   passEnd: number | null;
+  hostExpired?: boolean;
   purgeAt?: number | null;
   accountState?: string;
   mayBill: boolean;
@@ -43,7 +44,8 @@ export function deviceLabel(kind: string, index: number) {
 export function deviceSummary(source: DeviceSource) {
   const { access, enabled, role, phase, surface, localLabel, lastSuccessAt, observedAt, serverNow } = source;
   const locked = access.view === "locked";
-  const expired = access.view === "solo" && access.scope === "current-host" || locked && access.cause === "expired";
+  const expired = access.view === "solo" && access.scope === "current-host" && source.hostExpired === true ||
+    locked && access.cause === "expired";
   const fresh = source.online && observedAt != null && serverNow >= observedAt - 60_000 &&
     serverNow - observedAt <= PRESENCE_ONLINE_WINDOW_MS;
   const active = enabled && phase === "mounted" && access.view === "cinema" && access.role === role && access.until > serverNow;

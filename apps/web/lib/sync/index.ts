@@ -167,6 +167,11 @@ export async function canCurrentDeviceRunScheduledPatrol(accountId = DEFAULT_ACC
   const allowed = service?.attached ? await service.gate() : await getCinemaRole(accountId, ctx.repo) === "standalone";
   if (!allowed) return { allowed: false, reason: "not_primary" };
   const deadline = service?.writeDeadline;
+  // Offline access to the working library cannot turn a shared patrol into
+  // an independent sweep while another host may be taking over.
+  if (service?.attached && deadline === undefined && !(await service.summary()).hostExpired) {
+    return { allowed: false, reason: "not_primary" };
+  }
   return deadline ? { allowed: true, leaseDeadlineMs: deadline } : { allowed: true };
 }
 

@@ -1,7 +1,7 @@
 import { batch, conditionalBatch, guard } from "./d1-batch.js";
 import type { D1Database } from "./d1-store.js";
-import { runErase, type EraseTarget } from "./erase.js";
-import { DAY, MINUTE, STALE_LOCK_MS, type BlobBucket } from "./store.js";
+import { sweepPendingErases } from "./erase.js";
+import { DAY, MINUTE, type BlobBucket } from "./store.js";
 
 export const RETENTION_MS = 180 * DAY;
 export const RECEIPT_MS = 7 * DAY;
@@ -64,14 +64,7 @@ export async function maintainManaged(db: D1Database, bucket: BlobBucket, now: n
     if (candidates.length < 50) break;
     after = candidates.at(-1);
   }
-  const pending = await db.prepare(`SELECT id,vault_id,incarnation FROM erase_jobs j
-    WHERE state IN ('queued','sweeping') AND NOT EXISTS (
-      SELECT 1 FROM vault_locks l WHERE l.vault_id=j.vault_id AND l.acquired_at>?)
-    ORDER BY requested_at,id LIMIT 20`).bind(clock() - STALE_LOCK_MS).all<EraseTarget>();
-  if (!pending.success) throw new Error("Cannot read pending jobs");
-  for (const job of pending.results) {
-    try { await runErase(db, bucket, job, clock); } catch { failed = true; }
-  }
+  try { await sweepPendingErases(db, bucket, clock); } catch { failed = true; }
   await pruneControls(db, now);
   if (failed) throw new Error("Managed maintenance incomplete");
 }

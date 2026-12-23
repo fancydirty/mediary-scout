@@ -4,6 +4,11 @@ import { batch, guard, guardMiss } from "./d1-batch.js";
 import type { D1PreparedStatement } from "./d1-store.js";
 import { DAY, HttpError, MINUTE } from "./store.js";
 
+export function inboxTag(config: BillingConfig, email: string) {
+  const [local, domain] = email.split("@");
+  return mac(config.rateKey, "inbox", config.mode, local!.split("+")[0]! + "@" + domain);
+}
+
 function network(request: Request) {
   // Trust only the edge header. Aggregate IPv4 /24 and IPv6 /64. Canonicalize
   // compressed forms before taking the prefix. Missing IPs share a bucket.

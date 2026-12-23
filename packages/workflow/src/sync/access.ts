@@ -46,7 +46,7 @@ function accessFor(i: SyncAccessInput): Access {
   if (i.purgePending) return { view: "locked", cause: "wiping" };
   if (i.exited) return local ? { view: "solo", scope: "local", cloud: false } : { view: "account", cause: "login" };
   if (status === "deleted" || status === "wiping" || status === "removed") return { view: "locked", cause: status };
-  if (status === "seats-full" || status === "confirm-merge" || status === "login" || status === "inactive") {
+  if (role !== "host" && (status === "seats-full" || status === "confirm-merge" || status === "login" || status === "inactive")) {
     return { view: "account", cause: status };
   }
   if (role === "standalone") return local ? { view: "solo", scope: "local", cloud: false }
@@ -56,13 +56,13 @@ function accessFor(i: SyncAccessInput): Access {
       epoch === undefined || !Number.isSafeInteger(epoch) || epoch < 1 || epoch !== i.currentEpoch) {
     return { view: "locked", cause: "recheck" };
   }
-  if (status === "expired") return role === "host" ? { view: "solo", scope: "current-host", cloud: false }
-    : { view: "locked", cause: "expired" };
-  if (status !== "active" || i.lease !== "allow" || until === undefined || !Number.isSafeInteger(until) ||
-      !Number.isSafeInteger(i.now) || i.now < 0 || until <= i.now) {
-    // A network failure alone neither expires a pass nor authorizes use of
-    // a shared copy. An otherwise current host can still open its local data.
-    return role === "host" ? { view: "solo", scope: "local", cloud: false } : { view: "locked", cause: "recheck" };
+  const timed = until !== undefined && Number.isSafeInteger(until) && until > 0 && Number.isSafeInteger(i.now) && i.now >= 0;
+  // A time cutoff retains a trusted clock anchor. Explicit denial/revocation
+  // clears it and must never grant access to the host's working copy.
+  if (i.lease === "lock" && (!timed || i.now < until)) return { view: "locked", cause: "recheck" };
+  if (status !== "active" || i.lease !== "allow" || !timed || until <= i.now || (role === "host" && !i.online)) {
+    return role === "host" ? { view: "solo", scope: "current-host", cloud: false }
+      : { view: "locked", cause: status === "expired" ? "expired" : "recheck" };
   }
   return { view: "cinema", role, until, epoch };
 }

@@ -21,7 +21,7 @@ describe("local cinema device summary", () => {
     const boundary = [-1, 0, 1, week - 1, week, week + 1];
     fc.assert(fc.property(fc.integer({ min: -week, max: 2 * week }), fc.boolean(), fc.boolean(), fc.boolean(),
       (remaining, enabled, expired, online) => {
-        const s = deviceSummary(sample({ role, enabled, online, passEnd: now + remaining,
+        const s = deviceSummary(sample({ role, enabled, online, passEnd: now + remaining, hostExpired: role === "host" && expired,
           access: expired ? role === "host" ? { view: "solo", scope: "current-host", cloud: false }
             : { view: "locked", cause: "expired" } : role === "standalone" ? { view: "solo", scope: "local", cloud: false }
               : { view: "cinema", role, epoch: 2, until: now + 1000 } }));

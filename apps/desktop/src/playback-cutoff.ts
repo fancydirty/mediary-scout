@@ -19,7 +19,8 @@ export class PlaybackCutoff {
   private version = 0;
   private bootDeadline = Infinity;
 
-  constructor(private readonly clock: () => number, private readonly stop: () => void) {}
+  constructor(private readonly clock: () => number, private readonly stop: () => void,
+    private readonly bootClock: () => number = () => uptime() * 1000) {}
 
   get signal() { return this.controller.signal; }
   get viewer() {
@@ -42,7 +43,7 @@ export class PlaybackCutoff {
     if (this.frame && (next.partition !== this.frame.partition || this.viewer !== viewer)) this.invalidate();
     this.last = now;
     this.frame = next;
-    this.bootDeadline = "deadline" in next ? uptime() * 1000 + next.deadline - now : Infinity;
+    this.bootDeadline = "deadline" in next ? this.bootClock() + next.deadline - now : Infinity;
     this.arm();
   }
 
@@ -50,7 +51,7 @@ export class PlaybackCutoff {
     if (!this.frame) return false;
     const now = this.clock();
     if (!Number.isSafeInteger(now) || now < this.last ||
-        ("deadline" in this.frame && (now >= this.frame.deadline || uptime() * 1000 >= this.bootDeadline))) {
+        ("deadline" in this.frame && (now >= this.frame.deadline || this.bootClock() >= this.bootDeadline))) {
       this.invalidate();
       return false;
     }
@@ -61,7 +62,7 @@ export class PlaybackCutoff {
   /** An OS wake can precede the event loop's first overdue timer. */
   wake() {
     if (this.frame && "deadline" in this.frame) {
-      const remaining = this.bootDeadline - uptime() * 1000;
+      const remaining = this.bootDeadline - this.bootClock();
       if (remaining <= 0) return this.invalidate();
       this.frame.deadline = Math.min(this.frame.deadline, this.clock() + remaining);
     }

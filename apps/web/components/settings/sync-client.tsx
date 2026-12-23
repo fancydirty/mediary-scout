@@ -129,7 +129,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       const host = summary.role === "host";
       const next: DeviceSummary = { ...summary, active: false, fresh: false, canIssue: false, expired,
         serverNow: until, roster: [], used: 0, access: host
-          ? { view: "solo", scope: expired ? "current-host" : "local", cloud: false }
+          ? { view: "solo", scope: "current-host", cloud: false }
           : { view: "locked", cause: expired ? "expired" : "recheck" } };
       current.current = next;
       setSummary(next);

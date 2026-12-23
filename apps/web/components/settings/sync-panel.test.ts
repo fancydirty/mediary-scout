@@ -9,12 +9,14 @@ import { CinemaAccountProvider, submitSyncRequest, syncError } from "./sync-clie
 import { DriveChoices, leaveLabel } from "./sync-dialogs";
 import { normalizeCode } from "./sync-otp";
 import { CinemaLock, lockCopy, MobileAccount } from "./cinema-lock";
+import { CinemaWelcome } from "./cinema-welcome";
 import { SyncPanel } from "./sync-panel";
 import { SyncSection } from "./sync-section";
 
 const f = vi.hoisted(() => ({ demo: vi.fn(), owner: vi.fn(), accountView: vi.fn(), repo: vi.fn() }));
 vi.mock("next/server", () => ({ connection: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("../../app/actions", () => ({ beginStandaloneCinemaAction: vi.fn() }));
 vi.mock("../../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../lib/demo-mode", () => ({ isDemoMode: f.demo }));
 vi.mock("../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: f.owner }));
@@ -49,6 +51,11 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("v2 account and device controls", () => {
+  it("offers local, email and scan in that order on first desktop launch", () => {
+    const html = render(solo, createElement(CinemaWelcome, { desktop: true }));
+    expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(3);
+    expect(html).toMatch(/在这台电脑上开始.*登录已有账号.*连接已有影院/);
+  });
   it("has standalone choices and no remote fetch, status dot or untrusted invitation input", () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
@@ -81,7 +88,7 @@ describe("v2 account and device controls", () => {
   });
   it("keeps deletion available even with no host, no pass, or an expired host", () => {
     for (const s of [{ ...solo, mayRequestOwnDeletion: true, phase: "account" },
-      { ...active, access: { view: "solo", scope: "current-host", cloud: false } as const }]) expect(render(s)).toContain("注销账号");
+      { ...active, hostExpired: true, access: { view: "solo", scope: "current-host", cloud: false } as const }]) expect(render(s)).toContain("注销账号");
     expect(render({ ...solo, legacy: true })).toMatch(/旧开发版同步已停止.*邮箱不能恢复旧云端副本/);
     expect(render({ ...active, offline: true, online: false } as AccountView)).not.toContain("显示快捷登录二维码");
   });

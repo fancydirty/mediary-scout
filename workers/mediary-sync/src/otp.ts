@@ -10,7 +10,7 @@ import {
 import { guard } from "./d1-batch.js";
 import type { D1PreparedStatement } from "./d1-store.js";
 import { deliverOtp, normalizeEmail, purposes, type Purpose } from "./email.js";
-import { otpLimits } from "./otp-limits.js";
+import { inboxTag, otpLimits } from "./otp-limits.js";
 import { emailTag, reviewCodeMac } from "./review-tenant.js";
 import { HttpError, MINUTE, unauthorized } from "./store.js";
 
@@ -42,11 +42,6 @@ async function regularCode(config: BillingConfig) {
     if (!reserved) return code;
   }
   throw new HttpError(503, "unavailable");
-}
-
-function inboxTag(config: BillingConfig, email: string) {
-  const [local, domain] = email.split("@");
-  return mac(config.rateKey, "inbox", config.mode, local!.split("+")[0]! + "@" + domain);
 }
 
 function otpMac(config: BillingConfig, id: string, purpose: Purpose, clientTag: string, tag: string, code: string) {

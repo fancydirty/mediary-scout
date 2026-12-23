@@ -16,6 +16,8 @@ import { Projection } from "./projection";
 import { guardedStorage } from "./v2-runtime";
 import { mediaDenial } from "./v2-access";
 import { WRITE_TTL } from "./v2-host";
+import { deviceSummary, deviceWarning } from "./device-summary";
+import { managedFixture } from "./test-worker";
 
 vi.mock("server-only", () => ({}));
 // The Worker owns its D1/R2 test bindings. Keep them outside the Next build
@@ -120,6 +122,193 @@ async function login(service: ManagedCinema, f: CinemaFixture, email = address) 
 const titles = async (repo: WorkflowRepository) => (await repo.readSyncProjection!(profile)).media_titles.length;
 const progress = async (repo: WorkflowRepository) => (await repo.listPlaybackProgress!(profile))[0]!;
 const localData = async (repo: WorkflowRepository) => new Projection(profile, await repo.readSyncProjection!(profile)).collect();
+
+const day = 86_400_000;
+const hostSolo = { view: "solo", scope: "current-host", cloud: false };
+
+it.each(["nas", "desktop"] as const)("keeps the %s working library across offline restart and recheck without copying to an empty profile", async surface => {
+  const test = await managedFixture();
+  cleanups.push(test.close);
+  const home = test.device(surface);
+  await home.start();
+  const work = await home.s.currentRepository();
+  await seed(work, 66, 2, "cloud");
+  const partition = home.s.partitionId;
+  const before = test.f.routes.length;
+  home.faults.offline = true;
+  expect((await home.s.action({ op: "check" })).access).toEqual(hostSolo);
+  test.f.advance(day + 1);
+  const offline = await home.s.action({ op: "sync" });
+  expect(offline).toMatchObject({ access: hostSolo, online: false, mayRunCinemaJobs: false, mayDispatch: false, purgeAt: null });
+  expect(deviceWarning(deviceSummary(offline))).toBeNull();
+  expect(await home.s.currentRepository()).toBe(work);
+  expect(await titles(home.repo)).toBe(2);
+  await home.repo.upsertPlaybackProgress!({ ...await progress(home.repo), positionTicks: 20000 });
+  await home.s.close();
+  const restarted = home.open();
+  expect(await titles(restarted.repository)).toBe(2);
+  expect(restarted.partitionId).toBe(partition);
+  expect((await progress(restarted.repository)).positionTicks).toBe(20000);
+  expect(test.f.routes).toHaveLength(before);
+  home.faults.offline = false;
+  test.transport.mockResolvedValueOnce(Response.json({ error: "bad_request" }, { status: 400 }));
+  await expect(restarted.action({ op: "check" })).rejects.toMatchObject({ status: 400 });
+  const recheck = await restarted.summary();
+  expect(recheck.access).toEqual(hostSolo);
+  expect(deviceWarning(deviceSummary(recheck))).toBeNull();
+  expect(await titles(restarted.repository)).toBe(2);
+  expect(await titles(home.local)).toBe(0);
+  expect(await home.local.listPlaybackProgress!(profile)).toEqual([]);
+  await restarted.action({ op: "leave" });
+  expect(await titles(home.local)).toBe(0);
+  expect(await home.local.listConnectedStorages(profile)).toEqual([]);
+});
+
+it("keeps the mounted host usable when a phone has already deleted the account and refresh returns only 401", async () => {
+  const test = await managedFixture();
+  cleanups.push(test.close);
+  const home = test.device("nas");
+  await home.start();
+  await seed(await home.s.currentRepository(), 66, 1, "cloud");
+  const phone = await test.f.app("mobile");
+  const account = await phone.login();
+  test.f.advance();
+  const challenge = await phone.client.sendOtp("delete_account", account);
+  const proof = await phone.client.verifyOtp("delete_account", challenge, test.code(), account);
+  await phone.client.deleteAccount(account, proof);
+  await test.f.flush();
+  expect(test.f.count("sync_accounts")).toBe(0);
+  expect(test.f.count("vaults")).toBe(0);
+  // The old proof can no longer be matched. A generic 401 is not evidence
+  // of vault erasure or permission to export a paid copy on leave.
+  await expect(home.s.action({ op: "check" })).rejects.toMatchObject({ status: 401 });
+  expect((await home.s.summary()).access).toEqual(hostSolo);
+  expect(await titles(home.repo)).toBe(1);
+  expect(await titles(home.local)).toBe(0);
+  await home.s.close();
+  const reopened = home.open();
+  expect((await progress(reopened.repository)).positionTicks).toBe(12000);
+  expect(await titles(reopened.repository)).toBe(1);
+});
+
+it("does not reopen a known lost host assignment on a later inconclusive check", async () => {
+  const test = await managedFixture();
+  cleanups.push(test.close);
+  const home = test.device();
+  await home.start();
+  await seed(await home.s.currentRepository(), 66, 1, "cloud");
+  for (const error of ["needs_host", "bad_request"]) {
+    test.transport.mockResolvedValueOnce(Response.json({ error }, { status: 409 }));
+    await expect(home.s.action({ op: "check" })).rejects.toMatchObject({ code: error });
+    expect((await home.s.summary()).access).toEqual({ view: "locked", cause: "needs-host" });
+    await expect(home.s.currentRepository()).rejects.toMatchObject({ status: 403 });
+  }
+  await home.s.action({ op: "leave" });
+  expect(await titles(home.local)).toBe(0);
+});
+
+it("keeps the working partition intact if preserving the host library fails before purge", async () => {
+  const test = await managedFixture();
+  cleanups.push(test.close);
+  const home = test.device();
+  await home.start();
+  await seed(await home.s.currentRepository(), 66, 1, "cloud");
+  const directory = home.s.directory!;
+  test.f.refund();
+  await home.s.action({ op: "check" });
+  vi.spyOn(home.local, "commitSyncProjection").mockResolvedValueOnce(null);
+  await expect(home.s.action({ op: "leave" })).rejects.toMatchObject({ code: "local_changed" });
+  expect((await stat(directory)).isDirectory()).toBe(true);
+  expect(await titles(home.repo)).toBe(1);
+  expect(await titles(home.local)).toBe(0);
+  await home.s.action({ op: "leave" });
+  expect(await titles(home.local)).toBe(1);
+});
+
+it("recognizes the signed pass end during recheck and keeps both the original login and newer host work", async () => {
+  const { f, host } = await setup(1);
+  const work = await host.s.currentRepository();
+  await seed(work, 67, 2, "added");
+  await host.s.repository.upsertPlaybackProgress!({ ...await progress(work), positionTicks: 23000,
+    lastPlayedAt: "2026-10-11T10:00:00.000Z" });
+  host.faults.status = 400;
+  await expect(host.s.action({ op: "check" })).rejects.toMatchObject({ status: 400 });
+  host.faults.wall = 60 * day;
+  f.advance(30 * day - 1);
+  expect(deviceWarning(deviceSummary(await host.s.summary()))).toBeNull();
+  expect(await titles(host.s.repository)).toBe(3);
+  expect(await titles(host.local)).toBe(1);
+  f.advance(1);
+  expect(deviceWarning(deviceSummary(await host.s.summary()))).toBe("expired");
+  await host.s.action({ op: "leave" });
+  expect(await titles(host.local)).toBe(3);
+  expect((await progress(host.local)).positionTicks).toBe(23000);
+  expect((await host.local.findConnectedStorageByUid("pan115", "cloud"))?.payload).toEqual({ cookie: "UID=cloud; CID=isolated-s4" });
+  expect((await host.local.findConnectedStorageByUid("pan115", "added"))?.payload).toEqual({});
+}, 15_000);
+
+it("retains host titles, copies and progress only on vault erasure or confirmed pass expiry", async () => {
+  const events = ["retention", "vault_reset", "missing_vault", "device_evicted", "refund", "pass_end", "paid", "offline"] as const;
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...events), fc.constantFrom("desktop" as const, "nas" as const),
+    fc.integer({ min: 1, max: 5 }), async (event, surface, count) => {
+      const test = await managedFixture();
+      try {
+        const { f, transport } = test;
+        const home = test.device(surface);
+        await home.start();
+        await seed(await home.s.currentRepository(), 66, count, "cloud");
+        expect(await titles(home.local)).toBe(0);
+        const directory = home.s.directory!;
+        const removed = ["retention", "vault_reset", "missing_vault", "device_evicted"].includes(event);
+        if (event === "retention") {
+          f.advance((30 + 180) * day);
+          f.sql.prepare(`INSERT INTO erase_jobs(id,vault_id,incarnation,revision,reason,state,requested_at)
+            SELECT 'retention',v.id,v.incarnation,a.revision,'retention','queued',?
+            FROM sync_accounts a JOIN vaults v ON a.vault_id=v.id`).run(f.clock.now);
+          await home.s.action({ op: "check" });
+        } else if (event === "missing_vault") {
+          transport.mockImplementation((url, init) => String(url).endsWith("/v2/status")
+            ? Promise.resolve(Response.json({ exists: false })) : f.transport(url, init));
+          await home.s.playbackPermit(true);
+        } else if (event === "vault_reset" || event === "device_evicted") {
+          transport.mockImplementation((url, init) => String(url).endsWith("/v2/devices/refresh")
+            ? Promise.resolve(Response.json({ error: event }, { status: event === "vault_reset" ? 409 : 403 })) : f.transport(url, init));
+          await home.s.action({ op: "check" });
+        } else if (event !== "paid") {
+          if (event === "refund") f.refund();
+          else {
+            home.faults.offline = true;
+            f.advance(event === "pass_end" ? 30 * day : day + 1);
+          }
+          const status = await home.s.action({ op: "check" });
+          expect(status.access).toEqual(hostSolo);
+          expect(deviceWarning(deviceSummary(status))).toBe(event === "offline" ? null : "expired");
+        }
+        if (removed) {
+          expect((await home.s.summary()).access).toEqual({ view: "locked", cause: "removed" });
+          expect(home.s.partitionId).toBeUndefined();
+        }
+        await home.s.action({ op: "leave" });
+        await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+        const keep = !["paid", "offline", "device_evicted"].includes(event);
+        expect(await titles(home.repo)).toBe(keep ? count : 0);
+        expect(await home.local.listSyncStateRecords!(profile)).toEqual([]);
+        if (keep) {
+          expect((await progress(home.repo)).positionTicks).toBe(12000);
+          expect(await home.repo.getAccountSetting(profile, "quality_preference")).toBe("high");
+          for (let i = 66; i < 66 + count; i++) {
+            expect(await home.repo.listEpisodeCopies!("tmdb_tv_" + i + "_s1")).toMatchObject([{ fileIds: [fileId] }]);
+          }
+          const drives = await home.local.listConnectedStorages(profile);
+          expect(drives).toMatchObject([{ providerUid: "cloud", status: "frozen" }]);
+          expect(drives[0]!.payload).toEqual({});
+        } else {
+          expect(await home.local.listPlaybackProgress!(profile)).toEqual([]);
+          expect(await home.local.listConnectedStorages(profile)).toEqual([]);
+        }
+      } finally { await test.close(); }
+    }), { seed: 520524, numRuns: 16, examples: events.map(event => [event, "nas", 2]) });
+}, 30_000);
 
 it("uses TMDB namespace and ID, never the display title, to count dual origins", () => {
   fc.assert(fc.property(fc.array(fc.record({ id: fc.integer({ min: 1, max: 20 }),

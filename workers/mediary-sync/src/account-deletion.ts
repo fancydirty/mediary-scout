@@ -1,8 +1,9 @@
 import { mac, randomToken, requireSignature, sameHash, type Installation } from "./auth.js";
 import type { BillingConfig } from "./billing-env.js";
-import { badRequest, conflict, sessionCookie, type Control } from "./control.js";
+import { badRequest, conflict, controlEmail, sessionCookie, type Control } from "./control.js";
 import { batch, guard, guardMiss } from "./d1-batch.js";
 import { runErase, type EraseTarget } from "./erase.js";
+import { inboxTag } from "./otp-limits.js";
 import { RECEIPT_MS } from "./retention.js";
 import { HttpError, MINUTE, unauthorized } from "./store.js";
 
@@ -60,6 +61,7 @@ export async function deleteAccount(request: Request, body: Record<string, unkno
   const { hash, receipt, operationId } = await deletionTokens(config, intent);
   if (!sameHash(request.headers.get("Idempotency-Key") ?? "", operationId)) throw badRequest();
   await requireSignature(request, client, "account/delete", intent, operationId, revision);
+  const inbox = await inboxTag(config, await controlEmail(config, session));
   const now = clock();
   const proof = await db.prepare(`SELECT expires_at FROM deletion_intents
     WHERE receipt_hash=? AND account_id=? AND session_digest=?`).bind(hash, session.id, session.digest).first<{ expires_at: number }>();
@@ -77,13 +79,14 @@ export async function deleteAccount(request: Request, body: Record<string, unkno
             AND s.revoked_at IS NULL AND s.expires_at>? AND p.verified_at<=? AND p.expires_at>?)`)
         .bind(now, hash, session.id, revision, hash, session.digest, client.tag, now, now, now),
       guard(db),
+      db.prepare("DELETE FROM otp_window WHERE bucket=?").bind("inbox:" + inbox),
       db.prepare("SELECT id,vault_id,incarnation FROM erase_jobs WHERE receipt_hash=? AND state<>'done'").bind(hash),
     ]);
   } catch (error) {
     if (guardMiss(error)) throw conflict();
     throw error;
   }
-  const job = result[2]!.results[0] as EraseTarget | undefined;
+  const job = result.at(-1)!.results[0] as EraseTarget | undefined;
   if (job) {
     // A failure after acceptance must not obscure the durable receipt. The
     // scheduled runner retries interrupted jobs using a fresh lock owner.

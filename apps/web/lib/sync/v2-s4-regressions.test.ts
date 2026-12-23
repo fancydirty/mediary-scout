@@ -244,11 +244,12 @@ it("H3 & H4: recheck host never writes local DB on drive/registerLogin; retryabl
   expect(internal.auth.status).toBe("active");
   expect(internal.ticket).toBe(ticketBefore);
 
-  // H3: Force recheck status; drive mode change & registerLogin must fail without writing local
+  // H3: Recheck keeps the mounted library without allowing login changes in the frozen profile.
+  const work = await service.currentRepository();
   faults = 1;
   await expect(service.action({ op: "check" })).rejects.toBeDefined();
-  // Host falls back to solo/local on recheck, but attached drive/registerLogin must NOT write local DB
-  expect((await service.summary()).access).toEqual({ view: "solo", scope: "local", cloud: false });
+  expect((await service.summary()).access).toEqual({ view: "solo", scope: "current-host", cloud: false });
+  expect(await service.currentRepository()).toBe(work);
   await expect(service.action({ op: "drive", storageId: "d1", mode: "local_override" })).rejects.toMatchObject({
     code: "recheck",
     status: 403,

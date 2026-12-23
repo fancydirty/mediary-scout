@@ -14,6 +14,34 @@ const put = (i = 1) => f.call("PUT", recordPath(i), { json: item(i) });
 const upload = (i = 1, body: BodyInit = Uint8Array.of(7, 42)) => f.call("PUT", blobPath(i), { body });
 const key = (i = 1) => `${vaultId}/${encodeId(i)}`;
 
+it.each(["test", "prod"] as const)("blocks v1 provisioning in %s but keeps existing v1 vaults writable", async mode => {
+  const env = { DB: f.db, BLOBS: f.bucket };
+  const hosted = { ...env, MEDIARY_SYNC_ENV: mode };
+  const request = (path: string, body?: string, method = "PUT") => new Request(`https://local.test/v1/vaults/${vaultId}${path}`, {
+    method, headers: { Authorization: "Bearer " + token, "X-Mediary-Device": encodeId(1) },
+    ...(body === undefined ? {} : { body }),
+  });
+  const before = f.snapshot();
+  // Even before the legacy device-header rollout, no first write may provision a vault.
+  const legacy = { ...hosted, MEDIARY_SYNC_REQUIRE_DEVICE: "0" };
+  for (const [first, bindings] of [[request(devicePath()), hosted], [request(recordPath(), JSON.stringify(item())), legacy],
+    [request("/records:batch", JSON.stringify({ items: [item()] }), "POST"), legacy], [request(blobPath(), "blob"), legacy]] as const) {
+    const denied = await worker.fetch(first, bindings);
+    expect(denied.status).toBe(402);
+    expect(await denied.json()).toEqual({ error: "payment_required" });
+  }
+  expect(f.snapshot()).toEqual(before);
+  expect(f.bucket.calls).toBe(0);
+
+  expect((await worker.fetch(request(devicePath()), env)).status).toBe(200);
+  expect((await worker.fetch(request(devicePath(2)), hosted)).status).toBe(200);
+  expect((await worker.fetch(request(recordPath(), JSON.stringify(item())), hosted)).status).toBe(200);
+  const read = await worker.fetch(new Request(`https://local.test/v1/vaults/${vaultId}/changes`, {
+    headers: { Authorization: "Bearer " + token },
+  }), hosted);
+  expect(await read.json()).toMatchObject({ exists: true, changes: [{ ek: encodeId(1) }] });
+});
+
 it("serves hello and preflight with no-store and nosniff, without storage side effects", async () => {
   const hello = await f.call("GET", "/v1/hello", { token: null });
   expect(await hello.json()).toEqual({ protocol: 1, serverTime: now, maxRecordBytes: 262144, maxBlobBytes: 20_971_584,
