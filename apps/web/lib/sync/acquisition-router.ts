@@ -317,6 +317,7 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
   }
   const self = runtime.roster.find(d => d.deviceId === runtime.deviceId);
   if (self?.role !== "primary" || self.platformKind === "mobile" || self.evictedAt != null || !self.acquireTargets.length) return publish;
+  const heldMap = await runtime.held();
   for (const row of await records(runtime)) {
     const pending = localTicket(row);
     if (!pending || (pending.state !== "queued" && pending.state !== "claimed")) continue;
@@ -324,6 +325,26 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
     // Preserve the old receipt for reconciliation instead of retrying on a
     // different host with a new epoch.
     if (!sameOrderEpoch(runtime, pending)) continue;
+    // Recover an orphan self-claim where the claim CAS succeeded remotely
+    // but the host crashed before persisting its local heldTickets binding.
+    if (pending.state === "claimed" && pending.holderDeviceId === self.deviceId && pending.claimNonce && !heldMap[row.logicalKey]) {
+      const env = localLeaseEnvelope(row);
+      if (env) {
+        const status = await runtime.status();
+        const recovered: HeldTicket = {
+          rev: row.remoteRev, hlc: env.hlc, claimNonce: pending.claimNonce, workflowRunId: null,
+          localDeadlineMs: Date.now() + Math.max(0, (pending.expiresAt ?? 0) - status.serverTime),
+        };
+        await runtime.remember(row.logicalKey, env, row.remoteRev, recovered);
+        if (!isTicketClaimLive(pending, status.serverTime)) {
+          publish = await settle(runtime, row.logicalKey, pending.claimNonce, "failed", "abandoned", "执行中断，请手动重试", null) || publish;
+        } else {
+          const local = await executeClaim(runtime, row.logicalKey, pending, () => runtime.execute(pending));
+          if ((local.status === "queued" || local.status === "retried") && local.workflowRunId) publish = true;
+        }
+        continue;
+      }
+    }
     const ranked = rankExecutors(pending.driveKey, runtime.roster);
     if (pending.state === "claimed" && (pending.holderDeviceId === self.deviceId ||
         runtime.roster.some(d => d.deviceId === pending.holderDeviceId && d.online && d.role === "primary"))) continue;

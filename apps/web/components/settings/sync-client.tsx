@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
@@ -81,19 +82,26 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
   const [notice, setNotice] = useState("");
   const origin = useRef<HTMLElement | null>(null);
   const pending = useRef(false);
+  const queuedObservation = useRef<Status>(undefined);
   const current = useRef(initial);
   const router = useRouter();
   const clearMessage = useCallback(() => { setError(""); setNotice(""); }, []);
   const observe = useCallback((next: Status) => {
     const before = current.current;
     if (next === undefined && before) return;
+    if (pending.current) {
+      if (next && (!queuedObservation.current || next.revision >= queuedObservation.current.revision)) {
+        queuedObservation.current = next;
+      }
+      return;
+    }
     if (!next || !before) {
       current.current = next;
       setSummary(next);
       if (next === null) { setAccount(null); show(null); }
       return;
     }
-    if (next.revision < before.revision || pending.current) return;
+    if (next.revision < before.revision) return;
     if (next.scope !== before.scope) {
       setAccount(null);
       show(null);
@@ -113,7 +121,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     const captured = Date.now();
     const end = captured + Math.max(0, until - summary.serverNow);
     const stale = summary.fresh && summary.observedAt != null
-      ? captured + Math.max(1, summary.observedAt + 180001 - summary.serverNow) : Infinity;
+      ? captured + Math.max(1, summary.observedAt + PRESENCE_ONLINE_WINDOW_MS + 1 - summary.serverNow) : Infinity;
     const cutoff = () => {
       if (current.current !== summary) return;
       if (Date.now() < end) {
@@ -175,18 +183,26 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     } finally {
       pending.current = false;
       setBusy("");
+      const queued = queuedObservation.current;
+      queuedObservation.current = undefined;
+      if (queued) {
+        const live = current.current;
+        if (!live || live.scope !== queued.scope || newerSummary(live, queued, live.scope) === queued) {
+          observe(queued);
+        }
+      }
     }
-  }, [clearMessage, router]);
+  }, [clearMessage, observe, router]);
 
   function open(next: SyncScreen, trigger?: HTMLElement | null) {
     if (!screen) origin.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     clearMessage();
     show(next);
   }
-  function close() {
+  const close = useCallback(() => {
     show(null);
     clearMessage();
-  }
+  }, [clearMessage]);
 
   return <Context.Provider value={{ summary, account, screen, busy, error, notice, observe, open, close, clearMessage,
     run, trigger: () => origin.current, refresh: router.refresh }}>

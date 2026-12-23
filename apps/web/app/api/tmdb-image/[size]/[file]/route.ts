@@ -41,7 +41,7 @@ async function handle(
   if (denied) return denied;
   const managed = managedFor(repo);
   const signal = managed?.signal;
-  const cacheControl = managed?.attached ? "private, no-store" : "public, max-age=31536000, immutable";
+  const cacheControl = managed ? "private, no-store" : "public, max-age=31536000, immutable";
   const cache = getLocalTmdbImageCache();
   const isHead = request.method.toUpperCase() === "HEAD";
   if (isHead) {

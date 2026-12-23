@@ -181,9 +181,15 @@ async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
       if (!result.ok) return fail(result.message);
       status = result.status;
       trackServerTime(status);
+      const switchedHost = hostOf(status)?.deviceId !== hostId;
       const answer = await reply(input, query, session, serverNow());
+      if (switchedHost) {
+        const { config } = await membership(input);
+        if (!config?.enabled || config.vaultId !== session.vaultId || config.deviceId !== session.deviceId) return changed();
+        if (answer && answer.kind === "result") return answer;
+        break;
+      }
       if (answer) return answer;
-      if (hostOf(status)?.deviceId !== hostId) break;
       const interval = input.pollIntervalMs ?? (round < 2 ? 2000 : round < 4 ? 3000 : 5000);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try { await cancellable(new Promise<void>(resolve => { timer = setTimeout(resolve, interval); }), signal); }

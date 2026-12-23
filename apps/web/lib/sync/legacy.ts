@@ -14,6 +14,10 @@ export async function legacyBinding(repo: WorkflowRepository, profile: string) {
 
 export async function retainLegacyLibrary(repo: WorkflowRepository, profile: string) {
   const prior = await legacyBinding(repo, profile);
-  if (!prior || !await repo.compareAndSetAccountSetting(profile, SYNC_LOCAL_CONFIG_KEY, prior,
-    JSON.stringify({ enabled: false, retained: true }))) throw new CinemaError("local_changed");
+  if (!prior) throw new CinemaError("local_changed");
+  const next = JSON.stringify({ enabled: false, retained: true });
+  const cleared = repo.clearSyncState
+    ? await repo.clearSyncState(profile, next, { expectedConfig: prior })
+    : await repo.compareAndSetAccountSetting(profile, SYNC_LOCAL_CONFIG_KEY, prior, next);
+  if (!cleared) throw new CinemaError("local_changed");
 }

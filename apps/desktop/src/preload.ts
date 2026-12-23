@@ -71,6 +71,7 @@ if (process.platform === "darwin") {
 }
 
 ipcRenderer.on("mediary:playback-cutoff", () => {
+  window.dispatchEvent(new CustomEvent("mediary:playback-cutoff"));
   if (navigator.mediaSession) {
     navigator.mediaSession.metadata = null;
     navigator.mediaSession.playbackState = "none";
@@ -99,6 +100,13 @@ contextBridge.exposeInMainWorld("mediaryDesktop", {
   ): Promise<{ ok: boolean; binary?: string; error?: string }> =>
     ipcRenderer.invoke("mediary:mpv-play", input),
   stopMpv: (): Promise<{ ok: boolean }> => ipcRenderer.invoke("mediary:mpv-stop"),
+  onPlaybackCutoff: (cb: () => void): (() => void) => {
+    const listener = () => { cb(); };
+    ipcRenderer.on("mediary:playback-cutoff", listener);
+    return () => {
+      ipcRenderer.removeListener("mediary:playback-cutoff", listener);
+    };
+  },
   onMpvEvent: (cb: (ev: DesktopMpvEvent) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: DesktopMpvEvent) => {
       cb(payload);

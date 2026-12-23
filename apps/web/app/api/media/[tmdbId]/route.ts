@@ -1,4 +1,4 @@
-import { mediaDenial } from "../../../../lib/sync/v2-access";
+import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia, tailnetPath } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
 import { canManageCinema } from "../../../../lib/sync/access";
@@ -119,8 +119,10 @@ export async function GET(
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
 
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
   if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   const { tmdbId: rawId } = await context.params;
   const tmdbId = Number(rawId);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
@@ -144,9 +146,9 @@ export async function GET(
     return NextResponse.json({ error: "not_found" }, { status: 404 });
   }
 
-  const repo = getWorkflowRepository();
+  const viewRepo = getWorkflowRepository();
   if (!playbackOnly && !view.acquiring) {
-    const remote = await readViewerActivity(repo, accountId, undefined, true);
+    const remote = await readViewerActivity(viewRepo, accountId, undefined, true);
     const movie = view.kind === "movie";
     const match = remote?.active.find(run => run.tmdbId === tmdbId && (run.type === "movie") === movie);
     if (match) view = { ...view, acquiring: true, acquisitionStatus: match.status };
@@ -527,6 +529,10 @@ export async function GET(
           }),
         };
 
+  const autoplayNext = mode === "desktop" ? await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" : undefined;
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
   return NextResponse.json<MediaSheetResponse>(
     {
       view: enrichedView,
@@ -540,7 +546,7 @@ export async function GET(
       canConfigureSources: manager && !tailnetPath(mediaHeaders),
       virtualEmbyEnabled: mode === "server",
       desktopPlayback: mode === "desktop",
-      ...(mode === "desktop" ? { autoplayNext: await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" } : {}),
+      ...(autoplayNext !== undefined ? { autoplayNext } : {}),
       voteAverage: titleEnrichment?.voteAverage ?? null,
       credits: titleEnrichment?.people?.slice(0, 12) ?? [],
       playbackIndex: {

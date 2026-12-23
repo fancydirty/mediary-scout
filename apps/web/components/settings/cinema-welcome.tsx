@@ -50,6 +50,8 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
       }
     });
   }
+  let startLabel = desktop ? "在这台电脑上开始" : "在这里开始";
+  if (pending) startLabel = "正在准备…";
   return (
     <main className="m2-welcome">
       <div className="m2-welcome-bar"><MediaryWordmark /></div>
@@ -60,7 +62,7 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
           <div className="divide-y divide-rule">
             <button className="m2-cinema-choice" type="button" disabled={pending} onClick={begin}>
               <HardDrive size={25} aria-hidden />
-              <span>{pending ? "正在准备…" : desktop ? "在这台电脑上开始" : "在这里开始"}
+              <span>{startLabel}
                 <span className="m2-pref-note">连接网盘，建立自己的片库。以后也能添加设备。</span>
               </span><ChevronRight size={18} aria-hidden />
             </button>

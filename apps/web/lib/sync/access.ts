@@ -36,8 +36,12 @@ export async function getCinemaAccess(accountId: string, repo?: WorkflowReposito
     }
     return { role, sharedTimes: undefined };
   }
-  const role: CinemaRole = process.env.MEDIA_TRACK_PLATFORM_KIND === "mobile" ? "viewer"
-    : await legacyBinding(db, accountId) ? "quarantined" : "standalone";
+  let role: CinemaRole = "standalone";
+  if (process.env.MEDIA_TRACK_PLATFORM_KIND === "mobile") {
+    role = "viewer";
+  } else if (await legacyBinding(db, accountId)) {
+    role = "quarantined";
+  }
   return { role, sharedTimes: undefined };
 }
 
@@ -75,11 +79,11 @@ export async function readCinemaModel(accountId: string,
   if (!repo.getSyncStateRecord) return null;
   const raw = await repo.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
   if (!raw) return null;
-  let config: CinemaMembership;
-  try { config = JSON.parse(raw) as CinemaMembership; }
+  let config: CinemaMembership | null;
+  try { config = JSON.parse(raw) as CinemaMembership | null; }
   catch { return null; }
   const service = managedFor(repo);
-  if (!config.enabled || !config.managed || !service?.attached) return null;
+  if (!config?.enabled || !config.managed || !service?.attached) return null;
   const host = service.role === "host";
   if (host && !config.inheritedModelFrom) return null;
   const row = await repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: MOBILE_SYNCED_LLM_SETTING_KEY });

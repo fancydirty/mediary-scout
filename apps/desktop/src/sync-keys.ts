@@ -1,9 +1,15 @@
 import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 type SystemStorage = Pick<Electron.SafeStorage, "isEncryptionAvailable" | "getSelectedStorageBackend" | "encryptString" | "decryptString">;
+
+function fsyncDirectory(root: string) {
+  if (process.platform === "win32") return;
+  const fd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
 
 /** Called only by Electron's private server child. No preload or renderer
  * channel can encrypt, read or delete an installation or partition key. */
@@ -11,7 +17,14 @@ export function protectedKey(storage: SystemStorage, root: string, operation: st
   if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid key name");
   const file = join(root, id);
   if (operation === "destroy") {
+    let dirExists = false;
+    try {
+      dirExists = lstatSync(root).isDirectory();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
     rmSync(file, { force: true });
+    if (dirExists) fsyncDirectory(root);
     return "";
   }
   if (!storage.isEncryptionAvailable() || (process.platform === "linux" &&
@@ -21,6 +34,7 @@ export function protectedKey(storage: SystemStorage, root: string, operation: st
     if (!lstatSync(root).isDirectory()) throw new Error("Invalid storage");
     const key = randomBytes(32).toString("base64url");
     writeFileSync(file, storage.encryptString(id + ":" + key), { flag: "wx", mode: 0o600, flush: true });
+    fsyncDirectory(root);
     return key;
   }
   if (operation !== "get" || !lstatSync(file).isFile()) throw new Error("Invalid storage");

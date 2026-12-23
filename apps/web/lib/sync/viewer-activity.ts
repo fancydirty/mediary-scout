@@ -117,9 +117,11 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
   const matches = (key: string | null) => !storageId || (key && drives.get(key) === storageId);
   const notices = snapshotReceipts(parseMobileFeedDigest(digestSetting), storageId, drives);
   const recentCompleted = [...notices];
-  const reported = (title: Subject, since: number) => notices.some(row =>
+  const reported = (title: Subject, since: number, failedOnly = false) => notices.some(row =>
     row.tmdbId === title.tmdbId && row.mediaType && toMediaNamespace(row.mediaType) === toMediaNamespace(title.mediaType) &&
-    (!seasonLabel(title) || row.seasonLabel === seasonLabel(title)) && Date.parse(row.createdAt) >= since);
+    (!seasonLabel(title) || row.seasonLabel === seasonLabel(title)) &&
+    (!failedOnly || (row.status !== "acquired" && row.status !== "partial" && row.status !== "processed")) &&
+    Date.parse(row.createdAt) >= since);
   const active = new Map<string, ActivityActiveRun>();
   const tickets = new Map<string, AcquireTicketPayload>();
   const runs = (parseMobileActiveRuns(activeSetting)?.runs ?? []).filter(run => matches(run.driveKey));
@@ -162,7 +164,7 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
     } else if (!activeOnly && !(run.kind === "patrol" && run.status === "succeeded") && !reported(run, (() => {
       const started = run.startedAt ? Date.parse(run.startedAt) : NaN;
       return Number.isFinite(started) ? started : updatedAt;
-    })())) {
+    })(), run.status !== "succeeded")) {
       // A finished workflow can mean "already current". Only the digest proves a landing.
       recentCompleted.push(receipt(run, run.runId, run.updatedAt, run.status === "succeeded" ? "processed" : run.status));
     }

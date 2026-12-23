@@ -85,8 +85,10 @@ export async function GET(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { allowBearerRead: true });
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
   if (denial) return denial;
+  const signal = managedFor(repository)?.signal;
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
@@ -105,7 +107,6 @@ export async function GET(
     );
   }
 
-  const repository = getWorkflowRepository();
   if (trimmed.startsWith("dsub_")) {
     const token = decodeDriveSubtitleId(trimmed);
     if (!token) {
@@ -161,6 +162,9 @@ export async function GET(
       );
     }
     const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (signal?.aborted) {
+      return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+    }
     if (bytes.byteLength > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) {
       return NextResponse.json(
         { error: "字幕文件超过 20 MiB 限制" },
@@ -244,6 +248,9 @@ export async function GET(
   // Read & validate backing file BEFORE honoring If-None-Match (304) so missing/removed
   // or oversized subtitle files always return 404 instead of stale 304 responses.
   const bytes = await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey });
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+  }
   if (!bytes) {
     return NextResponse.json(
       { error: "字幕文件已丢失" },
@@ -341,8 +348,10 @@ export async function PATCH(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
   if (denial) return denial;
+  const signal = managedFor(repository)?.signal;
 
   const contentType = request.headers.get("content-type") ?? "";
   if (contentType && !contentType.toLowerCase().includes("application/json")) {
@@ -388,7 +397,6 @@ export async function PATCH(
     }
   }
 
-  const repository = getWorkflowRepository();
   if (trimmed.startsWith("dsub_")) {
     const token = decodeDriveSubtitleId(trimmed);
     if (!token) {
@@ -486,11 +494,14 @@ export async function PATCH(
     const settingKey = subtitleDefaultsSettingKey(scope.mediaType, scope.tmdbId);
     const lockKey = `${auth.accountId}::${settingKey}`;
     const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {
+      if (signal?.aborted) return false;
       if (!(await verifyDriveSubtitleOwnership())) return false;
+      if (signal?.aborted) return false;
       const defaults = parseSubtitleDefaultsMap(await repository.getAccountSetting(auth.accountId, settingKey));
       const scopeKey = normalizeSubtitleScopeKey(scope.seasonNumber, scope.episodeCode);
       if (isDefault) defaults[scopeKey] = trimmed;
       else if (defaults[scopeKey] === trimmed) delete defaults[scopeKey];
+      if (signal?.aborted) return false;
       await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(defaults));
       return true;
     });
@@ -520,6 +531,7 @@ export async function PATCH(
   const settingKey = subtitleDefaultsSettingKey(record.mediaType, record.tmdbId);
   const lockKey = `${auth.accountId}::${settingKey}`;
   const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {
+    if (signal?.aborted) return false;
     const stillExists = repository.getLocalSubtitleById
       ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
       : null;
@@ -534,6 +546,7 @@ export async function PATCH(
     } else if (nextMap[scopeKey] === stillExists.id) {
       delete nextMap[scopeKey];
     }
+    if (signal?.aborted) return false;
     await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(nextMap));
     return true;
   });
@@ -558,8 +571,10 @@ export async function DELETE(
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
   if (denial) return denial;
+  const signal = managedFor(repository)?.signal;
 
   const { id } = await context.params;
   const trimmed = id?.trim() ?? "";
@@ -571,7 +586,9 @@ export async function DELETE(
     return NextResponse.json({ error: "网盘随片字幕请在网盘中管理" }, { status: 409, headers: SUBTITLE_NO_STORE });
   }
 
-  const repository = getWorkflowRepository();
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+  }
   const deleted = await deleteLocalSubtitleFileAndRecord({
     ...subtitleRoot(repository), repository,
     accountId: auth.accountId,

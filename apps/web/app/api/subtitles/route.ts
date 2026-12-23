@@ -1,4 +1,4 @@
-import { mediaDenial, subtitleRoot } from "../../../lib/sync/v2-access";
+import { managedFor, mediaDenial, subtitleRoot } from "../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   MAX_SUBTITLE_ARCHIVE_BYTES,
@@ -23,8 +23,10 @@ export async function GET(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request);
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
   if (denial) return denial;
+  const signal = managedFor(repository)?.signal;
 
   const tmdbId = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
   const mediaType = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
@@ -37,7 +39,6 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const repository = getWorkflowRepository();
   const rows = repository.listLocalSubtitles
     ? await repository.listLocalSubtitles({
         accountId: auth.accountId,
@@ -56,8 +57,10 @@ export async function POST(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await mediaDenial(repository);
   if (denial) return denial;
+  const signal = managedFor(repository)?.signal;
 
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -129,7 +132,9 @@ export async function POST(request: NextRequest) {
   const targetEpisodeCode = rawEpisodeCode && rawEpisodeCode !== "auto" ? rawEpisodeCode : undefined;
 
   const data = Buffer.from(await file.arrayBuffer());
-  const repository = getWorkflowRepository();
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+  }
 
   let result: Awaited<ReturnType<typeof ingestUploadedSubtitlePayload>>;
   try {

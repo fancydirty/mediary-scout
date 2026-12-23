@@ -35,7 +35,9 @@ export type DeviceRow = {
 };
 
 export function deviceLabel(kind: string, index: number) {
-  const type = kind === "nas" ? "NAS" : kind === "mobile" ? "手机" : "电脑";
+  let type = "电脑";
+  if (kind === "nas") type = "NAS";
+  else if (kind === "mobile") type = "手机";
   return index > 0 ? type + " " + index : type;
 }
 

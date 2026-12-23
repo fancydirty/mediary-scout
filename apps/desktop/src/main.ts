@@ -159,7 +159,13 @@ if (!gotLock) {
 async function bootstrap(): Promise<void> {
   // Only the single-instance owner reaches bootstrap. A crash can leave
   // subtitle files behind even after the protected catalog was purged.
-  rmSync(subtitleTempRoot(), { recursive: true, force: true });
+  try {
+    rmSync(subtitleTempRoot(), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "EBUSY" && code !== "EPERM" && code !== "ENOENT") throw error;
+    console.warn("[desktop] 无法清理残留字幕临时目录:", error instanceof Error ? error.message : String(error));
+  }
   registerDevicePreferenceIpcHandlers();
   registerMpvIpcHandlers();
   const url = await startServer();
@@ -232,6 +238,7 @@ function registerDevicePreferenceIpcHandlers(): void {
 
 const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
 let playRequestSeq = 0;
+let activeSessionSeq = 0;
 
 const ALLOWED_MPV_HEADER_NAMES = new Set([
   "user-agent",
@@ -394,9 +401,12 @@ function sendMpvEventToRenderer(ev: MpvUiEvent): void {
 
 function cutoffPlayback() {
   playRequestSeq++;
+  activeSessionSeq++;
   clearQueue?.();
   clearQueue = undefined;
-  void mpvManager.stop({ cutoff: true });
+  void mpvManager.stop({ cutoff: true }).catch(err => {
+    console.warn("[desktop] 切断 mpv 进程失败:", err instanceof Error ? err.message : String(err));
+  });
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("mediary:playback-cutoff");
     sendMpvEventToRenderer({ type: "ended", reason: "sync_locked" });
@@ -421,6 +431,7 @@ function registerMpvIpcHandlers(): void {
   ipcMain.handle("mediary:mpv-stop", async event => {
     requireWindow(event);
     playRequestSeq += 1;
+    activeSessionSeq += 1;
     clearQueue?.();
     await mpvManager.stop();
     return { ok: true };
@@ -448,6 +459,8 @@ function registerMpvIpcHandlers(): void {
         (authority.cutoff.viewer && !isLocalPlaybackUrl(input.url, serverBaseUrl))) {
       return { ok: false, error: "需要重新确认播放权限" };
     }
+    const sessionSeq = reqSeq;
+    activeSessionSeq = sessionSeq;
     const permit = authority.cutoff.signal;
     const authorized = () => !permit.aborted && authority.cutoff.allowed();
     const playbackPreferences = localPreferencesForRuntime();
@@ -506,8 +519,8 @@ function registerMpvIpcHandlers(): void {
       playbackPreferences,
       onCleanup: prefetched.cleanup,
       resolveNextTrack: async () => {
-        if (isQuitting || !authorized() || reqSeq !== playRequestSeq || queueCursor >= sanitizedQueue.length ||
-            !await authority.authorize() || !authorized() || reqSeq !== playRequestSeq) {
+        if (isQuitting || !authorized() || sessionSeq !== activeSessionSeq || queueCursor >= sanitizedQueue.length ||
+            !await authority.authorize() || !authorized() || sessionSeq !== activeSessionSeq) {
           return null;
         }
         const nextItem = sanitizedQueue[queueCursor++];

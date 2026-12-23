@@ -22,7 +22,7 @@ export function subtitleRoot(repo: unknown) {
 }
 export function mediaSignal(repo: unknown, signal: AbortSignal) {
   const managed = managedFor(repo);
-  return managed?.attached ? AbortSignal.any([signal, managed.signal]) : signal;
+  return managed ? AbortSignal.any([signal, managed.signal]) : signal;
 }
 
 export class CinemaError extends Error {
@@ -44,10 +44,21 @@ export function machineClock(): () => LeaseClock {
   return () => {
     // The boot clock also advances during suspend. hrtime fills in the
     // subsecond part on Node versions which round os.uptime to seconds.
-    const ticks = process.platform === "linux"
-      ? Math.floor(Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000) : uptime() * 1000;
+    let ticks: number;
+    let procReadable = true;
+    if (process.platform === "linux") {
+      try {
+        ticks = Math.floor(Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000);
+        if (!Number.isFinite(ticks) || ticks < 0) throw new Error("invalid uptime");
+      } catch {
+        procReadable = false;
+        ticks = uptime() * 1000;
+      }
+    } else {
+      ticks = uptime() * 1000;
+    }
     const elapsed = Math.floor(Math.max(ticks, coarse + mono() - start));
-    const trusted = ticks >= prior;
+    const trusted = procReadable && ticks >= prior;
     prior = ticks;
     return { boot, clock, elapsed, trusted, wall: Date.now(),
       includesSleep: ["darwin", "win32", "linux"].includes(process.platform) };

@@ -4599,7 +4599,7 @@ export async function workerHasConfiguredDrive(): Promise<boolean> {
   if ((process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake") !== "115") {
     return true; // fake/dev executor never needs a cookie
   }
-  if ((process.env.PAN115_COOKIE ?? "").trim().length > 0) {
+  if (!managed?.attached && (process.env.PAN115_COOKIE ?? "").trim().length > 0) {
     return true; // legacy env-cookie bootstrap path
   }
   try {

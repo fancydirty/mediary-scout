@@ -4,6 +4,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -71,9 +72,22 @@ export function CinemaPersistentShell({ initialDevices, children, accountSlot }:
 }
 
 function CinemaBoundary({ children }: { children: ReactNode }) {
-  const { summary } = useCinemaAccount();
+  const { summary, close } = useCinemaAccount();
+  const locked = summary?.access.view === "locked";
+  const prevRef = useRef<{ scope: string | undefined; locked: boolean }>({
+    scope: summary?.scope,
+    locked: Boolean(locked),
+  });
+  useEffect(() => {
+    const prev = prevRef.current;
+    const isLocked = Boolean(locked);
+    if (summary?.scope === prev.scope && !prev.locked && isLocked) {
+      close();
+    }
+    prevRef.current = { scope: summary?.scope, locked: isLocked };
+  }, [summary?.scope, locked, close]);
   return <>
-    {summary?.access.view === "locked" ? <CinemaLock /> : children}
+    {locked ? <CinemaLock /> : children}
     <SyncDialogs />
   </>;
 }

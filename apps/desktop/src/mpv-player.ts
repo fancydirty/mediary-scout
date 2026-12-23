@@ -1048,7 +1048,6 @@ export class MpvPlayerManager {
       // This includes an old mpv still flushing during a track switch.
       const sessions = new Set(this.stopping);
       if (this.session) sessions.add(this.session);
-      this.session = null;
       for (const active of sessions) {
         active.abortController.abort();
         active.onProgress = undefined;
@@ -1059,7 +1058,16 @@ export class MpvPlayerManager {
         active.ipc.close();
         this.cleanupSessionFiles(active);
       }
-      await Promise.all([...sessions].map(active => this.waitForProcessExit(active.proc, 1_000)));
+      const results = await Promise.all([...sessions].map(async active => ({
+        active,
+        exited: await this.waitForProcessExit(active.proc, 1_000),
+      })));
+      const survivors = results.filter(item => !item.exited).map(item => item.active);
+      if (survivors.length > 0) {
+        this.session = survivors[0] ?? null;
+        throw new Error("Failed to terminate mpv process during playback cutoff");
+      }
+      this.session = null;
       return;
     }
 

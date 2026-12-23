@@ -55,6 +55,7 @@ interface DesktopMpvBridge {
     episodeNumber?: number;
   }) => Promise<{ ok: boolean; binary?: string; error?: string }>;
   stopMpv?: () => Promise<{ ok: boolean }>;
+  onPlaybackCutoff?: (cb: () => void) => () => void;
   onMpvEvent?: (cb: (ev: DesktopMpvEvent) => void) => () => void;
 }
 

@@ -257,6 +257,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
     if (!page.hasMore) break;
   } while (true);
 
+  if (typeof (await ownEvictedAt()) === "number") throw evictedDeviceError();
   const dirty = (await adapter.listDirtyRecords()).filter(record => record.coll !== "lease" && record.localHash !== record.pushedHash);
   const uploadedBlobs = new Set<string>();
   const oversizedBlobs = new Set<string>();

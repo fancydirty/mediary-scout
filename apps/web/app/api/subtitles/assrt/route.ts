@@ -171,9 +171,11 @@ export async function POST(request: NextRequest) {
     }
   }
   const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(matchEpisodeCode ?? rawEpisodeCode)?.[1]);
+  const repository = getWorkflowRepository();
+  const signal = mediaSignal(repository, request.signal);
   const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
   const provider = createSubtitleProviderFromConfig({
-    ...subtitleCfg, tmdbId, mediaType, signal: mediaSignal(getWorkflowRepository(), request.signal),
+    ...subtitleCfg, tmdbId, mediaType, signal,
     ...(seasonNumber !== null ? { seasonNumber } : {}),
     ...(episodeNumber !== null ? { episodeNumber } : {}),
   });
@@ -184,7 +186,6 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const repository = getWorkflowRepository();
   let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
   try {
     const fetchFiles = () =>
@@ -195,6 +196,9 @@ export async function POST(request: NextRequest) {
         ...(filenameHint ? { filenameHint } : {}),
       });
     const files = await fetchFiles();
+    if (signal.aborted) {
+      return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+    }
     if (files.length === 0) {
       return NextResponse.json(
         { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
@@ -204,6 +208,7 @@ export async function POST(request: NextRequest) {
 
     result = await ingestAssrtSubtitlePackage({
       ...subtitleRoot(repository), repository,
+      signal,
       accountId: auth.accountId,
       tmdbId,
       mediaType,

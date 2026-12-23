@@ -63,6 +63,7 @@ export async function getSyncStatusSnapshot(accountId?: string): Promise<SyncSta
   const at = state?.lastSuccessAt ? new Date(state.lastSuccessAt).toISOString() : null;
   const role = state?.role ?? "standalone";
   const deadline = service?.writeDeadline;
+  const evicted = state?.access.view === "locked" && state.access.cause === "removed";
   return {
     enabled, deviceId, deviceLabel: state?.localLabel ?? "", role: role === "host" ? "primary" : "follower",
     cinemaRole: state?.access.view === "locked" ? "quarantined" : role, vaultId: typeof config.vaultId === "string" ? config.vaultId : null,
@@ -72,6 +73,7 @@ export async function getSyncStatusSnapshot(accountId?: string): Promise<SyncSta
     ...(hostId ? { cinema: { hostId, rev: state!.epoch!, standbyIds: [], times: [] } } : {}),
     ...(state?.serverNow !== undefined ? { serverNow: service?.estimatedServerNow() ?? state.serverNow } : {}),
     ...(roster ? { group: roster.group, orders: viewOrders(rows, roster.roster, state!.serverNow) } : {}),
+    ...(evicted ? { notice: { kind: "evicted", byLabel: null, at: new Date(state.serverNow).toISOString(), quarantined: true } } : {}),
   };
 }
 
@@ -157,7 +159,11 @@ export async function getCinemaSchedule(): Promise<CinemaSchedule | null> {
 
 export async function completeCinemaSchedule(schedule: CinemaSchedule, date: string, slots: string[]): Promise<boolean> {
   const service = await serviceFor(await context(DEFAULT_ACCOUNT_ID));
-  return service?.attached ? service.completeSchedule(schedule.generation, date, slots) : false;
+  return service?.attached ? service.completeSchedule({
+    vaultId: schedule.vaultId,
+    deviceId: schedule.deviceId,
+    generation: schedule.generation,
+  }, date, slots) : false;
 }
 
 type PatrolGate = { allowed: true; leaseDeadlineMs?: number } | { allowed: false; reason: "not_primary" };

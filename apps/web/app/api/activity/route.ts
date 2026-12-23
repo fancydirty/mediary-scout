@@ -16,14 +16,14 @@ export async function GET(request: NextRequest) {
   await ensureDemoSeeded(repository);
   const requested = request.nextUrl.searchParams.get("w") || undefined;
   const base = await resolveGlobalWorkspace(undefined);
-  const cinemaDevices = await shellSummary(repository, base.accountId, request.headers);
-  const reply = (view: { active: unknown[]; recentCompleted: unknown[] }) => NextResponse.json({ ...view, cinemaDevices },
-    { headers: { "Cache-Control": "private, no-store" } });
-  if (cinemaDevices?.access.view === "locked") return reply({ active: [], recentCompleted: [] });
-  if ((await managedFor(repository)?.decision())?.access.view === "locked") {
-    return reply({ active: [], recentCompleted: [] });
-  }
   try {
+    const cinemaDevices = await shellSummary(repository, base.accountId, request.headers);
+    const reply = (view: { active: unknown[]; recentCompleted: unknown[] }) => NextResponse.json({ ...view, cinemaDevices },
+      { headers: { "Cache-Control": "private, no-store" } });
+    if (cinemaDevices?.access.view === "locked") return reply({ active: [], recentCompleted: [] });
+    if ((await managedFor(repository)?.decision())?.access.view === "locked") {
+      return reply({ active: [], recentCompleted: [] });
+    }
     const { accountId, connectedStorageId } = requested ? await resolveGlobalWorkspace(requested) : base;
     if (requested && requested !== connectedStorageId) return reply({ active: [], recentCompleted: [] });
     const [local, viewer] = await Promise.all([
@@ -32,7 +32,12 @@ export async function GET(request: NextRequest) {
     ]);
     return reply(mergeViewerActivity(local, viewer));
   } catch (error) {
-    if (error instanceof CinemaError) return reply({ active: [], recentCompleted: [] });
+    if (error instanceof CinemaError) {
+      return NextResponse.json(
+        { active: [], recentCompleted: [], cinemaDevices: null, error: error.code },
+        { status: error.status, headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
     throw error;
   }
 }

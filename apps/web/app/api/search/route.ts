@@ -1,4 +1,4 @@
-import { mediaDenial } from "../../../lib/sync/v2-access";
+import { managedFor, mediaDenial } from "../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../lib/demo-mode";
 import { getSearchView } from "../../../lib/search-page";
@@ -50,8 +50,10 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
 
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
   if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim();
   const rawW = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const statusKeys = new Set(request.nextUrl.searchParams.getAll("status"));
@@ -81,7 +83,6 @@ export async function GET(request: NextRequest) {
   }
 
   const storageId = workspace.connectedStorageId ?? undefined;
-  const repo = getWorkflowRepository();
   await ensureDemoSeeded(repo);
   const [searchView, states, inProgress, viewer] = await Promise.all([
     statusKeys.size ? null : getSearchView(q, storageId),
@@ -89,6 +90,9 @@ export async function GET(request: NextRequest) {
     getInProgressTitles(storageId, { fetchPosters: false }),
     readViewerActivity(repo, accountId, storageId, true),
   ]);
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
 
   const active = new Map(inProgress.map(t => [titleLogicalKey(toMediaNamespace(t.type), t.tmdbId), t.status]));
   const labels = new Map<string, string>();

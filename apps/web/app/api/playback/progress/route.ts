@@ -109,13 +109,18 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
   if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   let rawBody: unknown;
   try {
     rawBody = await request.json();
   } catch {
     return NextResponse.json({ error: "播放进度数据格式无效" }, { status: 400, headers: NO_STORE });
+  }
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
   }
 
   const parsed = PlaybackProgressInputSchema.safeParse(rawBody);
@@ -134,7 +139,6 @@ export async function POST(request: NextRequest) {
     clientTimestampMs,
     applyToTitle,
   } = parsed.data;
-  const repo = getWorkflowRepository();
   if (!repo.upsertPlaybackProgress) {
     return NextResponse.json({ error: "当前存储不支持播放进度" }, { status: 501, headers: NO_STORE });
   }
@@ -150,6 +154,9 @@ export async function POST(request: NextRequest) {
 
     if (!targetPlayed) {
       for (const row of existingRows) {
+        if (signal?.aborted) {
+          return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+        }
         await repo.upsertPlaybackProgress({
           accountId,
           tmdbId,
@@ -190,6 +197,9 @@ export async function POST(request: NextRequest) {
       }
       const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
       for (const t of targets) {
+        if (signal?.aborted) {
+          return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+        }
         const prev = existingMap.get(`${t.seasonNumber}:${t.episodeNumber}`);
         await repo.upsertPlaybackProgress({
           accountId,
@@ -325,6 +335,9 @@ export async function POST(request: NextRequest) {
     played && !existing?.played ? (existing?.playCount ?? 0) + 1 : (existing?.playCount ?? (played ? 1 : 0));
   const nowIso = new Date().toISOString();
 
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
   await repo.upsertPlaybackProgress({
     accountId,
     tmdbId,

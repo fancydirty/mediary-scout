@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_ACCOUNT_ID, type StorageExecutor, type WorkflowRepository } from "@media-track/workflow";
 import type { Decision } from "@media-track/workflow/sync";
@@ -62,9 +63,14 @@ const mutating = new Set<keyof StorageExecutor>([
   "createDirectory", "renameFile", "transfer", "flattenDirectory", "deleteFiles", "removeDirectory", "moveFiles",
 ]);
 
+const storageRunContext = new AsyncLocalStorage<string>();
+export function withStorageRunId<T>(runId: string | undefined, fn: () => T): T {
+  return runId ? storageRunContext.run(runId, fn) : fn();
+}
+
 /** Fence every side-effecting method on the existing six-drive interface.
  * Calls stay bound to their real class instance, including cleanup budgets. */
-export function guardedStorage<T extends StorageExecutor>(storage: T, repo: WorkflowRepository | null) {
+export function guardedStorage<T extends StorageExecutor>(storage: T, repo: WorkflowRepository | null, boundRunId?: string) {
   const service = managedFor(repo);
   if (!service) return storage;
   const signal = service.signal;
@@ -73,7 +79,9 @@ export function guardedStorage<T extends StorageExecutor>(storage: T, repo: Work
       const method = Reflect.get(target, prop, target);
       if (typeof method !== "function") return method;
       if (mutating.has(prop as keyof StorageExecutor)) return (...args: unknown[]) => {
-        const run = prop === "transfer" ? (args[0] as { workflowRunId?: string })?.workflowRunId : undefined;
+        const argRun = args[0] && typeof args[0] === "object"
+          ? (args[0] as { workflowRunId?: string }).workflowRunId : undefined;
+        const run = boundRunId ?? argRun ?? storageRunContext.getStore();
         return service.write(() => Reflect.apply(method, target, args), signal, run);
       };
       if (prop === "apiCallBudget" || prop === "apiCallCount") return method.bind(target);

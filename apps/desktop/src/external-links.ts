@@ -8,6 +8,38 @@ const checkoutOrigins = new Set([
   "https://sync.mediaryscout.app", "https://sync-test.mediaryscout.app", "https://pancake.waffo.ai",
 ]);
 
+/** Approved HTTPS configuration / provider origins linked directly from the
+ * Desktop settings UI (drives, LLM API key consoles, notification docs,
+ * Tailscale admin). Renderer navigation still blocks arbitrary origins. */
+const ALLOWED_SETTINGS_ORIGINS = new Set([
+  "https://cloud.189.cn",
+  "https://www.123pan.com",
+  "https://pan.quark.cn",
+  "https://drive.uc.cn",
+  "https://www.guangyapan.com",
+  "https://www.themoviedb.org",
+  "https://prowlarr.com",
+  "https://assrt.net",
+  "https://secure.assrt.net",
+  "https://subdl.com",
+  "https://login.tailscale.com",
+  "https://apps.apple.com",
+  "https://sct.ftqq.com",
+  "https://developer.work.weixin.qq.com",
+  "https://platform.deepseek.com",
+  "https://console.volcengine.com",
+  "https://bailian.console.aliyun.com",
+  "https://platform.moonshot.cn",
+  "https://open.bigmodel.cn",
+  "https://platform.xiaomimimo.com",
+  "https://cloud.siliconflow.cn",
+  "https://platform.minimaxi.com",
+  "https://openrouter.ai",
+  "https://platform.openai.com",
+  "https://console.anthropic.com",
+  "https://aistudio.google.com",
+]);
+
 export function isCheckoutUrl(url: string) {
   try {
     const parsed = new URL(url);
@@ -16,12 +48,16 @@ export function isCheckoutUrl(url: string) {
 }
 
 /** Renderer navigation is limited to the approved checkout origins, this
- * project's release/docs pages and independently authorized media players. */
+ * project's release/docs pages, settings configuration links and independently
+ * authorized media players. */
 export function mayOpenExternal(url: string, allowPlayer: boolean) {
   if (isCheckoutUrl(url)) return true;
   try {
     const parsed = new URL(url);
     if (allowPlayer && ALLOWED_EXTERNAL_PLAYER_SCHEMES.has(parsed.protocol)) return true;
+    if (parsed.protocol === "https:" && !parsed.username && !parsed.password && ALLOWED_SETTINGS_ORIGINS.has(parsed.origin)) {
+      return true;
+    }
     return parsed.origin === "https://github.com" && !parsed.username && !parsed.password &&
       /^\/fancydirty\/mediary-scout(?:\/|$)/.test(parsed.pathname);
   } catch { return false; }

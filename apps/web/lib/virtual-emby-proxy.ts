@@ -159,6 +159,8 @@ function getGuardedProxyAgent(): Agent {
   return globalForVirtualEmby.__mediaryGuardedProxyAgent;
 }
 
+const permitChecks = new WeakMap<object, { signal: AbortSignal; promise: Promise<unknown> }>();
+
 /** Resolve a drive download link through the shared singleflight TTL cache. */
 export async function resolveCachedDriveDownloadLink(input: {
   repository?: WorkflowRepository;
@@ -170,9 +172,19 @@ export async function resolveCachedDriveDownloadLink(input: {
 }): Promise<DriveDownloadLink> {
   const cache = input.cache ?? getDownloadLinkCache();
   const service = managedFor(input.repository);
-  if (service?.attached) await service.playbackPermit(true);
-  if (await mediaDenial(input.repository)) throw new Error("Playback unavailable");
   const signal = service?.signal;
+  if (service?.attached && signal) {
+    const existing = permitChecks.get(service);
+    let check = existing && existing.signal === signal ? existing.promise : undefined;
+    if (!check) {
+      check = service.playbackPermit(true).finally(() => {
+        if (permitChecks.get(service)?.promise === check) permitChecks.delete(service);
+      });
+      permitChecks.set(service, { signal, promise: check });
+    }
+    await check;
+  }
+  if (input.signal?.aborted || signal?.aborted || await mediaDenial(input.repository)) throw new Error("Playback unavailable");
   const key = buildDriveDownloadCacheKey({
     storageId: input.storage.id,
     provider: input.storage.provider,

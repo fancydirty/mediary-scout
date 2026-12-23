@@ -20,7 +20,8 @@ export class PlaybackCutoff {
   private bootDeadline = Infinity;
 
   constructor(private readonly clock: () => number, private readonly stop: () => void,
-    private readonly bootClock: () => number = () => uptime() * 1000) {}
+    private readonly bootClock: () => number = () => uptime() * 1000,
+    private readonly bootClockResolutionMs: number = process.platform === "win32" ? 1000 : 0) {}
 
   get signal() { return this.controller.signal; }
   get viewer() {
@@ -39,11 +40,13 @@ export class PlaybackCutoff {
       this.invalidate();
       return;
     }
-    const viewer = next.view === "cinema" && next.role !== "host";
-    if (this.frame && (next.partition !== this.frame.partition || this.viewer !== viewer)) this.invalidate();
+    const prevRole = this.frame ? (this.frame.view === "cinema" ? this.frame.role : "solo") : null;
+    const nextRole = next.view === "cinema" ? next.role : "solo";
+    const isHostFallback = (prevRole === "host" && nextRole === "solo") || (prevRole === "solo" && nextRole === "host");
+    if (this.frame && (next.partition !== this.frame.partition || (!isHostFallback && prevRole !== nextRole))) this.invalidate();
     this.last = now;
     this.frame = next;
-    this.bootDeadline = "deadline" in next ? this.bootClock() + next.deadline - now : Infinity;
+    this.bootDeadline = "deadline" in next ? this.bootClock() + (next.deadline - now) + this.bootClockResolutionMs : Infinity;
     this.arm();
   }
 

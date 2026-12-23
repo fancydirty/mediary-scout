@@ -783,6 +783,32 @@ export function CinemaWebPlayer({
     return () => window.clearInterval(timer);
   }, [errorBanner]);
 
+  // Cancel retries, auto-advance countdowns and in-flight reloads immediately on Desktop playback cutoff.
+  useEffect(() => {
+    const cancelPlayback = () => {
+      clearTransientTimers();
+      setAutoAdvanceCountdown(null);
+      setReload(null);
+      setShouldAutoPlay(false);
+      pendingRecoverySeekRef.current = null;
+      pendingSourceSwitchRef.current = null;
+      autoRetryCountRef.current = MAX_AUTO_NETWORK_RETRIES;
+      const v = videoRef.current;
+      if (v) {
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+      }
+    };
+    const bridge = (window as unknown as { mediaryDesktop?: { onPlaybackCutoff?: (cb: () => void) => () => void } }).mediaryDesktop;
+    const unsubscribe = bridge?.onPlaybackCutoff?.(cancelPlayback);
+    window.addEventListener("mediary:playback-cutoff", cancelPlayback);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener("mediary:playback-cutoff", cancelPlayback);
+    };
+  }, [clearTransientTimers]);
+
   // Auto-advance 5s countdown on episode end (Filmly `autoSwitchInterval = 5.0s`)
   // Uses `nextEpisodeRef` so parent re-renders NEVER reset the 1-second timer!
   useEffect(() => {

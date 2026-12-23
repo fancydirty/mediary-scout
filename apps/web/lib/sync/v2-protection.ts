@@ -21,9 +21,10 @@ export function syncBuild(env: NodeJS.ProcessEnv = process.env) {
   const audience = test ? "sync-test" as const : "sync" as const;
   // Production pins are supplied in a signed release. A runtime setting can
   // neither replace them nor redirect a production installation to a test host.
-  const publicKeys: LeasePublicKeys = test
-    ? (env.LEASE_PUBLIC_KEYS ? JSON.parse(env.LEASE_PUBLIC_KEYS) : {})
-    : PRODUCTION_LEASE_PUBLIC_KEYS;
+  let publicKeys: LeasePublicKeys = PRODUCTION_LEASE_PUBLIC_KEYS;
+  if (test) {
+    publicKeys = env.LEASE_PUBLIC_KEYS ? JSON.parse(env.LEASE_PUBLIC_KEYS) : {};
+  }
   return { audience, publicKeys };
 }
 

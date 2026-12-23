@@ -31,6 +31,26 @@ export async function erasePartition(where: Location, id: string) {
   await rm(partitionDir(where, id), { recursive: true, force: true });
 }
 
+export function postgresPartitionPoolConfig(connectionString: string, schemaName: string): { connectionString: string; options: string } {
+  const target = `-c search_path=${schemaName}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    if (/(?:^|\s)options\s*=/i.test(connectionString) || /search_path/i.test(connectionString)) {
+      throw new CinemaError("invalid_connection_string");
+    }
+    return { connectionString, options: target };
+  }
+  const existingOptions = parsed.searchParams.get("options")?.trim() ?? "";
+  parsed.searchParams.delete("options");
+  if (/search_path/i.test(existingOptions)) {
+    throw new CinemaError("conflicting_search_path");
+  }
+  const options = existingOptions ? `${existingOptions} ${target}` : target;
+  return { connectionString: parsed.toString(), options };
+}
+
 export async function openPartition(where: Location, id: string, key: Buffer, create: boolean) {
   const directory = partitionDir(where, id);
   if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -41,11 +61,23 @@ export async function openPartition(where: Location, id: string, key: Buffer, cr
   const { bavail, bsize } = await statfs(directory);
   if (bavail * bsize < 1024 * 1024) throw new CinemaError("insufficient_space");
   const file = join(directory, "cinema.sqlite");
-  if (where.connectionString && create) await postgresSchema(where.connectionString, schema(id), true);
-  if (!where.connectionString && !create) await stat(file);
-  const raw = where.connectionString
-    ? new PostgresWorkflowRepository(new pg.Pool({ connectionString: where.connectionString, options: "-c search_path=" + schema(id) }))
-    : createSqliteWorkflowRepository({ path: file });
+  let raw: WorkflowRepository & { close(): void | Promise<void> };
+  if (where.connectionString) {
+    const schemaName = schema(id);
+    if (create) await postgresSchema(where.connectionString, schemaName, true);
+    const pool = new pg.Pool(postgresPartitionPoolConfig(where.connectionString, schemaName));
+    try {
+      const check = await pool.query<{ schema: string | null }>("SELECT current_schema() AS schema");
+      if (check.rows[0]?.schema !== schemaName) throw new CinemaError("invalid_partition_schema");
+    } catch (err) {
+      await pool.end().catch(() => {});
+      throw err;
+    }
+    raw = new PostgresWorkflowRepository(pool);
+  } else {
+    if (!create) await stat(file);
+    raw = createSqliteWorkflowRepository({ path: file });
+  }
   const state = { closed: false };
   return {
     repo: protectedRepository(raw, key, state),
@@ -147,6 +179,22 @@ function protectedRepository(raw: WorkflowRepository, key: Buffer, state: { clos
     setAccountSetting: (profile, name, value) => {
       if (sensitive(name)) assertOpen();
       return raw.setAccountSetting(profile, name, sensitive(name) ? seal(key, name, value) : value);
+    },
+    async compareAndSetAccountSetting(profile, name, expected, next) {
+      if (sensitive(name)) {
+        if (expected !== null) throw new CinemaError("unsupported_sensitive_cas", 403);
+        assertOpen();
+        return raw.compareAndSetAccountSetting(profile, name, null, seal(key, name, next));
+      }
+      return raw.compareAndSetAccountSetting(profile, name, expected, next);
+    },
+    async setAccountSettingIfAbsent(profile, name, value) {
+      if (!raw.setAccountSettingIfAbsent) throw new CinemaError("missing_repository_method");
+      if (!sensitive(name)) return raw.setAccountSettingIfAbsent(profile, name, value);
+      assertOpen();
+      const stored = await raw.setAccountSettingIfAbsent(profile, name, seal(key, name, value));
+      assertOpen();
+      return unseal<string>(key, name, stored);
     },
     setAccountSettingsBatch: (profile, entries) => raw.setAccountSettingsBatch!(profile, entries.map(encryptSetting)),
     compareAndSetAccountSettingsBatch: async (profile, name, value, entries) => {

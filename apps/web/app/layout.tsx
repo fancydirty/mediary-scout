@@ -57,8 +57,26 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
 
 async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
   await connection();
-  const summary = isDemoMode() ? null : await shellSummary(getWorkflowRepository(), await getCurrentAccountId(), await headers())
-    .catch(() => undefined);
+  let summary: Awaited<ReturnType<typeof shellSummary>>;
+  if (isDemoMode()) {
+    summary = null;
+  } else {
+    try {
+      summary = await shellSummary(getWorkflowRepository(), await getCurrentAccountId(), await headers());
+    } catch {
+      return (
+        <main className="m2-cinema-lock">
+          <section>
+            <h1>暂时无法确认访问状态</h1>
+            <p>请稍后刷新页面重试。</p>
+          </section>
+          <div className="m2-lock-controls">
+            <a className="m2-sync-safe" href="">重新加载</a>
+          </div>
+        </main>
+      );
+    }
+  }
   return (
     <CinemaPersistentShell initialDevices={summary}
       accountSlot={<Suspense fallback={null}><AccountIdentityLoader /></Suspense>}>

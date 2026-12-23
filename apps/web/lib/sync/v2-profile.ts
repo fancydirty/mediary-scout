@@ -1,4 +1,4 @@
-import type { WorkflowRepository } from "@media-track/workflow";
+import type { SyncStateWrite, WorkflowRepository } from "@media-track/workflow";
 import { SYNC_PREFERENCE_KEYS } from "@media-track/workflow";
 import { credentialMode, DRIVE_MODES_KEY, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CONFIG_KEY, Projection } from "./projection";
@@ -18,6 +18,7 @@ const chat = new Set<keyof WorkflowRepository>([
 ]);
 const settings = new Set<string>(SYNC_PREFERENCE_KEYS);
 const partitionSetting = (key: string) => settings.has(key) || key === "virtual_emby_backfill_status" ||
+  key === "muse:brain:proactive" ||
   ["sync:", "discovery:", "cue:ws:", "subtitle", "muse:tool_call:", "library:", "playback:"].some(p => key.startsWith(p));
 const writes = new Set<keyof WorkflowRepository>([
   "reserveWorkflowRun", "claimNextQueuedWorkflowRun", "requeueRunningWorkflowRuns", "retryFailedWorkflowRun",
@@ -44,7 +45,16 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
       if (Object.hasOwn(facade, property)) return Reflect.get(facade, property);
       const target = local;
       const fn = Reflect.get(target, property, target);
-      if (typeof fn !== "function" || property === "constructor" || property === "close") return fn;
+      if (typeof fn !== "function" || property === "constructor") return fn;
+      if (property === "close") {
+        return async (...args: unknown[]) => {
+          try {
+            await service.close();
+          } finally {
+            await Reflect.apply(fn, target, args);
+          }
+        };
+      }
       const prop = property as keyof WorkflowRepository;
       if (prop === "getSetting" || prop === "setSetting") {
         return async (name: string, ...args: unknown[]) => {
@@ -64,11 +74,13 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
       return async (...args: unknown[]) => {
         let settingNames: string[] | null = null;
         if (prop.includes("AccountSetting")) {
-          settingNames = prop === "setAccountSettingsBatch"
-            ? (args[1] as { key: string }[]).map(e => e.key)
-            : prop === "compareAndSetAccountSettingsBatch"
-              ? [String(args[1]), ...(args[3] as { key: string }[]).map(e => e.key)]
-              : [String(args[1])];
+          if (prop === "setAccountSettingsBatch") {
+            settingNames = (args[1] as { key: string }[]).map(e => e.key);
+          } else if (prop === "compareAndSetAccountSettingsBatch") {
+            settingNames = [String(args[1]), ...(args[3] as { key: string }[]).map(e => e.key)];
+          } else {
+            settingNames = [String(args[1])];
+          }
           if (settingNames.some(k => k.startsWith("sync:v2:"))) throw new CinemaError("reserved_setting", 403);
         }
         const db = await service.currentRepository();
@@ -132,11 +144,12 @@ export async function changeMode(repo: WorkflowRepository, profile: string, devi
   const priorDrive = mode === "synced"
     ? (await repo.listSyncStateRecords!(profile)).find(r => r.coll === "drive" && r.logicalKey === key)
     : undefined;
-  const states = mode === "local_override"
-    ? revokeDriveReferences(await repo.listSyncStateRecords!(profile), profile, key, device, mode, Date.now())
-    : priorDrive
-      ? [{ ...priorDrive, expectedLocalHash: priorDrive.localHash, projectionHash: null }]
-      : [];
+  let states: SyncStateWrite[] = [];
+  if (mode === "local_override") {
+    states = revokeDriveReferences(await repo.listSyncStateRecords!(profile), profile, key, device, mode, Date.now());
+  } else if (priorDrive) {
+    states = [{ ...priorDrive, expectedLocalHash: priorDrive.localHash, projectionHash: null }];
+  }
   const changes = mode === "local_override"
     ? [...projection.changes(), { table: "connected_storages" as const, before: row, after: { ...row, payload: "{}" } }]
     : projection.changes();

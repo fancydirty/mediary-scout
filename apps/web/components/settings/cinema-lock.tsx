@@ -68,20 +68,34 @@ export function CinemaLock() {
 /** Shared account surface for the mobile contract. No purchase controls or
  * financial details are rendered, irrespective of viewport width. */
 export function MobileAccount({ back }: { back: () => void }) {
-  const { summary: s, account, open, busy } = useCinemaAccount();
+  const { summary: s, account, open, run, busy, error } = useCinemaAccount();
   if (!s) return null;
+  const hostLabel = s.roster.find(d => d.role === "host")?.label;
+  let syncStatusText = "同步已暂停";
+  if (s.active) syncStatusText = syncTime(s);
+  else if (s.access.view === "locked") syncStatusText = lockCopy(s.access.cause, true)[0] ?? "同步已暂停";
+  const accountFailed = !account && !busy && Boolean(error);
   return <main className="m2-mobile-account">
     <header><button onClick={back}><ChevronLeft size={18} />设置</button><MediaryWordmark /></header>
     <h1>账号与同步</h1>
-    <div className="m2-pref-row">
-      <span className="m2-device-icon"><CueFace size={28} /></span>
-      <div className="min-w-0 flex-1"><strong>{s.holder ? account?.email ?? "邮箱登录" : "快捷登录"}</strong>
-        <p className="m2-pref-note">{s.holder ? "邮箱登录 · 影院持有人" : "观影设备"}</p>
+    {accountFailed ? (
+      <div className="m2-pref-row">
+        <div className="min-w-0 flex-1">
+          <p role="alert" className="m2-sync-error">{error}</p>
+        </div>
+        <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void run({ op: "read" })}>重试</Button>
       </div>
-    </div>
+    ) : (
+      <div className="m2-pref-row">
+        <span className="m2-device-icon"><CueFace size={28} /></span>
+        <div className="min-w-0 flex-1"><strong>{s.holder ? account?.email ?? "正在读取邮箱…" : "快捷登录"}</strong>
+          <p className="m2-pref-note">{s.holder ? "邮箱登录 · 影院持有人" : "观影设备"}</p>
+        </div>
+      </div>
+    )}
     <dl>
-      <div><dt>当前影院</dt><dd>{s.roster.find(d => d.role === "host")?.label ?? "家里的影院"}</dd></div>
-      <div><dt>同步状态</dt><dd>{s.active ? <><CloudCheck size={16} />{syncTime(s)}</> : s.access.view === "locked" ? lockCopy(s.access.cause, true)[0] : "同步已暂停"}</dd></div>
+      {hostLabel && <div><dt>当前影院</dt><dd>{hostLabel}</dd></div>}
+      <div><dt>同步状态</dt><dd>{s.active && <CloudCheck size={16} />}{syncStatusText}</dd></div>
     </dl>
     <button disabled={!!busy} onClick={() => open("leave")}>退出登录<LogOut size={16} /></button>
     {s.holder && <button className="m2-sync-danger" disabled={!!busy} onClick={() => open("delete")}>注销账号<ChevronRight size={16} /></button>}

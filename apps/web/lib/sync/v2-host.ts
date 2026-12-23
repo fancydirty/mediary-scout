@@ -1,10 +1,10 @@
 import type { WorkflowRepository } from "@media-track/workflow";
 import {
-  buildMobileAcquireOrder, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
+  buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
   isTicketClaimLive, parseAcquireTicket, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
   type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope,
 } from "@media-track/workflow/sync";
-import { CONFIG_KEY } from "./projection";
+import { CONFIG_KEY, wireHash } from "./projection";
 import { commitRuntimeRecord } from "./repository-adapter";
 import { hasUsableCredential, objectValue, portableDriveKey } from "./drive-policy";
 import {
@@ -72,13 +72,54 @@ Promise<RemoteAcquisitionReceipt> {
     message = notes.find(item => item.status === "pending" && (target.replaceMessageId ? item.id === target.replaceMessageId : item.urgent));
     if (target.replaceMessageId && !message) throw new CinemaError("message_changed");
   }
-  const request = await cinemaRequest(grant, { ...target, driveKey, op,
+  const requestPayload = { ...target, driveKey, op,
     ...(message ? { note: message.body, replaceMessageId: message.id, episodeTags: target.episodeTags ?? message.episodeTags } : {}),
     ...(op === "replace" ? { existingTitleId: target.candidateId } : {}),
     ...(op === "track_series" ? { anchorSeasonNumber: target.seasonNumber ?? 1 } : {}),
-    ...(order.note ? { note: order.note } : {}) }, now);
+    ...(order.note ? { note: order.note } : {}) };
+  const intentKey = wireHash(canonicalJsonStringify([grant.hostEpoch, requestPayload]));
+  const existingIntent = repo.getSyncStateRecord
+    ? await repo.getSyncStateRecord({ accountId, coll: "pending_request", logicalKey: intentKey })
+    : null;
+  let requestId: string | undefined;
+  let intentAccepted = false;
+  if (existingIntent) {
+    const parsed = objectValue(existingIntent.envelopeJson);
+    if (typeof parsed.requestId === "string" && /^[\w-]{43}$/.test(parsed.requestId)) {
+      if (parsed.accepted === true) intentAccepted = true;
+      else requestId = parsed.requestId;
+    }
+  }
+  if (!requestId) {
+    requestId = installationNonce();
+    if (repo.upsertSyncStateRecord) {
+      const envelopeJson = JSON.stringify({ requestId, accepted: false });
+      const hash = wireHash(envelopeJson);
+      await repo.upsertSyncStateRecord({
+        accountId, coll: "pending_request", logicalKey: intentKey, remoteRev: 0,
+        localHash: hash, pushedHash: hash, envelopeJson, updatedAt: new Date(now).toISOString(),
+        expectedLocalHash: existingIntent?.localHash ?? null,
+      });
+    }
+  }
+  void intentAccepted;
+  const request = await cinemaRequest(grant, requestPayload, now, requestId);
   const result = await client.request(request);
-  if (!result.ok) throw new CinemaError("request_conflict");
+  const alreadyAccepted = !result.ok && result.conflict !== null &&
+    result.conflict.device === grant.slot && !result.conflict.deleted && result.conflict.rev > 0;
+  if (!result.ok && !alreadyAccepted) throw new CinemaError("request_conflict");
+  if (repo.upsertSyncStateRecord) {
+    const latest = repo.getSyncStateRecord
+      ? await repo.getSyncStateRecord({ accountId, coll: "pending_request", logicalKey: intentKey })
+      : null;
+    const envelopeJson = JSON.stringify({ requestId, accepted: true });
+    const hash = wireHash(envelopeJson);
+    await repo.upsertSyncStateRecord({
+      accountId, coll: "pending_request", logicalKey: intentKey, remoteRev: 0,
+      localHash: hash, pushedHash: hash, envelopeJson, updatedAt: new Date(now).toISOString(),
+      expectedLocalHash: latest?.localHash ?? null,
+    });
+  }
   return { status: "queued_waiting_for_peer", ticketKey: ticketKeyFor(driveKey, target), waitingFor: [] };
 }
 
@@ -174,6 +215,11 @@ export async function acceptRequests(runtime: OrderRuntime) {
           cooldowns.set(r.logicalKey, Date.now() + UNSUPPORTED_RETRY_MS);
         }
         continue;
+      }
+      if (result.status === "already_running_on_peer" || result.status === "already_queued") {
+        const updated = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: order.logicalKey });
+        const settled = updated && localTicket(updated);
+        if (settled?.requestId !== p.requestId || settled?.requestedBy !== envelope.deviceId) continue;
       }
       publish = true;
     }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, ChevronRight, Laptop, Mail, MonitorSmartphone, Plus, QrCode, RefreshCw, ScanLine, Server, ShieldCheck } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
@@ -40,6 +40,14 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const { summary, account, screen, open, run, busy, error, notice } = useCinemaAccount();
   const status = account && account.revision >= initialStatus.revision ? account : initialStatus;
   const s = summary && summary.revision >= status.revision ? summary : deviceSummary(status);
+  const lastRefreshedRevision = useRef(status.revision);
+  useEffect(() => {
+    if (!summary || summary.scope !== status.scope || screen || busy) return;
+    if (summary.revision > status.revision && summary.revision > lastRefreshedRevision.current) {
+      lastRefreshedRevision.current = summary.revision;
+      void run({ op: "read" });
+    }
+  }, [summary, status.scope, status.revision, screen, busy, run]);
   const nas = s.surface === "nas";
   const host = s.role === "host";
   const solo = !s.enabled && !s.holder && !s.needsEmail && s.phase !== "preview";
@@ -99,7 +107,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         {s.draining ? <div className="m2-pref-row"><p>已暂停接单，等待新主机完成验证。</p>
           <Button size="sm" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button></div>
           : host && <div className="m2-pref-row">
-            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? "已满 5 台。请先移除一台不用的设备。" : "扫一扫即可登录，仅限一次，2 分钟内有效。"}</p></div>
+            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。请先移除一台不用的设备。` : "扫一扫即可登录，仅限一次，2 分钟内有效。"}</p></div>
             {s.canIssue && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("quick")}><QrCode size={16} />显示快捷登录二维码</Button>}
           </div>}
       </>}

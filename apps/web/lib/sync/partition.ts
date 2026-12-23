@@ -1,10 +1,10 @@
 import {
-  readLocalSubtitleFile, writeSyncedLocalSubtitleFile, resolveLocalSubtitlesRootDir, type SyncProjection, type SyncProjectionRow,
-  type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
+  isStagingJanitorId, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, SYNC_DRIVE_ALIASES_KEY, UNSCOPED_STORAGE, writeSyncedLocalSubtitleFile,
+  type SyncProjection, type SyncProjectionRow, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  advanceHlcLocal, canonicalJsonStringify, deviceShortId, titleLogicalKey, toMediaNamespace,
-  type DrivePayload, type SyncEnvelope, type WorkspacePayload, type WorkspaceConflict,
+  advanceHlcLocal, canonicalJsonStringify, deviceShortId, mergeSyncEnvelope, titleLogicalKey, toMediaNamespace,
+  type DrivePayload, type ProgressPayload, type SyncEnvelope, type WorkspacePayload, type WorkspaceConflict,
 } from "@media-track/workflow/sync";
 import { DRIVE_MODES_KEY, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CONFIG_KEY, entity, Projection, wireHash } from "./projection";
@@ -85,8 +85,28 @@ export function previewLibrary(local: SyncProjectionRow[], remote: SyncProjectio
   return { local: a.size, remote: b.size, overlap, merged: a.size + b.size - overlap };
 }
 
+function projectedTitleRows(snapshot: SyncProjection): SyncProjectionRow[] {
+  const driveIds = new Set(snapshot.connected_storages
+    .filter(r => portableDriveKey(String(r.provider), String(r.provider_uid)))
+    .map(r => String(r.id)));
+  const aliased = new Set<string>();
+  const aliasRow = snapshot.account_settings.find(r => r.key === SYNC_DRIVE_ALIASES_KEY);
+  if (aliasRow) {
+    for (const id of Object.values(objectValue(aliasRow.value))) {
+      if (typeof id === "string" && id) aliased.add(id);
+    }
+  }
+  const hasDrive = (storageId: string) => storageId === UNSCOPED_STORAGE || driveIds.has(storageId) || aliased.has(storageId);
+  const referenced = new Set<string>();
+  for (const season of snapshot.tracked_seasons) {
+    if (isStagingJanitorId(String(season.id))) continue;
+    if (hasDrive(String(season.connected_storage_id))) referenced.add(String(season.media_title_id));
+  }
+  return snapshot.media_titles.filter(row => referenced.has(String(row.id)));
+}
+
 export function preview(profile: string, local: SyncProjection, remote: SyncProjection, seq: number) {
-  const counts = previewLibrary(local.media_titles, remote.media_titles);
+  const counts = previewLibrary(projectedTitleRows(local), projectedTitleRows(remote));
   const hash = wireHash(canonicalJsonStringify([profile, local, seq]));
   return { ...counts, revision: hash, drives: local.connected_storages.map(r => ({
     id: String(r.id), provider: String(r.provider), label: String(r.label || r.provider),
@@ -163,6 +183,7 @@ export async function importLocal(input: {
   const hlc = advanceHlcLocal(null, now, device);
   const conflicts: WorkspaceConflict[] = [];
   const workspace: Parameters<typeof applyWorkspaceProjection>[1][number][] = [];
+  const deferredSettings: { envelope: SyncEnvelope; remote: ReturnType<typeof current.get> }[] = [];
   const snapshot = original.collect();
   const titles = new Map([...snapshot.values()].filter(r => r.coll === "title")
     .map(r => [r.key, { logicalKey: r.key, deviceId: device, hlc, deleted: false, payload: r.payload }]));
@@ -189,15 +210,32 @@ export async function importLocal(input: {
       }
       continue;
     }
+    let envelope: SyncEnvelope = { logicalKey: key, deviceId: device, hlc, deleted: false, payload };
     if (remote && input.preserveHost) {
       // Existing standalone drive logins always win, even if a signed-in
       // household member has a newer credential epoch for the same UID.
-      if (coll !== "progress" || String(objectValue(payload).lastPlayedAt) <= String(objectValue(remote.payload).lastPlayedAt)) continue;
+      if (coll !== "progress") continue;
+      const remoteProgress = remote.payload as ProgressPayload;
+      const localProgress = payload as ProgressPayload;
+      const remoteAt = Date.parse(String(remoteProgress.lastPlayedAt ?? "")) || 0;
+      const localAt = Date.parse(String(localProgress.lastPlayedAt ?? "")) || 0;
+      const remoteEnv: SyncEnvelope<ProgressPayload> = {
+        logicalKey: key, deviceId: "remote", hlc: advanceHlcLocal(null, remoteAt, "remote"), deleted: false, payload: remoteProgress,
+      };
+      const localEnv: SyncEnvelope<ProgressPayload> = {
+        logicalKey: key, deviceId: device, hlc: advanceHlcLocal(remoteEnv.hlc, Math.max(localAt, remoteAt), device), deleted: false, payload: localProgress,
+      };
+      const merged = mergeSyncEnvelope("progress", remoteEnv, localEnv);
+      if (canonicalJsonStringify(merged.payload) === canonicalJsonStringify(remoteProgress)) continue;
+      envelope = merged;
     } else if (remote && !(coll === "drive" && mode === "local_override")) continue;
     if (remote && coll === "drive" && mode === "local_override") {
       localRefs.push(...revokeDriveReferences(states, accountId, key, device, mode, now));
     }
-    const envelope = { logicalKey: key, deviceId: device, hlc, deleted: false, payload };
+    if (coll === "setting") {
+      deferredSettings.push({ envelope, remote });
+      continue;
+    }
     const parentKey = objectValue(payload).titleKey;
     projection.apply(coll, envelope, remote, typeof parentKey === "string" ? titles.get(parentKey) : undefined);
     if (coll === "drive" && row) {
@@ -213,6 +251,8 @@ export async function importLocal(input: {
       }
     }
   }
+  applyWorkspaceProjection(projection.settings, workspace, conflicts);
+  for (const item of deferredSettings) projection.apply("setting", item.envelope, item.remote);
   if (start) {
     // Preserve this host's local connector configuration. Projection.collect
     // independently filters private endpoints, imported drivers and secrets
@@ -221,7 +261,6 @@ export async function importLocal(input: {
       if (key === "discovery:v1:registry" || key.startsWith("discovery:v1:secret:")) projection.settings.set(key, value);
     }
   }
-  applyWorkspaceProjection(projection.settings, workspace, conflicts);
   const projected = projection.collect();
   for (const [identity, item] of snapshot) if (item.coll === "subtitle" && item.row && !current.has(identity)) {
     const target = projected.get(identity)?.row;

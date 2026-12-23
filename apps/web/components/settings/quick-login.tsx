@@ -22,11 +22,19 @@ export function QuickLoginCode() {
       if (dismissed) return;
       dismissed = true;
       clearInterval(timer);
+      setQr(undefined);
+      tick(0);
       if (issued) void submitSyncRequest({ op: "revoke-quick" }, scope);
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      revoke();
+      setFailed(true);
     };
     // Start after mount so a strict-mode probe cannot issue a second ticket.
     const start = setTimeout(() => {
       window.addEventListener("pagehide", revoke);
+      window.addEventListener("pageshow", onPageShow);
       void run({ op: "quick" }).then(data => {
         if (!data?.qr) {
           if (!dismissed) setFailed(true);
@@ -49,6 +57,7 @@ export function QuickLoginCode() {
     return () => {
       clearTimeout(start);
       window.removeEventListener("pagehide", revoke);
+      window.removeEventListener("pageshow", onPageShow);
       revoke();
     };
   }, [run, scope, attempt]);

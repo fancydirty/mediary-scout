@@ -176,7 +176,17 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         payload = projectEpisodeChanges(payload as EpisodePayload, prev?.payload as EpisodePayload | null, clock);
       }
       const authored: SyncEnvelope = { logicalKey: key, hlc: clock, deviceId: this.deviceId, deleted: false, payload };
-      const envelope = prev ? mergeSyncEnvelope(data.coll, prev, authored) : authored;
+      // Managed personal progress slots are single-author snapshots. Avoid
+      // merging against an older local slot so switching to a shorter edition
+      // publishes the exact resolved duration instead of carrying mergeState.
+      let envelope: SyncEnvelope;
+      if (scoped && data.coll === "progress") {
+        envelope = authored;
+      } else if (prev) {
+        envelope = mergeSyncEnvelope(data.coll, prev, authored);
+      } else {
+        envelope = authored;
+      }
       const write = this.state(data.coll, envelope, projectionHash, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null);
       writes.push(write);
       if (data.coll === "episode" && payloadHash(payload) !== projectionHash) {

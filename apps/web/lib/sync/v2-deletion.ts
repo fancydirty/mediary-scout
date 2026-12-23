@@ -20,14 +20,19 @@ function parseReceipt(raw: string): Receipt | null {
 export async function keepReceipt({ local, profile, keys }: Storage, receipt: string, scope?: string) {
   const id = newKeyId();
   const key = await keys("create", id);
+  let committed = false;
   try {
     const prior = await local.getAccountSetting(profile, name);
     const box = seal(key, name, { receipt, scope });
     if (!await local.compareAndSetAccountSetting(profile, name, prior, JSON.stringify({ id, box }))) {
       throw new CinemaError("local_changed");
     }
+    committed = true;
     const old = prior ? parseReceipt(prior) : null;
     if (old) await keys("destroy", old.id);
+  } catch (err) {
+    if (!committed) await keys("destroy", id).catch(() => {});
+    throw err;
   } finally { key.fill(0); }
 }
 

@@ -4,7 +4,7 @@ import { statfs } from "node:fs/promises";
 import { readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
   MediarySyncV2Client, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
-  base64UrlToBytes, deriveCinemaKeys, runSyncCycle, sha256Hex,
+  base64UrlToBytes, deriveCinemaKeys, resolveSyncOrigin, runSyncCycle, sha256Hex,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
@@ -39,7 +39,7 @@ type Auth = {
 };
 interface Disk {
   phase: Phase; installId?: string; partition?: string; chunks?: number; revision?: string;
-  remoteReleasePending?: boolean; removed?: boolean;
+  remoteReleasePending?: boolean; removed?: boolean; hostRestorePending?: boolean;
 }
 interface Options {
   local: WorkflowRepository; profile: string; dataDir: string; connectionString?: string; keys: ProtectedKeys;
@@ -76,12 +76,13 @@ export class ManagedCinema {
   private lease: VerifiedDeviceLease | null = null;
   private online = false;
   private ticket: HostTicket | null = null;
-  private started?: Promise<void>;
+  private started: Promise<void> | undefined;
   private pending = Promise.resolve();
   private cycle: Promise<ManagedReply> | undefined;
   private cutoff: ReturnType<typeof setTimeout> | undefined;
   private bucket = new AbortController();
   private activeWrites = 0;
+  private destructiveInFlight = false;
   private counts: { pulled: number; pushed: number; remainingConflicts: number; skippedOversized: number } | undefined;
   get lastCycle() { return this.counts; }
   private lastView = "";
@@ -140,7 +141,14 @@ export class ManagedCinema {
 
   async start() {
     if (this.stopped) throw unavailable();
-    return this.started ??= this.restore();
+    if (!this.started) {
+      const task = this.restore();
+      this.started = task;
+      task.catch(() => {
+        if (this.started === task) this.started = undefined;
+      });
+    }
+    return this.started;
   }
 
   private async restore() {
@@ -176,6 +184,13 @@ export class ManagedCinema {
         throw unavailable();
       }
       this.lease = claim;
+      if (this.disk.hostRestorePending && this.role === "host" && this.disk.phase === "mounted") {
+        await this.open();
+        await this.keepHostWork(true, true);
+        await this.purge();
+        this.publish();
+        return;
+      }
       if (this.disk.phase === "mounted" && permits(this.inspect().decision)) await this.open();
     } else if (phase !== "account") throw unavailable();
     else if (partition) {
@@ -387,7 +402,7 @@ export class ManagedCinema {
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
       online: this.online, epoch: m?.hostEpoch ?? null, passEnd, hostExpired,
-      purgeAt: expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null,
+      purgeAt: auth?.account?.purgeAt ?? (expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null),
       serverNow: now, observedAt: auth?.observedAt ?? null, lastSuccessAt: auth?.lastSuccessAt ?? null,
       mayBill: decision.mayBill && !!auth?.account?.rights.mayBill, mayRequestOwnDeletion: holder,
       mayDispatch: decision.mayDispatch, mayRunCinemaJobs: decision.mayRunCinemaJobs,
@@ -428,7 +443,7 @@ export class ManagedCinema {
     return details;
   }
 
-  private async accept(grant: DeviceGrant, phase: Phase, ownerVerified?: boolean) {
+  private async accept(grant: DeviceGrant, phase: Phase, ownerVerified?: boolean, initialDriveModes?: DriveModes) {
     const first = !this.partitionId;
     const previous = this.auth!.member;
     if (previous && (previous.accountId !== grant.accountId || previous.slot !== grant.slot ||
@@ -443,11 +458,22 @@ export class ManagedCinema {
       // cannot strand a working copy outside the local recovery record.
       await this.save({ ...this.disk, phase: "account", partition: id });
     }
-    const repo = await this.open(first);
-    const key = await this.options.keys("get", id);
+    let repo: WorkflowRepository;
     let secrets: string;
-    try { secrets = seal(key, JSON.stringify([accountId, incarnation, slot, hostEpoch]), { masterKey, deviceSessionToken }); }
-    finally { key.fill(0); }
+    try {
+      repo = await this.open(first);
+      const key = await this.options.keys("get", id);
+      try { secrets = seal(key, JSON.stringify([accountId, incarnation, slot, hostEpoch]), { masterKey, deviceSessionToken }); }
+      finally { key.fill(0); }
+    } catch (err) {
+      if (first) {
+        await this.unmount().catch(() => {});
+        await this.options.keys("destroy", id).catch(() => {});
+        await erasePartition(this.options, id).catch(() => {});
+        await this.save({ phase: "account", ...(this.disk.installId ? { installId: this.disk.installId } : {}) }).catch(() => {});
+      }
+      throw err;
+    }
     this.lease = grant.verifiedLease;
     this.online = true;
     this.sampleServerTime(grant.serverTime);
@@ -475,6 +501,9 @@ export class ManagedCinema {
         await repo.upsertSyncStateRecord!({ accountId: this.profile, coll: "retired_run", logicalKey: runId,
           remoteRev: 0, localHash: runId, pushedHash: runId, envelopeJson: "{}", updatedAt: new Date(grant.serverTime).toISOString() });
       }
+    }
+    if (initialDriveModes) {
+      await repo.setAccountSetting(this.profile, DRIVE_MODES_KEY, JSON.stringify(initialDriveModes));
     }
     await repo.setAccountSetting(this.profile, CONFIG_KEY, JSON.stringify({ ...prior, enabled: true, managed: true,
       deviceId: slot, configGeneration: hostEpoch, role: role === "host" ? "primary" : "follower", vaultId, incarnation,
@@ -538,8 +567,9 @@ export class ManagedCinema {
     }
   }
 
-  private async failure(err: unknown) {
-    if (!this.auth?.member || this.disk.phase === "purge_pending" || retryable(err)) return;
+  private async failure(err: unknown, expectedScope?: string) {
+    if (!this.auth?.member || this.disk.phase === "purge_pending" || this.disk.hostRestorePending || retryable(err)) return;
+    if (expectedScope && this.viewScope() !== expectedScope) return;
     this.ticket = null;
     this.online = false;
     if (revoked(err)) {
@@ -603,7 +633,7 @@ export class ManagedCinema {
     const ctx = await this.context();
     if (ctx.grant.hostEpoch > 1) {
       const { ticket } = await readHostTicket(ctx.repo, this.profile);
-      if (ticket?.times?.length && ticket.hostEpoch < ctx.grant.hostEpoch) {
+      if (Array.isArray(ticket?.times) && ticket.hostEpoch < ctx.grant.hostEpoch) {
         // Adopt the cinema schedule inside its own partition. The previous
         // local-only schedule is still there after an exit.
         await ctx.repo.setSetting("daily_sweep_times", JSON.stringify(ticket.times));
@@ -682,8 +712,7 @@ export class ManagedCinema {
         sharingVersion: 1, library: "cloud-only", ...(this.owner().cinema ? { expectedIncarnation: this.owner().cinema!.incarnation } : {}),
       });
       if (grant.role === "host") throw new CinemaError("use_host_recovery");
-      await this.accept(grant, "preview", !ticket);
-      await this.db!.repo.setAccountSetting(this.profile, DRIVE_MODES_KEY, JSON.stringify({ ...prior, ...selection }));
+      await this.accept(grant, "preview", !ticket, { ...(prior as DriveModes), ...selection });
     } else if (this.disk.phase !== "preview" || !await this.refresh()) throw unavailable();
     const snapshot = await this.replica(true);
     const local = await this.original();
@@ -725,15 +754,28 @@ export class ManagedCinema {
     }
   }
 
+  private async snapshotHostWorkIfMounted(): Promise<SyncProjection | undefined> {
+    const m = this.auth?.member;
+    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || this.auth?.status === "needs-host") return undefined;
+    if (!this.directory) throw unavailable();
+    const repo = await this.open(false);
+    if (!repo.readSyncProjection) throw new CinemaError("durable_repository_required");
+    return repo.readSyncProjection(this.profile);
+  }
+
   /** Preserve the current host's working library before a verified erase.
    * Independent logins already live in the original profile. Neither a remote
    * credential nor a cinema session is an admissible standalone login. */
-  private async keepHostWork(skipRemoteCheck = false) {
+  private async keepHostWork(skipRemoteCheck = false, required = false, preSnapshot?: SyncProjection) {
     const m = this.auth?.member;
-    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || !this.directory || this.auth?.status === "needs-host") return;
-    const repo = await this.currentRepository();
+    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || this.auth?.status === "needs-host") return;
+    if (!this.directory) {
+      if (required) throw unavailable();
+      return;
+    }
+    const repo = preSnapshot ? undefined : (this.db?.repo ?? await this.open(false));
     if (!skipRemoteCheck) await this.verifyHostAssignment(await this.client(), this.owner());
-    const work = await repo.readSyncProjection!(this.profile);
+    const work = preSnapshot ?? await repo!.readSyncProjection!(this.profile);
     const drives = work.connected_storages.map(row => ({ ...row, payload: "{}", status: "frozen",
       frozen_reason: "请在本机重新登录网盘。", frozen_at: new Date().toISOString() }));
     await importLocal({ repo: this.options.local, accountId: this.profile, device: m.slot, start: false,
@@ -780,7 +822,7 @@ export class ManagedCinema {
     const identity = member && { accountId: member.accountId, incarnation: member.incarnation,
       slot: member.slot, hostEpoch: member.hostEpoch };
     const account = this.auth?.account;
-    const client = this.auth && this.online ? await this.client().catch(() => null) : null;
+    const client = this.auth && (member || account) ? await this.client().catch(() => null) : null;
     // Do not wait for DNS, logout or a seat release before disconnecting
     // local access. Only the installation proof is needed to release a slot.
     await this.purge(false, !!member);
@@ -875,7 +917,8 @@ export class ManagedCinema {
           const changed = await acceptRequests(await hostOrders(context, t => this.execute(t)));
           const { answerCueQueries } = await import("./viewer-answer");
           if (await answerCueQueries({ repo: this.repository, accountId: this.profile }, { deviceId: context.grant.slot,
-            hostEpoch: context.grant.hostEpoch, peers: this.auth.devices?.map(d => d.slot) ?? [], signal: this.signal }) || changed) await this.replica();
+            hostEpoch: context.grant.hostEpoch, peers: this.auth.devices?.map(d => d.slot) ?? [], signal: this.signal,
+            now: () => this.estimatedServerNow() }) || changed) await this.replica();
         }
       }
       this.publish();
@@ -893,7 +936,11 @@ export class ManagedCinema {
   }
 
   async action(request: ManagedAction, expectedScope?: string): Promise<ManagedReply> {
-    await this.start();
+    try {
+      await this.start();
+    } catch (err) {
+      if ((request.op !== "leave" && request.op !== "cancel") || this.disk.phase === "standalone") throw err;
+    }
     if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
     if (request.op === "sync" && this.cycle) return this.cycle;
     const task = this.exclusive(async () => {
@@ -916,7 +963,7 @@ export class ManagedCinema {
     if (a.op === "deletion-status") {
       let deletion: "queued" | "sweeping" | "done";
       try {
-        deletion = await receiptStatus(this.options);
+        deletion = await receiptStatus(this.options, false);
       } catch (err) {
         if (err instanceof SyncHttpError && err.status === 401) {
           await clearReceipt(this.options);
@@ -932,9 +979,10 @@ export class ManagedCinema {
         throw err;
       }
       if (this.auth?.awaitingDeletion) {
-        await this.keepHostWork(true);
+        await this.keepHostWork(true, true);
         await this.purge();
       }
+      if (deletion === "done") await clearReceipt(this.options);
       this.deletionPending = deletion !== "done";
       this.publish();
       return { deletion };
@@ -1016,8 +1064,7 @@ export class ManagedCinema {
         }
         auth.account = session;
         await this.save();
-        const domain = this.options.audience === "sync-test" ? "sync-test" : "sync";
-        return { checkout: "https://" + domain + ".mediaryscout.app/checkout" };
+        return { checkout: resolveSyncOrigin(this.options.audience) + "/checkout" };
       }
       case "cancel-order": {
         this.owner();
@@ -1101,49 +1148,59 @@ export class ManagedCinema {
       case "wipe": case "delete-account": {
         if (this.activeWrites) throw new CinemaError("busy");
         if (!this.intent || this.intent.proof !== a.proof || !a.confirm) throw new CinemaError("challenge_required");
-        const { value } = this.intent;
-        this.intent = undefined;
-        const client = await this.client(), owner = this.owner();
-        if (a.op === "wipe") {
-          if (!("cinemaIntent" in value) || value.purpose !== "wipe_cinema" || !auth.member || this.role !== "host") throw unavailable();
-          await this.verifyHostAssignment(client, owner);
-          await client.wipe(owner, value, auth.member.incarnation, true);
-          await this.keepHostWork(true);
-          await this.purge();
-          break;
-        }
-        if (!("deletionIntent" in value)) throw new CinemaError("challenge_required");
-        await this.verifyHostAssignment(client, owner);
-        await keepReceipt(this.options, value.receipt, auth.scope);
-        this.deletionPending = auth.awaitingDeletion = true;
-        await this.save();
-        try { await client.deleteAccount(owner, value); }
-        catch (error) {
-          if (!transient(error)) {
-            await clearReceipt(this.options);
-            this.deletionPending = false;
-            delete auth.awaitingDeletion;
-            await this.save();
-            throw error;
+        this.destructiveInFlight = true;
+        try {
+          if (this.activeWrites) throw new CinemaError("busy");
+          const { value } = this.intent;
+          this.intent = undefined;
+          const client = await this.client(), owner = this.owner();
+          if (a.op === "wipe") {
+            if (!("cinemaIntent" in value) || value.purpose !== "wipe_cinema" || !auth.member || this.role !== "host") throw unavailable();
+            await this.verifyHostAssignment(client, owner);
+            const snapshot = await this.snapshotHostWorkIfMounted();
+            await client.wipe(owner, value, auth.member.incarnation, true);
+            if (snapshot) await this.save({ ...this.disk, hostRestorePending: true });
+            await this.keepHostWork(true, true, snapshot);
+            await this.purge();
+            break;
           }
-          // A lost response is not proof of receipt. Recover only by the
-          // independent receipt, never repeat a destructive call.
-          try {
-            await receiptStatus(this.options, false);
-          } catch (receiptError) {
-            if (receiptError instanceof SyncHttpError && receiptError.status === 401) {
+          if (!("deletionIntent" in value)) throw new CinemaError("challenge_required");
+          await this.verifyHostAssignment(client, owner);
+          const snapshot = await this.snapshotHostWorkIfMounted();
+          await keepReceipt(this.options, value.receipt, auth.scope);
+          this.deletionPending = auth.awaitingDeletion = true;
+          await this.save();
+          try { await client.deleteAccount(owner, value); }
+          catch (error) {
+            if (!transient(error)) {
               await clearReceipt(this.options);
               this.deletionPending = false;
               delete auth.awaitingDeletion;
               await this.save();
-              throw new CinemaError("receipt_unavailable", 404);
+              throw error;
             }
-            throw receiptError;
+            // A lost response is not proof of receipt. Recover only by the
+            // independent receipt, never repeat a destructive call.
+            try {
+              await receiptStatus(this.options, false);
+            } catch (receiptError) {
+              if (receiptError instanceof SyncHttpError && receiptError.status === 401) {
+                await clearReceipt(this.options);
+                this.deletionPending = false;
+                delete auth.awaitingDeletion;
+                await this.save();
+                throw new CinemaError("receipt_unavailable", 404);
+              }
+              throw receiptError;
+            }
           }
+          if (snapshot) await this.save({ ...this.disk, hostRestorePending: true });
+          await this.keepHostWork(true, true, snapshot);
+          await this.purge();
+          return { deletion: "queued" };
+        } finally {
+          this.destructiveInFlight = false;
         }
-        await this.keepHostWork(true);
-        await this.purge();
-        return { deletion: "queued" };
       }
     }
     return {};
@@ -1157,12 +1214,25 @@ export class ManagedCinema {
 
   async gate(runId?: string) {
     await this.start();
+    const origin = {
+      partition: this.partitionId,
+      scope: this.auth ? this.viewScope() : undefined,
+      signal: this.bucket.signal,
+    };
     // Refresh rotates the data bearer. A concurrent patrol admission must
     // not revoke that fresh grant by checking an obsolete token and retrying.
-    return this.exclusive(() => this.checkGate(runId));
+    return this.exclusive(() => this.checkGate(runId, origin));
   }
 
-  private async checkGate(runId?: string) {
+  private async checkGate(runId?: string, origin?: { partition: string | undefined; scope: string | undefined; signal: AbortSignal }) {
+    const captured = origin ?? {
+      partition: this.partitionId,
+      scope: this.auth ? this.viewScope() : undefined,
+      signal: this.bucket.signal,
+    };
+    const stale = () => captured.signal.aborted || this.partitionId !== captured.partition ||
+      (this.auth ? this.viewScope() : undefined) !== captured.scope;
+    if (stale()) return false;
     if (!this.attached) return !this.legacy;
     if (this.role !== "host" || this.auth?.draining || this.disk.phase !== "mounted") return false;
     try {
@@ -1177,25 +1247,28 @@ export class ManagedCinema {
           const config = objectValue(await this.db.repo.getAccountSetting(this.profile, CONFIG_KEY));
           if (Object.values(objectValue(config.heldTickets)).some(item => objectValue(item).workflowRunId === runId)) return false;
         }
-        return true;
+        return !stale();
       }
       if (!decision.mayRunCinemaJobs) return false;
       const ctx = await this.context();
       if (runId && !await checkOrder(await hostOrders(ctx, t => this.execute(t)), runId, now)) return false;
       const status = await ctx.client.status();
+      if (stale()) return false;
       return status.incarnation === ctx.grant.incarnation && status.serverTime < (this.ticket?.expiresAt ?? 0) &&
         this.epoch === ctx.grant.hostEpoch && await this.maySchedule();
     } catch (err) {
-      if (!this.auth?.draining && !retryable(err)) {
-        await this.failure(err);
-        if (!transient(err) && this.auth?.member) await this.refresh().catch(() => false);
+      if (!stale() && !this.auth?.draining && !retryable(err)) {
+        await this.failure(err, captured.scope);
+        if (!stale() && !transient(err) && this.auth?.member) await this.refresh().catch(() => false);
       }
       return false;
     }
   }
 
   async write<T>(invoke: () => Promise<T>, signal: AbortSignal, runId?: string): Promise<T> {
-    if (signal.aborted || !await this.gate(runId) || signal.aborted) throw new CinemaError("write_ticket_required", 403);
+    if (this.destructiveInFlight || signal.aborted || !await this.gate(runId) || signal.aborted || this.destructiveInFlight) {
+      throw new CinemaError("write_ticket_required", 403);
+    }
     ++this.activeWrites;
     try { return await invoke(); } finally { --this.activeWrites; }
   }
@@ -1204,9 +1277,12 @@ export class ManagedCinema {
     const { decision, now } = this.inspect();
     if (decision.access.view === "solo" && decision.access.scope === "current-host" && !this.auth?.draining) return run();
     if (!decision.mayDispatch) throw unavailable();
-    const ctx = await this.context();
-    if (this.role !== "host") return dispatchRequest(ctx, driveKey, order, now);
+    if (this.role !== "host") {
+      const ctx = await this.context();
+      return dispatchRequest(ctx, driveKey, order, now);
+    }
     if (!await this.gate()) throw unavailable();
+    const ctx = await this.context();
     return routeOrder(await hostOrders(ctx, t => this.execute(t)), driveKey, order, run);
   }
 
@@ -1260,8 +1336,11 @@ export class ManagedCinema {
     return { vaultId: member.vaultId, deviceId: member.slot, generation: member.hostEpoch,
       times, completed: this.ticket.completed ?? null };
   }
-  async completeSchedule(epoch: number, date: string, slots: string[]) {
-    if (epoch !== this.epoch || !await this.gate() || !this.ticket) return false;
+  async completeSchedule(expected: { vaultId: string; deviceId: string; generation: number }, date: string, slots: string[]) {
+    const member = this.auth?.member;
+    if (!member || member.vaultId !== expected.vaultId || member.slot !== expected.deviceId ||
+        member.hostEpoch !== expected.generation) return false;
+    if (!await this.gate() || !this.ticket) return false;
     const old = this.ticket.completed;
     if (old && old.date > date) return true;
     const completed = { date, slots: [...new Set([...(old?.date === date ? old.slots : []), ...slots])] };

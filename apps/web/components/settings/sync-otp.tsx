@@ -19,6 +19,9 @@ export function EmailCode({ address, busy, resendAt, onVerify, onResend, onSwap 
   const input = useRef<HTMLInputElement>(null);
   const left = Math.max(0, Math.ceil((resendAt - now) / 1000));
   useEffect(() => {
+    tick(Date.now());
+  }, [resendAt]);
+  useEffect(() => {
     if (!busy) { input.current?.focus(); input.current?.select(); }
   }, [busy]);
   useEffect(() => {

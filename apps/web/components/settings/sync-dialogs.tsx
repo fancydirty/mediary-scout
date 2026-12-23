@@ -74,13 +74,16 @@ function Receipt() {
 }
 
 type Step = SyncScreen | "otp" | "merge" | "final" | "waiting";
-function Flow({ start }: { start: SyncScreen }) {
+function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => void }) {
   const { summary: s, account, run, busy, close, open, refresh, clearMessage, error } = useCinemaAccount();
-  const [step, change] = useState<Step>(start);
+  const [step, changeState] = useState<Step>(start);
+  const change = (next: Step) => { changeState(next); onStep?.(next); };
   const [email, edit] = useState("");
   const [resendAt, resend] = useState(0);
   const [modes, setModes] = useState<Modes>({});
-  const [consent, setConsent] = useState(false);
+  const [consentedSignature, setConsentedSignature] = useState<string | null>(null);
+  const [openedCheckout, setOpenedCheckout] = useState(false);
+  const wasPendingAccount = useRef(false);
   const [plan, select] = useState<"handoff" | "takeover" | "replace">(start === "replace" ? "replace" : "handoff");
   const [preview, setPreview] = useState<AccountView["preview"]>();
   const [link, setLink] = useState("");
@@ -90,6 +93,12 @@ function Flow({ start }: { start: SyncScreen }) {
     start === "account" || start === "roster";
   const active = useRef(true);
   const disabled = !!busy;
+
+  useEffect(() => {
+    if (account?.accountState === "wiping" || account?.accountState === "preparing") {
+      wasPendingAccount.current = true;
+    }
+  }, [account?.accountState]);
 
   useEffect(() => {
     active.current = true;
@@ -116,6 +125,9 @@ function Flow({ start }: { start: SyncScreen }) {
   const purpose = remove ? "delete_account" : start === "wipe" ? "wipe_cinema" : "switch_host";
   const drives = account?.drives ?? [];
   const choices = Object.fromEntries(drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]));
+  const driveSignature = JSON.stringify(drives.map(d => [d.storageId, choices[d.storageId]]).sort(([a], [b]) => a!.localeCompare(b!)));
+  const driveIdsKey = JSON.stringify(drives.map(d => d.storageId).sort());
+  const consent = consentedSignature !== null && consentedSignature === driveSignature;
   const home = (data: AccountView) => {
     if (data.enabled && data.phase === "mounted") {
       if (window.location.pathname === "/welcome") window.location.replace("/");
@@ -132,7 +144,8 @@ function Flow({ start }: { start: SyncScreen }) {
   async function send() {
     const data = await run(sensitive ? { op: "challenge", purpose } : { op: "send", email: email.trim() });
     if (!data || !active.current) return;
-    resend(Date.now() + 60_000);
+    const waitMs = data.resendAt && data.serverNow ? Math.max(0, data.resendAt - data.serverNow) : 60_000;
+    resend(Date.now() + waitMs);
     change("otp");
   }
 
@@ -173,29 +186,47 @@ function Flow({ start }: { start: SyncScreen }) {
     if (!data?.checkout || !active.current) return;
     if (!/^https:\/\/sync(?:-test)?\.mediaryscout\.app\/checkout$/.test(data.checkout) || !data.mayBill) return;
     if (!data.enabled && data.passEnd && data.passEnd > data.serverNow) { change("consent"); return; }
+    setOpenedCheckout(true);
     setLink(data.checkout);
     change("checkout");
   }
 
   async function join(data: AccountView) {
-    if (data.hasCinema && (data.surface === "nas" || data.accountState === "needs_host")) {
+    const unjoinedWithLocal = !data.enabled && (data.hasLocalLibrary || data.hasLocalDrives);
+    if (data.hasCinema && !unjoinedWithLocal && (data.surface === "nas" || data.accountState === "needs_host")) {
       open("switch");
       return;
     }
     const result = await run(data.hasCinema ? { op: "preview", driveModes: choices } : { op: "start", driveModes: choices });
     if (!result || !active.current) return;
-    if (result.preview) { setPreview(result.preview); change("merge"); }
-    else home(result);
+    if (result.preview) {
+      const nextDriveIdsKey = JSON.stringify(result.preview.drives.map(d => d.id).sort());
+      if (consentedSignature !== null && nextDriveIdsKey !== driveIdsKey) {
+        setConsentedSignature(null);
+        setPreview(undefined);
+        change("consent");
+        return;
+      }
+      setPreview(result.preview);
+      change("merge");
+    } else home(result);
   }
 
   async function recheck() {
     const result = await run({ op: "check" });
     if (!result) return;
     if (result.enabled) { if (result.access.view === "cinema") { close(); refresh(); } return; }
-    if (result.accountState === "wiping" || result.accountState === "preparing") { change("waiting"); return; }
+    if (result.accountState === "wiping" || result.accountState === "preparing") {
+      wasPendingAccount.current = true;
+      change("waiting");
+      return;
+    }
     if ((result.passEnd ?? 0) > result.serverNow) {
       if (consent) await join(result);
       else change("consent");
+    } else if (wasPendingAccount.current && !openedCheckout) {
+      wasPendingAccount.current = false;
+      change("consent");
     } else change("waiting");
   }
 
@@ -232,10 +263,10 @@ function Flow({ start }: { start: SyncScreen }) {
     case "consent": {
       const paid = (account?.passEnd ?? 0) > (account?.serverNow ?? 0);
       return <Summary title="确认同步范围" body="共享片库、进度和 Cue 偏好。巡影托管影院密钥。原始聊天、附件和私网连接器留在本机。">
-        <DriveChoices drives={drives} modes={modes} disabled={disabled} choose={(id, mode) => { setModes({ ...modes, [id]: mode }); setConsent(false); }} />
+        <DriveChoices drives={drives} modes={modes} disabled={disabled} choose={(id, mode) => { setModes({ ...modes, [id]: mode }); setConsentedSignature(null); }} />
         <p className="m2-pref-note">组内共用的登录可用于其他设备播放。仅本机登录的凭证不会上传。</p>
         <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
-          onChange={e => setConsent(e.currentTarget.checked)} />我已核对每个网盘，同意按以上范围同步</label>
+          onChange={e => setConsentedSignature(e.currentTarget.checked ? driveSignature : null)} />我已核对每个网盘，同意按以上范围同步</label>
         <Button disabled={!consent || !account || disabled} className="w-full" onClick={() => {
           if (account && paid) void join(account); else void checkout();
         }}>{!paid ? "前往开通通行证" : account?.hasCinema ? "继续连接影院" : "将这台设为影院主机"}</Button>
@@ -255,7 +286,20 @@ function Flow({ start }: { start: SyncScreen }) {
           <span>仅使用云端片库<span className="m2-pref-note">原库留在本机，不上传任何本机作品。</span></span><ChevronRight size={18} /></button>
         {error && <button className="m2-sync-safe" onClick={async () => {
           const result = await run({ op: "preview" });
-          if (result?.preview) setPreview(result.preview);
+          if (!result || !active.current) return;
+          if (!result.preview) {
+            setPreview(undefined);
+            home(result);
+            return;
+          }
+          const nextDriveIdsKey = JSON.stringify(result.preview.drives.map(d => d.id).sort());
+          if (nextDriveIdsKey !== JSON.stringify(preview.drives.map(d => d.id).sort())) {
+            setConsentedSignature(null);
+            setPreview(undefined);
+            change("consent");
+            return;
+          }
+          setPreview(result.preview);
         }}>刷新预览</button>}
         {cancelButton("暂不加入")}
       </Summary>;
@@ -263,12 +307,20 @@ function Flow({ start }: { start: SyncScreen }) {
     case "checkout": case "waiting": {
       const wiping = account?.accountState === "wiping";
       const missingLink = step === "checkout" && !link && !busy;
-      return <Summary title={step === "checkout" ? "同步通行证" : wiping ? "正在清理云端副本" : account?.accountState === "preparing"
-        ? "等主机准备好" : "尚未核实付款"} body={step === "checkout"
-        ? missingLink
+      let heading = "尚未核实付款";
+      let description: ReactNode = "完成后重新检查状态即可，请勿重复下单。";
+      if (step === "checkout") {
+        heading = "同步通行证";
+        description = missingLink
           ? "暂时无法打开结账页，请重新获取。"
-          : <>请在结账页使用同一邮箱 <strong>{account?.email}</strong>，核单后回到这里。月卡 ¥10 / 30 天，年卡 ¥68 / 365 天。一次付清，不自动续费。</>
-        : wiping ? "旧云端副本无法恢复，请等清理完成后再继续。" : "完成后重新检查状态即可，请勿重复下单。"}>
+          : <>请在结账页使用同一邮箱 <strong>{account?.email}</strong>，核单后回到这里。月卡 ¥10 / 30 天，年卡 ¥68 / 365 天。一次付清，不自动续费。</>;
+      } else if (wiping) {
+        heading = "正在清理云端副本";
+        description = "旧云端副本无法恢复，请等清理完成后再继续。";
+      } else if (account?.accountState === "preparing") {
+        heading = "等主机准备好";
+      }
+      return <Summary title={heading} body={description}>
         {link && <Button asChild className="w-full"><a href={link} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">打开结账页 <ArrowUpRight size={16} /></a></Button>}
         {missingLink && <Button className="w-full" disabled={disabled} onClick={() => void checkout()}>重新获取结账页</Button>}
         <Button className="mt-3 w-full" variant="secondary" disabled={disabled} onClick={() => void recheck()}><RefreshCw size={16} />重新检查状态</Button>
@@ -284,16 +336,21 @@ function Flow({ start }: { start: SyncScreen }) {
       <button className="m2-sync-safe" onClick={() => open("leave")}>退出登录</button>
       <button className="m2-sync-safe" onClick={() => open("privacy")}>数据与隐私</button>
     </Summary>;
-    case "switch": case "replace": return <Summary title="将这台设为影院主机？" body="新主机将接手找片和追更。旧主机尚未上传的变化无法找回，仅在原机登录的网盘和私网连接器需要重新连接。">
-      {start === "switch" && s.enabled && <label className="m2-sync-confirm"><input type="checkbox" checked={plan === "takeover"}
-        onChange={e => select(e.currentTarget.checked ? "takeover" : "handoff")} />原主机已失联，按上次同步的版本接管</label>}
-      {start === "replace" && <p className="m2-pref-note">将移除故障主机并使用它的席位。</p>}
-      <Button className="w-full" disabled={disabled || !s.holder} onClick={() => {
-        if (!s.enabled && start !== "replace") select("takeover");
-        void send();
-      }}>发送邮箱验证码</Button>
-      {cancelButton("取消")}
-    </Summary>;
+    case "switch": case "replace": {
+      const blockedByLocal = !s.enabled && (s.hasLocalLibrary || s.hasLocalDrives);
+      return <Summary title="将这台设为影院主机？" body={blockedByLocal
+        ? "本机已有片库或网盘，无法直接切换为主机。请先退出当前步骤并完成合并预览确认。"
+        : "新主机将接手找片和追更。旧主机尚未上传的变化无法找回，仅在原机登录的网盘和私网连接器需要重新连接。"}>
+        {!blockedByLocal && start === "switch" && s.enabled && <label className="m2-sync-confirm"><input type="checkbox" checked={plan === "takeover"}
+          onChange={e => select(e.currentTarget.checked ? "takeover" : "handoff")} />原主机已失联，按上次同步的版本接管</label>}
+        {!blockedByLocal && start === "replace" && <p className="m2-pref-note">将移除故障主机并使用它的席位。</p>}
+        <Button className="w-full" disabled={disabled || !s.holder || blockedByLocal} onClick={() => {
+          if (!s.enabled && start !== "replace") select("takeover");
+          void send();
+        }}>发送邮箱验证码</Button>
+        {cancelButton("取消")}
+      </Summary>;
+    }
     case "leave": return <Summary title={s.role === "host" ? "主机退出同步组？" : "退出这座影院？"} body={mobile
       ? "只清除这台手机上的共享副本。其他设备上的影院和网盘原片不受影响。"
       : <>{s.role === "host" ? "其他设备将暂停连接，直到设置新主机。" : "本机将清除影院共享副本、缓存和共享登录。"}
@@ -337,10 +394,12 @@ async function submitDiscard(issued: { id: string; scope: string }) {
 
 export function SyncDialogs() {
   const { screen, summary, trigger, close, open, run, busy, error, notice } = useCinemaAccount();
+  const [step, setStep] = useState<Step | null>(screen);
+  useEffect(() => { setStep(screen); }, [screen]);
   if (!screen) return null;
   const dismiss = async () => {
-    if (busy && screen !== "quick" && !(screen === "scan" && busy !== "redeem")) return;
-    if (summary?.phase === "preview" && !await run({ op: "cancel" })) return;
+    if (busy && step !== "quick" && !(step === "scan" && busy !== "redeem")) return;
+    if ((step === "merge" || summary?.phase === "preview") && !await run({ op: "cancel" })) return;
     close();
   };
   return <Dialog open onOpenChange={value => { if (!value) void dismiss(); }}>
@@ -350,7 +409,7 @@ export function SyncDialogs() {
         const safe = (e.currentTarget as HTMLElement).querySelector<HTMLElement>(".m2-sync-safe");
         if (safe) { e.preventDefault(); safe.focus(); }
       }}>
-      <Flow key={screen} start={screen} />
+      <Flow key={screen} start={screen} onStep={setStep} />
       <button className="m2-sync-close" aria-label="关闭" type="button" onClick={() => void dismiss()}><X size={18} /></button>
       {error && <p role="alert" className="m2-sync-error">{error}</p>}
       {error && summary?.holder && summary.hasCinema && !summary.enabled && screen !== "roster" && <button type="button" onClick={() => {

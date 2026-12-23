@@ -9,9 +9,17 @@ import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui
 import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
 
 export const presenceLabel = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" };
-export const deviceIcon = (kind: string, role: string) => kind === "nas" ? Server : kind === "mobile" ? Smartphone : role === "host" ? Monitor : Laptop;
-export const roleLabel = (kind: string, role: string) => role === "host" ? "影院主机" : role === "standby" ? "备用观影电脑"
-  : role === "standalone" ? "本机独立使用" : kind === "mobile" ? "手机" : "观影电脑";
+export const deviceIcon = (kind: string, role: string) => {
+  if (kind === "nas") return Server;
+  if (kind === "mobile") return Smartphone;
+  return role === "host" ? Monitor : Laptop;
+};
+export const roleLabel = (kind: string, role: string) => {
+  if (role === "host") return "影院主机";
+  if (role === "standby") return "备用观影电脑";
+  if (role === "standalone") return "本机独立使用";
+  return kind === "mobile" ? "手机" : "观影电脑";
+};
 
 export function localDate(timestamp: number) {
   return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric", hour: "2-digit",
@@ -85,13 +93,21 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={!standalone && !paused} />)}</ul>
         {!s ? <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p> : standalone ?
           <div className="m2-devices-intro">
-            <p>{s.legacy ? "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。" :
-              s.holder ? s.accountState === "preparing" ? "影院正在准备中。完成首次同步后再检查。" :
-                s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。" :
-                <>在手机或另一台电脑上接着看。<br />最多 5 台设备共享片库、进度和 Cue 偏好。</>}</p>
+            <p>{(() => {
+              if (s.legacy) return "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
+              if (s.holder) {
+                if (s.accountState === "wiping") return "正在清理云端副本。旧副本无法恢复，请等清理完成后再继续。";
+                if (s.accountState === "preparing") return "影院正在准备中。完成首次同步后再检查。";
+                return s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。";
+              }
+              return <>在手机或另一台电脑上接着看。<br />最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。</>;
+            })()}</p>
             <Button disabled={!!busy} onClick={() => action(s.legacy ? "retain" : s.holder ? "consent" : "email")}>
               {s.legacy ? "保留本机片库" : s.holder ? "继续设置同步" : "开通多端同步"}
             </Button>
+            {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
+              <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
+            )}
           </div> : paused ? <div className="m2-devices-intro is-paused">
             <h3>同步已暂停 · 本机照常可用</h3>
             <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
@@ -108,7 +124,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
             </div>
             {s.canIssue && <Button className="mb-[18px] w-full" variant="secondary" disabled={!!busy} onClick={() => action("quick")}><QrCode size={17} />显示快捷登录二维码</Button>}
             {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
-            {full && host && <p className="m2-device-note">已满 5 台，请先移除一台不用的设备。</p>}
+            {full && host && <p className="m2-device-note">已满 {s.limit} 台，请先移除一台不用的设备。</p>}
           </>}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>

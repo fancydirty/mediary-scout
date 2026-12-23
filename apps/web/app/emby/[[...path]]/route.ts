@@ -198,6 +198,17 @@ async function dispatch(
   const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
 
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt += 1) {
+    const preDenial = await mediaDenial(repository, "emby");
+    if (preDenial || signal.aborted) {
+      return preDenial ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    }
+    const managed = managedFor(repository);
+    const managedAttached = !!managed?.attached;
+    // Hosts keep 302 direct play (they degrade to free standalone on expiry,
+    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼).
+    // Attached viewers/standbys must proxy through the server so lease expiry
+    // or demotion hard-cuts active streams without CDN redirect escape.
+    const managedViewer = managedAttached && managed?.role !== "host";
     const result = await handleVirtualEmbyRequest(
       {
         method: request.method,
@@ -210,8 +221,10 @@ async function dispatch(
       },
       {
         repository,
-        resolveDownloadLink: (input) =>
-          resolveCachedDriveDownloadLink({ ...input, cache, signal, repository }),
+        resolveDownloadLink: async (input) => {
+          const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository });
+          return managedViewer ? { ...link, supportsRedirect: false } : link;
+        },
         listDirectoryTree: (input) =>
           listCachedDriveDirectoryTree({
             storage: input.storage,
@@ -229,7 +242,6 @@ async function dispatch(
 
     const lost = await mediaDenial(repository, "emby");
     if (lost || signal.aborted) return lost ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
-    const managedAttached = !!managedFor(repository)?.attached;
     const abortedResponse = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
     const imageCacheControl = managedAttached ? "private, no-store" : "public, max-age=31536000, immutable";
     const subtitleCacheControl = managedAttached ? "private, no-store" : "private, max-age=300";

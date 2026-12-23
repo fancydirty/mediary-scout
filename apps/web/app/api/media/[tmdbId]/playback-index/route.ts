@@ -1,4 +1,4 @@
-import { mediaDenial } from "../../../../../lib/sync/v2-access";
+import { managedFor, mediaDenial } from "../../../../../lib/sync/v2-access";
 import { after, connection, NextResponse, type NextRequest } from "next/server";
 import { isSameOriginMutation } from "../../../../../lib/subtitle-api-auth";
 import { canManageCinema } from "../../../../../lib/sync/access";
@@ -21,10 +21,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ tm
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
   if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   if (!isSameOriginMutation(request) || !await canManageCinema(accountId)) {
     return NextResponse.json({ error: "请在影院主机上操作。" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
   }
   const { tmdbId: raw } = await context.params;
   if (!/^\d+$/.test(raw)) {
@@ -43,6 +48,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ tm
     );
   }
   const current = await getVirtualEmbyBackfillStatus(accountId);
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
   if (current.status === "running") {
     return NextResponse.json(
       { error: "已有校准任务在进行中。", snapshot: current },
@@ -68,8 +76,13 @@ export async function GET(_request: NextRequest) {
   if (!accountId || accountId === "acct_unauthenticated") {
     return NextResponse.json({ error: "请先登录" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
   if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   const snapshot = await getVirtualEmbyBackfillStatus(accountId);
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
   return NextResponse.json({ snapshot }, { headers: { "Cache-Control": "no-store" } });
 }
