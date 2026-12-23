@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { address, billingFixture, device, origin, second, type BillingFixture } from "./billing-fixture.js";
 import { billingConfig } from "./billing-env.js";
-import { normalizeEmail } from "./email.js";
+import { deliverOtp, normalizeEmail, type EmailMessage } from "./email.js";
 import type { Env } from "./index.js";
 import worker from "./index.js";
 import { DAY, MINUTE } from "./store.js";
@@ -69,14 +69,80 @@ it("requires an exact test recipient, rejects oversized bodies and never offers 
   expect((await app.sendRequest()).status).toBe(202);
 });
 
-it("delivers a plain text code once, with identical login response shape before and after registration", async () => {
+it.each([
+  ["login", "登录同步账号", "输入下方验证码完成登录", "#17663c", "#76e09e"],
+  ["switch_host", "更换影院主机", "旧主机未同步的变化不会随之转移", "rgb(128,80,6)", "#ffcb76"],
+  ["wipe_cinema", "清空云端影院", "验证后还需确认，清空无法撤销", "#a43227", "#ff9a8c"],
+  ["delete_account", "永久注销同步账号", "注销不会自动退款", "#a43227", "#ff9a8c"],
+] as const)("renders both %s alternatives with the same warning, one selectable code and two inline images", async (
+  purpose, title, warning, light, dark,
+) => {
+  const config = billingConfig(f.env);
+  const ids = new Set<string>();
+  for (const code of ["000013", "000013", "805006", "344039", "342918", "122119"]) {
+    expect(await deliverOtp(config, address, purpose, code, async () => true, { ttlMinutes: 4 })).toBe("sent");
+    const { subject, text, html, attachments } = f.deliveries.at(-1)!;
+    expect(subject).toBe("巡影 · " + title + "验证码");
+    expect(subject).not.toMatch(/[0-9]{6}/);
+    expect(html.split("</div>")[0]).not.toMatch(/[0-9]{6}/);
+    expect(html).toContain(light);
+    expect(html).toContain(dark);
+    expect(html).toContain("prefers-color-scheme:dark");
+    expect(html).toContain("max-width:548px");
+    expect(html).toContain('alt="巡影 Mediary"');
+    expect(html).toMatch(new RegExp('white-space:nowrap[^>]*user-select:all[^>]*>' + code + '</p>'));
+    expect(html).not.toMatch(/<script|<form|href=|onload=|@font-face|url\(|src="(?!cid:)/i);
+    for (const part of [text, html]) {
+      expect(part.match(/[0-9]{6}/g)).toEqual([code]);
+      expect(part).toContain("4 分钟内有效，仅可使用一次");
+      expect(part).toContain("请勿向任何人提供验证码");
+      expect(part.split(code)[0]).toContain(warning);
+      expect(part.includes("账号与剩余时长保留")).toBe(purpose === "wipe_cinema");
+      expect(part.includes("剩余同步时长作废")).toBe(purpose === "delete_account");
+      expect(part.includes("验证后还需确认")).toBe(["delete_account", "wipe_cinema"].includes(purpose));
+    }
+    expect(attachments.map(a => a.type)).toEqual(["image/png", "image/jpeg"]);
+    expect([...html.matchAll(/src="cid:([^"]+)"/g)].map(m => m[1])).toEqual(attachments.map(a => a.contentId));
+    for (const a of attachments) {
+      expect(Object.keys(a).sort()).toEqual(["content", "contentId", "disposition", "filename", "type"]);
+      expect(a.disposition).toBe("inline");
+      expect(a.contentId).not.toMatch(/[0-9]{6}/);
+      expect(a.filename).not.toMatch(/[0-9]{6}/);
+      expect(ids.has(a.contentId)).toBe(false);
+      ids.add(a.contentId);
+      expect(a.content).toMatch(/^[A-Za-z0-9+/]+=*$/);
+      expect(a.content.startsWith(a.type === "image/png" ? "iVBORw0KGgo" : "/9j/")).toBe(true);
+    }
+  }
+});
+
+it("rejects malformed codes and skips a challenge that is stale before primary delivery", async () => {
+  const config = billingConfig(f.env);
+  for (const code of ["12345", "1234567", "１２３４５６", "<html>", "123456\n", 123456]) {
+    await expect(deliverOtp(config, address, "login", code as string, async () => true)).rejects.toThrow();
+  }
+  expect(await deliverOtp(config, address, "login", "001234", async () => false)).toBe("stale");
+  expect(f.deliveries).toHaveLength(0);
+});
+
+it("does not retry explicit throttling without a configured backup", async () => {
+  const backup = vi.fn();
+  vi.stubGlobal("fetch", backup);
+  const send = vi.fn(async () => { throw { code: "E_RATE_LIMIT_EXCEEDED" }; });
+  const config = { ...billingConfig(f.env), email: { send }, resend: undefined };
+  await expect(deliverOtp(config, address, "login", "000013", async () => true)).rejects.toThrow("mail_unavailable");
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("delivers a single dual-format mail with identical login response shape before and after registration", async () => {
   const app = await device(f);
   const spy = vi.fn();
   vi.stubGlobal("fetch", spy);
   f.env.RESEND_API_KEY = "test-backup";
   const first = await app.send();
   expect(Object.keys(first).sort()).toEqual(["challengeId", "code", "expiresAt", "resendAt"]);
-  expect(Object.keys(f.deliveries[0]!).sort()).toEqual(["from", "subject", "text", "to"]);
+  expect(Object.keys(f.deliveries[0]!).sort()).toEqual(["attachments", "from", "html", "subject", "text", "to"]);
   const message = f.deliveries[0]!;
   expect(message.to).toBe(address);
   expect(message.from.email).toBe(f.env.EMAIL_FROM);
@@ -100,7 +166,7 @@ it("delivers a plain text code once, with identical login response shape before 
 });
 
 it.each(["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"])("uses the same code on explicit CF rejection %s", async code => {
-  const original = vi.fn(async () => { throw { code }; });
+  const original = vi.fn(async (_message: EmailMessage) => { throw { code }; });
   const backup = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}", { status: 200 }));
   vi.stubGlobal("fetch", backup);
   f.env.EMAIL = { send: original };
@@ -116,7 +182,14 @@ it.each(["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"])("uses the same code
   expect(init.signal).toBeInstanceOf(AbortSignal);
   const payload = JSON.parse(String(init.body));
   expect(payload.to).toEqual([address]);
-  expect(payload.text).toBe(vi.mocked(f.env.EMAIL.send).mock.calls[0]![0].text);
+  const primary = original.mock.calls[0]![0];
+  expect(payload).toEqual({
+    from: `巡影 Mediary <${f.env.EMAIL_FROM}>`, to: [address],
+    text: primary.text, html: primary.html, subject: primary.subject,
+    attachments: primary.attachments.map(({ filename, type, content, contentId }) => ({
+      filename, content_type: type, content, content_id: contentId,
+    })),
+  });
   const sent = { ...await result.json(), code: /\b\d{6}\b/.exec(payload.text)![0] };
   expect((await app.verify(sent)).status).toBe(200);
 });
@@ -191,10 +264,12 @@ it("accepts a complete production configuration without accessing any external s
 it("keeps an in-flight timed-out primary send alive with waitUntil without issuing a second send", async () => {
   vi.useFakeTimers();
   try {
-    const { deliverOtp } = await import("./email.js");
     const waited: Promise<unknown>[] = [];
-    const send = vi.fn<(message: import("./email.js").EmailMessage) => Promise<void>>(() => new Promise<void>(() => undefined));
-    const cfg = { ...billingConfig(f.env), email: { send } };
+    const backup = vi.fn();
+    vi.stubGlobal("fetch", backup);
+    let reject!: (e: unknown) => void;
+    const send = vi.fn<(message: EmailMessage) => Promise<void>>(() => new Promise<void>((_, fail) => { reject = fail; }));
+    const cfg = { ...billingConfig(f.env), email: { send }, resend: "test-backup" };
     const pending = deliverOtp(cfg, address, "login", "123456", async () => true, {
       ctx: { waitUntil: p => waited.push(p) }, ttlMinutes: 3,
     });
@@ -203,6 +278,9 @@ it("keeps an in-flight timed-out primary send alive with waitUntil without issui
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]![0].text).toContain("3 分钟内有效");
     expect(waited).toHaveLength(1);
+    reject({ code: "E_DAILY_LIMIT_EXCEEDED" });
+    await Promise.all(waited);
+    expect(backup).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); }
 });
 
@@ -217,6 +295,7 @@ it("caps session-bound OTP expiresAt to session.expires_at and binds review scop
   expect(body.expiresAt).toBe(session.sessionExpiresAt);
   expect(body.expiresAt).toBeLessThan(f.clock.now + 10 * MINUTE);
   expect(f.deliveries.at(-1)!.text).toContain("3 分钟内有效");
+  expect(f.deliveries.at(-1)!.html).toContain("3 分钟内有效");
 });
 
 it("still executes scheduled storage erasure when OTP_HMAC_KEY is invalid while reporting config error cause", async () => {

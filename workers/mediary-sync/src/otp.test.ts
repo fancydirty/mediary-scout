@@ -39,6 +39,28 @@ it("admits one of eight correct responses across independent Worker requests", a
   expect(f.sql.prepare("SELECT attempts,spent_at FROM otp_challenges").get()).toEqual({ attempts: 1, spent_at: now });
 });
 
+it("binds both mail alternatives to the same one-time challenge and issues fresh CIDs on resend", async () => {
+  const app = await device(f);
+  const first = await app.send();
+  f.advance(MINUTE);
+  const second = await app.send();
+  const ids = new Set<string>();
+  for (const [i, challenge] of [first, second].entries()) {
+    const mail = f.deliveries[i]!;
+    for (const part of [mail.text, mail.html]) {
+      expect(part.match(/[0-9]{6}/g)).toEqual([challenge.code]);
+      expect(part).toContain("10 分钟内有效");
+      expect(part).not.toContain(challenge.challengeId);
+      expect(part).not.toContain(address);
+    }
+    for (const a of mail.attachments) ids.add(a.contentId);
+  }
+  expect(ids.size).toBe(4);
+  expect((await app.verify(first)).status).toBe(410);
+  expect((await app.verify(second)).status).toBe(200);
+  expect((await app.verify(second)).status).toBe(410);
+});
+
 it("charges only five errors in an eight-way race, then refuses even the correct code", async () => {
   const app = await device(f);
   const sent = await app.send();

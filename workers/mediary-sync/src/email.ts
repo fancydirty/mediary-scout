@@ -1,23 +1,19 @@
 import type { Background } from "./account-deletion.js";
 import type { BillingConfig } from "./billing-env.js";
+import { renderOtpEmail, type Purpose } from "./email-template.js";
 import { HttpError, MINUTE } from "./store.js";
+export { purposes, type Purpose } from "./email-template.js";
 
 export const OTP_MS = 10 * MINUTE;
 export const OTP_MINUTES = OTP_MS / MINUTE;
 
-export interface EmailMessage {
+export interface EmailMessage extends ReturnType<typeof renderOtpEmail> {
   from: { email: string; name: string };
   to: string;
-  subject: string;
-  text: string;
 }
 export interface EmailBinding {
   send(message: EmailMessage): Promise<{ messageId: string } | void>;
 }
-export const purposes = {
-  login: "登录", delete_account: "永久注销账号", wipe_cinema: "清空云端影院", switch_host: "更换影院主机",
-};
-export type Purpose = keyof typeof purposes;
 
 export function normalizeEmail(value: unknown): string {
   const invalid = () => new HttpError(400, "invalid_email");
@@ -48,27 +44,20 @@ export async function deliverOtp(
 ): Promise<OtpDeliveryOutcome> {
   if (!config.email || (config.recipients && !config.recipients.has(to))) throw unavailable();
   const ttlMinutes = Math.max(1, Math.min(OTP_MINUTES, Math.floor(options.ttlMinutes ?? OTP_MINUTES)));
+  // Short groups keep every possible six-digit code out of Content-IDs.
+  const id = crypto.randomUUID().replaceAll("-", "").match(/.{4}/g)!.join("-");
   const message = {
     from: { email: config.from, name: "巡影 Mediary" }, to,
-    subject: "巡影 · " + purposes[purpose] + "验证码",
-    text: `你的巡影${purposes[purpose]}验证码是 ${code}。\n\n${ttlMinutes} 分钟内有效，仅可使用一次。请勿转发。如非本人操作，请忽略这封邮件。`,
+    ...renderOtpEmail(purpose, code, ttlMinutes, id + "@mail.mediaryscout.app"),
   };
   if (!await stillCurrent()) return "stale";
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let settled = false;
-  const primary = config.email.send(message).then(
-    () => { settled = true; },
-    error => {
-      if (settled) return;
-      settled = true;
-      throw error;
-    },
-  );
   try {
+    const primary = config.email.send(message);
     const outcome = await Promise.race([
       primary,
       new Promise<"timeout">(resolve => {
-        timer = setTimeout(() => { settled = true; resolve("timeout"); }, 5000);
+        timer = setTimeout(() => resolve("timeout"), 5000);
       }),
     ]);
     // Timeout does not cancel the underlying send; keep it alive with waitUntil and never issue a second send.
@@ -89,7 +78,12 @@ export async function deliverOtp(
     const result = await fetch("https://api.resend.com/emails", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
       headers: { Authorization: "Bearer " + config.resend, "Content-Type": "application/json" },
-      body: JSON.stringify({ ...message, from: `巡影 Mediary <${config.from}>`, to: [to] }),
+      body: JSON.stringify({
+        ...message, from: `巡影 Mediary <${config.from}>`, to: [to],
+        attachments: message.attachments.map(({ filename, type, content, contentId }) => ({
+          filename, content_type: type, content, content_id: contentId,
+        })),
+      }),
     });
     if (!result.ok) throw unavailable();
     return "sent";
