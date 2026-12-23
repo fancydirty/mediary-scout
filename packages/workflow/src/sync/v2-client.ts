@@ -1,8 +1,9 @@
 import { withRequestTimeout } from "../fetch-with-timeout.js";
 import { readResponseBytes } from "../web-response.js";
+import type { SyncCollection } from "./identity.js";
 import type { Surface } from "./access.js";
 import {
-  MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type MediarySyncHttpClient,
+  MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type SyncWrite, type SyncVaultStatus,
   type SyncBatchResult, type SyncBatchWrite, type SyncChangesPage, type SyncErrorCode, type SyncSingleWriteResult,
 } from "./client.js";
 import {
@@ -22,6 +23,7 @@ export interface CinemaSnapshot {
 export interface CinemaAccount {
   surface: NativeSurface; accountState: string; serverTime: number; passEnd: number;
   rights: { mayBill: boolean; mayRequestOwnDeletion: boolean };
+  email?: string; sessionExpiresAt?: number; purgeAt?: number | null;
   sessionToken?: string; actionChallenge?: string; revision?: number; cinema?: CinemaSnapshot;
 }
 export interface OtpChallenge { challengeId: string; expiresAt: number; resendAt: number; scope?: string }
@@ -37,6 +39,7 @@ export interface DeviceGrant extends Grant {
   keys: CinemaKeys; verifiedLease: VerifiedDeviceLease; anchor: LeaseAnchor | null;
 }
 export interface DeviceStatus {
+  passEnd?: number;
   accountState: "needs_host" | "expired" | "preparing"; role: LeaseBinding["role"]; hostEpoch: number;
   ownerSlot: string | null; incarnation: string; ready: boolean; serverTime: number;
 }
@@ -57,11 +60,20 @@ export interface V2Options {
   clock?: () => LeaseClock;
   timeFloor?: () => number;
 }
-export type CinemaDataClient = Pick<MediarySyncHttpClient, "vaultId" | "status" | "changes" | "pushBatch" |
-  "putRecord" | "deleteRecord" | "headBlob" | "getBlob" | "putBlob" | "deleteBlob"> & {
-  managedDevice: string;
+export interface CinemaDataClient {
+  readonly vaultId: string;
+  readonly managedDevice: string;
+  status(): Promise<SyncVaultStatus>;
+  changes(since?: number, limit?: number): Promise<SyncChangesPage>;
+  pushBatch(items: readonly SyncBatchWrite[], expectedIncarnation?: string | null): Promise<SyncBatchResult>;
+  putRecord(coll: SyncCollection, ek: string, write: SyncWrite, expectedIncarnation?: string | null): Promise<SyncSingleWriteResult>;
+  deleteRecord(coll: SyncCollection, ek: string, write: Omit<SyncWrite, "deleted">): Promise<SyncSingleWriteResult>;
   request(item: SyncBatchWrite): Promise<SyncSingleWriteResult>;
-};
+  headBlob(id: string): Promise<boolean>;
+  getBlob(id: string): Promise<Uint8Array>;
+  putBlob(id: string, bytes: Uint8Array): Promise<{ ok: true; sizeBytes: number; serverTime: number }>;
+  deleteBlob(id: string): Promise<{ ok: true; deleted: boolean; serverTime: number }>;
+}
 type Action = {
   token?: string; identity?: CinemaIdentity; body?: unknown; binary?: Uint8Array; cas?: boolean;
 };
@@ -119,8 +131,19 @@ export class MediarySyncV2Client {
         if (response.redirected || response.type === "opaqueredirect") throw malformed();
         if (method === "HEAD" && (response.status === 404 || response.ok)) return response.ok as T;
         const rawCode = response.headers.get("X-Mediary-Sync-Error");
-        if (!response.ok && !(cas && response.status === 409 && !rawCode)) {
-          const code = SYNC_ERROR_CODES.find(item => item === rawCode) as SyncErrorCode | undefined;
+        if (!response.ok) {
+          const conflict = cas && response.status === 409 && !rawCode;
+          let body: unknown;
+          if (rawCode === null && method !== "HEAD") {
+            try {
+              const bytes = await readResponseBytes(response, conflict ? 262_144 + 4096 : 1024, { signal, allowSizedControl: true });
+              body = JSON.parse(text.decode(bytes));
+            } catch { if (signal.aborted) throw signal.reason; }
+          }
+          if (conflict && body && typeof body === "object" && "ok" in body && body.ok === false &&
+              "conflict" in body && "serverTime" in body && Number.isSafeInteger(body.serverTime)) return body as T;
+          const candidate = rawCode ?? (body && typeof body === "object" && "error" in body ? body.error : null);
+          const code = SYNC_ERROR_CODES.find(item => item === candidate) as SyncErrorCode | undefined;
           throw new SyncHttpError(response.status, response.headers.get("Retry-After"), code ?? null);
         }
         if (response.status === 204) return undefined as T;
@@ -129,9 +152,6 @@ export class MediarySyncV2Client {
         const bytes = await readResponseBytes(response, page ? 54 * 1024 * 1024 : 300 * 1024, { signal });
         let value;
         try { value = JSON.parse(text.decode(bytes)); } catch { throw malformed(); }
-        if (!response.ok && (value?.ok !== false || !("conflict" in value) || !Number.isSafeInteger(value.serverTime))) {
-          throw new SyncHttpError(response.status, null);
-        }
         return value as T;
       } catch (error) {
         cancelUnread(response);
@@ -170,6 +190,7 @@ export class MediarySyncV2Client {
   verifyOtp(purpose: "login", sent: OtpChallenge, code: string): Promise<CinemaAccount>;
   verifyOtp(purpose: "delete_account", sent: OtpChallenge, code: string, account: CinemaAccount): Promise<AccountDeletionIntent>;
   verifyOtp(purpose: "switch_host" | "wipe_cinema", sent: OtpChallenge, code: string, account: CinemaAccount): Promise<CinemaIntent>;
+  verifyOtp(purpose: "delete_account" | "wipe_cinema", sent: OtpChallenge, code: string, account: CinemaAccount): Promise<AccountDeletionIntent | CinemaIntent>;
   async verifyOtp(purpose: Purpose, sent: OtpChallenge, code: string, account?: CinemaAccount) {
     const h = this.headers();
     if (account) bearer(h, controlToken(account));
@@ -327,12 +348,15 @@ export class MediarySyncV2Client {
         }
         return this.call<SyncChangesPage>("GET", "changes?since=" + since + "&limit=" + limit, auth);
       },
-      pushBatch: (items, expectedIncarnation) => this.call<SyncBatchResult>("POST", "records:batch",
-        { ...auth, body: { items, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
-      putRecord: (coll, ek, write, expectedIncarnation) => this.call<SyncSingleWriteResult>("PUT", record(coll, ek),
-        { ...auth, cas: true, body: { ...write, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
-      deleteRecord: (coll, ek, write) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
-        { ...auth, cas: true, body: write }),
+      pushBatch: (items, expectedIncarnation) => {
+        if (!items.length || items.length > SYNC_BATCH_LIMIT) throw new RangeError("Invalid sync batch size");
+        return this.call<SyncBatchResult>("POST", "records:batch",
+          { ...auth, body: { items, expectedIncarnation: expectedIncarnation ?? grant.incarnation } });
+      },
+      putRecord: (coll, ek, { expectedRev, deleted, hlc, device, ct }, expectedIncarnation) => this.call<SyncSingleWriteResult>("PUT", record(coll, ek),
+        { ...auth, cas: true, body: { expectedRev, deleted, hlc, device, ct, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
+      deleteRecord: (coll, ek, { expectedRev, hlc, device, ct }) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
+        { ...auth, cas: true, body: { expectedRev, hlc, device, ct } }),
       request: item => this.call("POST", "requests", { ...auth, cas: true, body: item }),
       headBlob: id => this.call("HEAD", blob(id), auth),
       getBlob: id => this.call("GET", blob(id), auth),

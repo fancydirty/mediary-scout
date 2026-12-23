@@ -140,16 +140,18 @@ export function sourceWrites(profile: string, device: string, rows: readonly Syn
 
 export async function importLocal(input: {
   local: SyncProjection; repo: WorkflowRepository; accountId: string; device: string; now: number; dataDir: string;
-  directory: string; modes: DriveModes; start: boolean; revision: string;
+  directory: string; modes: DriveModes; start: boolean; revision: string; preserveHost?: boolean;
 }) {
   const { accountId, local, repo, device, now, modes, start } = input;
   const expected = await repo.readSyncProjection!(accountId);
   const projection = new Projection(accountId, expected);
   const config = objectValue(projection.settings.get(CONFIG_KEY));
-  if (config.imported) return;
+  if (!input.preserveHost && config.imported) return;
   const choices = consent(local, modes);
-  Object.assign(projection.modes, choices);
-  projection.settings.set(DRIVE_MODES_KEY, JSON.stringify(projection.modes));
+  if (!input.preserveHost) {
+    Object.assign(projection.modes, choices);
+    projection.settings.set(DRIVE_MODES_KEY, JSON.stringify(projection.modes));
+  }
   const original = new Projection(accountId, local);
   Object.assign(original.modes, choices);
   for (const r of local.connected_storages) delete original.modes[String(r.id)];
@@ -187,7 +189,11 @@ export async function importLocal(input: {
       }
       continue;
     }
-    if (remote && !(coll === "drive" && mode === "local_override")) continue;
+    if (remote && input.preserveHost) {
+      // Existing standalone drive logins always win, even if a signed-in
+      // household member has a newer credential epoch for the same UID.
+      if (coll !== "progress" || String(objectValue(payload).lastPlayedAt) <= String(objectValue(remote.payload).lastPlayedAt)) continue;
+    } else if (remote && !(coll === "drive" && mode === "local_override")) continue;
     if (remote && coll === "drive" && mode === "local_override") {
       localRefs.push(...revokeDriveReferences(states, accountId, key, device, mode, now));
     }
@@ -197,7 +203,14 @@ export async function importLocal(input: {
     if (coll === "drive" && row) {
       const drive = [...projection.tables.connected_storages.values()].find(r =>
         r.provider === row.provider && r.provider_uid === row.provider_uid);
-      if (drive) drive.payload = row.payload;
+      if (drive) {
+        drive.payload = row.payload;
+        // A retained independent login carries its own health. A valid
+        // household credential cannot unfreeze this account's local login.
+        drive.status = row.status;
+        drive.frozen_at = row.frozen_at;
+        drive.frozen_reason = row.frozen_reason;
+      }
     }
   }
   if (start) {
@@ -221,9 +234,9 @@ export async function importLocal(input: {
   }
   // Receipts live in sync_state, in the same transaction as the projection.
   // A viewer retains host-only imports until an authorized host publishes.
-  projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, imported: input.revision,
+  if (!input.preserveHost) projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, imported: input.revision,
     importCursor: config.cursor ?? 0 }));
-  if (!await repo.commitSyncProjection!({ accountId, expected, changes: projection.changes(), states: localRefs })) {
+  if (!await repo.commitSyncProjection!({ accountId, expected, changes: projection.changes(), states: input.preserveHost ? [] : localRefs })) {
     throw new CinemaError("local_changed");
   }
 }

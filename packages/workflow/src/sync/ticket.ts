@@ -1,6 +1,5 @@
-import { CINEMA_KEY } from "./cinema.js";
 import { randomUuid } from "../portable-bytes.js";
-import { SyncHttpError, type MediarySyncHttpClient } from "./client.js";
+import { SyncHttpError } from "./client.js";
 import { openSyncRecord, sealSyncRecord, type SyncEnvelope } from "./codec.js";
 import { mapSyncHttpError, SyncVaultResetError } from "./engine.js";
 import { advanceHlcLocal, deriveEntityKey, type Hlc } from "./identity.js";
@@ -118,12 +117,11 @@ export type CasLeaseOutcome =
   | { ok: false; current: { rev: number; envelope: SyncEnvelope } | null; serverTime: number; incarnation: string | null };
 
 export async function casLeaseRecord(options: {
-  client: MediarySyncHttpClient | CinemaDataClient;
+  client: CinemaDataClient;
   keys: CinemaKeys;
   deviceId: string;
   logicalKey: string;
   expectedRev: number;
-  handoff?: { previousSlot: string; nextSlot: string; incarnation: string };
   next: { payload: unknown } | { deleted: true };
   prevHlc?: Hlc | null;
   serverTimeHint?: number;
@@ -152,13 +150,7 @@ export async function casLeaseRecord(options: {
   const ct = await sealSyncRecord(keys, { coll: "lease", ek, logicalKey, targetRev: expectedRev + 1,
     hlc, deviceId, deleted, payload: deleted ? null : next.payload });
   const requestStartedAt = now?.() ?? Date.now();
-  const write = { expectedRev, deleted, hlc, device: deviceId, ct,
-    ...(logicalKey === CINEMA_KEY && expectedRev === 0 && !deleted ? { initializeCinema: true } : {}) };
-  const { handoff } = options;
-  if (handoff && "managedDevice" in client) throw new TypeError("Use the verified host switch operation");
-  const result = await (handoff && "handoff" in client
-    ? client.handoff({ ...write, coll: "lease", ek }, handoff.previousSlot, handoff.nextSlot, handoff.incarnation)
-    : client.putRecord("lease", ek, write, incarnation)).catch(fail);
+  const result = await client.putRecord("lease", ek, { expectedRev, deleted, hlc, device: deviceId, ct }, incarnation).catch(fail);
   if (incarnation !== null && (result.incarnation !== undefined ? result.incarnation !== incarnation : !result.ok && result.conflict === null)) {
     // Older Workers signal a lease incarnation mismatch as an empty conflict without an incarnation.
     throw reset();

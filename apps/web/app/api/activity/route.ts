@@ -1,4 +1,6 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
+import { shellSummary } from "../../../lib/sync/shell-summary";
+import { CinemaError, managedFor } from "../../../lib/sync/v2-access";
 import { mergeViewerActivity, readViewerActivity } from "../../../lib/sync/viewer-activity";
 import { getActivityView } from "../../../lib/activity-view";
 import { ensureDemoSeeded, getWorkflowRepository, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
@@ -13,11 +15,24 @@ export async function GET(request: NextRequest) {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
   const requested = request.nextUrl.searchParams.get("w") || undefined;
-  const { accountId, connectedStorageId } = await resolveGlobalWorkspace(requested);
-  if (requested && requested !== connectedStorageId) return NextResponse.json({ active: [], recentCompleted: [] });
-  const [local, viewer] = await Promise.all([
-    getActivityView({ repository, accountId, connectedStorageId }),
-    readViewerActivity(repository, accountId, connectedStorageId),
-  ]);
-  return NextResponse.json(mergeViewerActivity(local, viewer));
+  const base = await resolveGlobalWorkspace(undefined);
+  const cinemaDevices = await shellSummary(repository, base.accountId, request.headers);
+  const reply = (view: { active: unknown[]; recentCompleted: unknown[] }) => NextResponse.json({ ...view, cinemaDevices },
+    { headers: { "Cache-Control": "private, no-store" } });
+  if (cinemaDevices?.access.view === "locked") return reply({ active: [], recentCompleted: [] });
+  if ((await managedFor(repository)?.decision())?.access.view === "locked") {
+    return reply({ active: [], recentCompleted: [] });
+  }
+  try {
+    const { accountId, connectedStorageId } = requested ? await resolveGlobalWorkspace(requested) : base;
+    if (requested && requested !== connectedStorageId) return reply({ active: [], recentCompleted: [] });
+    const [local, viewer] = await Promise.all([
+      getActivityView({ repository, accountId, connectedStorageId }),
+      readViewerActivity(repository, accountId, connectedStorageId),
+    ]);
+    return reply(mergeViewerActivity(local, viewer));
+  } catch (error) {
+    if (error instanceof CinemaError) return reply({ active: [], recentCompleted: [] });
+    throw error;
+  }
 }

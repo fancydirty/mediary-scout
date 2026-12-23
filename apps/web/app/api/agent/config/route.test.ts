@@ -1,3 +1,4 @@
+import { bindTestMembership } from "../../../../lib/sync/test-membership";
 import { InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,8 +42,15 @@ const member = {
   cinema: { rev: 2, hostId: "remote", standbyIds: [] as string[] },
 };
 
-async function setMembership(config: object) {
-  await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(config));
+async function setMembership(config: typeof member & { cinema: { times?: string[] }; evictionNotice?: { quarantined: boolean } }) {
+  const { hostId, standbyIds, times } = config.cinema;
+  bindTestMembership(repo, !config.enabled ? "quarantined" : hostId === config.deviceId ? "host"
+    : standbyIds.includes(config.deviceId) ? "standby" : "viewer");
+  await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({ ...config, managed: true }));
+  if (times) await repo.upsertSyncStateRecord({ accountId, coll: "lease", logicalKey: "patrol", localHash: "h", pushedHash: "h",
+    remoteRev: 1, updatedAt: new Date().toISOString(), envelopeJson: JSON.stringify({
+      deviceId: hostId, logicalKey: "patrol", deleted: false, payload: { holderDeviceId: hostId, times, hostEpoch: 1 },
+    }) });
 }
 
 beforeEach(async () => {

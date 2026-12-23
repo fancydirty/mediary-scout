@@ -1,235 +1,155 @@
 import { NextRequest, connection } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SyncPairingReveal, SyncStatusSnapshot } from "../../../lib/sync-types";
-import { POST as cinema } from "./cinema/route";
-import { POST as driveMode } from "./drive-mode/route";
-import { POST as evictDevice } from "./evict-device/route";
-import { POST as cancelOrder } from "./cancel-order/route";
-import { POST as dismissNotice } from "./dismiss-notice/route";
-import { POST as enable } from "./enable/route";
-import { POST as pair } from "./pair/route";
-import { POST as reveal } from "./reveal/route";
-import { POST as role } from "./role/route";
-import { POST as rotate } from "./rotate/route";
-import { GET as status } from "./status/route";
-import { POST as syncNow } from "./sync-now/route";
-import { POST as unlink } from "./unlink/route";
+import { SyncHttpError } from "@media-track/workflow/sync";
+import { CinemaError, managedSession } from "../../../lib/sync/v2-access";
+import { GET as local } from "./status/route";
+import { GET, POST, DELETE } from "./v2/route";
 
-const mocks = vi.hoisted(() => ({
-  isDemoMode: vi.fn(),
-  resolveCurrentIsOwner: vi.fn(),
-  services: {
-    getSyncStatusSnapshot: vi.fn(),
-    enableMediarySync: vi.fn(),
-    pairMediarySync: vi.fn(),
-    revealMediarySyncPairing: vi.fn(),
-    runMediarySyncNow: vi.fn(),
-    updateMediarySyncRole: vi.fn(),
-    changeMediaryCinema: vi.fn(),
-    setMediarySyncDriveMode: vi.fn(),
-    unlinkMediarySync: vi.fn(),
-    rotateMediarySyncKey: vi.fn(),
-    evictMediarySyncDevice: vi.fn(),
-    cancelMediarySyncOrder: vi.fn(),
-    dismissMediarySyncNotice: vi.fn(),
-  },
+const f = vi.hoisted(() => ({
+  demo: vi.fn(), owner: vi.fn(), repo: vi.fn(), action: vi.fn(), accountView: vi.fn(), summary: vi.fn(),
 }));
-vi.mock("next/server", async (importOriginal) => ({
-  ...await importOriginal<typeof import("next/server")>(),
-  connection: vi.fn().mockResolvedValue(undefined),
-}));
-vi.mock("../../../lib/demo-mode", () => ({ isDemoMode: mocks.isDemoMode }));
-vi.mock("../../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: mocks.resolveCurrentIsOwner }));
-vi.mock("../../../lib/sync", () => mocks.services);
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), connection: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../../../lib/demo-mode", () => ({ isDemoMode: f.demo }));
+vi.mock("../../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: f.owner }));
+vi.mock("../../../lib/workflow-runtime", () => ({ getWorkflowRepository: f.repo }));
+const origin = "http://mediary.local";
+const slot = "s".repeat(43);
+const proof = "a".repeat(32);
+const driveModes = { cs_test: "local_override" };
+const revision = "b".repeat(64);
+const standalone = { phase: "standalone", enabled: false, scope: "first", access: { view: "solo", scope: "local" },
+  role: "standalone", localLabel: "书房电脑", email: "hidden@example.org", drives: [], devices: [] };
 
-const SERVER_URL = "https://example.test";
-const ORIGIN = "http://mediary.local";
-const snapshot: SyncStatusSnapshot = {
-  enabled: true, serverUrl: SERVER_URL, defaultServerUrl: SERVER_URL, isCustomServerUrl: false,
-  deviceId: "device1", deviceLabel: "NAS", role: "primary", vaultId: "vault1", maskedKey: "MS1-••••-ABCD",
-  cursor: 0, lastSyncAt: null, lastSyncResult: null, remoteQuota: null,
-  patrolLease: { holderDeviceId: null, holderIsSelf: false, expiresAtMs: null, active: false }, drives: [],
-};
-const pairing: SyncPairingReveal = {
-  vaultId: "vault1", formattedKey: "MS1-TEST-SECRET", pairingUri: "mediary-sync://pair?v=1&k=TESTSECRET",
-  qrDataUrl: "data:image/png;base64,cXJjb2Rl", serverUrl: SERVER_URL,
-};
-const ok = { ok: true, status: snapshot };
-const withReveal = { ...ok, reveal: pairing };
-
-function request(path: string, body?: unknown, origin: string | null = ORIGIN, fetchSite?: string) {
-  return new NextRequest(`${ORIGIN}/api/sync/${path}`, {
-    method: "POST",
-    headers: {
-      host: "mediary.local",
-      "content-type": "application/json",
-      ...(origin ? { origin } : {}),
-      ...(fetchSite ? { "sec-fetch-site": fetchSite } : {}),
-    },
-    body: typeof body === "string" ? body : body === undefined ? null : JSON.stringify(body),
+function request(method: string, body?: unknown, from: string | null = origin, site?: string) {
+  return new NextRequest(origin + "/api/sync/v2", {
+    method, headers: { host: "mediary.local", "content-type": "application/json", "x-mediary-view": "first",
+      ...(from ? { origin: from } : {}), ...(site ? { "sec-fetch-site": site } : {}) },
+    ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
   });
+}
+
+async function check(response: Response, status: number) {
+  expect(response.status).toBe(status);
+  expect(response.headers.get("cache-control")).toContain("no-store");
+  return status === 204 ? null : response.json();
 }
 
 const mutations = [
-  { path: "cinema", handler: cinema, service: "changeMediaryCinema", input: { operation: "standby", revision: 1, deviceId: "nas", enabled: true }, output: ok },
-  { path: "enable", handler: enable, service: "enableMediarySync", input: { serverUrl: "http://127.0.0.1:8787", deviceLabel: "客厅", role: "primary", driveModes: { cs_test: "local_override" } }, output: withReveal },
-  { path: "pair", handler: pair, service: "pairMediarySync", input: { keyOrUri: pairing.pairingUri, role: "follower", deviceLabel: "移动端", driveModes: { "123:foo": "synced" } }, output: ok },
-  { path: "reveal", handler: reveal, service: "revealMediarySyncPairing", input: undefined, output: withReveal },
-  { path: "sync-now", handler: syncNow, service: "runMediarySyncNow", input: undefined, output: ok },
-  { path: "role", handler: role, service: "updateMediarySyncRole", input: { role: "follower", deviceLabel: "NAS", serverUrl: SERVER_URL }, output: ok },
-  { path: "drive-mode", handler: driveMode, service: "setMediarySyncDriveMode", input: { storageId: "drive1", credentialMode: "local_override" }, output: ok },
-  { path: "unlink", handler: unlink, service: "unlinkMediarySync", input: { wipeRemoteVault: true }, output: { ok: true, status: { ...snapshot, enabled: false } } },
-  { path: "rotate", handler: rotate, service: "rotateMediarySyncKey", input: { wipePreviousRemoteVault: true }, output: withReveal },
-  { path: "evict-device", handler: evictDevice, service: "evictMediarySyncDevice", input: { deviceId: "device-2" }, output: ok },
-  { path: "cancel-order", handler: cancelOrder, service: "cancelMediarySyncOrder", input: { key: "acquire:115:abc:movie:42" }, output: ok },
-  { path: "dismiss-notice", handler: dismissNotice, service: "dismissMediarySyncNotice", input: undefined, output: ok },
-] as const;
-const endpoints = [
-  { path: "status", handle: status },
-  ...mutations.map(({ path, handler, input }) => ({ path, handle: () => handler(request(path, input)) })),
+  { op: "retain-local", confirm: true }, { op: "send", email: "holder@example.org" }, { op: "verify", code: "000009" },
+  { op: "start", driveModes }, { op: "preview" }, { op: "join", choice: "merge", revision, driveModes },
+  { op: "join", choice: "cloud-only", revision, driveModes: {} }, { op: "drive", storageId: "a", mode: "synced" },
+  { op: "cancel-order", key: revision }, { op: "cancel" }, { op: "leave" }, { op: "sync" }, { op: "check" },
+  { op: "quick" }, { op: "redeem", ticket: slot }, { op: "remove", slot }, { op: "drain", target: slot }, { op: "resume" },
+  { op: "challenge", purpose: "delete_account" }, { op: "verify-intent", purpose: "wipe_cinema", code: "001230" },
+  { op: "discard-intent", proof }, { op: "wipe", proof, confirm: true }, { op: "switch", mode: "takeover", code: "012345", confirm: true },
+  { op: "delete-account", confirm: true, proof }, { op: "deletion-status" }, { op: "checkout" }, { op: "roster" },
 ];
-
-async function check(response: Response, expectedStatus: number) {
-  expect(response.status).toBe(expectedStatus);
-  expect(response.headers.get("cache-control")).toBe("no-store");
-  return response.json();
-}
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.isDemoMode.mockReturnValue(false);
-  mocks.resolveCurrentIsOwner.mockResolvedValue(true);
-  mocks.services.getSyncStatusSnapshot.mockResolvedValue(snapshot);
-  for (const { service, output } of mutations) mocks.services[service].mockResolvedValue(output);
+  f.demo.mockReturnValue(false);
+  f.owner.mockResolvedValue(true);
+  f.repo.mockReturnValue({ [managedSession]: f });
+  f.action.mockResolvedValue(standalone);
+  f.accountView.mockResolvedValue(standalone);
+  f.summary.mockResolvedValue(standalone);
 });
 
-describe.each(endpoints)("/api/sync/$path owner boundary", ({ handle }) => {
-  it("returns 401 without calling any sync service for non-owners", async () => {
-    mocks.resolveCurrentIsOwner.mockResolvedValue(false);
-    expect(await check(await handle(), 401)).toMatchObject({ ok: false, code: "unauthorized" });
-    expect(connection).toHaveBeenCalledOnce();
-    for (const fn of Object.values(mocks.services)) expect(fn).not.toHaveBeenCalled();
+describe.each([...mutations.map(input => ({ name: input.op, call: () => POST(request("POST", input)) })),
+  { name: "close", call: () => DELETE(request("DELETE")) }, { name: "account", call: () => GET(request("GET")) },
+  { name: "status", call: () => local(request("GET")) }])("owner boundary $name", ({ call }) => {
+  it("refuses non-owners before touching the service", async () => {
+    f.owner.mockResolvedValue(false);
+    await check(await call(), 401);
+    expect(connection).toHaveBeenCalledBefore(f.owner);
+    expect(f.repo).not.toHaveBeenCalled();
   });
-
-  it("returns 403 in demo mode before resolving the owner or touching sync state", async () => {
-    mocks.isDemoMode.mockReturnValue(true);
-    expect(await check(await handle(), 403)).toMatchObject({ ok: false, code: "demo_read_only" });
-    expect(mocks.resolveCurrentIsOwner).not.toHaveBeenCalled();
-    for (const fn of Object.values(mocks.services)) expect(fn).not.toHaveBeenCalled();
+  it("blocks demo requests before checking identity or reading a repository", async () => {
+    f.demo.mockReturnValue(true);
+    await check(await call(), 403);
+    expect(f.owner).not.toHaveBeenCalled();
+    expect(f.repo).not.toHaveBeenCalled();
   });
 });
 
-describe.each(mutations)("POST /api/sync/$path", ({ path, handler, service, input, output }) => {
-  it("rejects mismatched origin, cross-site metadata, and unproven origin without calling the service", async () => {
-    for (const req of [request(path, input, "http://untrusted.test"), request(path, input, ORIGIN, "cross-site"), request(path, input, null)]) {
-      expect(await check(await handler(req), 403)).toMatchObject({ ok: false, code: "cross_origin" });
+describe.each(mutations)("v2 $op", input => {
+  it("does not accept foreign or unproven mutation origins", async () => {
+    for (const req of [request("POST", input, null), request("POST", input, "https://example.test"), request("POST", input, origin, "cross-site")]) {
+      await check(await POST(req), 403);
     }
-    expect(mocks.resolveCurrentIsOwner).not.toHaveBeenCalled();
-    expect(mocks.services[service]).not.toHaveBeenCalled();
+    expect(f.owner).not.toHaveBeenCalled();
+    expect(f.action).not.toHaveBeenCalled();
   });
-
-  it("forwards only validated input and returns the expected no-store payload", async () => {
-    const withForeignAccount = input === undefined ? undefined : { ...input, accountId: "acct_not_the_owner" };
-    expect(await check(await handler(request(path, withForeignAccount)), 200)).toEqual(output);
-    expect(mocks.services[service]).toHaveBeenCalledExactlyOnceWith(...(input === undefined ? [] : [input]));
+  it("only forwards the validated action and scope", async () => {
+    const response = await check(await POST(request("POST", input)), input.op === "delete-account" ? 202 : 200);
+    expect(response).toEqual({ ok: true, status: standalone });
+    expect(f.action).toHaveBeenCalledExactlyOnceWith(input, "first");
+    expect(connection).toHaveBeenCalledBefore(f.repo);
   });
-
-  it("does not expose thrown exceptions that may contain a pairing secret", async () => {
-    mocks.services[service].mockRejectedValueOnce(new Error(pairing.pairingUri));
-    const body = await check(await handler(request(path, input)), 500);
-    expect(body).toMatchObject({ ok: false, code: "internal_error" });
-    expect(JSON.stringify(body)).not.toContain(pairing.pairingUri);
+  it("never forwards client-supplied identities or legacy options", async () => {
+    for (const extra of [{ accountId: "another" }, { serverUrl: origin }, { keyOrUri: "MS1-" }, { role: "host" },
+      { defaultServerUrl: "https://other.invalid" }, { isCustomServerUrl: true }, { maskedKey: "private" }]) {
+      await check(await POST(request("POST", { ...input, ...extra })), 400);
+    }
+    expect(f.action).not.toHaveBeenCalled();
+  });
+  it("never echoes transport secrets or an exception", async () => {
+    f.action.mockRejectedValueOnce(new Error("private-credential"));
+    expect(await check(await POST(request("POST", input)), 503)).toEqual({ ok: false, code: "sync_unavailable" });
   });
 });
 
-it("GET status probes remote quota without returning pairing material", async () => {
-  const body = await check(await status(), 200);
-  expect(body).toEqual(ok);
-  expect(mocks.services.getSyncStatusSnapshot).toHaveBeenCalledExactlyOnceWith(undefined, { probeRemote: true });
-  expect(mocks.services.revealMediarySyncPairing).not.toHaveBeenCalled();
-  const serialized = JSON.stringify(body);
-  for (const secret of [pairing.formattedKey, pairing.pairingUri, pairing.qrDataUrl]) expect(serialized).not.toContain(secret);
+it("reads a non-sensitive local summary without touching account, order or billing controls", async () => {
+  const res = await check(await local(request("GET")), 200);
+  expect(res.status).toMatchObject({ enabled: false, canIssue: false, used: 0 });
+  expect(JSON.stringify(res)).not.toMatch(/"(?:email|slot|masterKey|drives|token|orders|qrDataUrl)"|hidden@/i);
+  expect(f.action).not.toHaveBeenCalled();
+  expect(f.accountView).not.toHaveBeenCalled();
+  f.summary.mockRejectedValueOnce(new Error("hidden"));
+  expect(await check(await local(request("GET")), 503)).toEqual({ ok: false, code: "unavailable" });
 });
 
-it("does not expose pairing reveal through a GET handler", async () => {
-  expect(await import("./reveal/route")).not.toHaveProperty("GET");
+it("only accepts an empty same-origin DELETE to revoke a quick ticket", async () => {
+  await check(await DELETE(request("DELETE", undefined, null)), 403);
+  await check(await DELETE(request("DELETE", { op: "wipe" })), 400);
+  expect(f.action).not.toHaveBeenCalled();
+  await check(await DELETE(request("DELETE")), 204);
+  expect(f.action).toHaveBeenCalledExactlyOnceWith({ op: "revoke-quick" }, "first");
+  await check(await DELETE(request("DELETE", "")), 204);
+  expect(f.action).toHaveBeenCalledTimes(2);
 });
 
-it("no-store also covers unexpected status failures", async () => {
-  mocks.services.getSyncStatusSnapshot.mockRejectedValueOnce(new Error(pairing.formattedKey));
-  const body = await check(await status(), 500);
-  expect(JSON.stringify(body)).not.toContain(pairing.formattedKey);
+it.each(["{", "null", [], {}, "x".repeat(8193), { op: "pair" }, { op: "role" }, { op: "enable" },
+  { op: "verify", code: 123456 }, { op: "verify", code: "12345" }, { op: "redeem", ticket: "MS1-" },
+  { op: "redeem", ticket: "mediary-sync://pair?v=1" }, { op: "revoke-quick" }, { op: "drive", storageId: " ", mode: "synced" },
+  { op: "start", driveModes: { d: "global" } }, { op: "remove", slot: "short" }, { op: "wipe", proof, confirm: false },
+  { op: "delete-account", code: "123456", confirm: true }, { op: "switch", mode: "standby", code: "123456", confirm: true },
+  { op: "cancel-order", key: "patrol" }, { op: "leave", wipeRemoteVault: true }, { op: "retain-local" },
+])("rejects missing, malformed or obsolete input %#", async input => {
+  expect(await check(await POST(request("POST", input)), 400)).toMatchObject({ code: "invalid_input" });
+  expect(f.action).not.toHaveBeenCalled();
 });
 
-it.each([
-  ["enable", enable, "enableMediarySync", ["{", "null", [], { role: "admin" }, { serverUrl: "file:///etc" }, { serverUrl: "https://user:secret@foo.test" }, { deviceLabel: 123 }, { driveModes: { cs_test: "global" } }]],
-  ["pair", pair, "pairMediarySync", [undefined, {}, { keyOrUri: " " }, { keyOrUri: "X".repeat(2501) }, { keyOrUri: 123 }, { keyOrUri: "key", role: "admin" }, { keyOrUri: "key", serverUrl: false }, { keyOrUri: "key", driveModes: ["local_override"] }]],
-  ["role", role, "updateMediarySyncRole", [{ role: "admin" }, { serverUrl: "not-a-url" }, { deviceLabel: false }, "null"]],
-  ["drive-mode", driveMode, "setMediarySyncDriveMode", [{ credentialMode: "synced" }, { storageId: "  ", credentialMode: "synced" }, { storageId: "s", credentialMode: "global" }]],
-  ["unlink", unlink, "unlinkMediarySync", ["{", { wipeRemoteVault: "false" }, { wipeRemoteVault: null }]],
-  ["rotate", rotate, "rotateMediarySyncKey", [{ wipePreviousRemoteVault: 1 }, { wipePreviousRemoteVault: null }]],
-  ["evict-device", evictDevice, "evictMediarySyncDevice", [undefined, {}, { deviceId: " " }, { deviceId: 1 }]],
-  ["cancel-order", cancelOrder, "cancelMediarySyncOrder", [undefined, {}, { key: "patrol" }, { key: 1 }]],
-  ["dismiss-notice", dismissNotice, "dismissMediarySyncNotice", ["null", "{"]],
-] as const)("%s rejects malformed input without calling the service", async (path, handler, service, badInputs) => {
-  for (const input of badInputs) {
-    expect(await check(await handler(request(path, input)), 400)).toMatchObject({ ok: false, code: "invalid_input" });
-  }
-  expect(mocks.services[service]).not.toHaveBeenCalled();
+it.each([["payment_required", 402], ["device_limit_reached", 409], ["device_evicted", 403], ["unauthorized", 401],
+  ["invalid_code", 400], ["rate_limited", 429]] as const)("retains the safe upstream status for %s", async (code, status) => {
+  f.action.mockRejectedValueOnce(new SyncHttpError(status, null, code));
+  expect(await check(await POST(request("POST", { op: "check" })), status)).toEqual({ ok: false, code });
+});
+it("fails closed on concurrent profile replacement", async () => {
+  f.action.mockRejectedValueOnce(new CinemaError("partition_changed", 409));
+  await check(await POST(request("POST", { op: "sync" })), 409);
 });
 
-it.each([
-  ["enable", enable, "enableMediarySync"],
-  ["unlink", unlink, "unlinkMediarySync"],
-  ["rotate", rotate, "rotateMediarySyncKey"],
-] as const)("%s accepts an absent optional body", async (path, handler, service) => {
-  await check(await handler(request(path)), 200);
-  expect(mocks.services[service]).toHaveBeenCalledExactlyOnceWith({});
+it.each([GET, local])("rejects obsolete query fields before any read", async read => {
+  await check(await read(new NextRequest(origin + "/api/sync/v2?serverUrl=invalid")), 400);
+  expect(f.accountView).not.toHaveBeenCalled();
+  expect(f.summary).not.toHaveBeenCalled();
 });
 
-it("pair accepts a long self-hosted pairing URI input but never echoes key material on validation failure", async () => {
-  const input = { keyOrUri: "X".repeat(2500) };
-  mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "invalid_key", message: input.keyOrUri });
-  const body = await check(await pair(request("pair", input)), 400);
-  expect(mocks.services.pairMediarySync).toHaveBeenCalledExactlyOnceWith(input);
-  expect(body).toMatchObject({ ok: false, code: "invalid_key" });
-  expect(JSON.stringify(body)).not.toContain(input.keyOrUri);
-});
-
-it("pair maps upstream reachability errors to 502 without echoing the supplied key", async () => {
-  mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "remote_unreachable", message: pairing.formattedKey });
-  const result = await check(await pair(request("pair", { keyOrUri: pairing.formattedKey })), 502);
-  expect(result).toMatchObject({ ok: false, code: "remote_unreachable", message: expect.stringContaining("暂时无法连接") });
-  expect(JSON.stringify(result)).not.toContain(pairing.formattedKey);
-});
-
-it("gives actionable missing-vault feedback without echoing the supplied key", async () => {
-  mocks.services.pairMediarySync.mockResolvedValueOnce({ ok: false, code: "vault_not_found", message: pairing.formattedKey });
-  const result = await check(await pair(request("pair", { keyOrUri: pairing.formattedKey })), 400);
-  expect(result).toMatchObject({ ok: false, code: "vault_not_found", message: expect.stringContaining("创建它的设备") });
-  expect(JSON.stringify(result)).not.toContain(pairing.formattedKey);
-});
-
-it.each([
-  ["enable", enable, "enableMediarySync"],
-  ["sync-now", syncNow, "runMediarySyncNow"],
-] as const)("%s distinguishes remote errors from invalid state", async (path, handler, service) => {
-  for (const [code, httpStatus] of [["remote_unavailable", 502], ["not_enabled", 400]] as const) {
-    const error = { ok: false, code, message: "同步服务不可用" };
-    mocks.services[service].mockResolvedValueOnce(error);
-    expect(await check(await handler(request(path)), httpStatus)).toEqual(error);
-  }
-});
-
-it.each([
-  ["enable", enable, "enableMediarySync", {}],
-  ["pair", pair, "pairMediarySync", { keyOrUri: pairing.formattedKey }],
-] as const)("%s maps entitlement, roster and authorization refusals", async (path, handler, service, input) => {
-  for (const [code, status] of [["payment_required", 402], ["device_limit_reached", 403], ["device_evicted", 403],
-    ["demo_mode", 403], ["unauthorized", 401], ["remote_unreachable", 502], ["remote_http_error", 502]] as const) {
-    mocks.services[service].mockResolvedValueOnce({ ok: false, code, message: "同步组操作未完成" });
-    const body = await check(await handler(request(path, input)), status);
-    expect(body).toMatchObject({ ok: false, code });
-    expect(JSON.stringify(body)).not.toContain(pairing.formattedKey);
+it("retains only known codes from the other Next module graph", async () => {
+  for (const code of ["rate_limited", "unknown-private-value"]) {
+    f.action.mockRejectedValueOnce(Object.assign(new Error("private"), { name: "SyncHttpError", code, status: 429 }));
+    const body = await check(await POST(request("POST", { op: "check" })), 429);
+    expect(body.code).toBe(code === "rate_limited" ? code : "sync_failed");
   }
 });

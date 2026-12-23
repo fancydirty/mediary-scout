@@ -23,7 +23,11 @@ interface HostContext {
 }
 export async function readHostTicket(repo: WorkflowRepository, accountId: string) {
   const row = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: "patrol" });
-  const envelope: SyncEnvelope<HostTicket> | undefined = row && JSON.parse(row.envelopeJson);
+  let envelope: SyncEnvelope<HostTicket> | undefined;
+  if (row) {
+    try { envelope = JSON.parse(row.envelopeJson) as SyncEnvelope<HostTicket>; }
+    catch { return { row, ticket: null }; }
+  }
   return { row, ticket: envelope?.deleted ? null : envelope?.payload ?? null };
 }
 
@@ -54,11 +58,22 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   return payload;
 }
 
-export async function dispatchRequest({ client, grant }: HostContext, driveKey: string, order: AcquisitionOrder, now: number):
+export async function dispatchRequest({ client, grant, repo, accountId }: HostContext, driveKey: string, order: AcquisitionOrder, now: number):
 Promise<RemoteAcquisitionReceipt> {
   const { target, op } = order;
   if (op === "patrol" || order.automatic) throw new CinemaError("host_required", 403);
+  // Viewers can publish an immutable order, never the household message table.
+  // Bind the selected replacement note to the same title and physical drive.
+  let message;
+  if (op === "replace") {
+    const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === driveKey);
+    if (!drive) throw new CinemaError("drive_not_found");
+    const notes = await repo.listUserMessages({ accountId, drive: drive.id, titleKey: target.candidateId });
+    message = notes.find(item => item.status === "pending" && (target.replaceMessageId ? item.id === target.replaceMessageId : item.urgent));
+    if (target.replaceMessageId && !message) throw new CinemaError("message_changed");
+  }
   const request = await cinemaRequest(grant, { ...target, driveKey, op,
+    ...(message ? { note: message.body, replaceMessageId: message.id, episodeTags: target.episodeTags ?? message.episodeTags } : {}),
     ...(op === "replace" ? { existingTitleId: target.candidateId } : {}),
     ...(op === "track_series" ? { anchorSeasonNumber: target.seasonNumber ?? 1 } : {}),
     ...(order.note ? { note: order.note } : {}) }, now);
@@ -114,12 +129,23 @@ export async function hostOrders(ctx: HostContext, execute: (t: AcquireTicketPay
   return runtime;
 }
 
+const PERMANENT_UNSUPPORTED_CODES = new Set(["drive_not_on_primary", "no_connector_in_group"]);
+const UNSUPPORTED_RETRY_MS = 30_000;
+const unsupportedCooldowns = new WeakMap<WorkflowRepository, Map<string, number>>();
+
 export async function acceptRequests(runtime: OrderRuntime) {
   const { repo, accountId, hostEpoch } = runtime;
   const rows = await repo.listSyncStateRecords!(accountId);
+  let publish = false;
   const seen = new Set(rows.filter(r => r.coll === "request_receipt").map(r => r.logicalKey));
+  const cooldowns = unsupportedCooldowns.get(repo) ?? new Map<string, number>();
+  unsupportedCooldowns.set(repo, cooldowns);
+  const now = Date.now();
   for (const r of rows) {
     if (r.coll !== "lease" || !r.logicalKey.startsWith("request:") || seen.has(r.logicalKey)) continue;
+    if (!(r.remoteRev > 0) || r.localHash !== r.pushedHash) continue;
+    const retryAfter = cooldowns.get(r.logicalKey);
+    if (retryAfter !== undefined && now < retryAfter) continue;
     let envelope: SyncEnvelope;
     let p: Record<string, unknown>;
     let order: ReturnType<typeof buildMobileAcquireOrder>;
@@ -130,6 +156,7 @@ export async function acceptRequests(runtime: OrderRuntime) {
           typeof p.requestId !== "string" || cinemaRequestKey(envelope.deviceId, p.requestId) !== r.logicalKey) continue;
       order = buildMobileAcquireOrder(p.order as MobileAcquireOrderInput);
     } catch {
+      cooldowns.delete(r.logicalKey);
       await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
       continue;
     }
@@ -139,11 +166,21 @@ export async function acceptRequests(runtime: OrderRuntime) {
       if (ticket?.state === "queued" || ticket?.state === "claimed") continue;
       const result = await routeOrder({ ...runtime, request: { id: p.requestId, by: envelope.deviceId } },
         order.driveKey, order, () => { throw new CinemaError("unbound_request"); });
-      if (result.status === "unsupported") continue;
+      if (result.status === "unsupported") {
+        if (result.code && PERMANENT_UNSUPPORTED_CODES.has(result.code)) {
+          cooldowns.delete(r.logicalKey);
+          await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
+        } else {
+          cooldowns.set(r.logicalKey, Date.now() + UNSUPPORTED_RETRY_MS);
+        }
+        continue;
+      }
+      publish = true;
     }
+    cooldowns.delete(r.logicalKey);
     await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
   }
-  await reconcileOrderTickets(runtime);
+  return await reconcileOrderTickets(runtime) || publish;
 }
 
 export async function checkOrder(runtime: OrderRuntime, runId: string, now: number) {

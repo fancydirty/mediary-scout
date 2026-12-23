@@ -14,8 +14,7 @@ export {
 } from "./replica.js";
 export * from "./identity.js";
 export {
-  base64UrlToBytes, bytesToBase64Url, deriveCinemaKeys, type CinemaKeys, deriveVaultKeys, formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey,
-  parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, sha256Hex, type SyncPairing, type VaultKeys,
+  base64UrlToBytes, bytesToBase64Url, deriveCinemaKeys, type CinemaKeys, sha256Hex,
 } from "./key.js";
 export * from "./merge.js";
 export * from "./mobile-helpers.js";

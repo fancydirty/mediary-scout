@@ -144,17 +144,10 @@ export async function handleSync(
       features: ["devices-v1"], maxDevices: MAX_DEVICES,
     });
 
-    if (pathname === "/v1/links/collect" && method === "POST") {
-      const body = await readJson(request, 256);
-      if (!isObject(body) || typeof body.id !== "string" || !/^[a-f0-9]{64}$/.test(body.id)) throw badRequest();
-      // A single-use ciphertext. Only the requesting computer has the private key.
-      return json({ sealed: await store.collectLink(body.id, lockTime()) });
-    }
     const parts = pathname.split("/");
     if (parts[1] !== "v1" || parts[2] !== "vaults") throw notFound();
     const [, , , id, resource, identifier, ek] = parts;
     if (!id || !VAULT_ID.test(id)) throw badRequest();
-    const isOffer = resource === "links" && parts.length === 5 && method === "POST";
     const isHandoff = resource === "handoff" && parts.length === 5 && method === "POST";
     const isVaultDelete = parts.length === 4 && method === "DELETE";
     const isRead = parts.length === 5 && method === "GET" && (resource === "status" || resource === "changes" || resource === "devices");
@@ -162,7 +155,7 @@ export async function handleSync(
     const batch = resource === "records:batch" && parts.length === 5 && method === "POST";
     const isRecordWrite = resource === "records" && parts.length === 7 && (method === "PUT" || method === "DELETE");
     const isBlob = resource === "blobs" && parts.length === 6 && (method === "GET" || method === "HEAD" || method === "PUT" || method === "DELETE");
-    if (!(isOffer || isHandoff || isVaultDelete || isRead || isDeviceWrite || batch || isRecordWrite || isBlob)) throw notFound();
+    if (!(isHandoff || isVaultDelete || isRead || isDeviceWrite || batch || isRecordWrite || isBlob)) throw notFound();
     if (isRecordWrite && (!identifier || !COLLECTIONS.has(identifier) || !ek || !OPAQUE_ID.test(ek))) throw badRequest();
     if ((isBlob || isDeviceWrite) && (!identifier || !OPAQUE_ID.test(identifier))) throw badRequest();
     const key = { id, authHash: await requestHash(request) };
@@ -266,20 +259,6 @@ export async function handleSync(
       }
       return json({ ok: true, device: devicePresence(claim.device), liveCount: claim.liveCount, maxDevices: MAX_DEVICES,
         incarnation: claim.incarnation, serverTime });
-    }
-    if (isOffer) {
-      if (!initial || !callerSlot || callerSlot !== initial.owner_slot) throw notVaultOwner();
-      await requireDeviceAccess(true);
-      await charge();
-      const body = await readJson(request, 1024);
-      if (!isObject(body)) throw badRequest();
-      const { id: link, sealed, expiresAt, expectedIncarnation } = body;
-      const now = lockTime();
-      if (typeof link !== "string" || !/^[a-f0-9]{64}$/.test(link) || typeof sealed !== "string" ||
-          !CIPHERTEXT.test(sealed) || sealed.length > 384 || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) ||
-          expiresAt <= now || expiresAt > now + 2 * MINUTE + 5000 || !isLabel(expectedIncarnation)) throw badRequest();
-      if (!await store.offerLink(key, callerSlot, expectedIncarnation, link, sealed, expiresAt)) throw notVaultOwner();
-      return json({ ok: true });
     }
     if (isHandoff) {
       if (!initial || !callerSlot) throw unauthorized();

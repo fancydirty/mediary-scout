@@ -1,7 +1,7 @@
+import { bindTestMembership } from "../sync/test-membership";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryWorkflowRepository,
-  SYNC_LOCAL_CONFIG_KEY,
   buildTitleIntentNoteSettingKey,
   createEpisodeStates,
   reserveMovie,
@@ -111,7 +111,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
       const connectedStorageId = "sync-drive";
       await repo.upsertConnectedStorage({ id: connectedStorageId, provider: "quark", providerUid: "user", accountId,
         payload: { cookie: "local" }, createdAt: "2026-12-17T00:00:00Z" });
-      await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({ enabled: true, role, deviceId: "pc" }));
+      bindTestMembership(repo, role === "primary" ? "host" : "viewer");
       queueCandidateTrackingMock.mockResolvedValueOnce({ status: "unsupported", code: "no_connector_in_group", message: "主设备未配置。" });
       const result = await executeMuseAction({ accountId, scope: { accountId, connectedStorageId }, input: SAMPLE_INPUT });
       expect(result).toMatchObject({ ok: false, sourceSetup });
@@ -120,7 +120,7 @@ describe("executeMuseAction single-key durable CAS lock", () => {
   it("keeps the actual group refusal if a later diagnostic read fails", async () => {
     const accountId = "acct_sync";
     const repo = state.repo!;
-    await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({ enabled: true, role: "primary", deviceId: "pc" }));
+    bindTestMembership(repo, "host");
     queueCandidateTrackingMock.mockImplementationOnce(async () => {
       vi.spyOn(repo, "listConnectedStorages").mockRejectedValueOnce(new Error("private details"));
       return { status: "unsupported", code: "no_connector_in_group", message: "主设备未配置。" };

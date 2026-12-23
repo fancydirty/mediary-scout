@@ -46,71 +46,6 @@ export function base64UrlToBytes(text: string) {
   return decodeBits(text, BASE64URL, 6);
 }
 
-export function generateMasterSyncKey() {
-  return globalThis.crypto.getRandomValues(new Uint8Array(32));
-}
-
-function encodeMaster(masterBytes: Uint8Array): string {
-  if (masterBytes.byteLength !== 32) throw new TypeError("A master sync key must be 32 bytes");
-  return encodeBits(masterBytes, BASE32, 5);
-}
-
-export function formatMasterSyncKey(masterBytes: Uint8Array): string {
-  return `MS1-${encodeMaster(masterBytes).match(/.{4}/g)!.join("-")}`;
-}
-
-export function parseMasterSyncKey(input: string) {
-  const compact = input.trim().replace(/[\s-]/g, "");
-  if (!/^[Mm][Ss]1[A-Za-z0-9]{52}$/.test(compact)) throw new TypeError("Invalid master sync key format");
-  return decodeBits(compact.slice(3).toUpperCase().replace(/O/g, "0").replace(/[IL]/g, "1"), BASE32, 5);
-}
-
-export interface SyncPairing {
-  masterBytes: Uint8Array;
-  formattedKey: string;
-  serverUrl?: string;
-}
-
-/** Syntax only. A pairing URI never grants permission to use insecure transport. */
-export function validateSyncServerUrl(input: string): URL {
-  const url = new URL(input);
-  if (!/^https?:\/\//i.test(input) || !["http:", "https:"].includes(url.protocol) ||
-      url.username || url.password || /^https?:\/\/[^/?#]*@/i.test(input)) {
-    throw new TypeError("Sync server URL must use HTTP(S) without credentials");
-  }
-  return url;
-}
-
-export function formatSyncPairingUri(masterBytes: Uint8Array, serverUrl?: string): string {
-  if (serverUrl !== undefined) validateSyncServerUrl(serverUrl);
-  return `mediary-sync://pair?v=1&k=${encodeMaster(masterBytes)}` +
-    (serverUrl === undefined ? "" : `&s=${encodeURIComponent(serverUrl)}`);
-}
-
-export function parseSyncPairingUri(input: string): SyncPairing {
-  let url: URL;
-  try { url = new URL(input.trim()); } catch { throw new TypeError("Invalid sync pairing URI"); }
-  if (url.protocol !== "mediary-sync:" || url.host !== "pair" || url.pathname || url.hash ||
-      url.username || url.password) throw new TypeError("Invalid sync pairing URI");
-  const versions = url.searchParams.getAll("v");
-  const keys = url.searchParams.getAll("k");
-  const servers = url.searchParams.getAll("s");
-  if (versions.length !== 1 || versions[0] !== "1" || keys.length !== 1 ||
-      !/^[0-9A-HJKMNP-TV-Z]{52}$/.test(keys[0]!) || servers.length > 1) {
-    throw new TypeError("Invalid sync pairing parameters");
-  }
-  const masterBytes = decodeBits(keys[0]!, BASE32, 5);
-  const serverUrl = servers[0];
-  if (serverUrl !== undefined) validateSyncServerUrl(serverUrl);
-  return { masterBytes, formattedKey: formatMasterSyncKey(masterBytes), ...(serverUrl === undefined ? {} : { serverUrl }) };
-}
-
-export function parseMasterSyncKeyOrUri(input: string): SyncPairing {
-  if (/^mediary-sync:/i.test(input.trim())) return parseSyncPairingUri(input);
-  const masterBytes = parseMasterSyncKey(input);
-  return { masterBytes, formattedKey: formatMasterSyncKey(masterBytes) };
-}
-
 export async function sha256Hex(textOrBytes: string | Uint8Array): Promise<string> {
   const bytes = typeof textOrBytes === "string" ? utf8.encode(textOrBytes) : new Uint8Array(textOrBytes);
   const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
@@ -123,11 +58,6 @@ export interface CinemaKeys {
   kRecord: Uint8Array;
   kBlob: Uint8Array;
 }
-export interface VaultKeys extends CinemaKeys {
-  authToken: string;
-  authHash: string;
-}
-
 export function importHkdf(raw: Uint8Array): Promise<CryptoKey> {
   return globalThis.crypto.subtle.importKey("raw", new Uint8Array(raw), "HKDF", false, ["deriveBits", "deriveKey"]);
 }
@@ -153,11 +83,4 @@ async function cinemaKeys(derive: Awaited<ReturnType<typeof derivation>>): Promi
 /** Managed cinemas share the record and blob domains, never a derived bearer. */
 export async function deriveCinemaKeys(masterBytes: Uint8Array): Promise<CinemaKeys> {
   return cinemaKeys(await derivation(masterBytes));
-}
-
-export async function deriveVaultKeys(masterBytes: Uint8Array): Promise<VaultKeys> {
-  const derive = await derivation(masterBytes);
-  const [keys, token] = await Promise.all([cinemaKeys(derive), derive("auth-token")]);
-  const authToken = bytesToBase64Url(token);
-  return { ...keys, authToken, authHash: await sha256Hex(authToken) };
 }

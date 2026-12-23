@@ -30,21 +30,10 @@ export interface SyncLeaseView {
 }
 
 export interface SyncLastCycleSummary {
+  pulled?: number; pushed?: number; skippedOversized?: number; remainingConflicts?: number;
   ok: boolean;
-  pulled: number;
-  pushed: number;
-  skippedOversized?: number;
-  remainingConflicts: number;
   at: string;
   message?: string;
-}
-
-export interface SyncRemoteQuotaSummary {
-  exists: boolean;
-  recordCount: number;
-  maxRecords: number;
-  blobBytes: number;
-  maxBlobBytes: number;
 }
 
 export interface SyncDeviceView {
@@ -100,21 +89,17 @@ export interface SyncEvictionNotice {
 
 export interface SyncStatusSnapshot {
   enabled: boolean;
-  serverUrl: string;
-  defaultServerUrl: string;
-  isCustomServerUrl: boolean;
   deviceId: string;
   deviceLabel: string;
   role: SyncDeviceRole;
   vaultId: string | null;
-  maskedKey: string | null;
   cursor: number;
   lastSyncAt: string | null;
   lastSyncResult: SyncLastCycleSummary | null;
-  remoteQuota: SyncRemoteQuotaSummary | null;
   patrolLease: SyncLeaseView;
   cinemaRole?: CinemaRole;
   cinema?: { hostId: string; standbyIds: readonly string[]; times: readonly string[]; rev: number };
+  serverNow?: number;
   hasLocalLibrary?: boolean;
   drives: SyncDrivePolicyItem[];
   group?: SyncGroupView;
@@ -122,14 +107,6 @@ export interface SyncStatusSnapshot {
   notice?: SyncEvictionNotice | null;
 }
 
-export interface SyncPairingReveal {
-  vaultId: string;
-  formattedKey: string;
-  pairingUri: string;
-  qrDataUrl: string;
-  serverUrl: string;
-}
-
-export type SyncActionResult<T extends object = Record<string, never>> =
-  | ({ ok: true; status: SyncStatusSnapshot } & T)
+export type SyncActionResult =
+  | { ok: true; status: SyncStatusSnapshot }
   | { ok: false; code: string; message: string };

@@ -1,3 +1,4 @@
+import { cueQueryKey, parseCueQuery } from "../../../packages/workflow/src/sync/cue.js";
 import { cinemaPreferenceKey, cinemaProgressKey, cinemaRequestKey } from "../../../packages/workflow/src/sync/cinema-records.js";
 import { openSyncRecord, type OpenedSyncRecord } from "../../../packages/workflow/src/sync/codec.js";
 import { deviceShortId, isHlc, isSyncCollection } from "../../../packages/workflow/src/sync/identity.js";
@@ -141,7 +142,16 @@ async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordIn
       } else if (coll === "progress") {
         if (!progress(record, m.slot)) throw forbidden();
       } else if (coll === "setting") {
-        if (!preference(record, m.slot)) throw forbidden();
+        if (record.logicalKey === cueQueryKey(m.slot)) {
+          if (!record.deleted) {
+            if (!m.owner_slot) throw forbidden();
+            const p = record.payload;
+            if (!isObject(p) || !only(p, ["value"]) || !parseCueQuery(p.value, m.owner_slot, c.clock()) ||
+                !only(JSON.parse(String(p.value)), ["hostId", "sentAt", "requestId", "mediaType", "tmdbId", "seasonNumber", "episodeNumber", "driveKey"])) {
+              throw forbidden();
+            }
+          }
+        } else if (!preference(record, m.slot)) throw forbidden();
       } else if (mergeDesktop && MERGE_PUBLISH_COLLECTIONS.has(coll)) {
         if (record.deleted || item.expectedRev !== 0 || !isObject(record.payload)) throw forbidden();
         if (coll === "workspace" && !validWorkspaceKey(record.logicalKey)) throw forbidden();

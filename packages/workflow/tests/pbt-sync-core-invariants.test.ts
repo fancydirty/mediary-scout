@@ -1,17 +1,18 @@
+import { testOrigin, testWire } from "./fixtures/v2-wire.js";
 import fc from "fast-check";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
-  deriveBlobId, deriveEntityKey, deriveVaultKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
-  formatMasterSyncKey, formatSyncPairingUri, generateMasterSyncKey, hashSyncEnvelope, maxDecimalIntStrings,
-  MediarySyncHttpClient, mergeSyncEnvelope, mergeWorkspacePayload, openSyncBlob, openSyncRecord,
-  parseMasterSyncKey, parseMasterSyncKeyOrUri, parseSyncPairingUri, progressLogicalKey, receiveHlcRemote, releaseLease,
+  deriveBlobId, deriveEntityKey, deriveCinemaKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
+  createInstallationProof, installationNonce, hashSyncEnvelope, maxDecimalIntStrings,
+  MediarySyncV2Client, mergeSyncEnvelope, mergeWorkspacePayload, openSyncBlob, openSyncRecord,
+  progressLogicalKey, receiveHlcRemote, releaseLease,
   runSyncCycle, sanitizeCredentialForSync, sealSyncBlob, sealSyncRecord, seasonLogicalKey, sha256Hex,
   sourceLogicalKey, subtitleLogicalKey, SYNC_COLLECTIONS, SyncCryptoError, SyncHttpError, SyncVaultResetError, toMediaNamespace,
   tryAcquireOrRenewLease, type CopyPayload, type DrivePayload, type EpisodePayload, type LocalSyncRecord,
   type MessagePayload, type ProgressPayload, type SeasonPayload, type SubtitlePayload, type SyncApplyBatch, type SyncBatchWrite,
   type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPayloads, type SyncStorageAdapter,
-  type SyncChange, type SyncPushReceipt, type SyncWriteResult, type TitlePayload, type VaultKeys,
+  type SyncChange, type SyncPushReceipt, type SyncWriteResult, type TitlePayload, type CinemaKeys,
   type WorkspaceConflict, type WorkspacePayload,
 } from "../src/sync/index.js";
 
@@ -28,63 +29,50 @@ const note = (hash: string, baseHash?: string): WorkspacePayload =>
 const drive = (extra: Partial<DrivePayload> = {}): DrivePayload => ({ provider: "tianyi", providerUid: "abc", label: "drive",
   rootCid: null, moviesCid: null, tvCid: null, animeCid: null, createdAt: "2026-01-01", credentialEpoch: 0, ...extra });
 const utf8 = new TextEncoder();
-let keys: VaultKeys;
-beforeAll(async () => { keys = await deriveVaultKeys(master); });
+let keys: CinemaKeys;
+beforeAll(async () => { keys = await deriveCinemaKeys(master); });
 
 describe("portable key and identity wire contract", () => {
   it("matches independent SHA-256, HKDF and HMAC golden vectors", async () => {
     expect(keys.vaultId).toBe("b2m5nx36z6v041z6tzk2vs5m2r");
-    expect(keys.authToken).toBe("k5vdhg1gp6CAGJ-MiNz9nzCaozDYr4Jjy-Qz3I-FgMU");
-    expect(keys.authHash).toBe("c3f831b0d680fb29ab085996222daea4637bfe9e4072c87ecd2218a5f00af7c3");
-    expect(await sha256Hex(keys.authToken)).toBe(keys.authHash);
+    expect(keys).not.toHaveProperty("authToken");
+    expect(keys).not.toHaveProperty("authHash");
     const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
     expect(hex(keys.kRecord)).toBe("b2ae8cec26776a247edfded7c9138e041e23137e642a3cad50df0bcc737d6fd8");
     expect(hex(keys.kBlob)).toBe("70d0fd4013ad1d2bf51832281e93436c74e10c4de2aae2ec5f81e4cf0f35077a");
     expect(await deriveEntityKey(keys.kId, "season", "tv:9:s1:uc:abc")).toBe("C1bMlA5Zg2jGeSi3VIVOewZNjerHdT5J-yPt2Qr6vdw");
     expect(await deriveBlobId(keys.kId, "0".repeat(64))).toBe("Um2tpDTM2PPNmvumHz5KCdAdfGuT0x3Mhr4NTV5FLWI");
-    expect(generateMasterSyncKey()).toHaveLength(32);
+    expect(base64UrlToBytes(installationNonce())).toHaveLength(32);
   });
 
-  it("round-trips keys, aliases and pairing URIs; rejects all 15 aliases in the trailing padding", () => {
-    const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), bytes => {
-      const serverUrl = "https://sync.example.test/path?q=hello+world";
-      const formatted = formatMasterSyncKey(bytes);
-      expect(formatted).toMatch(/^MS1-(?:[A-Z0-9]{4}-){12}[A-Z0-9]{4}$/);
-      expect(parseMasterSyncKey(` ${formatted.toLowerCase().replace(/0/g, "o").replace(/1/g, "l").replace(/^msl/, "ms1").replace(/-/g, " ")} `)).toEqual(bytes);
-      expect(parseMasterSyncKeyOrUri(formatted.replace(/-/g, ""))).toEqual({ masterBytes: bytes, formattedKey: formatted });
-      const uri = formatSyncPairingUri(bytes, serverUrl);
-      expect(uri).toBe(`mediary-sync://pair?v=1&k=${formatted.slice(4).replace(/-/g, "")}&s=${encodeURIComponent(serverUrl)}`);
-      expect(parseMasterSyncKeyOrUri(uri)).toEqual({ masterBytes: bytes, formattedKey: formatted, serverUrl });
-      const last = alphabet.indexOf(formatted.at(-1)!);
-      for (let i = 1; i < 16; i++) {
-        expect(() => parseMasterSyncKey(`${formatted.slice(0, -1)}${alphabet[last + i]}`)).toThrow(/canonical/);
-      }
+  it("only accepts a complete, 32-byte cinema root", async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 64 }), async bytes => {
+      if (bytes.length !== 32) await expect(deriveCinemaKeys(bytes)).rejects.toThrow("32 bytes");
+      else expect((await deriveCinemaKeys(bytes)).kBlob).toHaveLength(32);
+      const encoded = bytesToBase64Url(bytes);
+      expect(base64UrlToBytes(encoded)).toEqual(bytes);
+      expect(() => base64UrlToBytes(encoded + "=")).toThrow();
     }), options);
-  });
-
-  it("fails closed on ambiguous pairing parameters, invalid symbols and credential-bearing URLs", () => {
-    const uri = formatSyncPairingUri(master);
-    for (const invalid of [uri.replace("v=1", "v=2"), `${uri}&v=1`, `${uri}&k=extra`, "mediary-sync://pair?v=1",
-      uri.replace("pair?", "other?"), `${uri}&s=ftp%3A%2F%2Fsync.example.test`, `${uri}&s=https%3A%2F%2Fu%3Ap%40sync.example.test`,
-      `${uri}&s=http%3A%2F%2Fa&s=http%3A%2F%2Fb`]) expect(() => parseSyncPairingUri(invalid)).toThrow();
-    expect(() => formatSyncPairingUri(master, "https://u:p@sync.example.test")).toThrow();
-    expect(() => parseMasterSyncKey(`MS1-${"0".repeat(50)}U0`)).toThrow();
-    expect(() => parseMasterSyncKey(`MS1-${"0".repeat(51)}`)).toThrow();
-    expect(() => base64UrlToBytes("Zg==")).toThrow();
     expect(() => base64UrlToBytes("Zh")).toThrow();
   });
 
-  it("requires explicit operator permission before pairing can send bearer auth over HTTP", async () => {
-    const server = "http://sync.example.test";
-    const { serverUrl } = parseSyncPairingUri(formatSyncPairingUri(master, server));
-    expect(serverUrl).toBe(server);
-    const transport = vi.fn<typeof fetch>(async () => Response.json({ exists: false }));
-    expect(() => new MediarySyncHttpClient(serverUrl!, keys, transport)).toThrow("requires HTTPS");
+  it("rejects pair URIs, keys, short values and custom endpoints before connecting", async () => {
+    const transport = vi.fn<typeof fetch>();
+    const installation = await createInstallationProof();
+    const options = { audience: "sync-test" as const, installation, transport, publicKeys: {}, surface: "desktop" as const };
+    const client = new MediarySyncV2Client(options);
+    for (const invalid of ["mediary-sync://pair?v=1&k=abc", "MS1-" + "0".repeat(52), "https://example.org", "A".repeat(42)]) {
+      expect(() => client.redeem(invalid)).toThrow();
+    }
+    expect(() => new MediarySyncV2Client({ ...options, audience: "http://example.org" as "sync" })).toThrow();
     expect(transport).not.toHaveBeenCalled();
-    await new MediarySyncHttpClient(server, keys, transport, { allowInsecureHttp: true }).status();
-    expect(transport).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^http:/), expect.objectContaining({
-      headers: { Authorization: `Bearer ${keys.authToken}` }, redirect: "error",
+  });
+
+  it("fixes the origin and disallows ambient credentials and redirects on every call", async () => {
+    const transport = vi.fn<typeof fetch>(async () => Response.json({ exists: true }));
+    await testWire(keys, transport).status();
+    expect(transport).toHaveBeenCalledExactlyOnceWith(testOrigin + "/v2/status", expect.objectContaining({
+      credentials: "omit", redirect: "error",
     }));
   });
 
@@ -92,8 +80,8 @@ describe("portable key and identity wire contract", () => {
     const expected = Uint8Array.of(0, 49, 255);
     const response = new Response(expected);
     Object.defineProperty(response, "bytes", { value: undefined });
-    const client = new MediarySyncHttpClient("https://relay.example.test", keys, async () => response);
-    await expect(client.getBlob("blob-fixture")).resolves.toEqual(expected);
+    const client = testWire(keys, async () => response);
+    await expect(client.getBlob("b".repeat(43))).resolves.toEqual(expected);
   });
 
   it("canonically encodes arbitrary bytes in unpadded base64url", () => {
@@ -435,7 +423,14 @@ describe("typed joins", () => {
 class Mailbox {
   now = 50_000;
   private nextSeq = 0;
-  private incarnation: string | null = null;
+  private incarnation: string | null = crypto.randomUUID();
+  private session = installationNonce();
+  reset(recreate = false) {
+    this.records.clear();
+    this.blobs.clear();
+    this.nextSeq = 0;
+    this.incarnation = recreate ? crypto.randomUUID() : null;
+  }
   private get exists() { return this.incarnation !== null; }
   records = new Map<string, SyncChange>();
   blobs = new Map<string, Uint8Array>();
@@ -465,19 +460,16 @@ class Mailbox {
   fetch: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
-    expect(url.origin).toBe("https://relay.example.test");
+    expect(url.origin).toBe(testOrigin);
     expect(request.redirect).toBe("error");
     const serverTime = this.now;
     const json = (value: unknown, status = 200) => Response.json(value, { status });
     const err = (status: number) => new Response(null, { status });
     const { method } = request;
     const { pathname } = url;
-    if (pathname === "/v1/hello" && method === "GET") {
-      expect(request.headers.has("authorization")).toBe(false);
-      return json({ protocol: 1, serverTime, maxRecordBytes: 262_144, maxBlobBytes: this.maxBlobBytes, maxBatchSize: 200 });
-    }
-    if (request.headers.get("authorization") !== `Bearer ${keys.authToken}`) return err(401);
-    const prefix = `/v1/vaults/${keys.vaultId}`;
+    if (request.headers.get("authorization") !== "Bearer " + this.session) return err(401);
+    expect(request.headers.has("X-Mediary-Signature")).toBe(true);
+    const prefix = "/v2";
     if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return err(404);
     const path = pathname.slice(prefix.length);
     this.operations.push(`${method} ${path}${url.search}`);
@@ -490,7 +482,7 @@ class Mailbox {
       if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return err(400);
       const found = [...this.records.values()].filter(r => r.seq > since).sort((a, b) => a.seq - b.seq).slice(0, limit + 1);
       const changes = found.slice(0, limit);
-      return json({ exists: this.exists, incarnation: this.incarnation, changes,
+      return json({ exists: this.exists, device: "live", incarnation: this.incarnation, changes,
         nextSeq: this.exists ? changes.at(-1)?.seq ?? Math.max(since, this.nextSeq) : 0,
         hasMore: found.length > limit, serverTime });
     }
@@ -533,17 +525,9 @@ class Mailbox {
       const found = this.blobs.get(id);
       return found ? new Response(method === "HEAD" ? null : new Uint8Array(found)) : err(404);
     }
-    if (!path && method === "DELETE") {
-      if (!this.exists) return err(401);
-      this.blobs.clear();
-      this.records.clear();
-      this.nextSeq = 0;
-      this.incarnation = null;
-      return json({ ok: true, deleted: true, serverTime });
-    }
     return err(404);
   };
-  client() { return new MediarySyncHttpClient("https://relay.example.test/", keys, this.fetch); }
+  client(id = "alice") { return testWire(keys, this.fetch, id, this.session, this.incarnation ?? "missing"); }
 }
 
 class Replica implements SyncStorageAdapter {
@@ -588,7 +572,7 @@ class Replica implements SyncStorageAdapter {
 }
 
 const sync = (relay: Mailbox, adapter: Replica, deviceId: string, pageSize?: number) =>
-  runSyncCycle({ client: relay.client(), adapter, deviceId, keys, ...(pageSize === undefined ? {} : { pageSize }) });
+  runSyncCycle({ client: relay.client(deviceId), adapter, deviceId, keys, ...(pageSize === undefined ? {} : { pageSize }) });
 function raceFirstBatches(mailbox: Mailbox): void {
   let count = 0;
   let unlock!: () => void;
@@ -660,9 +644,9 @@ describe("engine against the exact Worker HTTP contract", () => {
       const remoteRev = unpinned ? 7 : 0;
       await replica.edit("setting", env(null, 50, "alice", "gone", true), remoteRev);
       let writes = 0;
-      const client = new MediarySyncHttpClient("https://relay.example.test", keys, async input => {
+      const client = testWire(keys, async input => {
         const json = (body: unknown) => Response.json(body);
-        if (String(input).includes("/changes?")) return json({ exists: true, changes: [], nextSeq: 0, hasMore: false, serverTime: 100,
+        if (String(input).includes("/changes?")) return json({ exists: true, device: "live", changes: [], nextSeq: 0, hasMore: false, serverTime: 100,
           ...(unpinned ? {} : { incarnation }) });
         writes++;
         const missing = scenario === "missing incarnation";
@@ -793,7 +777,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     if (mode === "legacy cursor") delete a.checkpoint.incarnation;
     if (mode === "incarnation without cursor") a.checkpoint.cursor = 0;
     const before = { ...a.checkpoint };
-    await client.destroyVault();
+    relay.reset(mode === "recreated");
     if (mode === "recreated") {
       const b = new Replica();
       await b.edit("setting", env({ value: "replacement" }, 2));
@@ -833,9 +817,9 @@ describe("engine against the exact Worker HTTP contract", () => {
   it("authenticates all scoped endpoints and round-trips single record tombstones and vault destruction", async () => {
     const relay = new Mailbox();
     const client = relay.client();
-    expect(await client.hello()).toMatchObject({ protocol: 1, maxBatchSize: 200 });
-    expect(await client.status()).toMatchObject({ exists: false, nextSeq: 0 });
-    const other = new MediarySyncHttpClient("https://relay.example.test", { ...keys, authToken: "_".repeat(43) }, relay.fetch);
+    expect(client).not.toHaveProperty("destroyVault");
+    expect(await client.status()).toMatchObject({ exists: true, nextSeq: 0 });
+    const other = testWire(keys, relay.fetch);
     await expect(other.status()).rejects.toBeInstanceOf(SyncHttpError);
     const coll = "setting";
     const live = env({ value: true }, 1);
@@ -853,7 +837,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     await client.putBlob(id, Uint8Array.of(1));
     expect(await client.getBlob(id)).toEqual(Uint8Array.of(1));
     expect(await client.deleteBlob(id)).toMatchObject({ deleted: true });
-    expect(await client.destroyVault()).toMatchObject({ deleted: true });
+    relay.reset();
     expect(await client.status()).toMatchObject({ exists: false, nextSeq: 0 });
   });
 
@@ -865,7 +849,7 @@ describe("engine against the exact Worker HTTP contract", () => {
     expect(oldGrant.incarnation).toBe((await a.client.status()).incarnation);
     const recreate = async () => {
       relay.beforeLeaseWrite = undefined;
-      await a.client.destroyVault();
+      relay.reset(true);
       if (!race) expect(await releaseLease(a, oldGrant)).toBe(false);
       const currentGrant = (await tryAcquireOrRenewLease(b))!;
       expect(currentGrant.rev).toBe(oldGrant.rev);

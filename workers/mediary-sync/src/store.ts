@@ -90,8 +90,6 @@ export interface SyncStore {
     Promise<{ vault: Vault; rows: RecordRow[]; devices?: DeviceSlotRow[] } | null>;
   claimDevice(key: VaultKey, slot: string, now: number, expectedIncarnation?: string):
     Promise<{ incarnation: string; device: DeviceSlotRow; liveCount: number; devices: DeviceSlotRow[] } | null>;
-  offerLink(key: VaultKey, ownerSlot: string, incarnation: string, id: string, sealed: string, expiresAt: number): Promise<boolean>;
-  collectLink(id: string, now: number): Promise<string | null>;
   handoff(key: VaultKey, input: { record: RecordInput; previousSlot: string; nextSlot: string; caller: string;
     now: number; expectedIncarnation: string }): Promise<{ rev: number; seq: number } | null>;
   evictDevice(key: VaultKey, slot: string, now: number, callerSlot: string, expectedIncarnation: string): Promise<boolean>;

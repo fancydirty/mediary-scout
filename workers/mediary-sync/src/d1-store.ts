@@ -174,18 +174,6 @@ export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
       if (!device) throw deviceEvicted();
       return { ...vault, device, devices: roster!.results as DeviceSlotRow[] };
     },
-    async offerLink(key, ownerSlot, incarnation, id, sealed, expiresAt) {
-      const result = await all(stmt(`INSERT INTO cinema_links (vault_id, id, sealed, expires_at)
-        SELECT v.id, ?, ?, ? FROM vaults v WHERE ${access} AND v.owner_slot = ? AND v.incarnation = ? AND ${ownerIsLive}
-        ON CONFLICT(vault_id) DO UPDATE SET id = excluded.id, sealed = excluded.sealed, expires_at = excluded.expires_at`,
-      id, sealed, expiresAt, key.id, key.authHash, ownerSlot, incarnation));
-      return result.meta.changes === 1;
-    },
-    async collectLink(id, now) {
-      return (await stmt(`DELETE FROM cinema_links WHERE id = ? AND expires_at > ?
-        AND EXISTS (SELECT 1 FROM vaults v WHERE v.id = cinema_links.vault_id AND ${notWiping} AND ${ownerIsLive})
-        RETURNING sealed`, id, now).first<{ sealed: string }>())?.sealed ?? null;
-    },
     async handoff(key, { record, previousSlot, nextSlot, caller, now, expectedIncarnation }) {
       // D1 executes the guarded record update and owner change as one
       // transaction. changes() counts the UPDATE, excluding its seq trigger.

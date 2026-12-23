@@ -658,7 +658,7 @@ export function createCueTools(opts: CreateCueToolsOptions) {
               ? { since: notificationWindowSince() }
               : {}),
           }),
-          getSyncStatusSnapshot(accountId, { probeRemote: false }).catch(() => null),
+          getSyncStatusSnapshot(accountId).catch(() => null),
         ]);
 
         const abnormalNotices = notices.filter(

@@ -1,13 +1,14 @@
+import { workerCinema } from "./fixtures/v2-wire.js";
 import Database from "better-sqlite3";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { Projection } from "../../../apps/web/lib/sync/projection.js";
 import { RepositorySyncAdapter } from "../../../apps/web/lib/sync/repository-adapter.js";
-import { createInProcessSyncWorker, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
+import { createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import { DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository } from "../src/index.js";
 import {
-  advanceHlcLocal, authorPlaybackProgress, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter,
-  MediarySyncHttpClient, mergeSyncEnvelope, planProgress, PLAYBACK_TICKS_PER_SECOND, runSyncCycle,
+  advanceHlcLocal, authorPlaybackProgress, authorReplicaRecord, EnvelopeReplicaAdapter,
+  mergeSyncEnvelope, planProgress, PLAYBACK_TICKS_PER_SECOND, runSyncCycle,
   type PlaybackProgressInput, type ProgressIntent, type ProgressPayload, type ReplicaStore, type SyncEnvelope, type SyncMediaType,
 } from "../src/sync/index.js";
 
@@ -30,18 +31,17 @@ function keyFor({ mediaType, tmdbId, seasonNumber, episodeNumber }: Pick<Playbac
 
 it.each(["web", "phone"] as const)("%s rewatch and interleaved reset intents survive stale high-water witnesses", async rewatcher => {
   const peer = rewatcher === "web" ? "phone" : "web";
-  const keys = await deriveVaultKeys(new Uint8Array(32));
   await fc.assert(fc.asyncProperty(identity, fc.integer({ min: 600, max: 5000 }),
     fc.integer({ min: 120, max: 240 }), fc.integer({ min: 30, max: 119 }),
     async (item, durationSeconds, rewatch, rewind) => {
       const db = new Database(":memory:");
-      const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+      const worker = await workerCinema();
       try {
         const repo = new SqliteWorkflowRepository(db);
         const store = createMemoryReplicaStore();
         const phone = new EnvelopeReplicaAdapter({ store, deviceId: "phone" });
-        const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
-        const sync = (deviceId: "web" | "phone") => runSyncCycle({ client, keys, deviceId,
+        const { keys, client } = worker;
+        const sync = (deviceId: "web" | "phone") => runSyncCycle({ client, keys, deviceId: client.managedDevice,
           adapter: deviceId === "phone" ? phone : new RepositorySyncAdapter(repo, accountId, deviceId) });
         const normalized = normalizeIdentity(item);
         const logicalKey = keyFor(normalized);
@@ -86,7 +86,7 @@ it.each(["web", "phone"] as const)("%s rewatch and interleaved reset intents sur
         }
         expect((await sync("web")).pushed).toBe(0);
         expect((await sync("phone")).pushed).toBe(0);
-      } finally { worker.close(); db.close(); }
+      } finally { await worker.close(); db.close(); }
     }), { seed: 52021, numRuns: 24, examples: [
       [{ mediaType: "movie", tmdbId: 21, seasonNumber: 0, episodeNumber: 9 }, 2000, 120, 45],
       [{ mediaType: "tv", tmdbId: 21, seasonNumber: 0, episodeNumber: 2 }, 2000, 120, 45],

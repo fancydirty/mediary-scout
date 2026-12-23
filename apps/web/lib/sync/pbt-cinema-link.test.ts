@@ -1,78 +1,64 @@
 import { afterEach, expect, it, vi } from "vitest";
 import fc from "fast-check";
-import {
-  authorReplicaRecord, base64UrlToBytes, bytesToBase64Url, deriveVaultKeys, EnvelopeReplicaAdapter,
-  formatMasterSyncKey, LINK_REQUEST_PREFIX, LINK_WINDOW_MS, MediarySyncHttpClient,
-  parseCinemaLink, parseSyncPairingUri, runSyncCycle,
-} from "@media-track/workflow/sync";
-import { DEFAULT_ACCOUNT_ID } from "@media-track/workflow";
-import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
-import { createCinemaLink, sealCinemaLink } from "./cinema-link";
-import { workerFixture } from "./test-worker";
+import { managedFixture, type ManagedFixture } from "./test-worker";
+import { managedAction } from "./v2-actions";
 
 vi.mock("server-only", () => ({}));
-const server = "http://sync.test";
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.resetModules(); });
+let test: ManagedFixture;
+afterEach(async () => { await test?.close(); });
 
-it("binds an invitation to one QR, endpoint and time window", async () => {
-  await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.nat({ max: 92 }), async (master, index) => {
-    const now = Date.now();
-    const [a, b] = await Promise.all([createCinemaLink(server, now), createCinemaLink(server, now)]);
-    const request = (await parseCinemaLink(a.qr, server))!;
-    expect(request.code).toBe(a.code);
-    expect(await parseCinemaLink(a.qr, "http://other.test")).toBeNull();
-    expect(await parseCinemaLink(a.qr, server, now + LINK_WINDOW_MS)).toBeNull();
-    const sealed = sealCinemaLink(request, master);
-    expect(bytesToBase64Url(a.open(sealed))).toBe(bytesToBase64Url(master));
-    expect(() => b.open(sealed)).toThrow();
-    expect(() => a.open(sealed, now + LINK_WINDOW_MS)).toThrow();
-    const tampered = base64UrlToBytes(sealed);
-    tampered[index] = tampered[index]! ^ 1;
-    expect(() => a.open(bytesToBase64Url(tampered))).toThrow();
-  }), { numRuns: 16 });
+it("binds each new QR to an active host and a single 120s window, revocable before use", async () => {
+  test = await managedFixture();
+  const host = test.device();
+  await host.start();
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 42 }), fc.boolean(), async (index, revoke) => {
+    const { quick } = await host.s.action({ op: "quick" });
+    expect(quick!.expiresAt - test.f.clock.now).toBe(120_000);
+    const ticket = quick!.ticket;
+    const phone = await test.f.app("mobile");
+    const tampered = ticket.slice(0, index) + (ticket[index] === "a" ? "b" : "a") + ticket.slice(index + 1);
+    await expect(phone.client.redeem(tampered)).rejects.toMatchObject({ code: "ticket_expired" });
+    if (revoke) await host.s.action({ op: "revoke-quick" });
+    else test.f.advance(120000);
+    await expect(phone.client.redeem(ticket)).rejects.toMatchObject({ code: "ticket_expired" });
+    expect(test.f.count("v2_members")).toBe(1);
+    expect(test.f.routes.join(" ")).not.toContain(ticket);
+  }), { numRuns: 16, seed: 520510 });
 });
 
-it("only delivers a paired phone's confirmed request through the live host, once", async () => {
-  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
-  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
-  vi.stubEnv("MEDIARY_SYNC_URL", server);
-  const worker = workerFixture(() => Date.now(), { requireDeviceHeader: true });
-  try {
-    const transport = vi.fn<typeof fetch>((input, init) => worker.transport(input, init));
-    vi.stubGlobal("fetch", transport);
-    const { collectCinemaLink, enableMediarySync, runMediarySyncNow } = await import("./index");
-    const activated = await enableMediarySync({ accountId: DEFAULT_ACCOUNT_ID });
-    if (!activated.ok) throw Error(activated.message);
-    const sync = async () => expect(await runMediarySyncNow(DEFAULT_ACCOUNT_ID)).toMatchObject({ ok: true });
-    await sync();
-    const { masterBytes } = parseSyncPairingUri(activated.reveal.pairingUri);
-    const keys = await deriveVaultKeys(masterBytes);
-    const store = createMemoryReplicaStore(), deviceId = "phone";
-    const adapter = new EnvelopeReplicaAdapter({ store, deviceId });
-    const client = new MediarySyncHttpClient(server, keys, transport, { allowInsecureHttp: true });
-    const phone = () => runSyncCycle({ adapter, keys, deviceId, client });
-    const ask = (hostId: string, qr: string) => authorReplicaRecord({ store, deviceId, coll: "setting",
-      logicalKey: LINK_REQUEST_PREFIX + deviceId, payload: { hostId, qr } });
-    const link = await createCinemaLink(server);
-    await phone();
-    await ask(activated.status.deviceId, link.qr);
-    await phone(); await sync();
-    expect(await collectCinemaLink(link.id)).toBeNull();
-    await authorReplicaRecord({ store, deviceId, coll: "device", logicalKey: deviceId,
-      payload: { deviceId, v: 1, label: "手机", platformKind: "mobile", role: "follower", routingProtocol: 1, joinedAt: Date.now(), acquireTargets: [] } });
-    await ask("previous-host", link.qr);
-    await phone(); await sync();
-    expect(await collectCinemaLink(link.id)).toBeNull();
-    await ask(activated.status.deviceId, link.qr);
-    await phone(); await sync();
-    const sealed = await collectCinemaLink(link.id);
-    expect(sealed).toBeTruthy();
-    expect(formatMasterSyncKey(link.open(sealed!)) === activated.reveal.formattedKey).toBe(true);
-    await sync();
-    expect(await collectCinemaLink(link.id)).toBeNull();
-    const requests = JSON.stringify(transport.mock.calls);
-    for (const sensitive of [activated.reveal.formattedKey, bytesToBase64Url(masterBytes), link.qr, activated.reveal.pairingUri]) {
-      expect(requests.includes(sensitive)).toBe(false);
-    }
-  } finally { worker.close(); }
+it("exposes only QR pixels, limits the joined profile to viewing, and denies a second installation", async () => {
+  test = await managedFixture();
+  const host = test.device();
+  await host.start();
+  const qr = await host.s.action({ op: "quick" });
+  const ui = await host.s.accountView(qr);
+  expect(ui.qr?.image.startsWith("data:image/png;base64,")).toBe(true);
+  expect(JSON.stringify(ui)).not.toContain(qr.quick!.ticket);
+  const viewer = test.device();
+  const grant = await viewer.s.action({ op: "redeem", ticket: qr.quick!.ticket });
+  expect(grant).toMatchObject({ role: "viewer", mayBill: false, mayRequestOwnDeletion: false });
+  const second = test.device();
+  await expect(second.s.action({ op: "redeem", ticket: qr.quick!.ticket })).rejects.toMatchObject({ code: "ticket_expired" });
+  for (const request of [{ op: "checkout" }, { op: "challenge", purpose: "delete_account" }, { op: "quick" },
+    { op: "remove", slot: await host.slot() }] as const) await expect(viewer.s.action(request)).rejects.toThrow();
+  expect(JSON.stringify(await viewer.s.accountView())).not.toMatch(/email"|@|ticket|masterKey|deviceSession|checkout|orders/);
+  expect(test.f.routes.every(r => r.includes(" /v2/"))).toBe(true);
+  expect(managedAction.safeParse({ op: "redeem", ticket: "mediary-sync://link?v=1" }).success).toBe(false);
+});
+
+it("refuses to issue a QR at capacity even if the local roster is stale", async () => {
+  test = await managedFixture();
+  const host = test.device();
+  await host.start();
+  const guests = [];
+  for (let i = 0; i < 4; i++) {
+    const guest = test.device();
+    const qr = (await host.s.action({ op: "quick" })).quick!;
+    guests.push(await guest.s.action({ op: "redeem", ticket: qr.ticket }));
+  }
+  expect(guests.at(-1)?.devices).toHaveLength(5);
+  await expect(host.s.action({ op: "quick" })).rejects.toMatchObject({ code: "device_limit_reached" });
+  expect(test.f.count("quick_logins")).toBe(0);
+  await host.s.action({ op: "remove", slot: guests[1]!.devices!.find(d => d.self)!.slot });
+  expect((await host.s.action({ op: "quick" })).quick).toBeDefined();
 });

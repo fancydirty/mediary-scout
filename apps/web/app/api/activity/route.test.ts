@@ -47,7 +47,7 @@ beforeEach(async () => {
   repo = new InMemoryWorkflowRepository();
   search.mockClear();
   await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, JSON.stringify({
-    enabled: true, deviceId: accountId, role: "follower", cinema: { hostId: host, standbyIds: [] },
+    enabled: true, managed: true, deviceId: accountId, role: "follower", cinema: { hostId: host, standbyIds: [] },
   }));
   await repo.upsertConnectedStorage({ id: "main", accountId, provider: "pan115", providerUid: "private", payload: {}, createdAt: at });
   await save(MOBILE_ACTIVE_RUNS_SETTING_KEY, { v: 1, updatedAt: at, runs: [run] });
@@ -81,4 +81,21 @@ it("releases every live surface and delivers a failed host receipt even without 
   expect(observe(await activity()).completed).toBe(false);
   expect(await statuses()).toEqual([{ id: "movie:32", inLibrary: false }, { id: "tv:32", inLibrary: false }]);
   expect((await details()).view.acquiring).toBe(false);
+});
+
+it("B-H5: returns empty 200 private no-store when tailnet request hits a locked cinema", async () => {
+  const { managedSession } = await import("../../../lib/sync/v2-access");
+  const { stampTailnetHeaders } = await import("../../../lib/tailnet-media");
+  Object.assign(repo, {
+    [managedSession]: {
+      decision: async () => ({ access: { view: "locked", cause: "expired" } }),
+      summary: async () => ({ access: { view: "locked", cause: "expired" } }),
+    },
+  });
+  const headers: Record<string, string> = {};
+  stampTailnetHeaders(headers, "direct");
+  const res = await getActivity(new NextRequest("https://cinema.test/api/activity", { headers }));
+  expect(res.status).toBe(200);
+  expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+  expect(await res.json()).toEqual({ active: [], recentCompleted: [], cinemaDevices: null });
 });

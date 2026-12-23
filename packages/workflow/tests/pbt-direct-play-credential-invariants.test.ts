@@ -1,9 +1,10 @@
+import { workerCinema } from "./fixtures/v2-wire.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createDirectPlayBroker, resolveDirectLink, type DirectPlayHttp, type DirectPlayHttpRequest } from "../src/direct-play/index.js";
-import { createInProcessSyncWorker, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
+import { createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
-  authorDriveCredentialRotation, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, parseSyncedDriveCredential, runSyncCycle,
+  authorDriveCredentialRotation, authorReplicaRecord, EnvelopeReplicaAdapter, parseSyncedDriveCredential, runSyncCycle,
   type ReplicaStore,
 } from "../src/sync/index.js";
 import { access, guangyaLink, jsonReply, LocalDriveState, makeDrive, nowMs } from "./fixtures/mobile-core.js";
@@ -152,17 +153,16 @@ it("I4: invalid_grant and peer disappearance go only to local health; newer peer
 });
 
 it("I5: a real mailbox converges across replicas after local rotations racing a peer replay", async () => {
-  const keys = await deriveVaultKeys(new Uint8Array(32));
   await fc.assert(fc.asyncProperty(epoch, token, fc.boolean(), async (credentialEpoch, newToken, pullPeerFirst) => {
-    const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+    const worker = await workerCinema();
     try {
-      const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+      const { keys, client } = worker;
       const mobile = createMemoryReplicaStore();
       const peer = createMemoryReplicaStore();
       const m = new EnvelopeReplicaAdapter({ store: mobile, deviceId });
       const p = new EnvelopeReplicaAdapter({ store: peer, deviceId: "peer" });
-      const syncMobile = () => runSyncCycle({ client, keys, adapter: m, deviceId });
-      const syncPeer = () => runSyncCycle({ client, keys, adapter: p, deviceId: "peer" });
+      const syncMobile = () => runSyncCycle({ client, keys, adapter: m, deviceId: client.managedDevice });
+      const syncPeer = () => runSyncCycle({ client, keys, adapter: p, deviceId: client.managedDevice });
       await guangyaRecord(peer, credentialEpoch);
       await syncPeer();
       await syncMobile();
@@ -184,6 +184,6 @@ it("I5: a real mailbox converges across replicas after local rotations racing a 
       expect(left?.envelope.payload?.credentialEpoch).toBe(credentialEpoch + 1);
       expect(left?.envelope.payload?.credential).toContain(`mobile-${newToken}`);
       expect(right?.pushedHash).toBe(right?.localHash);
-    } finally { worker.close(); }
+    } finally { await worker.close(); }
   }), { seed, numRuns: 50 });
 }, 30_000);

@@ -170,12 +170,11 @@ describe("common access decisions", () => {
 });
 
 it("uses the v2 slot roster instead of trusting a stale primary or promoting a backup when the host sleeps", async () => {
-  const { buildPortableRoster, planOrder, deriveCinemaKeys } = await import("./index.js");
-  const { kId } = await deriveCinemaKeys(new Uint8Array(32));
+  const { buildPortableRoster, planOrder } = await import("./index.js");
   const makeProfile = (deviceId: string) => ({ hlc: "001800000000000-0000-12345678", logicalKey: deviceId,
     deleted: false, deviceId, payload: { v: 1, deviceId, label: deviceId, joinedAt: 10, routingProtocol: 1,
       platformKind: "desktop", role: "primary", acquireTargets: [{ driveKey: "115:one", channels: ["share"] }] } });
-  const roster = await buildPortableRoster({ kId, cinema: { ownerSlot: "sleeping", hostEpoch: 2 },
+  const roster = await buildPortableRoster({ cinema: { ownerSlot: "sleeping", hostEpoch: 2 },
     selfDeviceId: "backup", deviceEnvelopes: ["sleeping", "backup", "removed"].map(makeProfile),
     presence: { supported: true, serverTime: zero, devices: [
       { slot: "sleeping", lastSeenAt: zero - day, createdAt: 10, evictedAt: null },

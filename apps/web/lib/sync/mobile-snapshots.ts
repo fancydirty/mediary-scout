@@ -205,12 +205,13 @@ function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, Connect
   }[phase];
   const fraction = progress?.percent ?? 0;
   const percent = status === "succeeded" ? 100 : status === "queued" || !Number.isFinite(fraction) ? 0 : Math.min(100, Math.max(0, fraction));
-  const updatedAt = timestamp(run.finishedAt) ?? newest([timestamp(run.progress?.updatedAt), timestamp(run.startedAt)]) ?? EPOCH;
+  const startedAt = timestamp(run.startedAt);
+  const updatedAt = timestamp(run.finishedAt) ?? newest([timestamp(run.progress?.updatedAt), startedAt]) ?? EPOCH;
   return { runId: run.id, titleKey: feedTitleKey(title.type, title.tmdbId), tmdbId: title.tmdbId, mediaType: title.type,
     title: text(title.title) || "影视作品", seasonNumber: title.type === "movie" ? null : validSeason(seasonNumber), posterPath: tmdbArtworkPath(title.posterPath),
     driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null, driveLabel: drive ? optionalText(labels.get(drive.id)) : null,
     kind: run.kind === "replace_request" ? "replace" : run.kind === "type3_monitor" || run.auditEvents.some(e => e.type === "movie_patrol_scheduled") ? "patrol" : "acquire",
-    status, phase, phaseLabel, percent, updatedAt };
+    status, phase, phaseLabel, percent, ...(startedAt ? { startedAt } : {}), updatedAt };
 }
 
 async function buildRuns(repo: WorkflowRepository, accountId: string, storages: ConnectedStorage[], now: number, previous: unknown): Promise<MobileActiveRunsPayload> {

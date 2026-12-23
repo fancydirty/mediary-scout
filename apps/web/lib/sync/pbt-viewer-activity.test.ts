@@ -8,7 +8,7 @@ import { readViewerActivity, readViewerFeedDigest } from "./viewer-activity";
 const accountId = "viewer";
 const now = Date.now();
 const at = new Date(now).toISOString();
-const config = { enabled: true, role: "follower", deviceId: "viewer", cinema: { hostId: "host", standbyIds: ["standby"] } };
+const config = { managed: true, enabled: true, role: "follower", deviceId: "viewer", cinema: { hostId: "host", standbyIds: ["standby"] } };
 const item = { tmdbId: 23, titleKey: "movie:23", mediaType: "movie", title: "片名", posterPath: null, seasonNumber: null };
 const driveKey = "115:private-account";
 const receipt = { ...item, id: "notice", dateIso: at.slice(0, 10), summary: "已入库", createdAt: at, backdropPath: null,

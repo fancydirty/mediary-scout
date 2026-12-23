@@ -26,3 +26,11 @@ export const PopoverContent = React.forwardRef<
   </PopoverPrimitive.Portal>
 ));
 PopoverContent.displayName = PopoverPrimitive.Content.displayName;
+
+/** Radix restores focus asynchronously. When one topbar island opens another
+ * surface, the old trigger must not steal focus back and dismiss the new one. */
+export function returnTopbarFocus(event: Event) {
+  if (document.querySelector('.m2-activity-bell[data-state="open"], .m2-dialog[role="dialog"][data-state="open"]')) {
+    event.preventDefault();
+  }
+}

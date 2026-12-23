@@ -2,8 +2,6 @@
   "version": 1,
   "masterKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
   "vaultId": "b2m5nx36z6v041z6tzk2vs5m2r",
-  "authToken": "k5vdhg1gp6CAGJ-MiNz9nzCaozDYr4Jjy-Qz3I-FgMU",
-  "authHash": "c3f831b0d680fb29ab085996222daea4637bfe9e4072c87ecd2218a5f00af7c3",
   "recordRootHex": "b2ae8cec26776a247edfded7c9138e041e23137e642a3cad50df0bcc737d6fd8",
   "blobRootHex": "70d0fd4013ad1d2bf51832281e93436c74e10c4de2aae2ec5f81e4cf0f35077a",
   "nonceFixture": {"saltHex": "000102030405060708090a0b0c0d0e0f", "ivHex": "000102030405060708090a0b"},
@@ -49,7 +47,6 @@
     "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADk=",
     "plaintextHex": "309784e32f3e127c895f21b6feddf5ed588e51b66fbb4e6b12a420c9e2dd21f5404f60ba4fac4243666c9ad8923d6ed37ca5eba46580ce876fe7225acbc909091e1da25b00a38bde08e2ab5b6def3f2a6313e34375b1804094383e72a4c2d252ea3dd4ce6696"
   },
-  "pairing": {"serverUrl": "https://sync.example", "uri": "mediary-sync://pair?v=1&k=000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG&s=https%3A%2F%2Fsync.example"},
   "bigId": {"json": "{\"fileId\": 123456789012345678}", "value": "123456789012345678"},
   "quarkCookie": {
     "base": "__uid=uid; __puus=old",

@@ -41,9 +41,9 @@ vi.mock("../lib/demo-session", async (importOriginal) => {
 });
 
 // Render the popover body on the server without its client-only portal.
-vi.mock("./ui/popover", () => {
+vi.mock("./ui/popover", async original => {
   const body = ({ children }: { children: ReactNode }) => children;
-  return { Popover: body, PopoverTrigger: body, PopoverContent: body };
+  return { ...await original<typeof import("./ui/popover")>(), Popover: body, PopoverTrigger: body, PopoverContent: body };
 });
 
 import { ActivityFeed, cancelCopy, retryRefusalCopy } from "./activity-feed";

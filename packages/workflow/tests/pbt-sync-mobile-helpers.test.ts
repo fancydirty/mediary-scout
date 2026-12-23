@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
-  advanceHlcLocal, buildMobileAcquireOrder, buildPortableRoster, deriveDeviceSlot, deriveVaultKeys, FREE_LLM_PRESET,
+  advanceHlcLocal, buildMobileAcquireOrder, buildPortableRoster, FREE_LLM_PRESET,
   isFreeLlmPreset, MAX_GROUP_DEVICES, normalizeEpisodeTags, normalizeOrderNote, normalizeReplaceMessageBody,
   parseAcquireTicket, parseMobileActiveRuns, parseMobileFeedDigest, parseMobileSyncedLlm, planOrder, PRESENCE_ONLINE_WINDOW_MS,
   type AcquireTicketPayload, type DevicePayload, type DevicePresence, type MobileAcquireOrderInput, type MobileActiveRunItem, type SyncEnvelope,
@@ -12,7 +12,6 @@ const driveKey = "115:shared";
 const now = 1_780_000_000_000;
 const label = "片库";
 const orderBase = { driveKey, tmdbId: 42, title: label };
-const keys = deriveVaultKeys(new Uint8Array(32).fill(7));
 const hlc = (id: string, time = now) => advanceHlcLocal(null, time, id);
 const device = (id: string): DevicePayload => ({ v: 1, deviceId: id, role: "primary", platformKind: "server",
   routingProtocol: 1, acquireTargets: [{ driveKey, channels: ["115"] }], label, joinedAt: now - 10 });
@@ -155,16 +154,15 @@ const slotScenarios = fc.array(fc.record({
 
 describe("portable Worker roster", () => {
   it("conserves Worker slots while keeping evictions and unprofiled slots out of the executor list", async () => {
-    const { kId } = await keys;
     await fc.assert(fc.asyncProperty(slotScenarios, fc.boolean(), async (scenarios, freshLease) => {
-      const known = await Promise.all(scenarios.map(async (state, i) => {
+      const known = scenarios.map((state, i) => {
         const id = `device-${i}`;
-        return { ...state, id, slot: await deriveDeviceSlot(kId, id) };
-      }));
+        return { ...state, id, slot: id };
+      });
       const devices: DevicePresence[] = known.filter(d => d.worker !== "absent").map(d => ({ slot: d.slot,
         createdAt: now - d.age, lastSeenAt: now - d.age, evictedAt: d.worker === "evicted" ? now : null }));
       const selfDeviceId = "device-0";
-      const roster = await buildPortableRoster({ kId, selfDeviceId, presence: { supported: true, serverTime: now, devices },
+      const roster = await buildPortableRoster({ cinema: { ownerSlot: selfDeviceId, hostEpoch: 1 }, selfDeviceId, presence: { supported: true, serverTime: now, devices },
         deviceEnvelopes: known.filter(d => d.profile !== "absent").map(d => {
           const profile = device(d.id);
           if (d.profile === "malformed") return envelope(d.id, { ...profile, acquireTargets: [null] });
@@ -173,11 +171,11 @@ describe("portable Worker roster", () => {
         }),
         patrolLease: envelope("patrol", { holderDeviceId: selfDeviceId, expiresAt: now + Number(freshLease) }, selfDeviceId),
       });
-      const live = known.filter(d => d.profile === "live" && d.worker !== "evicted");
+      const live = known.filter(d => d.profile === "live" && d.worker === "live");
       const orphans = known.filter(d => d.worker === "live" && d.profile !== "live" && d.profile !== "evicted");
       expect(roster).toMatchObject({ usedSlots: known.filter(d => d.worker === "live").length, maxSlots: 5, presenceSupported: true });
       expect(roster.executors.map(d => d.deviceId).sort()).toEqual(live.map(d => d.id).sort());
-      expect(roster.items.map(d => d.id).sort()).toEqual([...live.map(d => d.id), ...orphans.map(d => `slot:${d.slot}`)].sort());
+      expect(roster.items.map(d => d.id).sort()).toEqual([...live.map(d => d.id), ...orphans.map(d => d.slot)].sort());
       for (const d of live) {
         const item = roster.items.find(item => item.id === d.id);
         const online = d.worker === "live" && d.age <= PRESENCE_ONLINE_WINDOW_MS;
@@ -185,31 +183,31 @@ describe("portable Worker roster", () => {
         expect(item?.online).toBe(item?.presenceTier === "online");
       }
       for (const d of orphans) expect(roster.items.find(item => item.slot === d.slot)).toMatchObject({ label: "同步组设备", platformKind: "unknown",
-        role: "follower", self: false, unprofiled: true, holdsPatrol: false, acquireTargets: [], online: d.age <= PRESENCE_ONLINE_WINDOW_MS });
+        role: "follower", self: d.slot === selfDeviceId, unprofiled: true, holdsPatrol: false, acquireTargets: [], online: d.age <= PRESENCE_ONLINE_WINDOW_MS });
       const plan = planOrder(selfDeviceId, driveKey, roster.executors);
-      const online = live.filter(d => d.worker === "live" && d.age <= PRESENCE_ONLINE_WINDOW_MS);
+      const owner = live.filter(d => d.id === selfDeviceId);
+      const online = owner.filter(d => d.age <= PRESENCE_ONLINE_WINDOW_MS);
       if (online.length) {
         if (plan.kind !== "dispatch" && plan.kind !== "claim_self") throw new Error(`Expected an online executor, got ${plan.kind}`);
         const winner = plan.kind === "claim_self" ? plan.executor : plan.to;
         expect(online.map(d => d.id)).toContain(winner.deviceId);
-      } else if (live.length) {
+      } else if (owner.length) {
         expect(plan.kind).toBe("queue");
-        if (plan.kind === "queue") expect(plan.waitingFor.map(d => d.deviceId).sort()).toEqual(live.map(d => d.id).sort());
+        if (plan.kind === "queue") expect(plan.waitingFor.map(d => d.deviceId).sort()).toEqual(owner.map(d => d.id).sort());
       } else expect(plan).toEqual({ kind: "no_capable_device", reason: "no_primary" });
     }), { numRuns: 120 });
   });
 
-  it("falls back without Worker presence and does not revive an evicted profile", async () => {
-    const { kId } = await keys;
+  it("fails closed without Worker presence and never revives an evicted profile", async () => {
     const [old, replacement] = [device("evicted"), device("replacement")];
-    const { items, executors, usedSlots, maxSlots, presenceSupported } = await buildPortableRoster({ kId, selfDeviceId: "mobile",
+    const { items, executors, usedSlots, maxSlots, presenceSupported } = await buildPortableRoster({ cinema: { ownerSlot: "replacement", hostEpoch: 1 }, selfDeviceId: "mobile",
       deviceEnvelopes: [envelope(old!.deviceId, { ...old, evictedAt: now }), envelope(old!.deviceId, old, old!.deviceId, now + 1),
         envelope(replacement!.deviceId, replacement)], fallbackNowMs: now,
       patrolLease: envelope("patrol", { holderDeviceId: replacement!.deviceId, expiresAt: now + 1 }, replacement!.deviceId),
     });
-    expect({ usedSlots, maxSlots, presenceSupported }).toEqual({ usedSlots: 1, maxSlots: 5, presenceSupported: false });
-    expect(items).toMatchObject([{ id: "replacement", online: false, presenceTier: "unknown", holdsPatrol: true }]);
-    expect(planOrder("mobile", driveKey, executors)).toMatchObject({ kind: "queue", waitingFor: [{ deviceId: "replacement" }] });
+    expect({ usedSlots, maxSlots, presenceSupported }).toEqual({ usedSlots: 0, maxSlots: 5, presenceSupported: false });
+    expect(items).toEqual([]);
+    expect(planOrder("mobile", driveKey, executors)).toMatchObject({ kind: "no_capable_device", reason: "no_primary" });
   });
 });
 

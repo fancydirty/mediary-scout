@@ -42,15 +42,18 @@ describe("generated @mediary/core package", () => {
     expect((await exec(process.execPath, [exporter, "--out", out, "--check"])).stdout).toMatch(/verified.*AST gate passed/);
     const check = await exec(process.execPath, ["--input-type=module", "-e", `
       import { createInProcessSyncWorker, MEDIARY_CORE_TESTING_ONLY_SENTINEL } from './testing.js';
-      import { deriveVaultKeys, MediarySyncHttpClient } from './sync.js';
+      import * as sync from './sync.js';
       const worker = createInProcessSyncWorker();
       try {
-        const keys = await deriveVaultKeys(new Uint8Array(32));
-        const client = new MediarySyncHttpClient('https://example.com', keys, worker.transport);
-        console.log(MEDIARY_CORE_TESTING_ONLY_SENTINEL, (await client.hello()).protocol, (await client.status()).exists);
+        const retired = ['formatMasterSyncKey', 'parseMasterSyncKey', 'parseMasterSyncKeyOrUri', 'generateMasterSyncKey',
+          'formatSyncPairingUri', 'parseSyncPairingUri', 'parseCinemaLink', 'cinemaServiceId', 'deriveVaultKeys',
+          'MediarySyncHttpClient', 'LINK_REQUEST_PREFIX', 'LINK_WINDOW_MS', 'cinemaExecutors'];
+        if (retired.some(name => name in sync)) throw new Error("Retired API in mobile core");
+        const response = await worker.transport("https://sync-test.mediaryscout.app/v1/links/collect", {method:"POST"});
+        console.log(MEDIARY_CORE_TESTING_ONLY_SENTINEL, typeof sync.MediarySyncV2Client, response.status);
       } finally { worker.close(); }
     `], { cwd: out });
-    expect(check.stdout.trim()).toBe("__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__ 1 false");
+    expect(check.stdout.trim()).toBe("__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__ function 404");
     await expect(exec(process.execPath, [exporter, "--out", join(temp, "unmarked")])).rejects.toThrow(/Refusing unmarked/);
   }, 30_000);
 
@@ -149,8 +152,9 @@ describe("generated @mediary/core package", () => {
     const direct = await importOutput<DirectPlay>(join(out, "direct-play.js"));
     expect(JSON.parse(await readFile(join(out, "fixtures/golden-vectors.json"), "utf8"))).toEqual(vector);
     const master = fromHex(vector.masterKeyHex);
-    const keys = await sync.deriveVaultKeys(master);
-    expect(keys).toMatchObject({ vaultId: vector.vaultId, authToken: vector.authToken, authHash: vector.authHash });
+    const keys = await sync.deriveCinemaKeys(master);
+    expect(keys.vaultId).toBe(vector.vaultId);
+    expect(Object.keys(keys).sort()).toEqual(["kBlob", "kId", "kRecord", "vaultId"]);
     expect(hex(keys.kRecord)).toBe(vector.recordRootHex);
     expect(hex(keys.kBlob)).toBe(vector.blobRootHex);
     const random = vi.spyOn(crypto, "getRandomValues").mockImplementation(array => {
@@ -178,8 +182,6 @@ describe("generated @mediary/core package", () => {
       await expect(sync.openSyncRecord(keys, { ...record, coll, rev: record.targetRev, ct })).resolves.toMatchObject({ payload: record.payload });
       await expect(sync.openSyncRecord(keys, { ...record, coll, rev: record.targetRev + 1, ct })).rejects.toMatchObject({ name: "SyncCryptoError" });
     } finally { random.mockRestore(); }
-    expect(sync.formatSyncPairingUri(master, vector.pairing.serverUrl)).toBe(vector.pairing.uri);
-    expect(sync.parseSyncPairingUri(vector.pairing.uri).masterBytes).toEqual(master);
     expect(() => direct.utf8Decode(fromHex(vector.malformedUtf8.hex), { fatal: true })).toThrow();
     expect(direct.crc32(direct.utf8Encode(vector.crc32.utf8))).toBe(vector.crc32.unsigned);
     expect(direct.signPath(vector.signPath.path, vector.signPath)).toEqual({ k: vector.signPath.k, v: vector.signPath.v });

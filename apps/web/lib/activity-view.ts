@@ -78,6 +78,7 @@ export interface ActivityCompletedItem {
 }
 
 export interface ActivityView {
+  cinemaDevices?: import("./sync/device-summary").DeviceSummary | null;
   active: ActivityActiveRun[];
   /** Newest first. The browser compares snapshots rather than relying on createdAt. */
   recentCompleted: ActivityCompletedItem[];

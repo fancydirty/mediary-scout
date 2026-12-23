@@ -281,10 +281,10 @@ it.each(["get", "head", "put"] as const)("rechecks authority during R2 %s and re
   expect(f.count("vault_locks")).toBe(0);
 });
 
-it("denies every v1 resource and refuses to consume a planted legacy invite even with matching derived credentials", async () => {
+it("denies every v1 resource and refuses to consume a planted legacy invite even with a matching legacy verifier", async () => {
   const h = await f.cinema(), g = h.session;
-  const old = await f.sync.deriveVaultKeys(f.sync.base64UrlToBytes(g.masterKey));
-  f.sql.prepare("UPDATE vaults SET auth_hash=?").run(old.authHash);
+  const token = f.sync.installationNonce();
+  f.sql.prepare("UPDATE vaults SET auth_hash=?").run(await f.sync.sha256Hex(token));
   const secret = "a".repeat(64);
   f.sql.prepare("INSERT INTO cinema_links VALUES(?,?, 'never returned',?)").run(g.vaultId, secret, f.clock.now + MINUTE);
   const before = f.snapshot(), calls = f.bucket.calls, id = f.sync.installationNonce();
@@ -293,14 +293,15 @@ it("denies every v1 resource and refuses to consume a planted legacy invite even
     ["PUT", "/records/title/" + id], ["DELETE", "/records/title/" + id], ["GET", "/blobs/" + id],
     ["HEAD", "/blobs/" + id], ["PUT", "/blobs/" + id], ["DELETE", "/blobs/" + id], ["DELETE", ""]] as const) {
     const req = new Request(origin + "/v1/vaults/" + g.vaultId + path, {
-      method, headers: { Authorization: "Bearer " + old.authToken, "X-Mediary-Device": g.slot },
+      method, headers: { Authorization: "Bearer " + token, "X-Mediary-Device": g.slot },
     });
-    expect((await worker.fetch(req, f.env, f.ctx)).status, method + " " + path.split("/")[1]).toBe(401);
+    expect((await worker.fetch(req, f.env, f.ctx)).status, method + " " + path.split("/")[1]).toBe(path === "/links" ? 404 : 401);
   }
   const collect = await worker.fetch(new Request(origin + "/v1/links/collect", {
     method: "POST", body: JSON.stringify({ id: secret }),
   }), f.env, f.ctx);
-  expect(await collect.json()).toEqual({ sealed: null });
+  expect(collect.status).toBe(404);
+  expect(await collect.json()).toEqual({ error: "not_found" });
   expect(f.count("cinema_links")).toBe(1);
   expect(f.snapshot()).toEqual(before);
   expect(f.bucket.calls).toBe(calls);
@@ -524,14 +525,6 @@ it("preserves the four additional Worker error codes on SyncHttpError", async ()
   const codes = ["invalid_email", "mail_unavailable", "json_required", "too_large"] as const;
   for (const code of codes) {
     expect(f.sync.SYNC_ERROR_CODES).toContain(code);
-    const httpClient = new f.sync.MediarySyncHttpClient(
-      "https://sync-test.mediaryscout.app",
-      { vaultId: f.sync.installationNonce(), authToken: f.sync.installationNonce() },
-      async () => new Response(JSON.stringify({ error: code }), {
-        status: 400, headers: { "X-Mediary-Sync-Error": code },
-      }),
-    );
-    await expect(httpClient.status()).rejects.toMatchObject({ name: "SyncHttpError", status: 400, code });
     const v2 = await f.app("desktop", {
       transport: async () => new Response(JSON.stringify({ error: code }), {
         status: 400, headers: { "X-Mediary-Sync-Error": code },

@@ -1,3 +1,4 @@
+import { bindTestMembership } from "./sync/test-membership";
 import Database from "better-sqlite3";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -5,7 +6,6 @@ import {
   createEpisodeStates,
   DEFAULT_ACCOUNT_ID,
   SqliteWorkflowRepository,
-  SYNC_LOCAL_CONFIG_KEY,
   type CalibrationReader,
   type PackageTreeFile,
 } from "@media-track/workflow";
@@ -37,8 +37,6 @@ const account = DEFAULT_ACCOUNT_ID;
 const date = "2026-12-13";
 const now = date + "T00:00:00Z";
 const key = "virtual_emby_backfill_status";
-const host = { enabled: true, role: "primary", deviceId: "a", cinema: { hostId: "a", standbyIds: [], rev: 1 } };
-const viewer = { ...host, cinema: { ...host.cinema, hostId: "b" } };
 let sql: Database.Database;
 let repo: SqliteWorkflowRepository;
 const job = (params: { dailyDate?: string; scope?: { tmdbId: number; mediaType: "tv" } } = {}) => {
@@ -64,7 +62,7 @@ beforeEach(async () => {
   vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
   sql = new Database(":memory:");
   repo = data.repo = new SqliteWorkflowRepository(sql);
-  await repo.setAccountSetting(account, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(host));
+  bindTestMembership(repo, "host");
   await repo.upsertConnectedStorage({
     accountId: account,
     id: "a",
@@ -164,14 +162,10 @@ it("one daily rotation survives competing starts and intervening manual checks w
 it("rejects cloud viewers, standby and evicted devices before reading drives", async () => {
   await fc.assert(
     fc.asyncProperty(
-      fc.constantFrom(
-        viewer,
-        { ...viewer, cinema: { ...viewer.cinema, standbyIds: ["a"] } },
-        { ...host, enabled: false, evictionNotice: { quarantined: true } },
-      ),
+      fc.constantFrom("viewer", "standby", "quarantined"),
       fc.boolean(),
-      async (config, daily) => {
-        await repo.setAccountSetting(account, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(config));
+      async (role, daily) => {
+        bindTestMembership(repo, role);
         await expect(job(daily ? { dailyDate: date } : {}).start).rejects.toThrow("影院主机");
         expect(await repo.getAccountSetting(account, key)).toBeNull();
         expect(data.read).not.toHaveBeenCalled();
@@ -199,7 +193,7 @@ it.each(["demoted", "lease", "untracked"] as const)(
     const pending = job({ scope: { tmdbId: 42, mediaType: "tv" } });
     await pending.start;
     await inside;
-    if (change === "demoted") await repo.setAccountSetting(account, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(viewer));
+    if (change === "demoted") bindTestMembership(repo, "viewer");
     if (change === "lease") await repo.setAccountSetting(account, key, "other-owner");
     if (change === "untracked") await repo.untrackTitle(42, { accountId: account, connectedStorageId: "a" }, "tv");
     release([{ providerFileId: "file", path: "Show.S01E01.mkv", sizeBytes: 90000000 }]);

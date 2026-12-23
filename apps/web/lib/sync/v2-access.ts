@@ -26,6 +26,7 @@ export function mediaSignal(repo: unknown, signal: AbortSignal) {
 }
 
 export class CinemaError extends Error {
+  override name = "CinemaError";
   constructor(readonly code: string, readonly status = 409) { super(code); }
 }
 

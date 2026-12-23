@@ -89,6 +89,7 @@ export interface MobileActiveRunItem extends MobileTitleIdentity {
   phase: "queued" | "searching" | "transferring" | "verifying" | "completed" | "failed";
   phaseLabel: string;
   percent: number;
+  startedAt?: string;
   updatedAt: string;
 }
 
@@ -218,7 +219,8 @@ function parseRun(row: Record<string, unknown>): MobileActiveRunItem | null {
       (status !== "queued" && status !== "running" && status !== "succeeded" && status !== "failed" && status !== "no_coverage") ||
       (phase !== "queued" && phase !== "searching" && phase !== "transferring" && phase !== "verifying" && phase !== "completed" && phase !== "failed") ||
       !nonempty(phaseLabel) || typeof percent !== "number" || !Number.isFinite(percent) || !timestamp(updatedAt)) return null;
-  return { ...title, runId, seasonNumber, driveKey, driveLabel, kind, status, phase, phaseLabel, percent: Math.max(0, Math.min(100, percent)), updatedAt };
+  return { ...title, runId, seasonNumber, driveKey, driveLabel, kind, status, phase, phaseLabel, percent: Math.max(0, Math.min(100, percent)),
+    ...(timestamp(row.startedAt) ? { startedAt: row.startedAt } : {}), updatedAt };
 }
 
 function parseItems<T>(list: unknown[], parse: (row: Record<string, unknown>) => T | null, limit: number): T[] {

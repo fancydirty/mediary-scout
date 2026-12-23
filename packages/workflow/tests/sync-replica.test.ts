@@ -1,8 +1,9 @@
+import { workerCinema } from "./fixtures/v2-wire.js";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { createInProcessSyncWorker, createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
+import { createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
-  advanceHlcLocal, authorReplicaRecord, authorDriveCredentialRotation, deriveVaultKeys, downloadSyncBlob, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
-  hashSyncEnvelope, MediarySyncHttpClient, ReplicaRaceError, runSyncCycle, sha256Hex, sealSyncBlob, deriveBlobId, deriveDeviceSlot,
+  advanceHlcLocal, authorReplicaRecord, authorDriveCredentialRotation, downloadSyncBlob, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
+  hashSyncEnvelope, ReplicaRaceError, runSyncCycle, sha256Hex, sealSyncBlob, deriveBlobId,
   type SyncApplyBatch, type ReplicaRow, type SubtitlePayload,
 } from "../src/sync/index.js";
 import { makeDrive, nowMs } from "./fixtures/mobile-core.js";
@@ -11,15 +12,13 @@ const author = { deviceId: "phone", nowMs };
 const hlc = "001800000000000-0000-remote00";
 const checkpoint = { cursor: 1, hlc, incarnation: "test-vault" };
 const empty = { records: [], blobs: [], workspaceConflicts: [], checkpoint } satisfies SyncApplyBatch;
-const disposers: Array<() => void> = [];
-afterEach(() => disposers.splice(0).forEach(close => close()));
+const disposers: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const close of disposers.splice(0)) await close(); });
 
 async function wire() {
-  const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+  const worker = await workerCinema();
   disposers.push(worker.close);
-  const keys = await deriveVaultKeys(new Uint8Array(32));
-  const transport = vi.fn(worker.transport);
-  const client = new MediarySyncHttpClient("https://sync.example", keys, transport);
+  const { client, keys, transport } = worker;
   return { worker, keys, transport, client };
 }
 
@@ -113,7 +112,7 @@ describe("portable envelope replica", () => {
 
   it("holds lazy subtitle metadata without IO, then downloads and checks both AAD and digest", async () => {
     const { worker, keys, client, transport } = await wire();
-    const source = replica("source");
+    const source = replica(client.managedDevice);
     const target = replica();
     const deferBlob = vi.fn(async () => true);
     const adapter = new EnvelopeReplicaAdapter({ store: target.store, deviceId: target.deviceId, blobs: target.blobs, hooks: { deferBlob } });
@@ -125,21 +124,22 @@ describe("portable envelope replica", () => {
     await authorReplicaRecord({ store: source.store, ...author, deviceId: source.deviceId, coll: "subtitle", logicalKey, payload: subtitle });
     await runSyncCycle({ ...source, keys, client });
     transport.mockClear();
-    await runSyncCycle({ ...target, adapter, keys, client });
+    const viewer = await worker.phone();
+    await runSyncCycle({ adapter, keys, client: viewer, deviceId: viewer.managedDevice });
     expect(await target.blobs.read(sha256)).toBeNull();
     expect(deferBlob).toHaveBeenCalledExactlyOnceWith(sha256);
     expect(transport.mock.calls.some(([url]) => String(url).includes("/blobs/"))).toBe(false);
     expect((await adapter.getLocalRecord("subtitle", logicalKey))?.envelope.payload).toEqual(subtitle);
-    const deviceSlot = await deriveDeviceSlot(keys.kId, target.deviceId);
-    await expect(downloadSyncBlob({ keys, client, sha256, deviceSlot })).resolves.toEqual(text);
-    expect(transport.mock.calls.at(-1)?.[1]?.headers).toMatchObject({ "X-Mediary-Device": deviceSlot });
+    const deviceSlot = client.managedDevice;
+    await expect(downloadSyncBlob({ keys, client, sha256 })).resolves.toEqual(text);
+    expect(new Headers(transport.mock.calls.at(-1)?.[1]?.headers).get("X-Mediary-Device")).toBe(deviceSlot);
     // Authenticate *different* content at the correct address: GCM still opens,
     // but the final plaintext digest must not validate.
     const id = await deriveBlobId(keys.kId, sha256);
     const encryptedWrong = await sealSyncBlob(keys, id, new Uint8Array(text.length));
     const [bucketKey] = worker.blobs.keys();
     worker.blobs.set(bucketKey!, new Uint8Array(encryptedWrong).buffer);
-    await expect(downloadSyncBlob({ keys, client, sha256, deviceSlot })).rejects.toThrow(/digest mismatch/);
+    await expect(downloadSyncBlob({ keys, client, sha256 })).rejects.toThrow(/digest mismatch/);
   });
 
   it("preserves unrelated workspace notes and copies conflicts idempotently", async () => {
@@ -191,7 +191,7 @@ describe("portable envelope replica", () => {
       payload: { mediaType: "movie", tmdbId: i, sha256, fileName: "test.srt" } as SubtitlePayload,
     }));
     for (const ref of refs) await authorReplicaRecord(ref);
-    const sync = () => runSyncCycle({ ...local, keys, client });
+    const sync = () => runSyncCycle({ ...local, keys, client, deviceId: client.managedDevice });
     await sync();
     expect(worker.blobs.size).toBe(1);
     for (const [i, { payload: _payload, ...ref }] of refs.entries()) {

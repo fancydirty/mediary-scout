@@ -1,3 +1,4 @@
+import { workerCinema } from "../../../../packages/workflow/tests/fixtures/v2-wire.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
@@ -9,8 +10,7 @@ import {
   commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
 } from "@media-track/workflow";
-import { deriveVaultKeys, generateMasterSyncKey, MediarySyncHttpClient, runSyncCycle } from "@media-track/workflow/sync";
-import { workerFixture } from "./test-worker";
+import { runSyncCycle } from "@media-track/workflow/sync";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
 import { computeCueEditionPreferenceFingerprint, computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
@@ -43,16 +43,15 @@ const driveList = [
 ] as const;
 
 async function setupSync() {
-  const worker = workerFixture();
+  const worker = await workerCinema();
   cleanups.push(worker.close);
-  const keys = await deriveVaultKeys(generateMasterSyncKey());
-  const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+  const { keys, client } = worker;
   const folder = await mkdtemp(join(tmpdir(), "mediary-sync-test-"));
   cleanups.push(() => rm(folder, { recursive: true, force: true }));
   const a = sqlite(), b = sqlite();
   const rootA = join(folder, "a"), rootB = join(folder, "b");
   const run = (repo: WorkflowRepository, deviceId: string, rootDir: string, pageSize = 3) => runSyncCycle({
-    adapter: new RepositorySyncAdapter(repo, accountId, deviceId, { rootDir }), keys, client, deviceId, pageSize,
+    adapter: new RepositorySyncAdapter(repo, accountId, deviceId, { rootDir }), keys, client, deviceId: client.managedDevice, pageSize,
   });
   return { a, b, worker, rootA, rootB, run, cycleA: () => run(a.repo, "device-a", rootA), cycleB: () => run(b.repo, "device-b", rootB) };
 }
@@ -166,9 +165,10 @@ describe("two SQLite replicas through the real Worker", () => {
   });
 
   it("authors a reset on first Web completion and drops the older peer's checkpoint", async () => {
-    const { a, b, rootA, cycleA, cycleB } = await setupSync();
+    const { a, b, rootA, cycleA, cycleB, worker } = await setupSync();
     await b.repo.upsertPlaybackProgress({ ...watch, played: false, positionTicks: 7_000_000, playCount: 0 });
     await cycleB(); // The other device publishes without A collecting any progress yet.
+    worker.advance(1); // The completion is later than that checkpoint, even with a fixed fixture clock.
     await a.repo.upsertPlaybackProgress({ ...watch, positionTicks: 0 });
     const adapter = new RepositorySyncAdapter(a.repo, accountId, "device-a", { rootDir: rootA });
     await adapter.loadCheckpoint();

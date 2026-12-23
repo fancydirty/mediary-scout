@@ -46,6 +46,20 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
       const fn = Reflect.get(target, property, target);
       if (typeof fn !== "function" || property === "constructor" || property === "close") return fn;
       const prop = property as keyof WorkflowRepository;
+      if (prop === "getSetting" || prop === "setSetting") {
+        return async (name: string, ...args: unknown[]) => {
+          if (name === "daily_sweep_times") {
+            await service.start();
+            if (service.attached) {
+              const active = await service.currentRepository();
+              if (prop === "setSetting") return active.setSetting(name, String(args[0]));
+              const value = await active.getSetting(name);
+              if (value !== null) return value;
+            }
+          }
+          return Reflect.apply(fn, target, [name, ...args]);
+        };
+      }
       if (profiles.has(prop)) return fn.bind(target);
       return async (...args: unknown[]) => {
         let settingNames: string[] | null = null;
@@ -115,8 +129,16 @@ export async function changeMode(repo: WorkflowRepository, profile: string, devi
   if (mode === "synced") config.cursor = 0;
   projection.settings.set(CONFIG_KEY, JSON.stringify(config));
   projection.settings.set(DRIVE_MODES_KEY, JSON.stringify(modes));
-  const states = revokeDriveReferences(await repo.listSyncStateRecords!(profile), profile, key, device, mode, Date.now());
-  if (!await repo.commitSyncProjection!({ accountId: profile, expected, states, changes: [
-    ...projection.changes(), { table: "connected_storages", before: row, after: { ...row, payload: "{}" } },
-  ] })) throw new CinemaError("local_changed");
+  const priorDrive = mode === "synced"
+    ? (await repo.listSyncStateRecords!(profile)).find(r => r.coll === "drive" && r.logicalKey === key)
+    : undefined;
+  const states = mode === "local_override"
+    ? revokeDriveReferences(await repo.listSyncStateRecords!(profile), profile, key, device, mode, Date.now())
+    : priorDrive
+      ? [{ ...priorDrive, expectedLocalHash: priorDrive.localHash, projectionHash: null }]
+      : [];
+  const changes = mode === "local_override"
+    ? [...projection.changes(), { table: "connected_storages" as const, before: row, after: { ...row, payload: "{}" } }]
+    : projection.changes();
+  if (!await repo.commitSyncProjection!({ accountId: profile, expected, states, changes })) throw new CinemaError("local_changed");
 }

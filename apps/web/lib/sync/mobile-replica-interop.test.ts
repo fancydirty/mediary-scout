@@ -1,28 +1,30 @@
+import { workerCinema } from "../../../../packages/workflow/tests/fixtures/v2-wire.js";
 import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vitest";
 import { DEFAULT_ACCOUNT_ID, SqliteWorkflowRepository } from "@media-track/workflow";
 import { createDirectPlayBroker, type DirectPlayHttp, type DriveHealth, type VolatileOverlay } from "@media-track/workflow/direct-play";
 import {
-  authorPlaybackProgress, deriveVaultKeys, EnvelopeReplicaAdapter, MediarySyncHttpClient, parseSyncedDriveCredential,
+  authorPlaybackProgress, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
   PLAYBACK_TICKS_PER_SECOND, runSyncCycle,
 } from "@media-track/workflow/sync";
-import { createMemoryReplicaStore, createInProcessSyncWorker } from "../../../../packages/workflow/src/mobile-testing/index.js";
+import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { RepositorySyncAdapter } from "./repository-adapter";
 
 const accountId = DEFAULT_ACCOUNT_ID;
 const nowMs = 1_800_000_000_000;
 const now = new Date(nowMs).toISOString();
-const clean: Array<() => void> = [];
-afterEach(() => { for (const dispose of clean.splice(0).reverse()) dispose(); });
+const clean: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const dispose of clean.splice(0).reverse()) await dispose(); });
 
-it("converges Web and mobile through the real mailbox, unfreezes a rotated shared drive, and excludes a local_override credential", async () => {
+// Replay both local adapter formats under the authorized publisher. An
+// independent mobile slot cannot publish a drive and is checked separately.
+it("converges Web and mobile adapter records through the real v2 mailbox, unfreezes a rotated shared drive, and excludes a local_override credential", async () => {
   const db = new Database(":memory:");
   clean.push(() => { db.close(); });
   const repo = new SqliteWorkflowRepository(db);
-  const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+  const worker = await workerCinema();
   clean.push(worker.close);
-  const keys = await deriveVaultKeys(new Uint8Array(32));
-  const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+  const { keys, client } = worker;
   const webId = "web-primary";
   const mobileId = "phone";
   const driveKey = "guangya:shared-drive";
@@ -39,8 +41,8 @@ it("converges Web and mobile through the real mailbox, unfreezes a rotated share
 
   const store = createMemoryReplicaStore();
   const mobile = new EnvelopeReplicaAdapter({ store, deviceId: mobileId });
-  const syncWeb = () => runSyncCycle({ client, keys, deviceId: webId, adapter: new RepositorySyncAdapter(repo, accountId, webId) });
-  const syncMobile = () => runSyncCycle({ client, keys, deviceId: mobileId, adapter: mobile });
+  const syncWeb = () => runSyncCycle({ client, keys, deviceId: client.managedDevice, adapter: new RepositorySyncAdapter(repo, accountId, webId) });
+  const syncMobile = () => runSyncCycle({ client, keys, deviceId: client.managedDevice, adapter: mobile });
   await syncWeb();
   await syncMobile();
   const privateDrive = (await mobile.getLocalRecord("drive", localKey))!.envelope.payload!;
@@ -98,14 +100,13 @@ it.each([
   const db = new Database(":memory:");
   clean.push(() => { db.close(); });
   const repo = new SqliteWorkflowRepository(db);
-  const worker = createInProcessSyncWorker({ clock: () => nowMs, syncOptions: { requireDeviceHeader: true } });
+  const worker = await workerCinema();
   clean.push(worker.close);
-  const keys = await deriveVaultKeys(new Uint8Array(32));
-  const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
+  const { keys, client } = worker;
   const store = createMemoryReplicaStore();
   const phone = new EnvelopeReplicaAdapter({ store, deviceId: "phone" });
-  const syncWeb = () => runSyncCycle({ client, keys, deviceId: "web", adapter: new RepositorySyncAdapter(repo, accountId, "web") });
-  const syncPhone = () => runSyncCycle({ client, keys, deviceId: "phone", adapter: phone });
+  const syncWeb = () => runSyncCycle({ client, keys, deviceId: client.managedDevice, adapter: new RepositorySyncAdapter(repo, accountId, "web") });
+  const syncPhone = () => runSyncCycle({ client, keys, deviceId: client.managedDevice, adapter: phone });
   const wire = () => phone.getLocalRecord("progress", logicalKey);
   const webItem = { accountId, ...item, ...(item.mediaType === "movie" ? { seasonNumber: 1, episodeNumber: 1 } : {}) };
   const durationSeconds = 1800;

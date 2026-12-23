@@ -1,24 +1,24 @@
+import { testOrigin, testWire, workerCinema } from "./fixtures/v2-wire.js";
 import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
-  ACQUIRE_TICKET_TTL_MS, MAX_GROUP_DEVICES, MediarySyncHttpClient, PRESENCE_MAX_FUTURE_SKEW_MS, PRESENCE_ONLINE_WINDOW_MS, PRESENCE_RECENT_WINDOW_MS,
+  ACQUIRE_TICKET_TTL_MS, MAX_GROUP_DEVICES, PRESENCE_MAX_FUTURE_SKEW_MS, PRESENCE_ONLINE_WINDOW_MS, PRESENCE_RECENT_WINDOW_MS,
   SyncCryptoError, SyncDeviceEvictedError, SyncDeviceLimitError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   acquireTicketLogicalKey, advanceHlcLocal, bytesToBase64Url, canonicalJsonStringify, casLeaseRecord, classifyDevicePresence,
-  deriveDeviceSlot, deriveEntityKey, deriveVaultKeys, generateClaimNonce, hashSyncEnvelope, isTicketClaimLive,
+  deriveDeviceSlot, deriveEntityKey, deriveCinemaKeys, generateClaimNonce, hashSyncEnvelope, isTicketClaimLive,
   mergeSyncEnvelope, openSyncRecord, parseAcquireTicket, planOrder, rankExecutors, runSyncCycle, sealSyncRecord, sha256Hex,
   type AcquireTicketPayload, type CasLeaseOutcome, type DevicePayload, type DevicePresence, type LocalSyncRecord,
   type RosterDevice, type SyncChange, type SyncChangesPage, type SyncCheckpoint, type SyncCollection,
-  type SyncEnvelope, type SyncStoredRecord, type SyncStorageAdapter, type SyncWrite, type VaultKeys,
+  type SyncEnvelope, type SyncStoredRecord, type SyncStorageAdapter, type SyncWrite, type CinemaKeys,
 } from "../src/sync/index.js";
 
 const properties = { seed: 0x35ca5, numRuns: 125 };
-const serverUrl = "https://sync.example.test";
 const group = "test-incarnation";
 const drive = "quark:123";
 const titleKey = "movie:42";
 const logicalKey = acquireTicketLogicalKey(drive, titleKey);
-let keys: VaultKeys;
-beforeAll(async () => { keys = await deriveVaultKeys(Uint8Array.from({ length: 32 }, (_, i) => i)); });
+let keys: CinemaKeys;
+beforeAll(async () => { keys = await deriveCinemaKeys(Uint8Array.from({ length: 32 }, (_, i) => i)); });
 
 function envelope<T>(payload: T, logicalKey: string, at: number, deviceId: string): SyncEnvelope<T> {
   return { payload, logicalKey, hlc: advanceHlcLocal(null, at, deviceId), deviceId, deleted: false };
@@ -111,14 +111,14 @@ class BlindCasRelay {
   statuses = 0;
   writes = 0;
   delay = 0;
-  readonly client = new MediarySyncHttpClient(serverUrl, keys, async (input, init) => {
+  readonly client = testWire(keys, async (input, init) => {
     const request = new Request(input, init);
     if (request.url.endsWith("/status")) {
       this.statuses++;
       return json({ exists: true, serverTime: this.now, incarnation: this.incarnation });
     }
     const ek = await deriveEntityKey(keys.kId, "lease", logicalKey);
-    expect(request.url).toBe(`${serverUrl}/v1/vaults/${keys.vaultId}/records/lease/${ek}`);
+    expect(request.url).toBe(`${testOrigin}/v2/records/lease/${ek}`);
     expect(request.method).toBe("PUT");
     const body: SyncWrite & { expectedIncarnation?: string } = await request.json();
     this.writes++;
@@ -292,7 +292,7 @@ describe("P2: revision-bound acquisition tickets", () => {
     [402, "payment_required", SyncPaymentRequiredError], [409, "busy", SyncHttpError],
     [403, "device_unregistered", SyncHttpError],
   ] as const)("maps lease HTTP %s (%s) to the correct error", async (status, code, Type) => {
-    const client = new MediarySyncHttpClient(serverUrl, keys, async () => json(code ? { error: code } : {}, status));
+    const client = testWire(keys, async () => json(code ? { error: code } : {}, status));
     const result = casLeaseRecord({ client, keys, logicalKey, deviceId: "author", expectedRev: 0, serverTimeHint: 5,
       next: { payload: queuedTicket("id", 5) } });
     await expect(result).rejects.toBeInstanceOf(Type);
@@ -390,27 +390,19 @@ class TestAdapter implements SyncStorageAdapter {
 }
 
 async function groupRelay(deviceId: string, pages: SyncChangesPage[], capacity = 0) {
-  const slot = await deriveDeviceSlot(keys.kId, deviceId);
+  const slot = deviceId;
   const groupDevices: DevicePresence[] = Array.from({ length: capacity }, (_, i) => ({
     slot: String(i).repeat(43), createdAt: 1, lastSeenAt: 1000, evictedAt: null,
   }));
   const calls = { claims: 0, pushes: 0, pages: 0 };
   const presence: DevicePresence = { slot, createdAt: 1000, lastSeenAt: 1001, evictedAt: null };
-  const client = new MediarySyncHttpClient(serverUrl, keys, async (input, init) => {
+  const client = testWire(keys, async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.pathname.endsWith("/changes")) {
       expect(request.headers.get("X-Mediary-Device")).toBe(slot);
       const page = pages[calls.pages++]!;
-      return json(page.device === undefined ? page : { devices: groupDevices, ...page });
-    }
-    if (url.pathname.endsWith(`/devices/${slot}`)) {
-      calls.claims++;
-      expect(request.method).toBe("PUT");
-      expect(await request.json()).toEqual(pages[0]!.exists ? { expectedIncarnation: group } : {});
-      if (groupDevices.length >= MAX_GROUP_DEVICES) return json({ error: "device_limit_reached" }, 403);
-      groupDevices.push(presence);
-      return json({ ok: true, device: presence, liveCount: groupDevices.length, maxDevices: MAX_GROUP_DEVICES, incarnation: group, serverTime: 1001 });
+      return json({ devices: page.device === "live" ? [...groupDevices, presence] : groupDevices, ...page });
     }
     expect(url.pathname.endsWith("/records:batch")).toBe(true);
     calls.pushes++;
@@ -418,7 +410,7 @@ async function groupRelay(deviceId: string, pages: SyncChangesPage[], capacity =
     const { items, expectedIncarnation } = await request.json() as { items: SyncWrite[]; expectedIncarnation?: string };
     if (pages[0]!.exists || calls.claims) expect(expectedIncarnation).toBe(group);
     return json({ serverTime: 1002, incarnation: group, results: items.map((item, i) => ({ ok: true, rev: item.expectedRev + 1, seq: i + 2 })) });
-  });
+  }, deviceId);
   return { client, calls, slot, groupDevices, presence };
 }
 
@@ -427,10 +419,10 @@ const page = (fields: Partial<SyncChangesPage> = {}): SyncChangesPage => ({
 });
 
 describe("P4: sync group presence and eviction fences", () => {
-  it("never applies an evicted slot page or writes after an encrypted eviction; only claims below five live slots", async () => {
+  it("never applies an evicted slot page or writes after an encrypted eviction; never auto-claims a slot", async () => {
     const mode = fc.constantFrom("server_evicted", "locally_evicted", "pulled_eviction", "legacy_encrypted", "unknown_encrypted", "full", "new");
     await fc.assert(fc.asyncProperty(mode, fc.nat({ max: 10_000 }), fc.integer({ min: 0, max: 4 }), async (scenario, id, count) => {
-      const deviceId = `device-${id}`;
+      const deviceId = await deriveDeviceSlot(keys.kId, `device-${id}`);
       const adapter = new TestAdapter();
       await adapter.seed("title", envelope({ title: "Unsent work" }, titleKey, 50, deviceId));
       const eviction = deviceVersion(device({ deviceId, evictedAt: 100, evictedBy: "admin" }), 101, "admin");
@@ -446,20 +438,20 @@ describe("P4: sync group presence and eviction fences", () => {
       } else if (scenario === "legacy_encrypted" || scenario === "unknown_encrypted") {
         pages = [page({ changes: [change], nextSeq: 1, ...(scenario === "unknown_encrypted" ? { device: "unknown" } : {}) })];
       } else {
-        pages = [page({ device: "unknown" })];
+        pages = [page({ device: scenario === "new" ? "live" : "unknown" })];
       }
       const relay = await groupRelay(deviceId, pages, scenario === "full" ? 5 : count);
       const sync = runSyncCycle({ adapter, client: relay.client, keys, deviceId });
       if (scenario === "full") {
-        await expect(sync).rejects.toBeInstanceOf(SyncDeviceLimitError);
-        expect(relay.calls).toMatchObject({ claims: 1, pushes: 0 });
+        await expect(sync).rejects.toBeInstanceOf(SyncDeviceEvictedError);
+        expect(relay.calls).toMatchObject({ claims: 0, pushes: 0 });
         expect(relay.groupDevices).toHaveLength(5);
         expect(adapter.applies).toBe(0);
       } else if (scenario === "new") {
         expect(await sync).toMatchObject({ pushed: 1, presence: { supported: true, deviceSlot: relay.slot,
-          devices: expect.arrayContaining([relay.presence]), serverTime: 1001 } });
-        expect(relay.calls).toMatchObject({ claims: 1, pushes: 1 });
-        expect(relay.groupDevices).toHaveLength(count + 1);
+          devices: expect.arrayContaining([relay.presence]), serverTime: 1000 } });
+        expect(relay.calls).toMatchObject({ claims: 0, pushes: 1 });
+        expect(relay.groupDevices).toHaveLength(count);
       } else {
         await expect(sync).rejects.toBeInstanceOf(SyncDeviceEvictedError);
         expect(relay.calls).toMatchObject({ claims: 0, pushes: 0 });
@@ -470,18 +462,16 @@ describe("P4: sync group presence and eviction fences", () => {
     }), properties);
   });
 
-  it("degrades for an old Worker, respects opt-out, and binds an incarnation when claiming a new vault", async () => {
-    const deviceId = "alice";
-    for (const scenario of ["legacy", "disabled", "new"] as const) {
-      const adapter = new TestAdapter();
-      await adapter.seed("title", envelope({ title: "Unsent work" }, titleKey, 50, deviceId));
-      const relay = await groupRelay(deviceId, [page({ exists: false, incarnation: null,
-        ...(scenario !== "legacy" ? { device: "unknown" } : {}) })]);
-      expect(await runSyncCycle({ adapter, client: relay.client, keys, deviceId, devicePresence: scenario !== "disabled" }))
-        .toMatchObject({ pushed: 1, incarnation: group, presence: { supported: scenario !== "legacy", deviceSlot: relay.slot,
-          devices: scenario === "new" ? [relay.presence] : [], serverTime: scenario === "new" ? 1001 : 1000 } });
-      expect(relay.calls.claims).toBe(scenario === "new" ? 1 : 0);
-    }
+  it.each(["missing", "legacy", "unknown"] as const)("refuses %s access without a v1 retry or lazy creation", async scenario => {
+    const deviceId = await deriveDeviceSlot(keys.kId, "alice");
+    const adapter = new TestAdapter();
+    await adapter.seed("title", envelope({ title: "Unsent work" }, titleKey, 50, deviceId));
+    const relay = await groupRelay(deviceId, [page({ exists: scenario !== "missing",
+      ...(scenario !== "legacy" ? { device: "unknown" } : {}) })]);
+    await expect(runSyncCycle({ adapter, client: relay.client, keys, deviceId })).rejects.toBeInstanceOf(
+      scenario === "missing" ? SyncVaultResetError : SyncDeviceEvictedError);
+    expect(relay.calls).toEqual({ claims: 0, pages: 1, pushes: 0 });
+    expect(adapter.applies).toBe(0);
   });
 
   it.each([
@@ -495,12 +485,11 @@ describe("P4: sync group presence and eviction fences", () => {
   ] as const)("maps %s HTTP %s/%s before marking anything pushed", async (stage, status, code, expectedError) => {
     const adapter = new TestAdapter();
     const deviceId = "alice";
-    const slot = await deriveDeviceSlot(keys.kId, deviceId);
-    const client = new MediarySyncHttpClient(serverUrl, keys, async (input, init) => {
+    const client = testWire(keys, async (input, init) => {
       const request = new Request(input, init);
       const path = new URL(request.url).pathname;
-      if (path.endsWith("/changes")) return json(page({ device: stage === "claim" ? "unknown" : "live" }));
-      if (stage === "claim") expect(path.endsWith(`/devices/${slot}`)).toBe(true);
+      if (path.endsWith("/changes") && stage !== "claim") return json(page({ device: "live" }));
+      if (stage === "claim") expect(path.endsWith("/changes")).toBe(true);
       if (stage === "batch") expect(path.endsWith("/records:batch")).toBe(true);
       if (stage === "blob") {
         expect(path).toContain("/blobs/");
@@ -531,47 +520,52 @@ describe("sync group wire contract", () => {
     for (const invalid of ["", "tv:0", "tv:01", "anime:42", "tv:1\n", "tv:1\0", "movie:-1"]) expect(() => acquireTicketLogicalKey(drive, invalid)).toThrow(TypeError);
   });
 
-  it("scopes the opaque slot header and implements all three device endpoints", async () => {
+  it("binds every operation to one signed slot and never exposes a device claim override", async () => {
     const slot = await deriveDeviceSlot(keys.kId, "alice");
-    const override = await deriveDeviceSlot(keys.kId, "bob");
+    const key = await deriveDeviceSlot(keys.kId, "bob");
     const requests: Request[] = [];
-    const client = new MediarySyncHttpClient(serverUrl, keys, async (input, init) => {
-      const request = new Request(input, init);
-      requests.push(request);
+    const client = testWire(keys, async (input, init) => {
+      requests.push(new Request(input, init));
       return json({ ok: true });
-    }, { deviceSlot: slot });
-    const write: SyncWrite = { expectedRev: 0, deleted: false, hlc: advanceHlcLocal(null, 1000, "alice"), device: "alice", ct: "ciphertext" };
-    await client.hello();
-    await client.changes(0, 10, { deviceSlot: override });
-    await client.changes();
-    await client.pushBatch([{ ...write, coll: "lease", ek: "key" }]);
-    await client.putRecord("lease", "key", write);
-    await client.deleteRecord("lease", "key", write);
-    await client.putBlob("key", new Uint8Array([1]));
-    await client.getBlob("key");
-    await client.headBlob("key");
-    await client.deleteBlob("key");
-    await client.claimDevice(override, group);
-    await client.evictDevice(override);
-    await client.listDevices();
-    expect(requests.map(r => r.headers.get("X-Mediary-Device"))).toEqual([null, override, ...Array(11).fill(slot)]);
-    expect(requests[0]?.headers.has("Authorization")).toBe(false);
-    expect(requests.slice(10).map(r => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
-      `PUT /v1/vaults/${keys.vaultId}/devices/${override}`, `DELETE /v1/vaults/${keys.vaultId}/devices/${override}`,
-      `GET /v1/vaults/${keys.vaultId}/devices`,
-    ]);
-    expect(await requests[10]?.json()).toEqual({ expectedIncarnation: group });
-    expect(() => client.changes(0, 10, { deviceSlot: "too-short" })).toThrow(TypeError);
-    expect(() => new MediarySyncHttpClient(serverUrl, keys, undefined, { deviceSlot: "too-short" })).toThrow(TypeError);
+    }, slot);
+    const write: SyncWrite = { expectedRev: 0, deleted: false, hlc: advanceHlcLocal(null, 1000, slot), device: slot, ct: "ciphertext" };
+    await client.changes(0, 10);
+    await client.pushBatch([{ ...write, coll: "lease", ek: key }]);
+    await client.putRecord("lease", key, write);
+    await client.deleteRecord("lease", key, write);
+    await client.putBlob(key, new Uint8Array([1]));
+    await client.getBlob(key);
+    await client.headBlob(key);
+    await client.deleteBlob(key);
+    expect(requests).toHaveLength(8);
+    for (const r of requests) {
+      expect(r.headers.get("X-Mediary-Device")).toBe(slot);
+      expect(r.headers.has("X-Mediary-Signature")).toBe(true);
+      expect(r.url.startsWith(testOrigin + "/v2/")).toBe(true);
+    }
+    expect(client).not.toHaveProperty("claimDevice");
+    await expect(client.headBlob("short")).rejects.toThrow(TypeError);
+  });
+
+  it("occupies a real viewer seat only with a grant and denies a sixth", async () => {
+    const fixture = await workerCinema();
+    try {
+      for (let i = 0; i < 4; ++i) {
+        const phone = await fixture.phone();
+        expect((await phone.changes()).devices).toHaveLength(2 + i);
+      }
+      await expect(fixture.phone()).rejects.toMatchObject({ code: "device_limit_reached" });
+      expect((await fixture.client.changes()).devices).toHaveLength(MAX_GROUP_DEVICES);
+    } finally { await fixture.close(); }
   });
 
   it("decodes only known bounded error codes and keeps identifiers out of errors", async () => {
-    const bodies = [json({ error: "device_evicted", secret: keys.authToken }, 403),
+    const bodies = [json({ error: "device_evicted", secret: "unknown-secret" }, 403),
       json({ error: "device_evicted", secret: "x".repeat(1024) }, 403),
       json({ error: keys.vaultId }, 403),
       json({ error: "device_evicted" }, 403, { "X-Mediary-Sync-Error": "payment_required", "Retry-After": "42" }),
-      json({ error: "device_evicted" }, 403, { "X-Mediary-Sync-Error": keys.authToken })];
-    const client = new MediarySyncHttpClient(serverUrl, keys, async () => bodies.shift()!);
+      json({ error: "device_evicted" }, 403, { "X-Mediary-Sync-Error": "unknown-secret" })];
+    const client = testWire(keys, async () => bodies.shift()!);
     for (const code of ["device_evicted", null, null, "payment_required", null]) {
       try {
         await client.status();

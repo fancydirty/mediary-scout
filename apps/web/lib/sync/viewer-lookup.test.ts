@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("server-only", () => ({}));
+vi.mock("./access", () => ({ getCinemaRole: async () => "viewer" }));
 vi.mock("./index", () => ({
   withMediarySyncAccountLock: async <T>(_accountId: string, fn: () => Promise<T>): Promise<T> => {
     mocks.inLockDepth += 1;
@@ -60,7 +61,7 @@ function makeViewerSetup(options?: { role?: "viewer" | "standby"; hostPresence?:
   const vaultId = "vault_test_1";
   const role = options?.role ?? "viewer";
   const localConfig = {
-    enabled: true,
+    managed: true, enabled: true,
     role: role === "standby" ? ("primary" as const) : ("follower" as const),
     deviceId: viewerId,
     vaultId,
@@ -78,9 +79,6 @@ function makeViewerSetup(options?: { role?: "viewer" | "standby"; hostPresence?:
 
   const makeSnapshot = (presence: "online" | "recent" | "offline" = options?.hostPresence ?? "online") => ({
     enabled: true,
-    serverUrl: "https://sync.mediaryscout.app",
-    defaultServerUrl: "https://sync.mediaryscout.app",
-    isCustomServerUrl: false,
     deviceId: viewerId,
     deviceLabel: "观影机",
     role: "follower" as const,
@@ -92,7 +90,6 @@ function makeViewerSetup(options?: { role?: "viewer" | "standby"; hostPresence?:
       rev: 1,
     },
     vaultId,
-    maskedKey: "MS1-AAAA-••••-••••-ZZZZ",
     cursor: 5,
     lastSyncAt: new Date(Date.now()).toISOString(),
     lastSyncResult: { ok: true, pulled: 0, pushed: 0, remainingConflicts: 0, at: new Date(Date.now()).toISOString() },
@@ -261,6 +258,73 @@ describe("viewer-lookup lock invariants, TTL expiry, and network vs offline dist
         target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
       });
       expect(offline).toMatchObject({ kind: "failure", status: "offline" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("C-H1: aligns sentAt to status.serverNow when local clock runs >5s fast", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const serverTime = T0_MS;
+    // Simulate local clock running 30 seconds fast relative to Worker serverNow
+    vi.setSystemTime(serverTime + 30_000);
+    const { db, repo, viewerId, hostId, localConfig, makeSnapshot } = makeViewerSetup({ role: "viewer" });
+    try {
+      await repo.setAccountSetting(ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY, JSON.stringify(localConfig));
+      const snap = { ...makeSnapshot("online"), serverNow: serverTime };
+      mocks.getSyncStatusSnapshot.mockResolvedValue(snap);
+      let recordedSentAt: number | null = null;
+      mocks.runMediarySyncNow.mockImplementation(async () => {
+        const ask = await repo.getSyncStateRecord({
+          accountId: ACCOUNT_ID,
+          coll: "setting",
+          logicalKey: cueQueryKey(viewerId),
+        });
+        if (ask) {
+          const query = JSON.parse((JSON.parse(ask.envelopeJson) as SyncEnvelope<{ value: string }>).payload!.value);
+          recordedSentAt = query.sentAt;
+          const rawCfg = (await repo.getAccountSetting(ACCOUNT_ID, SYNC_LOCAL_CONFIG_KEY))!;
+          await commitRuntimeRecord({
+            repo,
+            accountId: ACCOUNT_ID,
+            expectedConfig: rawCfg,
+            coll: "setting",
+            remoteRev: 1,
+            acknowledged: true,
+            envelope: {
+              logicalKey: cueAnswerKey(viewerId),
+              deviceId: hostId,
+              deleted: false,
+              hlc: advanceHlcLocal(null, serverTime, hostId),
+              payload: {
+                value: JSON.stringify({
+                  requestId: query.requestId,
+                  tmdbId: query.tmdbId,
+                  mediaType: query.mediaType,
+                  seasonNumber: query.seasonNumber,
+                  episodeNumber: 1,
+                  status: "empty",
+                  count: 0,
+                  obtained: false,
+                  playable: false,
+                  aired: true,
+                  busy: false,
+                  checkedAt: serverTime,
+                }),
+              },
+            },
+          });
+        }
+        return { ok: true, status: { ...makeSnapshot("online"), serverNow: serverTime } };
+      });
+      const result = await lookupCueResourcesViaHost({
+        accountId: ACCOUNT_ID,
+        repo,
+        target: { tmdbId: 100, mediaType: "tv", seasonNumber: 1, episodeNumber: 1 },
+        pollIntervalMs: 100,
+      });
+      expect(recordedSentAt).toBe(serverTime);
+      expect(result).toMatchObject({ kind: "result", result: { status: "empty", episodeNumber: 1 } });
     } finally {
       db.close();
     }

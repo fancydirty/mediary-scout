@@ -1,4 +1,8 @@
 import { Suspense } from "react";
+import { connection } from "next/server";
+import { headers } from "next/headers";
+import { shellSummary } from "../lib/sync/shell-summary";
+import { getCurrentAccountId, getWorkflowRepository } from "../lib/workflow-runtime";
 import type { Metadata } from "next";
 import { Analytics } from "@vercel/analytics/next";
 import "@fontsource-variable/geist";
@@ -40,15 +44,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           </div>
         ) : null}
         <Suspense fallback={<div className="min-h-dvh bg-[var(--m2-paper)]" />}>
-          <CinemaPersistentShell
-            accountSlot={
-              <Suspense fallback={null}>
-                <AccountIdentityLoader />
-              </Suspense>
-            }
-          >
-            {children}
-          </CinemaPersistentShell>
+          <AuthenticatedShell>{children}</AuthenticatedShell>
         </Suspense>
         {/* Vercel Web Analytics — DEMO deploy only: gated on isDemoMode() so a
             self-hosted instance never loads the Vercel insights script (no 404 /
@@ -56,5 +52,17 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         {isDemoMode() ? <Analytics /> : null}
       </body>
     </html>
+  );
+}
+
+async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
+  await connection();
+  const summary = isDemoMode() ? null : await shellSummary(getWorkflowRepository(), await getCurrentAccountId(), await headers())
+    .catch(() => undefined);
+  return (
+    <CinemaPersistentShell initialDevices={summary}
+      accountSlot={<Suspense fallback={null}><AccountIdentityLoader /></Suspense>}>
+      {summary?.access.view === "locked" ? null : children}
+    </CinemaPersistentShell>
   );
 }

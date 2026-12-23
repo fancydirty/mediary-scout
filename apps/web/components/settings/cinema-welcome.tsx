@@ -1,12 +1,10 @@
 "use client";
 
 import { useId, useState, useTransition } from "react";
-import { ChevronRight, HardDrive, MonitorSmartphone } from "lucide-react";
+import { ChevronRight, HardDrive, Mail, ScanLine } from "lucide-react";
 import { beginStandaloneCinemaAction } from "../../app/actions";
-import type { SyncStatusSnapshot } from "../../lib/sync-types";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
-import { PhonePairing } from "./phone-pairing";
-import { SyncPanel } from "./sync-panel";
+import { useCinemaAccount } from "./sync-client";
 
 function Projection() {
   const id = useId().replaceAll(":", "");
@@ -36,8 +34,8 @@ function Projection() {
   );
 }
 
-export function CinemaWelcome({ status, desktop }: { status: SyncStatusSnapshot; desktop: boolean }) {
-  const [step, setStep] = useState<"intro" | "scan" | "code">("intro");
+export function CinemaWelcome({ desktop }: { desktop: boolean }) {
+  const { open, summary } = useCinemaAccount();
   const [pending, start] = useTransition();
   const [error, setError] = useState("");
   function begin() {
@@ -56,30 +54,29 @@ export function CinemaWelcome({ status, desktop }: { status: SyncStatusSnapshot;
     <main className="m2-welcome">
       <div className="m2-welcome-bar"><MediaryWordmark /></div>
       <div className="m2-welcome-main">
-        {step !== "scan" && <Projection />}
+        <Projection />
         <div className="min-w-0">
-          {step === "scan" ? <PhonePairing back={() => setStep("intro")} manual={() => setStep("code")} /> :
-            step === "code" ? <SyncPanel initialStatus={status} onBack={() => setStep("intro")} /> : (
-            <>
-              <h1 className="mb-7 text-[30px] leading-tight font-semibold tracking-[-.02em]">欢迎来到 Mediary</h1>
-              <div className="divide-y divide-rule">
-                <button className="m2-cinema-choice" type="button" disabled={pending}
-                  onClick={() => { setError(""); setStep("scan"); }}>
-                  <MonitorSmartphone size={25} aria-hidden />
-                  <span>连接已有影院<span className="m2-pref-note">带上你的片库、观看进度和影伴记忆。</span></span>
-                  <ChevronRight size={18} aria-hidden />
-                </button>
-                <button className="m2-cinema-choice" type="button" disabled={pending} onClick={begin}>
-                  <HardDrive size={25} aria-hidden />
-                  <span>{pending ? "正在准备…" : desktop ? "在这台电脑上开始" : "在这里开始"}
-                    <span className="m2-pref-note">连接网盘，建立自己的片库。以后也能添加设备。</span>
-                  </span>
-                  <ChevronRight size={18} aria-hidden />
-                </button>
-              </div>
-              {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
-            </>
-          )}
+          <h1 className="mb-7 text-[30px] leading-tight font-semibold tracking-[-.02em]">欢迎来到 Mediary</h1>
+          <div className="divide-y divide-rule">
+            <button className="m2-cinema-choice" type="button" disabled={pending} onClick={begin}>
+              <HardDrive size={25} aria-hidden />
+              <span>{pending ? "正在准备…" : desktop ? "在这台电脑上开始" : "在这里开始"}
+                <span className="m2-pref-note">连接网盘，建立自己的片库。以后也能添加设备。</span>
+              </span><ChevronRight size={18} aria-hidden />
+            </button>
+            {summary && <button className="m2-cinema-choice" type="button" disabled={pending}
+              onClick={() => open(summary.holder ? "consent" : "email")}>
+              <Mail size={25} aria-hidden />
+              <span>{summary.holder ? "继续设置同步" : "登录已有账号"}<span className="m2-pref-note">带上你的片库、观看进度和影伴记忆。</span></span>
+              <ChevronRight size={18} aria-hidden />
+            </button>}
+            {summary && desktop && !summary.holder && <button className="m2-cinema-choice" type="button" disabled={pending} onClick={() => open("scan")}>
+              <ScanLine size={25} aria-hidden />
+              <span>连接已有影院<span className="m2-pref-note">扫描主机二维码，在这台电脑上观影。</span></span>
+              <ChevronRight size={18} aria-hidden />
+            </button>}
+          </div>
+          {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
         </div>
       </div>
     </main>

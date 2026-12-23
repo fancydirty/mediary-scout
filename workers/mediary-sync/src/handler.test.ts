@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { deriveBlobId, deriveVaultKeys, openSyncBlob, sealSyncBlob, sha256Hex } from "../../../packages/workflow/src/sync/index.js";
+import { deriveBlobId, deriveCinemaKeys, openSyncBlob, sealSyncBlob, sha256Hex } from "../../../packages/workflow/src/sync/index.js";
 import { handleSync } from "./handler.js";
 import worker from "./index.js";
 import { DAY, EVICTED_SLOT_RETENTION_MS, MAX_BLOB_BYTES, MAX_RECORD_BYTES, MINUTE, STALE_LOCK_MS } from "./store.js";
@@ -221,12 +221,12 @@ it("validates binary size, serves GET/HEAD, and refuses quota overflow before R2
 });
 
 it("round-trips a sealed 15 MiB subtitle through the blind mailbox", async () => {
-  const keys = await deriveVaultKeys(new Uint8Array(32));
+  const keys = await deriveCinemaKeys(new Uint8Array(32));
   const bytes = new Uint8Array(15 * 1024 * 1024).fill(42);
   const hash = await sha256Hex(bytes);
   const blobId = await deriveBlobId(keys.kId, hash);
   const sealed = await sealSyncBlob(keys, blobId, bytes);
-  const opts = { vaultId: keys.vaultId, token: keys.authToken };
+  const opts = { vaultId: keys.vaultId, token: crypto.randomUUID().replaceAll("-", "") + "a".repeat(11) };
   const path = `/blobs/${blobId}`;
   const put = await f.call("PUT", path, { ...opts, body: new Uint8Array(sealed) });
   expect(await put.json()).toMatchObject({ ok: true, sizeBytes: bytes.byteLength + 45 });

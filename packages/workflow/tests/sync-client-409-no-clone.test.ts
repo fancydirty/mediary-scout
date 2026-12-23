@@ -1,12 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { MediarySyncHttpClient } from "../src/sync/index.js";
+import { testWire } from "./fixtures/v2-wire.js";
 
 const write = { expectedRev: 1, deleted: false, hlc: "001800000000000-0000-local000", device: "local", ct: "A" };
 function setup(response: Response) {
   const clone = vi.spyOn(response, "clone").mockImplementation(() => { throw new Error("Response.clone is not supported"); });
-  const client = new MediarySyncHttpClient("https://sync.example", { vaultId: "example", authToken: "test-token" }, async () => response,
-    { trustSizedControlResponses: response.body === null });
-  return { clone, put: () => client.putRecord("lease", "opaque", write) };
+  const client = testWire({ vaultId: "example" }, async () => response);
+  return { clone, put: () => client.putRecord("lease", "x".repeat(43), write) };
 }
 
 describe("409 sync responses without cloning", () => {
@@ -34,8 +33,11 @@ describe("409 sync responses without cloning", () => {
     try {
       const cancel = vi.fn();
       const body = new ReadableStream({ start(writer) { writer.enqueue(Uint8Array.of(1, 2)); }, cancel });
-      const client = new MediarySyncHttpClient("https://sync.example", { vaultId: "example", authToken: "test-token" }, async () => new Response(body, { status }));
-      const checked = expect(client.getBlob("opaque")).rejects.toMatchObject({ name: "TimeoutError" });
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
+      const client = testWire({ vaultId: "example" }, async () => { started(); return new Response(body, { status }); });
+      const checked = expect(client.getBlob("x".repeat(43))).rejects.toMatchObject({ name: "TimeoutError" });
+      await ready;
       await vi.advanceTimersByTimeAsync(60_000);
       await checked;
       expect(cancel).toHaveBeenCalledOnce();

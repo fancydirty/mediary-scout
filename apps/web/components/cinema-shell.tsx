@@ -15,6 +15,10 @@ import { CueFace, LibraryMark, MediaryWordmark } from "./mediary-brand";
 import { ActivityContext, useActivityPoll } from "./use-activity";
 import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
+import { CinemaDevices } from "./cinema-devices";
+import { CinemaAccountProvider, useCinemaAccount, type Status } from "./settings/sync-client";
+import { SyncDialogs } from "./settings/sync-dialogs";
+import { CinemaLock } from "./settings/cinema-lock";
 import { DualSearchModal } from "./dual-search-modal";
 import { MediaDetailSheet } from "./media-detail-sheet";
 
@@ -52,7 +56,29 @@ export function deriveCinemaNavTab(pathname: string | null | undefined): CinemaN
   return "none";
 }
 
-export function CinemaPersistentShell({
+export function CinemaPersistentShell({ initialDevices, children, accountSlot }: {
+  initialDevices?: Status;
+  accountSlot?: ReactNode;
+  children: ReactNode;
+}) {
+  const pathname = usePathname();
+  if (pathname?.startsWith("/login") && initialDevices?.access.view !== "locked") return <>{children}</>;
+  return <CinemaAccountProvider initial={initialDevices}>
+    <CinemaBoundary>
+      {pathname === "/welcome" ? children : <PersistentShell accountSlot={accountSlot}>{children}</PersistentShell>}
+    </CinemaBoundary>
+  </CinemaAccountProvider>;
+}
+
+function CinemaBoundary({ children }: { children: ReactNode }) {
+  const { summary } = useCinemaAccount();
+  return <>
+    {summary?.access.view === "locked" ? <CinemaLock /> : children}
+    <SyncDialogs />
+  </>;
+}
+
+function PersistentShell({
   accountSlot,
   children,
 }: {
@@ -61,10 +87,6 @@ export function CinemaPersistentShell({
 }) {
   const pathname = usePathname();
   const [hasAttention, setAttention] = useState(false);
-
-  if (pathname?.startsWith("/login") || pathname === "/welcome") {
-    return <>{children}</>;
-  }
 
   const active = deriveCinemaNavTab(pathname);
 
@@ -107,6 +129,7 @@ export function CinemaShell({
   if (setAttention) return <>{children}</>;
 
   return (
+    <CinemaAccountProvider initial={undefined}><CinemaBoundary>
     <CinemaOverlayProvider>
       <CinemaShellFrame
         active={active}
@@ -119,6 +142,7 @@ export function CinemaShell({
       <DualSearchModal storageId={storageId} />
       <MediaDetailSheet storageId={storageId} />
     </CinemaOverlayProvider>
+    </CinemaBoundary></CinemaAccountProvider>
   );
 }
 
@@ -139,7 +163,13 @@ function CinemaShellFrame({
 }) {
   const [scrolled, setScrolled] = useState(false);
   const snapshot = useActivityPoll(storageId);
-  const { openSearch } = useCinemaOverlay();
+  const { openSearch, searchOpen, mediaTarget } = useCinemaOverlay();
+  const { observe, summary, screen } = useCinemaAccount();
+  const [island, setIsland] = useState<"activity" | "devices" | null>(null);
+  useEffect(() => {
+    if (snapshot && "cinemaDevices" in snapshot) observe(snapshot.cinemaDevices);
+  }, [observe, snapshot]);
+  useEffect(() => { setIsland(null); }, [pathname, summary?.scope, searchOpen, mediaTarget, screen]);
   const prefersReducedMotion = useReducedMotion();
   const day = useFeedDate();
   const [shortcut, setShortcut] = useState("Ctrl K");
@@ -236,7 +266,7 @@ function CinemaShellFrame({
           <div className="m2-topbar-right">
             <button
               type="button"
-              onClick={() => openSearch("")}
+              onClick={() => { setIsland(null); openSearch(""); }}
               className="m2-search-pill"
               aria-label="搜索片库和新片" aria-keyshortcuts="Meta+k Control+k"
             >
@@ -247,7 +277,10 @@ function CinemaShellFrame({
               </span>
             </button>
 
-            <ActivityIsland storageId={storageId} snapshot={snapshot} />
+            <CinemaDevices storageId={storageId} visible={island === "devices"} toggle={value => setIsland(current =>
+              value ? "devices" : current === "devices" ? null : current)} />
+            <ActivityIsland storageId={storageId} snapshot={snapshot} open={island === "activity"} onOpenChange={value =>
+              setIsland(current => value ? "activity" : current === "activity" ? null : current)} />
             {accountSlot ? <div className="flex shrink-0 items-center">{accountSlot}</div> : null}
           </div>
         </div>

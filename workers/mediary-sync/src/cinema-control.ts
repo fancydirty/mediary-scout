@@ -257,7 +257,8 @@ export async function refreshDevice(c: CinemaRequest) {
   const m = Object.keys(body).length ? await recoverHost(c, body) : await installationMember(c);
   await consumeProof(c);
   const status = deviceStatus(m, c.clock());
-  if (status.accountState !== "active") return Response.json(status);
+  if (status.accountState !== "active") return Response.json(status.role === "host" && status.accountState === "expired"
+    ? { ...status, passEnd: m.expires_at } : status);
   const { master, rewrap } = await openMaster(c.config, m);
   return issueDevice(c, m, m.slot, m.actual_role, master, rewrap);
 }

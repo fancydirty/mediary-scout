@@ -530,12 +530,12 @@ it("H6: wipe and delete-account reject with busy when activeWrites > 0", async (
   f.advance();
   await service.action({ op: "challenge", purpose: "wipe_cinema" });
   internal.activeWrites = 1;
-  await expect(service.action({ op: "wipe", code: fixtureCode(f), confirm: true })).rejects.toMatchObject({
+  await expect(service.action({ op: "wipe", proof: "0".repeat(32), confirm: true })).rejects.toMatchObject({
     code: "busy",
   });
   f.advance();
   await service.action({ op: "challenge", purpose: "delete_account" });
-  await expect(service.action({ op: "delete-account", code: fixtureCode(f), confirm: true })).rejects.toMatchObject({
+  await expect(service.action({ op: "delete-account", proof: "0".repeat(32), confirm: true })).rejects.toMatchObject({
     code: "busy",
   });
   internal.activeWrites = 0;

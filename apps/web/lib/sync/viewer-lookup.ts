@@ -5,10 +5,10 @@ import {
   type CueLookup, type CueLookupResult, type CueQuery, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import type { SyncStatusSnapshot } from "../sync-types";
-import { cinemaRole, type CinemaMembership } from "./access";
+import { getCinemaRole, type CinemaMembership } from "./access";
 import { portableDriveKey } from "./drive-policy";
 import { getSyncStatusSnapshot, runMediarySyncNow, withMediarySyncAccountLock } from "./index";
-import { commitRuntimeRecord } from "./repository-adapter";
+import { commitRuntimeRecord, SyncLocalRaceError } from "./repository-adapter";
 
 type Target = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
 interface Input {
@@ -69,33 +69,44 @@ export async function lookupCueResourcesViaHost(input: Input): Promise<Outcome> 
 function hostOf(status: SyncStatusSnapshot) {
   const devices = status.group?.devices.filter(d => !d.isSelf && !d.evicted && d.platformKind !== "mobile" &&
     d.presence === "online" && !d.deviceId.startsWith("slot:")) ?? [];
-  if (status.cinema) return devices.find(d => d.deviceId === status.cinema!.hostId);
-  return devices.filter(d => d.role === "primary")
-    .sort((a,b) => Number(b.canAcquire) - Number(a.canAcquire) || Number(b.holdsPatrol) - Number(a.holdsPatrol))[0];
+  return devices.find(d => d.deviceId === status.cinema?.hostId);
 }
 
 async function membership({ repo, accountId }: Input) {
   const raw = await repo.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
-  return { raw, config: raw ? JSON.parse(raw) as Session : null };
+  try { return { raw, config: raw ? JSON.parse(raw) as Session : null }; }
+  catch { return { raw, config: null }; }
+}
+
+function parseEnvelope<T>(json: string): SyncEnvelope<T> | null {
+  try { return JSON.parse(json) as SyncEnvelope<T>; }
+  catch { return null; }
 }
 
 async function stage(input: Input, status: SyncStatusSnapshot, query: CueQuery, signal: AbortSignal) {
   const { repo, accountId } = input;
   return withMediarySyncAccountLock(accountId, async () => {
-    const { raw, config } = await membership(input);
-    if (!raw || !config?.enabled || config.deviceId !== status.deviceId || config.vaultId !== status.vaultId ||
-        cinemaRole(config) === "host" || (config.cinema && config.cinema.hostId !== query.hostId)) return null;
-    const logicalKey = cueQueryKey(config.deviceId);
-    const prior = await repo.getSyncStateRecord?.({ accountId, coll: "setting", logicalKey }) ?? undefined;
-    const prev = prior && JSON.parse(prior.envelopeJson) as SyncEnvelope;
-    const clock = [config.hlc, prev?.hlc].filter(isHlc).sort().at(-1);
-    signal.throwIfAborted();
-    await commitRuntimeRecord({ repo, accountId, expectedConfig: raw, coll: "setting", prior,
-      remoteRev: prior?.remoteRev ?? 0, acknowledged: false, envelope: {
-        logicalKey, deviceId: config.deviceId, deleted: false, hlc: advanceHlcLocal(clock, Date.now(), config.deviceId),
-        payload: { value: JSON.stringify(query) },
-      } });
-    return config;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { raw, config } = await membership(input);
+      if (!raw || !config?.enabled || config.deviceId !== status.deviceId || config.vaultId !== status.vaultId ||
+          !config.managed || config.cinema?.hostId !== query.hostId || config.deviceId === query.hostId) return null;
+      const logicalKey = cueQueryKey(config.deviceId);
+      const prior = await repo.getSyncStateRecord?.({ accountId, coll: "setting", logicalKey }) ?? undefined;
+      const prev = prior ? parseEnvelope(prior.envelopeJson) : undefined;
+      const clock = [config.hlc, prev?.hlc].filter(isHlc).sort().at(-1);
+      signal.throwIfAborted();
+      try {
+        await commitRuntimeRecord({ repo, accountId, expectedConfig: raw, coll: "setting", prior,
+          remoteRev: prior?.remoteRev ?? 0, acknowledged: false, envelope: {
+            logicalKey, deviceId: config.deviceId, deleted: false, hlc: advanceHlcLocal(clock, Date.now(), config.deviceId),
+            payload: { value: JSON.stringify(query) },
+          } });
+        return config;
+      } catch (error) {
+        if (!(error instanceof SyncLocalRaceError) || attempt === 2) throw error;
+      }
+    }
+    return null;
   });
 }
 
@@ -106,15 +117,15 @@ async function resolveDriveKey({ repo, accountId, storageId }: Input): Promise<s
   return key && isCueDriveKey(key) ? key : null;
 }
 
-async function reply(input: Input, request: CueQuery, expected: Session): Promise<Outcome | null> {
+async function reply(input: Input, request: CueQuery, expected: Session, now: number): Promise<Outcome | null> {
   const { config } = await membership(input);
   if (!config?.enabled || config.vaultId !== expected.vaultId || config.deviceId !== expected.deviceId ||
       config.configGeneration !== expected.configGeneration) return changed();
   if (config.cinema && config.cinema.hostId !== request.hostId) return null;
   const row = await input.repo.getSyncStateRecord?.({ accountId: input.accountId, coll: "setting", logicalKey: cueAnswerKey(config.deviceId) });
-  if (!row || Date.now() - request.sentAt > CUE_QUERY_TTL) return null;
-  const envelope = JSON.parse(row.envelopeJson) as SyncEnvelope<{ value: string }>;
-  if (envelope.deleted || envelope.deviceId !== request.hostId) return null;
+  if (!row || !(row.remoteRev > 0) || row.localHash !== row.pushedHash || now - request.sentAt > CUE_QUERY_TTL) return null;
+  const envelope = parseEnvelope<{ value: string }>(row.envelopeJson);
+  if (!envelope || envelope.deleted || envelope.deviceId !== request.hostId) return null;
   const answer = readCueAnswer(envelope.payload?.value, request);
   if (!answer) {
     if (request.driveKey !== undefined && readCueAnswer(envelope.payload?.value, { ...request, driveKey: undefined })) {
@@ -128,15 +139,25 @@ async function reply(input: Input, request: CueQuery, expected: Session): Promis
 
 async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
   const { accountId, target: { tmdbId, mediaType, seasonNumber, episodeNumber } } = input;
-  const role = cinemaRole((await membership(input)).config);
+  const role = await getCinemaRole(accountId, input.repo);
   if (role === "standalone" || role === "host") return { kind: "local_host" };
   if (role === "quarantined") return fail("这台设备已被移出影院。");
   const sync = () => cancellable(runMediarySyncNow(accountId, { replicaOnly: true }), signal);
   let status = await getSyncStatusSnapshot(accountId);
-  if (!hostOf(status) || !status.lastSyncResult?.ok || !status.lastSyncAt || Math.abs(Date.now() - Date.parse(status.lastSyncAt)) >= 2000) {
+  let serverAt = typeof status.serverNow === "number" && Number.isFinite(status.serverNow) ? status.serverNow : undefined;
+  let capturedAt = Date.now();
+  const trackServerTime = (next: SyncStatusSnapshot) => {
+    if (typeof next.serverNow === "number" && Number.isFinite(next.serverNow)) {
+      serverAt = next.serverNow;
+      capturedAt = Date.now();
+    }
+  };
+  const serverNow = () => serverAt !== undefined ? serverAt + Math.max(0, Date.now() - capturedAt) : Date.now();
+  if (!hostOf(status) || !status.lastSyncResult?.ok || !status.lastSyncAt || !(Math.abs(Date.now() - Date.parse(status.lastSyncAt)) < 2000)) {
     const fresh = await sync();
     if (!fresh.ok) return fail(fresh.message);
     status = fresh.status;
+    trackServerTime(status);
   }
   // One redirect handles a handoff discovered while publishing the query.
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -146,7 +167,7 @@ async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
     if (driveKey === null) return fail("找不到当前所选网盘，暂时无法核实片源。", "unavailable");
     const hostId = hostOf(status)?.deviceId;
     if (!hostId) return fail("影院主机当前不在线，等它上线后再查。", "offline");
-    const sentAt = Date.now();
+    const sentAt = serverNow();
     const query = parseCueQuery(JSON.stringify({
       tmdbId, mediaType, seasonNumber, episodeNumber, hostId, sentAt, requestId: randomUUID(),
       ...(driveKey !== undefined ? { driveKey } : {}),
@@ -154,12 +175,13 @@ async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
     if (!query) return fail("没有核实到对应的集数。", "unknown_episode");
     const session = await stage(input, status, query, signal);
     if (!session) return changed();
-    for (let round = 0; Date.now() - sentAt < CUE_QUERY_TTL; round++) {
+    for (let round = 0; serverNow() - sentAt < CUE_QUERY_TTL; round++) {
       signal.throwIfAborted();
       const result = await sync();
       if (!result.ok) return fail(result.message);
       status = result.status;
-      const answer = await reply(input, query, session);
+      trackServerTime(status);
+      const answer = await reply(input, query, session, serverNow());
       if (answer) return answer;
       if (hostOf(status)?.deviceId !== hostId) break;
       const interval = input.pollIntervalMs ?? (round < 2 ? 2000 : round < 4 ? 3000 : 5000);
@@ -167,7 +189,7 @@ async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
       try { await cancellable(new Promise<void>(resolve => { timer = setTimeout(resolve, interval); }), signal); }
       finally { clearTimeout(timer); }
     }
-    if (Date.now() - sentAt >= CUE_QUERY_TTL) return expired();
+    if (serverNow() - sentAt >= CUE_QUERY_TTL) return expired();
   }
   return changed();
 }

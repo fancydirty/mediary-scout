@@ -6,14 +6,13 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
-  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, CINEMA_KEY, readCinemaPolicy,
+  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, parseCueQuery,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload, type SeasonPayload,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY, Projection, entity, isShareablePublicConnector, projectEpisodeChanges, wireHash } from "./projection";
 import { objectValue } from "./drive-policy";
-import { cinemaRole, type CinemaMembership } from "./access";
 import { applyWorkspaceProjection } from "./workspace";
 import { householdKey, referencesOf, sourceWrites, withoutDriveCredentials } from "./partition";
 
@@ -93,7 +92,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     // The current host has no reason to re-publish an unchanged drive.
     // Re-read the mailbox as a viewer to recover those mirrors while
     // preserving unacknowledged playback and preference edits.
-    const restoreMirrors = config.enabled && cinemaRole(config as unknown as CinemaMembership) !== "host" &&
+    const restoreMirrors = config.enabled && this.options?.managed?.role !== "host" &&
       [...this.states.values()].some(row => row.remoteRev > 0 && row.localHash !== row.pushedHash &&
         hostPublished(row.coll, row.logicalKey) &&
         !(row.coll === "drive" && this.projection.driveMode(row.logicalKey) === "local_override"));
@@ -213,14 +212,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   private canAuthorMobileSettings(): boolean {
     const config = this.config();
-    return config.enabled === true && cinemaRole(config as unknown as CinemaMembership) === "host" &&
+    return config.enabled === true && this.options?.managed?.role === "host" &&
       this.options?.primaryMobileSettings !== undefined;
-  }
-
-  requiresCinemaOwner(coll: string, key: string): boolean {
-    // The SQL adapter is also used for independent v1 replicas without a
-    // local cinema configuration. They retain the v1 batch contract.
-    return hostPublished(coll, key) && this.config().enabled === true;
   }
 
   // Pulling a mirrored setting must not make this device an author. Apply
@@ -229,6 +222,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const managed = this.options?.managed;
     if (managed) {
       if (managed.pullOnly || coll === "muse_msg" || coll === "muse_thread") return false;
+      if (coll === "setting" && key === cueQueryKey(this.deviceId)) return true;
       if (personal(coll, key)) return key.startsWith(`personal:${this.deviceId}:`);
       if (managed.role !== "host") return false;
     }
@@ -238,7 +232,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     }
     if (!hostPublished(coll, key)) return true;
     const config = this.config();
-    return !config.enabled || cinemaRole(config as unknown as CinemaMembership) === "host";
+    return !config.enabled || this.options?.managed?.role === "host";
   }
 
   private canAuthorMergeInsert(coll: string, key: string, prior?: SyncStateRow): boolean {
@@ -298,6 +292,12 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       if (!this.canAuthor(row.coll, row.logicalKey) && !mergeInsert) continue;
       const record = localRecord(row.coll, row);
       if (mergeInsert && (record.remoteRev !== 0 || record.envelope.deleted || record.envelope.deviceId !== this.deviceId || record.envelope.mergeState)) continue;
+      if (this.options?.managed && row.coll === "setting" && row.logicalKey === cueQueryKey(this.deviceId) && !record.envelope.deleted) {
+        const hostId = objectValue(this.config().cinema).hostId;
+        const value = objectValue(record.envelope.payload).value;
+        if (typeof hostId !== "string" || !hostId || hostId === this.deviceId ||
+            !parseCueQuery(value, hostId, this.options.managed.now())) continue;
+      }
       // A pre-upgrade dirty row must not leak credentials even if it no longer
       // has a projection baseline from which to author a tombstone.
       if (!record.envelope.deleted && (row.coll === "connector" || row.coll === "connector_secret")) {
@@ -337,12 +337,6 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     let leaseUpdate: { observedLease: { holderDeviceId: string | null; expiresAtMs: number | null }; leaseGrant?: null; leaseValidUntilLocalMs?: null } | undefined;
     const config = this.config();
     const storedGrant = config.leaseGrant as LeaseGrant | null;
-    const cinema = this.options?.managed ? undefined : incoming.get(entity("lease", CINEMA_KEY));
-    const policy = readCinemaPolicy(cinema?.envelope);
-    if (cinema && !policy) throw new Error("Invalid cinema assignment");
-    const priorCinema = (config as unknown as CinemaMembership).cinema;
-    const newCinema = cinema && policy && cinema.remoteRev > (priorCinema?.rev ?? 0)
-      ? { ...policy, rev: cinema.remoteRev } : null;
     for (const [id, { coll, envelope }] of work) {
       if (this.options?.managed && personal(coll, envelope.logicalKey)) continue;
       if (coll === "workspace") {
@@ -361,7 +355,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         const stored = titleId ? this.states.get(titleId) : undefined;
         const title = titleId ? incoming.get(titleId)?.envelope ?? (stored && decode(stored)) : undefined;
         const previous = this.states.get(id);
-        const adoptGroupLogin = coll === "drive" && (!previous || previous.pushedHash !== previous.localHash) &&
+        const adoptGroupLogin = coll === "drive" &&
+          (!previous || previous.pushedHash !== previous.localHash || previous.projectionHash === null) &&
           !this.canAuthor(coll, envelope.logicalKey);
         this.projection.apply(coll, envelope, current.get(id), title, adoptGroupLogin);
       }
@@ -429,11 +424,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           await writeSyncedLocalSubtitleFile({ rootDir: this.rootDir, storageKey, sha256, bytes });
         }
       }
-      await this.commit(writes, batch.checkpoint, { ...leaseUpdate, ...(newCinema ? {
-        cinema: newCinema,
-        ...(newCinema.hostId === this.deviceId && priorCinema && priorCinema.hostId !== this.deviceId
-          ? { adoptSchedule: true, inheritedModelFrom: priorCinema.hostId } : {}),
-      } : {}) });
+      await this.commit(writes, batch.checkpoint, leaseUpdate);
     } catch (error) {
       await Promise.all(staged.map(key => this.unlinkSubtitle(key)));
       throw error;

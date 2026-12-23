@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { CinemaWelcome } from "../../components/settings/cinema-welcome";
 import { shouldOfferCinemaSetup } from "../../lib/cinema-start";
 import { resolveIsDesktop } from "../../lib/playback-mode";
-import { getSyncStatusSnapshot } from "../../lib/sync";
+
 import { getCurrentAccountId, getWorkflowRepository } from "../../lib/workflow-runtime";
 
 export default function Welcome() {
@@ -16,6 +16,5 @@ async function WelcomeContent() {
   const accountId = await getCurrentAccountId();
   if (!accountId || accountId === "acct_unauthenticated") redirect("/login");
   if (!await shouldOfferCinemaSetup(getWorkflowRepository(), accountId)) redirect("/");
-  const status = await getSyncStatusSnapshot(accountId);
-  return <CinemaWelcome status={status} desktop={resolveIsDesktop()} />;
+  return <CinemaWelcome desktop={resolveIsDesktop()} />;
 }

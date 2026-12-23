@@ -11,7 +11,7 @@ import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
-import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
+import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
 import { Button } from "./ui/button";
 import { useCinemaOverlay } from "./cinema-overlay-context";
 
@@ -43,11 +43,15 @@ function resolveSummaryLabel(input: {
   return "查看获取记录";
 }
 
-export function ActivityIsland({ storageId, snapshot }: {
+export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenChange }: {
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   storageId?: string | undefined;
   snapshot?: ActivitySnapshot | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const [local, setLocal] = useState(false);
+  const open = controlled ?? local;
+  const setOpen = onOpenChange ?? setLocal;
   const view = snapshot ?? { active: [], recentCompleted: [] };
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [dismissedDoneIds, setDismissedDoneIds] = useState<Set<string>>(() => new Set());
@@ -130,7 +134,7 @@ export function ActivityIsland({ storageId, snapshot }: {
         </button>
       </PopoverTrigger>
 
-      <PopoverContent align="end" sideOffset={10} collisionPadding={12}>
+      <PopoverContent align="end" sideOffset={10} collisionPadding={12} onCloseAutoFocus={returnTopbarFocus}>
         <div className="flex items-center justify-between border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
           <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">通知与获取队列</h2>
           <button

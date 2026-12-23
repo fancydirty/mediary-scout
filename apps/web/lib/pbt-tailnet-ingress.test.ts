@@ -93,7 +93,7 @@ it("only the parent bridge forwards authenticated requests for its own host and 
   expect((await send(headers, "/settings")).status).toBe(303);
   expect((await send({ ...headers, cookie: "__Host-mt_session=from-tunnel" }, "/settings")).status).toBe(303);
   const signed = { ...headers, cookie: "mt_tailnet_session=private", origin: "http://" + ip };
-  for (const path of ["/api/auth/password", "/api/remote-access", "/api/tailnet", "/api/sync/reveal"]) {
+  for (const path of ["/api/auth/password", "/api/remote-access", "/api/tailnet", "/api/sync/v2"]) {
     expect((await send(signed, path)).status).toBe(403);
   }
   expect(calls).toHaveLength(0);

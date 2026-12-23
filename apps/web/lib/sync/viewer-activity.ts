@@ -6,7 +6,7 @@ import {
   type AcquireTicketPayload, type MobileActiveRunItem, type MobileFeedDigestPayload,
 } from "@media-track/workflow/sync";
 import type { ActivityActiveRun, ActivityCompletedItem, ActivityView } from "../activity-view";
-import { cinemaRole, type CinemaMembership } from "./access";
+import { type CinemaMembership } from "./access";
 import { localTicket } from "./acquisition-router";
 import { objectValue, portableDriveKey } from "./drive-policy";
 import { estimatedServerTime, type PresenceCache } from "./roster";
@@ -17,10 +17,8 @@ async function viewer(repo: ViewerRepo, accountId: string) {
   if (!repo.getSyncStateRecord || !accountId || accountId === "acct_unauthenticated") return null;
   const raw = await repo.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
   const config = objectValue(raw) as unknown as CinemaMembership & { presence?: PresenceCache };
-  if (config.enabled !== true || !config.deviceId || config.evictionNotice?.quarantined ||
+  if (!config.managed || config.enabled !== true || !config.deviceId || config.evictionNotice?.quarantined ||
       !config.cinema?.hostId || config.cinema.hostId === config.deviceId || !Array.isArray(config.cinema.standbyIds)) return null;
-  const role = cinemaRole(config);
-  if (role !== "viewer" && role !== "standby") return null;
   const host = config.cinema.hostId;
   const setting = async (logicalKey: string) => {
     const row = await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey });
@@ -28,7 +26,7 @@ async function viewer(repo: ViewerRepo, accountId: string) {
     return envelope?.deviceId === host && envelope.logicalKey === logicalKey ? envelope.payload : null;
   };
   return { setting, deviceId: config.deviceId, now: estimatedServerTime(config.presence),
-    executors: new Set([host, ...config.cinema.standbyIds]) };
+    executors: new Set([host]) };
 }
 
 function confirmedEnvelope(row: SyncStateRow, accountId: string) {
@@ -161,7 +159,10 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
     if (run.status === "queued" || run.status === "running") {
       if (ticket?.state === "queued" || (ticket?.outcome && ticket.outcome.at >= updatedAt)) continue;
       active.set(id, activeRow(id, run.driveKey ? drives.get(run.driveKey) ?? null : null, ticket, run, source.now));
-    } else if (!activeOnly && !(run.kind === "patrol" && run.status === "succeeded") && !reported(run, updatedAt)) {
+    } else if (!activeOnly && !(run.kind === "patrol" && run.status === "succeeded") && !reported(run, (() => {
+      const started = run.startedAt ? Date.parse(run.startedAt) : NaN;
+      return Number.isFinite(started) ? started : updatedAt;
+    })())) {
       // A finished workflow can mean "already current". Only the digest proves a landing.
       recentCompleted.push(receipt(run, run.runId, run.updatedAt, run.status === "succeeded" ? "processed" : run.status));
     }

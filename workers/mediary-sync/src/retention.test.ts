@@ -37,7 +37,9 @@ it("rejects even a matching v1 verifier, old link and lock for a managed cinema"
     for (const [method, path] of [["GET", "/status"], ["GET", "/changes"], ["PUT", recordPath()], ["DELETE", ""]] as const) {
       expect((await f.call(method, path, { json: method === "PUT" ? item() : undefined, deviceSlot: slot })).status).toBe(401);
     }
-    expect(await (await f.call("POST", "/v1/links/collect", { json: { id } })).json()).toEqual({ sealed: null });
+    for (const path of ["/v1/links/collect", "/links"]) {
+      expect((await f.call("POST", path, { json: { id } })).status).toBe(404);
+    }
     expect(await f.store.lock({ id: vaultId, authHash: verifier }, "x", "blob", now)).toBeNull();
     expect(f.snapshot()).toEqual(snapshot);
   } finally { f.close(); }

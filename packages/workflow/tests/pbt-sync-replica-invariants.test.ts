@@ -1,8 +1,9 @@
+import { workerCinema } from "./fixtures/v2-wire.js";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { createInProcessSyncWorker, createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
+import { createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
-  advanceHlcLocal, authorReplicaRecord, deriveVaultKeys, EnvelopeReplicaAdapter, hashSyncEnvelope, MediarySyncHttpClient,
+  advanceHlcLocal, authorReplicaRecord, EnvelopeReplicaAdapter, hashSyncEnvelope,
   ReplicaRaceError, runSyncCycle, sha256Hex, type SubtitlePayload,
 } from "../src/sync/index.js";
 
@@ -70,28 +71,27 @@ it("replays new conflicts after a deletion, but never restores a deleted digest-
 
 it("a deferred R2 body never blocks acceptance of its subtitle envelope", async () => {
   await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 1, maxLength: 80 }), async bytes => {
-    const worker = createInProcessSyncWorker({ clock: () => 1_800_000_000_000 });
+    const worker = await workerCinema();
     try {
-      const keys = await deriveVaultKeys(new Uint8Array(32));
-      const store = createMemoryReplicaStore();
+          const store = createMemoryReplicaStore();
       const blobs = createMemoryReplicaBlobs();
       const sha256 = await sha256Hex(bytes);
       await blobs.put(sha256, bytes);
       const payload = { sha256, mediaType: "movie", tmdbId: 42, fileName: "test.srt", sizeBytes: bytes.length } as SubtitlePayload;
       const logicalKey = `movie:42:s0:MOVIE:${sha256}`;
       await authorReplicaRecord({ store, deviceId: "writer", coll: "subtitle", logicalKey, payload });
-      const client = new MediarySyncHttpClient("https://sync.example", keys, worker.transport);
-      await runSyncCycle({ client, keys, deviceId: "writer", adapter: new EnvelopeReplicaAdapter({ store, blobs, deviceId: "writer" }) });
-      const lazy = new MediarySyncHttpClient("https://sync.example", keys, (url, init) => {
-        if (String(url).includes("/blobs/") && init?.method === "GET") throw new Error("R2 unreachable on mobile connection");
-        return worker.transport(url, init);
-      });
+      const { keys, client } = worker;
+      await runSyncCycle({ client, keys, deviceId: client.managedDevice, adapter: new EnvelopeReplicaAdapter({ store, blobs, deviceId: "writer" }) });
+      const viewer = await worker.phone();
+      let reads = 0;
+      const lazy = { ...viewer, getBlob: async () => { reads++; throw new Error("R2 unreachable on mobile connection"); } };
       const target = new EnvelopeReplicaAdapter({ store: createMemoryReplicaStore(), deviceId, blobs: createMemoryReplicaBlobs(),
         hooks: { deferBlob: async () => true },
       });
-      await runSyncCycle({ client: lazy, keys, deviceId, adapter: target });
+      await runSyncCycle({ client: lazy, keys, deviceId: lazy.managedDevice, adapter: target });
+      expect(reads).toBe(0);
       expect(await target.getLocalRecord("subtitle", logicalKey)).toMatchObject({ envelope: { payload } });
       expect(await target.readBlob(sha256)).toBeNull();
-    } finally { worker.close(); }
+    } finally { await worker.close(); }
   }), { numRuns: 40, seed });
 }, 20_000);

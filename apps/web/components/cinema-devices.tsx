@@ -1,0 +1,128 @@
+"use client";
+
+import { useRef } from "react";
+import { ArrowRight, ArrowUpRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
+  ScanLine, Server, Smartphone, X } from "lucide-react";
+import { deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
+import { Button } from "./ui/button";
+import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
+import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
+
+export const presenceLabel = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" };
+export const deviceIcon = (kind: string, role: string) => kind === "nas" ? Server : kind === "mobile" ? Smartphone : role === "host" ? Monitor : Laptop;
+export const roleLabel = (kind: string, role: string) => role === "host" ? "影院主机" : role === "standby" ? "备用观影电脑"
+  : role === "standalone" ? "本机独立使用" : kind === "mobile" ? "手机" : "观影电脑";
+
+export function localDate(timestamp: number) {
+  return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric", hour: "2-digit",
+    minute: "2-digit", hourCycle: "h23", timeZoneName: "short", timeZone: "Asia/Shanghai" }).format(timestamp);
+}
+export function syncTime(s: DeviceSummary) {
+  if (!s.lastSuccessAt) return "尚未完成同步";
+  const elapsed = Math.max(0, s.serverNow - s.lastSuccessAt);
+  if (elapsed < 60_000 && s.fresh) return "刚刚同步";
+  if (elapsed < 3_600_000 && s.fresh) return Math.max(1, Math.floor(elapsed / 60_000)) + " 分钟前同步";
+  return "上次同步于 " + localDate(s.lastSuccessAt);
+}
+export function deadline(s: DeviceSummary) {
+  const left = (s.passEnd ?? 0) - s.serverNow;
+  return left > 86_400_000 ? "同步还剩 " + Math.ceil(left / 86_400_000) + " 天" : localDate(s.passEnd!) + " 到期";
+}
+
+function Row({ row, showPresence }: { row: DeviceRow; showPresence: boolean }) {
+  const Icon = deviceIcon(row.kind, row.role);
+  return <li className={"m2-device-row" + (row.self ? " is-self" : "")}>
+    <span className="m2-device-icon"><Icon size={21} strokeWidth={1.8} aria-hidden /></span>
+    <div className="min-w-0"><strong>{row.label || "未命名设备"}</strong>
+      <p>{roleLabel(row.kind, row.role)}{row.self && row.role !== "standalone" ? " · 本机" : ""}</p>
+    </div>
+    {showPresence && <span className="m2-device-presence" data-state={row.presence}>{presenceLabel[row.presence]}</span>}
+  </li>;
+}
+
+export function CinemaDevices({ visible, toggle, storageId }: {
+  visible: boolean; toggle: (next: boolean) => void; storageId?: string | undefined;
+}) {
+  const { summary: s, run, error, notice, busy, open, clearMessage } = useCinemaAccount();
+  const trigger = useRef<HTMLButtonElement>(null);
+  if (s === null) return null;
+  const host = s?.role === "host";
+  const warning = s && deviceWarning(s);
+  const paused = warning === "expired";
+  const soon = warning === "soon";
+  const full = !!s && s.used >= s.limit;
+  const standalone = !s?.enabled;
+  const current: DeviceRow | null = s ? { self: true, label: s.localLabel, role: s.role, kind: s.surface, presence: "unknown" } : null;
+  const rows = !current ? [] : standalone || paused || !s?.roster.length ? [current] : s.roster;
+  function action(next: SyncScreen) {
+    toggle(false);
+    open(next, trigger.current);
+  }
+  function manage() {
+    toggle(false);
+    const params = new URLSearchParams(window.location.search);
+    const drive = storageId ?? params.get("w") ?? /^\/w\/([^/]+)/.exec(window.location.pathname)?.[1];
+    const q = new URLSearchParams({ tab: "sync" });
+    if (drive) q.set("w", drive);
+    window.location.assign("/settings?" + q.toString());
+  }
+  const renew = () => action(s?.mayBill ? "checkout" : "email");
+  const label = warning ? "影院设备，" + (paused ? "同步已暂停" : deadline(s!)) : "影院设备";
+  return <Popover open={visible} onOpenChange={value => { clearMessage(); toggle(value); }}>
+    <PopoverTrigger asChild>
+      <button ref={trigger} className="m2-activity-bell m2-devices" type="button" aria-label={label} title="影院设备">
+        <MonitorSmartphone size={22} strokeWidth={1.8} aria-hidden />
+        {warning && <i className="m2-device-warning" aria-hidden />}
+      </button>
+    </PopoverTrigger>
+    <PopoverContent align="end" sideOffset={10} collisionPadding={12} aria-label="影院设备" className="m2-devices-pop"
+      onCloseAutoFocus={returnTopbarFocus}>
+      <header><h2>影院设备</h2>
+        {s?.enabled && !paused && s.used > 0 && <span className="m2-tabular">{s.used} / {s.limit} 台</span>}
+        <button type="button" aria-label="收起影院设备" onClick={() => toggle(false)}><X size={14} /></button>
+      </header>
+      <div className="m2-devices-body">
+        <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={!standalone && !paused} />)}</ul>
+        {!s ? <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p> : standalone ?
+          <div className="m2-devices-intro">
+            <p>{s.legacy ? "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。" :
+              s.holder ? s.accountState === "preparing" ? "影院正在准备中。完成首次同步后再检查。" :
+                s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。" :
+                <>在手机或另一台电脑上接着看。<br />最多 5 台设备共享片库、进度和 Cue 偏好。</>}</p>
+            <Button disabled={!!busy} onClick={() => action(s.legacy ? "retain" : s.holder ? "consent" : "email")}>
+              {s.legacy ? "保留本机片库" : s.holder ? "继续设置同步" : "开通多端同步"}
+            </Button>
+          </div> : paused ? <div className="m2-devices-intro is-paused">
+            <h3>同步已暂停 · 本机照常可用</h3>
+            <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
+              ? "云端副本保留至 " + localDate(s.purgeAt) + "。" : "请先确认云端副本是否仍在。"}</p>
+            {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "用邮箱登录"}<ArrowUpRight size={16} /></Button> : null}
+          </div> : <>
+            {soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
+              {(s.mayBill || s.needsEmail) && <button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={15} /></button>}
+            </div>}
+            <div className="m2-devices-line">
+              <span role="status">{s.fresh ? <CloudCheck size={17} /> : <CloudOff size={17} />}{busy === "sync" ? "同步中…" : notice || syncTime(s)}</span>
+              <button disabled={!!busy} onClick={() => void run({ op: "sync" })}><RefreshCw size={14}
+                className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
+            </div>
+            {s.canIssue && <Button className="mb-[18px] w-full" variant="secondary" disabled={!!busy} onClick={() => action("quick")}><QrCode size={17} />显示快捷登录二维码</Button>}
+            {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
+            {full && host && <p className="m2-device-note">已满 5 台，请先移除一台不用的设备。</p>}
+          </>}
+        {error && <p role="alert" className="m2-sync-error">{error}</p>}
+      </div>
+      {s && <footer>
+        {standalone && !s.holder && !s.legacy ? <>
+          <button disabled={!!busy} onClick={() => action("email")}><Mail size={16} />登录已有账号</button>
+          {s.surface === "desktop" ? <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} />连接已有影院</button>
+            : <button onClick={manage}>设备与同步 <ArrowRight size={15} /></button>}
+        </> : <>
+          {paused && <button disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
+          <button onClick={manage}>{full && host && !paused ? "设备已满，前往管理" : host && s.holder ? "管理设备与通行证"
+            : s.holder || s.legacy ? "设备与同步" : "查看设备"}<ArrowRight size={15} /></button>
+        </>}
+      </footer>}
+    </PopoverContent>
+  </Popover>;
+}

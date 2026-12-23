@@ -1,5 +1,6 @@
+import { bindTestMembership } from "./sync/test-membership";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
 vi.mock("server-only", () => ({}));
 
@@ -142,59 +143,8 @@ async function setCinemaRoleConfig(
   accountId: string,
   role: "standalone" | "host" | "standby" | "viewer" | "quarantined",
 ) {
-  if (role === "standalone") {
-    await repo.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, "");
-    return;
-  }
-  if (role === "host") {
-    await repo.setAccountSetting(
-      accountId,
-      SYNC_LOCAL_CONFIG_KEY,
-      JSON.stringify({
-        enabled: true,
-        role: "primary",
-        deviceId: "dev_self",
-        cinema: { hostId: "dev_self", standbyIds: ["dev_standby"], rev: 1 },
-      }),
-    );
-    return;
-  }
-  if (role === "standby") {
-    await repo.setAccountSetting(
-      accountId,
-      SYNC_LOCAL_CONFIG_KEY,
-      JSON.stringify({
-        enabled: true,
-        role: "primary",
-        deviceId: "dev_self",
-        cinema: { hostId: "dev_other_host", standbyIds: ["dev_self"], rev: 2 },
-      }),
-    );
-    return;
-  }
-  if (role === "viewer") {
-    await repo.setAccountSetting(
-      accountId,
-      SYNC_LOCAL_CONFIG_KEY,
-      JSON.stringify({
-        enabled: true,
-        role: "follower",
-        deviceId: "dev_self",
-        cinema: { hostId: "dev_other_host", standbyIds: [], rev: 3 },
-      }),
-    );
-    return;
-  }
-  await repo.setAccountSetting(
-    accountId,
-    SYNC_LOCAL_CONFIG_KEY,
-    JSON.stringify({
-      enabled: false,
-      role: "follower",
-      deviceId: "",
-      evictionNotice: { kind: "evicted", byLabel: "主机", at: "2026-12-13T00:00:00.000Z", quarantined: true },
-    }),
-  );
+  expect(accountId).toBe("acct_default");
+  bindTestMembership(repo, role);
 }
 
 describe("channel-supervisor real repository & real sync/access cinema-host enforcement", () => {

@@ -1,4 +1,4 @@
-import { deriveCinemaKeys, generateMasterSyncKey } from "../../../packages/workflow/src/sync/key.js";
+import { deriveCinemaKeys } from "../../../packages/workflow/src/sync/key.js";
 import { MAX_DEVICE_LEASE_MS, type DeviceLeaseClaims, type LeaseBinding } from "../../../packages/workflow/src/sync/device-lease.js";
 import { base64Url, boxKey, fromBase64Url, mac } from "./auth.js";
 import { strong, unavailable, type BillingBindings, type BillingConfig } from "./billing-env.js";
@@ -69,7 +69,7 @@ async function sealMaster(config: CinemaConfig, address: CinemaAddress, master: 
 }
 
 export async function newMaster(config: CinemaConfig, account: string) {
-  const master = generateMasterSyncKey();
+  const master = crypto.getRandomValues(new Uint8Array(32));
   const keys = await deriveCinemaKeys(master);
   const address = { account_id: account, vault_id: keys.vaultId, incarnation: crypto.randomUUID() };
   return { ...address, keys, master, box: await sealMaster(config, address, master) };

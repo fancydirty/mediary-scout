@@ -1,6 +1,6 @@
 import { sanitizeDriveEnvelope } from "./drive.js";
 import { deriveEntityKey, isHlc, isJoinedSyncCollection, isSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
-import { base64UrlToBytes, bytesToBase64Url, importHkdf, sha256Hex, type VaultKeys } from "./key.js";
+import { base64UrlToBytes, bytesToBase64Url, importHkdf, sha256Hex, type CinemaKeys } from "./key.js";
 import { canonicalJsonStringify } from "./json.js";
 export { canonicalJsonStringify } from "./json.js";
 
@@ -126,7 +126,7 @@ function assertMergeState(coll: SyncCollection, deleted: boolean, payload: unkno
   }
 }
 
-export async function sealSyncRecord<T>(keys: Pick<VaultKeys, "vaultId" | "kRecord">, input: SealSyncRecordInput<T>): Promise<string> {
+export async function sealSyncRecord<T>(keys: Pick<CinemaKeys, "vaultId" | "kRecord">, input: SealSyncRecordInput<T>): Promise<string> {
   const { coll, ek, targetRev } = input;
   checkAddress(coll, ek, targetRev, input.deleted);
   if (input.mergeState !== undefined) assertMergeState(coll, input.deleted, input.payload, input.mergeState);
@@ -140,7 +140,7 @@ export async function sealSyncRecord<T>(keys: Pick<VaultKeys, "vaultId" | "kReco
   return bytesToBase64Url(await seal(keys.kRecord, "record", bytes, recordAad(keys.vaultId, coll, ek, targetRev, deleted)));
 }
 
-export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId" | "kRecord" | "kId">, input: OpenSyncRecordInput): Promise<OpenedSyncRecord<T>> {
+export async function openSyncRecord<T = unknown>(keys: Pick<CinemaKeys, "vaultId" | "kRecord" | "kId">, input: OpenSyncRecordInput): Promise<OpenedSyncRecord<T>> {
   const { coll, ek, rev, deleted, ct } = input;
   try {
     checkAddress(coll, ek, rev, deleted);
@@ -173,12 +173,12 @@ export async function openSyncRecord<T = unknown>(keys: Pick<VaultKeys, "vaultId
   }
 }
 
-export function sealSyncBlob(keys: Pick<VaultKeys, "vaultId" | "kBlob">, blobId: string, bytes: Uint8Array) {
+export function sealSyncBlob(keys: Pick<CinemaKeys, "vaultId" | "kBlob">, blobId: string, bytes: Uint8Array) {
   return seal(keys.kBlob, "blob", bytes, blobAad(keys.vaultId, blobId, bytes.byteLength));
 }
 
 export async function openSyncBlob(
-  keys: Pick<VaultKeys, "vaultId" | "kBlob">, blobId: string, envelope: Uint8Array, expectedSha256Hex?: string,
+  keys: Pick<CinemaKeys, "vaultId" | "kBlob">, blobId: string, envelope: Uint8Array, expectedSha256Hex?: string,
 ) {
   try {
     if (envelope.byteLength < SYNC_ENVELOPE_OVERHEAD) throw new SyncCryptoError("Invalid sync blob length");

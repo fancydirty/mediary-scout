@@ -1,23 +1,28 @@
 import { z } from "zod";
-import type { Access, Role } from "@media-track/workflow/sync";
+import type { DeviceSource } from "./device-summary";
 import type { preview } from "./partition";
+import type { SyncDriveCredentialMode, SyncOrderView } from "../sync-types";
 
 const mode = z.enum(["local_override", "synced"]);
-const driveModes = z.record(z.string().min(1).max(256), mode);
+const id = z.string().trim().min(1).max(256);
+const driveModes = z.record(id, mode);
 const slot = z.string().regex(/^[\w-]{43}$/);
 const code = z.string().regex(/^\d{6}$/);
-
+const proof = z.string().regex(/^[a-f0-9]{32}$/);
+const purpose = z.enum(["wipe_cinema", "delete_account"]);
 export const managedAction = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("retain-local"), confirm: z.literal(true) }),
   z.strictObject({ op: z.literal("send"), email: z.email().max(254) }),
   z.strictObject({ op: z.literal("verify"), code }),
   z.strictObject({ op: z.literal("start"), driveModes }),
-  z.strictObject({ op: z.literal("preview") }),
-  z.strictObject({ op: z.literal("join"), choice: z.enum(["merge", "cloud-only"]), revision: z.string().length(64), driveModes }),
+  z.strictObject({ op: z.literal("preview"), driveModes: driveModes.optional() }),
+  z.strictObject({ op: z.literal("join"), choice: z.enum(["merge", "cloud-only"]), revision: z.string().regex(/^[a-f0-9]{64}$/), driveModes }),
   z.strictObject({ op: z.literal("cancel") }),
   z.strictObject({ op: z.literal("sync") }),
   z.strictObject({ op: z.literal("check") }),
   z.strictObject({ op: z.literal("leave") }),
-  z.strictObject({ op: z.literal("drive"), storageId: z.string().min(1).max(256), mode }),
+  z.strictObject({ op: z.literal("drive"), storageId: id, mode }),
+  z.strictObject({ op: z.literal("cancel-order"), key: z.string().regex(/^[a-f0-9]{64}$/) }),
   z.strictObject({ op: z.literal("quick") }),
   z.strictObject({ op: z.literal("revoke-quick") }),
   z.strictObject({ op: z.literal("redeem"), ticket: slot }),
@@ -26,19 +31,29 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("resume") }),
   z.strictObject({ op: z.literal("challenge"), purpose: z.enum(["switch_host", "wipe_cinema", "delete_account"]) }),
   z.strictObject({ op: z.literal("switch"), code, mode: z.enum(["handoff", "takeover", "replace"]), confirm: z.literal(true) }),
-  z.strictObject({ op: z.literal("wipe"), code, confirm: z.literal(true) }),
-  z.strictObject({ op: z.literal("delete-account"), code, confirm: z.literal(true) }),
+  z.strictObject({ op: z.literal("verify-intent"), purpose, code }),
+  z.strictObject({ op: z.literal("discard-intent"), proof }),
+  z.strictObject({ op: z.literal("wipe"), proof, confirm: z.literal(true) }),
+  z.strictObject({ op: z.literal("delete-account"), proof, confirm: z.literal(true) }),
+  z.strictObject({ op: z.literal("deletion-status") }),
+  z.strictObject({ op: z.literal("checkout") }),
+  z.strictObject({ op: z.literal("roster") }),
 ]);
 export type ManagedAction = z.infer<typeof managedAction>;
-export interface ManagedSummary {
-  enabled: boolean; role: Role; access: Access; online: boolean; phase: string; passEnd: number | null;
-  accountState?: string; mayBill: boolean; mayRequestOwnDeletion: boolean; mayDispatch: boolean; mayRunCinemaJobs: boolean;
-  lastSuccessAt: number | null; epoch: number | null; remoteReleasePending?: boolean;
-  devices?: { slot: string; role: Role; kind: string; self: boolean; lastSeenAt: number }[];
+export interface ManagedSummary extends DeviceSource {
+  mayDispatch: boolean; mayRunCinemaJobs: boolean;
+  epoch: number | null; remoteReleasePending?: boolean;
+  deletionPending?: boolean;
 }
+export type DriveChoice = { storageId: string; provider: string; label: string; mode: SyncDriveCredentialMode };
 export interface ManagedReply extends ManagedSummary {
   preview?: ReturnType<typeof preview>;
   quick?: { ticket: string; expiresAt: number };
-  receipt?: string;
   resendAt?: number;
+  proof?: string;
+  deletion?: "queued" | "sweeping" | "done";
+  checkout?: string;
 }
+export type AccountView = Omit<ManagedReply, "quick"> & {
+  email?: string; drives: DriveChoice[]; orders?: SyncOrderView[]; qr?: { image: string; expiresAt: number };
+};

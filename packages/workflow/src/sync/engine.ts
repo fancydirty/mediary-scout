@@ -2,10 +2,10 @@ import {
   hashSyncEnvelope, type LocalSyncRecord, type RemoteSyncApplication, type SyncApplyBatch, type SyncCheckpoint,
   type SyncStorageAdapter,
 } from "./adapter.js";
-import { MAX_ENCRYPTED_BLOB_BYTES, MediarySyncHttpClient, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
+import { MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
 import { assertDeviceNotTombstoned, openSyncBlob, openSyncRecord, sealSyncBlob, sealSyncRecord, SyncCryptoError, type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
-import { advanceHlcLocal, compareHlc, deriveBlobId, deriveDeviceSlot, deriveEntityKey, deviceShortId, isHlc, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
+import { advanceHlcLocal, compareHlc, deriveBlobId, deriveEntityKey, deviceShortId, isHlc, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
 import { sha256Hex, type CinemaKeys } from "./key.js";
 import type { CinemaDataClient } from "./v2-client.js";
 import {
@@ -35,6 +35,7 @@ const vaultResetError = () => new SyncVaultResetError("Remote sync vault was wip
 
 export function mapSyncHttpError(error: unknown): unknown {
   if (!(error instanceof SyncHttpError)) return error;
+  if (error.code === "vault_reset") return vaultResetError();
   if ((error.status === 403 || error.status === 410) && error.code === "device_evicted") return evictedDeviceError();
   if ((error.status === 403 || error.status === 409) && error.code === "device_limit_reached") return new SyncDeviceLimitError("The sync group has reached its device limit");
   if (error.status === 402 || error.code === "payment_required") return new SyncPaymentRequiredError("Sync requires an active subscription");
@@ -49,14 +50,13 @@ function failSyncWrite(error: unknown): never {
 }
 
 export interface SyncCycleOptions {
-  client: MediarySyncHttpClient | CinemaDataClient;
+  client: CinemaDataClient;
   keys: CinemaKeys;
   adapter: SyncStorageAdapter;
   deviceId: string;
   pageSize?: number;
   maxRecordBytes?: number;
   maxBlobBytes?: number;
-  devicePresence?: boolean;
 }
 
 export interface SyncCycleResult extends SyncCheckpoint {
@@ -89,7 +89,7 @@ function subtitleHash(coll: SyncCollection, envelope: SyncEnvelope): string | nu
 const exportEnvelope = (coll: SyncCollection, envelope: SyncEnvelope) => coll === "drive" ? sanitizeDriveEnvelope(envelope) : envelope;
 
 function compactOwnManagedProgress(client: SyncCycleOptions["client"], coll: SyncCollection, envelope: SyncEnvelope): SyncEnvelope {
-  if (!("managedDevice" in client) || coll !== "progress" ||
+  if (coll !== "progress" ||
       !envelope.logicalKey.startsWith(`personal:${client.managedDevice}:`) ||
       !envelope.mergeState?.length ||
       !envelope.mergeState.every(version => version.deviceId === client.managedDevice)) {
@@ -132,27 +132,25 @@ const applyBatch = (adapter: SyncStorageAdapter, work: PageWork, checkpoint: Syn
   return adapter.applyRemoteBatch(batch);
 };
 
-type SlotHeader = { deviceSlot: string };
-
 /** Fetch an encrypted subtitle by its plaintext address and authenticate both
  * the wire envelope (including its AAD) and the resulting plaintext digest. */
-export async function downloadSyncBlob({ client, keys, sha256, deviceSlot }: Pick<SyncCycleOptions, "client" | "keys"> & {
-  sha256: string; deviceSlot?: string;
+export async function downloadSyncBlob({ client, keys, sha256 }: Pick<SyncCycleOptions, "client" | "keys"> & {
+  sha256: string;
 }): Promise<Uint8Array> {
   assertVault({ client, keys });
   if (!/^[a-f0-9]{64}$/.test(sha256)) throw new SyncCryptoError("Invalid subtitle content address");
   const blobId = await deriveBlobId(keys.kId, sha256);
-  const envelope = await client.getBlob(blobId, deviceSlot === undefined ? undefined : { deviceSlot })
+  const envelope = await client.getBlob(blobId)
     .catch((error: unknown) => { throw mapSyncHttpError(error); });
   return openSyncBlob(keys, blobId, envelope, sha256);
 }
 
-async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: PageWork, coll: SyncCollection, ek: string, remote: SyncStoredRecord): Promise<RemoteSyncApplication> {
+async function reconcile(options: SyncCycleOptions, work: PageWork, coll: SyncCollection, ek: string, remote: SyncStoredRecord): Promise<RemoteSyncApplication> {
   const { adapter, keys, client } = options;
   const decoded = await recordEnvelope(keys, coll, ek, remote);
   const sha256 = subtitleHash(coll, decoded);
   if (sha256 && !work.blobs.has(sha256) && await adapter.deferBlob?.(sha256) !== true && await adapter.hasBlob?.(sha256) !== true) {
-    work.blobs.set(sha256, await downloadSyncBlob({ client, keys, sha256, ...slot }));
+    work.blobs.set(sha256, await downloadSyncBlob({ client, keys, sha256 }));
   }
   const local = await adapter.getLocalRecord(coll, decoded.logicalKey);
   const localEnvelope = local && exportEnvelope(coll, local.envelope);
@@ -172,31 +170,23 @@ async function reconcile(options: SyncCycleOptions, slot: SlotHeader, work: Page
 }
 
 async function ensureRemoteBlob(
-  { keys, client, adapter, maxBlobBytes = MAX_ENCRYPTED_BLOB_BYTES }: SyncCycleOptions, slot: SlotHeader, sha256: string, vaultExists: boolean,
+  { keys, client, adapter, maxBlobBytes = MAX_ENCRYPTED_BLOB_BYTES }: SyncCycleOptions, sha256: string,
 ): Promise<{ oversized: true } | { oversized: false; serverTime?: number }> {
   const blobId = await deriveBlobId(keys.kId, sha256);
-  if (vaultExists) {
-    try {
-      if (await client.headBlob(blobId, slot)) return { oversized: false };
-    } catch (error) {
-      // HEAD deliberately responds 401, not 404, before lazy vault creation.
-      // Only a fresh authenticated status asserting absence permits an upload.
-      if ("managedDevice" in client || !(error instanceof SyncHttpError) || error.status !== 401 || (await client.status()).exists) throw error;
-    }
-  }
+  if (await client.headBlob(blobId)) return { oversized: false };
   const source = await adapter.readBlob?.(sha256);
   if (!source) throw new SyncCryptoError("Missing local subtitle blob");
   const bytes = new Uint8Array(source);
   if (await sha256Hex(bytes) !== sha256) throw new SyncCryptoError("Corrupt local subtitle blob");
   const encrypted = await sealSyncBlob(keys, blobId, bytes);
   if (encrypted.byteLength > maxBlobBytes) return { oversized: true };
-  return { oversized: false, serverTime: (await client.putBlob(blobId, encrypted, slot)).serverTime };
+  return { oversized: false, serverTime: (await client.putBlob(blobId, encrypted)).serverTime };
 }
 
-async function reclaimSubtitleBlob({ adapter, client, keys }: SyncCycleOptions, slot: SlotHeader, record: LocalSyncRecord): Promise<void> {
+async function reclaimSubtitleBlob({ adapter, client, keys }: SyncCycleOptions, record: LocalSyncRecord): Promise<void> {
   const sha256 = record.reclaimBlobSha256;
   if (record.coll !== "subtitle" || !record.envelope.deleted || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)) return;
-  if (await adapter.isBlobReferenced?.(sha256) === false) await client.deleteBlob(await deriveBlobId(keys.kId, sha256), slot);
+  if (await adapter.isBlobReferenced?.(sha256) === false) await client.deleteBlob(await deriveBlobId(keys.kId, sha256));
 }
 
 function deviceEvictedAt(envelope: SyncEnvelope | undefined): number | null | undefined {
@@ -207,11 +197,10 @@ function deviceEvictedAt(envelope: SyncEnvelope | undefined): number | null | un
 /** Run serially per adapter/vault; local edits may race but must respect the adapter's guarded apply contract. */
 export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycleResult> {
   const { client, adapter, keys, deviceId, pageSize } = options;
-  // Server hints may lower the v1 limit, not make an oversized item poison its whole batch.
+  // Server hints may lower the record limit, not make an oversized item poison its whole batch.
   const maxRecordBytes = Math.min(options.maxRecordBytes ?? MAX_RECORD_BYTES, MAX_RECORD_BYTES);
   assertVault(options);
-  if ("managedDevice" in client && client.managedDevice !== deviceId) throw new TypeError("Wrong cinema installation");
-  const slot = { deviceSlot: "managedDevice" in client ? client.managedDevice : await deriveDeviceSlot(keys.kId, deviceId) };
+  if (client.managedDevice !== deviceId) throw new TypeError("Wrong cinema installation");
   const ownEvictedAt = async () => deviceEvictedAt((await adapter.getLocalRecord("device", deviceId))?.envelope);
   const checkpoint = await adapter.loadCheckpoint();
   let { cursor, hlc, incarnation = null } = checkpoint;
@@ -219,7 +208,6 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
   let pushed = 0;
   let skippedOversized = 0;
   let remainingConflicts = 0;
-  let vaultExists: boolean;
   let firstPage = true;
   let presenceSupported = false;
   let presenceServerTime = 0;
@@ -237,40 +225,20 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
     hlc = remoteHlc === undefined ? advanceHlcLocal(hlc, serverTime, deviceId) : receiveHlcRemote(hlc, remoteHlc, serverTime, deviceId);
   };
   do {
-    const page = await client.changes(cursor, pageSize, slot).catch((error: unknown) => { throw mapSyncHttpError(error); });
-    if ("managedDevice" in client && (!page.exists || page.device !== "live")) throw evictedDeviceError();
-    if (page.device === "evicted") throw evictedDeviceError();
+    const page = await client.changes(cursor, pageSize).catch((error: unknown) => { throw mapSyncHttpError(error); });
+    if (!page.exists) throw vaultResetError();
+    if (page.device !== "live") throw evictedDeviceError();
     if (firstPage && typeof (await ownEvictedAt()) === "number") throw evictedDeviceError();
     if ((cursor > 0 || incarnation) && (!page.exists || (incarnation && page.incarnation && page.incarnation !== incarnation))) {
       throw vaultResetError();
     }
     incarnation = page.incarnation ?? incarnation;
-    vaultExists = page.exists;
     if (!Number.isSafeInteger(page.nextSeq) || page.nextSeq < 0 ||
         (page.exists && page.nextSeq < cursor) || (!page.exists && (page.nextSeq !== 0 || page.changes.length || page.hasMore)) ||
         (page.hasMore && !page.changes.length)) throw new Error("Invalid sync pagination response");
     observe(page.serverTime);
     presenceSupported ||= page.device !== undefined;
     observePresence(page.serverTime, page.devices);
-    if (firstPage && options.devicePresence !== false && (page.device === "unknown" || (!page.exists && page.device !== undefined))) {
-      // A legacy encrypted eviction can be visible even if the Worker has no slot yet.
-      if (page.changes.some(change => change.coll === "device")) {
-        const ownKey = await deriveEntityKey(keys.kId, "device", deviceId);
-        for (const change of page.changes) {
-          if (change.coll === "device" && change.ek === ownKey && deviceEvictedAt(await recordEnvelope(keys, "device", ownKey, change)) != null) {
-            throw evictedDeviceError();
-          }
-        }
-      }
-      if ("managedDevice" in client) throw evictedDeviceError();
-      const claimed = await client.claimDevice(slot.deviceSlot, incarnation).catch(failSyncWrite);
-      if (incarnation && claimed.incarnation && claimed.incarnation !== incarnation) throw vaultResetError();
-      if (claimed.device.evictedAt != null) throw evictedDeviceError();
-      incarnation = claimed.incarnation ?? incarnation;
-      vaultExists = true;
-      observePresence(claimed.serverTime, [claimed.device]);
-      observe(claimed.serverTime);
-    }
     firstPage = false;
     const work = pageWork();
     let previousSeq = cursor;
@@ -278,7 +246,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
       if (!isSyncCollection(change.coll) || !Number.isSafeInteger(change.seq) || change.seq <= previousSeq || change.seq > page.nextSeq) {
         throw new Error("Invalid sync change sequence");
       }
-      work.records.push(await reconcile(options, slot, work, change.coll, change.ek, change));
+      work.records.push(await reconcile(options, work, change.coll, change.ek, change));
       observe(page.serverTime, change.hlc);
       previousSeq = change.seq;
     }
@@ -308,7 +276,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
         const sha256 = subtitleHash(coll, outgoing);
         if (sha256 && !uploadedBlobs.has(sha256)) {
           if (oversizedBlobs.has(sha256)) { skippedOversized++; continue; }
-          const blob = await ensureRemoteBlob(options, slot, sha256, vaultExists).catch((error: unknown) => {
+          const blob = await ensureRemoteBlob(options, sha256).catch((error: unknown) => {
             if (error instanceof SyncHttpError && error.status === 413) return { oversized: true } as const;
             throw mapSyncHttpError(error);
           });
@@ -319,7 +287,6 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
           }
           if (blob.serverTime !== undefined) observe(blob.serverTime);
           uploadedBlobs.add(sha256);
-          vaultExists = true;
         }
         ready.push(item);
         items.push(write);
@@ -336,12 +303,9 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
         const chunkReady = ready.slice(chunkStart, chunkEnd);
         const chunkItems = items.slice(chunkStart, chunkEnd);
         chunkStart = chunkEnd;
-        const requireCinemaOwner = chunkReady.some(({ local }) => adapter.requiresCinemaOwner?.(local.coll, local.envelope.logicalKey));
-        const reply = await client.pushBatch(chunkItems, incarnation, requireCinemaOwner ? { ...slot, requireCinemaOwner } : slot)
-          .catch(failSyncWrite);
+        const reply = await client.pushBatch(chunkItems, incarnation).catch(failSyncWrite);
         if (incarnation !== null && reply.incarnation !== incarnation) throw vaultResetError();
         incarnation = reply.incarnation ?? incarnation;
-        vaultExists = true;
         observe(reply.serverTime);
         if (reply.results.length !== chunkReady.length) throw new Error("Invalid sync batch response length");
         for (let i = 0; i < chunkReady.length; i++) {
@@ -352,11 +316,11 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
           if (result.ok) {
             if (result.rev !== local.remoteRev + 1 || !Number.isSafeInteger(result.seq) || result.seq < 1) throw new Error("Invalid sync write receipt");
             await adapter.markPushed({ coll, logicalKey, remoteRev: result.rev, pushedHash: uploadedHash });
-            await reclaimSubtitleBlob(options, slot, local).catch(() => undefined);
+            await reclaimSubtitleBlob(options, local).catch(() => undefined);
             pushed++;
           } else if (result.conflict) {
             const work = pageWork();
-            const applied = await reconcile(options, slot, work, coll, ek, result.conflict);
+            const applied = await reconcile(options, work, coll, ek, result.conflict);
             observe(reply.serverTime, result.conflict.hlc);
             // Re-read in reconciliation, so an edit made while the request was in flight participates too.
             work.records.push(applied);
@@ -381,7 +345,7 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
   }
   await applyBatch(adapter, pageWork(), { cursor, hlc, incarnation });
   return { cursor, hlc, incarnation, pulled, pushed, skippedOversized, remainingConflicts,
-    presence: { ...slot, supported: presenceSupported, devices: presenceSupported ? [...presenceDevices.values()] : [], serverTime: presenceServerTime } };
+    presence: { deviceSlot: client.managedDevice, supported: presenceSupported, devices: presenceSupported ? [...presenceDevices.values()] : [], serverTime: presenceServerTime } };
 }
 
 export type SyncLeaseIdentity = Pick<SyncCycleOptions, "client" | "keys" | "deviceId"> & { purpose: string };

@@ -13,18 +13,16 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal,
-  CINEMA_KEY,
   CUE_ANSWER_PREFIX,
   CUE_QUERY_PREFIX,
   CUE_QUERY_TTL,
   cueAnswerKey,
   cueQueryKey,
-  type CinemaPolicy,
   type SyncEnvelope,
 } from "@media-track/workflow/sync";
-import { workerFixture } from "../sync/test-worker";
+import { managedFixture } from "../sync/test-worker";
+import { join } from "node:path";
 
-const SERVER_URL = "http://sync.test";
 const ACCOUNT_ID = DEFAULT_ACCOUNT_ID;
 const T0_ISO = "2026-12-13T08:00:00.000Z";
 const T0_MS = Date.parse(T0_ISO);
@@ -49,10 +47,6 @@ vi.mock("@media-track/workflow", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@media-track/workflow")>();
   return {
     ...actual,
-    createSqliteWorkflowRepository: () => {
-      if (!activeRepo) throw new Error("No active SQLite repo bound");
-      return activeRepo;
-    },
     createAgentModel: (...args: Parameters<typeof actual.createAgentModel>) => {
       if (hostMockModel) return hostMockModel as unknown as ReturnType<typeof actual.createAgentModel>;
       return actual.createAgentModel(...args);
@@ -90,62 +84,23 @@ vi.mock("../workflow-runtime", async (importOriginal) => {
   };
 });
 
-interface ClusterHarness {
-  repos: Record<DeviceTag, SqliteWorkflowRepository>;
-  dbs: Record<DeviceTag, Database.Database>;
-  online: Set<DeviceTag>;
-  workerRequests: Array<{ device: DeviceTag; url: string; method: string }>;
-  switchTo: (which: DeviceTag, options?: { desktop?: boolean | undefined }) => Promise<{
-    sync: typeof import("../sync/index");
-    checkCueResources: typeof import("./resource-check").checkCueResources;
-    directCueActions: typeof import("./direct-action").directCueActions;
-    createCueTurnGuard: typeof import("./turn-guard").createCueTurnGuard;
-    repo: SqliteWorkflowRepository;
-  }>;
-  setCinemaPolicyOnHost: (policy: Omit<CinemaPolicy, "v" | "times" | "completed"> & { rev?: number }) => Promise<void>;
-  close: () => void;
-}
-
-function createClusterHarness(): ClusterHarness {
-  const dbs: Record<DeviceTag, Database.Database> = {
-    host: new Database(":memory:"),
-    standby: new Database(":memory:"),
-    viewer: new Database(":memory:"),
-  };
-  const repos: Record<DeviceTag, SqliteWorkflowRepository> = {
-    host: new SqliteWorkflowRepository(dbs.host),
-    standby: new SqliteWorkflowRepository(dbs.standby),
-    viewer: new SqliteWorkflowRepository(dbs.viewer),
-  };
+async function createClusterHarness() {
+  const test = await managedFixture();
+  const devices = { host: test.device(), viewer: test.device(), standby: test.device() };
+  const repos = { host: devices.host.repo, viewer: devices.viewer.repo, standby: devices.standby.repo } as Record<DeviceTag, SqliteWorkflowRepository>;
   const online = new Set<DeviceTag>(["host", "standby", "viewer"]);
-  const worker = workerFixture(() => Date.now(), { requireDeviceHeader: true });
   const workerRequests: Array<{ device: DeviceTag; url: string; method: string }> = [];
   let currentDevice: DeviceTag = "host";
-
   vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
   vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
   vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
   vi.stubEnv("MEDIA_TRACK_PLATFORM_KIND", "");
-  vi.stubEnv("MEDIARY_SYNC_URL", SERVER_URL);
-
-  vi.stubGlobal(
-    "fetch",
-    vi.fn<typeof globalThis.fetch>(async (input, init) => {
-      const url = new URL(String(input));
-      if (url.origin !== SERVER_URL) {
-        throw new Error(`Unexpected outbound fetch to ${url.href} from ${currentDevice}`);
-      }
-      if (!online.has(currentDevice)) {
-        throw new TypeError(`${currentDevice} cannot reach sync worker`);
-      }
-      workerRequests.push({
-        device: currentDevice,
-        url: url.pathname + url.search,
-        method: init?.method ?? "GET",
-      });
-      return worker.transport(input, init);
-    }),
-  );
+  test.transport.mockImplementation((input, init) => {
+    const url = new URL(String(input));
+    if (!online.has(currentDevice)) throw new TypeError("test device offline");
+    workerRequests.push({ device: currentDevice, url: url.pathname + url.search, method: init?.method ?? "GET" });
+    return test.f.transport(input, init);
+  });
 
   let cachedModules: {
     sync: typeof import("../sync/index");
@@ -176,50 +131,22 @@ function createClusterHarness(): ClusterHarness {
     return { ...cachedModules, repo: repos[which] };
   }
 
-  async function setCinemaPolicyOnHost(input: Omit<CinemaPolicy, "v" | "times" | "completed">) {
-    const h = await switchTo("host");
-    let snap = await h.sync.getSyncStatusSnapshot(ACCOUNT_ID);
-    if (!snap.cinema) {
-      const synced = await h.sync.runMediarySyncNow(ACCOUNT_ID);
-      if (!synced.ok) throw new Error(synced.message);
-      snap = synced.status;
-    }
-    for (const standbyId of input.standbyIds) {
-      const changed = await h.sync.changeMediaryCinema({
-        accountId: ACCOUNT_ID,
-        revision: snap.cinema!.rev,
-        operation: "standby",
-        deviceId: standbyId,
-        enabled: true,
-      });
-      if (!changed.ok) throw new Error(changed.message);
-      snap = changed.status;
-    }
-    if (input.hostId !== snap.deviceId) {
-      const transferred = await h.sync.changeMediaryCinema({
-        accountId: ACCOUNT_ID,
-        revision: snap.cinema!.rev,
-        operation: "transfer",
-        deviceId: input.hostId,
-      });
-      if (!transferred.ok) throw new Error(transferred.message);
-    }
+  async function markStandby(slot: string) {
+    const changed = test.f.sql.prepare("UPDATE device_slots SET standby=1,session_hash=NULL,session_until=NULL,session_role=NULL WHERE slot=?").run(slot);
+    expect(changed.changes).toBe(1);
+    expect((await devices.standby.s.action({ op: "sync" })).role).toBe("standby");
   }
-
-  return {
-    repos,
-    dbs,
-    online,
-    workerRequests,
-    switchTo,
-    setCinemaPolicyOnHost,
-    close: () => {
-      worker.close();
-      dbs.host.close();
-      dbs.standby.close();
-      dbs.viewer.close();
-    },
-  };
+  async function handoff(from: DeviceTag, to: DeviceTag) {
+    const a = devices[from], b = devices[to];
+    if (!(await a.s.summary()).mayRequestOwnDeletion) await a.login();
+    if (!(await b.s.summary()).mayRequestOwnDeletion) await b.login();
+    await b.s.action({ op: "sync" });
+    await a.s.action({ op: "drain", target: await b.slot() });
+    expect((await b.promote("handoff")).role).toBe("host");
+    await a.s.action({ op: "sync" });
+  }
+  return { test, devices, repos, online, workerRequests, switchTo, markStandby, handoff,
+    close: test.close };
 }
 
 async function seedTrackedShowOnHost(
@@ -356,44 +283,29 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
   it("routes both viewer and unpromoted standby episode & latest-episode lookups to the online official host without leaking extra fields, running local search, or creating orders", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       await seedTrackedShowOnHost(cluster.repos.host);
 
       // Host enables sync and publishes initial state
       let hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({
-        accountId: ACCOUNT_ID,
-        deviceLabel: "正式主机",
-        driveModes: { cs_shared_115: "synced" },
-      });
-      if (!enabled.ok) throw new Error(enabled.message);
-      const hostId = enabled.status.deviceId;
+      await cluster.devices.host.start({ cs_shared_115: "synced" });
+      const hostId = await cluster.devices.host.slot();
       expect(await hostProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       // Standby and viewer join
       let standbyProc = await cluster.switchTo("standby");
-      const standbyPaired = await standbyProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "备用电脑",
-      });
-      if (!standbyPaired.ok) throw new Error(standbyPaired.message);
-      const standbyId = standbyPaired.status.deviceId;
+      await cluster.devices.standby.joinCinema();
+      const standbyId = await cluster.devices.standby.slot();
       expect(await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       let viewerProc = await cluster.switchTo("viewer");
-      const viewerPaired = await viewerProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "书房观影端",
-      });
-      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
+      await cluster.devices.viewer.joinCinema();
       expect(await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       // Designate standby in cinema:v1 while keeping hostId on host
-      await cluster.setCinemaPolicyOnHost({ hostId, standbyIds: [standbyId] });
+      await cluster.markStandby(standbyId);
       hostProc = await cluster.switchTo("host");
       expect(await hostProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
       standbyProc = await cluster.switchTo("standby");
@@ -510,14 +422,14 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
         }
       }
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 
   it("preserves local viewer playback and credential semantics instead of trusting the host's playable flag", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       // Seed two drives on host:
@@ -541,22 +453,11 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       });
 
       const hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({
-        accountId: ACCOUNT_ID,
-        deviceLabel: "主机",
-        driveModes: { cs_123_private: "local_override", cs_quark_shared: "synced" },
-      });
-      if (!enabled.ok) throw new Error(enabled.message);
+      await cluster.devices.host.start({ cs_123_private: "local_override", cs_quark_shared: "synced" });
       expect(await hostProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       let viewerProc = await cluster.switchTo("viewer");
-      expect(
-        await viewerProc.sync.pairMediarySync({
-          accountId: ACCOUNT_ID,
-          keyOrUri: enabled.reveal.pairingUri,
-          deviceLabel: "观影机",
-        }),
-      ).toMatchObject({ ok: true });
+      expect((await cluster.devices.viewer.joinCinema()).role).toBe("viewer");
       expect(await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       hostMockProvider = new FakeResourceProvider({ keywordResults: {} });
@@ -623,43 +524,32 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
         playable: false,
       });
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 
   it("strictly distinguishes offline, unknown_episode, empty, abort, and expired/stale or spoofed replies", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       await seedTrackedShowOnHost(cluster.repos.host, { obtainedUpTo: 3, latestAiredEpisode: 5, totalEpisodes: 12 });
       const hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({ accountId: ACCOUNT_ID, deviceLabel: "正式主机", driveModes: { cs_shared_115: "synced" } });
-      if (!enabled.ok) throw new Error(enabled.message);
-      const hostId = enabled.status.deviceId;
+      await cluster.devices.host.start({ cs_shared_115: "synced" });
+      const hostId = await cluster.devices.host.slot();
       await hostProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
       const standbyProc = await cluster.switchTo("standby");
-      const standbyPaired = await standbyProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "备用机",
-      });
-      if (!standbyPaired.ok) throw new Error(standbyPaired.message);
+      await cluster.devices.standby.joinCinema();
       await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
       let viewerProc = await cluster.switchTo("viewer");
-      const viewerPaired = await viewerProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "观影机",
-      });
-      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
-      const viewerId = viewerPaired.status.deviceId;
+      await cluster.devices.viewer.joinCinema();
+      const viewerId = await cluster.devices.viewer.slot();
       await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
-      await cluster.setCinemaPolicyOnHost({ hostId, standbyIds: [standbyPaired.status.deviceId] });
+      await cluster.markStandby(await cluster.devices.standby.slot());
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("standby")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
@@ -750,9 +640,9 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
         acknowledged: false,
         envelope: {
           logicalKey: cueAnswerKey(viewerId),
-          deviceId: standbyPaired.status.deviceId,
+          deviceId: await cluster.devices.standby.slot(),
           deleted: false,
-          hlc: advanceHlcLocal(null, Date.now() + 1_000, standbyPaired.status.deviceId),
+          hlc: advanceHlcLocal(null, Date.now() + 1_000, await cluster.devices.standby.slot()),
           payload: {
             value: JSON.stringify({
               requestId: askVal.requestId,
@@ -773,23 +663,21 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       });
       await sb.sync.runMediarySyncNow(ACCOUNT_ID);
 
-      // Prove the stale answer actually reached the viewer before expiry.
-      // Advancing the fake clock must not outrun its decryption.
+      // Only the host may publish an answer. A standby cannot overwrite an acknowledged reply.
       await cluster.switchTo("viewer");
       await vi.advanceTimersByTimeAsync(2_500);
-      await waitUntil(async () => {
-        const row = await cluster.repos.viewer.getSyncStateRecord({
-          accountId: ACCOUNT_ID, coll: "setting", logicalKey: cueAnswerKey(viewerId),
-        });
-        return !!row && JSON.parse(row.envelopeJson).deviceId === standbyPaired.status.deviceId;
+      const row = await cluster.repos.viewer.getSyncStateRecord({
+        accountId: ACCOUNT_ID, coll: "setting", logicalKey: cueAnswerKey(viewerId),
       });
+      expect(JSON.parse(row!.envelopeJson).deviceId).toBe(hostId);
+      expect(JSON.parse(row!.envelopeJson).deviceId).not.toBe(await cluster.devices.standby.slot());
       for (let elapsed = 2_500; elapsed < CUE_QUERY_TTL; elapsed += 5_000) {
         await vi.advanceTimersByTimeAsync(5_000);
         await viewerProc.sync.withMediarySyncAccountLock(ACCOUNT_ID, async () => undefined);
       }
       const timedOut = await timeoutPromise;
       expect(timedOut).toMatchObject({ status: "unavailable", episodeNumber: 5, obtained: false });
-      const pollRequests = cluster.workerRequests.length - requestsBeforeTimeout;
+      const pollRequests = cluster.workerRequests.slice(requestsBeforeTimeout).filter(r => r.url.startsWith("/v2/changes?")).length;
       expect(pollRequests).toBeLessThanOrEqual(45);
 
       // 4. Caller AbortSignal immediately aborts waiting and stops polling
@@ -837,44 +725,33 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
         count: 0,
       });
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 
   it("serializes concurrent viewer lookups without cross-talk, seamlessly follows cinema host transfer, and blocks quarantined devices from running local search", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       await seedTrackedShowOnHost(cluster.repos.host, { obtainedUpTo: 2, latestAiredEpisode: 5, totalEpisodes: 12 });
       let hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({ accountId: ACCOUNT_ID, deviceLabel: "甲主机", driveModes: { cs_shared_115: "synced" } });
-      if (!enabled.ok) throw new Error(enabled.message);
-      const hostId = enabled.status.deviceId;
+      await cluster.devices.host.start({ cs_shared_115: "synced" });
+      const hostId = await cluster.devices.host.slot();
       await hostProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
       let standbyProc = await cluster.switchTo("standby");
-      const standbyPaired = await standbyProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "乙备机",
-      });
-      if (!standbyPaired.ok) throw new Error(standbyPaired.message);
-      const standbyId = standbyPaired.status.deviceId;
+      await cluster.devices.standby.joinCinema();
+      const standbyId = await cluster.devices.standby.slot();
       await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
       let viewerProc = await cluster.switchTo("viewer");
-      const viewerPaired = await viewerProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "丙观影端",
-      });
-      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
-      const viewerId = viewerPaired.status.deviceId;
+      await cluster.devices.viewer.joinCinema();
+      const viewerId = await cluster.devices.viewer.slot();
       await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
-      await cluster.setCinemaPolicyOnHost({ hostId, standbyIds: [standbyId] });
+      await cluster.markStandby(standbyId);
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("standby")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
@@ -947,15 +824,7 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       // 2. Official cinema transfer: host transfers official host role to standby!
       // Before viewer syncs (still within fresh window), viewer queries S02E03 -> seamlessly redirects to new host (standby)!
       hostProc = await cluster.switchTo("host");
-      const hSnap = await hostProc.sync.getSyncStatusSnapshot(ACCOUNT_ID);
-      expect(
-        await hostProc.sync.changeMediaryCinema({
-          accountId: ACCOUNT_ID,
-          revision: hSnap.cinema!.rev,
-          operation: "transfer",
-          deviceId: standbyId,
-        }),
-      ).toMatchObject({ ok: true });
+      await cluster.handoff("host", "standby");
       await (await cluster.switchTo("standby")).sync.runMediarySyncNow(ACCOUNT_ID);
 
       viewerProc = await cluster.switchTo("viewer");
@@ -1000,20 +869,11 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       ).toBeNull();
 
       // 3. Transfer back to original vault-owner host, then evict viewer -> viewer enters quarantined state and must NOT run local search or model
-      const sbSnap = await standbyProc.sync.getSyncStatusSnapshot(ACCOUNT_ID);
-      expect(
-        await standbyProc.sync.changeMediaryCinema({
-          accountId: ACCOUNT_ID,
-          revision: sbSnap.cinema!.rev,
-          operation: "transfer",
-          deviceId: hostId,
-        }),
-      ).toMatchObject({ ok: true });
+      cluster.test.f.advance(3_600_000);
+      await cluster.handoff("standby", "host");
       hostProc = await cluster.switchTo("host");
-      await hostProc.sync.runMediarySyncNow(ACCOUNT_ID);
-      expect(
-        await hostProc.sync.evictMediarySyncDevice({ accountId: ACCOUNT_ID, deviceId: viewerId }),
-      ).toMatchObject({ ok: true });
+      await cluster.devices.host.login();
+      await cluster.devices.host.s.action({ op: "remove", slot: viewerId });
       viewerProc = await cluster.switchTo("viewer");
       await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
@@ -1031,14 +891,14 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       expect("checkedAt" in quarantinedLatest).toBe(false);
       expect(spySearch).not.toHaveBeenCalled();
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 
   it("binds drive-scoped viewer & standby lookups to the exact portable driveKey so a Quark workspace never receives 115 magnet evidence or triggers conditional fill, while preserving unscoped multi-drive lookup", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       // Host connects BOTH 115 (magnet-capable) and Quark (share-only)
@@ -1067,38 +927,23 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       });
 
       const hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({
-        accountId: ACCOUNT_ID,
-        deviceLabel: "正式主机",
-        driveModes: {
+      await cluster.devices.host.start({
           cs_host_quark_private_id: "synced",
           cs_host_115_private_id: "synced",
-        },
-      });
-      if (!enabled.ok) throw new Error(enabled.message);
-      const hostId = enabled.status.deviceId;
+        });
+      const hostId = await cluster.devices.host.slot();
       expect(await hostProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       const standbyProc = await cluster.switchTo("standby");
-      const standbyPaired = await standbyProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "备用机",
-      });
-      if (!standbyPaired.ok) throw new Error(standbyPaired.message);
-      const standbyId = standbyPaired.status.deviceId;
+      await cluster.devices.standby.joinCinema();
+      const standbyId = await cluster.devices.standby.slot();
       expect(await standbyProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
       const viewerProc = await cluster.switchTo("viewer");
-      const viewerPaired = await viewerProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "观影机",
-      });
-      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
+      await cluster.devices.viewer.joinCinema();
       expect(await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID)).toMatchObject({ ok: true });
 
-      await cluster.setCinemaPolicyOnHost({ hostId, standbyIds: [standbyId] });
+      await cluster.markStandby(standbyId);
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("standby")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
@@ -1404,14 +1249,14 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
         expect(hostProviderCalls).toEqual([["quark"]]);
       }
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 
   it("fails closed on legacy unbound host replies, missing or cross-account drives, and preserves true partial evidence without syncing sourceSetup", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0_MS);
-    const cluster = createClusterHarness();
+    const cluster = await createClusterHarness();
 
     try {
       await seedTrackedShowOnHost(cluster.repos.host, {
@@ -1439,23 +1284,13 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       });
 
       const hostProc = await cluster.switchTo("host");
-      const enabled = await hostProc.sync.enableMediarySync({
-        accountId: ACCOUNT_ID,
-        deviceLabel: "正式主机",
-        driveModes: { cs_host_quark: "synced", cs_host_115: "synced" },
-      });
-      if (!enabled.ok) throw new Error(enabled.message);
-      const hostId = enabled.status.deviceId;
+      await cluster.devices.host.start({ cs_host_quark: "synced", cs_host_115: "synced" });
+      const hostId = await cluster.devices.host.slot();
       await hostProc.sync.runMediarySyncNow(ACCOUNT_ID);
 
       let viewerProc = await cluster.switchTo("viewer");
-      const viewerPaired = await viewerProc.sync.pairMediarySync({
-        accountId: ACCOUNT_ID,
-        keyOrUri: enabled.reveal.pairingUri,
-        deviceLabel: "观影端",
-      });
-      if (!viewerPaired.ok) throw new Error(viewerPaired.message);
-      const viewerId = viewerPaired.status.deviceId;
+      await cluster.devices.viewer.joinCinema();
+      const viewerId = await cluster.devices.viewer.slot();
       await viewerProc.sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("host")).sync.runMediarySyncNow(ACCOUNT_ID);
       await (await cluster.switchTo("viewer")).sync.runMediarySyncNow(ACCOUNT_ID);
@@ -1608,8 +1443,10 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
 
       // 4. Host missing the requested drive in this account (even if another account has the same driveKey and host still has 115!)
       // Host MUST NOT search 115 or the other account; MUST reply drive-bound error -> unavailable
-      cluster.dbs.host.prepare("DELETE FROM connected_storages WHERE id = ?").run("cs_host_quark");
-      await cluster.repos.host.upsertConnectedStorage({
+      const hostPartition = new Database(join(cluster.devices.host.s.directory!, "cinema.sqlite"));
+      hostPartition.prepare("DELETE FROM connected_storages WHERE provider = ?").run("quark");
+      hostPartition.close();
+      await (await cluster.devices.host.s.currentRepository()).upsertConnectedStorage({
         id: "cs_other_account_quark",
         accountId: "acct_other",
         provider: "quark",
@@ -1650,7 +1487,7 @@ describe("Cinema viewer & unpromoted standby remote Cue resource lookup", { time
       expect(hostMissingResult).toMatchObject({ status: "unavailable", count: 0, episodeNumber: 11 });
       expect(hostProviderCalls).toEqual([]);
     } finally {
-      cluster.close();
+      await cluster.close();
     }
   });
 });
