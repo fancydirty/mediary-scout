@@ -22,8 +22,8 @@ export async function handleCinema(request: Request, env: BillingBindings, base:
   switch (request.method + " " + url.pathname) {
     case "GET /v2/status":
     case "GET /v2/changes": return readCinema(c, url);
-    case "POST /v2/records:batch":
-    case "POST /v2/requests": return writeCinema(c);
+    case "POST /v2/records:batch": return writeCinema(c, "batch");
+    case "POST /v2/requests": return writeCinema(c, "requests");
     case "POST /v2/cinema/start": return startCinema(c);
     case "POST /v2/cinema/ready": return readyCinema(c);
     case "POST /v2/devices/join": return joinCinema(c);
@@ -38,7 +38,7 @@ export async function handleCinema(request: Request, env: BillingBindings, base:
   const slot = /^\/v2\/devices\/([\w-]{43})$/.exec(url.pathname);
   if (slot && request.method === "DELETE") return removeDevice(c, slot[1]!);
   const record = /^\/v2\/records\/([a-z_]+)\/([\w-]{43})$/.exec(url.pathname);
-  if (record && ["PUT", "DELETE"].includes(request.method)) return writeCinema(c, { coll: record[1]!, ek: record[2]! });
+  if (record && ["PUT", "DELETE"].includes(request.method)) return writeCinema(c, "record", { coll: record[1]!, ek: record[2]! });
   const blob = /^\/v2\/blobs\/([\w-]{43})$/.exec(url.pathname);
   if (blob && ["GET", "HEAD", "PUT", "DELETE"].includes(request.method)) return cinemaBlob(c, blob[1]!);
   throw new HttpError(404, "not_found");

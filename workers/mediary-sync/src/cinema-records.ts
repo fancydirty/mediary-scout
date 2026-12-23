@@ -2,11 +2,12 @@ import { cueQueryKey, parseCueQuery } from "../../../packages/workflow/src/sync/
 import { cinemaPreferenceKey, cinemaProgressKey, cinemaRequestKey } from "../../../packages/workflow/src/sync/cinema-records.js";
 import { openSyncRecord, type OpenedSyncRecord } from "../../../packages/workflow/src/sync/codec.js";
 import { deviceShortId, isHlc, isSyncCollection } from "../../../packages/workflow/src/sync/identity.js";
-import { buildMobileAcquireOrder, type MobileAcquireOrderInput } from "../../../packages/workflow/src/sync/mobile-helpers.js";
+import { sha256Hex } from "../../../packages/workflow/src/sync/key.js";
+import { ACQUIRE_ORDER_LIMITS, buildMobileAcquireOrder, type MobileAcquireOrderInput } from "../../../packages/workflow/src/sync/mobile-helpers.js";
 import { OPAQUE_ID } from "./auth.js";
 import { openMaster } from "./cinema-keys.js";
 import { cinemaJson, consumeProof, type CinemaRequest } from "./cinema-proof.js";
-import { dataBatch, dataSession, type DataSession } from "./cinema-session.js";
+import { canOwnerDesktopMerge, dataBatch, dataSession, type DataSession } from "./cinema-session.js";
 import { badRequest, forbidden } from "./control.js";
 import { casOutcomes, recordCas } from "./d1-store.js";
 import { isObject, itemInput, jsonList, queryInt } from "./handler.js";
@@ -94,14 +95,14 @@ function requestIntent(record: OpenedSyncRecord, m: DataSession, rev: number) {
   const o = p.order;
   if (!only(o, ["op", "driveKey", "mediaType", "tmdbId", "title", "seasonNumber", "anchorSeasonNumber",
     "seasonNumbers", "existingTitleId", "replaceMessageId", "episodeTags", "note"]) ||
-    !plain(o.driveKey, 256) || !plain(o.title, 512) ||
+    !plain(o.driveKey, ACQUIRE_ORDER_LIMITS.driveKey) || !plain(o.title, ACQUIRE_ORDER_LIMITS.title) ||
     ![o.seasonNumber, o.anchorSeasonNumber].every(v => v == null || integer(v)) ||
-    ![o.existingTitleId, o.replaceMessageId].every(v => v == null || plain(v, 128)) ||
-    (o.note != null && (typeof o.note !== "string" || o.note.length > 500)) ||
-    (o.seasonNumbers != null && (!Array.isArray(o.seasonNumbers) || o.seasonNumbers.length > 200 ||
+    ![o.existingTitleId, o.replaceMessageId].every(v => v == null || plain(v, ACQUIRE_ORDER_LIMITS.existingTitleId)) ||
+    (o.note != null && (typeof o.note !== "string" || o.note.length > ACQUIRE_ORDER_LIMITS.note)) ||
+    (o.seasonNumbers != null && (!Array.isArray(o.seasonNumbers) || o.seasonNumbers.length > ACQUIRE_ORDER_LIMITS.seasonNumbers ||
       !o.seasonNumbers.every(n => integer(n)))) ||
-    (o.episodeTags != null && (!Array.isArray(o.episodeTags) || o.episodeTags.length > 200 ||
-      !o.episodeTags.every(tag => plain(tag, 32))))) return false;
+    (o.episodeTags != null && (!Array.isArray(o.episodeTags) || o.episodeTags.length > ACQUIRE_ORDER_LIMITS.episodeTags ||
+      !o.episodeTags.every(tag => plain(tag, ACQUIRE_ORDER_LIMITS.episodeTagLength))))) return false;
   // Reuse the portable builder's six-drive, supported operation, TMDB and
   // season checks. No viewer supplies a ticket, executor, receipt or deadline.
   buildMobileAcquireOrder(o as unknown as MobileAcquireOrderInput);
@@ -112,7 +113,7 @@ const MERGE_PUBLISH_COLLECTIONS = new Set<string>(["title", "season", "episode",
 const WORKSPACE_MEMORY_PATH = /^memories\/[a-z0-9][a-z0-9-]{1,47}\.md$/;
 const validWorkspaceKey = (key: string) => key === "SOUL.md" || key === "MEMORY.md" || WORKSPACE_MEMORY_PATH.test(key);
 const canOwnerDesktopPublishMerge = (m: DataSession, requests: boolean) =>
-  !requests && m.actual_role !== "host" && m.owner_verified === 1 && m.kind === "desktop";
+  !requests && m.actual_role !== "host" && canOwnerDesktopMerge(m);
 
 async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordInput[], requests: boolean) {
   if (m.actual_role === "host" && !requests) return [];
@@ -146,15 +147,21 @@ async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordIn
           if (!record.deleted) {
             if (!m.owner_slot) throw forbidden();
             const p = record.payload;
-            if (!isObject(p) || !only(p, ["value"]) || !parseCueQuery(p.value, m.owner_slot, c.clock()) ||
-                !only(JSON.parse(String(p.value)), ["hostId", "sentAt", "requestId", "mediaType", "tmdbId", "seasonNumber", "episodeNumber", "driveKey"])) {
+            if (!isObject(p) || !only(p, ["value"]) || !parseCueQuery(p.value, m.owner_slot, c.clock(), { strictKeys: true })) {
               throw forbidden();
             }
           }
         } else if (!preference(record, m.slot)) throw forbidden();
       } else if (mergeDesktop && MERGE_PUBLISH_COLLECTIONS.has(coll)) {
         if (record.deleted || item.expectedRev !== 0 || !isObject(record.payload)) throw forbidden();
-        if (coll === "workspace" && !validWorkspaceKey(record.logicalKey)) throw forbidden();
+        if (coll === "workspace") {
+          const wp = record.payload;
+          if (!validWorkspaceKey(record.logicalKey) || wp.path !== record.logicalKey ||
+              typeof wp.content !== "string" || typeof wp.contentHash !== "string" ||
+              wp.contentHash !== await sha256Hex(wp.content)) {
+            throw forbidden();
+          }
+        }
       } else {
         throw forbidden();
       }
@@ -163,10 +170,12 @@ async function authorizeWrites(c: CinemaRequest, m: DataSession, items: RecordIn
   return rewrap;
 }
 
-export async function writeCinema(c: CinemaRequest, path?: { coll: string; ek: string }) {
+export type CinemaWriteMode = "batch" | "requests" | "record";
+
+export async function writeCinema(c: CinemaRequest, mode: CinemaWriteMode, path?: { coll: string; ek: string }) {
   const m = await dataSession(c);
-  const requests = new URL(c.request.url).pathname === "/v2/requests";
-  const multi = !path && !requests;
+  const requests = mode === "requests";
+  const multi = mode === "batch";
   const body = await cinemaJson(c, multi ? MAX_BATCH_BODY_BYTES : MAX_RECORD_BYTES + 4096);
   if ("expectedIncarnation" in body && body.expectedIncarnation !== m.incarnation) throw new HttpError(409, "vault_reset");
   if (multi && (!Array.isArray(body.items) || !body.items.length || body.items.length > MAX_BATCH_SIZE)) throw badRequest();
@@ -176,7 +185,7 @@ export async function writeCinema(c: CinemaRequest, path?: { coll: string; ek: s
   await consumeProof(c);
   const rewrap = await authorizeWrites(c, m, items, requests);
   const now = c.clock();
-  const statements = recordCas(c.config.db, m.vault_id, items, now, "v.id=? AND v.incarnation=?", [m.vault_id, m.incarnation]);
+  const statements = recordCas(c.config.db, m.vault_id, items, now, { mode: "v2", incarnation: m.incarnation });
   let rows;
   try {
     rows = await dataBatch(c, m, [...statements, ...rewrap], true);

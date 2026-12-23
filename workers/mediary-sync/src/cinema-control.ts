@@ -58,7 +58,7 @@ export async function startCinema(c: CinemaRequest) {
       db.prepare(`UPDATE sync_accounts SET vault_id=?,master_box=?,kek_version=?,revision=revision+1
         WHERE id=? AND vault_id IS NULL AND deleted_at IS NULL AND expires_at>?`)
         .bind(state.vault_id, fresh.box, config.version, s.id, at), guard(db),
-      ...claim(c, state.vault_id, slot, s.surface, true, at),
+      ...claim(c, state.vault_id, slot, s.surface, true, at, s.surface === "desktop"),
       db.prepare("UPDATE vaults SET owner_slot=?,host_epoch=1 WHERE id=? AND host_epoch=0 AND owner_slot IS NULL")
         .bind(slot, state.vault_id), guard(db),
     ]);
@@ -106,11 +106,12 @@ export async function joinCinema(c: CinemaRequest) {
   if (seat && seat.kind !== s.surface) throw forbidden();
   const { master, rewrap } = await openMaster(config, state);
   const kind = s.surface;
+  const mergeAllowed = body.library === "merge";
   const join = (current: typeof seat) => {
     const at = c.clock(), slot = current?.slot ?? randomToken();
-    const writes = current ? [config.db.prepare(`UPDATE device_slots SET owner_verified=1 WHERE vault_id=? AND slot=?
-      AND evicted_at IS NULL AND proof_tag=? AND kind=?`).bind(state.vault_id, slot, c.client.tag, kind), guard(config.db)]
-      : claim(c, state.vault_id, slot, kind, true, at);
+    const writes = current ? [config.db.prepare(`UPDATE device_slots SET owner_verified=1,merge_allowed=? WHERE vault_id=? AND slot=?
+      AND evicted_at IS NULL AND proof_tag=? AND kind=?`).bind(Number(mergeAllowed), state.vault_id, slot, c.client.tag, kind), guard(config.db)]
+      : claim(c, state.vault_id, slot, kind, true, at, mergeAllowed);
     return issueDevice(c, state, slot, current?.actual_role ?? "viewer", master, [
       controlGuard(config, s, at), ...rewrap, ...writes,
     ]);
@@ -226,8 +227,9 @@ export async function wipeCinema(c: CinemaRequest, ctx?: Background) {
 }
 
 function deviceStatus(m: Member, now: number) {
-  return { accountState: !m.owner_slot ? "needs_host" : m.ready_at === null && m.actual_role !== "host" ? "preparing"
-    : m.expires_at <= now ? "expired" : "active", role: m.actual_role, hostEpoch: m.host_epoch, ownerSlot: m.owner_slot,
+  return { accountState: !m.owner_slot ? "needs_host" : m.expires_at <= now ? "expired"
+    : m.ready_at === null && m.actual_role !== "host" ? "preparing" : "active",
+    role: m.actual_role, hostEpoch: m.host_epoch, ownerSlot: m.owner_slot,
     ready: m.ready_at !== null, incarnation: m.incarnation, serverTime: now };
 }
 
@@ -257,10 +259,10 @@ export async function refreshDevice(c: CinemaRequest) {
   const m = Object.keys(body).length ? await recoverHost(c, body) : await installationMember(c);
   await consumeProof(c);
   const status = deviceStatus(m, c.clock());
-  if (status.accountState !== "active") return Response.json(status.role === "host" && status.accountState === "expired"
+  if (status.accountState !== "active") return Response.json(status.accountState === "expired"
     ? { ...status, passEnd: m.expires_at } : status);
   const { master, rewrap } = await openMaster(c.config, m);
-  return issueDevice(c, m, m.slot, m.actual_role, master, rewrap);
+  return issueDevice(c, m, m.slot, m.actual_role, master, rewrap, undefined, m.session_hash);
 }
 
 export async function listDevices(c: CinemaRequest) {
@@ -272,9 +274,16 @@ export async function listDevices(c: CinemaRequest) {
   const now = c.clock();
   try {
     const [, roster] = await batch(db, [
-      holder ? controlGuard(config, holder, now) : db.prepare(`INSERT INTO sync_guard SELECT count(*) FROM v2_members
-        WHERE account_id=? AND slot=? AND proof_tag=? AND incarnation=? AND host_epoch=?`)
-        .bind(state.account_id, m!.slot, c.client.tag, state.incarnation, state.host_epoch),
+      holder ? db.prepare(`INSERT INTO sync_guard SELECT count(*) FROM login_sessions s JOIN sync_accounts a ON a.id=s.account_id
+          JOIN vaults v ON v.id=a.vault_id
+        WHERE s.digest=? AND s.account_id=? AND s.client_tag=? AND s.surface=? AND s.revoked_at IS NULL AND s.expires_at>?
+          AND a.deleted_at IS NULL AND a.revision=? AND a.vault_id IS ? AND a.expires_at=?
+          AND v.incarnation=? AND v.host_epoch=?`)
+        .bind(holder.digest, holder.id, holder.client_tag, holder.surface, now, holder.revision,
+          holder.vault_id, holder.expires_at, state.incarnation, state.host_epoch)
+        : db.prepare(`INSERT INTO sync_guard SELECT count(*) FROM v2_members
+          WHERE account_id=? AND slot=? AND proof_tag=? AND incarnation=? AND host_epoch=?`)
+          .bind(state.account_id, m!.slot, c.client.tag, state.incarnation, state.host_epoch),
       db.prepare(`SELECT m.slot,m.kind,m.actual_role AS role,d.created_at AS createdAt,d.last_seen_at AS lastSeenAt,
           m.owner_verified AS verified
         FROM v2_members m JOIN device_slots d ON d.vault_id=m.vault_id AND d.slot=m.slot

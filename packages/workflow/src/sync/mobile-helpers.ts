@@ -65,8 +65,23 @@ export interface MobileAcquireOrder {
   note?: string;
 }
 
+export const ACQUIRE_ORDER_LIMITS = {
+  driveKey: 256,
+  title: 512,
+  seasonNumbers: 200,
+  episodeTags: 200,
+  episodeTagLength: 32,
+  existingTitleId: 128,
+  replaceMessageId: 128,
+  note: 500,
+} as const;
+
+const hasControlChars = (value: string) => /[\x00-\x1f\x7f]/.test(value);
+
 function checkedSeason(value: number | null | undefined): number {
-  if (value == null || !Number.isSafeInteger(value) || value < 0) throw new TypeError("Invalid acquisition season number");
+  if (value === undefined || value === null || !Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError("Invalid acquisition season number");
+  }
   return value;
 }
 
@@ -74,11 +89,16 @@ function checkedSeason(value: number | null | undefined): number {
 export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileAcquireOrder {
   const { op, driveKey, mediaType, tmdbId } = input;
   const colon = driveKey.indexOf(":");
-  if (colon < 0 || colon === driveKey.length - 1 || !isSyncDriveProvider(driveKey.slice(0, colon))) throw new TypeError("Invalid acquisition drive key");
+  if (colon < 0 || colon === driveKey.length - 1 || driveKey.length > ACQUIRE_ORDER_LIMITS.driveKey ||
+      hasControlChars(driveKey) || !isSyncDriveProvider(driveKey.slice(0, colon))) {
+    throw new TypeError("Invalid acquisition drive key");
+  }
   if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) throw new TypeError("Invalid acquisition TMDB ID");
   if (mediaType !== "movie" && mediaType !== "tv" && mediaType !== "anime") throw new TypeError("Invalid acquisition media type");
   const title = input.title.trim();
-  if (!title) throw new TypeError("Missing acquisition title");
+  if (!title || title.length > ACQUIRE_ORDER_LIMITS.title || hasControlChars(title)) {
+    throw new TypeError("Missing acquisition title");
+  }
   const namespace = toMediaNamespace(mediaType);
   if (op !== "replace" && (op === "track_movie") !== (namespace === "movie")) throw new TypeError("Acquisition operation does not match media type");
   const titleKey = titleLogicalKey(namespace, tmdbId);
@@ -101,17 +121,29 @@ export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileA
       break;
     }
     case "track_remaining": {
-      const seasonNumbers = input.seasonNumbers == null ? undefined : Array.from(input.seasonNumbers, checkedSeason);
+      if (input.seasonNumbers !== undefined && input.seasonNumbers !== null &&
+          input.seasonNumbers.length > ACQUIRE_ORDER_LIMITS.seasonNumbers) {
+        throw new TypeError("Too many acquisition seasons");
+      }
+      const seasonNumbers = input.seasonNumbers === undefined || input.seasonNumbers === null
+        ? undefined : Array.from(input.seasonNumbers, checkedSeason);
       target = { ...base, candidateId: tvCandidate(1), ...(seasonNumbers ? { seasonNumbers: [...new Set(seasonNumbers)] } : {}) };
       break;
     }
     case "replace": {
       const { seasonNumber: season } = input;
-      if (season != null) checkedSeason(season);
+      if (season !== undefined && season !== null) checkedSeason(season);
       const replaceMessageId = input.replaceMessageId?.trim();
+      if (replaceMessageId && (replaceMessageId.length > ACQUIRE_ORDER_LIMITS.replaceMessageId || hasControlChars(replaceMessageId))) {
+        throw new TypeError("Invalid replace message ID");
+      }
+      const existingTitleId = input.existingTitleId?.trim();
+      if (existingTitleId && (existingTitleId.length > ACQUIRE_ORDER_LIMITS.existingTitleId || hasControlChars(existingTitleId))) {
+        throw new TypeError("Invalid existing title ID");
+      }
       const episodeTags = normalizeEpisodeTags(input.episodeTags);
-      target = { ...base, candidateId: input.existingTitleId?.trim() || (namespace === "movie" ? movieCandidate : tvCandidate(season ?? 1)),
-        ...(season != null ? { seasonNumber: season } : {}), ...(replaceMessageId ? { replaceMessageId } : {}),
+      target = { ...base, candidateId: existingTitleId || (namespace === "movie" ? movieCandidate : tvCandidate(season ?? 1)),
+        ...(season !== undefined && season !== null ? { seasonNumber: season } : {}), ...(replaceMessageId ? { replaceMessageId } : {}),
         ...(episodeTags.length ? { episodeTags } : {}) };
       break;
     }

@@ -56,6 +56,17 @@ function readTicks(ticks: string): bigint {
   return assertTickBounds(BigInt(ticks));
 }
 
+function normalizeLastPlayedAt(raw: string | undefined, nowMs: number): string {
+  if (typeof raw === "string" && raw.length > 0) {
+    const trimmed = raw.trim();
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return trimmed.length <= 35 ? trimmed : new Date(parsed).toISOString();
+    }
+  }
+  return new Date(nowMs).toISOString();
+}
+
 /** Plan an edit against the last merged payload; null means no revision. */
 export function planProgress(input: PlaybackProgressInput & { nowMs: number }, hlc: Hlc, prev: ProgressPayload | null): PlaybackProgressPayload | null {
   const identity = progressIdentity(input);
@@ -74,7 +85,7 @@ export function planProgress(input: PlaybackProgressInput & { nowMs: number }, h
       throw new Error("Playback reset must carry its authoring clock");
     }
     return { ...identity, positionTicks: assertTickBounds(pos).toString(), durationTicks: assertTickBounds(duration).toString(),
-      played, playCount: count, lastPlayedAt: input.lastPlayedAt ?? new Date(input.nowMs).toISOString(), resetAt };
+      played, playCount: count, lastPlayedAt: normalizeLastPlayedAt(input.lastPlayedAt, input.nowMs), resetAt };
   };
 
   if (input.intent === "restart") {

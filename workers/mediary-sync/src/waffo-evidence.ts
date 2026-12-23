@@ -35,6 +35,8 @@ function money(value: unknown) {
   return amount;
 }
 
+const present = (value: unknown) => value !== undefined && value !== null;
+
 export function paymentEvidence(order: Quote, rows: unknown[]): Evidence {
   let success: Evidence | undefined;
   let pending = false;
@@ -43,9 +45,10 @@ export function paymentEvidence(order: Quote, rows: unknown[]): Evidence {
     if (row.status === "failed" || row.status === "canceled") continue;
     if (row.status === "pending") { pending = true; continue; }
     if (row.status !== "succeeded" || money(row.amount) !== order.price_cents ||
-        (row.isFullyRefunded != null && typeof row.isFullyRefunded !== "boolean")) return review;
-    const refund = row.refundedAmount == null ? undefined : money(row.refundedAmount);
-    if (refund === null || (refund === undefined && row.isFullyRefunded == null) ||
+        (present(row.isFullyRefunded) && typeof row.isFullyRefunded !== "boolean")) return review;
+    const refund = present(row.refundedAmount) ? money(row.refundedAmount) : undefined;
+    if (refund === null ||
+        (refund === undefined && row.isFullyRefunded !== true) ||
         (refund !== undefined && refund !== 0 && refund !== order.price_cents) ||
         (refund === 0 && row.isFullyRefunded === true)) return review;
     const state = row.isFullyRefunded === true || refund === order.price_cents ? "refunded" : "paid";
@@ -62,25 +65,26 @@ export async function deliveryEvidence(config: WaffoConfig, order: Quote, kind: 
   if (kind === "order.completed") {
     if (!identifier(paymentId) || data.paymentStatus !== "succeeded" || !isObject(data.listPrice) ||
         cents(data.listPrice.total) !== order.price_cents ||
-        (data.chargedAmount != null && cents(data.chargedAmount) !== order.price_cents)) return review;
+        (present(data.chargedAmount) && cents(data.chargedAmount) !== order.price_cents)) return review;
     return { state: "paid", paymentId, orderId };
   }
   if (kind !== "refund.succeeded" || (data.refundStatus !== undefined && data.refundStatus !== "succeeded") ||
-      (paymentId != null && !identifier(paymentId)) ||
-      (data.originalPayment != null && (!isObject(data.originalPayment) || cents(data.originalPayment.total) !== order.price_cents)) ||
-      (data.originalChargedAmount != null && cents(data.originalChargedAmount) !== order.price_cents)) return review;
+      (present(paymentId) && !identifier(paymentId)) ||
+      (present(data.originalPayment) && (!isObject(data.originalPayment) || cents(data.originalPayment.total) !== order.price_cents)) ||
+      (present(data.originalChargedAmount) && cents(data.originalChargedAmount) !== order.price_cents)) return review;
 
   // A single refund may only be one of several partial refunds. When it
   // doesn't prove the whole amount or omits paymentId, require the cumulative
   // payment record for this exact order. A refund event can never grant time.
-  const refund = data.refundedAmount == null ? undefined : cents(data.refundedAmount);
+  const refund = present(data.refundedAmount) ? cents(data.refundedAmount) : undefined;
   if (refund === null || (refund !== undefined && refund > order.price_cents)) return review;
-  const originalKnown = data.originalChargedAmount != null || data.originalPayment != null;
+  const originalKnown = present(data.originalChargedAmount) || present(data.originalPayment);
   if (identifier(paymentId) && ((refund === order.price_cents && originalKnown) ||
       (data.isFullyRefunded === true && (refund === undefined || refund === order.price_cents)))) {
     return { state: "refunded", paymentId, orderId };
   }
   const found = paymentEvidence(order, await queryPayments(config, order.ref));
-  return found.state === "refunded" && found.orderId === orderId && (paymentId == null || found.paymentId === paymentId)
+  if (found.state === "empty" || found.state === "pending") return found;
+  return found.state === "refunded" && found.orderId === orderId && (!present(paymentId) || found.paymentId === paymentId)
     ? found : review;
 }

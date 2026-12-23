@@ -604,9 +604,11 @@ it("permits owner-verified desktop viewers to insert merged new library records 
     await record(guest, "episode", "tv:99:s1:115:local", { episodes: {} }),
     await record(guest, "copy", "tv:99:s1:115:local:S01E01", { fileIds: ["1"] }),
     await record(guest, "subtitle", `tv:99:s1:S01E01:${newSubtitleSha}`, { sha256: newSubtitleSha }),
-    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md", content: "soul", contentHash: "h" }),
-    await record(guest, "workspace", "MEMORY.md", { path: "MEMORY.md", content: "mem", contentHash: "h" }),
-    await record(guest, "workspace", "memories/taste-conflict-12345678.md", { path: "memories/taste-conflict-12345678.md", content: "c", contentHash: "h" }),
+    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md", content: "soul", contentHash: await f.sync.sha256Hex("soul") }),
+    await record(guest, "workspace", "MEMORY.md", { path: "MEMORY.md", content: "mem", contentHash: await f.sync.sha256Hex("mem") }),
+    await record(guest, "workspace", "memories/taste-conflict-12345678.md", {
+      path: "memories/taste-conflict-12345678.md", content: "c", contentHash: await f.sync.sha256Hex("c"),
+    }),
     await record(guest, "drive", "115:local", { provider: "115", providerUid: "local", credentialEpoch: 0 }),
   ];
   expect((await desktopData.pushBatch(inserts)).results.every(r => r.ok)).toBe(true);
@@ -629,9 +631,32 @@ it("permits owner-verified desktop viewers to insert merged new library records 
   for (const bad of deniedRecords) {
     await expect(desktopData.pushBatch([bad])).rejects.toMatchObject({ status: 403 });
   }
-  await expect(desktopData.putBlob(existingBlob.id, existingBlob.wire)).rejects.toMatchObject({ status: 403 });
+  // Idempotent PUT on an already-indexed healthy blob succeeds as a no-op for merge desktops.
+  expect((await desktopData.putBlob(existingBlob.id, existingBlob.wire)).sizeBytes).toBe(existingBlob.wire.length);
+  expect((await desktopData.putBlob(newBlobId, newBlobWire)).sizeBytes).toBe(newBlobWire.length);
+  // Missing/damaged R2 objects cannot be repaired by non-host merge desktops.
+  const newKey = f.sql.prepare("SELECT storage_key FROM blobs WHERE blob_id=?").pluck().get(newBlobId) as string;
+  f.bucket.objects.delete(newKey);
   await expect(desktopData.putBlob(newBlobId, newBlobWire)).rejects.toMatchObject({ status: 403 });
   await expect(desktopData.deleteBlob(newBlobId)).rejects.toMatchObject({ status: 403 });
+  // Workspace payloads must match logicalKey and SHA-256 contentHash.
+  await expect(desktopData.pushBatch([
+    await record(guest, "workspace", "SOUL.md", { path: "MEMORY.md", content: "x", contentHash: await f.sync.sha256Hex("x") }),
+  ])).rejects.toMatchObject({ status: 403 });
+  await expect(desktopData.pushBatch([
+    await record(guest, "workspace", "SOUL.md", { path: "SOUL.md", content: "x", contentHash: "bad-hash" }),
+  ])).rejects.toMatchObject({ status: 403 });
+
+  // 1b. cloud-only owner desktop cannot insert merge records or blobs until explicitly joining with library: "merge"
+  const cloudOnlyDesktop = await f.app("desktop");
+  const cloudOnlyGuest = await cloudOnlyDesktop.client.join(await cloudOnlyDesktop.login(), { sharingVersion: 1, library: "cloud-only" });
+  const cloudOnlyData = cloudOnlyDesktop.client.data(cloudOnlyGuest);
+  await expect(cloudOnlyData.pushBatch([await record(cloudOnlyGuest, "title", "tv:300", { title: "Denied" })]))
+    .rejects.toMatchObject({ status: 403 });
+  await expect(cloudOnlyData.putBlob(newBlobId, newBlobWire)).rejects.toMatchObject({ status: 403 });
+  // Explicitly opting into merge enables it.
+  const upgraded = await cloudOnlyDesktop.client.join(await cloudOnlyDesktop.login(), { sharingVersion: 1, library: "merge" });
+  expect((await cloudOnlyDesktop.client.data(upgraded).pushBatch([await record(upgraded, "title", "tv:300", { title: "Allowed" })])).results[0]?.ok).toBe(true);
 
   // 2. QR desktop viewer (owner_verified = 0) stays strictly denied
   const qrDesktop = await f.app("desktop");
@@ -652,4 +677,41 @@ it("permits owner-verified desktop viewers to insert merged new library records 
   await expect(mobileData.pushBatch([await record(mobileGuest, "title", "tv:201", { title: "Mobile blocked" })])).rejects.toMatchObject({ status: 403 });
   await expect(mobileData.putBlob(qrBlobId, qrBlobWire)).rejects.toMatchObject({ status: 403 });
   await expect(mobileData.deleteBlob(newBlobId)).rejects.toMatchObject({ status: 403 });
+});
+
+it("serves GET/HEAD blobs without taking vault_locks and isolates slow DELETEs by storage_key generation", async () => {
+  const h = await f.cinema();
+  const host = h.client.data(h.session);
+  const id = f.sync.installationNonce();
+  const first = new Uint8Array([1, 2, 3, 4]);
+  const second = new Uint8Array([5, 6, 7, 8, 9]);
+  await host.putBlob(id, first);
+  const firstKey = f.sql.prepare("SELECT storage_key FROM blobs WHERE blob_id=?").pluck().get(id) as string;
+  expect(firstKey).toMatch(new RegExp(`^${h.session.vaultId}/${id}/`));
+
+  // GET and HEAD succeed even while an exclusive blob lock is held by another isolate.
+  f.sql.prepare("INSERT INTO vault_locks VALUES(?, 'other-owner', 'blob', ?)").run(h.session.vaultId, f.clock.now);
+  expect(await host.headBlob(id)).toBe(true);
+  expect(Array.from(await host.getBlob(id))).toEqual([1, 2, 3, 4]);
+  f.sql.prepare("DELETE FROM vault_locks WHERE vault_id=?").run(h.session.vaultId);
+
+  // Slow DELETE after lock expiry must only remove its detached storage_key, never a replacement upload.
+  const origDelete = f.bucket.delete.bind(f.bucket);
+  let replaced = false;
+  const spy = vi.spyOn(f.bucket, "delete").mockImplementation(async keys => {
+    if (!replaced && keys === firstKey) {
+      replaced = true;
+      // Lock expired and a new upload committed a brand new generation under the same blob_id.
+      f.sql.prepare("UPDATE vault_locks SET acquired_at=? WHERE vault_id=?").run(f.clock.now - 20 * 60_000, h.session.vaultId);
+      await host.putBlob(id, second);
+    }
+    await origDelete(keys);
+  });
+  await host.deleteBlob(id).catch(() => undefined);
+  spy.mockRestore();
+  expect(f.bucket.objects.has(firstKey)).toBe(false);
+  const secondKey = f.sql.prepare("SELECT storage_key FROM blobs WHERE blob_id=?").pluck().get(id) as string;
+  expect(secondKey).not.toBe(firstKey);
+  expect(f.bucket.objects.has(secondKey)).toBe(true);
+  expect(Array.from(await host.getBlob(id))).toEqual([5, 6, 7, 8, 9]);
 });

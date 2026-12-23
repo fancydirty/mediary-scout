@@ -30,6 +30,7 @@ export async function cinemaRequest(session: { keys: CinemaKeys; slot: string; h
   }
   const built = buildMobileAcquireOrder(order);
   const { target } = built;
+  const existingTitleId = order.existingTitleId?.trim();
   const normalizedOrder: MobileAcquireOrderInput = {
     op: built.op,
     driveKey: built.driveKey,
@@ -37,9 +38,10 @@ export async function cinemaRequest(session: { keys: CinemaKeys; slot: string; h
     tmdbId: target.tmdbId,
     title: target.title,
     ...(target.seasonNumber !== undefined ? { seasonNumber: target.seasonNumber } : {}),
-    ...(built.op === "track_series" && order.anchorSeasonNumber != null ? { anchorSeasonNumber: order.anchorSeasonNumber } : {}),
+    ...(built.op === "track_series" && order.anchorSeasonNumber !== undefined && order.anchorSeasonNumber !== null
+      ? { anchorSeasonNumber: order.anchorSeasonNumber } : {}),
     ...(target.seasonNumbers !== undefined ? { seasonNumbers: target.seasonNumbers } : {}),
-    ...(built.op === "replace" && order.existingTitleId?.trim() ? { existingTitleId: order.existingTitleId.trim() } : {}),
+    ...(built.op === "replace" && existingTitleId ? { existingTitleId } : {}),
     ...(target.replaceMessageId !== undefined ? { replaceMessageId: target.replaceMessageId } : {}),
     ...(target.episodeTags !== undefined ? { episodeTags: target.episodeTags } : {}),
     ...(built.note !== undefined ? { note: built.note } : {}),

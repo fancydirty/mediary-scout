@@ -25,12 +25,23 @@ export async function commitDelivery(db: D1Database, env: string, id: string, wr
 
 export const POLL_SECONDS = [3, 5, 10, 20, 30] as const;
 export const GRACE_MS = DAY;
+export const PAID_RECHECK_MS = 6 * 60 * MINUTE;
 const STOP = Number.MAX_SAFE_INTEGER;
 const canExpire = "state IN ('creating','unknown','pending','expired')";
 
 // The URL is never usable past checkout_until. An unsuccessful API call is
 // not evidence of non-payment, so this runs only after a complete scan.
 async function noPayment(db: D1Database, order: PassOrder, pending: boolean, now: number) {
+  if (order.state === "paid") {
+    await batch(db, [db.prepare(`UPDATE pass_orders SET query_after=CASE
+        WHEN EXISTS(SELECT 1 FROM pass_grants g WHERE g.ref=pass_orders.ref AND g.revoked_at IS NULL AND g.ends_at>?)
+          THEN ?
+        ELSE ?
+      END
+      WHERE ref=? AND env=? AND store_id=? AND state='paid' AND query_after=?`)
+      .bind(now, now + PAID_RECHECK_MS, STOP, order.ref, order.env, order.store_id, order.query_after)]);
+    return;
+  }
   const until = order.checkout_until ?? order.accepted_at + CHECKOUT_MS;
   const age = now - until;
   const elapsed = now - order.accepted_at;
@@ -55,6 +66,7 @@ export async function applyEvidence(db: D1Database, order: PassOrder, evidence: 
   const verified = "paymentId" in evidence;
   if (verified) {
     const { state, orderId, paymentId } = evidence;
+    const nextQueryAfter = state === "paid" ? now + PAID_RECHECK_MS : STOP;
     // Isolates can reach D1 out of timestamp order. Don't backdate a debit
     // past a later segment's credit and take part of that segment with it.
     writes.push(db.prepare(`UPDATE pass_orders SET state=?,provider_order=?,payment_id=?,checkout_box=NULL,query_after=?,
@@ -64,7 +76,18 @@ export async function applyEvidence(db: D1Database, order: PassOrder, evidence: 
         AND (provider_order IS NULL OR provider_order=?) AND (payment_id IS NULL OR payment_id=?)
         AND NOT EXISTS(SELECT 1 FROM pass_orders other WHERE other.env=? AND other.ref<>?
           AND (other.provider_order=? OR other.payment_id=?))`)
-      .bind(state, orderId, paymentId, STOP, now, ...key, state, orderId, paymentId, order.env, order.ref, orderId, paymentId));
+      .bind(state, orderId, paymentId, nextQueryAfter, now, ...key, state, orderId, paymentId, order.env, order.ref, orderId, paymentId));
+    if (state === "paid") {
+      // Periodic refund checks for active paid orders reschedule themselves and
+      // stop automatically once the underlying grant expires or is revoked.
+      writes.push(db.prepare(`UPDATE pass_orders SET query_after=CASE
+          WHEN EXISTS(SELECT 1 FROM pass_grants g WHERE g.ref=pass_orders.ref AND g.revoked_at IS NULL AND g.ends_at>?)
+            THEN ?
+          ELSE ?
+        END
+        WHERE ${match} AND state='paid' AND provider_order=? AND payment_id=?`)
+        .bind(now, now + PAID_RECHECK_MS, STOP, ...key, orderId, paymentId));
+    }
   }
   if (evidence.state !== "ignored") {
     // If valid evidence couldn't settle an open order there is an identity

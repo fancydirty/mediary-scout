@@ -4,6 +4,7 @@ import { billingConfig } from "./billing-env.js";
 import { normalizeEmail } from "./email.js";
 import type { Env } from "./index.js";
 import worker from "./index.js";
+import { DAY, MINUTE } from "./store.js";
 
 let f: BillingFixture;
 beforeEach(() => { f = billingFixture(); });
@@ -172,7 +173,7 @@ it("does not deliver a queued backup after revocation and emits no request or pr
     f.sql.exec("DELETE FROM otp_challenges");
     throw { code: "E_RATE_LIMIT_EXCEEDED", message: message.to + message.text };
   } };
-  expect((await app.sendRequest()).status).toBe(202);
+  expect((await app.sendRequest()).status).toBe(409);
   expect(backup).not.toHaveBeenCalled();
   f.advance();
   f.env.EMAIL = { async send(message) { throw new Error(message.to + message.text + origin); } };
@@ -185,4 +186,45 @@ it("accepts a complete production configuration without accessing any external s
   const prod: Env = { ...f.env, MEDIARY_SYNC_ENV: "prod", SYNC_ORIGIN: "https://sync.mediaryscout.app" };
   delete prod.TEST_EMAIL_ALLOWLIST;
   expect(billingConfig(prod).recipients).toBeNull();
+});
+
+it("keeps an in-flight timed-out primary send alive with waitUntil without issuing a second send", async () => {
+  vi.useFakeTimers();
+  try {
+    const { deliverOtp } = await import("./email.js");
+    const waited: Promise<unknown>[] = [];
+    const send = vi.fn<(message: import("./email.js").EmailMessage) => Promise<void>>(() => new Promise<void>(() => undefined));
+    const cfg = { ...billingConfig(f.env), email: { send } };
+    const pending = deliverOtp(cfg, address, "login", "123456", async () => true, {
+      ctx: { waitUntil: p => waited.push(p) }, ttlMinutes: 3,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await pending).toBe("timeout");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0].text).toContain("3 分钟内有效");
+    expect(waited).toHaveLength(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("caps session-bound OTP expiresAt to session.expires_at and binds review scope into challengeContext", async () => {
+  const app = await device(f, "desktop");
+  const session = await app.login();
+  f.advance(27 * MINUTE);
+  const refreshed = await app.refresh(session);
+  const res = await app.sendRequest("delete_account", refreshed);
+  expect(res.status).toBe(202);
+  const body = await res.json() as { expiresAt: number };
+  expect(body.expiresAt).toBe(session.sessionExpiresAt);
+  expect(body.expiresAt).toBeLessThan(f.clock.now + 10 * MINUTE);
+  expect(f.deliveries.at(-1)!.text).toContain("3 分钟内有效");
+});
+
+it("still executes scheduled storage erasure when OTP_HMAC_KEY is invalid while reporting config error cause", async () => {
+  const { managed } = await import("./billing-fixture.js");
+  managed(f, "expired-vault", f.clock.now - 181 * DAY);
+  const brokenEnv: Env = { ...f.env, OTP_HMAC_KEY: "short" };
+  const jobs: Promise<unknown>[] = [];
+  worker.scheduled({ scheduledTime: f.clock.now }, brokenEnv, { waitUntil: p => jobs.push(p) });
+  await expect(Promise.all(jobs)).rejects.toThrow("maintenance incomplete");
+  expect(f.sql.prepare("SELECT count(*) FROM vaults WHERE id='expired-vault'").pluck().get()).toBe(0);
 });

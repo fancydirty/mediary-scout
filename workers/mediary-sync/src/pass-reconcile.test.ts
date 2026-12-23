@@ -84,7 +84,12 @@ it("uses the original checkout window, backs off, retires unpayable sessions and
   f.clock.now = checkoutUntil + DAY + 1;
   await f.scheduled();
   expect(row("old").state).toBe("expired");
-  expect(f.query.mock.calls.some(([v]) => v.orderMerchantExternalId === "old")).toBe(false);
+  // Final grace check runs once even slightly past checkoutUntil + DAY, then stops.
+  expect(f.query.mock.calls.filter(([v]) => v.orderMerchantExternalId === "old")).toHaveLength(1);
+  expect(row("old").query_after).toBe(Number.MAX_SAFE_INTEGER);
+  f.advance(60 * MINUTE);
+  await f.scheduled();
+  expect(f.query.mock.calls.filter(([v]) => v.orderMerchantExternalId === "old")).toHaveLength(1);
 });
 
 it("reclaims a failed lookup, keeps pending evidence unresolved and runs S1 cleanup despite provider faults", async () => {
@@ -144,4 +149,27 @@ it.each([
   f.payments.set(ref, [payment(ref, "10.00", overrides)]);
   expect(await (await b.check(ref)).json()).toMatchObject({ state: "review", passEnd: 0 });
   expect(f.sql.prepare("SELECT count(*) FROM pass_grants").pluck().get()).toBe(0);
+});
+
+it("discovers a full refund via Cron GraphQL recheck even when the refund webhook is lost", async () => {
+  const b = await buyer(f);
+  const { ref } = await b.buy();
+  f.payments.set(ref, [payment(ref, "10.00", { isFullyRefunded: false, refundedAmount: { amount: "0", display: "0.00", currency: "CNY" } })]);
+  expect((await b.check(ref)).status).toBe(200);
+  expect(await (await b.read(ref)).json()).toMatchObject({ state: "paid", passEnd: now + 30 * DAY });
+  // Simulate a lost refund webhook and advance past the 6-hour paid recheck interval.
+  f.payments.set(ref, [payment(ref, "10.00", { isFullyRefunded: true, refundedAmount: { amount: "1000", display: "10.00", currency: "CNY" } })]);
+  f.advance(6 * 60 * MINUTE);
+  await f.scheduled();
+  expect(row(ref).state).toBe("refunded");
+  expect(f.sql.prepare("SELECT expires_at FROM sync_accounts").pluck().get()).toBe(f.clock.now);
+});
+
+it("treats missing refundedAmount with isFullyRefunded=false as review, not paid", async () => {
+  const { paymentEvidence } = await import("./waffo-evidence.js");
+  const quote = { ref: "r1", env: "test" as const, store_id: store, product_id: month, price_cents: 1000, currency: "CNY" as const, days: 30 as const };
+  expect(paymentEvidence(quote, [payment("r1", "10.00", { isFullyRefunded: false, refundedAmount: null })])).toEqual({ state: "review" });
+  expect(paymentEvidence(quote, [payment("r1", "10.00", { isFullyRefunded: false, refundedAmount: undefined })])).toEqual({ state: "review" });
+  expect(paymentEvidence(quote, [payment("r1", "10.00", { isFullyRefunded: false, refundedAmount: { amount: "0", display: "0.00", currency: "CNY" } })]))
+    .toMatchObject({ state: "paid" });
 });

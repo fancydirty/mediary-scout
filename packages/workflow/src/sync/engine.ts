@@ -45,7 +45,7 @@ export function mapSyncHttpError(error: unknown): unknown {
 function failSyncWrite(error: unknown): never {
   const mapped = mapSyncHttpError(error);
   if (mapped instanceof SyncHttpError && mapped.status === 409 &&
-      (mapped.code === null || mapped.code === "conflict" || mapped.code === "vault_reset")) throw vaultResetError();
+      (mapped.code === null || mapped.code === "conflict")) throw vaultResetError();
   throw mapped;
 }
 
@@ -229,13 +229,13 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
     if (!page.exists) throw vaultResetError();
     if (page.device !== "live") throw evictedDeviceError();
     if (firstPage && typeof (await ownEvictedAt()) === "number") throw evictedDeviceError();
-    if ((cursor > 0 || incarnation) && (!page.exists || (incarnation && page.incarnation && page.incarnation !== incarnation))) {
+    if (incarnation && page.incarnation && page.incarnation !== incarnation) {
       throw vaultResetError();
     }
     incarnation = page.incarnation ?? incarnation;
-    if (!Number.isSafeInteger(page.nextSeq) || page.nextSeq < 0 ||
-        (page.exists && page.nextSeq < cursor) || (!page.exists && (page.nextSeq !== 0 || page.changes.length || page.hasMore)) ||
-        (page.hasMore && !page.changes.length)) throw new Error("Invalid sync pagination response");
+    if (!Number.isSafeInteger(page.nextSeq) || page.nextSeq < cursor || (page.hasMore && !page.changes.length)) {
+      throw new Error("Invalid sync pagination response");
+    }
     observe(page.serverTime);
     presenceSupported ||= page.device !== undefined;
     observePresence(page.serverTime, page.devices);
@@ -257,7 +257,6 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
     if (!page.hasMore) break;
   } while (true);
 
-  if ((await ownEvictedAt()) != null) throw evictedDeviceError();
   const dirty = (await adapter.listDirtyRecords()).filter(record => record.coll !== "lease" && record.localHash !== record.pushedHash);
   const uploadedBlobs = new Set<string>();
   const oversizedBlobs = new Set<string>();
@@ -270,7 +269,19 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
       const items: SyncBatchWrite[] = [];
       for (const item of pending) {
         const { coll, envelope, remoteRev } = item.local;
-        const outgoing = exportEnvelope(coll, envelope);
+        const localEnvelope = exportEnvelope(coll, envelope);
+        const outgoing = compactOwnManagedProgress(client, coll, localEnvelope);
+        if (outgoing !== localEnvelope) {
+          const compactedHash = await hashSyncEnvelope(outgoing);
+          const compacted: RemoteSyncApplication = {
+            coll, envelope: outgoing, remoteRev, localHash: compactedHash,
+            pushedHash: item.local.pushedHash, expectedLocalHash: item.local.localHash,
+            ...(item.local.reclaimBlobSha256 ? { reclaimBlobSha256: item.local.reclaimBlobSha256 } : {}),
+          };
+          await applyBatch(adapter, { ...pageWork(), records: [compacted] }, { cursor, hlc, incarnation });
+          item.local = compacted;
+          item.uploadedHash = compactedHash;
+        }
         const write = await recordWrite(keys, coll, item.ek, remoteRev, outgoing);
         if (write.ct.length > maxRecordBytes) { skippedOversized++; continue; }
         const sha256 = subtitleHash(coll, outgoing);

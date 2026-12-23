@@ -2,6 +2,7 @@ import { mac, openBox, randomToken, seal, type Installation } from "./auth.js";
 import type { BillingConfig, WaffoConfig } from "./billing-env.js";
 import { actionProof, badRequest, conflict, controlEmail, sessionQuery, type Control } from "./control.js";
 import { batch, conditionalBatch, guard } from "./d1-batch.js";
+import { reserveSlidingWindow } from "./otp-limits.js";
 import { POLL_SECONDS, type PassOrder } from "./pass-ledger.js";
 import { checkPayment } from "./pass-reconcile.js";
 import { HttpError, MINUTE, unauthorized } from "./store.js";
@@ -51,27 +52,8 @@ const CHECK_LIMITS = [
 ] as const;
 
 async function checkLimit(config: BillingConfig, accountId: string, now: number) {
-  const { db } = config;
   const bucket = "check:" + await mac(config.rateKey, "order-check", accountId);
-  const event = crypto.randomUUID();
-  const clockExpr = "(SELECT max(?,coalesce((SELECT max(at_ms) FROM otp_window WHERE bucket=?),0)) AS t) clock";
-  const range = "bucket=? AND at_ms>clock.t-? AND at_ms<=clock.t";
-  const condition = CHECK_LIMITS.map(() => `(SELECT count(*) FROM otp_window WHERE ${range})<?`).join(" AND ");
-  const inserted = await conditionalBatch(db, [
-    db.prepare(`INSERT INTO otp_window SELECT ?,clock.t,? FROM ${clockExpr} WHERE ${condition}`)
-      .bind(bucket, event, now, bucket, ...CHECK_LIMITS.flatMap(r => [bucket, r.window, r.limit])),
-    guard(db),
-  ]);
-  if (inserted) return;
-  const results = await batch(db, CHECK_LIMITS.map(r =>
-    db.prepare(`SELECT min(at_ms)+? AS until_ms FROM otp_window, ${clockExpr}
-      WHERE ${range} HAVING count(*)>=?`).bind(r.window, now, bucket, bucket, r.window, r.limit)));
-  const retry = results.reduce((max, r) => {
-    const until = (r.results[0] as { until_ms?: number | null } | undefined)?.until_ms;
-    return typeof until === "number" && until > max ? until : max;
-  }, 0);
-  if (retry > 0) throw new HttpError(429, "rate_limited", Math.max(1, Math.ceil((retry - now) / 1000)));
-  throw new HttpError(409, "conflict");
+  await reserveSlidingWindow(config.db, now, CHECK_LIMITS.map(r => ({ bucket, ...r })));
 }
 
 export async function getOrders(config: BillingConfig, waffo: WaffoConfig, session: Control, clock: () => number,

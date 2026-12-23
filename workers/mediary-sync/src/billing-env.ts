@@ -44,8 +44,32 @@ export interface BillingBindings {
   PLAY_REVIEW_BLOBS?: BlobBucket;
 }
 
+export const PORTAL_PATHS = {
+  checkout: "/checkout",
+  orders: "/orders",
+  deleteAccount: "/delete-account",
+} as const;
+
 export const unavailable = () => new HttpError(503, "unavailable", 60);
 export const strong = (key?: string): key is string => typeof key === "string" && key.length >= 32 && !/\s/.test(key);
+
+function expectedOriginFor(mode: "test" | "prod") {
+  return mode === "test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
+}
+
+/** Storage maintenance (retention/erasure) only needs valid mode, origin binding,
+ * device header enforcement, D1 and R2 — never let a missing OTP key or bad email
+ * budget paralyze scheduled data erasure. */
+export function hasStorageMaintenanceConfig(env: BillingBindings): boolean {
+  const mode = env.MEDIARY_SYNC_ENV;
+  return (mode === "test" || mode === "prod") &&
+    env.SYNC_ORIGIN === expectedOriginFor(mode) &&
+    env.MEDIARY_SYNC_REQUIRE_DEVICE === "1" &&
+    typeof env.DB?.prepare === "function" &&
+    typeof env.DB?.batch === "function" &&
+    typeof env.BLOBS?.list === "function" &&
+    typeof env.BLOBS?.delete === "function";
+}
 
 function allowlist(value?: string) {
   if (!value?.trim()) throw unavailable();
@@ -61,8 +85,7 @@ export function billingConfig(env: BillingBindings) {
     EMAIL_FROM: from, EMAIL_INDEX_KEY: indexKey, EMAIL_BOX_KEY: boxKey, OTP_HMAC_KEY: otpKey,
     RATE_LIMIT_KEY: rateKey, SESSION_KEY: sessionKey, RESEND_API_KEY: resend } = env;
   if (mode === undefined) throw new HttpError(404, "not_found");
-  const expected = mode === "test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
-  if ((mode !== "test" && mode !== "prod") || origin !== expected || env.MEDIARY_SYNC_REQUIRE_DEVICE !== "1" ||
+  if ((mode !== "test" && mode !== "prod") || origin !== expectedOriginFor(mode) || env.MEDIARY_SYNC_REQUIRE_DEVICE !== "1" ||
       !DB?.prepare || !DB.batch || !BLOBS?.list || !BLOBS.delete || (EMAIL !== undefined && !EMAIL?.send) ||
       from !== "noreply@mail.mediaryscout.app" || !/^[1-9]\d*$/.test(String(budget)) || !Number.isSafeInteger(Number(budget)) ||
       !strong(indexKey) || !strong(boxKey) || !strong(otpKey) || !strong(rateKey) || !strong(sessionKey) ||

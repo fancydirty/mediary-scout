@@ -18,16 +18,72 @@ export const item = (i = 1, fields: Partial<RecordInput> = {}): RecordInput => (
   coll: "title", ek: encodeId(i), expectedRev: 0, deleted: false, hlc: "clock", device: "device", ct: "eA", ...fields,
 });
 
+export function maxCompoundSelectTerms(sql: string): number {
+  // Count SELECT terms per independent compound query scope (parenthesized CTEs/subqueries
+  // each get their own frame) while ignoring SQL string literals, quoted identifiers and comments.
+  const frames = [1];
+  let max = 1;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      const end = sql.indexOf("\n", i + 2);
+      i = end === -1 ? sql.length : end;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? sql.length : end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) { i += 2; continue; }
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const end = sql.indexOf("]", i + 1);
+      i = end === -1 ? sql.length : end;
+      continue;
+    }
+    if (ch === "(") {
+      frames.push(1);
+      continue;
+    }
+    if (ch === ")") {
+      if (frames.length > 1) frames.pop();
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end]!)) end++;
+      const word = sql.slice(i, end).toUpperCase();
+      if (word === "UNION" || word === "INTERSECT" || word === "EXCEPT") {
+        const count = ++frames[frames.length - 1]!;
+        if (count > max) max = count;
+      }
+      i = end - 1;
+    }
+  }
+  return max;
+}
+
 class Prepared implements D1PreparedStatement {
   constructor(private readonly db: Database.Database, private readonly sql: string,
     private readonly values: Array<string | number | null> = []) {}
 
   bind(...values: Array<string | number | null>) { return new Prepared(this.db, this.sql, values); }
   execute<T>() {
-    // Mirror Cloudflare D1's SQLite limits (100 bind params, low compound SELECT cap)
+    // Mirror Cloudflare D1's SQLite limits (100 bind params, fewer than 5 compound SELECT terms)
     // so queries that fail on real edge D1 fail locally in tests first.
     if (this.values.length > 100) throw new Error("D1_ERROR: too many SQL variables");
-    if ((this.sql.match(/\b(?:UNION|INTERSECT|EXCEPT)\b/gi)?.length ?? 0) >= 5) {
+    if (maxCompoundSelectTerms(this.sql) >= 5) {
       throw new Error("D1_ERROR: too many terms in compound SELECT: SQLITE_ERROR");
     }
     const statement = this.db.prepare(this.sql);

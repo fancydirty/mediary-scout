@@ -1,22 +1,27 @@
-import { deletionIntent } from "./account-deletion.js";
+import { deletionIntent, type Background } from "./account-deletion.js";
 import { base64Url, fromBase64Url, mac, openBox, randomToken, requireSignature, sameHash, seal, type Installation } from "./auth.js";
 import type { BillingConfig } from "./billing-env.js";
 import { cancelCinemaIntent, cinemaTarget, issueCinemaIntent } from "./cinema-intent.js";
 import { cinemaOf } from "./cinema-session.js";
 import {
-  actionProof, badRequest, checkSurface, controlEmail, describeControl, forbidden, isSurface, requireControl, SESSION_MS,
+  actionProof, badRequest, checkSurface, conflict, controlEmail, describeControl, forbidden, isSurface, requireControl, SESSION_MS,
   sessionCookie, sessionDigest, sessionQuery, type Control, type Surface,
 } from "./control.js";
 import { guard } from "./d1-batch.js";
 import type { D1PreparedStatement } from "./d1-store.js";
-import { deliverOtp, normalizeEmail, purposes, type Purpose } from "./email.js";
-import { inboxTag, otpLimits } from "./otp-limits.js";
+import { deliverOtp, normalizeEmail, OTP_MS, purposes, type Purpose } from "./email.js";
+import { inboxTag, OTP_RESEND_MS, otpLimits } from "./otp-limits.js";
 import { emailTag, reviewCodeMac } from "./review-tenant.js";
 import { HttpError, MINUTE, unauthorized } from "./store.js";
 
-const OTP_MS = 10 * MINUTE;
 const MAX_OTP_ATTEMPTS = 5;
 const expired = () => new HttpError(410, "otp_expired");
+
+function assertReviewAccountAllowed(config: BillingConfig, tag: string): void {
+  if (config.review ? !sameHash(tag, config.review.tag) : config.reserved.some(t => t.tag === tag)) {
+    throw forbidden();
+  }
+}
 
 export function generateCode(): string {
   const n = new Uint32Array(1);
@@ -49,7 +54,7 @@ function otpMac(config: BillingConfig, id: string, purpose: Purpose, clientTag: 
 }
 
 function challengeContext(config: BillingConfig, purpose: Purpose, client: Installation, session: Control | null) {
-  return ["challenge", config.mode, purpose, client.tag, session?.digest ?? "",
+  return ["challenge", config.mode, purpose, client.tag, session?.digest ?? "", config.review?.scope ?? "",
     ...(session && (purpose === "switch_host" || purpose === "wipe_cinema") ? [JSON.stringify(cinemaTarget(session))] : [])];
 }
 
@@ -60,7 +65,7 @@ function requireCinemaAction(purpose: Purpose, session: Control | null): void {
 }
 
 export async function sendOtp(request: Request, body: Record<string, unknown>, config: BillingConfig,
-  client: Installation, clock: () => number) {
+  client: Installation, clock: () => number, ctx?: Background) {
   const { db } = config;
   const purpose = purposeOf(body.purpose);
   const session = purpose === "login" ? null : await requireControl(request, config, client, clock());
@@ -78,7 +83,7 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
   if (config.recipients && !config.recipients.has(email)) throw forbidden();
   if (!config.email && !config.review) throw new HttpError(503, "mail_unavailable", 60);
   const tag = await emailTag(config, email);
-  if (config.review ? !sameHash(tag, config.review.tag) : config.reserved.some(t => t.tag === tag)) throw forbidden();
+  assertReviewAccountAllowed(config, tag);
   if (session && !sameHash(tag, session.email_tag)) throw unauthorized();
   // Verification needs no second plaintext email. The opaque challenge
   // carries it to the client encrypted. D1 holds only the keyed challenge ID.
@@ -89,6 +94,7 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
   const codeMac = await otpMac(config, id, purpose, client.tag, tag, code);
   const now = clock();
   const expiresAt = now + OTP_MS;
+  const effectiveExpiresAt = session ? Math.min(expiresAt, session.session_end) : expiresAt;
   const writes: D1PreparedStatement[] = [];
   if (session) {
     writes.push(...await actionProof(request, config, session, client, now, "otp/send", purpose));
@@ -113,16 +119,17 @@ export async function sendOtp(request: Request, body: Record<string, unknown>, c
   await reserve(writes);
   if (config.review) {
     if (clock() >= config.review.until) throw forbidden();
-    return Response.json({ challengeId, resendAt: now + MINUTE, expiresAt: Math.min(expiresAt, config.review.until),
-      scope: config.review.scope }, { status: 202 });
+    return Response.json({ challengeId, resendAt: now + OTP_RESEND_MS,
+      expiresAt: Math.min(effectiveExpiresAt, config.review.until), scope: config.review.scope }, { status: 202 });
   }
-  await deliverOtp(config, email, purpose, code, async () => {
+  const delivery = await deliverOtp(config, email, purpose, code, async () => {
     const at = clock();
     return !!await db.prepare(`SELECT 1 FROM otp_challenges WHERE id=? AND spent_at IS NULL AND expires_at>?
       AND (?='login' OR EXISTS (SELECT 1 FROM login_sessions WHERE digest=? AND revoked_at IS NULL AND expires_at>?))`)
       .bind(id, at, purpose, session?.digest ?? null, at).first();
-  });
-  return Response.json({ challengeId, resendAt: now + MINUTE, expiresAt }, { status: 202 });
+  }, { ...(ctx ? { ctx } : {}), ttlMinutes: Math.max(1, Math.floor((effectiveExpiresAt - now) / MINUTE)) });
+  if (delivery === "stale") throw conflict();
+  return Response.json({ challengeId, resendAt: now + OTP_RESEND_MS, expiresAt: effectiveExpiresAt }, { status: 202 });
 }
 
 async function login(config: BillingConfig, client: Installation, email: string, tag: string, surface: Surface,
@@ -180,7 +187,7 @@ export async function verifyOtp(request: Request, body: Record<string, unknown>,
       (config.recipients && !config.recipients.has(email))) throw forbidden();
   if (!session) checkSurface(request, config, surface, null);
   const tag = await emailTag(config, email);
-  if (config.review ? !sameHash(tag, config.review.tag) : config.reserved.some(t => t.tag === tag)) throw forbidden();
+  assertReviewAccountAllowed(config, tag);
   if (session && (!sameHash(tag, session.email_tag) || session.surface !== surface)) throw unauthorized();
   const id = await mac(config.otpKey, "challenge-id", challengeId);
   const proof = config.review ? await reviewCodeMac(config, config.review.platform, tag, code) : code;

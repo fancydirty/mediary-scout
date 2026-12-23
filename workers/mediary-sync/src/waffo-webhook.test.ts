@@ -152,8 +152,14 @@ it("does not infer a full refund from the catalog price without proof of the ori
   const b = await buyer(f);
   const { ref } = await b.buy();
   const refund = event(ref, "10.00", "refund.succeeded", { originalPayment: undefined });
-  expect((await f.hook(refund)).status).toBe(200);
+  // Empty GraphQL result means the refund hasn't settled yet: retryable 503, not swallowed 200/review.
+  expect((await f.hook(refund)).status).toBe(503);
   expect(f.query).toHaveBeenCalledTimes(1);
+  expect(await (await b.read(ref)).json()).toMatchObject({ state: "pending", passEnd: 0 });
+  // Once GraphQL confirms a conflicting (non-refunded/partial) payment, record review and ack 200.
+  f.payments.set(ref, [payment(ref, "10.00", { isFullyRefunded: false, refundedAmount: { amount: "500", currency: "CNY", display: "5.00" } })]);
+  expect((await f.hook(refund)).status).toBe(200);
+  expect(f.query).toHaveBeenCalledTimes(2);
   expect(await (await b.read(ref)).json()).toMatchObject({ state: "review", passEnd: 0 });
 });
 

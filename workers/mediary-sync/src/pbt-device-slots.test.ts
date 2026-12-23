@@ -71,7 +71,7 @@ it("P1 conserves slots under arbitrary claims, evictions, heartbeats and wrong-b
         const stored = f.sql.prepare("SELECT * FROM device_slots ORDER BY created_at, slot").all();
         expect(stored).toEqual(byCreated().map(d => ({ vault_id: vaultId, slot: d.slot, created_at: d.createdAt,
           last_seen_at: d.lastSeenAt, evicted_at: d.evictedAt, kind: null, proof_tag: null, owner_verified: 0,
-          standby: 0, session_hash: null, session_until: null, session_role: null })));
+          merge_allowed: 0, standby: 0, session_hash: null, session_until: null, session_role: null })));
         expect(stored.filter(row => (row as { evicted_at: number | null }).evicted_at === null).length).toBeLessThanOrEqual(5);
       }
 

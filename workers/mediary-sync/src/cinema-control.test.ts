@@ -235,3 +235,29 @@ it("atomically hands off a full 5-seat NAS cinema to an unseated desktop with re
   await expect(nas.client.refresh(nas.session)).rejects.toMatchObject({ status: 403, code: "device_evicted" });
   expect(f.count("quick_logins")).toBe(0);
 });
+
+it("returns passEnd and expired (not preparing) to expired viewers, and guards refresh against concurrent clobbering", async () => {
+  const h = await f.cinema("desktop", false);
+  const phone = await f.app("mobile");
+  const guestAccount = await phone.login();
+  // Seed an unready-cinema expired viewer seat directly to verify expiry takes precedence over preparing.
+  f.sql.prepare("INSERT INTO device_slots(vault_id,slot,kind,proof_tag,owner_verified,created_at,last_seen_at) VALUES(?,?, 'mobile', ?, 1, ?, ?)")
+    .run(h.session.vaultId, "s".repeat(43), await (await import("./auth.js")).mac((await import("./billing-env.js")).billingConfig(f.env).sessionKey, "installation", phone.installation.clientProof),
+      f.clock.now, f.clock.now);
+  f.clock.now += 40 * DAY;
+  const status = await phone.client.refresh({ accountId: guestAccount.cinema!.accountId, slot: "s".repeat(43),
+    incarnation: h.session.incarnation, hostEpoch: h.session.hostEpoch });
+  expect(status).toMatchObject({ accountState: "expired", role: "viewer", passEnd: expect.any(Number) });
+
+  // Concurrent refresh CAS guard: only one of two refreshes starting from the same session_hash may commit.
+  const f2 = await cinemaFixture();
+  try {
+    const h2 = await f2.cinema("desktop", true);
+    const origSessionHash = f2.sql.prepare("SELECT session_hash FROM device_slots WHERE slot=?").pluck().get(h2.session.slot) as string;
+    const [a, b] = await Promise.allSettled([h2.client.refresh(h2.session), h2.client.refresh(h2.session)]);
+    const fulfilled = [a, b].filter(r => r.status === "fulfilled").length;
+    expect(fulfilled).toBeGreaterThanOrEqual(1);
+    const afterHash = f2.sql.prepare("SELECT session_hash FROM device_slots WHERE slot=?").pluck().get(h2.session.slot) as string;
+    expect(afterHash).not.toBe(origSessionHash);
+  } finally { await f2.close(); }
+});

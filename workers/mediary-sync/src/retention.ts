@@ -33,24 +33,32 @@ export function scheduleRetention(db: D1Database, item: Candidate, now: number) 
   ]);
 }
 
-async function pruneControls(db: D1Database, now: number) {
+const PRUNE_MAX_BATCHES = 10;
+const PRUNE_LIMIT = 1000;
+const WINDOW_PRUNE_LIMIT = 10_000;
+
+export async function pruneControls(db: D1Database, now: number) {
   // An intent obtained during the last minute of an OTP is valid for five
   // minutes of its own. Don't cascade-delete it with the original challenge.
-  await batch(db, [
-    db.prepare("DELETE FROM deletion_intents WHERE rowid IN (SELECT rowid FROM deletion_intents WHERE expires_at<=? LIMIT 1000)").bind(now),
-    db.prepare(`DELETE FROM otp_challenges WHERE rowid IN (SELECT rowid FROM otp_challenges o WHERE expires_at<=?
-      AND NOT EXISTS(SELECT 1 FROM deletion_intents p WHERE p.challenge_id=o.id AND p.expires_at>?) LIMIT 1000)`).bind(now, now),
-    // mail:, inbox:, and global buckets expire after DAY.
-    db.prepare(`DELETE FROM otp_window WHERE rowid IN (SELECT rowid FROM otp_window
-      WHERE at_ms<=? OR (at_ms<=? AND bucket LIKE 'client:%') OR
-        (at_ms<=? AND (bucket LIKE 'net:%' OR bucket LIKE 'verify:%' OR bucket LIKE 'proof:%')) LIMIT 10000)`)
-      .bind(now - DAY, now - 60 * MINUTE, now - 10 * MINUTE),
-    db.prepare(`DELETE FROM login_sessions WHERE rowid IN (SELECT rowid FROM login_sessions
-      WHERE expires_at<=? OR revoked_at IS NOT NULL LIMIT 1000)`).bind(now),
-    db.prepare("DELETE FROM quick_logins WHERE rowid IN (SELECT rowid FROM quick_logins WHERE expires_at<=? LIMIT 1000)").bind(now),
-    db.prepare("DELETE FROM erase_jobs WHERE rowid IN (SELECT rowid FROM erase_jobs WHERE state='done' AND done_at<=? LIMIT 1000)")
-      .bind(now - RECEIPT_MS),
-  ]);
+  for (let i = 0; i < PRUNE_MAX_BATCHES; i++) {
+    const results = await batch(db, [
+      db.prepare(`DELETE FROM deletion_intents WHERE rowid IN (SELECT rowid FROM deletion_intents WHERE expires_at<=? LIMIT ${PRUNE_LIMIT})`).bind(now),
+      db.prepare(`DELETE FROM otp_challenges WHERE rowid IN (SELECT rowid FROM otp_challenges o WHERE expires_at<=?
+        AND NOT EXISTS(SELECT 1 FROM deletion_intents p WHERE p.challenge_id=o.id AND p.expires_at>?) LIMIT ${PRUNE_LIMIT})`).bind(now, now),
+      // mail:, inbox:, and global buckets expire after DAY.
+      db.prepare(`DELETE FROM otp_window WHERE rowid IN (SELECT rowid FROM otp_window
+        WHERE at_ms<=? OR (at_ms<=? AND bucket LIKE 'client:%') OR
+          (at_ms<=? AND (bucket LIKE 'net:%' OR bucket LIKE 'verify:%' OR bucket LIKE 'proof:%')) LIMIT ${WINDOW_PRUNE_LIMIT})`)
+        .bind(now - DAY, now - 60 * MINUTE, now - 10 * MINUTE),
+      db.prepare(`DELETE FROM login_sessions WHERE rowid IN (SELECT rowid FROM login_sessions
+        WHERE expires_at<=? OR revoked_at IS NOT NULL LIMIT ${PRUNE_LIMIT})`).bind(now),
+      db.prepare(`DELETE FROM quick_logins WHERE rowid IN (SELECT rowid FROM quick_logins WHERE expires_at<=? LIMIT ${PRUNE_LIMIT})`).bind(now),
+      db.prepare(`DELETE FROM erase_jobs WHERE rowid IN (SELECT rowid FROM erase_jobs WHERE state='done' AND done_at<=? LIMIT ${PRUNE_LIMIT})`)
+        .bind(now - RECEIPT_MS),
+    ]);
+    const hasMore = results.some((result, index) => result.meta.changes >= (index === 2 ? WINDOW_PRUNE_LIMIT : PRUNE_LIMIT));
+    if (!hasMore) break;
+  }
 }
 
 export async function maintainManaged(db: D1Database, bucket: BlobBucket, now: number, clock: () => number) {

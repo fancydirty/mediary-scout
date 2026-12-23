@@ -7,6 +7,7 @@ export const SYNC_ERROR_CODES = [
   "forbidden", "needs_host", "release_host_first", "cinema_wiping", "cinema_not_ready",
   "ticket_expired", "otp_expired", "invalid_code", "intent_expired", "unavailable", "blob_size_mismatch",
   "invalid_email", "mail_unavailable", "json_required", "too_large",
+  "invalid_signature", "method_not_allowed",
 ] as const;
 export type SyncErrorCode = typeof SYNC_ERROR_CODES[number];
 

@@ -186,7 +186,7 @@ export function activeCinema(sql: SQL, account: string, at: number, id = vaultId
   sql.prepare("INSERT INTO quick_logins VALUES(?,?,1,?,?)").run(id, id + "-qr", at, at + 120000);
   sql.prepare("INSERT INTO cinema_links VALUES(?,?,'sealed',?)").run(id, id + "-legacy", at + 120000);
   sql.prepare("INSERT INTO records VALUES(?,'device','k',1,1,0,'x','client','sample',?)").run(id, at);
-  sql.prepare("INSERT INTO blobs VALUES(?,'sample',5,?)").run(id, at);
+  sql.prepare("INSERT INTO blobs(vault_id,blob_id,size_bytes,created_at) VALUES(?,'sample',5,?)").run(id, at);
   sql.prepare("INSERT INTO rate_limits VALUES(?,1,2)").run(id);
   return id;
 }

@@ -2,12 +2,12 @@ import { sha256Hex } from "../../../packages/workflow/src/sync/key.js";
 import { mac, OPAQUE_ID, randomToken } from "./auth.js";
 import { openMaster } from "./cinema-keys.js";
 import { cinemaJson, consumeProof, type CinemaRequest } from "./cinema-proof.js";
-import { assertActive, claim, dataBatch, dataSession, existingSeat, issueDevice, preparing, type Cinema } from "./cinema-session.js";
+import { assertActive, claim, dataBatch, dataSession, existingSeat, issueDevice, preparing, QUICK_LOGIN_TTL_MS, type Cinema } from "./cinema-session.js";
 import { badRequest, conflict, forbidden } from "./control.js";
 import { guard } from "./d1-batch.js";
-import { HttpError, MINUTE } from "./store.js";
+import { HttpError } from "./store.js";
 
-const ttl = 2 * MINUTE;
+const ttl = QUICK_LOGIN_TTL_MS;
 const expired = () => new HttpError(410, "ticket_expired");
 
 export async function quickLogin(c: CinemaRequest) {
@@ -39,20 +39,24 @@ export async function quickLogin(c: CinemaRequest) {
 // still-live slot. Rotate the lost bearer; never persist it or spend a new seat.
 async function recover(c: CinemaRequest, bucket: string, kind: "mobile" | "desktop") {
   const { db } = c.config;
-  const row = await db.prepare(`SELECT m.*,w.at_ms,w.event_id FROM otp_window w JOIN v2_data_sessions m
-      ON m.session_hash=substr(w.event_id,1,64)
+  const now = c.clock();
+  const row = await db.prepare(`SELECT m.*,w.at_ms,w.event_id,
+      CAST(substr(w.event_id,length(m.session_hash||':'||m.host_epoch||':'||m.expires_at)+2) AS INTEGER) AS cutoff
+    FROM otp_window w JOIN v2_data_sessions m ON m.session_hash=substr(w.event_id,1,64)
     WHERE w.bucket=? AND w.at_ms>? AND m.proof_tag=? AND m.kind=? AND m.owner_verified=0
-      AND m.actual_role='viewer' AND m.valid_until>? AND w.event_id=m.session_hash||':'||m.host_epoch||':'||m.expires_at`)
-    .bind(bucket, c.clock() - ttl, c.client.tag, kind, c.clock())
-    .first<Cinema & { slot: string; at_ms: number; event_id: string }>();
-  if (!row) throw expired();
+      AND m.actual_role='viewer' AND m.valid_until>?
+      AND w.event_id LIKE (m.session_hash||':'||m.host_epoch||':'||m.expires_at||':%')
+      AND CAST(substr(w.event_id,length(m.session_hash||':'||m.host_epoch||':'||m.expires_at)+2) AS INTEGER)>?`)
+    .bind(bucket, now - ttl, c.client.tag, kind, now, now)
+    .first<Cinema & { slot: string; at_ms: number; event_id: string; cutoff: number }>();
+  if (!row || !Number.isSafeInteger(row.cutoff) || row.cutoff <= now) throw expired();
   const { master, rewrap } = await openMaster(c.config, row);
   return issueDevice(c, row, row.slot, "viewer", master, [
     db.prepare(`DELETE FROM otp_window WHERE bucket=? AND at_ms=? AND event_id=? AND EXISTS (
       SELECT 1 FROM v2_data_sessions WHERE slot=? AND proof_tag=? AND session_hash=substr(otp_window.event_id,1,64)
         AND actual_role='viewer' AND owner_verified=0 AND valid_until>?)`)
       .bind(bucket, row.at_ms, row.event_id, row.slot, c.client.tag, c.clock()), guard(db), ...rewrap,
-  ], { bucket, issued: row.at_ms });
+  ], { bucket, issued: row.at_ms, cutoff: row.cutoff });
 }
 
 export async function redeemQuickLogin(c: CinemaRequest) {
@@ -89,5 +93,5 @@ export async function redeemQuickLogin(c: CinemaRequest) {
           AND v.owner_slot=? AND a.expires_at>? AND a.deleted_at IS NULL)`)
       .bind(digest, qr.vault_id, qr.host_epoch, at, at, qr.owner_slot, at), guard(db),
     ...claim(c, qr.vault_id, slot, kind, false, at), ...rewrap,
-  ], { bucket, issued: qr.issued_at });
+  ], { bucket, issued: qr.issued_at, cutoff: qr.ticket_end });
 }

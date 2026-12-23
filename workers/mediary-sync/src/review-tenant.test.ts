@@ -153,6 +153,31 @@ it("revokes expired Apple identities from scheduled maintenance without waiting 
   expect(r.play.store.sql.prepare("SELECT count(*) FROM v2_data_sessions").pluck().get()).toBe(2);
 });
 
+it("evicts non-host viewer seats on revoke so 4 reviewers filling the group can be replaced later", async () => {
+  for (let i = 0; i < 4; i++) {
+    f.advance();
+    await r.apple.login();
+  }
+  expect(r.apple.store.sql.prepare("SELECT count(*) FROM device_slots WHERE evicted_at IS NULL").pluck().get()).toBe(5);
+  f.clock.now = r.until;
+  worker.scheduled({ scheduledTime: f.clock.now, cron: "*/5 * * * *" }, f.env, f.ctx);
+  await f.flush();
+  // Only the provisioned host remains un-evicted.
+  expect(r.apple.store.sql.prepare("SELECT count(*) FROM device_slots WHERE evicted_at IS NULL").pluck().get()).toBe(1);
+  expect(r.apple.store.sql.prepare("SELECT slot FROM device_slots WHERE evicted_at IS NULL").pluck().get()).toBe(r.apple.session.slot);
+});
+
+it("still revokes and runs erase maintenance when a review tenant is disabled and codeMac is removed", async () => {
+  const { maintainReviews } = await import("./review-tenant.js");
+  const { billingConfig } = await import("./billing-env.js");
+  await r.apple.login();
+  f.env.APPLE_REVIEW_ENABLED = "0";
+  delete f.env.APPLE_REVIEW_CODE_MAC;
+  await maintainReviews(f.env, billingConfig(f.env), f.clock.now, () => f.clock.now);
+  expect(r.apple.store.sql.prepare("SELECT count(*) FROM v2_data_sessions").pluck().get()).toBe(0);
+  expect(r.apple.store.sql.prepare("SELECT count(*) FROM device_slots WHERE evicted_at IS NULL").pluck().get()).toBe(1);
+});
+
 it("actually erases a review account on fresh mobile confirmation and leaves both neighboring stores intact", async () => {
   const ordinary = await f.cinema(), p = await r.play.login(), a = await r.apple.login();
   const id = f.sync.installationNonce();

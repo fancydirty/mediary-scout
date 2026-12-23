@@ -1,5 +1,5 @@
 import { deleteAccount, deletionStatus, type Background } from "./account-deletion.js";
-import { installation, OPAQUE_ID } from "./auth.js";
+import { installation, mac, OPAQUE_ID, sameHash } from "./auth.js";
 import { billingConfig, unavailable, waffoConfig, type BillingBindings } from "./billing-env.js";
 import { cinemaPath, handleCinema } from "./cinema.js";
 import { badRequest, describeControl, forbidden, logout, mayBill, requireControl } from "./control.js";
@@ -46,6 +46,11 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
       const client = await installation(request.headers.get("X-Mediary-Client-Proof"), config.sessionKey);
       const session = await requireControl(request, config, client, clock());
       if (!mayBill(session)) throw forbidden();
+      const boundCsrf = request.headers.get("X-Mediary-CSRF");
+      if (!create && !check && session.surface === "portal" && boundCsrf !== null &&
+          !sameHash(await mac(config.sessionKey, "csrf", session.digest), boundCsrf)) {
+        throw new HttpError(401, "unauthorized");
+      }
       if (create) {
         if (request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
           throw new HttpError(415, "json_required");
@@ -75,7 +80,7 @@ export async function handleAccount(request: Request, env: BillingBindings, ctx?
       ? await selectTenant(request, env, root, clock(), body) : config;
     const client = await installation(key.startsWith("POST /v2/otp/") ? body.clientProof :
       request.headers.get("X-Mediary-Client-Proof"), tenant.sessionKey);
-    if (key === "POST /v2/otp/send") return sendOtp(request, body, tenant, client, clock);
+    if (key === "POST /v2/otp/send") return sendOtp(request, body, tenant, client, clock, ctx);
     if (key === "POST /v2/otp/verify") return verifyOtp(request, body, config, client, clock);
     const session = await requireControl(request, config, client, clock());
     if (key === "DELETE /v2/account") return deleteAccount(request, body, config, session, client, clock, ctx);

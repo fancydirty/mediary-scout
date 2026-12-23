@@ -1,5 +1,5 @@
 import { randomToken } from "./auth.js";
-import { billingConfig, waffoConfig, type BillingBindings } from "./billing-env.js";
+import { billingConfig, PORTAL_PATHS, waffoConfig, type BillingBindings } from "./billing-env.js";
 import { agreement, plans } from "./orders.js";
 import { eclipse, seal, wordmark } from "./portal-art.js";
 import { portalClient } from "./portal-client.js";
@@ -40,13 +40,13 @@ const identity = `<div class="identity">
 </div>`;
 const message = `<p id="message" role="alert"></p>`;
 const header = (orders: boolean) => `<header><div class="brand">${wordmark}<span>同步通行证</span></div>
-  <a class="button" href="${orders ? "/checkout" : "/orders"}">${orders ? "购买通行证" : "我的订单"}</a></header>`;
-const footer = `<footer><span>巡影 Mediary</span><a href="/delete-account">注销账号</a></footer>`;
+  <a class="button" href="${orders ? PORTAL_PATHS.checkout : PORTAL_PATHS.orders}">${orders ? "购买通行证" : "我的订单"}</a></header>`;
+const footer = `<footer><span>巡影 Mediary</span><a href="${PORTAL_PATHS.deleteAccount}">注销账号</a></footer>`;
 
 const legal = `<dialog id="terms" aria-labelledby="termsTitle">
   <h2 id="termsTitle">同步通行证服务条款</h2><small>版本 ${agreement.termsRev}</small>
   <p>一个已验证邮箱对应一座影院，最多 5 台设备，包含 1 台电脑或 NAS 主机。首次使用须在主机上启用同步并确认共享范围。网页不占设备席位。</p>
-  <p>月卡 ¥10 / 30 天，首发年卡 ¥68 / 365 天，每天按连续 24 小时计算。Waffo Pancake 收款，一次付清，不自动续费。核实付款即开始计时，即使尚未连接主机。续费接在剩余时长之后。</p>
+  <p>月卡 ¥${plans.month.priceCents / 100} / ${plans.month.days} 天，首发年卡 ¥${plans.year.priceCents / 100} / ${plans.year.days} 天，每天按连续 24 小时计算。Waffo Pancake 收款，一次付清，不自动续费。核实付款即开始计时，即使尚未连接主机。续费接在剩余时长之后。</p>
   <p>到期后主机仍可单机使用，手机与观影电脑暂停访问同步影院。退出或注销不会自动退款。全额退款收回该笔未用时长，其他订单的时长不变。交付故障、重复扣费及依法享有的退款救济可联系收款方处理。</p>
   <form method="dialog"><button class="wide">返回订单</button></form>
 </dialog>
@@ -98,7 +98,7 @@ function checkout() {
         <div id="current" aria-live="polite"></div>
         <div class="actions"><a class="primary button" id="resume" target="_blank" rel="noopener noreferrer" hidden>继续支付</a>
           <button type="button" id="check" hidden>重新核单</button>
-          <a href="/checkout" class="link" id="another" hidden>返回购卡</a></div>
+          <a href="${PORTAL_PATHS.checkout}" class="link" id="another" hidden>返回购卡</a></div>
       </div>
     </section>
   </main>${footer}${legal}`;
@@ -146,7 +146,7 @@ export function servePortal(request: Request, env: BillingBindings) {
   try {
     if (request.method !== "GET") throw new HttpError(405, "method_not_allowed");
     if (billingConfig(env).origin !== url.origin) throw new HttpError(403, "forbidden");
-    const page = url.pathname === "/delete-account" ? "deletion" : url.pathname === "/orders" ? "orders" : "checkout";
+    const page = url.pathname === PORTAL_PATHS.deleteAccount ? "deletion" : url.pathname === PORTAL_PATHS.orders ? "orders" : "checkout";
     if (page !== "deletion") waffoConfig(env);
     const title = page === "checkout" ? "同步通行证" : page === "orders" ? "我的订单" : "注销账号";
     const content = page === "checkout" ? checkout() : page === "orders" ? orders : deletion;

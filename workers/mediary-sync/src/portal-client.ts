@@ -46,6 +46,8 @@ async function api(path, method = "GET", data, extra = {}) {
   if (method !== "GET") {
     headers["X-Mediary-CSRF"] = data?.purpose === "login" ? "login" : session.csrfToken;
     if (data) headers["Content-Type"] = "application/json";
+  } else if (session?.csrfToken && (path === "orders" || path.startsWith("orders?") || path.startsWith("orders/"))) {
+    headers["X-Mediary-CSRF"] = session.csrfToken;
   }
   const res = await fetch("/v2/" + path, { method, headers, body: data && JSON.stringify(data),
     credentials:"same-origin", cache:"no-store", redirect:"error", signal:AbortSignal.timeout(18000) });
@@ -180,6 +182,8 @@ async function verify() {
       return;
     }
     closeAuth();
+    verifying = false;
+    code.readOnly = false;
     if (purpose === "login") {
       session = result;
       await display();
@@ -312,10 +316,10 @@ function checkoutLink(link, order) {
 
 const checkout = String.raw`
 const params = new URLSearchParams(location.search);
-const existingOnly = params.has("ref");
+let existingOnly = params.has("ref");
 const options = Array.from(document.querySelectorAll('input[name="plan"]'));
 const agree = $("agree"), pay = $("pay"), purchase = $("purchase");
-let ref = params.get("ref"), timer, checking = false, creating = false, retryIndex = 0;
+let ref = params.get("ref"), timer, checking = false, activeCheckSeq = 0, creating = false, retryIndex = 0;
 let selected = params.get("plan") === "month" ? "month" : "year";
 function renderQuote() {
   const choice = plans[selected];
@@ -361,34 +365,46 @@ function showOrder(order) {
   }
   if (waiting(order)) $("current").append(element("p","已付款请勿重复支付，核实后将自动更新。"));
   $("check").hidden = order.state === "refunded" || order.state === "paid";
-  $("another").hidden = waiting(order);
+  $("another").hidden = waiting(order) || order.state === "review";
   checkoutLink($("resume"), order);
 }
 function again(delays) {
   if (retryIndex < delays.length) timer = setTimeout(check, delays[retryIndex++] * 1000);
 }
 async function check() {
-  if (!session || !ref || checking) return;
-  const target = ref;
+  if (!session || !ref || (checking && activeCheckSeq === viewSeq)) return;
+  const target = ref, expected = session, seq = viewSeq;
   clearTimeout(timer);
   checking = $("check").disabled = true;
+  activeCheckSeq = seq;
   $("message").textContent = "";
   try {
     const order = await api("orders/" + encodeURIComponent(target) + "/check", "POST");
-    if (ref !== target || !session) return;
+    if (seq !== viewSeq || ref !== target || session !== expected) return;
     showOrder(order);
     if (waiting(order)) again(order.retryAfterSeconds || backoff);
   } catch (e) {
-    if (ref !== target || !session) return;
+    if (seq !== viewSeq || ref !== target || session !== expected) return;
     report(e);
-    $("another").hidden = false;
-    $("check").hidden = e.status === 404;
+    const keepCurrent = (e.status === 429 || e.status >= 500) && $("current").children.length > 0;
+    if (!keepCurrent) {
+      $("another").hidden = false;
+      $("check").hidden = e.status === 404;
+    } else {
+      $("check").hidden = false;
+    }
     if (!e.status || e.status >= 500) again(backoff);
-  } finally { checking = $("check").disabled = false; }
+  } finally {
+    if (activeCheckSeq === seq && seq === viewSeq && session === expected && ref === target) {
+      checking = $("check").disabled = false;
+      activeCheckSeq = 0;
+    }
+  }
 }
 $("check").onclick = () => { retryIndex = 0; check(); };
 function follow(target) {
   ref = target;
+  existingOnly = true;
   history.replaceState(null, "", "/checkout?ref=" + encodeURIComponent(ref));
   retryIndex = 0;
   returnView();
@@ -431,13 +447,30 @@ pay.onclick = async () => {
 async function showPage() {
   const expected = session, seq = ++viewSeq;
   clearTimeout(timer);
+  checking = false;
+  activeCheckSeq = 0;
   agree.checked = false;
   if (ref !== null) {
     returnView();
     if (!session) {
       $("current").textContent = "请登录下单时使用的邮箱，核实付款状态。";
-    } else if (/^[\w-]{43}$/.test(ref)) await check();
-    else { $("message").textContent = "订单号无效，请前往「我的订单」核对。"; $("another").hidden = false; }
+    } else if (/^[\w-]{43}$/.test(ref)) {
+      try {
+        const order = await api("orders/" + encodeURIComponent(ref));
+        if (session !== expected || seq !== viewSeq) return;
+        showOrder(order);
+        if (waiting(order)) await check();
+      } catch (e) {
+        if (session !== expected || seq !== viewSeq) return;
+        if (e.status === 404 || e.status === 401) {
+          report(e);
+          $("another").hidden = false;
+          $("check").hidden = true;
+        } else {
+          await check();
+        }
+      }
+    } else { $("message").textContent = "订单号无效，请前往「我的订单」核对。"; $("another").hidden = false; }
     return;
   }
   if (session) {
@@ -445,13 +478,24 @@ async function showPage() {
     try { list = await api("orders"); }
     catch (e) {
       if (session !== expected || seq !== viewSeq) return;
-      throw e;
+      returnView();
+      $("current").textContent = "暂时无法读取订单状态，请重试。";
+      const retry = element("button", "重新加载");
+      retry.type = "button";
+      retry.onclick = () => showPage().catch(report);
+      $("current").append(element("p", ""), retry);
+      report(e);
+      return;
     }
     if (session !== expected || seq !== viewSeq) return;
     const open = list.orders.find(waiting);
     if (open) { follow(open.ref); showOrder({...open, passEnd:list.passEnd}); again(backoff); return; }
     session.passEnd = list.passEnd;
-    if (session.accountState === "wiping") $("message").textContent = "云端副本正在清理，完成后再开通。旧副本无法恢复。";
+    if (list.orders.some(order => order.state === "review")) {
+      $("message").textContent = "你有一笔订单正在复核中，请勿重复下单。";
+    } else if (session.accountState === "wiping") {
+      $("message").textContent = "云端副本正在清理，完成后再开通。旧副本无法恢复。";
+    }
   }
   $("return").hidden = true;
   purchase.hidden = false;
@@ -505,7 +549,13 @@ async function load() {
     $("more").hidden = !next;
   } catch (e) {
     if (session !== expected || seq !== viewSeq) return;
-    throw e;
+    if (!next && !$("orders").children.length) {
+      const retry = element("button", "重新加载");
+      retry.type = "button";
+      retry.onclick = () => load().catch(report);
+      $("orders").append(element("p", "订单记录加载失败，请稍后重试。"), retry);
+    }
+    report(e);
   } finally {
     if (session === expected && seq === viewSeq) $("more").disabled = false;
   }

@@ -67,7 +67,7 @@ export interface CinemaDataClient {
   changes(since?: number, limit?: number): Promise<SyncChangesPage>;
   pushBatch(items: readonly SyncBatchWrite[], expectedIncarnation?: string | null): Promise<SyncBatchResult>;
   putRecord(coll: SyncCollection, ek: string, write: SyncWrite, expectedIncarnation?: string | null): Promise<SyncSingleWriteResult>;
-  deleteRecord(coll: SyncCollection, ek: string, write: Omit<SyncWrite, "deleted">): Promise<SyncSingleWriteResult>;
+  deleteRecord(coll: SyncCollection, ek: string, write: Omit<SyncWrite, "deleted">, expectedIncarnation?: string | null): Promise<SyncSingleWriteResult>;
   request(item: SyncBatchWrite): Promise<SyncSingleWriteResult>;
   headBlob(id: string): Promise<boolean>;
   getBlob(id: string): Promise<Uint8Array>;
@@ -83,6 +83,40 @@ const opaque = (value: string) => {
   return value;
 };
 const malformed = () => new TypeError("Invalid cinema response");
+const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const isDeviceState = (value: unknown): value is DeviceStatus["accountState"] =>
+  value === "needs_host" || value === "expired" || value === "preparing";
+const isRole = (value: unknown): value is LeaseBinding["role"] =>
+  value === "host" || value === "viewer" || value === "standby";
+
+export function resolveSyncOrigin(audience: "sync-test" | "sync"): string {
+  if (audience !== "sync-test" && audience !== "sync") throw new TypeError("Missing sync environment");
+  return audience === "sync-test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
+}
+
+function assertCinemaSnapshot(value: unknown): asserts value is Existing {
+  if (!value || typeof value !== "object") throw malformed();
+  const s = value as Record<string, unknown>;
+  if (s.existing !== true || !nonEmptyString(s.accountId) || !nonEmptyString(s.incarnation) ||
+      typeof s.hostEpoch !== "number" || !Number.isSafeInteger(s.hostEpoch) || s.hostEpoch <= 0 ||
+      (s.ownerSlot !== null && !nonEmptyString(s.ownerSlot)) || typeof s.ready !== "boolean") {
+    throw malformed();
+  }
+}
+
+function assertDeviceStatus(value: unknown): asserts value is DeviceStatus {
+  if (!value || typeof value !== "object") throw malformed();
+  const s = value as Record<string, unknown>;
+  if (!isDeviceState(s.accountState) || !isRole(s.role) ||
+      typeof s.hostEpoch !== "number" || !Number.isSafeInteger(s.hostEpoch) || s.hostEpoch < 0 ||
+      (s.ownerSlot !== null && !nonEmptyString(s.ownerSlot)) ||
+      !nonEmptyString(s.incarnation) || typeof s.ready !== "boolean" ||
+      typeof s.serverTime !== "number" || !Number.isSafeInteger(s.serverTime) ||
+      (s.passEnd !== undefined && (typeof s.passEnd !== "number" || !Number.isSafeInteger(s.passEnd)))) {
+    throw malformed();
+  }
+}
+
 const bearer = (headers: Headers, token: string) => headers.set("Authorization", "Bearer " + token);
 const controlToken = (s: CinemaAccount) => {
   if (!s.sessionToken || !/^ms2_[\w-]{43}$/.test(s.sessionToken)) throw new TypeError("Missing control session");
@@ -97,8 +131,7 @@ export class MediarySyncV2Client {
   #scope: string | undefined;
 
   constructor(opts: V2Options) {
-    if (opts.audience !== "sync-test" && opts.audience !== "sync") throw new TypeError("Missing sync environment");
-    this.#origin = opts.audience === "sync-test" ? "https://sync-test.mediaryscout.app" : "https://sync.mediaryscout.app";
+    this.#origin = resolveSyncOrigin(opts.audience);
     this.#opts = { ...opts, publicKeys: { ...opts.publicKeys } };
     this.#scope = opts.scope;
   }
@@ -265,9 +298,11 @@ export class MediarySyncV2Client {
   ): Promise<DeviceGrant | T> {
     const { result, challenge, anchor } = await this.signed<Grant | T>("POST", "/v2/" + path, action);
     if (allow === "existing" && result && typeof result === "object" && "existing" in result && result.existing === true) {
+      assertCinemaSnapshot(result);
       return result as T;
     }
     if (allow === "status" && result && typeof result === "object" && "accountState" in result && typeof result.accountState === "string") {
+      assertDeviceStatus(result);
       return result as T;
     }
     if (!result || typeof result !== "object" || "existing" in result || "accountState" in result) throw malformed();
@@ -355,8 +390,8 @@ export class MediarySyncV2Client {
       },
       putRecord: (coll, ek, { expectedRev, deleted, hlc, device, ct }, expectedIncarnation) => this.call<SyncSingleWriteResult>("PUT", record(coll, ek),
         { ...auth, cas: true, body: { expectedRev, deleted, hlc, device, ct, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
-      deleteRecord: (coll, ek, { expectedRev, hlc, device, ct }) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
-        { ...auth, cas: true, body: { expectedRev, hlc, device, ct } }),
+      deleteRecord: (coll, ek, { expectedRev, hlc, device, ct }, expectedIncarnation) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
+        { ...auth, cas: true, body: { expectedRev, hlc, device, ct, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
       request: item => this.call("POST", "requests", { ...auth, cas: true, body: item }),
       headBlob: id => this.call("HEAD", blob(id), auth),
       getBlob: id => this.call("GET", blob(id), auth),

@@ -79,25 +79,27 @@ it("preserves a pending job on malformed R2 pages, transport faults and D1 final
   try {
     await f.bucket.put(otherVault + "/safe", new ArrayBuffer(2));
     await f.bucket.put(vaultId + "/orphan", new ArrayBuffer(1));
-    f.sql.prepare("INSERT INTO blobs VALUES(?,'orphan',1,?)").run(vaultId, now);
+    f.sql.prepare("INSERT INTO blobs(vault_id,blob_id,size_bytes,created_at) VALUES(?,'orphan',1,?)").run(vaultId, now);
     vi.spyOn(f.bucket, "list")
       .mockResolvedValueOnce({ objects: [{ key: otherVault + "/safe" }], truncated: false })
       .mockResolvedValueOnce({ objects: [], truncated: true, cursor: "incomplete" });
     vi.spyOn(f.bucket, "delete").mockRejectedValueOnce(new Error("R2 failure"));
     for (let i = 0; i < 3; i++) {
-      await expect(maintain(f.store, f.bucket, now + i)).rejects.toThrow("maintenance incomplete");
+      // Advance past the persisted exponential backoff so each retry actually exercises the fault path.
+      const at = i === 0 ? now : now + 10 * 60_000 * (2 ** i);
+      await expect(maintain(f.store, f.bucket, at)).rejects.toThrow("maintenance incomplete");
       expect(f.bucket.objects.size).toBe(2);
       expect(f.snapshot().blobs).toHaveLength(1);
       expect(f.snapshot().vault_locks).toEqual([]);
       expect(f.sql.prepare("SELECT state FROM erase_jobs").pluck().get()).toBe("sweeping");
     }
     f.sql.exec("CREATE TRIGGER fail_tail BEFORE DELETE ON vaults BEGIN SELECT RAISE(ABORT,'rollback'); END");
-    await expect(maintain(f.store, f.bucket, now + 3)).rejects.toThrow("maintenance incomplete");
+    await expect(maintain(f.store, f.bucket, now + 6 * 60 * 60_000)).rejects.toThrow("maintenance incomplete");
     expect(f.sql.prepare("SELECT vault_id FROM sync_accounts").pluck().get()).toBe(vaultId);
     expect(f.sql.prepare("SELECT state FROM erase_jobs").pluck().get()).toBe("sweeping");
     expect([...f.bucket.objects.keys()]).toEqual([otherVault + "/safe"]);
     f.sql.exec("DROP TRIGGER fail_tail");
-    await maintain(f.store, f.bucket, now + 4);
+    await maintain(f.store, f.bucket, now + 12 * 60 * 60_000);
     expectGone(f.sql, vaultId);
   } finally { f.close(); }
 });
@@ -171,5 +173,51 @@ it("preserves the primary erase error if unlocking in finally fails", async () =
       return originalBatch(statements);
     });
     await expect(runErase(f.db, f.bucket, f.job, () => now)).rejects.toThrow("primary r2 fault");
+  } finally { f.close(); }
+});
+
+it("backs off 20 persistently failing erase jobs so the 21st healthy job finishes without starvation", async () => {
+  const { sweepPendingErases } = await import("./erase.js");
+  const f = fixture();
+  try {
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) {
+      const id = `v-${String(i).padStart(2, "0")}`;
+      ids.push(id);
+      f.sql.prepare("INSERT INTO sync_accounts(id,email_tag,email_box,created_at,expires_at) VALUES(?,?,x'01',0,?)")
+        .run(id, "tag-" + id, now - 181 * DAY);
+      f.sql.prepare("INSERT INTO vaults(id,auth_hash,incarnation,created_at,last_seen_at) VALUES(?,'h','inc',0,0)").run(id);
+      f.sql.prepare("UPDATE sync_accounts SET vault_id=?,kek_version=1,master_box=x'01' WHERE id=?").run(id, id);
+      f.sql.prepare("INSERT INTO erase_jobs(id,vault_id,incarnation,revision,reason,state,requested_at) VALUES(?,?,?,0,'retention','queued',?)")
+        .run("job-" + id, id, "inc", now - 21 + i);
+    }
+    const failing = new Set(ids.slice(0, 20));
+    const origList = f.bucket.list.bind(f.bucket);
+    vi.spyOn(f.bucket, "list").mockImplementation(async opts => {
+      const prefixId = opts.prefix.replace(/\/$/, "");
+      if (failing.has(prefixId)) throw new Error("persistent R2 failure for " + prefixId);
+      return origList(opts);
+    });
+    await expect(sweepPendingErases(f.db, f.bucket, () => now)).rejects.toThrow("Erase maintenance incomplete");
+    // The 21st job must have completed despite all 20 older jobs failing.
+    expect(f.sql.prepare("SELECT state FROM erase_jobs WHERE id='job-v-20'").pluck().get()).toBe("done");
+    expect(f.sql.prepare("SELECT count(*) FROM vaults WHERE id='v-20'").pluck().get()).toBe(0);
+    // All 20 failing jobs must have persisted attempts=1 and future next_attempt_at backoff.
+    const backedOff = f.sql.prepare("SELECT count(*) FROM erase_jobs WHERE state IN ('queued','sweeping') AND attempts=1 AND next_attempt_at>?").pluck().get(now);
+    expect(backedOff).toBe(20);
+  } finally { f.close(); }
+});
+
+it("prunes more than 1,000 expired otp_challenges across bounded batches in one call", async () => {
+  const { pruneControls } = await import("./retention.js");
+  const f = fixture();
+  try {
+    const insert = f.sql.prepare("INSERT INTO otp_challenges(id,email_tag,code_mac,client_tag,purpose,sent_at,expires_at,spent_at) VALUES(?,?,'m','c','login',?,?,?)");
+    const tx = f.sql.transaction(() => {
+      for (let i = 0; i < 1250; i++) insert.run(`ch-${i}`, `t-${i}`, now - 700_000, now - 100_000, now - 100_000);
+    });
+    tx();
+    await pruneControls(f.db, now);
+    expect(f.sql.prepare("SELECT count(*) FROM otp_challenges").pluck().get()).toBe(0);
   } finally { f.close(); }
 });

@@ -1,5 +1,5 @@
 import { verifyWebhook, WaffoPancake } from "@waffo/pancake-ts";
-import type { WaffoConfig } from "./billing-env.js";
+import { PORTAL_PATHS, type WaffoConfig } from "./billing-env.js";
 import { HttpError, MINUTE } from "./store.js";
 
 export const CHECKOUT_MS = 30 * MINUTE;
@@ -38,7 +38,7 @@ export async function checkoutSession(config: WaffoConfig, origin: string, ref: 
   // The low-level 0.25 API forwards productType even though its TS declaration
   // omits the property. Leave both payment methods available at the cashier.
   const input = { productId, productType: "onetime", currency: "CNY", buyerEmail, orderMerchantExternalId: ref,
-    language: "zh-Hans" as const, expiresInSeconds: CHECKOUT_MS / 1000, successUrl: origin + "/checkout?ref=" + ref };
+    language: "zh-Hans" as const, expiresInSeconds: CHECKOUT_MS / 1000, successUrl: origin + PORTAL_PATHS.checkout + "?ref=" + ref };
   const { checkoutUrl, expiresAt, sessionId } = await client(config).checkout.createSession(input, { idempotencyKey: ref });
   const until = Date.parse(expiresAt);
   const now = Date.now();

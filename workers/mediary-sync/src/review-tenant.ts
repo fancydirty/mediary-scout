@@ -33,16 +33,21 @@ function bindings(env: BillingBindings, root: BillingConfig) {
 }
 
 type Binding = ReturnType<typeof bindings>[number];
-function isolated(env: BillingBindings, tenant: Binding) {
-  const { db, bucket, tag, codeMac, from, until } = tenant;
+function isolatedStorage(env: BillingBindings, tenant: Binding) {
+  const { db, bucket, tag, from, until } = tenant;
   if (!db?.prepare || !db.batch || db === env.DB || !bucket?.list || !bucket.delete || !bucket.head || !bucket.get || !bucket.put ||
       bucket === env.BLOBS || env.APPLE_REVIEW_DB === env.PLAY_REVIEW_DB || env.APPLE_REVIEW_BLOBS === env.PLAY_REVIEW_BLOBS ||
-      !digest(tag) || !digest(codeMac) || env.APPLE_REVIEW_EMAIL_TAG === env.PLAY_REVIEW_EMAIL_TAG ||
-      env.APPLE_REVIEW_CODE_MAC === env.PLAY_REVIEW_CODE_MAC || !(from < until)) throw unavailable();
-  return { ...tenant, tag, codeMac, db, bucket };
+      !digest(tag) || env.APPLE_REVIEW_EMAIL_TAG === env.PLAY_REVIEW_EMAIL_TAG || !(from < until)) throw unavailable();
+  return { ...tenant, tag, db, bucket };
 }
 
-async function revoke(tenant: ReturnType<typeof isolated>, now: number) {
+function isolated(env: BillingBindings, tenant: Binding) {
+  const storage = isolatedStorage(env, tenant);
+  if (!digest(tenant.codeMac) || env.APPLE_REVIEW_CODE_MAC === env.PLAY_REVIEW_CODE_MAC) throw unavailable();
+  return { ...storage, codeMac: tenant.codeMac };
+}
+
+async function revoke(tenant: ReturnType<typeof isolatedStorage>, now: number) {
   const { db, tag } = tenant;
   const vault = "(SELECT vault_id FROM sync_accounts WHERE email_tag=?)";
   await batch(db, [
@@ -50,6 +55,10 @@ async function revoke(tenant: ReturnType<typeof isolated>, now: number) {
       AND account_id=(SELECT id FROM sync_accounts WHERE email_tag=?)`).bind(now, tag),
     db.prepare(`UPDATE device_slots SET session_hash=NULL,session_until=NULL,session_role=NULL
       WHERE session_hash IS NOT NULL AND vault_id=` + vault).bind(tag),
+    // Evict all non-host reviewer seats so restarting a review window admits new reviewers.
+    db.prepare(`UPDATE device_slots SET evicted_at=?
+      WHERE evicted_at IS NULL AND vault_id=${vault}
+        AND slot IS NOT (SELECT owner_slot FROM vaults WHERE id=device_slots.vault_id)`).bind(now, tag),
     db.prepare("DELETE FROM quick_logins WHERE vault_id=" + vault).bind(tag),
     db.prepare("UPDATE otp_challenges SET spent_at=? WHERE spent_at IS NULL AND email_tag=?").bind(now, tag),
   ]);
@@ -78,10 +87,14 @@ export async function selectTenant(request: Request, env: BillingBindings, root:
       throw forbidden();
     }
     const domain = (key: string, purpose: string) => mac(key, purpose, root.mode, t.platform, tenant.tag);
+    const [sessionKey, boxKey, rateKey] = await Promise.all([
+      domain(root.sessionKey, "review-installation"),
+      domain(root.boxKey, "review-email"),
+      domain(root.rateKey, "review-limit"),
+    ]);
     return {
       ...root, db: tenant.db, bucket: tenant.bucket, email: undefined, resend: undefined, recipients: null,
-      sessionKey: await domain(root.sessionKey, "review-installation"), boxKey: await domain(root.boxKey, "review-email"),
-      rateKey: await domain(root.rateKey, "review-limit"),
+      sessionKey, boxKey, rateKey,
       review: { platform: t.platform, tag: tenant.tag, codeMac: tenant.codeMac, scope: hint, until: t.until },
     };
   }
@@ -94,7 +107,7 @@ export async function maintainReviews(env: BillingBindings, config: BillingConfi
   for (const t of bindings(env, config)) {
     if (!t.configured || (t.enabled !== "1" && !t.db && !t.bucket)) continue;
     try {
-      const tenant = isolated(env, t);
+      const tenant = t.enabled === "1" ? isolated(env, t) : isolatedStorage(env, t);
       if (t.enabled !== "1" || now >= tenant.until) await revoke(tenant, now);
       await maintainManaged(tenant.db, tenant.bucket, now, clock);
     } catch (error) {

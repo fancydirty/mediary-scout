@@ -148,9 +148,15 @@ function json(value: unknown) {
   try { return typeof value === "string" && value.length <= 1800 ? JSON.parse(value) : null; }
   catch { return null; }
 }
-export function parseCueQuery(value: unknown, hostId: string, now: number): CueQuery | null {
+const CUE_QUERY_KEYS = new Set([
+  "hostId", "sentAt", "requestId", "mediaType", "tmdbId", "seasonNumber", "episodeNumber", "driveKey",
+]);
+
+export function parseCueQuery(value: unknown, hostId: string, now: number, options?: { strictKeys?: boolean }): CueQuery | null {
   const v = json(value);
-  if (!v || v.hostId !== hostId || !positive(v.sentAt) || v.sentAt > now + 5000 || now - v.sentAt > CUE_QUERY_TTL ||
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  if (options?.strictKeys && Object.keys(v).some(key => !CUE_QUERY_KEYS.has(key))) return null;
+  if (v.hostId !== hostId || !positive(v.sentAt) || v.sentAt > now + 5000 || now - v.sentAt > CUE_QUERY_TTL ||
     typeof v.requestId !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(v.requestId) ||
     !positive(v.tmdbId) || (v.mediaType !== "tv" && v.mediaType !== "anime") ||
     !positive(v.seasonNumber, 99) || (v.episodeNumber !== undefined && !positive(v.episodeNumber, 9999)) ||

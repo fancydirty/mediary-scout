@@ -14,9 +14,9 @@ const migrations = readdirSync(dir).filter(file => file.endsWith(".sql")).sort()
 const scripts = migrations.map(file => readFileSync(new URL(file, dir), "utf8"));
 const catalog = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
 
-it("reproduces all tables, indexes, views, triggers and constraints exactly via 0001..0006", () => {
-  expect(migrations).toHaveLength(6);
-  expect(migrations.at(-1)).toBe("0006_billing.sql");
+it("reproduces all tables, indexes, views, triggers and constraints exactly via 0001..0007", () => {
+  expect(migrations).toHaveLength(7);
+  expect(migrations.at(-1)).toBe("0007_billing_hardening.sql");
   expect(scripts.join("")).toBe(schema);
   const fresh = fixture();
   const updated = fixture("");
@@ -25,12 +25,13 @@ it("reproduces all tables, indexes, views, triggers and constraints exactly via 
     updated.sql.exec(`INSERT INTO vaults(id,auth_hash,incarnation,created_at,last_seen_at)
       VALUES('legacy','legacy','old',0,0);
       INSERT INTO device_slots(vault_id,slot,created_at,last_seen_at) VALUES('legacy','slot',0,0)`);
-    updated.sql.exec(scripts.at(-1)!);
+    updated.sql.exec(scripts[5]!);
+    updated.sql.exec(scripts[6]!);
     expect(updated.sql.prepare(catalog).all()).toEqual(fresh.sql.prepare(catalog).all());
-    expect(updated.sql.prepare("SELECT slot,kind,proof_tag,owner_verified,session_hash FROM device_slots").get())
-      .toEqual({ slot: "slot", kind: null, proof_tag: null, owner_verified: 0, session_hash: null });
+    expect(updated.sql.prepare("SELECT slot,kind,proof_tag,owner_verified,merge_allowed,session_hash FROM device_slots").get())
+      .toEqual({ slot: "slot", kind: null, proof_tag: null, owner_verified: 0, merge_allowed: 0, session_hash: null });
     expect(updated.sql.prepare("SELECT count(*) FROM sync_accounts").pluck().get()).toBe(0);
-    expect(() => updated.sql.exec(scripts.at(-1)!)).toThrow(/already exists/);
+    expect(() => updated.sql.exec(scripts[5]!)).toThrow(/already exists/);
   } finally { fresh.close(); updated.close(); }
 });
 
@@ -249,3 +250,67 @@ it("checks the ledger triggers against 60 independent FIFO balance streams of 75
     expect(sql.pragma("integrity_check", { simple: true })).toBe("ok");
   } finally { f.close(); }
 }, 60_000);
+
+it("commits full refunds cleanly after host logout (and at expires_at=0) while invalidating remaining viewers", () => {
+  const f = billingFixture();
+  try {
+    f.sql.prepare("INSERT INTO sync_accounts(id,email_tag,email_box,created_at,expires_at) VALUES('a1','tag-a1',x'01',0,0)").run();
+    const id = accountId(f.sql);
+    const v = activeCinema(f.sql, id, now);
+    // Simulate host logout: host pointer released, host session cleared, viewer session still live.
+    f.sql.prepare("UPDATE vaults SET owner_slot=NULL,host_epoch=host_epoch+1 WHERE id=?").run(v);
+    expect(f.sql.prepare("SELECT session_hash FROM device_slots WHERE vault_id=? AND slot='phone'").pluck().get(v)).not.toBeNull();
+    // Full refund reduces expires_at to now (0 remaining unused ms) while owner_slot is NULL.
+    expect(settle(f.sql, v + "-paid", now, true)).toBe(1);
+    expect(f.sql.prepare("SELECT state FROM pass_orders WHERE ref=?").pluck().get(v + "-paid")).toBe("refunded");
+    expect(f.sql.prepare("SELECT expires_at FROM sync_accounts WHERE id=?").pluck().get(id)).toBe(now);
+    expect(f.sql.prepare("SELECT session_hash,session_until,session_role FROM device_slots WHERE vault_id=? AND slot='phone'").get(v))
+      .toEqual({ session_hash: null, session_until: null, session_role: null });
+    expect(f.sql.prepare("SELECT count(*) FROM quick_logins WHERE vault_id=?").pluck().get(v)).toBe(0);
+    // Boundary check: expires_at=0 also clears any remaining session without triggering v2_issue_guard abort.
+    f.sql.prepare("UPDATE sync_accounts SET expires_at=0 WHERE id=?").run(id);
+    expect(f.sql.prepare("SELECT expires_at FROM sync_accounts WHERE id=?").pluck().get(id)).toBe(0);
+    // Partial refund shortening while a second order keeps expires_at > 0 also succeeds.
+    const v2 = "second-vault";
+    f.sql.prepare("INSERT INTO sync_accounts(id,email_tag,email_box,created_at,expires_at) VALUES('a2','tag-a2',x'01',0,0)").run();
+    order(f.sql, "a2", "o1", 30);
+    settle(f.sql, "o1", now);
+    order(f.sql, "a2", "o2", 30);
+    settle(f.sql, "o2", now);
+    f.sql.prepare("INSERT INTO vaults(id,auth_hash,incarnation,created_at,last_seen_at) VALUES(?,'h','inc',0,0)").run(v2);
+    f.sql.prepare("UPDATE sync_accounts SET vault_id=?,kek_version=1,master_box=x'01' WHERE id='a2'").run(v2);
+    seat(f.sql, v2, "host", "desktop");
+    f.sql.prepare("UPDATE vaults SET owner_slot='host',host_epoch=1,ready_at=? WHERE id=?").run(now, v2);
+    seat(f.sql, v2, "phone", "mobile");
+    issue(f.sql, v2, "phone", "viewer", now + 50 * DAY);
+    f.sql.prepare("UPDATE vaults SET owner_slot=NULL,host_epoch=2 WHERE id=?").run(v2);
+    expect(settle(f.sql, "o1", now, true)).toBe(1);
+    expect(f.sql.prepare("SELECT expires_at FROM sync_accounts WHERE id='a2'").pluck().get()).toBe(now + 30 * DAY);
+    expect(f.sql.prepare("SELECT session_hash FROM device_slots WHERE vault_id=? AND slot='phone'").pluck().get(v2)).toBeNull();
+  } finally { f.close(); }
+});
+
+it("rejects incomplete billing schemas missing core triggers and short CAS batch results", async () => {
+  const { hasBillingSchema, casOutcomes } = await import("./d1-store.js");
+  const { maxCompoundSelectTerms } = await import("./test-fixture.js");
+  const f = billingFixture();
+  try {
+    expect(await hasBillingSchema(f.db)).toBe(true);
+    f.sql.exec("DROP TRIGGER erase_finish");
+    await expect(hasBillingSchema(f.db)).rejects.toThrow("Incomplete billing schema");
+    expect(() => casOutcomes([{ coll: "title", ek: "k", expectedRev: 0, deleted: false, hlc: "h", device: "d", ct: "c" }], []))
+      .toThrow("Incomplete D1 CAS batch result");
+    // Verify pass_events_review partial index exists and is selected by SQLite query planner.
+    const plan = f.sql.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM pass_events WHERE env='test' AND ref='r' AND outcome='review'").all() as { detail: string }[];
+    expect(plan.some(row => row.detail.includes("pass_events_review"))).toBe(true);
+    // Verify compound SELECT term counter boundaries (4 allowed, 5 rejected, independent CTEs exempt).
+    expect(maxCompoundSelectTerms("SELECT 1 UNION SELECT 2 UNION ALL SELECT 3 INTERSECT SELECT 4")).toBe(4);
+    expect(maxCompoundSelectTerms("SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5")).toBe(5);
+    expect(maxCompoundSelectTerms(
+      "WITH a AS (SELECT 1 UNION SELECT 2 UNION SELECT 3), b AS (SELECT 4 UNION SELECT 5 UNION SELECT 6) SELECT * FROM a UNION SELECT * FROM b",
+    )).toBe(3);
+    await expect(f.db.prepare("SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4").all()).resolves.toMatchObject({ success: true });
+    await expect(f.db.prepare("SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5").all())
+      .rejects.toThrow("too many terms in compound SELECT");
+  } finally { f.close(); }
+});

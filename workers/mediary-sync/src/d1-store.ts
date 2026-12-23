@@ -27,17 +27,60 @@ const recordFields = "coll, ek, rev, seq, deleted, hlc, device, ct";
 const deviceFields = "slot, created_at, last_seen_at, evicted_at";
 // An unconfigured self-host may still be running the original five migrations.
 // Never infer a legacy schema from a DB error or a partial migration.
+const BILLING_TABLES = ["sync_accounts", "erase_jobs"] as const;
+const BILLING_TRIGGERS = ["erase_finish", "v2_issue_guard", "v2_shorten", "debit_pass", "credit_pass", "delete_account"] as const;
 export async function hasBillingSchema(db: D1Database): Promise<boolean> {
-  const result = await db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('sync_accounts','erase_jobs')").first<{ n: number }>();
-  if (result?.n === 0) return false;
-  if (result?.n !== 2) throw new Error("Incomplete billing schema");
+  const result = await db.prepare(`SELECT
+    coalesce(sum(CASE WHEN type='table' AND name IN ('sync_accounts','erase_jobs') THEN 1 ELSE 0 END),0) AS tables,
+    coalesce(sum(CASE WHEN type='trigger' AND name IN ('erase_finish','v2_issue_guard','v2_shorten','debit_pass','credit_pass','delete_account') THEN 1 ELSE 0 END),0) AS triggers
+    FROM sqlite_master`).first<{ tables: number; triggers: number }>();
+  const tables = result?.tables ?? 0;
+  const triggers = result?.triggers ?? 0;
+  if (tables === 0 && triggers === 0) return false;
+  if (tables !== BILLING_TABLES.length || triggers !== BILLING_TRIGGERS.length) {
+    throw new Error("Incomplete billing schema");
+  }
   return true;
 }
 
+export type RecordCasAuth =
+  | {
+    mode: "v1";
+    key: VaultKey;
+    billingSchema: boolean;
+    expectedIncarnation?: string;
+    owner?: { slot: string; initialize: boolean; leaseEk?: string };
+  }
+  | { mode: "v2"; incarnation: string };
+
+function buildRecordCasAccess(vaultId: string, auth: RecordCasAuth): { sql: string; values: Value[] } {
+  if (auth.mode === "v2") {
+    return { sql: "v.id=? AND v.incarnation=?", values: [vaultId, auth.incarnation] };
+  }
+  const legacy = auth.billingSchema
+    ? `NOT EXISTS (SELECT 1 FROM sync_accounts a WHERE a.vault_id=v.id)
+    AND NOT EXISTS (SELECT 1 FROM erase_jobs j WHERE j.vault_id=v.id AND j.state<>'done')`
+    : "1";
+  let sql = `v.id = ? AND v.auth_hash = ? AND v.wiping = 0 AND ${legacy} AND NOT EXISTS (SELECT 1 FROM vault_locks WHERE vault_id = v.id AND kind = 'wipe')`;
+  const values: Value[] = [auth.key.id, auth.key.authHash];
+  if (auth.expectedIncarnation !== undefined) {
+    sql += " AND v.incarnation = ?";
+    values.push(auth.expectedIncarnation);
+  }
+  if (auth.owner) {
+    sql += auth.owner.initialize
+      ? ` AND v.owner_slot = ? AND ${ownerIsLive} AND (v.cinema_ek IS NULL OR v.cinema_ek = ?)`
+      : ` AND (v.cinema_ek IS NULL OR (v.owner_slot = ? AND ${ownerIsLive}))`;
+    values.push(auth.owner.slot);
+    if (auth.owner.initialize) values.push(auth.owner.leaseEk ?? "");
+  }
+  return { sql, values };
+}
+
 // Both protocols share the same revision, sequence, tombstone and conflict
-// semantics. Authorization is supplied by the caller in the same D1 batch.
-export function recordCas(db: D1Database, vaultId: string, items: RecordInput[], now: number,
-  writeAccess: string, writeKey: Value[]) {
+// semantics. Authorization is built from a typed mode inside the same D1 batch.
+export function recordCas(db: D1Database, vaultId: string, items: RecordInput[], now: number, auth: RecordCasAuth) {
+  const { sql: writeAccess, values: writeKey } = buildRecordCasAccess(vaultId, auth);
   const stmt = (sql: string, ...values: Value[]) => db.prepare(sql).bind(...values);
   const statements: D1PreparedStatement[] = [];
   for (const item of items) {
@@ -61,6 +104,7 @@ export function recordCas(db: D1Database, vaultId: string, items: RecordInput[],
 }
 
 export function casOutcomes(items: RecordInput[], results: D1Result<unknown>[]) {
+  if (results.length < items.length * 2) throw new Error("Incomplete D1 CAS batch result");
   return items.map((_, i): CasResult => {
     const write = results[i * 2]?.results[0] as { rev: number; seq: number } | undefined;
     if (write) return { ok: true, rev: write.rev, seq: write.seq };
@@ -229,20 +273,16 @@ export function createD1Store(db: D1Database, billingSchema = true): SyncStore {
       return !vault?.results.length ? "unavailable" : rate?.results.length ? "ok" : "limited";
     },
     async writeRecords(key, items, now, expectedIncarnation, owner) {
-      // Incarnation and revision must both match in the same transaction.
-      let writeAccess = expectedIncarnation === undefined ? access : `${access} AND v.incarnation = ?`;
-      const writeKey = expectedIncarnation === undefined ? [key.id, key.authHash] : [key.id, key.authHash, expectedIncarnation];
-      if (owner) {
-        // Also guard each write inside the transaction, not just the
-        // asynchronous request preflight. Preserve pre-assignment sync.
-        writeAccess += owner.initialize
-          ? ` AND v.owner_slot = ? AND ${ownerIsLive} AND (v.cinema_ek IS NULL OR v.cinema_ek = ?)`
-          : ` AND (v.cinema_ek IS NULL OR (v.owner_slot = ? AND ${ownerIsLive}))`;
-        writeKey.push(owner.slot);
-        if (owner.initialize) writeKey.push(items[0]!.ek);
-      }
+      const casAuth: RecordCasAuth = {
+        mode: "v1",
+        key,
+        billingSchema,
+        ...(expectedIncarnation !== undefined ? { expectedIncarnation } : {}),
+        ...(owner ? { owner: { ...owner, ...(owner.initialize ? { leaseEk: items[0]!.ek } : {}) } } : {}),
+      };
+      const { sql: writeAccess, values: writeKey } = buildRecordCasAccess(key.id, casAuth);
       const statements = [stmt(`SELECT incarnation FROM vaults v WHERE ${writeAccess}`, ...writeKey)];
-      statements.push(...recordCas(db, key.id, items, now, writeAccess, writeKey));
+      statements.push(...recordCas(db, key.id, items, now, casAuth));
       if (owner?.initialize) {
         statements.push(stmt(`UPDATE vaults AS v SET cinema_ek = ? WHERE ${writeAccess}
           AND EXISTS (SELECT 1 FROM records r WHERE r.vault_id = v.id AND r.coll = 'lease' AND r.ek = ? AND r.deleted = 0)`,

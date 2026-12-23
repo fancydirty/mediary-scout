@@ -8,16 +8,22 @@ import { batch, guard, guardMiss } from "./d1-batch.js";
 import type { D1PreparedStatement } from "./d1-store.js";
 import { DAY, deviceEvicted, HttpError, MINUTE, paymentRequired, unauthorized, WRITE_LIMIT } from "./store.js";
 
+export const QUICK_LOGIN_TTL_MS = 2 * MINUTE;
+
 export type Kind = "desktop" | "nas" | "mobile";
 export interface Cinema {
   account_id: string; vault_id: string; incarnation: string; host_epoch: number;
   owner_slot: string | null; ready_at: number | null; expires_at: number;
 }
 export interface Member extends Cinema {
-  slot: string; kind: Kind; owner_verified: number; actual_role: LeaseBinding["role"];
+  slot: string; kind: Kind; owner_verified: number; merge_allowed: number; actual_role: LeaseBinding["role"];
   session_hash: string | null; session_until: number | null;
 }
 export interface DataSession extends Member { session_hash: string; session_until: number }
+
+export function canOwnerDesktopMerge(m: Pick<Member, "owner_verified" | "kind" | "merge_allowed">): boolean {
+  return m.owner_verified === 1 && m.kind === "desktop" && m.merge_allowed === 1;
+}
 export const changed = () => new HttpError(409, "assignment_changed");
 export const preparing = () => new HttpError(409, "cinema_not_ready");
 export const wiping = () => new HttpError(409, "cinema_wiping");
@@ -46,7 +52,7 @@ export async function installationMember(c: CinemaRequest, data = false, hostOnl
       !/^[1-9]\d*$/.test(epoch) || account.length > 64 || incarnation.length > 64) throw unauthorized();
   const hash = data ? await requestHash(request) : null;
   const m = await config.db.prepare(`SELECT a.id account_id,v.id vault_id,v.incarnation,v.host_epoch,v.owner_slot,v.ready_at,
-      a.expires_at,d.slot,d.kind,d.owner_verified,d.session_hash,d.session_until,d.evicted_at,v.wiping,
+      a.expires_at,d.slot,d.kind,d.owner_verified,d.merge_allowed,d.session_hash,d.session_until,d.evicted_at,v.wiping,
       m.actual_role,s.valid_until
     FROM sync_accounts a JOIN vaults v ON v.id=a.vault_id JOIN device_slots d ON d.vault_id=v.id
     LEFT JOIN v2_members m ON m.vault_id=v.id AND m.slot=d.slot
@@ -63,7 +69,7 @@ export async function installationMember(c: CinemaRequest, data = false, hostOnl
   if (data && !m.session_hash && m.host_epoch !== Number(epoch)) throw changed();
   if (hash && !m.session_hash) throw unauthorized();
   if (hostOnly === true && m.actual_role !== "host") throw forbidden();
-  if (hostOnly === "blob-put" && m.actual_role !== "host" && !(m.owner_verified === 1 && m.kind === "desktop")) {
+  if (hostOnly === "blob-put" && m.actual_role !== "host" && !canOwnerDesktopMerge(m)) {
     throw forbidden();
   }
   if (data) {
@@ -119,12 +125,13 @@ export async function dataBatch(c: CinemaRequest, m: DataSession, statements: D1
   }
 }
 
-export function claim(c: CinemaRequest, vault: string, slot: string, kind: Kind, verified: boolean, at: number) {
+export function claim(c: CinemaRequest, vault: string, slot: string, kind: Kind, verified: boolean, at: number,
+  mergeAllowed = false) {
   const { db } = c.config;
-  return [db.prepare(`INSERT INTO device_slots(vault_id,slot,kind,proof_tag,owner_verified,created_at,last_seen_at)
-    SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (
+  return [db.prepare(`INSERT INTO device_slots(vault_id,slot,kind,proof_tag,owner_verified,merge_allowed,created_at,last_seen_at)
+    SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (
       SELECT 1 FROM device_slots WHERE vault_id=? AND proof_tag=? AND evicted_at IS NULL)`)
-    .bind(vault, slot, kind, c.client.tag, Number(verified), at, at, vault, c.client.tag), guard(db)];
+    .bind(vault, slot, kind, c.client.tag, Number(verified), Number(mergeAllowed), at, at, vault, c.client.tag), guard(db)];
 }
 
 export function deviceLimit(error: unknown) {
@@ -143,7 +150,8 @@ export async function existingSeat(c: CinemaRequest, vault: string) {
 /** All fallible key work precedes the atomic seat/QR/host mutation. The
  * session guard then verifies the post-trigger role, epoch and exact expiry. */
 export async function issueDevice(c: CinemaRequest, state: Cinema, slot: string, role: Member["actual_role"],
-  master: Uint8Array, statements: D1PreparedStatement[], receipt?: { bucket: string; issued: number }) {
+  master: Uint8Array, statements: D1PreparedStatement[], receipt?: { bucket: string; issued: number; cutoff: number },
+  expectedSessionHash?: string | null) {
   const { config, client } = c;
   const { db } = config;
   const token = randomToken(), hash = await sha256Hex(token);
@@ -155,19 +163,27 @@ export async function issueDevice(c: CinemaRequest, state: Cinema, slot: string,
     epoch: state.host_epoch, role, session: hash }, c.challenge, at, state.expires_at, until);
   const now = c.clock();
   if (until <= now) throw unauthorized();
-  if (receipt && receipt.issued + 2 * MINUTE <= now) throw new HttpError(410, "ticket_expired");
+  if (receipt && (receipt.issued + QUICK_LOGIN_TTL_MS <= now || receipt.cutoff <= now)) {
+    throw new HttpError(410, "ticket_expired");
+  }
+  const hasSessionCas = expectedSessionHash !== undefined;
+  const readyIndex = statements.length + 2;
+  let results;
   try {
-    await batch(db, [
+    results = await batch(db, [
       ...statements,
       db.prepare(`UPDATE device_slots SET session_hash=?,session_role=?,session_until=?,last_seen_at=max(last_seen_at,?)
-        WHERE vault_id=? AND slot=? AND proof_tag=? AND evicted_at IS NULL AND EXISTS (
+        WHERE vault_id=? AND slot=? AND proof_tag=? AND evicted_at IS NULL
+          AND (?=0 OR session_hash IS ?) AND EXISTS (
           SELECT 1 FROM v2_members WHERE vault_id=? AND slot=? AND account_id=? AND incarnation=? AND host_epoch=?
             AND actual_role=? AND expires_at=? AND expires_at>? AND owner_slot=? AND (ready_at IS NOT NULL OR actual_role='host'))`)
-        .bind(hash, role, until, now, state.vault_id, slot, client.tag, state.vault_id, slot, state.account_id, state.incarnation,
+        .bind(hash, role, until, now, state.vault_id, slot, client.tag, Number(hasSessionCas),
+          expectedSessionHash ?? null, state.vault_id, slot, state.account_id, state.incarnation,
           state.host_epoch, role, state.expires_at, now, state.owner_slot),
       guard(db),
+      db.prepare("SELECT ready_at FROM vaults WHERE id=?").bind(state.vault_id),
       ...(receipt ? [db.prepare("INSERT INTO otp_window VALUES(?,?,?)")
-        .bind(receipt.bucket, receipt.issued, hash + ":" + state.host_epoch + ":" + state.expires_at), guard(db)] : []),
+        .bind(receipt.bucket, receipt.issued, `${hash}:${state.host_epoch}:${state.expires_at}:${receipt.cutoff}`), guard(db)] : []),
     ]);
   } catch (error) {
     if (deviceLimit(error)) throw full();
@@ -175,8 +191,9 @@ export async function issueDevice(c: CinemaRequest, state: Cinema, slot: string,
     throw error;
   }
   if (c.clock() >= until) throw unauthorized();
+  const readyAt = (results[readyIndex]?.results[0] as { ready_at: number | null } | undefined)?.ready_at;
   return Response.json({ accountId: state.account_id, vaultId: state.vault_id, deviceId: slot, slot, role,
     generation: state.incarnation, incarnation: state.incarnation, hostEpoch: state.host_epoch, ownerSlot: state.owner_slot,
-    ready: state.ready_at !== null, deviceSessionToken: token, sessionEnd: until, lease, serverTime: at,
+    ready: (readyAt !== undefined ? readyAt : state.ready_at) !== null, deviceSessionToken: token, sessionEnd: until, lease, serverTime: at,
     masterKey: base64Url(master) });
 }

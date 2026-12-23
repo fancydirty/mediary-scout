@@ -1,20 +1,49 @@
 import { batch, conditionalBatch, guard } from "./d1-batch.js";
 import type { D1Database } from "./d1-store.js";
-import { STALE_LOCK_MS, type BlobBucket } from "./store.js";
+import { MINUTE, STALE_LOCK_MS, type BlobBucket } from "./store.js";
 
 export interface EraseTarget { id: string; vault_id: string; incarnation: string }
+interface EraseRow extends EraseTarget { attempts: number }
 interface Claim extends EraseTarget { owner: string }
 
-/** Retry only jobs already admitted and frozen, without starting new retention work. */
+const SWEEP_BATCH_SIZE = 20;
+const SWEEP_MAX_BATCHES = 4;
+const MAX_BACKOFF_MS = 6 * 60 * MINUTE;
+
+function eraseBackoffMs(attempts: number): number {
+  return Math.min(MAX_BACKOFF_MS, MINUTE * (2 ** Math.min(Math.max(0, attempts), 9)));
+}
+
+/** Retry only jobs already admitted and frozen, without starting new retention work.
+ * Advances across multiple pages and backs off failing jobs so 20 broken jobs never
+ * starve later erases. */
 export async function sweepPendingErases(db: D1Database, bucket: BlobBucket, clock: () => number) {
-  const pending = await db.prepare(`SELECT id,vault_id,incarnation FROM erase_jobs j
-    WHERE state IN ('queued','sweeping') AND NOT EXISTS (
-      SELECT 1 FROM vault_locks l WHERE l.vault_id=j.vault_id AND l.acquired_at>?)
-    ORDER BY requested_at,id LIMIT 20`).bind(clock() - STALE_LOCK_MS).all<EraseTarget>();
-  if (!pending.success) throw new Error("Cannot read pending jobs");
   let failed = false;
-  for (const job of pending.results) {
-    try { await runErase(db, bucket, job, clock); } catch { failed = true; }
+  const seen = new Set<string>();
+  for (let page = 0; page < SWEEP_MAX_BATCHES; page++) {
+    const now = clock();
+    const pending = await db.prepare(`SELECT id,vault_id,incarnation,attempts FROM erase_jobs j
+      WHERE state IN ('queued','sweeping') AND next_attempt_at<=? AND NOT EXISTS (
+        SELECT 1 FROM vault_locks l WHERE l.vault_id=j.vault_id AND l.acquired_at>?)
+      ORDER BY next_attempt_at,requested_at,id LIMIT ${SWEEP_BATCH_SIZE}`)
+      .bind(now, now - STALE_LOCK_MS).all<EraseRow>();
+    if (!pending.success) throw new Error("Cannot read pending jobs");
+    const fresh = pending.results.filter(job => !seen.has(job.id));
+    if (!fresh.length) break;
+    for (const job of fresh) {
+      seen.add(job.id);
+      try {
+        await runErase(db, bucket, job, clock);
+      } catch {
+        failed = true;
+        const retryAt = clock() + eraseBackoffMs(job.attempts);
+        await batch(db, [
+          db.prepare(`UPDATE erase_jobs SET attempts=attempts+1,next_attempt_at=?
+            WHERE id=? AND state IN ('queued','sweeping')`).bind(retryAt, job.id),
+        ]).catch(() => undefined);
+      }
+    }
+    if (pending.results.length < SWEEP_BATCH_SIZE) break;
   }
   if (failed) throw new Error("Erase maintenance incomplete");
 }
