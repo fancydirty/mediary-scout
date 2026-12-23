@@ -95,6 +95,31 @@ const (
 	memoryBody    = 1 << 20
 )
 
+type writeErrorTracker struct {
+	w   io.Writer
+	err error
+}
+
+func (t *writeErrorTracker) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil {
+		t.err = err
+	}
+	return n, err
+}
+
+func copyStagedBody(src io.Reader, hash io.Writer, dst io.Writer, limit int64) (int64, int) {
+	tracker := &writeErrorTracker{w: dst}
+	rest, err := io.Copy(io.MultiWriter(hash, tracker), io.LimitReader(src, limit))
+	if err != nil {
+		if tracker.err != nil {
+			return rest, http.StatusInsufficientStorage
+		}
+		return rest, http.StatusBadRequest
+	}
+	return rest, 0
+}
+
 // Body-SHA256 is "-" only for bodyless GET/HEAD/OPTIONS. All other methods
 // hash the entire dechunked entity (including an empty entity) as lowercase
 // hex. No unsigned streaming exception. Stage large uploads in bounded chunks
@@ -137,9 +162,9 @@ func bindBody(r *http.Request) (digest string, cleanup func(), status int) {
 				os.Remove(file.Name())
 			}
 		}
-		rest, err := io.Copy(io.MultiWriter(hash, file), io.LimitReader(r.Body, maxBridgeBody+1-n))
-		if err != nil {
-			return "", cleanup, http.StatusBadRequest
+		rest, stageStatus := copyStagedBody(r.Body, hash, file, maxBridgeBody+1-n)
+		if stageStatus != 0 {
+			return "", cleanup, stageStatus
 		}
 		n += rest
 		if n > maxBridgeBody {

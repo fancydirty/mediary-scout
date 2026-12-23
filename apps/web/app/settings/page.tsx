@@ -911,28 +911,40 @@ async function CalibrationSection({ accountId }: { accountId: string }) {
   return <LibraryCalibrationPanel initial={job} />;
 }
 
+async function loadRemoteEntryState<T>(factory: () => { reconcile(): Promise<T> } | null) {
+  try {
+    const service = factory();
+    return { state: service ? await service.reconcile() : null, error: false };
+  } catch {
+    return { state: null, error: true };
+  }
+}
+
 async function RemoteAccessSection() {
   await connection();
   if (resolveIsDesktop() || isDemoMode() || !await resolveCurrentIsOwner()) return null;
   const repo = getWorkflowRepository();
-  if (!await canManageCinema(await getCurrentAccountId(), repo)) return null;
-  try {
-    const [privateState, publicState, passwordSet, h] = await Promise.all([
-      tailnetAccess()?.reconcile(), remoteAccess()?.reconcile(), hasLoginPassword(), headers(),
-    ]);
-    const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
-    return <section id="remote-access" className="m2-access">
-      <h2 className="m2-card-title">远程访问</h2>
-      {privateState && <RemoteAccessPanel kind="tailscale" initial={privateState} current={entry === "tailscale"} />}
-      {publicState && <RemoteAccessPanel kind="opentunnel" initial={publicState} current={entry === "opentunnel"} passwordSet={passwordSet} />}
-      <details className="m2-access-fold">
-        <summary>使用自建反代<ChevronRight size={16} /></summary>
-        <p className="m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
-      </details>
-    </section>;
-  } catch {
-    return <p role="alert" className="m2-pref-note">暂时读不到远程访问配置，请检查主机数据目录。</p>;
-  }
+  const manager = await canManageCinema(await getCurrentAccountId(), repo);
+  const [tailnetResult, opentunnelResult] = await Promise.all([
+    loadRemoteEntryState(tailnetAccess),
+    loadRemoteEntryState(remoteAccess),
+  ]);
+  if (!manager) return null;
+  const [passwordSet, h] = await Promise.all([hasLoginPassword(), headers()]);
+  const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
+  return <section id="remote-access" className="m2-access">
+    <h2 className="m2-card-title">远程访问</h2>
+    {tailnetResult.error
+      ? <p role="alert" className="m2-pref-note">暂时读不到 Tailscale 私网配置，请检查主机数据目录。</p>
+      : tailnetResult.state && <RemoteAccessPanel kind="tailscale" initial={tailnetResult.state} current={entry === "tailscale"} />}
+    {opentunnelResult.error
+      ? <p role="alert" className="m2-pref-note">暂时读不到 OpenTunnel 公网配置，请检查主机数据目录。</p>
+      : opentunnelResult.state && <RemoteAccessPanel kind="opentunnel" initial={opentunnelResult.state} current={entry === "opentunnel"} passwordSet={passwordSet} />}
+    <details className="m2-access-fold">
+      <summary>使用自建反代<ChevronRight size={16} /></summary>
+      <p className="m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
+    </details>
+  </section>;
 }
 
 async function VirtualEmbySection() {

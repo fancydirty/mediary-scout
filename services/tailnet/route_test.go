@@ -563,3 +563,27 @@ func TestBridgeBodyBoundaries(t *testing.T) {
 		t.Fatal("rejected body reached upstream")
 	}
 }
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestCopyStagedBodyErrorClassification(t *testing.T) {
+	hash := sha256.New()
+	if _, status := copyStagedBody(strings.NewReader("payload"), hash, failingWriter{err: errors.New("no space left")}, 1024); status != http.StatusInsufficientStorage {
+		t.Fatalf("destination write error: got %d want %d", status, http.StatusInsufficientStorage)
+	}
+	var dst bytes.Buffer
+	if _, status := copyStagedBody(failingReader{err: errors.New("client reset")}, hash, &dst, 1024); status != http.StatusBadRequest {
+		t.Fatalf("source read error: got %d want %d", status, http.StatusBadRequest)
+	}
+	var okBuf bytes.Buffer
+	n, status := copyStagedBody(strings.NewReader("ok"), hash, &okBuf, 1024)
+	if status != 0 || n != 2 || okBuf.String() != "ok" {
+		t.Fatalf("valid copy: got n=%d status=%d body=%q", n, status, okBuf.String())
+	}
+}

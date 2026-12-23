@@ -343,8 +343,8 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
     req.url = validated.target;
     req.headers = { ...validated.forwardHeaders };
     req.rawHeaders = Object.entries(req.headers).flat().filter((v): v is string => typeof v === "string");
-    let verdict;
-    try { verdict = await authorize(req); } catch { verdict = false; }
+    let verdict: boolean | "login";
+    try { verdict = await authorize(req); } catch { return deny(req, res, 503); }
     if ((req.destroyed && !req.complete) || res.destroyed || res.writableEnded || rejected.has(req.socket)) return;
     if (closing) return deny(req, res, 503);
     if (verdict === "login" && ["GET", "HEAD"].includes(validated.method)) {

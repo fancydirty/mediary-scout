@@ -114,3 +114,31 @@ it("rejects an otherwise valid login when the verified password changes before i
   expect(response.headers.has("set-cookie")).toBe(false);
   expect(await remoteBrowsers(repo)).toEqual([]);
 }, 30000);
+
+it("accepts a 16,360-character password at login with remember=true and preserves replacement session on stale logout", async () => {
+  const { runtime, login, change, logout } = await boot();
+  const longPassword = "p".repeat(16_360);
+  const tail = { host: "100.84.0.8", origin: "http://100.84.0.8" };
+  stampTailnetHeaders(tail, "direct");
+  expect((await change(request("password", tail, { password: longPassword }))).status).toBe(200);
+
+  const first = await login(request("login", remote, { password: longPassword, remember: true }));
+  expect(first.status).toBe(200);
+  const firstCookie = first.cookies.get(REMOTE_SESSION_COOKIE)!.value;
+  const firstRow = await runtime.browserSession(firstCookie, scope);
+  expect(firstRow).toBeTruthy();
+
+  const replacement = await login(request("login", remote, { password: longPassword, remember: false }));
+  expect(replacement.status).toBe(200);
+  const replacementCookie = replacement.cookies.get(REMOTE_SESSION_COOKIE)!.value;
+
+  const staleLogout = await logout(request(
+    "logout",
+    { ...remote, cookie: REMOTE_SESSION_COOKIE + "=" + replacementCookie },
+    { sessionKey: deviceKey(firstRow!.id) },
+  ));
+  expect(staleLogout.status).toBe(409);
+  expect(await staleLogout.json()).toEqual({ ok: false, mismatch: true });
+  expect(staleLogout.headers.has("set-cookie")).toBe(false);
+  expect(await runtime.browserSession(replacementCookie, scope)).toBeTruthy();
+}, 30000);

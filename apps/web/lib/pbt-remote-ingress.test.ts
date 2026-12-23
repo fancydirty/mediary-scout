@@ -717,8 +717,10 @@ describe("remote-ingress loopback end-to-end property", () => {
                 mwSubreq: null,
               });
             } else {
-              expect(resp.status).toBe(403);
-              expect(resp.body).toBe("Forbidden");
+              const expectedStatus = mode === "throw" ? 503 : 403;
+              const expectedBody = mode === "throw" ? "Service Unavailable" : "Forbidden";
+              expect(resp.status).toBe(expectedStatus);
+              expect(resp.body).toBe(expectedBody);
               expect(resp.body).not.toContain("127.0.0.1");
               expect(resp.body).not.toContain(String(upstreamPort));
               expect(resp.body).not.toContain("DB secret");

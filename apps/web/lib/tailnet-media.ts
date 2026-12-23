@@ -7,12 +7,16 @@ function proof() {
   return (app[proofKey] ??= randomBytes(32).toString("base64url"));
 }
 
-export type TailnetPath = "direct" | "peer-relay" | "private-derp" | "derp" | "unknown";
+export const TAILNET_PATHS = ["direct", "peer-relay", "private-derp", "derp", "unknown"] as const;
+export type TailnetPath = (typeof TAILNET_PATHS)[number];
+const TAILNET_PATH_SET = new Set<string>(TAILNET_PATHS);
+
+export function isTailnetPath(value: unknown): value is TailnetPath {
+  return typeof value === "string" && TAILNET_PATH_SET.has(value);
+}
 
 function parse(value: unknown): TailnetPath {
-  return value === "direct" || value === "peer-relay" || value === "private-derp" || value === "derp"
-    ? value
-    : "unknown";
+  return isTailnetPath(value) ? value : "unknown";
 }
 
 // The edge removes every caller-provided x-mediary-* header. Only the

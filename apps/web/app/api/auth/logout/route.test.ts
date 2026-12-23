@@ -66,4 +66,29 @@ describe("POST /api/auth/logout", () => {
     expect(await res.json()).toEqual({ok:false});
     expect(res.headers.has("set-cookie")).toBe(false);
   });
+
+  it("refuses to clear a replacement cookie when expected sessionKey does not match", async () => {
+    vi.mocked(runtime.logoutSession).mockResolvedValueOnce("mismatch");
+    const sessionKey = "a".repeat(43);
+    const res = await POST(new NextRequest("https://private.example/api/auth/logout", {
+      method: "POST",
+      headers: {
+        host: "private.example",
+        origin: "https://private.example",
+        "x-forwarded-proto": "https",
+        "x-mediary-remote": "opentunnel",
+        "content-type": "application/json; charset=utf-8",
+        cookie: "__Host-mt_session=new-session",
+      },
+      body: JSON.stringify({ sessionKey }),
+    }));
+    expect(runtime.logoutSession).toHaveBeenCalledWith(
+      "new-session",
+      { remoteEntry: "opentunnel", remoteOrigin: "https://private.example" },
+      sessionKey,
+    );
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ ok: false, mismatch: true });
+    expect(res.headers.has("set-cookie")).toBe(false);
+  });
 });

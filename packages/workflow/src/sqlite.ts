@@ -478,14 +478,18 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   /** Idempotent column migrations for existing on-disk SQLite databases (e.g. Electron installs). */
   private ensureMigrations(): void {
-    const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
-    if (!sessionCols.some(c => c.name === "remote_device")) this.db.exec("ALTER TABLE sessions ADD COLUMN remote_device TEXT");
     this.db.transaction(() => {
+      const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+      if (!sessionCols.some(c => c.name === "remote_device")) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN remote_device TEXT");
+      }
       for (const column of ["remote_entry", "remote_origin"]) {
-        if (!sessionCols.some(c => c.name === column)) this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
+        if (!sessionCols.some(c => c.name === column)) {
+          this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
+        }
       }
       this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL");
-    })();
+    }).immediate();
     const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
     if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
     const copyCols = new Set(
@@ -2118,11 +2122,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
+  private sessionFromRow(row: Record<string, unknown>): Session {
+    return {
+      ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+      ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      id: String(row.id),
+      accountId: String(row.account_id),
+      expiresAt: String(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
   async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
-    return this.db.prepare(
-      `SELECT id, account_id AS accountId, expires_at AS expiresAt, created_at AS createdAt, remote_device AS remoteDevice, remote_origin AS remoteOrigin, remote_entry AS remoteEntry
+    const rows = this.db.prepare(
+      `SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry
        FROM sessions WHERE account_id = ? AND expires_at > ? AND remote_device IS NOT NULL ORDER BY created_at DESC`,
-    ).all(accountId, now) as Session[];
+    ).all(accountId, now) as Array<Record<string, unknown>>;
+    return rows.map(row => this.sessionFromRow(row));
   }
 
   async createSession(session: Session, expectedHash?: string): Promise<boolean> {
@@ -2137,17 +2154,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const row = this.db
       .prepare("SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry FROM sessions WHERE id = ?")
       .get(id) as Record<string, unknown> | undefined;
-    return row
-      ? {
-          ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
-          ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-          ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
-          id: String(row.id),
-          accountId: String(row.account_id),
-          expiresAt: String(row.expires_at),
-          createdAt: String(row.created_at),
-        }
-      : null;
+    return row ? this.sessionFromRow(row) : null;
   }
 
   async deleteSession(id: string): Promise<void> {

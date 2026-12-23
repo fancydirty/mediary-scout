@@ -33,6 +33,19 @@ function remember(ticket?: string) {
   try { if (ticket) sessionStorage.setItem(slot, ticket); else sessionStorage.removeItem(slot); } catch { /* optional reload recovery */ }
 }
 
+function setupInstructionText(opts: { ticket: boolean; copied: boolean; agentOrigin: string | null | undefined }): string {
+  if (opts.ticket) {
+    return "将指令粘贴到编程助手，10 分钟内回到这里核对号码。请确保助手能连接指令中的主机地址。";
+  }
+  if (opts.copied) {
+    return "粘贴到可连接影院主机的编程助手，配置完成后回到这里。";
+  }
+  if (opts.agentOrigin?.startsWith("http://127.")) {
+    return "请在影院主机或容器内运行助手。也可通过 MEDIA_TRACK_LAN_ORIGIN 指定助手能连接的局域网地址。";
+  }
+  return "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。";
+}
+
 export function SourceSetup({ desktop, agentOrigin, missing, repair, children, configured, publicSearch }: {
   desktop: boolean; agentOrigin: string | null; missing: string[]; repair: boolean; children: ReactNode; configured: boolean; publicSearch?: boolean;
 }) {
@@ -185,9 +198,7 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
                     {show && <textarea ref={promptField} readOnly value={prompt} onFocus={event => event.currentTarget.select()}
                       aria-label="给编程助手的指令" rows={5} className="m2-input mt-3 w-full resize-y text-[13px]" />}
                     <p className="m2-pref-note mt-2" role="status">
-                      {ticket ? "将指令粘贴到编程助手，10 分钟内回到这里核对号码。请确保助手能连接指令中的主机地址。" :
-                        copied ? "粘贴到可连接影院主机的编程助手，配置完成后回到这里。" :
-                          agentOrigin?.startsWith("http://127.") ? "请在影院主机或容器内运行助手。也可通过 MEDIA_TRACK_LAN_ORIGIN 指定助手能连接的局域网地址。" : "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。"}
+                      {setupInstructionText({ ticket: !!ticket, copied, agentOrigin })}
                     </p>
                   </>
                 ) : <p className="m2-pref-note">暂时无法确认助手可用的主机地址，仍可手动配置。</p>}

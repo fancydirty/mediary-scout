@@ -2,7 +2,7 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { buildThrottleKey } from "../../../../lib/login-throttle";
 import { browserLabel } from "../../../../lib/remote-identity";
-import { isRemoteRequest, publicScope, REMEMBER_SECONDS, sessionCookieName } from "../../../../lib/request-boundary";
+import { isRemoteRequest, LOGIN_BODY_LIMIT_BYTES, publicScope, REMEMBER_SECONDS, sessionCookieName } from "../../../../lib/request-boundary";
 import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import { hasLoginPassword, isCookieSecure, loginAccount } from "../../../../lib/workflow-runtime";
 
@@ -18,7 +18,7 @@ export async function POST(request: NextRequest) {
   if (h.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return fail("请求必须使用 JSON 格式", 415);
   let body: { password?: unknown; remember?: unknown } | null;
   try {
-    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, 16 * 1024)));
+    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, LOGIN_BODY_LIMIT_BYTES)));
   } catch (error) {
     return fail("请检查登录信息。", error instanceof BodyTooLargeError ? 413 : 400);
   }
@@ -30,9 +30,14 @@ export async function POST(request: NextRequest) {
   const key = buildThrottleKey(h, "");
   const agent = h.get("user-agent") ?? "";
   const remember = body.remember === true;
-  const result = scope?.remoteEntry === "opentunnel"
-    ? await (await import("../../../../lib/remote-access")).remoteAccess()?.login(body.password, key, scope.remoteOrigin, agent, remember)
-    : await loginAccount("", body.password, key, scope ? { ...scope, remember, remoteDevice: browserLabel(agent) } : undefined);
+  let result: Awaited<ReturnType<typeof loginAccount>> | null | undefined;
+  try {
+    result = scope?.remoteEntry === "opentunnel"
+      ? await (await import("../../../../lib/remote-access")).remoteAccess()?.login(body.password, key, scope.remoteOrigin, agent, remember)
+      : await loginAccount("", body.password, key, scope ? { ...scope, remember, remoteDevice: browserLabel(agent) } : undefined);
+  } catch {
+    return fail("暂时无法创建登录会话，请重试。", 503);
+  }
   if (!result) return fail("远程访问已关闭。", 403);
   if (!result.ok) return fail(result.error, 401);
   const response = NextResponse.json({ ok: true }, { headers });

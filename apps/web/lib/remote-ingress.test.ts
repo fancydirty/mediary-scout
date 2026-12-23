@@ -163,7 +163,7 @@ describe("openRemoteIngress — loopback integration & security", () => {
     expect(ingress.port).not.toBe(upstreamPort);
   });
 
-  it("calls authorize only for valid requests, rejects false/throw uniformly with 403, and resists post-auth header mutation", async () => {
+  it("calls authorize only for valid requests, returns 403 on denial and 503 on throw without leaking errors, and resists post-auth header mutation", async () => {
     const upstreamSpy = vi.fn();
     const authSpy = vi.fn(async (req: IncomingMessage) => {
       // Authorize sees exact canonical URL and sanitized headers
@@ -210,14 +210,14 @@ describe("openRemoteIngress — loopback integration & security", () => {
     expect(denied.headers["connection"]).toBe("close");
     expect(upstreamSpy).not.toHaveBeenCalled();
 
-    // authorize throws -> IDENTICAL 403 + generic body, zero error/address leakage
+    // authorize throws -> 503 + generic body, zero error/address leakage
     const threw = await sendHttpRequest({
       port: ingress.port,
       path: "/api/throw",
       headers: { Host: HOSTNAME },
     });
-    expect(threw.status).toBe(403);
-    expect(threw.body.toString("utf8")).toBe("Forbidden");
+    expect(threw.status).toBe(503);
+    expect(threw.body.toString("utf8")).toBe("Service Unavailable");
     expect(threw.body.toString("utf8")).not.toContain("127.0.0.1");
     expect(threw.body.toString("utf8")).not.toContain("5432");
     expect(threw.body.toString("utf8")).not.toContain("sensitive");

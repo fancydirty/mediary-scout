@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_ACCOUNT_ID } from "@media-track/workflow";
 import { stampTailnetHeaders } from "../lib/tailnet-media";
-import { clearTmdbApiKeyAction, regenerateVirtualEmbyTokenAction, removeConnectorAction,
+import { clearTmdbApiKeyAction, connectGuangYaAction, connectPan123TokenAction, connectQuarkAction, connectTianyiSsonAction, connectUcAction, regenerateVirtualEmbyTokenAction, removeConnectorAction,
   setVirtualEmbyEnabledAction, unbindStorageAction } from "./actions";
 import { saveAutoUpdateAction, startUpdateAction } from "./update-actions";
 import { getWorkflowRepository, TMDB_API_KEY_SETTING_KEY } from "../lib/workflow-runtime";
@@ -30,6 +30,17 @@ it.each(["direct", "peer-relay", "private-derp", "derp", "unknown"])("grants hos
   expect((await saveAutoUpdateAction(true,"04:00")).ok).toBe(false);
   expect(await repo.getAccountSetting(DEFAULT_ACCOUNT_ID, TMDB_API_KEY_SETTING_KEY)).toBe("placeholder");
   expect(state.update).not.toHaveBeenCalled();
+  const connectResults = [
+    await connectQuarkAction("cookie"),
+    await connectUcAction("cookie"),
+    await connectGuangYaAction("access", "refresh"),
+    await connectTianyiSsonAction("sson"),
+    await connectPan123TokenAction("token"),
+  ];
+  for (const res of connectResults) {
+    expect(res.ok).toBe(false);
+    expect(res.message, JSON.stringify(connectResults)).toContain("未登录");
+  }
   stampTailnetHeaders(raw,path);
   state.headers = new Headers(raw);
   expect((await clearTmdbApiKeyAction()).success).toBe(true);

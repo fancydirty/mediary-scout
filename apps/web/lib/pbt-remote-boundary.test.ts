@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { proxy } from "../proxy";
 import { isRemoteRequest } from "./workflow-runtime";
+import { isPublicRequest, publicScope } from "./request-boundary";
 import { isVirtualEmbyPathname } from "./remote-ingress";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -33,5 +34,33 @@ describe("OpenTunnel must never inherit LAN trust", () => {
   it("keeps native player aliases separate from protected web routes", () => {
     for (const p of ["/emby", "/Emby/Users","/Items","/System/Info/Public","/Videos/id/stream","/Users/AuthenticateByName"]) expect(isVirtualEmbyPathname(p)).toBe(true);
     for (const p of ["/","/api","/settings","/login","/search","/System"]) expect(isVirtualEmbyPathname(p)).toBe(false);
+  });
+  it("normalizes default HTTPS port 443 when resolving publicScope", () => {
+    expect(publicScope(new Headers({
+      host: "cinema.example:443",
+      "x-forwarded-host": "cinema.example",
+      "x-forwarded-proto": "https",
+      "x-mediary-remote": "opentunnel",
+    }))).toEqual({ remoteEntry: "opentunnel", remoteOrigin: "https://cinema.example" });
+    expect(publicScope(new Headers({
+      host: "CINEMA.EXAMPLE:443",
+      "x-forwarded-proto": "https",
+      "cf-ray": "ray-1",
+    }))).toEqual({ remoteEntry: "proxy", remoteOrigin: "https://cinema.example" });
+    expect(publicScope(new Headers({
+      host: "cinema.example:8443",
+      "x-forwarded-host": "cinema.example",
+      "x-forwarded-proto": "https",
+      "x-mediary-remote": "opentunnel",
+    }))).toBeNull();
+    expect(publicScope(new Headers({
+      host: "cinema.example/evil",
+      "x-forwarded-proto": "https",
+      "x-mediary-remote": "opentunnel",
+    }))).toBeNull();
+    expect(isPublicRequest("GET", "/login", false)).toBe(true);
+    expect(isPublicRequest("GET", "/login", true)).toBe(false);
+    expect(isPublicRequest("POST", "/api/auth/logout", false)).toBe(true);
+    expect(isPublicRequest("POST", "/api/auth/password", false)).toBe(false);
   });
 });

@@ -29,8 +29,14 @@ export function resolveSettingsTab(
 ): SettingsTabId {
   const visibility = typeof visible === "boolean" ? { update: visible } : visible;
   const tabs = visibleSettingsTabs(visibility, viewer);
-  const requested = (hash === "#remote-access" || hash === "#tailnet" || !param && hash === "#access-password") ? "update"
-    : param === "services" ? (hash === "#llm" || hash === "#companion-channels" ? "cue" : "drives") : param;
+  let requested: string | null | undefined;
+  if (hash === "#remote-access" || hash === "#tailnet" || (!param && hash === "#access-password")) {
+    requested = "update";
+  } else if (param === "services") {
+    requested = hash === "#llm" || hash === "#companion-channels" ? "cue" : "drives";
+  } else {
+    requested = param;
+  }
   if (viewer && (requested === "drives" || requested === "patrol")) return visibility.sync ? "sync" : "playback";
   return tabs.find(tab => tab.id === requested)?.id ?? (viewer ? "playback" : DEFAULT_SETTINGS_TAB);
 }

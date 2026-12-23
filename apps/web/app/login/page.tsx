@@ -7,8 +7,23 @@ import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
 import "./login.css";
 
+type GateEntry = "opentunnel" | "proxy" | null;
+
+function gateHeading(state: "unknown" | "setup" | "ready", locked: boolean): string {
+  if (state === "unknown") return "暂时无法确认访问状态";
+  if (state === "setup") return "尚未设置访问密码";
+  return locked ? "此浏览器已锁定" : "解锁影院";
+}
+
+function publicLabel(entry: GateEntry): string {
+  if (entry === "opentunnel") return "OpenTunnel 公网";
+  if (entry === "proxy") return "自建反代";
+  return "公网访问";
+}
+
 export default function LoginPage() {
   const [state, setState] = useState<"loading" | "unknown" | "setup" | "ready">("loading");
+  const [entry, setEntry] = useState<GateEntry>(null);
   const [visible, setVisible] = useState(false);
   const [recovery, setRecovery] = useState(false);
   const [error, setError] = useState("");
@@ -28,8 +43,9 @@ export default function LoginPage() {
         const data = await res.json();
         if (!res.ok || typeof data.passwordSet !== "boolean") throw Error();
         if (data.remote === false) return location.replace("/");
+        setEntry(data.entry === "opentunnel" || data.entry === "proxy" ? data.entry : null);
         setState(data.passwordSet ? "ready" : "setup");
-      }).catch(() => { if (!controller.signal.aborted) setState("unknown"); });
+      }).catch(() => { if (!controller.signal.aborted) { setEntry(null); setState("unknown"); } });
     return () => { controller.abort(); window.removeEventListener("hashchange", clearLegacy); };
   }, []);
 
@@ -56,9 +72,8 @@ export default function LoginPage() {
     <header><MediaryWordmark /></header>
     <section className="gate-content" aria-labelledby="gate-heading">
       {state === "loading" ? <LoaderCircle className="animate-spin" aria-label="正在确认访问状态" /> : <>
-        <div className="entry-line"><Globe2 size={15} />{publicLabel()}</div>
-        <h1 id="gate-heading">{state === "unknown" ? "暂时无法确认访问状态" : state === "setup" ? "尚未设置访问密码" :
-          locked ? "此浏览器已锁定" : "解锁影院"}</h1>
+        <div className="entry-line"><Globe2 size={15} />{publicLabel(entry)}</div>
+        <h1 id="gate-heading">{gateHeading(state, locked)}</h1>
         {state !== "ready" ? <>
           <p className="gate-note">{state === "setup"
             ? "请从本机、局域网或 Tailscale 私网打开主机，在「设置 → 更新与安全 → 访问锁」中设置实例访问密码，然后刷新本页。"
@@ -92,8 +107,4 @@ export default function LoginPage() {
       </DialogContent>
     </Dialog>
   </main>;
-}
-
-function publicLabel() {
-  return location.hostname.endsWith(".opentunnel.xyz") ? "OpenTunnel 公网" : "自建反代";
 }

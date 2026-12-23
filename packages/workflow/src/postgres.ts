@@ -2016,14 +2016,26 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  private sessionFromRow(row: Record<string, unknown>): Session {
+    return {
+      ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+      ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      id: String(row.id),
+      accountId: String(row.account_id),
+      expiresAt: String(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
   async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
     await this.ensureSchema();
-    const result = await this.pool.query<Session>(
-      `SELECT id, account_id AS "accountId", expires_at AS "expiresAt", created_at AS "createdAt", remote_device AS "remoteDevice", remote_origin AS "remoteOrigin", remote_entry AS "remoteEntry"
+    const result = await this.pool.query(
+      `SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry
        FROM sessions WHERE account_id = $1 AND expires_at > $2 AND remote_device IS NOT NULL ORDER BY created_at DESC`,
       [accountId, now],
     );
-    return result.rows;
+    return result.rows.map(row => this.sessionFromRow(row));
   }
 
   async createSession(session: Session, expectedHash?: string): Promise<boolean> {
@@ -2047,17 +2059,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       [id],
     );
     const row = result.rows[0];
-    return row
-      ? {
-          ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
-          ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-          ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
-          id: String(row.id),
-          accountId: String(row.account_id),
-          expiresAt: String(row.expires_at),
-          createdAt: String(row.created_at),
-        }
-      : null;
+    return row ? this.sessionFromRow(row) : null;
   }
 
   async deleteSession(id: string): Promise<void> {

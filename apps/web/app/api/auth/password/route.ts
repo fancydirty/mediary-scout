@@ -1,6 +1,6 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { isRemoteRequest, REMOTE_SESSION_COOKIE } from "../../../../lib/request-boundary";
+import { isRemoteRequest, PASSWORD_BODY_LIMIT_BYTES, REMOTE_SESSION_COOKIE } from "../../../../lib/request-boundary";
 import { verifiedTailnet } from "../../../../lib/tailnet-media";
 import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
 import {
@@ -18,7 +18,7 @@ export async function POST(request: NextRequest) {
     return fail("请求必须使用 JSON 格式", 415);
   let body: { password?: unknown; clear?: unknown } | null;
   try {
-    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, 16384)));
+    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, PASSWORD_BODY_LIMIT_BYTES)));
   } catch (error) {
     return fail("请检查请求。", error instanceof BodyTooLargeError ? 413 : 400);
   }

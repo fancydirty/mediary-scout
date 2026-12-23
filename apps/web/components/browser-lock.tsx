@@ -5,7 +5,15 @@ import { MediaryWordmark } from "./mediary-brand";
 import { Button } from "./ui/button";
 
 const signal = "mediary:browser-lock";
+const LOCKING_WATCHDOG_MS = 14_000;
 type Phase = "open" | "unreachable" | "locking" | "retry" | "locked";
+
+const LOCK_HEADINGS: Record<Exclude<Phase, "open">, string> = {
+  retry: "暂时无法确认锁定",
+  unreachable: "暂时无法确认访问状态",
+  locked: "此浏览器已锁定",
+  locking: "正在锁定此浏览器…",
+};
 
 export function lockBrowser(alreadyRevoked = false) {
   window.dispatchEvent(new CustomEvent(signal, { detail: alreadyRevoked }));
@@ -17,13 +25,33 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
   const [phase, setPhase] = useState<Phase>("open");
   const verify = useRef<() => void>(() => {});
   useEffect(() => {
-    let generation = 0, locking = false;
+    let generation = 0;
+    let locking = false;
+    let settled = false;
+    let disposed = false;
+    let lockWatchdog: ReturnType<typeof setTimeout> | undefined;
     const storageKey = signal + ":" + sessionKey;
     const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(storageKey) : null;
+    function clearWatchdog() {
+      if (lockWatchdog !== undefined) {
+        clearTimeout(lockWatchdog);
+        lockWatchdog = undefined;
+      }
+    }
     function apply(next: Phase) {
-      if (next === "locking" || next === "retry" || next === "locked") {
+      if (disposed || (next === "locking" && settled)) return;
+      if (next === "locking") {
         locking = true;
         ++generation;
+        clearWatchdog();
+        lockWatchdog = setTimeout(() => {
+          if (!disposed && !settled) apply("retry");
+        }, LOCKING_WATCHDOG_MS);
+      } else if (next === "retry" || next === "locked") {
+        locking = true;
+        if (next === "locked") settled = true;
+        ++generation;
+        clearWatchdog();
       }
       delete document.documentElement.dataset.browserHidden;
       setPhase(next);
@@ -31,20 +59,35 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     }
     function publish(next: "locking" | "retry" | "locked") {
       try { localStorage.setItem(storageKey, next); } catch { /* BroadcastChannel still works */ }
-      channel?.postMessage(next);
-      apply(next);
+      if (!disposed && channel) {
+        try { channel.postMessage(next); } catch { /* closing channel must not turn a completed lock into retry */ }
+      }
+      if (!disposed) apply(next);
     }
     async function lock(event: Event) {
       if ((event as CustomEvent<boolean>).detail) return publish("locked");
       publish("locking");
+      let next: "locked" | "retry" = "retry";
       try {
-        const res = await fetch("/api/auth/logout", { method: "POST", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(12000) });
-        if (!res.ok || (await res.json()).ok !== true) throw Error();
-        publish("locked");
-      } catch { publish("retry"); }
+        const res = await fetch("/api/auth/logout", {
+          method: "POST",
+          redirect: "error",
+          cache: "no-store",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionKey }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const data = await res.json().catch(() => null);
+        if ((res.ok && data?.ok === true) || (res.status === 409 && data?.mismatch === true)) {
+          next = "locked";
+        }
+      } catch {
+        next = "retry";
+      }
+      publish(next);
     }
     async function check(cover = true) {
-      if (locking || document.hidden) return;
+      if (locking || document.hidden || disposed) return;
       const current = ++generation;
       if (cover) document.documentElement.dataset.browserHidden = "true";
       try {
@@ -85,7 +128,9 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     window.addEventListener("pageshow", show);
     document.addEventListener("visibilitychange", visible);
     return () => {
+      disposed = true;
       ++generation;
+      clearWatchdog();
       channel?.close();
       clearInterval(timer);
       clearTimeout(expiry);
@@ -98,15 +143,33 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     };
   }, [sessionKey, expiresAt]);
 
-  if (phase === "open") return children;
-  return <main className="m2-cinema-lock">
-    <header><MediaryWordmark /></header>
-    <section role="status">
-      <h1>{phase === "retry" ? "暂时无法确认锁定" : phase === "unreachable" ? "暂时无法确认访问状态" :
-        phase === "locked" ? "此浏览器已锁定" : "正在锁定此浏览器…"}</h1>
-      {phase === "retry" && <><p>页面已遮挡。重新连接后，请重试以撤销网页会话。</p>
-        <Button onClick={() => lockBrowser()}>重试锁定</Button></>}
-      {phase === "unreachable" && <Button onClick={() => verify.current()}>重试</Button>}
-    </section>
-  </main>;
+  const keepMounted = phase === "open" || phase === "unreachable";
+  return (
+    <>
+      {keepMounted && (
+        <div
+          style={{ display: phase === "unreachable" ? "none" : "contents" }}
+          hidden={phase === "unreachable"}
+          inert={phase === "unreachable" ? true : undefined}
+        >
+          {children}
+        </div>
+      )}
+      {phase !== "open" && (
+        <main className="m2-cinema-lock">
+          <header><MediaryWordmark /></header>
+          <section role="status">
+            <h1>{LOCK_HEADINGS[phase]}</h1>
+            {phase === "retry" && (
+              <>
+                <p>页面已遮挡。重新连接后，请重试以撤销网页会话。</p>
+                <Button onClick={() => lockBrowser()}>重试锁定</Button>
+              </>
+            )}
+            {phase === "unreachable" && <Button onClick={() => verify.current()}>重试</Button>}
+          </section>
+        </main>
+      )}
+    </>
+  );
 }

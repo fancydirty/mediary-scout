@@ -1,4 +1,13 @@
-import { extractRawRequestPathname, fromCloudflare, hasUnsafeEmbyPathSegment, isRemoteRequest, resolveVirtualEmbyRoute, publicScope, singleCookie } from "./lib/request-boundary";
+import {
+  extractRawRequestPathname,
+  fromCloudflare,
+  hasUnsafeEmbyPathSegment,
+  isPublicRequest,
+  isRemoteRequest,
+  REMOTE_SESSION_COOKIE,
+  resolveVirtualEmbyRoute,
+  singleCookie,
+} from "./lib/request-boundary";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { verifiedTailnet } from "./lib/tailnet-media";
@@ -24,9 +33,10 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   const path = request.nextUrl.pathname;
   const action = request.headers.has("next-action");
   const read = request.method === "GET" || request.method === "HEAD";
-  if (!action && ((read && (["/login", "/favicon.ico", "/icon.svg", "/cinema-sky.avif", "/api/auth/bootstrap"].includes(path) ||
-      path.startsWith("/_next/static/"))) ||
-      (request.method === "POST" && ["/api/auth/login", "/api/auth/logout", "/api/auth/password"].includes(path)))) {
+  if (
+    isPublicRequest(request.method, path, action) ||
+    (!action && request.method === "POST" && path === "/api/auth/password")
+  ) {
     return NextResponse.next();
   }
   // Dispatch Virtual Emby routes BEFORE the web session gate so both LAN and remote
@@ -68,8 +78,9 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   ) {
     return NextResponse.next();
   }
-  if (singleCookie(request.headers) && hasUnsafeDotSegment) return new NextResponse("Bad Request", { status: 400 });
-  if (publicScope(request.headers) && singleCookie(request.headers)) {
+  if (hasUnsafeDotSegment) {
+    if (singleCookie(request.headers)) return new NextResponse("Bad Request", { status: 400 });
+  } else if (request.headers.get("cookie")?.includes(REMOTE_SESSION_COOKIE)) {
     try {
       const { currentBrowser } = await import("./lib/workflow-runtime");
       if (await currentBrowser(request.headers)) {

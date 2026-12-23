@@ -3,7 +3,7 @@ import { verifiedTailnet } from "./tailnet-media";
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { DEFAULT_ACCOUNT_ID, type WorkflowRepository } from "@media-track/workflow";
-import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE, REMOTE_SESSION_COOKIE, publicScope, isRemoteRequest, resolveVirtualEmbyRoute } from "./request-boundary";
+import { REMOTE_INGRESS_HEADER, REMOTE_INGRESS_VALUE, REMOTE_SESSION_COOKIE, isPublicRequest, publicScope, isRemoteRequest, resolveVirtualEmbyRoute } from "./request-boundary";
 import { normalizeEmbyOrigin } from "./emby-endpoints";
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
@@ -28,7 +28,7 @@ export function localControlOrigin(h: Headers) {
 export function advertisedLanOrigin(origin: string | null | undefined) {
   const lan = normalizeEmbyOrigin(origin, "lan");
   if (!lan || isRemoteRequest(new Headers({ host: new URL(lan).host }))) return null;
-  return /^(?:localhost$|.*\.localhost$|127\.|\[::1\]$)/.test(new URL(lan).hostname) ? null : lan;
+  return /^(?:localhost$|.*\.localhost$|127\.|\[::1\]$|\[::ffff:7f[0-9a-f]{2}:)/i.test(new URL(lan).hostname) ? null : lan;
 }
 
 // The approval browser can be remote. The helper still connects from the host
@@ -51,9 +51,11 @@ export async function remoteBrowsers(repo: WorkflowRepository, current?: string)
 
 export async function revokeRemoteBrowsers(repo: WorkflowRepository, target: { key: string } | { entry: "opentunnel" }) {
   const sessions = await repo.listRemoteSessions(DEFAULT_ACCOUNT_ID, new Date().toISOString());
-  for (const session of sessions) {
-    if ("key" in target ? deviceKey(session.id) === target.key : session.remoteEntry === target.entry)
-      await repo.deleteSession(session.id);
+  const matching = sessions.filter(session =>
+    "key" in target ? deviceKey(session.id) === target.key : session.remoteEntry === target.entry);
+  const batchSize = 8;
+  for (let i = 0; i < matching.length; i += batchSize) {
+    await Promise.all(matching.slice(i, i + batchSize).map(session => repo.deleteSession(session.id)));
   }
 }
 
@@ -67,10 +69,7 @@ export async function authorizeRemoteRequest(req: Pick<IncomingMessage, "url" | 
   const action = req.headers["next-action"] !== undefined;
   if (!path.startsWith("/") || path.startsWith("//")) return false;
   if (resolveVirtualEmbyRoute(path) !== null) return !action;
-  if (!action && read && (["/login", "/favicon.ico", "/icon.svg", "/cinema-sky.avif", "/api/auth/bootstrap"].includes(path) ||
-      path.startsWith("/_next/static/"))) return true;
-  // Logout is idempotent: a lost response must be retryable after deletion.
-  if (!action && req.method === "POST" && ["/api/auth/login", "/api/auth/logout"].includes(path)) return true;
+  if (isPublicRequest(req.method, path, action)) return true;
   const prefix = REMOTE_SESSION_COOKIE + "=";
   const cookies = (req.headers.cookie ?? "").split(";").map(v => v.trim()).filter(v => v.startsWith(prefix));
   if (cookies.length === 1 && await verify(cookies[0]!.slice(prefix.length))) return true;

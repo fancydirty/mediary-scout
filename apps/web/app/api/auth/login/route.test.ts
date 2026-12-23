@@ -65,4 +65,12 @@ describe("POST /api/auth/login", () => {
     expect((await POST(malformed)).status).toBe(400);
     expect(runtime.loginAccount).not.toHaveBeenCalled();
   });
+
+  it("returns no-store JSON 503 when session issuance throws", async () => {
+    vi.mocked(runtime.loginAccount).mockRejectedValueOnce(new Error("DB down"));
+    const res = await POST(post());
+    expect(res.status).toBe(503);
+    expect(res.headers.get("cache-control")).toContain("no-store");
+    expect(await res.json()).toEqual({ error: "暂时无法创建登录会话，请重试。" });
+  });
 });

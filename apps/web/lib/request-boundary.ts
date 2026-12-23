@@ -7,7 +7,36 @@ export const REMOTE_INGRESS_VALUE = "opentunnel";
 export const TAILNET_INGRESS = "tailscale";
 export const REMOTE_SESSION_COOKIE = "__Host-mt_session";
 export const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
+export const TEMPORARY_SESSION_SECONDS = 8 * 3600;
+export const PASSWORD_BODY_LIMIT_BYTES = 16 * 1024;
+export const LOGIN_BODY_LIMIT_BYTES = PASSWORD_BODY_LIMIT_BYTES + 256;
 export type BrowserScope = { remoteEntry: "opentunnel" | "proxy"; remoteOrigin: string };
+const PUBLIC_READ_PATHS = new Set([
+  "/login",
+  "/favicon.ico",
+  "/icon.svg",
+  "/cinema-sky.avif",
+  "/api/auth/bootstrap",
+]);
+const PUBLIC_POST_PATHS = new Set([
+  "/api/auth/login",
+  "/api/auth/logout",
+]);
+
+/** Common public paths reachable without a browser session across Next proxy and remote ingress. */
+export function isPublicRequest(
+  method: string | undefined,
+  pathname: string,
+  hasNextAction: boolean,
+): boolean {
+  if (hasNextAction) return false;
+  if ((method === "GET" || method === "HEAD") &&
+      (PUBLIC_READ_PATHS.has(pathname) || pathname.startsWith("/_next/static/"))) {
+    return true;
+  }
+  // Logout is idempotent: a lost response must be retryable after deletion.
+  return method === "POST" && PUBLIC_POST_PATHS.has(pathname);
+}
 type Fields = Pick<Headers, "has" | "get">;
 
 export function fromCloudflare(headers: Pick<Headers, "has">) {
@@ -36,7 +65,15 @@ export function publicScope(h: Fields): BrowserScope | null {
   const entry = h.get(REMOTE_INGRESS_HEADER);
   if (entry !== "opentunnel" && entry !== "proxy" && !(entry === null && fromCloudflare(h))) return null;
   const origin = resolveRequestOriginOrNull(h);
-  if (!origin || !origin.startsWith("https://") || new URL(origin).host !== h.get("host")?.toLowerCase()) return null;
+  const rawHost = h.get("host")?.trim();
+  if (!origin || !origin.startsWith("https://") || !rawHost || /[/\\\s?#@]/.test(rawHost)) return null;
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL("https://" + rawHost);
+  } catch {
+    return null;
+  }
+  if (new URL(origin).host !== hostUrl.host) return null;
   if (entry === "proxy" && origin !== process.env.MEDIA_TRACK_PROXY_ORIGIN) return null;
   return { remoteEntry: entry === "opentunnel" ? entry : "proxy", remoteOrigin: origin };
 }

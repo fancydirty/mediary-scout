@@ -2,12 +2,11 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 import { normalizeEmbyOrigin } from "./emby-endpoints";
-import type { TailnetPath } from "./tailnet-media";
+import { isTailnetPath, type TailnetPath } from "./tailnet-media";
 
 const WINDOW = 30_000;
 const LIMIT = 32 << 20;
 const HEX = /^[0-9a-f]{64}$/;
-const paths = new Set(["direct", "peer-relay", "private-derp", "derp", "unknown"]);
 
 export interface TailnetBridge {
   secret: string;
@@ -29,7 +28,7 @@ export function bridgeVerifier({ secret, accepts }: TailnetBridge) {
     const digest = field("body-sha256"), signature = field("signature");
     const read = ["GET", "HEAD", "OPTIONS"].includes(req.method!);
     if (!origin || normalizeEmbyOrigin(origin, "tailscale") !== origin || !accepts(origin) ||
-        !peer || !isIP(peer) || !path || !paths.has(path) ||
+        !peer || !isIP(peer) || !isTailnetPath(path) ||
         !timestamp || !/^\d{13}$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp)) > WINDOW ||
         !nonce || !/^[0-9a-f]{32}$/.test(nonce) || !digest || !(read ? digest === "-" : HEX.test(digest)) ||
         !signature || !HEX.test(signature)) return null;
@@ -38,7 +37,7 @@ export function bridgeVerifier({ secret, accepts }: TailnetBridge) {
     ).digest();
     if (!timingSafeEqual(mac, Buffer.from(signature, "hex"))) return null;
     return {
-      origin, path: path as TailnetPath, digest,
+      origin, path, digest,
       consume() {
         // No await between lookup and insert. A future-dated stamp lives through its entire window.
         const now = Date.now();

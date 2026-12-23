@@ -240,8 +240,9 @@ export class TailnetAccess {
       const retry = this.config.enabled && this.config.https === https;
       if (retry && (this.active || this.state.phase === "starting")) return;
       if (https && !this.config.https && !this.state.canHttps) throw new Error("Enable HTTPS in Tailscale first");
-      if (this.active || this.config.enabled) await this.shutdown();
+      const wasEnabled = this.config.enabled;
       this.store({ enabled: true, https, ...(lan && { lan }) });
+      if (this.active || wasEnabled) await this.shutdown();
       this.restore();
     });
   }

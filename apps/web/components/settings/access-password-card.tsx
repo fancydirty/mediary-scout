@@ -53,8 +53,36 @@ export async function submitAccessPasswordRequest(input: {
 }
 
 type Browser = Awaited<ReturnType<typeof remoteBrowsers>>[number];
+type PasswordDialogAction = "password" | "clear" | "lock" | Browser;
 const lockNote = "只锁住当前浏览器，不影响云端同步和播放器。";
 const label = (entry: Browser["entry"]) => entry === "opentunnel" ? "OpenTunnel" : "自建反代";
+
+function passwordDialogCopy(popup: PasswordDialogAction, passwordSet: boolean): { title: string; description: string } {
+  if (popup === "lock") {
+    return {
+      title: "锁定此浏览器？",
+      description: lockNote + "下次访问时需重新输入密码。",
+    };
+  }
+  if (popup === "clear") {
+    return {
+      title: "清除访问密码？",
+      description: "所有公网浏览器将被锁定。再次使用公网入口前，需从本机、局域网或 Tailscale 私网重新设密。",
+    };
+  }
+  if (popup === "password") {
+    return {
+      title: passwordSet ? "重设访问密码" : "设置访问密码",
+      description: passwordSet
+        ? "所有公网浏览器都将重新上锁。云端同步和播放器密钥不受影响。"
+        : "OpenTunnel 与自建反代共用这个密码。局域网和 Tailscale 仍可直接进入。",
+    };
+  }
+  return {
+    title: "撤销访问？",
+    description: popup.label + " 下次访问时需要重新输入密码。其他浏览器和同步设备不受影响。",
+  };
+}
 
 export function PasswordForm({ submit, busy, button }: {
   submit: (password: string) => void; busy: boolean; button: string;
@@ -107,6 +135,7 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
     } catch { setError("操作未完成，请重试。"); }
     finally { setPending(false); }
   }
+  const copy = popup ? passwordDialogCopy(popup, passwordSet) : null;
   return <section id="access-password" data-testid="access-password-card" className="m2-access">
     <h2 className="m2-card-title">访问锁</h2>
     {current && <div className="m2-current-browser">
@@ -136,13 +165,8 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
     {notice && <p role="status" className="m2-pref-note">{notice}</p>}
     <Dialog open={!!popup} onOpenChange={open => { if (!open && !pending) close(); }}>
       <DialogContent className="max-w-md overflow-y-auto p-6">
-        <DialogTitle className="m2-card-title">{popup === "lock" ? "锁定此浏览器？" : popup === "clear" ? "清除访问密码？" :
-          popup === "password" ? passwordSet ? "重设访问密码" : "设置访问密码" : "撤销访问？"}</DialogTitle>
-        <DialogDescription className="m2-card-note mt-2">{popup === "lock" ? lockNote + "下次访问时需重新输入密码。" :
-          popup === "clear" ? "所有公网浏览器将被锁定。再次使用公网入口前，需从本机、局域网或 Tailscale 私网重新设密。" :
-          popup === "password" ? passwordSet ? "所有公网浏览器都将重新上锁。云端同步和播放器密钥不受影响。" :
-          "OpenTunnel 与自建反代共用这个密码。局域网和 Tailscale 仍可直接进入。" :
-          popup?.label + " 下次访问时需要重新输入密码。其他浏览器和同步设备不受影响。"}</DialogDescription>
+        <DialogTitle className="m2-card-title">{copy?.title}</DialogTitle>
+        <DialogDescription className="m2-card-note mt-2">{copy?.description}</DialogDescription>
         {popup === "password" && <PasswordForm busy={pending} submit={confirm} button={passwordSet ? "保存新密码" : "保存密码"} />}
         {error && <p role="alert" className="mt-3 text-sm text-[var(--m2-danger)]">{error}</p>}
         <div className="mt-5 flex justify-end gap-3">

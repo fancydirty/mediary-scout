@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -241,4 +241,18 @@ it("reconnecting or restarting the helper without disabling never signs out a br
   expect(service.status().phase).toBe("error");
   await launch();
   expect(await repo.getSession("retained")).toBeTruthy();
+});
+
+it("keeps the existing helper running and enabled if storing HTTPS mode fails", async () => {
+  const { launch, service, directory, helpers } = await fixture();
+  const first = await launch(false);
+  first.state({ phase: "online", address: ip, canHttps: true });
+  await tick();
+  const configPath = path.join(directory, "access.json");
+  await rm(configPath, { force: true });
+  await mkdir(configPath);
+  await expect(service.enable(lan, true)).rejects.toThrow();
+  expect(first.killed).toBe(false);
+  expect(helpers).toHaveLength(1);
+  expect(service.status()).toMatchObject({ enabled: true, https: false, phase: "online", address: ip });
 });

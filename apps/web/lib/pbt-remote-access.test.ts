@@ -48,7 +48,16 @@ describe("remote access", () => {
     const local = {host:"192.168.3.19:3300"};
     expect(localControlOrigin(new Headers(local))).toBe(lan);
     expect(advertisedLanOrigin(lan)).toBe(lan);
-    for (const address of ["http://localhost:3000", "http://127.0.0.1", "https://cinema.example", "http://100.70.4.8"]) {
+    for (const address of [
+      "http://localhost:3000",
+      "http://127.0.0.1",
+      "http://[::1]:3000",
+      "http://[::ffff:127.0.0.1]:3000",
+      "http://[::ffff:127.255.255.1]:3000",
+      "http://[::ffff:7f00:1]:3000",
+      "https://cinema.example",
+      "http://100.70.4.8",
+    ]) {
       expect(advertisedLanOrigin(address)).toBeNull();
     }
     for (const extra of [{"x-mediary-remote":"opentunnel"},{"cf-ray":"here"},{"host":"external.example"}]) {

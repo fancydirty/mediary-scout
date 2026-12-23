@@ -30,6 +30,14 @@ describe("GET /api/auth/bootstrap", () => {
   it("tells the login page whether the visitor came through the tunnel (single user)", async () => {
     expect(await (await get(TUNNEL)).json()).toMatchObject({ passwordSet: false, remote: true });
     expect(await (await get()).json()).toMatchObject({ passwordSet: false, remote: false });
+    const opentunnelRes = await GET(new NextRequest("https://cinema.example/api/auth/bootstrap", {
+      headers: {
+        host: "cinema.example:443",
+        "x-forwarded-proto": "https",
+        "x-mediary-remote": "opentunnel",
+      },
+    }));
+    expect(await opentunnelRes.json()).toEqual({ passwordSet: false, remote: true, entry: "opentunnel" });
   });
 
   it("fails closed when the password state cannot be read", async () => {

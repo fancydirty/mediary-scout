@@ -1,4 +1,5 @@
-import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, type BrowserScope } from "./request-boundary";
+import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { deviceKey } from "./remote-identity";
 import { verifiedTailnet } from "./tailnet-media";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolveIsDesktop } from "./playback-mode";
@@ -276,7 +277,7 @@ export async function loginAccount(
   const id = generateSessionId();
   const signedCookie = signSession(id, await getSessionSecret());
   const createdAt = Date.now();
-  const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : 8 * 3600) * 1000).toISOString();
+  const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : TEMPORARY_SESSION_SECONDS) * 1000).toISOString();
   const issued = await repo.createSession({
     id, accountId: account.id, createdAt: new Date(createdAt).toISOString(), expiresAt,
     ...(browser && { remoteDevice: browser.remoteDevice, remoteEntry: browser.remoteEntry, remoteOrigin: browser.remoteOrigin }),
@@ -286,14 +287,22 @@ export async function loginAccount(
   return { ok: true, accountId: account.id, signedCookie, expiresAt };
 }
 
-export async function logoutSession(signedCookie: string | undefined, scope?: BrowserScope): Promise<void> {
-  if (!signedCookie) return;
+export async function logoutSession(
+  signedCookie: string | undefined,
+  scope?: BrowserScope,
+  expectedSessionKey?: string,
+): Promise<"logged_out" | "mismatch"> {
+  if (!signedCookie) return "logged_out";
   const id = verifySession(signedCookie, await getSessionSecret());
-  if (!id) return;
+  if (!id) return "logged_out";
+  if (expectedSessionKey !== undefined && deviceKey(id) !== expectedSessionKey) {
+    return "mismatch";
+  }
   const repo = getWorkflowRepository();
   const row = await repo.getSession(id);
   if (row && row.accountId === DEFAULT_ACCOUNT_ID && row.remoteEntry === scope?.remoteEntry &&
       row.remoteOrigin === scope?.remoteOrigin) await repo.deleteSession(id);
+  return "logged_out";
 }
 
 /**
@@ -360,8 +369,8 @@ export function isCookieSecure(request: {
   headers: { get(name: string): string | null };
   nextUrl?: { protocol?: string };
 }): boolean {
-  if (request.headers.get(REMOTE_INGRESS_HEADER) != null || request.headers.get("cf-ray") != null ||
-      request.headers.get("cf-connecting-ip") != null || request.headers.get("cdn-loop") != null) return true;
+  if (request.headers.get(REMOTE_INGRESS_HEADER) !== null || request.headers.get("cf-ray") !== null ||
+      request.headers.get("cf-connecting-ip") !== null || request.headers.get("cdn-loop") !== null) return true;
   const explicit = process.env.MEDIA_TRACK_COOKIE_SECURE?.trim();
   if (explicit === "0") return false;
   if (explicit === "1") return true;
@@ -997,12 +1006,18 @@ export async function getCurrentAccountId(): Promise<string> {
     // The in-process worker has no Next request scope.
     return DEFAULT_ACCOUNT_ID;
   }
-  if (isDemoMode() || !isRemoteRequest(h) || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
-  try {
-    return (await currentBrowser(h))?.accountId ?? UNAUTHENTICATED_ACCOUNT_ID;
-  } catch {
-    return UNAUTHENTICATED_ACCOUNT_ID;
+  if (isDemoMode() || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
+  const isRemote = isRemoteRequest(h);
+  if (!isRemote) {
+    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: false, sessionAccountId: null });
   }
+  let sessionAccountId: string | null = null;
+  try {
+    sessionAccountId = (await currentBrowser(h))?.accountId ?? null;
+  } catch {
+    sessionAccountId = null;
+  }
+  return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: true, sessionAccountId });
 }
 
 /**
@@ -5581,6 +5596,7 @@ async function connectCloudFamilyCookie(
   rawCookie: string,
   provider: "quark" | "uc",
 ): Promise<{ providerUid: string }> {
+  const accountId = await requireAuthenticatedAccountId();
   const label = getStorageBrand(provider).label;
   const cookie = rawCookie.trim();
   if (!cookie) {
@@ -5593,7 +5609,6 @@ async function connectCloudFamilyCookie(
       `无法从该 cookie 解析${label}账号（需包含 __uid 或 __kps）；请从浏览器 Network 请求头复制完整 Cookie（Copy as cURL 最省事）。`,
     );
   }
-  const accountId = await requireAuthenticatedAccountId();
   const repository = getWorkflowRepository();
   const existing = await repository.findConnectedStorageByUid(provider, providerUid);
   const decision = resolveStorageBinding({ provider, providerUid, accountId, existing });
@@ -5706,12 +5721,12 @@ async function completeCloudFamilyQrLogin(
  * token 失效会抛 GuangYaAuthError → 报错返回。绑定/provision/refresh 全镜像夸克路径。
  */
 export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const accessToken = rawAccessToken.trim();
   const refreshToken = rawRefreshToken.trim();
   if (!accessToken || !refreshToken) {
     throw new Error("请填写光鸭 access_token 与 refresh_token。");
   }
-  await requireAuthenticatedAccountId();
   // Pin a stable device id ONCE at connect time. Persisting it (vs. letting the
   // client auto-generate a fresh one each worker run) keeps the `Did` header
   // constant across runs, so 光鸭's risk control sees one device, not many.
@@ -5812,11 +5827,11 @@ export async function completeTianyiQrLogin(
  * unifyLoginForPC 重定向换全套 session,再绑定。SSON 为空直接报错(不触网)。
  */
 export async function connectTianyiSson(sson: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = sson.trim();
   if (!trimmed) {
     throw new Error("请粘贴天翼 SSON cookie。");
   }
-  await requireAuthenticatedAccountId();
   const { TianyiQrLoginClient } = await import("@media-track/workflow");
   // Wrap ONLY the SSON login so a raw transport/timeout error surfaces as an
   // actionable branded message. bind() stays OUTSIDE the try so its
@@ -5892,12 +5907,12 @@ export async function completePan123QrLogin(token: string): Promise<{ providerUi
  * 空/解不出 uid 直接报错(不触网);probe 验活后绑定。
  */
 export async function connectPan123Token(rawToken: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = rawToken.trim();
   if (!trimmed) {
     throw new Error("请粘贴 123网盘登录 token。");
   }
   parsePan123UidOrThrow(trimmed);
-  await requireAuthenticatedAccountId();
   try {
     await probeStorageConnection("pan123", "", null, { token: trimmed });
   } catch (error) {

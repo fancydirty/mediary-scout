@@ -54,4 +54,48 @@ d("PostgresWorkflowRepository queued-run claim locking", () => {
       await pool.end();
     }
   }, 10_000);
+
+  it("serializes overlapping session issuance (FOR SHARE) with password reset so no session survives reset", async () => {
+    const accountId = `acct_lock_${Date.now()}`;
+    const sessionId = `sess_lock_${Date.now()}`;
+    const pool = new pg.Pool({ connectionString });
+    const issuer = new pg.Client({ connectionString });
+    const repository = new PostgresWorkflowRepository(pool);
+    try {
+      await repository.createAccount({
+        id: accountId,
+        username: accountId,
+        passwordHash: "before",
+        groupId: null,
+        isOwner: false,
+        createdAt: "2026-06-11T00:00:00.000Z",
+      });
+      await issuer.connect();
+      await issuer.query("BEGIN");
+      const issued = await issuer.query(
+        `INSERT INTO sessions (id, account_id, expires_at, created_at)
+         SELECT $1, $2, $3, $4
+         WHERE EXISTS (SELECT 1 FROM accounts WHERE id = $2 AND password_hash = $5 FOR SHARE)`,
+        [sessionId, accountId, "2026-06-12T00:00:00.000Z", "2026-06-11T00:00:00.000Z", "before"],
+      );
+      expect(issued.rowCount).toBe(1);
+
+      let resetSettled = false;
+      const resetPromise = repository.setAccountPassword(accountId, "after").then(() => {
+        resetSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(resetSettled).toBe(false);
+
+      await issuer.query("COMMIT");
+      await resetPromise;
+      expect(await repository.getSession(sessionId)).toBeNull();
+    } finally {
+      await issuer.query("ROLLBACK").catch(() => {});
+      await issuer.end().catch(() => {});
+      await pool.query("DELETE FROM sessions WHERE account_id = $1", [accountId]).catch(() => {});
+      await pool.query("DELETE FROM accounts WHERE id = $1", [accountId]).catch(() => {});
+      await pool.end();
+    }
+  }, 10_000);
 });

@@ -274,4 +274,67 @@ describe("未设密码 + 远程 = 必须 fail-closed（移除 Access 后的公�
     },
     CRYPTO_TIMEOUT_MS,
   );
+
+  it(
+    "接线：getCurrentAccountId 覆盖 LAN、已验真 Tailscale、公网无会话与公网有效会话",
+    async () => {
+      const origin = "https://cinema.example";
+      vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", origin);
+
+      // 1. LAN
+      vi.doMock("next/headers", () => ({
+        headers: async () => new Headers({ host: "192.168.1.10:3300" }),
+      }));
+      let rt = await boot();
+      expect(await rt.getCurrentAccountId()).toBe("acct_default");
+
+      // 2. Verified Tailscale
+      const { stampTailnetHeaders } = await import("./tailnet-media");
+      const tailHeaders: Record<string, string> = { host: "100.84.0.8" };
+      stampTailnetHeaders(tailHeaders, "direct");
+      vi.doMock("next/headers", () => ({
+        headers: async () => new Headers(tailHeaders),
+      }));
+      vi.resetModules();
+      rt = await import("./workflow-runtime");
+      expect(await rt.getCurrentAccountId()).toBe("acct_default");
+
+      // 3. Public without valid session
+      vi.doMock("next/headers", () => ({
+        headers: async () =>
+          new Headers({
+            host: "cinema.example",
+            "x-forwarded-proto": "https",
+            "x-mediary-remote": "proxy",
+          }),
+      }));
+      vi.resetModules();
+      rt = await import("./workflow-runtime");
+      expect(await rt.getCurrentAccountId()).toBe("acct_unauthenticated");
+
+      // 4. Public with valid current browser session
+      await rt.setSingleUserPassword("secret-123");
+      const login = await rt.loginAccount("", "secret-123", "k", {
+        remoteDevice: "Chrome · Mac",
+        remoteEntry: "proxy",
+        remoteOrigin: origin,
+        remember: false,
+      });
+      expect(login.ok).toBe(true);
+      if (login.ok) {
+        vi.doMock("next/headers", () => ({
+          headers: async () =>
+            new Headers({
+              host: "cinema.example",
+              "x-forwarded-proto": "https",
+              "x-mediary-remote": "proxy",
+              cookie: `__Host-mt_session=${login.signedCookie}`,
+            }),
+        }));
+        expect(await rt.getCurrentAccountId()).toBe("acct_default");
+      }
+      vi.unstubAllEnvs();
+    },
+    CRYPTO_TIMEOUT_MS,
+  );
 });

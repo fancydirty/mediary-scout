@@ -204,14 +204,12 @@ export interface ConnectQuarkActionResult {
 
 /** Settings "添加网盘 → 夸克": bind a pasted 夸克 cookie as a new drive. */
 export async function connectQuarkAction(cookie: string): Promise<ConnectQuarkActionResult> {
-  await (await import("../lib/workflow-runtime")).requireAuthenticatedAccountId();
   return connectCloudFamilyCookieAction(cookie, "quark");
 }
 
 /** Settings "添加网盘 → UC网盘": bind a pasted UC cookie as a new drive. Same
  *  family protocol as 夸克, so it reuses the whole connect/probe/provision path. */
 export async function connectUcAction(cookie: string): Promise<ConnectQuarkActionResult> {
-  await (await import("../lib/workflow-runtime")).requireAuthenticatedAccountId();
   return connectCloudFamilyCookieAction(cookie, "uc");
 }
 
@@ -240,7 +238,6 @@ export async function connectGuangYaAction(
   accessToken: string,
   refreshToken: string,
 ): Promise<ConnectQuarkActionResult> {
-  await (await import("../lib/workflow-runtime")).requireAuthenticatedAccountId();
   assertNotDemo();
   try {
     const { connectGuangYa } = await import("../lib/workflow-runtime");
@@ -257,7 +254,6 @@ export async function connectGuangYaAction(
  *  family credentials) + bound in connectTianyiSson (workflow-runtime). QR-scan
  *  binds via the /api/tianyi/qrcode/confirm route (completeTianyiQrLogin). */
 export async function connectTianyiSsonAction(sson: string): Promise<ConnectQuarkActionResult> {
-  await (await import("../lib/workflow-runtime")).requireAuthenticatedAccountId();
   assertNotDemo();
   try {
     const { connectTianyiSson } = await import("../lib/workflow-runtime");
@@ -274,7 +270,6 @@ export async function connectTianyiSsonAction(sson: string): Promise<ConnectQuar
  *  bound in connectPan123Token (workflow-runtime). QR-scan binds via the
  *  /api/pan123/qrcode/confirm route (completePan123QrLogin, Task 8). */
 export async function connectPan123TokenAction(token: string): Promise<ConnectQuarkActionResult> {
-  await (await import("../lib/workflow-runtime")).requireAuthenticatedAccountId();
   assertNotDemo();
   try {
     const { connectPan123Token } = await import("../lib/workflow-runtime");
