@@ -5,7 +5,7 @@ import { remoteAccess } from "./remote-access";
 import { localControlOrigin } from "./remote-identity";
 import { resolveRequestOriginOrNull } from "./request-origin";
 import { isSameOriginMutation, readBoundedBodyBytes } from "./subtitle-api-auth";
-import { canManageCinema } from "./sync/access";
+import { canManageRemoteAccess } from "./sync/access";
 import { getWorkflowRepository, hasLoginPassword, requireAuthenticatedAccountId, UnauthenticatedAccountError } from "./workflow-runtime";
 
 function reply(data: unknown, status = 200) {
@@ -18,7 +18,7 @@ export async function manageAccess(req: NextRequest, write: boolean, kind: "tail
       req.headers.get("origin") !== resolveRequestOriginOrNull(req.headers)))) return reply({ error: "不允许此操作。" }, 403);
   try {
     const account = await requireAuthenticatedAccountId();
-    if (!await canManageCinema(account, getWorkflowRepository())) return reply({ error: "请在影院主机上操作。" }, 403);
+    if (!await canManageRemoteAccess(account, getWorkflowRepository())) return reply({ error: "请在影院主机上操作。" }, 403);
     const node = kind === "tailscale" ? tailnetAccess() : null;
     const access = kind === "tailscale" ? node : remoteAccess();
     if (!access) return reply({ error: "这台设备不提供远程入口。" }, 404);

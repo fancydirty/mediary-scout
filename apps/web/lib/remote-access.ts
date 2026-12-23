@@ -7,7 +7,7 @@ import { isDemoMode } from "./demo-mode";
 import { resolveIsDesktop } from "./playback-mode";
 import { advertisedLanOrigin, authorizeRemoteRequest, browserLabel, revokeRemoteBrowsers } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
-import { canManageCinema } from "./sync/access";
+import { canManageRemoteAccess } from "./sync/access";
 import { clearSingleUserPassword, getWorkflowRepository, loginAccount, logoutSession, resolveSessionAccountId } from "./workflow-runtime";
 
 export type RemotePhase = "off" | "starting" | "online" | "reconnecting" | "error";
@@ -98,7 +98,7 @@ export class RemoteAccess {
   private async authorizedOwner() {
     const { repo } = this.deps;
     const owner = await repo.getAccountById(DEFAULT_ACCOUNT_ID);
-    return owner?.passwordHash && await canManageCinema(DEFAULT_ACCOUNT_ID, repo) ? owner : null;
+    return owner?.passwordHash && await canManageRemoteAccess(DEFAULT_ACCOUNT_ID, repo) ? owner : null;
   }
 
   // Run inside serial(). Losing the host role ends consent permanently.

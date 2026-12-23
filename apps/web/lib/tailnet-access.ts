@@ -9,7 +9,7 @@ import { isDemoMode } from "./demo-mode";
 import { resolveIsDesktop } from "./playback-mode";
 import { advertisedLanOrigin } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
-import { canManageCinema } from "./sync/access";
+import { canManageRemoteAccess } from "./sync/access";
 import type { TailnetPath } from "./tailnet-media";
 import { getWorkflowRepository } from "./workflow-runtime";
 
@@ -136,7 +136,7 @@ export class TailnetAccess {
     };
   }
   private async authorized() {
-    return !!await this.deps.repo.getAccountById(owner) && await canManageCinema(owner, this.deps.repo);
+    return !!await this.deps.repo.getAccountById(owner) && await canManageRemoteAccess(owner, this.deps.repo);
   }
   async reconcile() {
     return this.serial(async () => {

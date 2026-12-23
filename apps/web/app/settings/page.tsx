@@ -5,7 +5,7 @@ import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { maskLlmApiKey } from "../../lib/llm-endpoint-guard";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { resolveRequestOrigin } from "../../lib/request-origin";
-import { canManageCinema, getCinemaRole } from "../../lib/sync/access";
+import { canManageCinema, canManageRemoteAccess, getCinemaRole } from "../../lib/sync/access";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { headers } from "next/headers";
@@ -924,7 +924,7 @@ async function RemoteAccessSection() {
   await connection();
   if (resolveIsDesktop() || isDemoMode() || !await resolveCurrentIsOwner()) return null;
   const repo = getWorkflowRepository();
-  const manager = await canManageCinema(await getCurrentAccountId(), repo);
+  const manager = await canManageRemoteAccess(await getCurrentAccountId(), repo);
   const [tailnetResult, opentunnelResult] = await Promise.all([
     loadRemoteEntryState(tailnetAccess),
     loadRemoteEntryState(remoteAccess),

@@ -54,6 +54,34 @@ export async function canManageCinema(accountId: string, repo?: WorkflowReposito
   return role === "standalone" || role === "host";
 }
 
+/** Remote entrances (Tailscale / OpenTunnel) belong to standalone hosts, active
+ * v2 cinema hosts, and legacy Phase-4 primary hosts awaiting explicit library
+ * retention. Legacy followers, standbys and evicted devices still retire remote
+ * entrances immediately; automation stays paused via `canManageCinema()`. */
+export async function canManageRemoteAccess(accountId: string, repo?: WorkflowRepository): Promise<boolean> {
+  const db = await repository(repo);
+  const managed = managedFor(db);
+  await managed?.start();
+  if (managed?.attached) {
+    const decision = await managed.decision();
+    return permits(decision) && managed.role === "host";
+  }
+  if (process.env.MEDIA_TRACK_PLATFORM_KIND === "mobile") return false;
+  const legacyRaw = await legacyBinding(db, accountId);
+  if (!legacyRaw) return true;
+  try {
+    const legacy = JSON.parse(legacyRaw) as {
+      enabled?: unknown; role?: unknown; deviceId?: unknown;
+      cinema?: { hostId?: unknown } | null; evictionNotice?: unknown;
+    } | null;
+    if (!legacy || legacy.evictionNotice || legacy.enabled !== true || legacy.role !== "primary") return false;
+    if (legacy.cinema && legacy.cinema.hostId !== legacy.deviceId) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Only the exact, already replicated account may replace its local login.
  * An old standalone drive or a removed drive cannot use this exception. */
 export async function canRefreshCinemaDrive(accountId: string, storageId: string, repo?: WorkflowRepository): Promise<boolean> {

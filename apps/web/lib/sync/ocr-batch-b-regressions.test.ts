@@ -341,4 +341,26 @@ describe("OCR Batch B regressions (apps/web/lib/sync)", () => {
     expect(answer).toBeTruthy();
     expect(answer?.envelopeJson).toContain("unavailable");
   });
+
+  it("canManageRemoteAccess allows legacy primary hosts while rejecting legacy followers, standbys and evicted seats", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { canManageCinema, canManageRemoteAccess } = await import("./access");
+
+    // Legacy Phase-4 primary host: automation paused, remote entrances preserved.
+    await repo.setAccountSetting("acct_default", SYNC_LOCAL_CONFIG_KEY, JSON.stringify({
+      enabled: true, role: "primary", deviceId: "nas_1", cinema: { hostId: "nas_1", standbyIds: [] }, evictionNotice: null,
+    }));
+    expect(await canManageCinema("acct_default", repo)).toBe(false);
+    expect(await canManageRemoteAccess("acct_default", repo)).toBe(true);
+
+    // Legacy follower / standby / evicted: remote entrances must retire.
+    for (const bad of [
+      { enabled: true, role: "follower", deviceId: "a" },
+      { enabled: true, role: "primary", deviceId: "a", cinema: { hostId: "b", standbyIds: ["a"] } },
+      { enabled: false, evictionNotice: { quarantined: true } },
+    ]) {
+      await repo.setAccountSetting("acct_default", SYNC_LOCAL_CONFIG_KEY, JSON.stringify(bad));
+      expect(await canManageRemoteAccess("acct_default", repo)).toBe(false);
+    }
+  });
 });
