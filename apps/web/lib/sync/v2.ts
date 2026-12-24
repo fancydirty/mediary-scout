@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
-  type MediarySyncV2Client, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
+  type MediarySyncV2Client, SYNC_ERROR_CODES, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, deriveCinemaKeys, resolveSyncOrigin, runSyncCycle, sha256Hex,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
@@ -63,6 +63,69 @@ const retryable = (err: unknown) =>
   err instanceof SyncLocalRaceError || (err instanceof CinemaError && err.code === "incomplete_snapshot");
 const unavailable = () => new CinemaError("recheck", 403);
 const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" || phase === "purge_pending" || phase === "removed";
+const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
+const SYNC_DEFAULT_TIMEOUT_MS = 4_000;
+const SYNC_DATA_TIMEOUT_MS = 15_000;
+const SYNC_BLOB_TIMEOUT_MS = 60_000;
+
+function syncRequestTimeoutMs(target: RequestInfo | URL): number {
+  let pathname: string;
+  try {
+    const raw = typeof target === "string" || target instanceof URL ? target : target.url;
+    pathname = new URL(raw).pathname;
+  } catch {
+    return SYNC_DEFAULT_TIMEOUT_MS;
+  }
+  if (pathname.startsWith("/v2/blobs/")) return SYNC_BLOB_TIMEOUT_MS;
+  if (pathname === "/v2/push" || pathname === "/v2/pull" || pathname.startsWith("/v2/cinema/")) {
+    return SYNC_DATA_TIMEOUT_MS;
+  }
+  return SYNC_DEFAULT_TIMEOUT_MS;
+}
+
+type PreparingTracker = {
+  entered: boolean;
+  onEntered: Promise<void>;
+  markEntered: () => void;
+};
+
+function createPreparingTracker(): PreparingTracker {
+  let resolveEntered!: () => void;
+  const onEntered = new Promise<void>(resolve => { resolveEntered = resolve; });
+  const tracker: PreparingTracker = {
+    entered: false,
+    onEntered,
+    markEntered() {
+      if (!tracker.entered) {
+        tracker.entered = true;
+        resolveEntered();
+      }
+    },
+  };
+  return tracker;
+}
+
+export function resolveLocalDeviceLabel(machine: string, surface: "desktop" | "nas"): string {
+  const fallback = surface === "nas" ? "本机 NAS" : "这台电脑";
+  const trimmed = machine.trim();
+  if (!trimmed || isIP(trimmed) || trimmed.includes("@")) return fallback;
+  const short = trimmed.split(".")[0]?.trim().slice(0, 48) ?? "";
+  if (!short || short.toLowerCase() === "localhost") return fallback;
+  if (surface === "nas" && (DOCKER_CONTAINER_ID.test(short) || DOCKER_CONTAINER_ID.test(trimmed))) return fallback;
+  return short;
+}
+
+function preparingErrorCode(err: unknown): string {
+  if (err instanceof CinemaError) return err.code;
+  if (err instanceof SyncHttpError) {
+    return SYNC_ERROR_CODES.find(code => code === err.code) ?? "sync_unavailable";
+  }
+  if (err instanceof Error && "code" in err && typeof err.code === "string") {
+    if (err.name === "SyncHttpError") return SYNC_ERROR_CODES.find(code => code === err.code) ?? "sync_unavailable";
+    if (err.name === "CinemaError" && /^[a-z_]{1,48}$/.test(err.code)) return err.code;
+  }
+  return "sync_unavailable";
+}
 
 /** A single local profile owns the active pointer. The SQL databases never
  * exchange accounts, sessions, run histories or raw chat tables. */
@@ -78,7 +141,11 @@ export class ManagedCinema {
   private ticket: HostTicket | null = null;
   private started: Promise<void> | undefined;
   private pending = Promise.resolve();
-  private cycle: Promise<ManagedReply> | undefined;
+  private cycle: { task: Promise<ManagedReply>; tracker: PreparingTracker } | undefined;
+  private currentTask: { task: Promise<ManagedReply>; tracker: PreparingTracker } | undefined;
+  private activePreparing: { task: Promise<ManagedReply>; tracker: PreparingTracker } | undefined;
+  private preparingActive = false;
+  private preparingFailure: string | null = null;
   private cutoff: ReturnType<typeof setTimeout> | undefined;
   private bucket = new AbortController();
   private activeWrites = 0;
@@ -132,6 +199,34 @@ export class ManagedCinema {
   }
   get attached() { return changes(this.disk.phase); }
   get managed() { return this.disk.phase !== "standalone"; }
+  get preparingHost() { return this.disk.phase === "preparing" && this.role === "host" && this.auth?.status !== "needs-host"; }
+
+  private bumpRevision() {
+    this.revision = Math.max(Date.now() * 1000, this.revision + 1);
+  }
+
+  private async runPreparing<T>(fn: () => Promise<T>): Promise<T> {
+    this.preparingActive = true;
+    this.preparingFailure = null;
+    const owner = this.currentTask;
+    if (owner) {
+      this.activePreparing = owner;
+      owner.tracker.markEntered();
+    }
+    this.bumpRevision();
+    try {
+      const result = await fn();
+      this.preparingFailure = null;
+      return result;
+    } catch (err) {
+      this.preparingFailure = preparingErrorCode(err);
+      throw err;
+    } finally {
+      this.preparingActive = false;
+      if (owner && this.activePreparing === owner) this.activePreparing = undefined;
+      this.bumpRevision();
+    }
+  }
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const task = this.pending.then(fn);
@@ -264,7 +359,7 @@ export class ManagedCinema {
         surface, audience, publicKeys, clock, installation: await installationProof(key, this.auth.installation),
         timeFloor: () => Math.max(this.auth?.floor ?? 0, this.auth?.member?.evidence.anchor?.floor ?? 0),
         transport: async (target, init) => {
-          const timeout = AbortSignal.timeout(String(target).includes("/v2/blobs/") ? 60_000 : 4_000);
+          const timeout = AbortSignal.timeout(syncRequestTimeoutMs(target));
           const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
           try { return await (transport ?? fetch)(target, { ...init, cache: "no-store", signal }); }
           catch { throw new Offline(); }
@@ -394,10 +489,8 @@ export class ManagedCinema {
     const now = trustedNow || this.options.clock().wall || Date.now();
     const expired = hostExpired || access.view === "locked" && access.cause === "expired";
     const passEnd = (expired ? auth?.expiredAt : undefined) ?? this.lease?.passEnd ?? auth?.account?.passEnd ?? null;
-    const machine = hostname();
     const surface = this.options.surface;
-    const localLabel = !machine || isIP(machine) || machine.includes("@") ? (surface === "nas" ? "本机 NAS" : "这台电脑")
-      : machine.split(".")[0]!.slice(0, 48);
+    const localLabel = resolveLocalDeviceLabel(hostname(), surface);
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
@@ -409,6 +502,8 @@ export class ManagedCinema {
       needsEmail: !holder && (!!auth?.account || !!m?.ownerVerified),
       hasCinema: !!m || !!auth?.account?.cinema, hasLocalLibrary: !!auth?.localLibrary, hasLocalDrives: !!auth?.localDrives,
       draining: !!auth?.draining, deletionPending: this.deletionPending,
+      ...(this.disk.phase === "preparing" && this.preparingActive ? { preparingActive: true } : {}),
+      ...(this.disk.phase === "preparing" && !this.preparingActive && this.preparingFailure ? { preparingError: this.preparingFailure } : {}),
       ...(auth?.account && holder ? { accountState: expired ? "expired"
         : auth.account.accountState === "evicted" || auth.account.accountState === "wiping" ? auth.account.accountState
         : access.view === "cinema" ? "active" : auth.account.accountState } : {}),
@@ -417,6 +512,16 @@ export class ManagedCinema {
         slot: d.slot, kind: d.kind, role: d.role, self: d.slot === m?.slot, lastSeenAt: d.lastSeenAt,
         ...(holder && d.ownerVerified !== undefined ? { ownerVerified: d.ownerVerified } : {}),
       })) } : {}) };
+  }
+
+  private async projectDriveChoices(db: WorkflowRepository) {
+    const [drives, saved] = await Promise.all([
+      db.listConnectedStorages(this.profile),
+      db.getAccountSetting(this.profile, DRIVE_MODES_KEY),
+    ]);
+    const modes = objectValue(saved) as DriveModes;
+    return drives.map(d => ({ storageId: d.id, provider: d.provider, label: d.label || "",
+      mode: credentialMode(modes, d.id, portableDriveKey(d.provider, d.providerUid)) }));
   }
 
   /** Account details are only projected for settings or an explicit action. */
@@ -430,12 +535,11 @@ export class ManagedCinema {
       const { default: QRCode } = await import("qrcode");
       details.qr = { image: await QRCode.toDataURL(quick.ticket, { margin: 3, width: 256 }), expiresAt: quick.expiresAt };
     }
-    if (state.access.view !== "locked" && (state.enabled || state.mayRequestOwnDeletion || state.phase === "preview")) {
+    if (state.phase === "preparing" && state.role === "host" && state.mayRequestOwnDeletion) {
+      details.drives = await this.projectDriveChoices(this.options.local);
+    } else if (state.access.view !== "locked" && (state.enabled || state.mayRequestOwnDeletion || state.phase === "preview")) {
       const db = await this.currentRepository();
-      const [drives, saved] = await Promise.all([db.listConnectedStorages(this.profile), db.getAccountSetting(this.profile, DRIVE_MODES_KEY)]);
-      const modes = objectValue(saved) as DriveModes;
-      details.drives = drives.map(d => ({ storageId: d.id, provider: d.provider, label: d.label || "",
-        mode: credentialMode(modes, d.id, portableDriveKey(d.provider, d.providerUid)) }));
+      details.drives = await this.projectDriveChoices(db);
       if (state.enabled && state.mayRequestOwnDeletion) {
         const rows = await db.listSyncStateRecords!(this.profile);
         details.orders = viewOrders(rows, buildRoster(state).roster, state.serverNow).map(o => ({ ...o, key: wireHash(o.key) }));
@@ -665,9 +769,12 @@ export class ManagedCinema {
     consent(local, modes);
     if (this.disk.phase === "preparing" && this.auth?.member?.role === "host" && !this.auth.member.ready) {
       await this.verifyLocalSubtitles(local);
-      if (!await this.refresh()) throw unavailable();
-      if (!this.auth.member.ready) await this.import(local, modes, true, wireHash(JSON.stringify(local)));
-      await this.activateHost();
+      await this.runPreparing(async () => {
+        if (!await this.refresh()) throw unavailable();
+        await this.open();
+        if (!this.auth!.member!.ready) await this.import(local, modes, true, wireHash(JSON.stringify(local)));
+        await this.activateHost();
+      });
       return;
     }
     await this.verifyLocalSubtitles(local);
@@ -677,8 +784,10 @@ export class ManagedCinema {
     if ("existing" in grant) throw new CinemaError("already_exists");
     if (grant.role !== "host") throw unavailable();
     await this.accept(grant, "preparing", true);
-    if (!grant.ready) await this.import(local, modes, true, wireHash(JSON.stringify(local)));
-    await this.activateHost();
+    await this.runPreparing(async () => {
+      if (!grant.ready) await this.import(local, modes, true, wireHash(JSON.stringify(local)));
+      await this.activateHost();
+    });
   }
 
   private async original() {
@@ -804,6 +913,8 @@ export class ManagedCinema {
     this.intent = undefined;
     this.counts = undefined;
     this.clockSample = undefined;
+    this.preparingActive = false;
+    this.preparingFailure = null;
     await this.unmount();
     if (partition) await this.options.keys("destroy", partition);
     if (installId) await this.options.keys("destroy", installId);
@@ -879,7 +990,7 @@ export class ManagedCinema {
       grant = recovered;
     }
     await this.accept(grant, "preparing", true);
-    await this.activateHost();
+    await this.runPreparing(() => this.activateHost());
   }
 
   private async upgradeOwnerVerification(client: MediarySyncV2Client, account: CinemaAccount) {
@@ -907,7 +1018,7 @@ export class ManagedCinema {
         const grant = await (await this.client()).recoverHost(this.auth.pendingHost);
         if (!("verifiedLease" in grant)) throw unavailable();
         await this.accept(grant, "preparing", true);
-        await this.activateHost();
+        await this.runPreparing(() => this.activateHost());
       } else {
         this.auth.account = await (await this.client()).me(this.owner());
         this.online = true;
@@ -918,9 +1029,14 @@ export class ManagedCinema {
     if (!await this.refresh()) return;
     try {
       if (this.disk.phase === "preparing") {
-        const config = objectValue(await this.db!.repo.getAccountSetting(this.profile, CONFIG_KEY));
-        if (!this.auth.member.ready && !config.imported) throw new CinemaError("incomplete_snapshot");
-        await this.activateHost();
+        const repo = await this.open();
+        const config = objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY));
+        if (!this.auth.member.ready && !config.imported) {
+          this.preparingFailure = "incomplete_snapshot";
+          this.bumpRevision();
+          throw new CinemaError("incomplete_snapshot");
+        }
+        await this.runPreparing(() => this.activateHost());
         return;
       }
       if (this.disk.phase !== "mounted") return;
@@ -958,21 +1074,80 @@ export class ManagedCinema {
     return runtime.executeMediarySyncAcquisition(this.repository, this.profile, ticket, async () => { await this.replica(); });
   }
 
-  async action(request: ManagedAction, expectedScope?: string): Promise<ManagedReply> {
+  private async dispatchAction(
+    request: ManagedAction,
+    expectedScope?: string,
+  ): Promise<{ task: Promise<ManagedReply>; tracker: PreparingTracker }> {
     try {
       await this.start();
     } catch (err) {
       if ((request.op !== "leave" && request.op !== "cancel") || this.disk.phase === "standalone") throw err;
     }
     if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
+    if (this.activePreparing && this.preparingHost) {
+      if (request.op === "start") throw new CinemaError("busy");
+      if (request.op === "sync" || request.op === "check") return this.activePreparing;
+    }
     if (request.op === "sync" && this.cycle) return this.cycle;
+    const tracker = createPreparingTracker();
+    let entry!: { task: Promise<ManagedReply>; tracker: PreparingTracker };
     const task = this.exclusive(async () => {
       if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
-      const extra = await this.perform(request);
-      return { ...await this.summary(), ...extra };
+      this.currentTask = entry;
+      try {
+        const extra = await this.perform(request);
+        return { ...await this.summary(), ...extra };
+      } finally {
+        if (this.currentTask === entry) this.currentTask = undefined;
+      }
     });
-    if (request.op === "sync") this.cycle = task;
-    try { return await task; } finally { if (this.cycle === task) this.cycle = undefined; }
+    entry = { task, tracker };
+    if (request.op === "sync") {
+      this.cycle = entry;
+      void task.finally(() => {
+        if (this.cycle === entry) this.cycle = undefined;
+      }).catch(() => {});
+    }
+    return entry;
+  }
+
+  async action(request: ManagedAction, expectedScope?: string): Promise<ManagedReply> {
+    return (await this.dispatchAction(request, expectedScope)).task;
+  }
+
+  /** Wait briefly for initial host upload/activation so small libraries finish
+   * in a single round-trip while large libraries return 202 before reverse
+   * proxies or OpenTunnel time out the HTTP request. */
+  async actionWithPreparingWait(
+    request: ManagedAction,
+    expectedScope?: string,
+    waitMs = 15_000,
+  ): Promise<{ reply: ManagedReply; accepted: boolean }> {
+    const { task, tracker } = await this.dispatchAction(request, expectedScope);
+    const canReturnPreparing = request.op === "start" || request.op === "switch" ||
+      request.op === "sync" || request.op === "check";
+    if (!canReturnPreparing || waitMs <= 0) {
+      return { reply: await task, accepted: false };
+    }
+    const ACCEPTED = Symbol("preparing_accepted");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, waitMs);
+      timer.unref?.();
+    });
+    try {
+      const outcome = await Promise.race<ManagedReply | typeof ACCEPTED>([
+        task,
+        Promise.all([deadline, tracker.onEntered]).then(() => ACCEPTED),
+      ]);
+      if (outcome !== ACCEPTED) return { reply: outcome, accepted: false };
+      const summary = await this.summary();
+      if (summary.phase !== "preparing") return { reply: await task, accepted: false };
+      void task.catch(() => {});
+      return { reply: summary, accepted: true };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async perform(a: ManagedAction): Promise<Partial<ManagedReply>> {

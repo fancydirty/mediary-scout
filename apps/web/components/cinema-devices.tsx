@@ -69,12 +69,15 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const host = s?.role === "host";
   const warning = s && deviceWarning(s);
   const paused = warning === "expired";
+  const preparing = !!s && s.phase === "preparing";
   const soon = warning === "soon";
   const full = !!s && s.used >= s.limit;
   const standalone = !s?.enabled;
   const intro = s && standalone && !s.holder && !s.legacy && !s.needsEmail && s.phase !== "preview";
   const current: DeviceRow | null = s ? { self: true, label: s.localLabel, role: s.role, kind: s.surface, presence: "unknown" } : null;
-  const rows = !current ? [] : standalone || paused || !s?.roster.length ? [current] : s.roster;
+  const showPresence = !standalone && !paused && !preparing;
+  const localRows = current ? [current] : [];
+  const rows = showPresence && s?.roster.length ? s.roster : localRows;
   function action(next: SyncScreen) {
     toggle(false);
     open(next, trigger.current);
@@ -103,7 +106,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <button type="button" aria-label="收起影院设备" onClick={() => toggle(false)}><X size={14} /></button>
       </header>
       <div className="m2-devices-body">
-        <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={!standalone && !paused} />)}</ul>
+        <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={showPresence} />)}</ul>
         {!s ? <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p> : standalone ?
           <div className="m2-devices-intro">
             {intro && s.surface !== "mobile" && <h3>合上电脑，手机接着看</h3>}
@@ -131,6 +134,11 @@ export function CinemaDevices({ visible, toggle, storageId }: {
             <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
               ? "云端副本保留至 " + localDate(s.purgeAt) + "。" : "请先确认云端副本是否仍在。"}</p>
             {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "用邮箱登录"}<ArrowUpRight size={16} /></Button> : null}
+          </div> : preparing ? <div className="m2-devices-intro">
+            <h3>{s.preparingActive ? "正在首次上传片库" : "首次同步尚未完成"}</h3>
+            <p>{s.preparingActive
+              ? "片库和外挂字幕正在后台加密上传，完成后会自动连接。"
+              : "上次首次同步未完成，请前往设备与同步继续上传。"}</p>
           </div> : <>
             {soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
               {(s.mayBill || s.needsEmail) && <button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={15} /></button>}

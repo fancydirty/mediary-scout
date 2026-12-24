@@ -69,9 +69,11 @@ describe("v2 account and device controls", () => {
     expect(html.match(/用邮箱开通或登录/g)).toHaveLength(1);
     expect(html).not.toContain("扫码加入家里的影院");
     expect(html).not.toMatch(/MS1-|邀请码|自建|恢复密钥|同步服务地址|m2-device-warning|登录已有账号|开通多端同步|夸克、UC 仅/);
-    expect(html.match(/role="tab"/g)).toHaveLength(3);
-    for (const text of ["接着看", "片库与追更", "Cue 记得你", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
-      "六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）组内共用后，手机和电脑无论在家还是出门在外都可直接播放；播放直接走你的网盘，巡影不做公网中转。"]) {
+    expect(html.match(/role="tab"/g)).toHaveLength(4);
+    for (const text of [
+      "接着看", "片库与追更", "Cue 记得你", "客厅电视", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
+      "115", "夸克", "UC", "光鸭", "123", "天翼", "六大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
+    ]) {
       expect(html).toContain(text);
     }
     const nas = render({ ...solo, surface: "nas" });
@@ -259,4 +261,33 @@ it("accepts only the eight TV letters and never interprets other strings as a sh
   const parse = (raw: string) => managedAction.safeParse({ op: "tv-preview", userCode: normalizeTvCode(raw) }).success;
   expect(parse(" bcdF-ghjk ")).toBe(true);
   for (const bad of ["bcdfghj", "bcdfghjkL", "12345678", "MSTV1.abc", "ABCDFGHJ", "BCDFGHßJ"]) expect(parse(bad)).toBe(false);
+});
+it("renders dedicated preparing progress and retry states in SyncPanel without falling into stale offline roster", () => {
+  const uploading: AccountView = {
+    ...active,
+    phase: "preparing",
+    online: true,
+    access: { view: "locked", cause: "needs-host" },
+    preparingActive: true,
+  };
+  const uploadingHtml = render(uploading);
+  expect(uploadingHtml).toContain("正在首次同步片库");
+  expect(uploadingHtml).not.toContain("继续完成同步");
+  expect(uploadingHtml).not.toContain("暂时无法联网");
+
+  const interrupted: AccountView = {
+    ...active,
+    phase: "preparing",
+    online: true,
+    access: { view: "locked", cause: "needs-host" },
+    preparingError: "sync_unavailable",
+  };
+  const interruptedHtml = render(interrupted);
+  expect(interruptedHtml).toContain("首次同步尚未完成");
+  expect(interruptedHtml).toContain("继续完成同步");
+  expect(interruptedHtml).toContain("暂时无法确认同步状态");
+
+  const incompleteImportHtml = render({ ...interrupted, preparingError: "incomplete_snapshot" });
+  expect(incompleteImportHtml).toContain("重新确认并上传");
+  expect(incompleteImportHtml).not.toContain("继续完成同步");
 });

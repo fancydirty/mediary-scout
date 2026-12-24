@@ -22,11 +22,11 @@ import {
   SyncHttpError,
 } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
-import { ManagedCinema, MOUNT_KEY } from "./v2";
+import { ManagedCinema, MOUNT_KEY, resolveLocalDeviceLabel } from "./v2";
 import { protectedFiles } from "./v2-protection";
 import { acceptRequests, readHostTicket } from "./v2-host";
 import { changeMode } from "./v2-profile";
-import { canRefreshCinemaDrive, readCinemaModel } from "./access";
+import { canManageCinema, canManageRemoteAccess, canRefreshCinemaDrive, readCinemaModel } from "./access";
 import { receiptStatus } from "./v2-deletion";
 import { readViewerActivity } from "./viewer-activity";
 import { RepositorySyncAdapter } from "./repository-adapter";
@@ -550,5 +550,192 @@ describe("Stage S5 regressions", () => {
     const desktopSeat = (await host.summary()).devices!.find(d => !d.self);
     expect(desktopSeat?.ownerVerified).toBe(true);
     await expect(host.action({ op: "drain", target: desktopSeat!.slot })).resolves.toMatchObject({ draining: true });
+  });
+
+  it("filters Docker container hex IDs and localhost in resolveLocalDeviceLabel while keeping custom names", () => {
+    expect(resolveLocalDeviceLabel("0469e7f38dbb", "nas")).toBe("本机 NAS");
+    expect(resolveLocalDeviceLabel("a".repeat(64), "nas")).toBe("本机 NAS");
+    expect(resolveLocalDeviceLabel("home-nas.local", "nas")).toBe("home-nas");
+    expect(resolveLocalDeviceLabel("localhost", "nas")).toBe("本机 NAS");
+    expect(resolveLocalDeviceLabel("localhost.localdomain", "desktop")).toBe("这台电脑");
+    expect(resolveLocalDeviceLabel("192.168.100.1", "nas")).toBe("本机 NAS");
+    expect(resolveLocalDeviceLabel("user@nas", "nas")).toBe("本机 NAS");
+    expect(resolveLocalDeviceLabel("0469e7f38dbb", "desktop")).toBe("0469e7f38dbb");
+    expect(resolveLocalDeviceLabel("Studio-Mac.local", "desktop")).toBe("Studio-Mac");
+  });
+
+  it("keeps remote access alive during host preparing upload, returns 202 before proxy timeout, and mounts cleanly", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    let releaseReady!: () => void;
+    let readyReached!: () => void;
+    const readyGate = new Promise<void>(resolve => { releaseReady = resolve; });
+    const readyArrived = new Promise<void>(resolve => { readyReached = resolve; });
+    const transport: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/v2/cinema/ready")) {
+        readyReached();
+        await readyGate;
+      }
+      return f.transport(url, init);
+    };
+    const { service } = await makeHost({ f, transport });
+    await service.action({ op: "send", email: address });
+    await service.action({ op: "verify", code: fixtureCode(f) });
+    f.pay();
+
+    const started = service.actionWithPreparingWait({ op: "start", driveModes: {} }, undefined, 25);
+    await readyArrived;
+    const { reply, accepted } = await started;
+    expect(accepted).toBe(true);
+    expect(reply.phase).toBe("preparing");
+    expect(reply.role).toBe("host");
+    expect(reply.preparingActive).toBe(true);
+
+    // Remote access (OpenTunnel / Tailscale) MUST stay permitted while host uploads;
+    // cinema automation MUST stay paused until mounted.
+    expect(await canManageRemoteAccess(profile, service.repository)).toBe(true);
+    expect(await canManageCinema(profile, service.repository)).toBe(false);
+
+    // Concurrent sync attaches to the in-flight preparing run without spawning a duplicate.
+    const dedup = service.action({ op: "sync" });
+    releaseReady();
+    const mounted = await dedup;
+    expect(mounted.phase).toBe("mounted");
+    expect(mounted.preparingActive).toBeUndefined();
+    expect(mounted.preparingError).toBeUndefined();
+    expect(mounted.revision).toBeGreaterThan(reply.revision);
+    expect(await canManageRemoteAccess(profile, service.repository)).toBe(true);
+    expect(await canManageCinema(profile, service.repository)).toBe(true);
+
+    // Viewer must still be denied remote access management.
+    const { service: viewer } = await makeHost({ f });
+    const qr = await service.action({ op: "quick" });
+    await viewer.action({ op: "redeem", ticket: qr.quick!.ticket });
+    expect(await canManageRemoteAccess(profile, viewer.repository)).toBe(false);
+  });
+
+  it("captures sanitized preparingError on background upload failure and resumes after process restart", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const dir = await makeTempDir();
+    let releaseReady!: () => void;
+    let readyReached!: () => void;
+    const readyGate = new Promise<void>(resolve => { releaseReady = resolve; });
+    const readyArrived = new Promise<void>(resolve => { readyReached = resolve; });
+    let failReady = true;
+    const transport: typeof fetch = async (url, init) => {
+      if (failReady && String(url).endsWith("/v2/cinema/ready")) {
+        failReady = false;
+        readyReached();
+        await readyGate;
+        return Response.json({ error: "secret@internal-upstream-stack" }, { status: 500 });
+      }
+      return f.transport(url, init);
+    };
+    const { local, keys, service } = await makeHost({ f, dir, transport });
+    await service.action({ op: "send", email: address });
+    await service.action({ op: "verify", code: fixtureCode(f) });
+    f.pay();
+
+    const started = service.actionWithPreparingWait({ op: "start", driveModes: {} }, undefined, 25);
+    await readyArrived;
+    const { accepted, reply } = await started;
+    expect(accepted).toBe(true);
+    expect(reply.preparingActive).toBe(true);
+
+    releaseReady();
+    // Wait for background task to settle cleanly without unhandled rejection.
+    await vi.waitFor(async () => {
+      const s = await service.summary();
+      expect(s.preparingActive).toBeUndefined();
+      expect(s.preparingError).toBe("sync_unavailable");
+    });
+    const afterFail = await service.summary();
+    expect(afterFail.phase).toBe("preparing");
+    expect(afterFail.revision).toBeGreaterThan(reply.revision);
+    await service.close();
+
+    // Simulate a fresh container restart while still in `preparing` (`this.db` initially undefined).
+    const restarted = new ManagedCinema({
+      local,
+      profile,
+      dataDir: dir,
+      keys,
+      surface: "desktop",
+      audience: "sync-test",
+      publicKeys: f.publicKeys,
+      transport: f.transport,
+      clock: () => ({ boot: "b1", clock: "c", elapsed: f.clock.now, wall: f.clock.now, includesSleep: true }),
+    });
+    cleanups.push(() => restarted.close());
+    await restarted.start();
+    expect(await canManageRemoteAccess(profile, restarted.repository)).toBe(true);
+    const resumed = await restarted.action({ op: "sync" });
+    expect(resumed.phase).toBe("mounted");
+    expect(resumed.preparingError).toBeUndefined();
+  });
+
+  it("handles late transition past waitMs, isolates queued switch errors from running start, and exposes local drives in preparing accountView", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    let releaseStart!: () => void;
+    let startReached!: () => void;
+    let releaseReady!: () => void;
+    let readyReached!: () => void;
+    const startGate = new Promise<void>(resolve => { releaseStart = resolve; });
+    const startArrived = new Promise<void>(resolve => { startReached = resolve; });
+    const readyGate = new Promise<void>(resolve => { releaseReady = resolve; });
+    const readyArrived = new Promise<void>(resolve => { readyReached = resolve; });
+    const transport: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/v2/cinema/start")) {
+        startReached();
+        await startGate;
+      }
+      if (String(url).endsWith("/v2/cinema/ready")) {
+        readyReached();
+        await readyGate;
+      }
+      return f.transport(url, init);
+    };
+    const { local, service } = await makeHost({ f, transport });
+    await local.upsertConnectedStorage({
+      id: "cs_local_prep", accountId: profile, provider: "pan115", providerUid: "u_prep", label: "主 115",
+      payload: { cookie: "UID=1_1_1" }, rootCid: "0", moviesCid: null, tvCid: null, animeCid: null,
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await service.action({ op: "send", email: address });
+    await service.action({ op: "verify", code: fixtureCode(f) });
+    f.pay();
+
+    // OCR #19: preflight (/v2/cinema/start) exceeds waitMs (15ms), then enters preparing.
+    const started = service.actionWithPreparingWait({ op: "start", driveModes: { cs_local_prep: "synced" } }, undefined, 15);
+    await startArrived;
+    await new Promise(resolve => setTimeout(resolve, 35));
+    // OCR #20/#21: a switch queued behind start MUST NOT receive 202 from start's preparing state.
+    const queuedSwitch = service.actionWithPreparingWait({ op: "switch", mode: "takeover", code: "000000", confirm: true }, undefined, 15);
+    releaseStart();
+    await readyArrived;
+    const { accepted, reply } = await started;
+    expect(accepted).toBe(true);
+    expect(reply.phase).toBe("preparing");
+    expect(reply.preparingActive).toBe(true);
+
+    // OCR #22: accountView() during preparing still exposes local drives so incomplete-import consent can recover.
+    const view = await service.accountView();
+    expect(view.drives.map(d => d.storageId)).toContain("cs_local_prep");
+
+    // OCR #16: check joins the active preparation cleanly and also returns 202 if still running.
+    const joinedCheck = await service.actionWithPreparingWait({ op: "check" }, undefined, 15);
+    expect(joinedCheck.accepted).toBe(true);
+    expect(joinedCheck.reply.phase).toBe("preparing");
+
+    // OCR #8: a conflicting start with different driveModes while preparing is rejected as busy.
+    await expect(service.action({ op: "start", driveModes: { cs_local_prep: "local_override" } }))
+      .rejects.toMatchObject({ code: "busy" });
+
+    releaseReady();
+    // Queued switch runs AFTER start finishes and must fail with its own challenge_required error (not 202).
+    await expect(queuedSwitch).rejects.toMatchObject({ code: "challenge_required" });
+    expect((await service.summary()).phase).toBe("mounted");
   });
 });

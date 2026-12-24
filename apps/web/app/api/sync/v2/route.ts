@@ -81,12 +81,14 @@ async function handle(request?: NextRequest) {
     const parsed = managedAction.safeParse(body);
     if (!parsed.success || parsed.data.op === "revoke-quick") return denied("invalid_input", 400);
     if ((parsed.data.op === "tv-preview" || parsed.data.op === "tv-decide") && !scope) return denied("partition_changed", 409);
-    const result = await service.action(parsed.data, scope);
+    const { reply: result, accepted } = typeof service.actionWithPreparingWait === "function"
+      ? await service.actionWithPreparingWait(parsed.data, scope)
+      : { reply: await service.action(parsed.data, scope), accepted: false };
     if (parsed.data.op === "tv-preview" || parsed.data.op === "tv-decide") {
       return Response.json({ ok: true, status: tvActionView(result, parsed.data.op) }, { headers });
     }
     const status = await service.accountView(result);
-    return Response.json({ ok: true, status }, { headers, status: parsed.data.op === "delete-account" ? 202 : 200 });
+    return Response.json({ ok: true, status }, { headers, status: parsed.data.op === "delete-account" || accepted ? 202 : 200 });
   } catch (err) {
     if (err instanceof CinemaError) return denied(err.code, err.status);
     if (err instanceof SyncHttpError) return denied(err.code ?? "sync_failed", err.status);

@@ -181,7 +181,11 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
         setAccount(details);
       }
       if (action.op === "sync") {
-        setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");
+        if (next.phase === "preparing" && next.preparingActive) {
+          setNotice("已在后台继续加密上传片库…");
+        } else {
+          setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");
+        }
       }
       if (action.op === "check" && next.access.view === "locked") {
         setNotice(next.expired ? "同步仍处于暂停状态。" : "暂时无法确认影院状态。");

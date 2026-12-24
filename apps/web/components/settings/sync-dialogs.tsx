@@ -8,7 +8,7 @@ import type { AccountView, DriveChoice } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { EmailCode } from "./sync-otp";
 import { QuickLoginCode, QuickLoginScanner } from "./quick-login";
-import { submitSyncRequest, useCinemaAccount, type SyncScreen } from "./sync-client";
+import { submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
 import { checkoutTarget, PASS_PLANS, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
 import { SyncRoster } from "./sync-roster";
 import { TvPairingDialog } from "./sync-tv";
@@ -78,7 +78,7 @@ function Receipt() {
   </Summary>;
 }
 
-type Step = SyncScreen | "otp" | "merge" | "final" | "waiting" | "done";
+type Step = SyncScreen | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
 
 export function consentSignature(drives: DriveChoice[], modes: Modes, hasCinema: boolean) {
   const sorted = drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]).sort(([a], [b]) => a!.localeCompare(b!));
@@ -103,6 +103,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const [popupBlocked, setPopupBlocked] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const [pollError, setPollError] = useState(false);
+  const [uploadTick, setUploadTick] = useState(0);
+  const [approvedStart, setApprovedStart] = useState<{ signature: string; modes: Modes } | null>(null);
   const wasPendingAccount = useRef(false);
   const [plan, select] = useState<"handoff" | "takeover" | "replace">(start === "replace" ? "replace" : "handoff");
   const [preview, setPreview] = useState<AccountView["preview"]>();
@@ -151,6 +153,43 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     });
   }, [step, previousEnd, s?.mayBill, s?.surface]);
 
+  function completeUpload(res?: AccountView | null) {
+    if (!active.current) return;
+    if (previousEnd !== null) {
+      change("done");
+      return;
+    }
+    if (res) {
+      home(res);
+      return;
+    }
+    if (window.location.pathname === "/welcome") window.location.replace("/");
+    else { close(); refresh(); }
+  }
+  const onMountedUpload = useEffectEvent(() => {
+    completeUpload(account);
+  });
+  const pollUpload = useEffectEvent(async () => {
+    if (!active.current || busy) return;
+    const res = await run({ op: "read" });
+    if (!active.current) return;
+    if (res?.enabled && res.phase === "mounted") {
+      completeUpload(res);
+      return;
+    }
+    setUploadTick(n => n + 1);
+  });
+  useEffect(() => {
+    if (step !== "uploading") return;
+    if (s?.enabled && s.phase === "mounted") {
+      onMountedUpload();
+      return;
+    }
+    if (busy || s?.phase !== "preparing" || !s.preparingActive) return;
+    const timer = setTimeout(() => { void pollUpload(); }, 2500);
+    return () => clearTimeout(timer);
+  }, [step, busy, s?.enabled, s?.phase, s?.preparingActive, uploadTick]);
+
   if (!s || stale) return null;
   const mobile = s.surface === "mobile";
   const mayBill = !mobile && s.mayBill;
@@ -194,7 +233,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       change("final");
     } else if (sensitive) {
       const result = await run({ op: "switch", mode: plan, confirm: true, code });
-      if (result) home(result);
+      if (result) {
+        if (result.phase === "preparing") { setUploadTick(0); change("uploading"); }
+        else home(result);
+      }
     } else {
       const data = await run({ op: "verify", code });
       if (!data || !active.current) return;
@@ -263,12 +305,20 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   }
 
   async function join(data: AccountView, approved = choices) {
+    const resumingPreparingHost = data.phase === "preparing" && data.role === "host";
     const unjoinedWithLocal = !data.enabled && (data.hasLocalLibrary || data.hasLocalDrives);
-    if (data.hasCinema && !unjoinedWithLocal && (data.surface === "nas" || data.accountState === "needs_host")) {
+    if (data.hasCinema && !resumingPreparingHost && !unjoinedWithLocal && (data.surface === "nas" || data.accountState === "needs_host")) {
       open("switch");
       return;
     }
-    const result = await run(data.hasCinema ? { op: "preview", driveModes: approved } : { op: "start", driveModes: approved });
+    const isStart = !data.hasCinema || resumingPreparingHost;
+    if (isStart) {
+      setApprovedStart({
+        signature: consentSignature(data.drives, approved, false),
+        modes: { ...approved },
+      });
+    }
+    const result = await run(isStart ? { op: "start", driveModes: approved } : { op: "preview", driveModes: approved });
     if (!result || !active.current) return;
     if (result.preview) {
       const nextDriveIdsKey = JSON.stringify(result.preview.drives.map(d => d.id).sort());
@@ -280,7 +330,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       }
       setPreview(result.preview);
       change("merge");
-    } else if (previousEnd !== null && result.enabled && result.phase === "mounted") change("done");
+    } else if (result.phase === "preparing") { setUploadTick(0); change("uploading"); }
+    else if (previousEnd !== null && result.enabled && result.phase === "mounted") change("done");
     else home(result);
   }
 
@@ -351,12 +402,17 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       onVerify={code => void verify(code)} onResend={() => void send()} onSwap={sensitive ? undefined : () => { clearMessage(); change("email"); }} />;
     case "consent": {
       const paid = (account?.passEnd ?? 0) > (account?.serverNow ?? 0);
-      const creating = !account?.hasCinema && !mobile;
-      const pending = account?.accountState === "preparing" || account?.accountState === "wiping";
+      const localPreparingHost = account?.phase === "preparing" && account.role === "host";
+      const creating = (!account?.hasCinema || localPreparingHost) && !mobile;
+      const pending = account?.accountState === "wiping" || (account?.accountState === "preparing" && !localPreparingHost);
       if (pending || mobile || (!paid && !mayBill)) return <Summary title={pending ? "正在更新影院状态" : "确认影院状态"}
         body={account?.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" : "请等待主机准备好，再重新检查状态。"}>
         <Button className="w-full" disabled={disabled} onClick={() => void recheck()}>重新检查状态</Button>
       </Summary>;
+      let actionLabel = "开始同步";
+      if (busy === "start") actionLabel = "正在启动首次同步…";
+      else if (!paid) actionLabel = "去开通通行证";
+      else if (account?.hasCinema && !creating) actionLabel = "继续连接影院";
       return <Summary title={creating ? machine + "将成为影院主机" : "确认同步范围"} body={creating
         ? "主机负责找片、巡检和派单。手机或另一台电脑用同一个邮箱登录后，会成为观影设备。"
         : "已找到这座影院。请核对本机网盘的共享范围，本机已有的片库会先让你预览。"}>
@@ -367,7 +423,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
             ? "我已确认以上网盘范围，同意把" + machine + "设为影院主机" : "我已核对每个网盘，同意按以上范围同步"}</label>
         <Button disabled={!consent || !account || disabled} className="w-full" onClick={() => {
           if (account && paid) void join(account); else if (mayBill) change("checkout");
-        }}>{!paid ? "去开通通行证" : account?.hasCinema ? "继续连接影院" : "开始同步"}</Button>
+        }}>{actionLabel}</Button>
         {cancelButton("暂不加入")}
       </Summary>;
     }
@@ -447,6 +503,57 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         {pollError && !error && <p className="m2-sync-error" role="status">暂时无法自动核实付款状态，稍后会自动重试，也可以手动检查。</p>}
         <Button className="w-full" variant="secondary" disabled={disabled} onClick={() => void checkout()}>重新打开结账页</Button>
         <button type="button" className="m2-sync-safe mt-2" disabled={disabled} onClick={() => void recheck()}>重新检查状态</button>
+      </Summary>;
+    }
+    case "uploading": {
+      const uploading = s.phase === "preparing" && !!s.preparingActive;
+      const failMsg = !uploading && s.preparingError ? syncError(s.preparingError) : "";
+      const needsImportConsent = !sensitive && s.preparingError === "incomplete_snapshot";
+      const retryUpload = async () => {
+        if (needsImportConsent) {
+          const latest = await run({ op: "read" });
+          if (!latest || !active.current) return;
+          if (latest.enabled && latest.phase === "mounted") {
+            completeUpload(latest);
+            return;
+          }
+          const latestDrives = latest.drives ?? [];
+          const approvedModes = approvedStart?.modes;
+          const approvedIdsMatches = approvedStart !== null && approvedModes !== undefined &&
+            latestDrives.length === Object.keys(approvedModes).length &&
+            latestDrives.every(d => Object.hasOwn(approvedModes, d.storageId)) &&
+            approvedStart.signature === consentSignature(latestDrives, approvedModes, false);
+          if (!approvedModes || !approvedIdsMatches) {
+            setConsentedSignature(null);
+            change("consent");
+            return;
+          }
+          const res = await run({ op: "start", driveModes: approvedModes });
+          if (!res || !active.current) return;
+          if (res.enabled && res.phase === "mounted") completeUpload(res);
+          else if (res.phase === "preparing") setUploadTick(n => n + 1);
+          return;
+        }
+        const res = await run({ op: "sync" });
+        if (!res || !active.current) return;
+        if (res.enabled && res.phase === "mounted") completeUpload(res);
+        else if (res.phase === "preparing") setUploadTick(n => n + 1);
+      };
+      return <Summary
+        title={uploading ? "正在加密上传片库" : "首次同步尚未完成"}
+        body={uploading
+          ? "首次同步需要把片库与外挂字幕加密上传到影院，片库较大时可能需要一两分钟。你可以留在这里等待，也可以先关闭窗口，后台会自动完成。"
+          : "上次加密上传未能完成。可以点击下方按钮继续把剩余内容同步到影院。"}>
+        {uploading && <ol className="m2-sync-waits">
+          <li className="done">已确认主机与网盘范围</li>
+          <li className="on" aria-current="step">正在后台加密上传片库与字幕</li>
+          <li>上传完成后自动启用多端同步</li>
+        </ol>}
+        {!uploading && failMsg && <p className="m2-sync-error" role="alert">{failMsg}</p>}
+        {!uploading && <Button className="w-full" disabled={disabled} onClick={() => void retryUpload()}>继续完成上传</Button>}
+        <button type="button" className="m2-sync-safe" onClick={close}>
+          {uploading ? "先关闭，后台继续上传" : "稍后再说"}
+        </button>
       </Summary>;
     }
     case "done": return <Summary title={start === "checkout" ? "同步已续费" : "同步已开通"}

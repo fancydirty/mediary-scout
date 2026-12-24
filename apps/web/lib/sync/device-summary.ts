@@ -27,6 +27,8 @@ export interface DeviceSource {
   hasLocalDrives?: boolean;
   draining?: boolean;
   needsEmail?: boolean;
+  preparingActive?: boolean;
+  preparingError?: string;
   devices?: { slot: string; role: Role; kind: string; self: boolean; lastSeenAt: number; ownerVerified?: boolean }[];
 }
 
@@ -67,6 +69,8 @@ export function deviceSummary(source: DeviceSource) {
     passEnd: source.passEnd, purgeAt: source.purgeAt ?? null, accountState: source.accountState,
     deletionPending: !!source.deletionPending, legacy: !!source.legacy, hasCinema: !!source.hasCinema, hasLocalLibrary: !!source.hasLocalLibrary,
     hasLocalDrives: !!source.hasLocalDrives, needsEmail: !!source.needsEmail, draining: !!source.draining,
+    ...(source.preparingActive ? { preparingActive: true } : {}),
+    ...(source.preparingError ? { preparingError: source.preparingError } : {}),
     holder, mayBill: surface !== "mobile" && holder && source.mayBill,
     canIssue: readyHost && used < MAX_GROUP_DEVICES,
     canAddTv: readyHost,

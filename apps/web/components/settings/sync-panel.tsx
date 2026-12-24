@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
@@ -10,7 +10,7 @@ import { Button } from "../ui/button";
 import { SyncShowcase } from "./sync-showcase";
 import { SyncRoster } from "./sync-roster";
 import { DriveChoices, leaveLabel } from "./sync-dialogs";
-import { useCinemaAccount } from "./sync-client";
+import { syncError, useCinemaAccount } from "./sync-client";
 
 const orders: Record<SyncOrderView["state"], string> = {
   waiting_for_device: "等待主机上线", dispatched: "已交给主机", running: "正在处理", done: "已完成", failed: "未成功", cancelled: "已取消",
@@ -42,6 +42,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const status = account && account.revision >= initialStatus.revision ? account : initialStatus;
   const s = summary && summary.revision >= status.revision ? summary : deviceSummary(status);
   const lastRefreshedRevision = useRef(status.revision);
+  const [preparingTick, setPreparingTick] = useState(0);
   useEffect(() => {
     if (!summary || summary.scope !== status.scope || screen || busy) return;
     if (summary.revision > status.revision && summary.revision > lastRefreshedRevision.current) {
@@ -49,6 +50,16 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       void run({ op: "read" });
     }
   }, [summary, status.scope, status.revision, screen, busy, run]);
+  const pollPreparing = useEffectEvent(async () => {
+    if (screen || busy) return;
+    await run({ op: "read" });
+    setPreparingTick(n => n + 1);
+  });
+  useEffect(() => {
+    if (screen || busy || s.phase !== "preparing" || !s.preparingActive) return;
+    const timer = setTimeout(() => { void pollPreparing(); }, 3000);
+    return () => clearTimeout(timer);
+  }, [screen, busy, s.phase, s.preparingActive, preparingTick]);
   const daysLeft = Math.ceil(((s.passEnd ?? 0) - s.serverNow) / 86_400_000);
   const host = s.role === "host";
   const solo = !s.enabled && !s.holder && !s.needsEmail && s.phase !== "preview";
@@ -74,7 +85,35 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         {s.holder && <button disabled={disabled} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
       </div>
       {s.hasCinema && s.holder && <button className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>}
-    </> : <>
+    </> : s.phase === "preparing" ? (() => {
+      const needsConsent = s.preparingError === "incomplete_snapshot";
+      const resumePreparing = async () => {
+        if (needsConsent) {
+          open(s.needsEmail ? "email" : "consent");
+          return;
+        }
+        await run({ op: "sync" });
+      };
+      return <>
+        <div className="m2-sync-head">
+          <div>
+            <h2 className="m2-card-title">{s.preparingActive ? "正在首次同步片库" : "首次同步尚未完成"}</h2>
+            <p className="m2-pref-note">{s.preparingActive
+              ? "片库和外挂字幕正在后台加密上传到影院，完成后会自动进入已连接状态。"
+              : needsConsent
+                ? "首次导入尚未完成，请重新确认网盘范围后继续上传。"
+                : "上次首次同步未能完成，可以继续把剩余内容上传到影院。"}</p>
+          </div>
+          {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled} onClick={() => void resumePreparing()}>
+            <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />
+            {needsConsent ? "重新确认并上传" : "继续完成同步"}
+          </Button>}
+        </div>
+        {!s.preparingActive && !needsConsent && s.holder && <button type="button" className="m2-sync-safe" disabled={disabled}
+          onClick={() => open(s.needsEmail ? "email" : "consent")}>重新确认网盘范围</button>}
+        {!s.preparingActive && s.preparingError && !needsConsent && <p role="alert" className="m2-sync-error">{syncError(s.preparingError)}</p>}
+      </>;
+    })() : <>
       <div className="m2-sync-head">
         <div><h2 className="m2-card-title">影院设备 <small className="m2-tabular">{s.used} / {s.limit} 台</small></h2>
           <p className="m2-pref-note">{syncTime(s)}</p></div>

@@ -55,16 +55,17 @@ export async function canManageCinema(accountId: string, repo?: WorkflowReposito
 }
 
 /** Remote entrances (Tailscale / OpenTunnel) belong to standalone hosts, active
- * v2 cinema hosts, and legacy Phase-4 primary hosts awaiting explicit library
- * retention. Legacy followers, standbys and evicted devices still retire remote
- * entrances immediately; automation stays paused via `canManageCinema()`. */
+ * or preparing v2 cinema hosts, and legacy Phase-4 primary hosts awaiting
+ * explicit library retention. Legacy followers, standbys and evicted devices
+ * still retire remote entrances immediately; automation stays paused via
+ * `canManageCinema()`. */
 export async function canManageRemoteAccess(accountId: string, repo?: WorkflowRepository): Promise<boolean> {
   const db = await repository(repo);
   const managed = managedFor(db);
   await managed?.start();
   if (managed?.attached) {
     const decision = await managed.decision();
-    return permits(decision) && managed.role === "host";
+    return (permits(decision) || managed.preparingHost) && managed.role === "host";
   }
   if (process.env.MEDIA_TRACK_PLATFORM_KIND === "mobile") return false;
   const legacyRaw = await legacyBinding(db, accountId);
