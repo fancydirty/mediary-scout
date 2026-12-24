@@ -1,14 +1,16 @@
 import {
-  MAX_DEVICE_LEASE_MS, MAX_GROUP_DEVICES, base64UrlToBytes, bytesToBase64Url, cinemaProofFields, cinemaRequestKey,
-  cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery, resolveSyncOrigin, sha256Hex,
-  type CinemaKeys, type CinemaRoster, type CinemaSnapshot, type DeviceLeaseClaims, type SyncBatchWrite, type SyncCollection,
+  MAX_DEVICE_LEASE_MS, MAX_GROUP_DEVICES, NATIVE_CONTROL_SESSION_MS, base64UrlToBytes, bytesToBase64Url, cinemaProofFields,
+  cinemaRequestKey, cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery,
+  resolveSyncOrigin, sha256Hex, type CinemaAccount, type CinemaKeys, type CinemaRoster, type CinemaSnapshot,
+  type DeviceLeaseClaims, type SyncBatchWrite, type SyncCollection,
 } from "../sync/index.js";
 import { MemoryMailbox, reject, reply } from "./mailbox.js";
 
 const minute = 60_000;
+const controlTtl = NATIVE_CONTROL_SESSION_MS;
 const origin = resolveSyncOrigin("sync-test");
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
-type Device = CinemaRoster["devices"][number] & { proof: string; token: string };
+type Device = CinemaRoster["devices"][number] & { proof: string; token: string; mergeAllowed?: boolean };
 type Login = { email: string; surface: Exclude<Device["kind"], "tv">; proof: string; sessionExpiresAt: number };
 type Challenge = Pick<Login, "email" | "surface" | "proof"> & { purpose: string; code: string; expiresAt: number };
 
@@ -26,6 +28,7 @@ export function createInProcessSyncWorker(options: {
   }));
   const devices = new Map<string, Device>();
   const controls = new Map<string, Login>();
+  const redemptions = new Map<string, { ticketHash: string; expiresAt: number; login: Login; epoch: number; passEnd: number }>();
   const challenges = new Map<string, Challenge>();
   const accounts = new Set<string>();
   const routes: string[] = [];
@@ -42,25 +45,35 @@ export function createInProcessSyncWorker(options: {
 
   function reset() {
     devices.clear();
+    redemptions.clear();
     box.clear();
     cinema = undefined;
     quick = undefined;
     intent = undefined;
     state.wiping = false;
   }
-  function join(proof: string, kind: Device["kind"], verified: boolean) {
+  function evict(slot: string) {
+    const seat = devices.get(slot);
+    if (!seat) return false;
+    for (const [id, user] of controls) if (user.proof === seat.proof && user.email === owner) controls.delete(id);
+    redemptions.delete(slot);
+    return devices.delete(slot);
+  }
+  function join(proof: string, kind: Device["kind"], mergeAllowed = false) {
     const existing = [...devices.values()].find(d => d.proof === proof);
     if (existing) {
-      if (verified) existing.ownerVerified = true;
+      existing.ownerVerified = true;
+      if (mergeAllowed) existing.mergeAllowed = true;
+      redemptions.delete(existing.slot);
       return existing;
     }
     if (devices.size >= MAX_GROUP_DEVICES) return;
-    const seat: Device = { proof, kind, ownerVerified: verified, slot: nonce(), role: "viewer",
+    const seat: Device = { proof, kind, ownerVerified: true, mergeAllowed, slot: nonce(), role: "viewer",
       createdAt: now(), lastSeenAt: now(), token: nonce() };
     devices.set(seat.slot, seat);
     return seat;
   }
-  async function grant(d: Device, challenge: string) {
+  async function grant(d: Device, challenge: string, account?: CinemaAccount) {
     const snapshot = { ...cinema! };
     const { accountId, hostEpoch, incarnation } = snapshot;
     const { slot, role, token } = d;
@@ -71,7 +84,7 @@ export function createInProcessSyncWorker(options: {
       iat: serverTime, exp: Math.min(sessionEnd, passEnd), passEnd, sessionEnd } satisfies DeviceLeaseClaims);
     const signed = await crypto.subtle.sign("Ed25519", (await pair).privateKey, payload);
     return reply({ ...snapshot, deviceId: slot, slot, generation: incarnation, role, serverTime, sessionEnd, masterKey,
-      vaultId: (await keys).vaultId, deviceSessionToken: token,
+      vaultId: (await keys).vaultId, deviceSessionToken: token, account,
       lease: { payload: bytesToBase64Url(payload), signature: bytesToBase64Url(new Uint8Array(signed)) } });
   }
 
@@ -102,12 +115,18 @@ export function createInProcessSyncWorker(options: {
     if (route === "POST /v2/devices/challenge") return reply({ challenge: "fixture." + header("Nonce") });
     const bytes = await request.arrayBuffer();
     const body = headers.get("Content-Type") === "application/json" ? JSON.parse(new TextDecoder().decode(bytes)) : {};
-    const account = (user: Login, sessionToken: string) => reply({
+    const account = (user: Login, sessionToken: string) => ({
       surface: user.surface, sessionToken, email: user.email, sessionExpiresAt: user.sessionExpiresAt,
       rights: { mayBill: user.surface !== "mobile", mayRequestOwnDeletion: true },
-      serverTime, revision: 1, actionChallenge: nonce(), cinema: user.email === owner ? cinema : undefined,
+      serverTime, revision: 1, actionChallenge: nonce(), ...(user.email === owner && cinema ? { cinema } : {}),
       passEnd: state.passEnd, accountState: state.passEnd > serverTime ? "active" : "inactive",
     });
+    const issueControl = (email: string, surface: Login["surface"], sessionExpiresAt = serverTime + controlTtl) => {
+      const user = { proof, email, surface, sessionExpiresAt };
+      const id = "ms2_" + nonce();
+      controls.set(id, user);
+      return account(user, id);
+    };
     if (route === "POST /v2/otp/send") {
       if (!["nas", "desktop", "mobile"].includes(body.surface)) return forbidden();
       if (body.clientProof !== proof || (body.purpose !== "login" && !control)) return unauthorized();
@@ -131,10 +150,7 @@ export function createInProcessSyncWorker(options: {
       challenges.delete(body.challengeId);
       if (sent.purpose === "login") {
         accounts.add(sent.email);
-        const user = { proof, email: sent.email, surface: sent.surface, sessionExpiresAt: serverTime + 30 * minute };
-        const id = "ms2_" + nonce();
-        controls.set(id, user);
-        return account(user, id);
+        return reply(issueControl(sent.email, sent.surface));
       }
       if (!control) return unauthorized();
       const expiresAt = serverTime + 5 * minute;
@@ -143,17 +159,22 @@ export function createInProcessSyncWorker(options: {
         ? reply({ deletionIntent: intent.id, receipt: intent.receipt, operationId: nonce(), revision: 1, expiresAt })
         : reply({ cinemaIntent: intent.id, purpose: intent.purpose, expiresAt });
     }
-    if (route === "GET /v2/me") return control ? account(control, token) : unauthorized();
+    if (route === "GET /v2/me") {
+      if (!control) return unauthorized();
+      if (serverTime + controlTtl - control.sessionExpiresAt >= minute) control.sessionExpiresAt = serverTime + controlTtl;
+      return reply(account(control, token));
+    }
     const extra = options.controlRoute?.(route, headers, !!control);
     if (extra) return extra;
     if (route === "POST /v2/logout") {
       if (!control) return unauthorized();
       controls.delete(token);
       const seat = [...devices.values()].find(d => d.proof === proof);
-      if (seat?.role === "host" && cinema) {
-        devices.delete(seat.slot);
+      if (seat && control.email === owner) evict(seat.slot);
+      if (seat?.role === "host" && cinema && control.email === owner) {
         cinema.ownerSlot = null;
         cinema.hostEpoch++;
+        quick = undefined;
       }
       return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
     }
@@ -193,7 +214,7 @@ export function createInProcessSyncWorker(options: {
       owner = control.email;
       masterKey = nonce();
       keys = deriveCinemaKeys(base64UrlToBytes(masterKey));
-      const host = join(proof, control.surface, true)!;
+      const host = join(proof, control.surface, control.surface === "desktop")!;
       host.role = "host";
       cinema = { accountId: nonce(), ownerSlot: host.slot, ready: false, incarnation: nonce(), hostEpoch: 1 };
       return grant(host, challenge);
@@ -216,7 +237,7 @@ export function createInProcessSyncWorker(options: {
       if (!existing && devices.size - (freeingOld ? 1 : 0) >= MAX_GROUP_DEVICES) return full();
       const next: Device = existing ?? { proof, kind: control.surface, ownerVerified: true, slot: nonce(),
         role: "viewer", createdAt: serverTime, lastSeenAt: serverTime, token: nonce() };
-      if (freeingOld && old) devices.delete(old.slot);
+      if (freeingOld && old) evict(old.slot);
       else if (old && old.slot !== next.slot) old.role = "viewer";
       next.ownerVerified = true;
       next.role = "host";
@@ -233,11 +254,36 @@ export function createInProcessSyncWorker(options: {
       if (!cinema.ready) return reject(409, "cinema_not_ready");
       if (body.expectedIncarnation && body.expectedIncarnation !== cinema.incarnation) return stale();
       if (route.endsWith("/redeem")) {
-        if (body.kind !== "desktop" && body.kind !== "mobile") return forbidden();
-        if (!quick || quick.ticket !== body.ticket || quick.expiresAt <= serverTime) return reject(410, "ticket_expired");
-        quick = undefined;
-      } else if (!control) return unauthorized();
-      const seat = join(proof, control?.surface ?? body.kind, !!control);
+        if (auth || !owner || (body.kind !== "desktop" && body.kind !== "mobile")) return forbidden();
+        if (typeof body.ticket !== "string") return reject(400, "bad_request");
+        const ticketHash = await sha256Hex(body.ticket);
+        let seat = [...devices.values()].find(d => d.proof === proof);
+        let expiresAt: number, controlEnd: number | undefined;
+        if (quick && quick.ticket === body.ticket && quick.expiresAt > serverTime) {
+          if (seat) return reject(409, "conflict");
+          seat = join(proof, body.kind);
+          if (!seat) return full();
+          expiresAt = quick.expiresAt;
+          quick = undefined;
+        } else {
+          const receipt = seat && redemptions.get(seat.slot);
+          const previous = receipt && [...controls].find(([, user]) => user === receipt.login);
+          if (!seat || seat.kind !== body.kind || seat.role !== "viewer" || !seat.ownerVerified || seat.mergeAllowed ||
+              !receipt || receipt.ticketHash !== ticketHash || receipt.expiresAt <= serverTime ||
+              receipt.epoch !== cinema.hostEpoch || receipt.passEnd !== state.passEnd ||
+              !previous || receipt.login.sessionExpiresAt <= serverTime) return reject(410, "ticket_expired");
+          expiresAt = receipt.expiresAt;
+          controlEnd = receipt.login.sessionExpiresAt;
+          controls.delete(previous[0]);
+          seat.token = nonce();
+        }
+        const session = issueControl(owner, body.kind, controlEnd);
+        redemptions.set(seat.slot, { ticketHash, expiresAt, login: controls.get(session.sessionToken)!,
+          epoch: cinema.hostEpoch, passEnd: state.passEnd });
+        return grant(seat, challenge, session);
+      }
+      if (!control) return unauthorized();
+      const seat = join(proof, control.surface, control.surface === "desktop" && body.library === "merge");
       return seat ? grant(seat, challenge) : full();
     }
     const device = devices.get(header("Device")) ?? (body.accountId === cinema.accountId
@@ -245,16 +291,18 @@ export function createInProcessSyncWorker(options: {
     if (!control && (!device || device.proof !== proof)) return reject(403, "device_evicted");
     if (route === "GET /v2/devices") {
       return reply({ serverTime, maxDevices: MAX_GROUP_DEVICES, hostEpoch: cinema.hostEpoch, ownerSlot: cinema.ownerSlot,
-        devices: [...devices.values()].map(({ proof: _proof, token: _token, ...view }) => view) });
+        devices: [...devices.values()].map(({ proof: _proof, token: _token, mergeAllowed: _merge, ownerVerified, ...view }) =>
+          control ? { ...view, ownerVerified } : view) });
     }
     if (method === "DELETE" && pathname.startsWith("/v2/devices/")) {
       const slot = pathname.split("/").pop()!;
       if (!control && device?.slot !== slot) return forbidden();
       if (slot === cinema.ownerSlot || devices.get(slot)?.role === "host") return reject(409, "release_host_first");
-      return reply({ evicted: devices.delete(slot) });
+      return reply({ evicted: evict(slot) });
     }
     if (!device) return unauthorized();
     if (route === "POST /v2/devices/refresh") {
+      redemptions.delete(device.slot);
       if (state.passEnd <= serverTime || !cinema.ownerSlot) {
         return reply({ ...cinema, role: device.role, serverTime, passEnd: state.passEnd,
           accountState: cinema.ownerSlot ? "expired" : "needs_host" });
@@ -272,14 +320,16 @@ export function createInProcessSyncWorker(options: {
       return reply({ readyAt: serverTime });
     }
     if (pathname === "/v2/quick-logins") {
-      if (!host) return forbidden();
+      if (!host || !device.ownerVerified) return forbidden();
+      if (!cinema.ready) return reject(409, "cinema_not_ready");
       if (method === "DELETE") { quick = undefined; return reply({ revoked: true }); }
       if (devices.size >= MAX_GROUP_DEVICES) return full();
-      quick = { ticket: nonce(), expiresAt: serverTime + 2 * minute };
+      quick = { ticket: nonce(), expiresAt: Math.min(serverTime + 2 * minute, state.passEnd) };
       return reply(quick);
     }
 
     const { incarnation } = cinema;
+    const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
     if (route === "GET /v2/status") return reply({ ...common, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
@@ -292,7 +342,7 @@ export function createInProcessSyncWorker(options: {
     }
     if (pathname.startsWith("/v2/blobs/")) {
       const id = pathname.split("/").pop()!;
-      if (!host && (method === "DELETE" || (method === "PUT" && (!device.ownerVerified || box.blobs.has(id))))) return forbidden();
+      if (!host && (method === "DELETE" || (method === "PUT" && (!canMerge || box.blobs.has(id))))) return forbidden();
       return box.blob(method, id, bytes, serverTime);
     }
     if (body.expectedIncarnation && body.expectedIncarnation !== incarnation) return reject(409, "vault_reset");
@@ -324,7 +374,7 @@ export function createInProcessSyncWorker(options: {
     } else return reject(404, "not_found");
     if (!host && batch) {
       for (const item of items) {
-        if (device.ownerVerified && device.kind === "desktop" && !item.deleted && !item.expectedRev &&
+        if (canMerge && !item.deleted && !item.expectedRev &&
             ["title", "season", "episode", "copy", "subtitle", "workspace", "drive"].includes(item.coll)) continue;
         if (item.coll !== "setting" && item.coll !== "progress") return forbidden();
         const row = await openSyncRecord<{ value: string }>(await keys, { ...item, rev: item.expectedRev + 1 });

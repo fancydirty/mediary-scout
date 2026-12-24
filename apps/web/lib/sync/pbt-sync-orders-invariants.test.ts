@@ -183,19 +183,21 @@ describe("Mediary sync group across real SQLite replicas", () => {
     }), { numRuns: 6, examples: [["pan115"], ["pan123"], ["tianyi"], ["uc"], ["quark"], ["guangya"]] });
   });
 
-  it.each(["primary", "follower"])("refuses a stale %s role and never confers management to a scanner", async role => {
+  it.each(["primary", "follower"])("refuses a stale %s role and keeps host duties separate from scanner account rights", async role => {
     const { replica } = await replicas();
     const a = replica("客厅"), b = replica("书房");
     await configure(a);
     await enable(a);
     const ticket = (await a.s.action({ op: "quick" })).quick!.ticket;
     expect(managedAction.safeParse({ op: "redeem", ticket, role }).success).toBe(false);
-    expect(await b.s.action({ op: "redeem", ticket })).toMatchObject({ role: "viewer" });
+    expect(await b.s.action({ op: "redeem", ticket })).toMatchObject({ role: "viewer", mayBill: true, mayRequestOwnDeletion: true });
     expect(await b.run(() => canCurrentDeviceRunScheduledPatrol(b.accountId))).toMatchObject({ allowed: false });
-    for (const action of [{ op: "challenge", purpose: "switch_host" }, { op: "drain", target: await a.slot() },
-      { op: "remove", slot: await a.slot() }, { op: "quick" }, { op: "checkout" }] as const) {
+    for (const action of [{ op: "drain", target: await a.slot() }, { op: "remove", slot: await a.slot() }, { op: "quick" }] as const) {
       await expect(b.s.action(action)).rejects.toThrow();
     }
+    await expect(b.s.action({ op: "challenge", purpose: "switch_host" })).resolves.toHaveProperty("resendAt");
+    await expect(b.s.action({ op: "switch", mode: "takeover", code: "000000", confirm: true })).rejects.toThrow();
+    expect((await a.s.summary()).role).toBe("host");
     await b.s.action({ op: "leave" });
     expect((await a.s.action({ op: "sync" })).devices).toHaveLength(1);
   });

@@ -96,6 +96,9 @@ describe("generated @mediary/core package", () => {
       const ticket = await host.quickLogin(session);
       const viewer = await phone.redeem(ticket.ticket);
       expect(viewer.verifiedLease.role).toBe("viewer");
+      expect(viewer.account).toMatchObject({ email: "fixture@example.org", surface: "mobile",
+        rights: { mayRequestOwnDeletion: true, mayBill: false }, sessionExpiresAt: now + 30 * 86_400_000 });
+      await expect(phone.me(viewer.account!)).resolves.toMatchObject({ email: "fixture@example.org" });
       const row = await sync.cinemaRecord(session.keys, "title", { logicalKey: "movie:42",
         deviceId: session.slot, hlc: sync.advanceHlcLocal(null, now, session.slot),
         deleted: false, payload: { fileId: "987654321234567891" } });

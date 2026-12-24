@@ -63,7 +63,7 @@ export function QuickLoginCode() {
   }, [run, scope, attempt]);
   return <div className="text-center">
     <DialogTitle>快捷登录二维码</DialogTitle>
-    <DialogDescription>在新设备的「设备与同步」里选择「扫码加入家里的影院」。扫码即可访问共享片库，请只给可信设备查看。</DialogDescription>
+    <DialogDescription>在手机巡影的登录页选择「扫码加入影院」（支持扫一扫或从相册选图）。扫码后与邮箱登录权限一致，请只给本人或信任的设备扫描。</DialogDescription>
     {!error && <div className="m2-sync-code">
       {qr && left ? <Image unoptimized width={224} height={224} src={qr.image} alt="一次性快捷登录二维码" /> :
         <span>{failed ? "未能获取二维码" : busy || left ? "正在准备二维码…" : "二维码已失效"}</span>}

@@ -532,24 +532,24 @@ describe("Stage S5 regressions", () => {
     await expect(broken.start()).rejects.toMatchObject({ code: "recheck", status: 403 });
   });
 
-  it("upgrades quick-login Desktop seat to owner_verified=1 upon verifying owner email so host drain succeeds", async () => {
+  it("recognizes a QR desktop as an owner immediately, while handoff still needs a fresh code", async () => {
     const { f, service: host } = await makeHost();
     await startHost(host, f);
     const { service: desktop } = await makeHost({ f });
     const qr = await host.action({ op: "quick" });
-    await desktop.action({ op: "redeem", ticket: qr.quick!.ticket });
-    expect((await desktop.summary()).role).toBe("viewer");
-
-    // Verify owner email on the quick-joined Desktop without leaving/rejoining.
-    f.advance(61_000);
-    await desktop.action({ op: "send", email: address });
-    await desktop.action({ op: "verify", code: fixtureCode(f) });
+    const joined = await desktop.action({ op: "redeem", ticket: qr.quick!.ticket });
+    expect(joined).toMatchObject({ role: "viewer", mayRequestOwnDeletion: true, mayBill: true, needsEmail: false });
+    expect(await desktop.accountView()).toMatchObject({ email: address });
+    expect(f.routes.filter(route => route === "POST /v2/otp/verify")).toHaveLength(1);
+    expect(f.routes).not.toContain("POST /v2/devices/join");
 
     // Host refreshes roster and immediately initiates drain toward that Desktop.
     await host.action({ op: "roster" });
     const desktopSeat = (await host.summary()).devices!.find(d => !d.self);
     expect(desktopSeat?.ownerVerified).toBe(true);
     await expect(host.action({ op: "drain", target: desktopSeat!.slot })).resolves.toMatchObject({ draining: true });
+    await expect(desktop.action({ op: "switch", mode: "handoff", code: "000000", confirm: true }))
+      .rejects.toMatchObject({ code: "challenge_required" });
   });
 
   it("filters Docker container hex IDs and localhost in resolveLocalDeviceLabel while keeping custom names", () => {

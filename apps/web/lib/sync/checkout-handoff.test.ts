@@ -38,6 +38,6 @@ it("falls back to email checkout on a failed or malformed handoff but never on f
     test.transport.mockImplementation((url, init) => String(url).endsWith("/handoff") ? Promise.resolve(reply) : test.f.transport(url, init));
     expect((await app.s.action({ op: "checkout" })).checkout).toBe(regular);
   }
-  test.f.advance(30 * 60_000);
+  test.f.advance(30 * 86_400_000);
   await expect(app.s.action({ op: "checkout" })).rejects.toMatchObject({ status: 401 });
 });

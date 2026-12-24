@@ -26,7 +26,7 @@ it("binds each new QR to an active host and a single 120s window, revocable befo
   }), { numRuns: 16, seed: 520510 });
 });
 
-it("exposes only QR pixels, limits the joined profile to viewing, and denies a second installation", async () => {
+it("exposes only QR pixels and persists holder access on the viewer without exposing either token", async () => {
   test = await managedFixture();
   const host = test.device();
   await host.start();
@@ -36,12 +36,21 @@ it("exposes only QR pixels, limits the joined profile to viewing, and denies a s
   expect(JSON.stringify(ui)).not.toContain(qr.quick!.ticket);
   const viewer = test.device();
   const grant = await viewer.s.action({ op: "redeem", ticket: qr.quick!.ticket });
-  expect(grant).toMatchObject({ role: "viewer", mayBill: false, mayRequestOwnDeletion: false });
+  expect(grant).toMatchObject({ role: "viewer", mayBill: true, mayRequestOwnDeletion: true, needsEmail: false });
+  expect(JSON.stringify(grant)).not.toMatch(/email"|@|ms2_|sessionToken|deviceSessionToken|masterKey/);
   const second = test.device();
   await expect(second.s.action({ op: "redeem", ticket: qr.quick!.ticket })).rejects.toMatchObject({ code: "ticket_expired" });
-  for (const request of [{ op: "checkout" }, { op: "challenge", purpose: "delete_account" }, { op: "quick" },
+  for (const request of [{ op: "quick" }, { op: "delete-account", proof: "missing", confirm: true },
     { op: "remove", slot: await host.slot() }] as const) await expect(viewer.s.action(request)).rejects.toThrow();
-  expect(JSON.stringify(await viewer.s.accountView())).not.toMatch(/email"|@|ticket|masterKey|deviceSession|checkout|orders/);
+  const details = await viewer.s.accountView();
+  expect(details.email).toBe(test.address);
+  expect(JSON.stringify(details)).not.toMatch(/ticket|masterKey|deviceSession|ms2_|sessionToken|actionChallenge|checkout/);
+  await viewer.s.close();
+  const reopened = viewer.open();
+  await reopened.start();
+  expect(await reopened.accountView()).toMatchObject({ email: test.address, mayRequestOwnDeletion: true, role: "viewer" });
+  await expect(reopened.action({ op: "checkout" })).resolves.toMatchObject({ checkout: expect.stringContaining("#t=") });
+  await expect(reopened.action({ op: "challenge", purpose: "delete_account" })).resolves.toHaveProperty("resendAt");
   expect(test.f.routes.every(r => r.includes(" /v2/"))).toBe(true);
   expect(managedAction.safeParse({ op: "redeem", ticket: "mediary-sync://link?v=1" }).success).toBe(false);
 });

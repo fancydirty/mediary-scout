@@ -847,6 +847,14 @@ export class ManagedCinema {
     return this.auth.account;
   }
 
+  private rememberLogin(account: CinemaAccount) {
+    const auth = this.auth!;
+    auth.account = account;
+    if (account.sessionToken) this.controlTouched = { token: account.sessionToken, elapsed: this.options.clock().elapsed };
+    delete auth.otp;
+    if (!auth.member) delete auth.devices;
+  }
+
   private async prepare(ticket?: string, modes?: DriveModes) {
     const client = await this.client();
     if (!this.auth!.member) {
@@ -860,7 +868,8 @@ export class ManagedCinema {
         sharingVersion: 1, library: "cloud-only", ...(this.owner().cinema ? { expectedIncarnation: this.owner().cinema!.incarnation } : {}),
       });
       if (grant.role === "host") throw new CinemaError("use_host_recovery");
-      await this.accept(grant, "preview", !ticket, { ...(prior as DriveModes), ...selection });
+      if (ticket && grant.account) this.rememberLogin(grant.account);
+      await this.accept(grant, "preview", !ticket || !!grant.account, { ...(prior as DriveModes), ...selection });
     } else if (this.disk.phase !== "preview" || !await this.refresh()) throw unavailable();
     const snapshot = await this.replica(true);
     const local = await this.original();
@@ -1254,10 +1263,7 @@ export class ManagedCinema {
           await client.logout(account).catch(() => {});
           throw new CinemaError("leave_before_switch");
         }
-        auth.account = account;
-        if (account.sessionToken) this.controlTouched = { token: account.sessionToken, elapsed: this.options.clock().elapsed };
-        delete auth.otp;
-        if (!auth.member) delete auth.devices;
+        this.rememberLogin(account);
         this.online = true;
         await this.upgradeOwnerVerification(client, account);
         await this.save();

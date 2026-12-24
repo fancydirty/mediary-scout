@@ -67,6 +67,22 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const full = s.used >= s.limit;
   const restricted = status.scope !== s.scope;
   const disabled = !!busy;
+  let accountNote: string | undefined;
+  if (s.holder) {
+    accountNote = status.email;
+  } else if (s.needsEmail) {
+    if (!s.enabled) {
+      accountNote = "验证持有人邮箱后可继续设置影院。";
+    } else if (s.expired) {
+      accountNote = "验证持有人邮箱后可续费或管理影院账号。";
+    } else if (s.active) {
+      accountNote = "影院同步照常运行。验证持有人邮箱后，可调整网盘共享、续费、添加电视或移除设备。";
+    } else {
+      accountNote = "验证持有人邮箱后，可调整网盘共享、续费、添加电视或移除设备。";
+    }
+  } else {
+    accountNote = "本机为观影设备，尚未登录持有人账号。";
+  }
 
   if (restricted) return <p role="status">正在更新设备信息…</p>;
   return <div className="m2-sync-panel" aria-busy={disabled}>
@@ -140,7 +156,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         {s.draining ? <div className="m2-pref-row"><p>已暂停接单，等待新主机完成验证。</p>
           <Button size="sm" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button></div>
           : (s.canAddTv || s.canIssue) && <div className="m2-pref-row">
-            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。添加电视时可选择替换一台设备。` : "电视用短码连接。手机或电脑可用快捷登录二维码。"}</p></div>
+            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。添加电视时可选择替换一台设备。` : "电视用短码连接。手机可直接扫码加入影院。"}</p></div>
             <div className="flex flex-wrap gap-2">
               {s.canAddTv && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("tv")}><TvMinimal size={16} aria-hidden />添加电视</Button>}
               {s.canIssue && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("quick")}><QrCode size={16} />显示快捷登录二维码</Button>}
@@ -158,10 +174,8 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
     {!solo && !s.legacy && <div className="m2-sync-settings-account">
       <div className="m2-pref-row">
         <MonitorSmartphone className="shrink-0" size={21} />
-        <div className="min-w-0 flex-1"><h3>账号与同步</h3>
-          <p className="m2-pref-note">{s.holder ? status.email
-            : s.needsEmail ? (s.enabled ? "同步运行正常 · 验证邮箱后可管理设备与账号" : "验证邮箱后可以管理影院")
-              : "快捷登录 · 观影设备"}</p>
+        <div className="min-w-0 flex-1"><h3>影院持有人账号</h3>
+          <p className="m2-pref-note">{accountNote}</p>
         </div>
         {s.mayBill && s.enabled && s.expired && <Button size="sm" variant="primary"
           disabled={disabled} onClick={() => open("checkout")}>前往续费</Button>}

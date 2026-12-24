@@ -36,6 +36,7 @@ interface Grant extends CinemaIdentity {
   deviceSessionToken: string; sessionEnd: number; serverTime: number; lease: SignedDeviceLease; masterKey: string;
 }
 export interface DeviceGrant extends Grant {
+  account?: CinemaAccount;
   keys: CinemaKeys; verifiedLease: VerifiedDeviceLease; anchor: LeaseAnchor | null;
 }
 export interface DeviceStatus {
@@ -127,9 +128,33 @@ function assertDeviceStatus(value: unknown): asserts value is DeviceStatus {
   }
 }
 
+export const NATIVE_CONTROL_SESSION_MS = 30 * 86_400_000;
+
+const isControlToken = (value: unknown): value is string => typeof value === "string" && /^ms2_[\w-]{43}$/.test(value);
+
+function assertGrantAccount(value: unknown, surface: NativeSurface, grant: Grant, lease: VerifiedDeviceLease): asserts value is CinemaAccount {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
+  const a = value as CinemaAccount;
+  if (a.surface !== surface || !isControlToken(a.sessionToken) || !nonEmptyString(a.email) || !a.email.trim() ||
+      typeof grant.ready !== "boolean" || !nonEmptyString(grant.ownerSlot) ||
+      a.accountState !== (grant.ready ? "active" : "preparing") || a.passEnd !== lease.passEnd ||
+      !Number.isSafeInteger(a.serverTime) || a.serverTime < 0 || a.serverTime > lease.iat ||
+      typeof a.sessionExpiresAt !== "number" || !Number.isSafeInteger(a.sessionExpiresAt) || a.sessionExpiresAt <= lease.iat ||
+      a.sessionExpiresAt - a.serverTime > NATIVE_CONTROL_SESSION_MS ||
+      a.rights?.mayRequestOwnDeletion !== true || a.rights.mayBill !== (surface !== "mobile") ||
+      (a.revision !== undefined && (!Number.isSafeInteger(a.revision) || a.revision < 0)) ||
+      (a.purgeAt !== undefined && a.purgeAt !== null && (!Number.isSafeInteger(a.purgeAt) || a.purgeAt < a.passEnd)) ||
+      (a.actionChallenge !== undefined && !nonEmptyString(a.actionChallenge)) ||
+      !a.cinema || typeof a.cinema.ready !== "boolean" || !nonEmptyString(a.cinema.ownerSlot) ||
+      a.cinema.accountId !== grant.accountId || a.cinema.incarnation !== grant.incarnation ||
+      a.cinema.hostEpoch !== grant.hostEpoch || a.cinema.ownerSlot !== grant.ownerSlot || a.cinema.ready !== grant.ready) {
+    throw malformed();
+  }
+}
+
 const bearer = (headers: Headers, token: string) => headers.set("Authorization", "Bearer " + token);
 const controlToken = (s: CinemaAccount) => {
-  if (!s.sessionToken || !/^ms2_[\w-]{43}$/.test(s.sessionToken)) throw new TypeError("Missing control session");
+  if (!isControlToken(s.sessionToken)) throw new TypeError("Missing control session");
   return s.sessionToken;
 };
 
@@ -316,10 +341,12 @@ export class MediarySyncV2Client {
   ): Promise<DeviceGrant | T> {
     const { result, challenge, anchor } = await this.signed<Grant | T>("POST", "/v2/" + path, action);
     if (allow === "existing" && result && typeof result === "object" && "existing" in result && result.existing === true) {
+      if ("account" in result) throw malformed();
       assertCinemaSnapshot(result);
       return result as T;
     }
     if (allow === "status" && result && typeof result === "object" && "accountState" in result && typeof result.accountState === "string") {
+      if ("account" in result) throw malformed();
       assertDeviceStatus(result);
       return result as T;
     }
@@ -336,6 +363,7 @@ export class MediarySyncV2Client {
       session: await sha256Hex(opaque(grantResult.deviceSessionToken)),
     }, challenge);
     if (!verifiedLease || grantResult.serverTime !== verifiedLease.iat || grantResult.sessionEnd !== verifiedLease.sessionEnd) throw malformed();
+    if ("account" in grantResult) assertGrantAccount(grantResult.account, this.#opts.surface, grantResult, verifiedLease);
     const keys = await deriveCinemaKeys(base64UrlToBytes(opaque(masterKey)));
     if (keys.vaultId !== grantResult.vaultId) throw malformed();
     return { ...grantResult, keys, verifiedLease, anchor };

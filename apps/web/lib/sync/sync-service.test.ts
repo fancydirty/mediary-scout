@@ -105,6 +105,8 @@ describe("managed Sync service", { timeout: 15000 }, () => {
 
     const phone = await test.f.app("mobile");
     const grant = await phone.client.redeem((await home.s.action({ op: "quick" })).quick!.ticket);
+    expect(grant.account).toMatchObject({ surface: "mobile", rights: { mayBill: false, mayRequestOwnDeletion: true } });
+    await expect(phone.client.me(grant.account!)).resolves.toMatchObject({ email: test.address });
     const keys = grant.keys, client = phone.client.data(grant);
     const store = createMemoryReplicaStore();
     const deviceId = client.managedDevice;
@@ -188,12 +190,12 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     // Device data and control grants are independently fenced on handoff.
     const next = test.device();
     await next.joinCinema();
-    expect((await home.s.summary()).needsEmail).toBe(true);
-    await home.login();
+    expect((await home.s.summary()).needsEmail).toBe(false);
     await next.promote("takeover");
     await repo.setAccountSetting(accountId, "llm_api_key", "follower-only");
     await sync();
     expect(home.s.role).toBe("viewer");
+    expect((await home.s.summary()).needsEmail).toBe(true);
     expect(await service.runMediarySyncNow(accountId, { primaryOnly: true })).toMatchObject({ ok: false });
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("follower-only");
     const records = [...test.f.box.records.values()];

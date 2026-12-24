@@ -17,6 +17,8 @@ import { CinemaWelcome } from "./cinema-welcome";
 import { SyncPanel } from "./sync-panel";
 import { SyncSection } from "./sync-section";
 import { SyncShowcase } from "./sync-showcase";
+import { QuickLoginCode } from "./quick-login";
+import { Dialog } from "../ui/dialog";
 
 const f = vi.hoisted(() => ({ demo: vi.fn(), owner: vi.fn(), accountView: vi.fn(), repo: vi.fn() }));
 vi.mock("next/server", () => ({ connection: vi.fn().mockResolvedValue(undefined) }));
@@ -77,6 +79,9 @@ describe("v2 account and device controls", () => {
       expect(html).toContain(text);
     }
     const nas = render({ ...solo, surface: "nas" });
+    for (const showcase of [html, nas]) {
+      expect(showcase.replace(/<[^>]+>/g, "")).toContain("手机或平板可扫描主机「影院设备」里的二维码，或用同一邮箱登录；另一台电脑用邮箱登录；客厅电视用短码连接。");
+    }
     expect(nas.match(/用邮箱开通或登录/g)).toHaveLength(1);
     expect(nas).not.toContain("扫码加入家里的影院");
     const mobile = render({ ...solo, surface: "mobile" });
@@ -120,17 +125,29 @@ describe("v2 account and device controls", () => {
     expect(html.match(/>续费</g)).toHaveLength(1);
     expect(html.indexOf("同步通行证")).toBeLessThan(html.indexOf("m2-sync-roster"));
     expect(html).not.toMatch(/slot-hidden|scope-hidden|显示快捷登录二维码|管理「书房电脑」|MS1-|邀请码/);
-    expect(render({ ...active, devices: active.devices!.slice(0, 3) })).toMatch(/3 \/ 5 台.*显示快捷登录二维码/);
+    const available = render({ ...active, devices: active.devices!.slice(0, 3) });
+    expect(available).toMatch(/3 \/ 5 台.*显示快捷登录二维码/);
+    expect(available).toContain("电视用短码连接。手机可直接扫码加入影院。");
+    expect(available).toMatch(/影院持有人账号.*test@example\.org/);
+    expect(available).not.toMatch(/账号与同步|手机或电脑可用快捷登录二维码/);
+  });
+  it("explains who may scan the QR and which permissions it grants", () => {
+    const html = render(active, createElement(Dialog, { open: true }, createElement(QuickLoginCode)));
+    expect(html).toContain("在手机巡影的登录页选择「扫码加入影院」（支持扫一扫或从相册选图）。扫码后与邮箱登录权限一致，请只给本人或信任的设备扫描。");
   });
   it("keeps a host's pass date after the email session expires without offering a payment action", () => {
     const html = render({ ...active, mayRequestOwnDeletion: false, mayBill: false, needsEmail: true });
     expect(html).toContain("还剩 10 天");
-    expect(html).toContain("同步运行正常 · 验证邮箱后可管理设备与账号");
+    expect(html).toContain("影院持有人账号");
+    expect(html).toContain("影院同步照常运行。验证持有人邮箱后，可调整网盘共享、续费、添加电视或移除设备。");
     expect(html).toContain(">验证邮箱<");
     expect(html).not.toContain(">用邮箱登录<");
-    expect(html).not.toMatch(/续费|结账|支付|test@example/);
+    expect(html).not.toMatch(/>续费<|前往续费|结账|支付|test@example/);
+    const pending = render({ ...solo, phase: "account", needsEmail: true });
+    expect(pending).toContain("验证持有人邮箱后可继续设置影院。");
+    expect(pending).not.toContain("影院同步照常运行");
   });
-  it.each(["viewer", "standby"] as const)("does not give a scanned %s holder actions or an email", role => {
+  it.each(["viewer", "standby"] as const)("does not give a device-only %s holder actions or an email", role => {
     expect(render({ ...guest, role })).not.toMatch(/@|注销账号|前往续费|支付|通行证|清空云端|管理「|移交|设为影院主机|显示快捷登录二维码/);
   });
   it("distinguishes a local library, independent logins and an empty exit", () => {
@@ -293,4 +310,20 @@ it("renders dedicated preparing progress and retry states in SyncPanel without f
   const incompleteImportHtml = render({ ...interrupted, preparingError: "incomplete_snapshot" });
   expect(incompleteImportHtml).toContain("重新确认并上传");
   expect(incompleteImportHtml).not.toContain("继续完成同步");
+});
+it("does not claim sync is running normally when an expired host needs email re-verification", () => {
+  const { email: _ignoredEmail, ...withoutEmail } = active;
+  const expiredNeedsEmail: AccountView = {
+    ...withoutEmail,
+    mayBill: false,
+    mayRequestOwnDeletion: false,
+    needsEmail: true,
+    hostExpired: true,
+    access: { view: "solo", scope: "current-host", cloud: false },
+  };
+  const html = render(expiredNeedsEmail);
+  expect(html).toContain("同步已暂停");
+  expect(html).toContain("影院持有人账号");
+  expect(html).toContain("验证持有人邮箱后可续费或管理影院账号。");
+  expect(html).not.toContain("影院同步照常运行");
 });

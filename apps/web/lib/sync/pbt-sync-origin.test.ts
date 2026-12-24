@@ -313,6 +313,26 @@ it("uses TMDB namespace and ID, never the display title, to count dual origins",
   }), { seed: 520401, numRuns: 160 });
 });
 
+it.each(["cloud-only", "merge"] as const)("a verified QR desktop waits for explicit %s consent before touching its local library", async choice => {
+  const { f, host, device } = await setup(1, true);
+  const guest = device("qr-desktop");
+  await seed(guest.local, 1, 2, "local");
+  const { quick } = await host.s.action({ op: "quick" });
+  const before = f.box.nextSeq;
+  const joined = await guest.s.action({ op: "redeem", ticket: quick!.ticket });
+  expect(joined).toMatchObject({ phase: "preview", mayRequestOwnDeletion: true,
+    preview: { local: 2, remote: 1, overlap: 0, merged: 3 } });
+  expect(f.box.nextSeq).toBe(before);
+  expect(f.routes).not.toContain("POST /v2/devices/join");
+  await guest.s.action({ op: "join", choice, revision: joined.preview!.revision,
+    driveModes: choice === "merge" ? { local: "local_override" } : {} });
+  await guest.s.action({ op: "sync" });
+  await host.s.action({ op: "sync" });
+  expect(f.routes.filter(route => route === "POST /v2/devices/join")).toHaveLength(choice === "merge" ? 1 : 0);
+  expect(await titles(host.s.repository)).toBe(choice === "merge" ? 3 : 1);
+  expect(await titles(guest.local)).toBe(2);
+});
+
 it("mounts a real 86 + 324 - 21 replica, keeps both drive copies, and never exports the original on exit", async () => {
   const { f, host, device } = await setup();
   const guest = device("guest");

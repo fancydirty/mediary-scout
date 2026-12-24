@@ -148,6 +148,11 @@ it.each(["nas", "desktop"] as const)("signs TV reviews only in the current %s ho
     expect(signed).toBe(2);
     expect(await host.s.accountView()).not.toHaveProperty("tvPreview");
     fixture.f.advance(30 * 60_000);
+    expect((await host.s.summary()).needsEmail).toBe(false);
+    // Keep the pass and data lease active while the untouched control session expires.
+    fixture.f.state.passEnd += 86_400_000;
+    fixture.f.advance(30 * 86_400_000 - 30 * 60_000);
+    expect(await host.s.action({ op: "check" })).toMatchObject({ needsEmail: true, access: { view: "cinema" } });
     expect((await post(preview)).status).toBe(401);
     expect(signed).toBe(2);
   } finally { await fixture.close(); }

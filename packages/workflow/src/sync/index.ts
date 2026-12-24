@@ -6,9 +6,9 @@ export {
   type CinemaIdentity, type InstallationProof, type NativeInstallationSigner,
 } from "./installation.js";
 export {
-  MediarySyncV2Client, resolveSyncOrigin, type AccountDeletionIntent, type CinemaAccount, type CinemaDataClient,
-  type CinemaIntent, type CinemaRoster, type CinemaSnapshot, type DeviceGrant, type DeviceStatus, type Kind,
-  type OtpChallenge, type TvPairingDecision, type TvPairingLookup, type TvPairingPreview, type V2Options,
+  MediarySyncV2Client, NATIVE_CONTROL_SESSION_MS, resolveSyncOrigin, type AccountDeletionIntent, type CinemaAccount,
+  type CinemaDataClient, type CinemaIntent, type CinemaRoster, type CinemaSnapshot, type DeviceGrant, type DeviceStatus,
+  type Kind, type OtpChallenge, type TvPairingDecision, type TvPairingLookup, type TvPairingPreview, type V2Options,
 } from "./v2-client.js";
 export * from "./cinema-records.js";
 export * from "./client.js";

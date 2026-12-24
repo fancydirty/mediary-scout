@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  MAX_GROUP_DEVICES, advanceHlcLocal, cinemaRecord, cinemaRequest, cinemaRequestKey, deriveBlobId, installationNonce,
+  MAX_GROUP_DEVICES, MediarySyncV2Client, advanceHlcLocal, cinemaRecord, cinemaRequest, cinemaRequestKey, deriveBlobId, installationNonce,
   type DeviceGrant, type MobileAcquireOrderInput,
 } from "../src/sync/index.js";
 import { MemoryMailbox } from "../src/mobile-testing/mailbox.js";
@@ -46,6 +46,84 @@ const sampleOrder: MobileAcquireOrderInput = {
 };
 
 describe("mobile-testing sync transport & mailbox protocol fidelity", () => {
+  it.each(["mobile", "desktop"] as const)("gives a %s scanner the same sliding control session as an email login, without merge consent", async kind => {
+    const { f, host, session } = await setupCinema("nas");
+    const { client } = await f.app(kind);
+    const { ticket } = await host.client.quickLogin(session);
+    const grant = await client.redeem(ticket);
+    const day = 86_400_000;
+    expect(grant.account).toMatchObject({ email: address, surface: kind, accountState: "active",
+      sessionExpiresAt: f.clock.now + 30 * day, sessionToken: expect.stringMatching(/^ms2_[\w-]{43}$/),
+      rights: { mayBill: kind === "desktop", mayRequestOwnDeletion: true },
+      cinema: { accountId: grant.accountId, incarnation: grant.incarnation, ownerSlot: session.slot } });
+    expect(f.devices.get(grant.slot)?.ownerVerified).toBe(true);
+    const title = await cinemaRecord(grant.keys, "title", { logicalKey: "movie:77", deviceId: grant.slot,
+      hlc: advanceHlcLocal(null, f.clock.now, grant.slot), deleted: false, payload: { title: "Unconfirmed" } });
+    await expect(client.data(grant).pushBatch([title])).rejects.toMatchObject({ status: 403 });
+    await expect(client.data(grant).putBlob(installationNonce(), Uint8Array.of(1))).rejects.toMatchObject({ status: 403 });
+    await expect(client.quickLogin(grant)).rejects.toMatchObject({ status: 403 });
+    await expect(client.remove(grant, session.slot)).rejects.toMatchObject({ status: 403 });
+    const other = await f.app(kind), email = await other.login();
+    f.advance(day);
+    for (const [app, account] of [[client, grant.account!], [other.client, email]] as const) {
+      await expect(app.me(account)).resolves.toMatchObject({ email: address, surface: kind,
+        rights: grant.account!.rights, sessionExpiresAt: f.clock.now + 30 * day });
+    }
+    await client.logout(grant.account!);
+    await expect(client.me(grant.account!)).rejects.toMatchObject({ status: 401 });
+    expect(f.devices.has(grant.slot)).toBe(false);
+  });
+
+  it("rejects a malformed or mismatched control account even when the device lease is valid", async () => {
+    const { f, host, session } = await setupCinema();
+    const phone = await f.app("mobile");
+    const grant = await phone.client.redeem((await host.client.quickLogin(session)).ticket);
+    const account = grant.account!;
+    let supplied: unknown;
+    const client = new MediarySyncV2Client({ installation: phone.installation, surface: "mobile", audience: "sync-test",
+      publicKeys: f.publicKeys, transport: async (url, init) => {
+        const response = await f.transport(url, init);
+        if (!String(url).endsWith("/devices/refresh")) return response;
+        const wire = await response.json() as DeviceGrant;
+        return Response.json({ ...wire, account: supplied });
+      } });
+    for (const patch of [
+      { surface: "desktop" }, { sessionToken: "" }, { sessionToken: grant.deviceSessionToken }, { email: "" },
+      { accountState: "unknown" }, { accountState: null }, { serverTime: -1 }, { serverTime: 1.5 },
+      { sessionExpiresAt: f.clock.now }, { sessionExpiresAt: "later" }, { sessionExpiresAt: f.clock.now + 31 * 86_400_000 },
+      { passEnd: f.state.passEnd + 1 }, { revision: -1 }, { actionChallenge: "" }, { purgeAt: 1 },
+      { rights: undefined }, { rights: { mayRequestOwnDeletion: true, mayBill: "false" } },
+      { rights: { mayRequestOwnDeletion: false, mayBill: false } }, { cinema: null },
+      ...[{ accountId: "other" }, { incarnation: "other" }, { hostEpoch: 100 }, { ownerSlot: "other" }, { ready: false }]
+        .map(change => ({ cinema: { ...account.cinema, ...change } })),
+    ]) {
+      supplied = { ...account, ...patch };
+      await expect(client.refresh(grant)).rejects.toThrow("Invalid cinema response");
+    }
+    supplied = null;
+    await expect(client.refresh(grant)).rejects.toThrow("Invalid cinema response");
+    supplied = undefined;
+    expect(await client.refresh(grant)).not.toHaveProperty("account");
+  });
+
+  it("rotates both QR bearers on a same-install retry and cannot recover a removed seat", async () => {
+    const { f, host, owner, session } = await setupCinema();
+    const { client } = await f.app("mobile");
+    const { ticket } = await host.client.quickLogin(session);
+    const first = await client.redeem(ticket);
+    f.advance(2_000);
+    const second = await client.redeem(ticket);
+    expect(second.slot).toBe(first.slot);
+    expect(first.deviceSessionToken !== second.deviceSessionToken).toBe(true);
+    expect(first.account!.sessionToken !== second.account!.sessionToken).toBe(true);
+    await expect(client.me(first.account!)).rejects.toMatchObject({ status: 401 });
+    await expect(client.data(first).status()).rejects.toMatchObject({ status: 401 });
+    await expect(client.me(second.account!)).resolves.toMatchObject({ email: address });
+    await host.client.remove(owner, second.slot);
+    await expect(client.me(second.account!)).rejects.toMatchObject({ status: 401 });
+    await expect(client.redeem(ticket)).rejects.toMatchObject({ status: 410 });
+  });
+
   it("#1 allows replaceHost and NAS switch handover at 5/5 seats without evicting the old host on failure", async () => {
     // Case A: desktop host at full capacity; non-replace switch fails and leaves old host untouched.
     const desk = await setupCinema("desktop");
