@@ -64,7 +64,7 @@ interface AccountActions {
   screen: SyncScreen | null;
   observe: (summary: Status) => void;
   open: (screen: SyncScreen, trigger?: HTMLElement | null) => void;
-  run: (action: RequestAction) => Promise<AccountView | null>;
+  run: (action: RequestAction, options?: { silent?: boolean }) => Promise<AccountView | null>;
   close: () => void;
   trigger: () => HTMLElement | null;
   clearMessage: () => void;
@@ -82,6 +82,8 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
   const [notice, setNotice] = useState("");
   const origin = useRef<HTMLElement | null>(null);
   const pending = useRef(false);
+  const silentPending = useRef(false);
+  const actionSeq = useRef(0);
   const queuedObservation = useRef<Status>(undefined);
   const current = useRef(initial);
   const router = useRouter();
@@ -149,9 +151,35 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", cutoff); };
   }, [summary]);
 
-  const run = useCallback(async (action: RequestAction) => {
-    if (pending.current || current.current === null) return null;
+  const run = useCallback(async (action: RequestAction, options?: { silent?: boolean }) => {
+    const silent = options?.silent === true && action.op === "read";
+    if (current.current === null) return null;
+    if (silent) {
+      if (pending.current || silentPending.current) return null;
+      const before = current.current;
+      const seq = actionSeq.current;
+      silentPending.current = true;
+      try {
+        const reply = await submitSyncRequest(action, before?.scope);
+        const live = current.current;
+        if (actionSeq.current !== seq || live?.scope !== before?.scope) return null;
+        if (!reply.ok || !reply.status) return null;
+        const next = deviceSummary(reply.status);
+        if (live && newerSummary(live, next, before!.scope) !== next) return null;
+        current.current = next;
+        setSummary(next);
+        const { proof: _proof, qr: _qr, preview: _preview, tvPreview: _tv, tvDecision: _decision,
+          checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
+        setAccount(details);
+        if (before && (before.access.view === "locked") !== (next.access.view === "locked")) router.refresh();
+        return reply.status;
+      } finally {
+        silentPending.current = false;
+      }
+    }
+    if (pending.current) return null;
     const before = current.current;
+    actionSeq.current += 1;
     pending.current = true;
     setBusy(action.op);
     clearMessage();

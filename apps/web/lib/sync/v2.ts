@@ -159,6 +159,8 @@ export class ManagedCinema {
   private legacy = false;
   private deletionPending = false;
   private clockSample: { serverTime: number; elapsed: number } | undefined;
+  private controlTouched: { token: string; elapsed: number } | undefined;
+  private controlTouchInFlight: Promise<void> | undefined;
   private readonly profile: string;
 
   constructor(private readonly options: Options) {
@@ -524,8 +526,43 @@ export class ManagedCinema {
       mode: credentialMode(modes, d.id, portableDriveKey(d.provider, d.providerUid)) }));
   }
 
+  private async touchControlSession() {
+    if (this.controlTouchInFlight) return this.controlTouchInFlight;
+    const auth = this.auth, control = auth?.account;
+    if (!auth || !control?.sessionToken || !this.online || this.disk.phase === "purge_pending") return;
+    const reading = this.options.clock();
+    const now = this.inspect().now || reading.wall || Date.now();
+    const expiresAt = control.sessionExpiresAt;
+    if (!expiresAt || expiresAt <= now || expiresAt - now >= 29 * 86_400_000) return;
+    if (this.controlTouched?.token === control.sessionToken &&
+        reading.elapsed - this.controlTouched.elapsed < 12 * 3_600_000) return;
+    const token = control.sessionToken;
+    const task = (async () => {
+      this.controlTouched = { token, elapsed: this.options.clock().elapsed };
+      try {
+        const refreshed = await (await this.client()).me(control);
+        if (this.auth === auth && auth.account?.sessionToken === token) {
+          auth.account = refreshed;
+          this.controlTouched = { token, elapsed: this.options.clock().elapsed };
+          await this.save();
+          this.bumpRevision();
+        }
+      } catch (err) {
+        if (err instanceof SyncHttpError && err.status === 401 &&
+            this.auth === auth && auth.account?.sessionToken === token) {
+          delete auth.account;
+          await this.save();
+          this.bumpRevision();
+        }
+      }
+    })();
+    this.controlTouchInFlight = task;
+    try { await task; } finally { if (this.controlTouchInFlight === task) this.controlTouchInFlight = undefined; }
+  }
+
   /** Account details are only projected for settings or an explicit action. */
   async accountView(reply?: ManagedReply): Promise<AccountView> {
+    if (!reply) await this.touchControlSession();
     const { quick, ...state }: ManagedReply = reply ?? await this.summary();
     if (state.scope !== this.viewScope()) throw new CinemaError("partition_changed");
     const { account } = this.auth ?? {};
@@ -1218,6 +1255,7 @@ export class ManagedCinema {
           throw new CinemaError("leave_before_switch");
         }
         auth.account = account;
+        if (account.sessionToken) this.controlTouched = { token: account.sessionToken, elapsed: this.options.clock().elapsed };
         delete auth.otp;
         if (!auth.member) delete auth.devices;
         this.online = true;

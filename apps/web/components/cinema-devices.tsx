@@ -133,7 +133,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
             <h3>同步已暂停 · 本机照常可用</h3>
             <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
               ? "云端副本保留至 " + localDate(s.purgeAt) + "。" : "请先确认云端副本是否仍在。"}</p>
-            {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "用邮箱登录"}<ArrowUpRight size={16} /></Button> : null}
+            {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={16} /></Button> : null}
           </div> : preparing ? <div className="m2-devices-intro">
             <h3>{s.preparingActive ? "正在首次上传片库" : "首次同步尚未完成"}</h3>
             <p>{s.preparingActive

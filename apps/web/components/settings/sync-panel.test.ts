@@ -125,6 +125,9 @@ describe("v2 account and device controls", () => {
   it("keeps a host's pass date after the email session expires without offering a payment action", () => {
     const html = render({ ...active, mayRequestOwnDeletion: false, mayBill: false, needsEmail: true });
     expect(html).toContain("还剩 10 天");
+    expect(html).toContain("同步运行正常 · 验证邮箱后可管理设备与账号");
+    expect(html).toContain(">验证邮箱<");
+    expect(html).not.toContain(">用邮箱登录<");
     expect(html).not.toMatch(/续费|结账|支付|test@example/);
   });
   it.each(["viewer", "standby"] as const)("does not give a scanned %s holder actions or an email", role => {

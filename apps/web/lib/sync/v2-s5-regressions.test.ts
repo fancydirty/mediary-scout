@@ -738,4 +738,59 @@ describe("Stage S5 regressions", () => {
     await expect(queuedSwitch).rejects.toMatchObject({ code: "challenge_required" });
     expect((await service.summary()).phase).toBe("mounted");
   });
+
+  it("slides a live control session via /v2/me on settings reads once aged past the 12h debounce and clears on 401", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const DAY = 86_400_000;
+    let meCalls = 0;
+    let expireControl = false;
+    let verifiedAccount: Record<string, unknown> | undefined;
+    const transport: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/v2/me")) {
+        meCalls += 1;
+        if (expireControl || !verifiedAccount) return Response.json({ error: "unauthorized" }, { status: 401 });
+        return Response.json({
+          ...verifiedAccount,
+          serverTime: f.clock.now,
+          sessionExpiresAt: f.clock.now + 30 * DAY,
+        }, { status: 200 });
+      }
+      const res = await f.transport(url, init);
+      if (String(url).endsWith("/v2/otp/verify") && res.ok) {
+        const body = await res.json() as Record<string, unknown>;
+        verifiedAccount = { ...body, sessionExpiresAt: f.clock.now + 30 * DAY };
+        return Response.json(verifiedAccount, { status: res.status });
+      }
+      return res;
+    };
+    const { service } = await makeHost({ f, transport });
+    await service.action({ op: "send", email: address });
+    await service.action({ op: "verify", code: fixtureCode(f) });
+    f.pay();
+    await service.action({ op: "start", driveModes: {} });
+
+    // Within 12h of login, opening settings does NOT make an extra /v2/me call.
+    await service.accountView();
+    expect(meCalls).toBe(0);
+
+    // Advance 2 days (remaining = 28d < 29d, elapsed >= 12h): accountView slides the session forward.
+    f.advance(2 * DAY);
+    const slid = await service.accountView();
+    expect(meCalls).toBe(1);
+    expect(slid.mayRequestOwnDeletion).toBe(true);
+
+    // Immediate second read within 12h stays debounced (no second /v2/me call).
+    await service.accountView();
+    expect(meCalls).toBe(1);
+
+    // After another 2 days, if the server rejects with 401, stale control session is cleared immediately.
+    expireControl = true;
+    f.advance(2 * DAY);
+    const revoked = await service.accountView();
+    expect(meCalls).toBe(2);
+    expect(revoked.mayRequestOwnDeletion).toBe(false);
+    expect(revoked.needsEmail).toBe(true);
+    expect(revoked.enabled).toBe(true);
+  });
 });

@@ -47,12 +47,12 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
     if (!summary || summary.scope !== status.scope || screen || busy) return;
     if (summary.revision > status.revision && summary.revision > lastRefreshedRevision.current) {
       lastRefreshedRevision.current = summary.revision;
-      void run({ op: "read" });
+      void run({ op: "read" }, { silent: true });
     }
   }, [summary, status.scope, status.revision, screen, busy, run]);
   const pollPreparing = useEffectEvent(async () => {
     if (screen || busy) return;
-    await run({ op: "read" });
+    await run({ op: "read" }, { silent: true });
     setPreparingTick(n => n + 1);
   });
   useEffect(() => {
@@ -159,11 +159,15 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       <div className="m2-pref-row">
         <MonitorSmartphone className="shrink-0" size={21} />
         <div className="min-w-0 flex-1"><h3>账号与同步</h3>
-          <p className="m2-pref-note">{s.holder ? status.email : s.needsEmail ? "验证邮箱后可以管理影院" : "快捷登录 · 观影设备"}</p>
+          <p className="m2-pref-note">{s.holder ? status.email
+            : s.needsEmail ? (s.enabled ? "同步运行正常 · 验证邮箱后可管理设备与账号" : "验证邮箱后可以管理影院")
+              : "快捷登录 · 观影设备"}</p>
         </div>
         {s.mayBill && s.enabled && s.expired && <Button size="sm" variant="primary"
           disabled={disabled} onClick={() => open("checkout")}>前往续费</Button>}
-        {!s.holder && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("email")}>用邮箱登录</Button>}
+        {!s.holder && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("email")}>
+          {s.enabled && s.needsEmail ? "验证邮箱" : "用邮箱登录"}
+        </Button>}
       </div>
       <div className="m2-sync-actions">
         <button disabled={disabled} onClick={() => open("leave")}>{leaveLabel(s)}</button>
