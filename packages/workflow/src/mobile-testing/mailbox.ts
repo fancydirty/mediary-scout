@@ -1,8 +1,13 @@
 import {
-  MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, type SyncBatchWrite, type SyncChange, type SyncErrorCode,
+  MAX_ENCRYPTED_BLOB_BYTES, MAX_READ_PAGE_BYTES, SYNC_BATCH_LIMIT, SYNC_READ_PAGE_LIMIT, type SyncBatchWrite, type SyncChange, type SyncErrorCode,
   type SyncWriteResult,
 } from "../sync/client.js";
-import { isSyncCollection } from "../sync/identity.js";
+import { isSyncCollection, type SyncCollection } from "../sync/identity.js";
+import type { Kind } from "../sync/v2-client.js";
+
+const tv = new Set<SyncCollection>(["title", "season", "episode", "copy", "drive", "subtitle", "progress"]);
+const mobile = new Set<SyncCollection>([...tv, "setting", "device", "lease", "workspace", "muse_space"]);
+const collectionFilters: Partial<Record<Kind, ReadonlySet<SyncCollection>>> = { mobile, tv };
 
 export const reply = (value: unknown, status = 200) =>
   Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
@@ -33,12 +38,22 @@ export class MemoryMailbox {
     return { ok: true, rev, seq };
   }
 
-  page(params: URLSearchParams) {
+  page(params: URLSearchParams, kind?: Kind) {
+    for (const key of params.keys()) {
+      if ((key !== "since" && key !== "limit") || params.getAll(key).length !== 1 || !/^\d+$/.test(params.get(key)!)) return null;
+    }
     const since = Number(params.get("since") ?? 0), limit = Number(params.get("limit") ?? SYNC_BATCH_LIMIT);
-    if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(limit) || limit < 1 || limit > SYNC_BATCH_LIMIT) return null;
-    const rows = [...this.records.values()].filter(r => r.seq > since).sort((a, b) => a.seq - b.seq);
-    const changes = rows.slice(0, limit);
-    return { changes, nextSeq: changes[changes.length - 1]?.seq ?? Math.max(this.nextSeq, since), hasMore: rows.length > limit };
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(limit) || limit < 1 || limit > SYNC_READ_PAGE_LIMIT) return null;
+    const allowed = kind ? collectionFilters[kind] : undefined;
+    const rows = [...this.records.values()].filter(r => r.seq > since && (!allowed || allowed.has(r.coll))).sort((a, b) => a.seq - b.seq);
+    const changes: SyncChange[] = [];
+    let bytes = 0;
+    for (const row of rows) {
+      if (changes.length === limit || (changes.length && bytes + row.ct.length > MAX_READ_PAGE_BYTES)) break;
+      bytes += row.ct.length;
+      changes.push(row);
+    }
+    return { changes, nextSeq: changes[changes.length - 1]?.seq ?? Math.max(this.nextSeq, since), hasMore: rows.length > changes.length };
   }
 
   blob(method: string, id: string, bytes: ArrayBuffer, serverTime: number) {

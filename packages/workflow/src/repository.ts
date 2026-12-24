@@ -384,6 +384,12 @@ export interface SyncProjectionCommit {
 }
 
 export const syncProjectionTables = Object.keys(SYNC_PROJECTION_TABLES) as SyncProjectionTable[];
+// Exit copy needs only these two flags. Never materialize the old library or login payloads for a viewer join.
+export const SYNC_LOCAL_PRESENCE_SQL = `SELECT
+  (EXISTS (SELECT 1 FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id WHERE s.account_id = $1)
+    OR EXISTS (SELECT 1 FROM playback_progress WHERE account_id = $1)) AS "localLibrary",
+  EXISTS (SELECT 1 FROM connected_storages WHERE account_id = $1) AS "localDrives"`;
+
 export function readSyncProjectionSql(table: SyncProjectionTable, param: string): string {
   const columns = SYNC_PROJECTION_TABLES[table].join(" ").split(" ");
   const select = columns.map(c => ["position_ticks", "duration_ticks", "size_bytes"].includes(c) ? `CAST(t.${c} AS TEXT) AS ${c}` : `t.${c}`).join(", ");
@@ -479,6 +485,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Optionally replace the local vault config atomically with dropping its receipts. */
   clearSyncState?(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean>;
   readSyncProjection?(accountId: string): Promise<SyncProjection>;
+  readSyncLocalPresence?(accountId: string): Promise<{ localLibrary: boolean; localDrives: boolean }>;
   commitSyncProjection?(batch: SyncProjectionCommit): Promise<SyncProjection | null>;
   listAllLocalSubtitles?(accountId: string): Promise<LocalSubtitle[]>;
   saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void>;

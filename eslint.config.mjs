@@ -13,6 +13,7 @@ export default tseslint.config(
   {
     ignores: [
       "**/dist/**",
+      "apps/desktop/dist-app/**",
       "**/.next/**",
       "**/node_modules/**",
       ".omo/**",

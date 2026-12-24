@@ -3,7 +3,7 @@ import { readResponseBytes } from "../web-response.js";
 import { MAX_GROUP_DEVICES, type SyncCollection } from "./identity.js";
 import type { Surface } from "./access.js";
 import {
-  MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type SyncWrite, type SyncVaultStatus,
+  MAX_ENCRYPTED_BLOB_BYTES, MAX_READ_PAGE_BYTES, SYNC_BATCH_LIMIT, SYNC_READ_PAGE_LIMIT, SYNC_ERROR_CODES, SyncHttpError, type SyncWrite, type SyncVaultStatus,
   type SyncBatchResult, type SyncBatchWrite, type SyncChangesPage, type SyncErrorCode, type SyncSingleWriteResult,
 } from "./client.js";
 import {
@@ -87,7 +87,10 @@ export interface CinemaDataClient {
 }
 type Action = {
   token?: string; identity?: CinemaIdentity; body?: unknown; binary?: Uint8Array; cas?: boolean;
+  challenge?: string; nextNonce?: string;
 };
+const matchesNonce = (challenge: unknown, nonce: string): challenge is string =>
+  typeof challenge === "string" && challenge.length <= 220 && /^[\w.-]+$/.test(challenge) && challenge.split(".")[1] === nonce;
 const text = new TextDecoder("utf-8", { fatal: true });
 const opaque = (value: string) => {
   if (!/^[\w-]{43}$/.test(value)) throw new TypeError("Invalid opaque identifier");
@@ -224,8 +227,11 @@ export class MediarySyncV2Client {
         }
         if (response.status === 204) return undefined as T;
         if (blob && method === "GET") return await readResponseBytes(response, MAX_ENCRYPTED_BLOB_BYTES, { signal }) as T;
-        const page = path.startsWith("/v2/changes?") || path === "/v2/records:batch";
-        const bytes = await readResponseBytes(response, page ? 54 * 1024 * 1024 : 300 * 1024, { signal });
+        // The pull cap covers ciphertext. Allow framing and metadata for 500 rows.
+        let max = 300 * 1024;
+        if (path.startsWith("/v2/changes?")) max = MAX_READ_PAGE_BYTES + 1024 * 1024;
+        else if (path === "/v2/records:batch") max = 54 * 1024 * 1024;
+        const bytes = await readResponseBytes(response, max, { signal });
         let value;
         try { value = JSON.parse(text.decode(bytes)); } catch { throw malformed(); }
         return value as T;
@@ -309,11 +315,17 @@ export class MediarySyncV2Client {
   }
 
   private async signed<T>(method: string, path: string, action: Action) {
-    const headers = this.headers(), nonce = installationNonce();
-    headers.set("X-Mediary-Nonce", nonce);
-    const { challenge } = await this.send<{ challenge: string }>("POST", "/v2/devices/challenge", headers);
-    if (typeof challenge !== "string" || challenge.length > 220 || challenge.split(".")[1] !== nonce) throw malformed();
-    headers.delete("X-Mediary-Nonce");
+    const headers = this.headers();
+    let challenge = action.challenge;
+    if (!challenge) {
+      const nonce = installationNonce();
+      headers.set("X-Mediary-Nonce", nonce);
+      const issued = await this.send<{ challenge: string }>("POST", "/v2/devices/challenge", headers);
+      if (!matchesNonce(issued.challenge, nonce)) throw malformed();
+      challenge = issued.challenge;
+      headers.delete("X-Mediary-Nonce");
+    }
+    if (action.nextNonce) headers.set("X-Mediary-Next-Nonce", action.nextNonce);
     headers.set("X-Mediary-Challenge", challenge);
     if (action.token) bearer(headers, action.token);
     if (action.identity) {
@@ -449,16 +461,31 @@ export class MediarySyncV2Client {
 
   data(grant: DeviceGrant): CinemaDataClient {
     const auth = { identity: grant, token: grant.deviceSessionToken };
+    let next: { challenge: string; cursor: number; requestedAt: number } | undefined;
     const blob = (id: string) => "blobs/" + opaque(id);
     const record = (coll: string, ek: string) => "records/" + encodeURIComponent(coll) + "/" + opaque(ek);
     return {
       vaultId: grant.vaultId, managedDevice: grant.slot,
       status: () => this.call("GET", "status", auth),
-      changes: (since = 0, limit = SYNC_BATCH_LIMIT) => {
-        if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(limit) || limit < 1 || limit > SYNC_BATCH_LIMIT) {
+      changes: (since = 0, limit = SYNC_READ_PAGE_LIMIT) => {
+        // Take before any await. A racing call or failed request must get its own proof.
+        const cached = next;
+        next = undefined;
+        if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(limit) || limit < 1 || limit > SYNC_READ_PAGE_LIMIT) {
           throw new RangeError("Invalid sync page parameters");
         }
-        return this.call<SyncChangesPage>("GET", "changes?since=" + since + "&limit=" + limit, auth);
+        const nextNonce = installationNonce(), requestedAt = Date.now();
+        const action: Action = { ...auth, nextNonce };
+        if (cached && cached.cursor === since && requestedAt >= cached.requestedAt && requestedAt - cached.requestedAt < 60_000) {
+          action.challenge = cached.challenge;
+        }
+        return this.call<SyncChangesPage>("GET", "changes?since=" + since + "&limit=" + limit, action).then(page => {
+          if (!page || typeof page !== "object") throw malformed();
+          if (page.hasMore === true && matchesNonce(page.nextChallenge, nextNonce)) {
+            next = { challenge: page.nextChallenge, cursor: page.nextSeq, requestedAt };
+          }
+          return page;
+        });
       },
       pushBatch: (items, expectedIncarnation) => {
         if (!items.length || items.length > SYNC_BATCH_LIMIT) throw new RangeError("Invalid sync batch size");

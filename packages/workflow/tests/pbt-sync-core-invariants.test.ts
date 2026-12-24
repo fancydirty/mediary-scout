@@ -581,7 +581,7 @@ class Mailbox {
     if (path === "/changes" && method === "GET") {
       const since = Number(url.searchParams.get("since") ?? 0);
       const limit = Number(url.searchParams.get("limit") ?? 200);
-      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) return err(400);
+      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) return err(400);
       const found = [...this.records.values()].filter(r => r.seq > since).sort((a, b) => a.seq - b.seq).slice(0, limit + 1);
       const changes = found.slice(0, limit);
       return json({ exists: this.exists, device: "live", incarnation: this.incarnation, changes,

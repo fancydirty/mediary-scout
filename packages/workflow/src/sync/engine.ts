@@ -1,8 +1,8 @@
 import {
-  hashSyncEnvelope, type LocalSyncRecord, type RemoteSyncApplication, type SyncApplyBatch, type SyncCheckpoint,
+  hashSyncEnvelope, syncRecordKey, type LocalSyncRecord, type RemoteSyncApplication, type SyncApplyBatch, type SyncCheckpoint,
   type SyncStorageAdapter,
 } from "./adapter.js";
-import { MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncStoredRecord } from "./client.js";
+import { MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncChange, type SyncStoredRecord } from "./client.js";
 import { assertDeviceNotTombstoned, openSyncBlob, openSyncRecord, sealSyncBlob, sealSyncRecord, SyncCryptoError, type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
 import { advanceHlcLocal, compareHlc, deriveBlobId, deriveEntityKey, deviceShortId, isHlc, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
@@ -55,6 +55,8 @@ export interface SyncCycleOptions {
   adapter: SyncStorageAdapter;
   deviceId: string;
   pageSize?: number;
+  /** Cumulative pull progress, emitted only after the page transaction commits. */
+  onProgress?: (info: { pulled: number; cursor: number; hasMore: boolean }) => void;
   maxRecordBytes?: number;
   maxBlobBytes?: number;
 }
@@ -145,28 +147,61 @@ export async function downloadSyncBlob({ client, keys, sha256 }: Pick<SyncCycleO
   return openSyncBlob(keys, blobId, envelope, sha256);
 }
 
-async function reconcile(options: SyncCycleOptions, work: PageWork, coll: SyncCollection, ek: string, remote: SyncStoredRecord): Promise<RemoteSyncApplication> {
-  const { adapter, keys, client } = options;
-  const decoded = await recordEnvelope(keys, coll, ek, remote);
-  const sha256 = subtitleHash(coll, decoded);
-  if (sha256 && !work.blobs.has(sha256) && await adapter.deferBlob?.(sha256) !== true && await adapter.hasBlob?.(sha256) !== true) {
-    work.blobs.set(sha256, await downloadSyncBlob({ client, keys, sha256 }));
+// Bound outstanding WebCrypto work and report errors in wire order, even
+// when a later operation in the same chunk settles first.
+async function mapPage<T, R>(rows: readonly T[], fn: (row: T, index: number) => Promise<R>): Promise<R[]> {
+  const output: R[] = [];
+  for (let start = 0; start < rows.length; start += 32) {
+    const chunk = await Promise.allSettled(rows.slice(start, start + 32).map((row, i) => fn(row, start + i)));
+    for (const item of chunk) {
+      if (item.status === "rejected") throw item.reason;
+      output.push(item.value);
+    }
   }
-  const local = await adapter.getLocalRecord(coll, decoded.logicalKey);
+  return output;
+}
+
+async function reconcile(options: SyncCycleOptions, changes: readonly SyncChange[]): Promise<PageWork> {
+  const { adapter, keys, client } = options;
+  const work = pageWork();
+  if (!changes.length) return work;
+  const decoded = await mapPage(changes, row => recordEnvelope(keys, row.coll, row.ek, row));
+  // Keep blob IO serial and deduplicated across the entire page, including
+  // references landing in different crypto chunks. Read local snapshots only
+  // after downloads finish so slow blob IO does not widen the race window.
+  for (const [i, { coll }] of changes.entries()) {
+    const sha256 = subtitleHash(coll, decoded[i]!);
+    if (sha256 && !work.blobs.has(sha256) && await adapter.deferBlob?.(sha256) !== true && await adapter.hasBlob?.(sha256) !== true) {
+      work.blobs.set(sha256, await downloadSyncBlob({ client, keys, sha256 }));
+    }
+  }
+  const localRows = await adapter.getLocalRecordsBatch?.(changes.map(({ coll }, i) => ({ coll, logicalKey: decoded[i]!.logicalKey })));
+  const merged = await mapPage(changes, async ({ coll, rev }, i) => {
+    const remote = decoded[i]!;
+    const local = localRows ? localRows.get(syncRecordKey(coll, remote.logicalKey)) : await adapter.getLocalRecord(coll, remote.logicalKey);
+    return mergeRecord(client, coll, rev, remote, local);
+  });
+  for (const { record, conflict } of merged) {
+    work.records.push(record);
+    if (conflict) work.workspaceConflicts.push(conflict);
+  }
+  return work;
+}
+
+async function mergeRecord(client: CinemaDataClient, coll: SyncCollection, remoteRev: number, decoded: SyncEnvelope,
+  local: LocalSyncRecord | null | undefined) {
   const localEnvelope = local && exportEnvelope(coll, local.envelope);
   // Lease state is server-authoritative. Never synthesize or re-push a merged lease.
   const remoteEnvelope = exportEnvelope(coll, decoded);
   const merged = localEnvelope && coll !== "lease" ? mergeSyncEnvelope(coll, localEnvelope, remoteEnvelope) : remoteEnvelope;
   const envelope = compactOwnManagedProgress(client, coll, merged);
-  if (coll === "workspace" && localEnvelope) {
-    const conflict = detectWorkspaceConflict(localEnvelope as SyncEnvelope<WorkspacePayload>, remoteEnvelope as SyncEnvelope<WorkspacePayload>);
-    if (conflict) work.workspaceConflicts.push(conflict);
-  }
-  const localHash = await hashSyncEnvelope(envelope);
-  const pushedHash = await hashSyncEnvelope(decoded);
+  const conflict = coll === "workspace" && localEnvelope
+    ? detectWorkspaceConflict(localEnvelope as SyncEnvelope<WorkspacePayload>, remoteEnvelope as SyncEnvelope<WorkspacePayload>) : null;
+  const digest = hashSyncEnvelope(envelope);
+  const [localHash, pushedHash] = await Promise.all([digest, envelope === decoded ? digest : hashSyncEnvelope(decoded)]);
   const reclaimBlobSha256 = envelope.deleted && localHash === local?.localHash ? local.reclaimBlobSha256 : undefined;
-  return { coll, envelope, remoteRev: remote.rev, localHash, pushedHash, expectedLocalHash: local?.localHash ?? null,
-    ...(reclaimBlobSha256 ? { reclaimBlobSha256 } : {}) };
+  return { conflict, record: { coll, envelope, remoteRev, localHash, pushedHash, expectedLocalHash: local?.localHash ?? null,
+    ...(reclaimBlobSha256 ? { reclaimBlobSha256 } : {}) } };
 }
 
 async function ensureRemoteBlob(
@@ -240,20 +275,24 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
     presenceSupported ||= page.device !== undefined;
     observePresence(page.serverTime, page.devices);
     firstPage = false;
-    const work = pageWork();
     let previousSeq = cursor;
     for (const change of page.changes) {
       if (!isSyncCollection(change.coll) || !Number.isSafeInteger(change.seq) || change.seq <= previousSeq || change.seq > page.nextSeq) {
         throw new Error("Invalid sync change sequence");
       }
-      work.records.push(await reconcile(options, work, change.coll, change.ek, change));
-      observe(page.serverTime, change.hlc);
       previousSeq = change.seq;
     }
     if (page.changes.length && previousSeq !== page.nextSeq) throw new Error("Invalid sync page cursor");
+    const work = await reconcile(options, page.changes);
+    for (const change of page.changes) observe(page.serverTime, change.hlc);
     await applyBatch(adapter, work, { cursor: page.nextSeq, hlc, incarnation });
     cursor = page.nextSeq;
     pulled += work.records.length;
+    if (options.onProgress) {
+      try {
+        void Promise.resolve(options.onProgress({ pulled, cursor, hasMore: page.hasMore })).catch(() => undefined);
+      } catch { /* ignore listener failure */ }
+    }
     if (!page.hasMore) break;
   } while (true);
 
@@ -331,11 +370,10 @@ export async function runSyncCycle(options: SyncCycleOptions): Promise<SyncCycle
             await reclaimSubtitleBlob(options, local).catch(() => undefined);
             pushed++;
           } else if (result.conflict) {
-            const work = pageWork();
-            const applied = await reconcile(options, work, coll, ek, result.conflict);
-            observe(reply.serverTime, result.conflict.hlc);
             // Re-read in reconciliation, so an edit made while the request was in flight participates too.
-            work.records.push(applied);
+            const work = await reconcile(options, [{ ...result.conflict, coll, ek }]);
+            const applied = work.records[0]!;
+            observe(reply.serverTime, result.conflict.hlc);
             await applyBatch(adapter, work, { cursor, hlc, incarnation });
             if (coll === "device" && logicalKey === deviceId && (await ownEvictedAt()) != null) throw evictedDeviceError();
             if (applied.localHash !== applied.pushedHash) pending.push({ ek, local: applied, uploadedHash: applied.localHash });

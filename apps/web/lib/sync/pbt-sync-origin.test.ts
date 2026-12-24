@@ -8,6 +8,7 @@ import {
   DEFAULT_ACCOUNT_ID as profile, createSqliteWorkflowRepository, PostgresWorkflowRepository,
   DriveDownloadLinkCache, buildDriveDownloadCacheKey, type WorkflowRepository, type SyncProjectionCommit, type StorageExecutor,
 } from "@media-track/workflow";
+import { CINEMA_STARTED_KEY } from "../cinema-start";
 import { ManagedCinema, MOUNT_KEY } from "./v2";
 import { newKeyId, PRODUCTION_LEASE_PUBLIC_KEYS, protectedFiles, syncBuild } from "./v2-protection";
 import { originRecords, previewLibrary } from "./partition";
@@ -313,24 +314,202 @@ it("uses TMDB namespace and ID, never the display title, to count dual origins",
   }), { seed: 520401, numRuns: 160 });
 });
 
-it.each(["cloud-only", "merge"] as const)("a verified QR desktop waits for explicit %s consent before touching its local library", async choice => {
-  const { f, host, device } = await setup(1, true);
+it("mounts a verified QR desktop directly as a viewer in one pull without touching its local library", async () => {
+  const { f, host, device } = await setup(130, true);
   const guest = device("qr-desktop");
   await seed(guest.local, 1, 2, "local");
   const { quick } = await host.s.action({ op: "quick" });
-  const before = f.box.nextSeq;
+  const before = f.box.nextSeq, start = f.routes.length;
   const joined = await guest.s.action({ op: "redeem", ticket: quick!.ticket });
-  expect(joined).toMatchObject({ phase: "preview", mayRequestOwnDeletion: true,
-    preview: { local: 2, remote: 1, overlap: 0, merged: 3 } });
+  expect(joined).toMatchObject({ phase: "mounted", enabled: true, role: "viewer", mayRequestOwnDeletion: true,
+    hasLocalLibrary: true, hasLocalDrives: true });
+  expect(joined).not.toHaveProperty("preview");
   expect(f.box.nextSeq).toBe(before);
-  expect(f.routes).not.toContain("POST /v2/devices/join");
-  await guest.s.action({ op: "join", choice, revision: joined.preview!.revision,
-    driveModes: choice === "merge" ? { local: "local_override" } : {} });
-  await guest.s.action({ op: "sync" });
-  await host.s.action({ op: "sync" });
-  expect(f.routes.filter(route => route === "POST /v2/devices/join")).toHaveLength(choice === "merge" ? 1 : 0);
-  expect(await titles(host.s.repository)).toBe(choice === "merge" ? 3 : 1);
+  expect(f.routes.slice(start).filter(r => r === "POST /v2/devices/join")).toHaveLength(0);
+  expect(f.routes.slice(start).filter(r => r === "GET /v2/changes")).toHaveLength(2);
+  expect(f.devices.get(joined.devices!.find(d => d.self)!.slot)?.mergeAllowed).toBe(false);
+  expect(await titles(host.s.repository)).toBe(130);
+  expect(await titles(guest.s.repository)).toBe(130);
   expect(await titles(guest.local)).toBe(2);
+}, 30_000);
+
+it("keeps join-viewer in preview until initial pull succeeds and resumes without re-pulling committed pages", async () => {
+  const { f, device } = await setup(505, true);
+  const guest = device("retry-viewer");
+  await seed(guest.local, 1, 2, "local");
+  await login(guest.s, f);
+  const origTransport = f.transport;
+  let changesCalls = 0;
+  let failSecond = true;
+  const flaky = new ManagedCinema({
+    local: guest.local,
+    profile,
+    dataDir: guest.dataDir,
+    keys: protectedFiles(join(guest.dataDir, "keys")),
+    surface: "desktop",
+    audience: "sync-test",
+    publicKeys: f.publicKeys,
+    transport: async (url, init) => {
+      if (String(url).includes("/v2/changes?")) {
+        changesCalls++;
+        if (failSecond && changesCalls === 2) {
+          failSecond = false;
+          throw new Error("timeout mid-pull");
+        }
+      }
+      return origTransport(url, init);
+    },
+    clock: () => ({ boot: "b-retry", clock: "c", elapsed: f.clock.now, wall: f.clock.now, includesSleep: true }),
+  });
+  cleanups.push(() => flaky.close());
+  await flaky.start();
+  await expect(flaky.action({ op: "join-viewer" })).rejects.toThrow();
+  expect(await flaky.summary()).toMatchObject({ phase: "preview", enabled: false });
+  expect(await guest.local.getAccountSetting(profile, CINEMA_STARTED_KEY)).toBeNull();
+  const driveRead = vi.spyOn(guest.local, "listConnectedStorages");
+  expect(await flaky.accountView()).toMatchObject({ phase: "preview", drives: [] });
+  expect(driveRead).not.toHaveBeenCalled();
+  driveRead.mockRestore();
+
+  const seenSince: string[] = [];
+  const resumed = new ManagedCinema({
+    local: guest.local,
+    profile,
+    dataDir: guest.dataDir,
+    keys: protectedFiles(join(guest.dataDir, "keys")),
+    surface: "desktop",
+    audience: "sync-test",
+    publicKeys: f.publicKeys,
+    transport: async (url, init) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === "/v2/changes") seenSince.push(parsed.searchParams.get("since") ?? "");
+      return origTransport(url, init);
+    },
+    clock: () => ({ boot: "b-retry-2", clock: "c", elapsed: f.clock.now, wall: f.clock.now, includesSleep: true }),
+  });
+  cleanups.push(() => resumed.close());
+  expect(await resumed.action({ op: "join-viewer" })).toMatchObject({ phase: "mounted", enabled: true, role: "viewer" });
+  expect(seenSince[0]).toBe("500");
+  expect(seenSince).not.toContain("0");
+  expect(await titles(resumed.repository)).toBe(505);
+}, 30_000);
+
+it("blocks join-viewer and redeem while local workflow runs are active and hydrates presence for unjoined NAS", async () => {
+  const { f, host, device } = await setup(1, true);
+  const viewer = device("busy-viewer");
+  await login(viewer.s, f);
+  const runsSpy = vi.spyOn(viewer.local, "listActiveWorkflowRuns").mockResolvedValue([{ id: "run_1" } as never]);
+  const projSpy = vi.spyOn(viewer.local, "readSyncProjection");
+  const routeStart = f.routes.length;
+  await expect(viewer.s.action({ op: "join-viewer" })).rejects.toMatchObject({ code: "busy" });
+  expect(f.routes.slice(routeStart)).not.toContain("POST /v2/devices/join");
+  expect(projSpy).not.toHaveBeenCalled();
+
+  const qrViewer = device("busy-qr");
+  const qr = await host.s.action({ op: "quick" });
+  const qrRunsSpy = vi.spyOn(qrViewer.local, "listActiveWorkflowRuns").mockResolvedValue([{ id: "run_2" } as never]);
+  await expect(qrViewer.s.action({ op: "redeem", ticket: qr.quick!.ticket })).rejects.toMatchObject({ code: "busy" });
+  runsSpy.mockRestore();
+  projSpy.mockRestore();
+  qrRunsSpy.mockRestore();
+
+  const nasFolder = await mkdtemp(join(tmpdir(), "mediary-nas-presence-"));
+  const nasLocal = createSqliteWorkflowRepository({ path: join(nasFolder, "nas.sqlite") });
+  const nasService = new ManagedCinema({
+    local: nasLocal,
+    profile,
+    dataDir: nasFolder,
+    keys: protectedFiles(join(nasFolder, "keys")),
+    surface: "nas",
+    audience: "sync-test",
+    publicKeys: f.publicKeys,
+    transport: f.transport,
+    clock: () => ({ boot: "nas-b", clock: "c", elapsed: f.clock.now, wall: f.clock.now, includesSleep: true }),
+  });
+  cleanups.push(() => rm(nasFolder, { recursive: true, force: true }), () => nasLocal.close(), () => nasService.close());
+  await seed(nasLocal, 1, 1, "local");
+  await login(nasService, f);
+  expect(await nasService.accountView()).toMatchObject({ surface: "nas", enabled: false, hasCinema: true, hasLocalLibrary: true, hasLocalDrives: true });
+}, 30_000);
+
+it("mounts a desktop viewer in one step without reading or publishing an old 115 library, then restores it on exit", async () => {
+  const { f, device } = await setup(130, true);
+  const guest = device("viewer");
+  await seed(guest.local, 1, 2, "local");
+  // An old standalone opt-out must not strip the cloud login in the new partition.
+  await guest.local.setAccountSetting(profile, "sync:v1:drive_modes", JSON.stringify({ "115:cloud": "local_override" }));
+  const before = await guest.local.readSyncProjection!(profile);
+  const driveRead = vi.spyOn(guest.local, "listConnectedStorages");
+  const projectionRead = vi.spyOn(guest.local, "readSyncProjection");
+  await login(guest.s, f);
+  const account = await guest.s.accountView();
+  expect(account).toMatchObject({ hasCinema: true, phase: "account", drives: [] });
+  const first = f.routes.length, seq = f.box.nextSeq;
+  const joined = await guest.s.action({ op: "join-viewer" }, account.scope);
+  expect(joined).toMatchObject({ phase: "mounted", enabled: true, role: "viewer", hasLocalLibrary: true, hasLocalDrives: true });
+  expect(joined).not.toHaveProperty("preview");
+  expect(guest.s.lastCycle).toMatchObject({ pushed: 0, pulled: f.box.records.size });
+  expect(f.devices.get(joined.devices!.find(d => d.self)!.slot)?.mergeAllowed).toBe(false);
+  const calls = f.routes.slice(first);
+  expect(calls.filter(p => p === "POST /v2/devices/join")).toHaveLength(1);
+  expect(calls.filter(p => p === "GET /v2/changes")).toHaveLength(2);
+  expect((await guest.s.accountView()).drives).toMatchObject([{ provider: "pan115", mode: "synced" }]);
+  expect(await titles(guest.s.repository)).toBe(130);
+  expect((await progress(guest.s.repository)).positionTicks).toBe(12000);
+  expect(await guest.s.repository.findConnectedStorageByUid("pan115", "local")).toBeNull();
+  expect(await guest.s.repository.findConnectedStorageByUid("pan115", "cloud")).toMatchObject({ payload: { cookie: expect.stringContaining("UID=cloud") } });
+  expect(driveRead).not.toHaveBeenCalled();
+  expect(projectionRead).not.toHaveBeenCalled();
+  driveRead.mockRestore();
+  projectionRead.mockRestore();
+  await guest.s.action({ op: "sync" });
+  expect(f.box.nextSeq).toBe(seq);
+  expect(f.routes.slice(first).filter(p => /^(POST|PUT|DELETE) \/v2\/(records|blobs|requests)/.test(p))).toEqual([]);
+  await guest.s.close();
+  const restored = guest.open();
+  cleanups.push(() => restored.close());
+  expect(await restored.summary()).toMatchObject({ phase: "mounted", hasLocalLibrary: true, hasLocalDrives: true });
+  await restored.action({ op: "leave" });
+  expect(await restored.repository.readSyncProjection!(profile)).toEqual(before);
+  expect((await progress(restored.repository)).positionTicks).toBe(25000);
+  expect(await restored.repository.findConnectedStorageByUid("pan115", "local")).toMatchObject({ payload: { cookie: expect.stringContaining("UID=local") } });
+  expect(f.box.nextSeq).toBe(seq);
+}, 30_000);
+
+it("keeps viewer joins out of first-host creation, NAS handoff and existing mounts", async () => {
+  const test = await managedFixture();
+  cleanups.push(test.close);
+  const host = test.device(), nas = test.device("nas");
+  await host.login();
+  await expect(host.s.action({ op: "join-viewer" })).rejects.toMatchObject({ code: "needs_host" });
+  test.f.pay();
+  await host.s.action({ op: "start", driveModes: {} });
+  await expect(host.s.action({ op: "join-viewer" })).rejects.toMatchObject({ code: "already_joined" });
+  await nas.login();
+  await expect(nas.s.action({ op: "join-viewer" })).rejects.toMatchObject({ code: "forbidden" });
+  expect(test.f.routes).not.toContain("POST /v2/devices/join");
+  expect((await host.s.summary()).role).toBe("host");
+});
+
+it("resumes an old preview as a viewer without retaining its local opt-outs or importing its original titles", async () => {
+  const { f, device } = await setup(1, true);
+  const guest = device("preview-viewer");
+  await seed(guest.local, 1, 2, "local");
+  await guest.local.setAccountSetting(profile, "sync:v1:drive_modes", JSON.stringify({ "115:cloud": "local_override" }));
+  await login(guest.s, f);
+  expect((await guest.s.action({ op: "preview" })).phase).toBe("preview");
+  const before = f.box.nextSeq;
+  await guest.s.close();
+  const resumed = guest.open();
+  cleanups.push(() => resumed.close());
+  expect(await resumed.action({ op: "join-viewer" })).toMatchObject({ phase: "mounted", role: "viewer" });
+  expect(await titles(resumed.repository)).toBe(1);
+  expect(await resumed.repository.findConnectedStorageByUid("pan115", "cloud")).toMatchObject({
+    payload: { cookie: expect.stringContaining("UID=cloud") },
+  });
+  expect(await resumed.repository.findConnectedStorageByUid("pan115", "local")).toBeNull();
+  await resumed.action({ op: "sync" });
+  expect(f.box.nextSeq).toBe(before);
 });
 
 it("mounts a real 86 + 324 - 21 replica, keeps both drive copies, and never exports the original on exit", async () => {

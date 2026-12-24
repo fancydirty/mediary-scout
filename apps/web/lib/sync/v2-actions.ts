@@ -16,6 +16,7 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("send"), email: z.email().max(254) }),
   z.strictObject({ op: z.literal("verify"), code }),
   z.strictObject({ op: z.literal("start"), driveModes }),
+  z.strictObject({ op: z.literal("join-viewer") }),
   z.strictObject({ op: z.literal("preview"), driveModes: driveModes.optional() }),
   z.strictObject({ op: z.literal("join"), choice: z.enum(["merge", "cloud-only"]), revision: z.string().regex(/^[a-f0-9]{64}$/), driveModes }),
   z.strictObject({ op: z.literal("cancel") }),

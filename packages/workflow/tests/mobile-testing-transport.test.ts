@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  MAX_GROUP_DEVICES, MediarySyncV2Client, advanceHlcLocal, cinemaRecord, cinemaRequest, cinemaRequestKey, deriveBlobId, installationNonce,
+  EnvelopeReplicaAdapter, MAX_GROUP_DEVICES, MediarySyncV2Client, advanceHlcLocal, cinemaRecord, cinemaRequest, cinemaRequestKey,
+  deriveBlobId, installationNonce, runSyncCycle, SYNC_READ_PAGE_LIMIT,
   type DeviceGrant, type MobileAcquireOrderInput,
 } from "../src/sync/index.js";
 import { MemoryMailbox } from "../src/mobile-testing/mailbox.js";
+import { createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import { address, cinemaFixture, fixtureCode, type CinemaFixture } from "./fixtures/cinema.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -46,6 +48,192 @@ const sampleOrder: MobileAcquireOrderInput = {
 };
 
 describe("mobile-testing sync transport & mailbox protocol fidelity", () => {
+  it("filters private rows before paging and consumes a signed continuation exactly once", async () => {
+    const { f, host, session } = await setupCinema();
+    const phone = await f.app("mobile");
+    const viewer = await phone.client.redeem((await host.client.quickLogin(session)).ticket);
+    const sent: Request[] = [];
+    const data = new MediarySyncV2Client({ installation: phone.installation, surface: "mobile", audience: "sync-test",
+      publicKeys: f.publicKeys, transport: (url, init) => {
+        sent.push(new Request(url, init));
+        return f.transport(url, init);
+      } }).data(viewer);
+    const hidden = ["memory", "dead_link", "rejected", "source", "msg", "connector", "connector_secret",
+      "muse_msg", "muse_thread", "user_memory"] as const;
+    const visible = ["title", "season", "episode", "copy", "drive", "subtitle", "progress", "setting",
+      "device", "lease", "workspace", "muse_space"] as const;
+    for (const coll of [...hidden, ...visible, ...hidden]) {
+      f.box.cas({ coll, ek: installationNonce(), device: session.slot, deleted: false, expectedRev: 0, ct: "AA",
+        hlc: advanceHlcLocal(null, f.clock.now, session.slot) });
+    }
+    const first = await data.changes(0, 6);
+    expect(first).toMatchObject({ nextSeq: 16, hasMore: true });
+    expect(first.nextChallenge?.split(".")[1]).toBe(sent[1]!.headers.get("X-Mediary-Next-Nonce"));
+    const last = await data.changes(first.nextSeq, 500);
+    expect(last).toMatchObject({ nextSeq: 22, hasMore: false });
+    expect(last).not.toHaveProperty("nextChallenge");
+    expect([...first.changes, ...last.changes].map(row => row.coll)).toEqual(visible);
+    expect(sent.map(r => new URL(r.url).pathname)).toEqual(["/v2/devices/challenge", "/v2/changes", "/v2/changes"]);
+    expect(sent[2]!.headers.get("X-Mediary-Challenge")).toBe(first.nextChallenge);
+    expect(sent[2]!.headers.get("X-Mediary-Next-Nonce")).not.toBe(sent[1]!.headers.get("X-Mediary-Next-Nonce"));
+    expect((await f.transport(sent[2]!)).status).toBe(401);
+    expect(await data.changes(last.nextSeq)).toMatchObject({ changes: [], nextSeq: 32 });
+    expect((await host.client.data(session).changes()).changes).toHaveLength(32);
+    expect(() => data.changes(0, 501)).toThrow(RangeError);
+    expect(() => data.pushBatch(Array(201).fill({}))).toThrow(RangeError);
+  });
+
+  it("returns the longest 2 MiB prefix even if a full 500-row page was requested", async () => {
+    const { f, host, session } = await setupCinema();
+    for (let i = 0; i < 9; i++) f.box.cas({ coll: "title", ek: installationNonce(), device: session.slot,
+      hlc: advanceHlcLocal(null, f.clock.now, session.slot), deleted: false, expectedRev: 0, ct: "A".repeat(262_144) });
+    const data = host.client.data(session);
+    const page = await data.changes();
+    expect(page).toMatchObject({ nextSeq: 8, hasMore: true });
+    expect(page.changes).toHaveLength(8);
+    expect(await data.changes(page.nextSeq)).toMatchObject({ nextSeq: 9, changes: [{ seq: 9 }], hasMore: false });
+  });
+
+  it.each(["missing", "wrong-nonce", "old", "401", "409", "offline"] as const)(
+    "obtains a fresh challenge after a continuation problem (%s)", async fault => {
+      const { f, host, session } = await setupCinema();
+      for (let i = 0; i < 2; i++) f.box.cas({ coll: "title", ek: installationNonce(), device: session.slot,
+        hlc: advanceHlcLocal(null, f.clock.now, session.slot), deleted: false, expectedRev: 0, ct: "AA" });
+      let calls = 0;
+      const data = new MediarySyncV2Client({ installation: host.installation, surface: "desktop", audience: "sync-test",
+        publicKeys: f.publicKeys, transport: async (url, init) => {
+          if (!String(url).includes("/changes?")) return f.transport(url, init);
+          calls++;
+          if (calls === 2 && fault === "offline") throw new Error("offline");
+          if (calls === 2 && (fault === "401" || fault === "409")) return Response.json(
+            { error: fault === "401" ? "unauthorized" : "assignment_changed" }, { status: Number(fault) });
+          const res = await f.transport(url, init);
+          if (calls !== 1 || (fault !== "missing" && fault !== "wrong-nonce")) return res;
+          const page = await res.json();
+          if (fault === "missing") delete page.nextChallenge;
+          else page.nextChallenge = "fixture." + installationNonce();
+          return Response.json(page);
+        } }).data(session);
+      const first = await data.changes(0, 1);
+      if (fault === "old") f.advance(60_000);
+      if (fault === "offline") await expect(data.changes(1, 1)).rejects.toThrow("offline");
+      if (fault === "401" || fault === "409") await expect(data.changes(1, 1)).rejects.toMatchObject({ status: Number(fault) });
+      const before = f.routes.length;
+      expect(await data.changes(first.nextSeq, 1)).toMatchObject({ hasMore: false, nextSeq: 2 });
+      expect(f.routes.slice(before)).toEqual(["POST /v2/devices/challenge", "GET /v2/changes"]);
+    });
+
+  it("rejects empty 204 or null JSON changes responses with malformed cinema response error", async () => {
+    const { f, host, session } = await setupCinema();
+    for (const emptyReply of [() => new Response(null, { status: 204 }), () => Response.json(null)]) {
+      const data = new MediarySyncV2Client({
+        installation: host.installation, surface: "desktop", audience: "sync-test",
+        publicKeys: f.publicKeys, transport: async (url, init) =>
+          String(url).includes("/changes?") ? emptyReply() : f.transport(url, init),
+      }).data(session);
+      await expect(data.changes()).rejects.toThrow("Invalid cinema response");
+    }
+  });
+
+  it("binds continuation challenges in the in-process transport to account, device slot and /v2/changes", async () => {
+    const { f, host, session } = await setupCinema();
+    for (let i = 0; i < 2; i++) f.box.cas({ coll: "title", ek: installationNonce(), device: session.slot,
+      hlc: advanceHlcLocal(null, f.clock.now, session.slot), deleted: false, expectedRev: 0, ct: "AA" });
+    const phone = await f.app("mobile");
+    const viewer = await phone.client.redeem((await host.client.quickLogin(session)).ticket);
+    const sendRaw = async (path: string, grant: DeviceGrant, inst: FixtureApp["installation"], challenge: string) => {
+      const headers = new Headers({
+        "X-Mediary-Client-Proof": inst.clientProof,
+        "X-Mediary-Challenge": challenge,
+        Authorization: "Bearer " + grant.deviceSessionToken,
+        "X-Mediary-Account": grant.accountId,
+        "X-Mediary-Device": grant.slot,
+        "X-Mediary-Incarnation": grant.incarnation,
+        "X-Mediary-Host-Epoch": String(grant.hostEpoch),
+        "X-Mediary-Digest": await (await import("../src/sync/index.js")).sha256Hex(""),
+      });
+      const { cinemaProofFields, resolveSyncOrigin, signInstallation } = await import("../src/sync/index.js");
+      const origin = resolveSyncOrigin("sync-test");
+      headers.set("X-Mediary-Signature", await signInstallation(inst, origin, ...await cinemaProofFields("GET", path, headers)));
+      return f.transport(origin + path, { headers, redirect: "error", credentials: "omit" });
+    };
+    const nonce = installationNonce();
+    const first = await new MediarySyncV2Client({
+      installation: host.installation, surface: "desktop", audience: "sync-test",
+      publicKeys: f.publicKeys, transport: (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (String(url).includes("/changes?")) headers.set("X-Mediary-Next-Nonce", nonce);
+        return f.transport(url, { ...init, headers });
+      },
+    }).data(session).changes(0, 1);
+    const continuation = first.nextChallenge!;
+    expect((await sendRaw("/v2/status", session, host.installation, continuation)).status).toBe(401);
+    expect((await sendRaw("/v2/changes?since=1&limit=1", viewer, host.installation, continuation)).status).toBe(401);
+    expect((await sendRaw("/v2/changes?since=1&limit=1", session, host.installation, continuation)).status).toBe(200);
+  });
+
+  it("isolates cached challenges by data client and spends them before concurrent calls can race", async () => {
+    const { f, host, session } = await setupCinema();
+    for (let i = 0; i < 2; i++) f.box.cas({ coll: "title", ek: installationNonce(), device: session.slot,
+      hlc: advanceHlcLocal(null, f.clock.now, session.slot), deleted: false, expectedRev: 0, ct: "AA" });
+    const data = host.client.data(session);
+    await data.changes(0, 1);
+    const start = f.routes.length;
+    await data.status();
+    await host.client.data(session).changes(1, 1);
+    const both = await Promise.all([data.changes(1, 1), data.changes(1, 1)]);
+    expect(both.map(p => p.nextSeq)).toEqual([2, 2]);
+    expect(f.routes.slice(start).filter(path => path === "POST /v2/devices/challenge")).toHaveLength(3);
+  });
+
+  it("measures an encrypted 4,584-row pull with legacy paging, large pages and mobile filtering", async () => {
+    const { f, host, session } = await setupCinema("nas");
+    const phone = await f.app("mobile");
+    const viewer = await phone.client.redeem((await host.client.quickLogin(session)).ticket);
+    const total = 4584, rtt = Number(process.env.MEDIARY_TEST_PULL_RTT_MS ?? 0);
+    for (let start = 0; start < total; start += 64) {
+      const slice = await Promise.all(Array.from({ length: Math.min(64, total - start) }, (_, offset) => {
+        const i = start + offset;
+        return cinemaRecord(session.keys, i < 4500 && i % 5 === 0 ? "memory" : "title", {
+          logicalKey: "movie:" + i, deviceId: session.slot, hlc: advanceHlcLocal(null, f.clock.now + i, session.slot),
+          payload: { id: i, title: "模拟影片", text: "x".repeat(347) }, deleted: false,
+        });
+      }));
+      for (const row of slice) f.box.cas(row);
+    }
+    expect(f.box.records.size).toBe(total);
+    // Hold crypto and storage constant here. Model the previous wire contract
+    // with an unfiltered seat and no continuation negotiation.
+    const measure = async (mode: "legacy" | "full" | "mobile") => {
+      const mobile = mode === "mobile", legacy = mode === "legacy";
+      const grant = mobile ? viewer : session;
+      const client = new MediarySyncV2Client({ surface: mobile ? "mobile" : "nas", installation: (mobile ? phone : host).installation,
+        audience: "sync-test", publicKeys: f.publicKeys, transport: async (url, init) => {
+          const headers = new Headers(init?.headers);
+          if (legacy) headers.delete("X-Mediary-Next-Nonce");
+          if (rtt) await new Promise(resolve => setTimeout(resolve, rtt));
+          return f.transport(url, { ...init, headers });
+        } }).data(grant);
+      const adapter = new EnvelopeReplicaAdapter({ store: createMemoryReplicaStore(), deviceId: grant.slot });
+      const start = f.routes.length, at = performance.now();
+      const result = await runSyncCycle({ client, keys: grant.keys, adapter, deviceId: grant.slot, pageSize: legacy ? 16 : SYNC_READ_PAGE_LIMIT });
+      const elapsed = Math.round(performance.now() - at);
+      const routes = f.routes.slice(start);
+      const changes = routes.filter(path => path === "GET /v2/changes").length;
+      const challenges = routes.filter(path => path === "POST /v2/devices/challenge").length;
+      expect(result).toMatchObject({ cursor: total, pulled: mobile ? 3684 : total, pushed: 0, remainingConflicts: 0, skippedOversized: 0 });
+      expect((await adapter.loadCheckpoint()).cursor).toBe(total);
+      expect((await adapter.getLocalRecord("memory", "movie:0")) === null).toBe(mobile);
+      expect((await adapter.getLocalRecord("title", "movie:4583"))?.envelope.payload?.id).toBe(4583);
+      expect(routes.length).toBe(changes + challenges);
+      if (rtt) console.info({ mode, rtt, changes, challenges, elapsed });
+      return { changes, challenges };
+    };
+    expect(await measure("legacy")).toEqual({ changes: 287, challenges: 287 });
+    expect(await measure("full")).toEqual({ changes: 10, challenges: 1 });
+    expect(await measure("mobile")).toEqual({ changes: 8, challenges: 1 });
+  }, 300_000);
+
   it.each(["mobile", "desktop"] as const)("gives a %s scanner the same sliding control session as an email login, without merge consent", async kind => {
     const { f, host, session } = await setupCinema("nas");
     const { client } = await f.app(kind);

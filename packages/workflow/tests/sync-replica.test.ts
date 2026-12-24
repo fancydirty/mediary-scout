@@ -3,8 +3,8 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createMemoryReplicaBlobs, createMemoryReplicaStore } from "../src/mobile-testing/index.js";
 import {
   advanceHlcLocal, authorReplicaRecord, authorDriveCredentialRotation, downloadSyncBlob, EnvelopeReplicaAdapter, parseSyncedDriveCredential,
-  hashSyncEnvelope, ReplicaRaceError, runSyncCycle, sha256Hex, sealSyncBlob, deriveBlobId,
-  type SyncApplyBatch, type ReplicaRow, type SubtitlePayload,
+  cinemaRecord, hashSyncEnvelope, receiveHlcRemote, ReplicaRaceError, runSyncCycle, sha256Hex, sealSyncBlob, deriveBlobId,
+  type SyncApplyBatch, type ReplicaRow, type ReplicaStore, type SubtitlePayload,
 } from "../src/sync/index.js";
 import { makeDrive, nowMs } from "./fixtures/mobile-core.js";
 
@@ -36,6 +36,184 @@ async function incoming(key: string, payload: string) {
 }
 
 describe("portable envelope replica", () => {
+  it("commits records, HLC and progress in wire order after bounded concurrent crypto and one lookup per page", async () => {
+    const { client, keys } = await wire();
+    const deviceId = client.managedDevice;
+    const rows = await Promise.all(Array.from({ length: 67 }, (_, i) => cinemaRecord(keys, "title", {
+      logicalKey: "movie:" + i, payload: { title: "Film " + i }, deleted: false, deviceId,
+      hlc: advanceHlcLocal(null, 1_800_000_000_000 + (i * 17) % 71, deviceId),
+    })));
+    await client.pushBatch(rows);
+    const { adapter } = replica(deviceId);
+    const lookup = vi.spyOn(adapter, "getLocalRecordsBatch");
+    const apply = vi.spyOn(adapter, "applyRemoteBatch");
+    const progress = vi.fn();
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+    let active = 0, peak = 0;
+    const observed = vi.spyOn(crypto.subtle, "decrypt").mockImplementation(async (...args) => {
+      peak = Math.max(++active, peak);
+      try { return await decrypt(...args); } finally { active--; }
+    });
+    try {
+      const result = await runSyncCycle({ client, keys, deviceId, adapter, pageSize: 33, onProgress: progress });
+      expect(result).toMatchObject({ pulled: 67, pushed: 0, cursor: 67 });
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(32);
+      expect(lookup.mock.calls.map(([keys]) => keys.length)).toEqual([33, 33, 1]);
+      expect(progress.mock.calls.map(([p]) => p)).toEqual([33, 66, 67].map(cursor => ({ cursor, pulled: cursor, hasMore: cursor !== 67 })));
+      expect(apply.mock.calls.flatMap(([b]) => b.records.map(r => r.envelope.logicalKey)))
+        .toEqual(rows.map((_, i) => "movie:" + i));
+      let clock: string | null = null;
+      for (let i = 0; i < rows.length; i++) {
+        if (!(i % 33)) clock = advanceHlcLocal(clock, result.presence!.serverTime, deviceId);
+        clock = receiveHlcRemote(clock, rows[i]!.hlc, result.presence!.serverTime, deviceId);
+      }
+      expect(result.hlc).toBe(clock);
+      expect((await adapter.loadCheckpoint()).hlc).toBe(clock);
+    } finally { observed.mockRestore(); }
+  });
+
+  it("validates the whole sequence before decrypting and reports only committed pages on failure", async () => {
+    const { client, keys } = await wire();
+    const deviceId = client.managedDevice;
+    const rows = await Promise.all([1, 2, 3].map(i => cinemaRecord(keys, "setting",
+      { logicalKey: "s" + i, payload: i, deleted: false, deviceId, hlc: advanceHlcLocal(null, i, deviceId) })));
+    await client.pushBatch(rows);
+    const { adapter } = replica(deviceId);
+    const initial = await client.changes();
+    const onProgress = vi.fn();
+    const invalid = { ...client, changes: async () => ({ ...initial,
+      changes: [{ ...initial.changes[0]!, ct: "invalid" }, { ...initial.changes[1]!, seq: 1 }] }) };
+    await expect(runSyncCycle({ client: invalid, keys, deviceId, adapter, onProgress })).rejects.toThrow("Invalid sync change sequence");
+    expect(onProgress).not.toHaveBeenCalled();
+    const apply = adapter.applyRemoteBatch.bind(adapter);
+    vi.spyOn(adapter, "applyRemoteBatch").mockImplementation(batch => {
+      if (batch.checkpoint.cursor > 2) throw new ReplicaRaceError();
+      return apply(batch);
+    });
+    await expect(runSyncCycle({ client, keys, deviceId, adapter, onProgress, pageSize: 2 })).rejects.toBeInstanceOf(ReplicaRaceError);
+    expect(onProgress).toHaveBeenCalledExactlyOnceWith({ cursor: 2, pulled: 2, hasMore: true });
+    expect((await adapter.loadCheckpoint()).cursor).toBe(2);
+    expect(await adapter.getLocalRecord("setting", "s3")).toBeNull();
+  });
+
+  it("downloads and authenticates one blob per digest even across crypto chunks", async () => {
+    const { client, keys } = await wire();
+    const deviceId = client.managedDevice, { adapter } = replica(deviceId);
+    const bytes = new TextEncoder().encode("subtitle");
+    const sha256 = await sha256Hex(bytes), id = await deriveBlobId(keys.kId, sha256);
+    await client.putBlob(id, await sealSyncBlob(keys, id, bytes));
+    await client.pushBatch(await Promise.all(Array.from({ length: 34 }, (_, i) => cinemaRecord(keys, "subtitle",
+      { logicalKey: "file:" + i, payload: { sha256 }, deviceId, hlc: advanceHlcLocal(null, i, deviceId), deleted: false }))));
+    const download = vi.spyOn(client, "getBlob");
+    expect(await runSyncCycle({ client, keys, deviceId, adapter })).toMatchObject({ pulled: 34, pushed: 0 });
+    expect(download).toHaveBeenCalledExactlyOnceWith(id);
+    expect(await adapter.readBlob(sha256)).toEqual(bytes);
+  });
+
+  it("snapshots local records after subtitle blob download finishes so concurrent edits merge cleanly", async () => {
+    const { client, keys } = await wire();
+    const deviceId = client.managedDevice;
+    const { store, adapter } = replica(deviceId);
+    const bytes = new TextEncoder().encode("slow subtitle");
+    const sha256 = await sha256Hex(bytes), id = await deriveBlobId(keys.kId, sha256);
+    await client.putBlob(id, await sealSyncBlob(keys, id, bytes));
+    await client.pushBatch([await cinemaRecord(keys, "subtitle", {
+      logicalKey: "movie:9:s0:MOVIE:" + sha256, payload: { sha256 }, deviceId,
+      hlc: advanceHlcLocal(null, 1000, deviceId), deleted: false,
+    })]);
+    const origGetBlob = client.getBlob.bind(client);
+    const order: string[] = [];
+    vi.spyOn(client, "getBlob").mockImplementation(async blobId => {
+      order.push("blob:start");
+      const data = await origGetBlob(blobId);
+      await authorReplicaRecord({ store, ...author, deviceId, coll: "setting", logicalKey: "during-blob", payload: "fresh" });
+      order.push("blob:end");
+      return data;
+    });
+    const origBatch = adapter.getLocalRecordsBatch.bind(adapter);
+    vi.spyOn(adapter, "getLocalRecordsBatch").mockImplementation(async keysToRead => {
+      order.push("local:batch");
+      return origBatch(keysToRead);
+    });
+    const result = await runSyncCycle({ client, keys, deviceId, adapter });
+    expect(result).toMatchObject({ pulled: 1, pushed: 1 });
+    expect(order).toEqual(["blob:start", "blob:end", "local:batch"]);
+    expect((await adapter.getLocalRecord("setting", "during-blob"))?.envelope.payload).toBe("fresh");
+  });
+
+  it("isolates synchronous throws and async rejections from onProgress without aborting later pages or pushes", async () => {
+    const { client, keys } = await wire();
+    const deviceId = client.managedDevice;
+    const { store, adapter } = replica(deviceId);
+    const rows = await Promise.all([1, 2, 3].map(i => cinemaRecord(keys, "setting", {
+      logicalKey: "remote:" + i, payload: i, deleted: false, deviceId, hlc: advanceHlcLocal(null, 100 + i, deviceId),
+    })));
+    await client.pushBatch(rows);
+    await authorReplicaRecord({ store, ...author, deviceId, coll: "setting", logicalKey: "local:push", payload: "ok" });
+    const seen: number[] = [];
+    const result = await runSyncCycle({
+      client, keys, deviceId, adapter, pageSize: 1,
+      onProgress: info => {
+        seen.push(info.cursor);
+        if (info.cursor === 1) throw new Error("sync listener boom");
+        if (info.cursor === 2) return Promise.reject(new Error("async listener boom")) as unknown as void;
+      },
+    });
+    expect(seen).toEqual([1, 2, 3]);
+    expect(result).toMatchObject({ pulled: 3, pushed: 1, cursor: 3 });
+    expect((await adapter.getLocalRecord("setting", "remote:3"))?.envelope.payload).toBe(3);
+  });
+
+  it("uses one snapshot for all local reads, including the fallback for stores without batch support", async () => {
+    const { store, adapter } = replica();
+    const row = await authorReplicaRecord({ store, ...author, coll: "setting", logicalKey: "x", payload: "a" });
+    const read = vi.spyOn(store, "read");
+    const found = await adapter.getLocalRecordsBatch([{ coll: "setting", logicalKey: "x" },
+      { coll: "title", logicalKey: "x" }, { coll: "setting", logicalKey: "absent" }]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(found).toEqual(new Map([["setting\0x", row]]));
+  });
+
+  it("settles fallback reads inside their transaction and preserves the first key's error", async () => {
+    const source = createMemoryReplicaStore();
+    let closed = false;
+    const store: ReplicaStore = { ...source, read: fn => source.read(async reader => {
+      try {
+        return await fn({ ...reader, async getRecord(_coll, key) {
+          if (key === "first") await new Promise(resolve => setTimeout(resolve, 5));
+          if (closed) throw new Error("reader closed");
+          throw new Error(key);
+        } });
+      } finally { closed = true; }
+    }) };
+    const adapter = new EnvelopeReplicaAdapter({ store, ...author });
+    await expect(adapter.getLocalRecordsBatch([{ coll: "setting", logicalKey: "first" }, { coll: "setting", logicalKey: "second" }]))
+      .rejects.toThrow("first");
+    expect(closed).toBe(true);
+  });
+
+  it("rechecks the entire page via the writer's batch method before writing a single row", async () => {
+    const store = createMemoryReplicaStore();
+    const current = await authorReplicaRecord({ store, ...author, coll: "setting", logicalKey: "b", payload: "edit" });
+    const batch = vi.fn(async () => new Map([["setting\0b", current]]));
+    const single = vi.fn(() => { throw new Error("unexpected single read"); });
+    const putRecord = vi.fn(async () => {});
+    const fast: ReplicaStore = {
+      read: fn => store.read(tx => fn({ ...tx, getRecord: single, getRecordsBatch: batch })),
+      write: fn => store.write(tx => fn({ ...tx, getRecord: single, getRecordsBatch: batch, putRecord })),
+    };
+    const adapter = new EnvelopeReplicaAdapter({ store: fast, ...author });
+    const keys = [{ coll: "setting", logicalKey: "a" }, { coll: "setting", logicalKey: "b" }] as const;
+    expect((await adapter.getLocalRecordsBatch(keys)).get("setting\0b")).toEqual(current);
+    await expect(adapter.applyRemoteBatch({ ...empty, records: [await incoming("a", "one"), await incoming("b", "two")] }))
+      .rejects.toBeInstanceOf(ReplicaRaceError);
+    expect(batch.mock.calls).toEqual([[keys], [keys]]);
+    expect(single).not.toHaveBeenCalled();
+    expect(putRecord).not.toHaveBeenCalled();
+    expect((await adapter.loadCheckpoint()).cursor).toBe(0);
+  });
+
   it("derives edits from the latest transactional row and does not consume a clock on no-op", async () => {
     const { store, adapter } = replica();
     const input = { ...author, store, coll: "setting" as const, logicalKey: "counter" };

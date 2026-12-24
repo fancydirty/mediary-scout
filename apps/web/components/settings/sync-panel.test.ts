@@ -6,7 +6,8 @@ import { managedSession } from "../../lib/sync/v2-access";
 import { deviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { CinemaAccountProvider, submitSyncRequest, syncError } from "./sync-client";
-import { consentSignature, DriveChoices, leaveLabel, staleSyncSuccess } from "./sync-dialogs";
+import * as syncClient from "./sync-client";
+import { consentSignature, DriveChoices, leaveLabel, resolveUnjoinedHostAction, staleSyncSuccess, SyncDialogs } from "./sync-dialogs";
 import { normalizeTvCode, needsTvReplacement, TvSeats } from "./sync-tv";
 import { buildRoster } from "../../lib/sync/roster";
 import { managedAction } from "../../lib/sync/v2-actions";
@@ -28,6 +29,10 @@ vi.mock("../../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() })
 vi.mock("../../lib/demo-mode", () => ({ isDemoMode: f.demo }));
 vi.mock("../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: f.owner }));
 vi.mock("../../lib/workflow-runtime", () => ({ getWorkflowRepository: f.repo }));
+// Keep the real dialog and its controls inline during server rendering.
+vi.mock("@radix-ui/react-dialog", async original => ({
+  ...await original<typeof import("@radix-ui/react-dialog")>(), Portal: ({ children }: { children: ReactNode }) => children,
+}));
 
 const now = 1_800_000_000_000;
 const drives: AccountView["drives"] = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"].map((provider, i) =>
@@ -47,6 +52,24 @@ const guest: AccountView = { ...active, role: "viewer", mayRequestOwnDeletion: f
   devices: active.devices!.map((d, i) => ({ ...d, self: i === 2 })) };
 const render = (s: AccountView, child?: ReactNode) => renderToStaticMarkup(createElement(CinemaAccountProvider,
   { initial: deviceSummary(s), children: child ?? createElement(SyncPanel, { initialStatus: s }) }));
+
+function renderConsent(account: AccountView, busy = "") {
+  const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
+    account: busy === "read" ? null : account, summary: deviceSummary(account), screen: "consent", busy, error: "", notice: "",
+    run: vi.fn(), close: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+  });
+  try { return renderToStaticMarkup(createElement(SyncDialogs)); }
+  finally { hook.mockRestore(); }
+}
+
+function renderSwitch(account: AccountView) {
+  const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
+    account, summary: deviceSummary(account), screen: "switch", busy: "", error: "", notice: "",
+    run: vi.fn(), close: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+  });
+  try { return renderToStaticMarkup(createElement(SyncDialogs)); }
+  finally { hook.mockRestore(); }
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -118,6 +141,51 @@ describe("v2 account and device controls", () => {
     expect(html).toContain('value="local_override" selected');
     for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
   });
+  it("offers a single desktop viewer join even when stale local 115 choices are present", () => {
+    const account = { ...solo, phase: "account", hasCinema: true, passEnd: now + 1000, mayBill: true,
+      mayRequestOwnDeletion: true, drives, hasLocalLibrary: true, hasLocalDrives: true, accountState: "active" };
+    const html = renderConsent(account);
+    expect(html).toContain("加入这座影院");
+    expect(html).toContain("已找到这座影院。这台电脑将作为观影设备，直接同步影院的片库、观看进度、共享网盘和 Cue 偏好。本机原有的单机数据会隔离保留，不会上传，退出影院后仍可恢复。");
+    expect(html).toContain(">确认加入影院</button>");
+    expect(html).toContain(">暂不加入</button>");
+    expect(html).not.toMatch(/<select|checkbox|115|登录方式|组内共用|仅本机登录|合并片库|仅使用云端片库|disabled=/);
+    expect(renderConsent(account, "join-viewer")).toMatch(/disabled=.*正在加入影院/);
+    const loading = renderConsent(account, "read");
+    expect(loading).toMatch(/加入这座影院.*disabled=.*确认加入影院/);
+    expect(loading).not.toMatch(/将成为影院主机|<select|checkbox/);
+    const unpaid = renderConsent({ ...account, passEnd: now - 1, accountState: "expired" });
+    expect(unpaid).toContain("去开通通行证");
+    expect(unpaid).not.toMatch(/确认加入影院|<select|checkbox/);
+  });
+  it.each(["desktop", "nas"] as const)("retains all drive choices for a new or resuming %s host", surface => {
+    for (const resume of [false, true]) {
+      const html = renderConsent({ ...active, surface, enabled: resume, hasCinema: resume, role: resume ? "host" : "standalone",
+        phase: resume ? "preparing" : "account", accountState: resume ? "preparing" : "needs_host" });
+      expect(html).toContain("将成为影院主机");
+      expect(html.match(/<select/g)).toHaveLength(6);
+      expect(html).toContain('type="checkbox"');
+      expect(html).toMatch(/disabled=.*开始同步/);
+      expect(html).not.toContain("确认加入影院");
+    }
+  });
+  it("keeps preview/merge conflict resolution for unjoined NAS or needs_host desktop with local data", () => {
+    const base = { ...solo, phase: "account" as const, hasCinema: true, enabled: false, drives: [] };
+    expect(resolveUnjoinedHostAction({ ...base, surface: "desktop", accountState: "active", hasLocalLibrary: true, hasLocalDrives: true })).toBe("join-viewer");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "nas", accountState: "active", hasLocalLibrary: true })).toBe("preview");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "nas", accountState: "active", hasLocalDrives: true })).toBe("preview");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "nas", accountState: "active", drives })).toBe("preview");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "desktop", accountState: "needs_host", hasLocalLibrary: true })).toBe("preview");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "desktop", accountState: "needs_host", hasLocalDrives: true })).toBe("preview");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "nas", accountState: "active", hasLocalLibrary: false, hasLocalDrives: false })).toBe("switch");
+    expect(resolveUnjoinedHostAction({ ...base, surface: "desktop", accountState: "needs_host", hasLocalLibrary: false, hasLocalDrives: false })).toBe("switch");
+    expect(resolveUnjoinedHostAction({ ...base, hasCinema: false })).toBe("start");
+    expect(resolveUnjoinedHostAction({ ...base, phase: "preparing", role: "host" })).toBe("start");
+
+    const previewPrompt = renderConsent({ ...active, surface: "nas", enabled: false, hasCinema: true, role: "standalone", phase: "account", accountState: "active" });
+    expect(previewPrompt).toContain("本机已有的片库会先让你预览。");
+    expect(renderSwitch({ ...solo, surface: "nas", hasCinema: true, hasLocalLibrary: true })).toContain("请先退出当前步骤并完成合并预览确认。");
+  });
   it("shows the actual roster, presence and only one management path at capacity", () => {
     const html = render(active);
     for (const text of ["5 / 5 台", "影院设备", "近期活跃", "在线", "离线", "状态未知", "已满 5 台", "网盘共享设置", "注销账号",
@@ -186,7 +254,7 @@ describe("v2 account and device controls", () => {
     expect(html).not.toMatch(/官网|续费|会员|开通|付费|¥|￥|支付|购买|通行证|收银台|升级|@|<a\b/);
     expect(render({ ...locked, surface: "desktop" }, createElement(CinemaLock))).toContain(lockCopy(cause, false)[0]);
   });
-  it.each([{ op: "sync" }, { op: "redeem", ticket: "z".repeat(43) }, { op: "remove", slot: "u".repeat(43) },
+  it.each([{ op: "sync" }, { op: "join-viewer" }, { op: "redeem", ticket: "z".repeat(43) }, { op: "remove", slot: "u".repeat(43) },
     { op: "drive", storageId: "drive-1", mode: "local_override" }, { op: "start", driveModes: { d: "synced" } }] as const)(
     "uses a same-origin body and never follows a proxy redirect for $op", async action => {
       const fetch = vi.fn().mockResolvedValue(Response.json({ ok: true, status: active }));

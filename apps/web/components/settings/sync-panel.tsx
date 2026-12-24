@@ -4,7 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
-import { deviceSummary, deviceWarning } from "../../lib/sync/device-summary";
+import { deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
 import { SyncShowcase } from "./sync-showcase";
@@ -15,6 +15,16 @@ import { syncError, useCinemaAccount } from "./sync-client";
 const orders: Record<SyncOrderView["state"], string> = {
   waiting_for_device: "等待主机上线", dispatched: "已交给主机", running: "正在处理", done: "已完成", failed: "未成功", cancelled: "已取消",
 };
+
+function pendingSyncNote(s: DeviceSummary): string {
+  if (s.accountState === "wiping") return "正在清理云端副本。旧副本无法恢复。";
+  if (s.accountState === "preparing") return "等主机准备好后重新检查。";
+  if (s.hasCinema && s.surface === "desktop" && s.accountState !== "needs_host") {
+    return "已找到影院，确认后这台电脑将作为观影设备加入。";
+  }
+  if (s.hasCinema) return "已找到影院，请确认连接范围。";
+  return "本机独立使用，确认后才会启用同步。";
+}
 
 function DriveSharing({ status }: { status: AccountView }) {
   const { busy, run } = useCinemaAccount();
@@ -93,9 +103,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
     </> : solo ? <SyncShowcase surface={s.surface} limit={s.limit} disabled={disabled} onEmail={() => open("email")} onScan={() => open("scan")} />
       : !s.enabled ? <>
       <h2 className="m2-card-title">{s.phase === "preview" ? "尚未确认加入影院" : "设备与同步"}</h2>
-      <p className="m2-card-note">{s.accountState === "wiping" ? "正在清理云端副本。旧副本无法恢复。"
-        : s.accountState === "preparing" ? "等主机准备好后重新检查。"
-          : s.hasCinema ? "已找到影院，请确认连接范围。" : "本机独立使用，确认后才会启用同步。"}</p>
+      <p className="m2-card-note">{pendingSyncNote(s)}</p>
       <div className="m2-sync-actions">
         <Button disabled={disabled} onClick={() => open(s.needsEmail ? "email" : "consent")}>{s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
         {s.holder && <button disabled={disabled} onClick={() => void run({ op: "check" })}>重新检查状态</button>}

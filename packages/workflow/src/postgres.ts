@@ -56,6 +56,7 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  SYNC_LOCAL_PRESENCE_SQL,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
@@ -1475,6 +1476,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       await client.query("DELETE FROM sync_state WHERE account_id = $1", [accountId]);
       return true;
     });
+  }
+
+  async readSyncLocalPresence(accountId: string) {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<{ localLibrary: boolean; localDrives: boolean }>(SYNC_LOCAL_PRESENCE_SQL, [accountId]);
+    return rows[0]!;
   }
 
   async readSyncProjection(accountId: string): Promise<SyncProjection> {

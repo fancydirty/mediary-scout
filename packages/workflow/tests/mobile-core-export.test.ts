@@ -81,9 +81,12 @@ describe("generated @mediary/core package", () => {
       const options = { transport: fixture.transport, publicKeys: await fixture.publicKeys, audience: "sync-test" } as const;
       const host = new sync.MediarySyncV2Client({ ...options, installation: await sync.createInstallationProof(), surface: "desktop" });
       const proof = await sync.createInstallationProof();
+      const signedPages: string[][] = [];
       const phone = new sync.MediarySyncV2Client({ ...options, surface: "mobile", installation: kind === "WebCrypto" ? proof : {
         kind: "native", clientProof: proof.clientProof,
         async signBytes(message) {
+          const fields = JSON.parse(new TextDecoder().decode(message));
+          if (fields[2] === "cinema" && fields[4].startsWith("/v2/changes?")) signedPages.push(fields);
           return new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, proof.privateKey, new Uint8Array(message)));
         },
       } });
@@ -105,9 +108,23 @@ describe("generated @mediary/core package", () => {
       const wire = host.data(session);
       expect((await wire.pushBatch([row])).results).toEqual([{ ok: true, rev: 1, seq: 1 }]);
       expect((await wire.pushBatch([row])).results[0]).toMatchObject({ ok: false, conflict: { rev: 1, seq: 1 } });
-      const page = await phone.data(viewer).changes();
+      const second = await sync.cinemaRecord(session.keys, "title", { logicalKey: "movie:43",
+        deviceId: session.slot, hlc: sync.advanceHlcLocal(null, now, session.slot), deleted: false, payload: { title: "Next" } });
+      await wire.pushBatch([second]);
+      const start = fixture.routes.length, data = phone.data(viewer);
+      const page = await data.changes(0, 1);
       expect(page.nextSeq).toBe(1);
       expect(await sync.openSyncRecord(viewer.keys, page.changes[0]!)).toMatchObject({ payload: { fileId: "987654321234567891" } });
+      expect(sync.SYNC_READ_PAGE_LIMIT).toBe(500);
+      expect(sync.SYNC_BATCH_LIMIT).toBe(200);
+      const tail = await data.changes(page.nextSeq);
+      expect(await sync.openSyncRecord(viewer.keys, tail.changes[0]!)).toMatchObject({ payload: { title: "Next" } });
+      expect(fixture.routes.slice(start)).toEqual(["POST /v2/devices/challenge", "GET /v2/changes", "GET /v2/changes"]);
+      if (kind === "native") {
+        expect(signedPages.map(fields => fields.length)).toEqual([14, 14]);
+        expect(signedPages.map(fields => fields[4])).toEqual(["/v2/changes?since=0&limit=1", "/v2/changes?since=1&limit=500"]);
+        expect(signedPages[1]!.at(-1)).toBe(page.nextChallenge);
+      }
       await expect(phone.data(viewer).pushBatch([row])).rejects.toMatchObject({ status: 403 });
     } finally { fixture.close(); }
   });

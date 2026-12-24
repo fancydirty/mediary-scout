@@ -530,6 +530,10 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     await a.repo.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, rawCueEdition);
     await cycleA();
     await run(postgres, "postgres", rootB);
+    for (const db of [a.repo, postgres]) {
+      expect(await db.readSyncLocalPresence(accountId)).toEqual({ localLibrary: true, localDrives: true });
+      expect(await db.readSyncLocalPresence("unrelated")).toEqual({ localLibrary: false, localDrives: false });
+    }
     expect(await postgres.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(rawCueEdition);
     expect((await postgres.readSyncProjection(accountId)).account_settings).toContainEqual({ account_id: accountId, key: CUE_FEED_EDITION_SETTING_KEY, value: rawCueEdition });
     const editedCueEdition = JSON.stringify({ ...cueEdition, units: cueEdition.units.map(unit => ({ ...unit, reason: "换一期。" })) });
@@ -547,6 +551,7 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     expect(await a.repo.findConnectedStorageByUid("pan115", "1234")).toMatchObject({ id: "cs_sqlite", payload: { meta: { credentialEpoch: 2 } } });
     expect(await a.repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY)).toBe(editedCueEdition);
     expect(await postgres.tryUnbindConnectedStorage(accountId, drive.id)).toMatchObject({ ok: true });
+    expect(await postgres.readSyncLocalPresence(accountId)).toEqual({ localLibrary: true, localDrives: false });
     await run(postgres, "postgres", rootB); await cycleA();
     expect(await a.repo.listConnectedStorages(accountId)).toEqual([]);
     expect(await a.repo.listTrackedSeasonStates(accountId)).toMatchObject([{ connectedStorageId: "cs_sqlite" }]);

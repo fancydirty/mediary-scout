@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
-  type MediarySyncV2Client, SYNC_ERROR_CODES, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
+  type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, deriveCinemaKeys, resolveSyncOrigin, runSyncCycle, sha256Hex,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
@@ -77,7 +77,7 @@ function syncRequestTimeoutMs(target: RequestInfo | URL): number {
     return SYNC_DEFAULT_TIMEOUT_MS;
   }
   if (pathname.startsWith("/v2/blobs/")) return SYNC_BLOB_TIMEOUT_MS;
-  if (pathname === "/v2/push" || pathname === "/v2/pull" || pathname.startsWith("/v2/cinema/")) {
+  if (pathname === "/v2/changes" || pathname === "/v2/push" || pathname === "/v2/pull" || pathname.startsWith("/v2/cinema/")) {
     return SYNC_DATA_TIMEOUT_MS;
   }
   return SYNC_DEFAULT_TIMEOUT_MS;
@@ -568,6 +568,20 @@ export class ManagedCinema {
     const { account } = this.auth ?? {};
     const details: AccountView = { ...state, drives: [],
       ...(state.mayRequestOwnDeletion && account?.email ? { email: account.email } : {}) };
+    if (state.surface === "desktop" && (state.phase === "account" || state.phase === "preview") &&
+        state.hasCinema && state.accountState !== "needs_host") {
+      return details;
+    }
+    if (!state.enabled && state.hasCinema && (state.surface === "nas" || state.accountState === "needs_host") &&
+        this.options.local.readSyncLocalPresence) {
+      const presence = await this.options.local.readSyncLocalPresence(this.profile);
+      details.hasLocalLibrary = presence.localLibrary;
+      details.hasLocalDrives = presence.localDrives;
+      if (this.auth) {
+        this.auth.localLibrary = presence.localLibrary;
+        this.auth.localDrives = presence.localDrives;
+      }
+    }
     if (quick) {
       const { default: QRCode } = await import("qrcode");
       details.qr = { image: await QRCode.toDataURL(quick.ticket, { margin: 3, width: 256 }), expiresAt: quick.expiresAt };
@@ -730,7 +744,7 @@ export class ManagedCinema {
 
   private async replica(pullOnly = false) {
     const { grant, client, repo, accountId } = await this.context();
-    const result = await runSyncCycle({ keys: grant.keys, client, deviceId: grant.slot,
+    const result = await runSyncCycle({ keys: grant.keys, client, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
       adapter: new RepositorySyncAdapter(repo, accountId, grant.slot, {
         rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: this.directory! }), vaultId: grant.vaultId, configGeneration: grant.hostEpoch,
         ...(grant.role === "host" && !pullOnly && (this.disk.phase === "mounted" || grant.hostEpoch === 1) ? {
@@ -855,7 +869,7 @@ export class ManagedCinema {
     if (!auth.member) delete auth.devices;
   }
 
-  private async prepare(ticket?: string, modes?: DriveModes) {
+  private async prepare(modes?: DriveModes) {
     const client = await this.client();
     if (!this.auth!.member) {
       const saved = objectValue(await this.options.local.getAccountSetting(this.profile, DRIVE_MODES_KEY));
@@ -864,12 +878,11 @@ export class ManagedCinema {
       // Install opt-outs before the first decrypted drive page, including
       // cloud-only joins. A cancelled preview never writes the local policy.
       const selection = modes ? consent(await this.original(), modes) : {};
-      const grant = ticket ? await client.redeem(ticket) : await client.join(this.owner(), {
+      const grant = await client.join(this.owner(), {
         sharingVersion: 1, library: "cloud-only", ...(this.owner().cinema ? { expectedIncarnation: this.owner().cinema!.incarnation } : {}),
       });
       if (grant.role === "host") throw new CinemaError("use_host_recovery");
-      if (ticket && grant.account) this.rememberLogin(grant.account);
-      await this.accept(grant, "preview", !ticket || !!grant.account, { ...(prior as DriveModes), ...selection });
+      await this.accept(grant, "preview", true, { ...(prior as DriveModes), ...selection });
     } else if (this.disk.phase !== "preview" || !await this.refresh()) throw unavailable();
     const snapshot = await this.replica(true);
     const local = await this.original();
@@ -881,6 +894,59 @@ export class ManagedCinema {
     }
     await this.save();
     return { preview: p };
+  }
+
+  private async redeemViewer(ticket: string): Promise<Partial<ManagedReply>> {
+    const auth = this.auth!, { local, surface } = this.options;
+    if (auth.member || auth.account || surface !== "desktop") throw new CinemaError("already_joined");
+    if (this.activeWrites) throw new CinemaError("busy");
+    if ((await local.listActiveWorkflowRuns(this.profile)).length) throw new CinemaError("busy");
+    if (!local.readSyncLocalPresence) throw new CinemaError("durable_repository_required");
+    const presence = await local.readSyncLocalPresence(this.profile);
+    const grant = await (await this.client()).redeem(ticket);
+    if (grant.role === "host") throw new CinemaError("use_host_recovery");
+    if (grant.account) this.rememberLogin(grant.account);
+    auth.localLibrary = presence.localLibrary;
+    auth.localDrives = presence.localDrives;
+    await this.accept(grant, "preview", !!grant.account, {});
+    try { await this.replica(true); }
+    catch (error) { await this.failure(error); throw error; }
+    await this.save({ ...this.disk, phase: "mounted" });
+    return {};
+  }
+
+  private async joinViewer() {
+    const auth = this.auth!, { local, surface } = this.options;
+    if (surface !== "desktop") throw new CinemaError("forbidden", 403);
+    if (auth.member && this.disk.phase !== "preview") throw new CinemaError("already_joined");
+    if (this.activeWrites) throw new CinemaError("busy");
+    if ((await local.listActiveWorkflowRuns(this.profile)).length) throw new CinemaError("busy");
+    const owner = this.owner(), cinema = owner.cinema;
+    if (!cinema?.ownerSlot) throw new CinemaError("needs_host");
+    if (!cinema.ready) throw new CinemaError("cinema_not_ready");
+    if (!local.readSyncLocalPresence) throw new CinemaError("durable_repository_required");
+    const presence = await local.readSyncLocalPresence(this.profile);
+    if (this.disk.phase === "preview") {
+      // A previous build may have previewed with standalone opt-outs. Re-read
+      // shared credentials, but never mount a partially imported merge as clean.
+      const repo = await this.open();
+      const prior = objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY));
+      if (prior.imported) throw new CinemaError("local_changed");
+      const priorModes = objectValue(await repo.getAccountSetting(this.profile, DRIVE_MODES_KEY));
+      if (Object.keys(priorModes).length > 0) {
+        await repo.setAccountSetting(this.profile, CONFIG_KEY, JSON.stringify({ ...prior, cursor: 0 }));
+      }
+    }
+    const grant = await (await this.client()).join(owner, {
+      sharingVersion: 1, library: "cloud-only", expectedIncarnation: cinema.incarnation,
+    });
+    if (grant.role === "host") throw new CinemaError("use_host_recovery");
+    auth.localLibrary = presence.localLibrary;
+    auth.localDrives = presence.localDrives;
+    await this.accept(grant, "preview", true, {});
+    try { await this.replica(true); }
+    catch (error) { await this.failure(error); throw error; }
+    await this.save({ ...this.disk, phase: "mounted" });
   }
 
   private async join(action: Extract<ManagedAction, { op: "join" }>) {
@@ -1275,10 +1341,9 @@ export class ManagedCinema {
         }
         await this.initialize(a.driveModes);
         break;
-      case "preview": return this.prepare(undefined, a.driveModes);
-      case "redeem":
-        if (auth.member || auth.account || this.options.surface !== "desktop") throw new CinemaError("already_joined");
-        return this.prepare(a.ticket);
+      case "preview": return this.prepare(a.driveModes);
+      case "join-viewer": await this.joinViewer(); break;
+      case "redeem": return this.redeemViewer(a.ticket);
       case "join": await this.join(a); break;
       case "check": case "sync": await this.sync(a.op === "check"); break;
       case "drive": {

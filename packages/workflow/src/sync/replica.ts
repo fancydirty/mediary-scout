@@ -1,5 +1,6 @@
 import {
-  hashSyncEnvelope, type LocalSyncRecord, type SyncApplyBatch, type SyncCheckpoint, type SyncPushReceipt, type SyncStorageAdapter,
+  hashSyncEnvelope, syncRecordKey, type LocalSyncRecord, type SyncApplyBatch, type SyncCheckpoint, type SyncPushReceipt,
+  type SyncRecordKey, type SyncStorageAdapter,
 } from "./adapter.js";
 import { type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
@@ -12,6 +13,8 @@ export type ReplicaRow<C extends SyncCollection = SyncCollection> = LocalSyncRec
 
 export interface ReplicaReader {
   getRecord<C extends SyncCollection>(coll: C, logicalKey: string): Promise<ReplicaRow<C> | null>;
+  /** Return existing rows indexed by syncRecordKey within this transaction. */
+  getRecordsBatch?(keys: readonly SyncRecordKey[]): Promise<Map<string, ReplicaRow>>;
   listDirtyRecords(): Promise<readonly ReplicaRow[]>;
   getCheckpoint(): Promise<SyncCheckpoint>;
   /** Check live subtitle references; an empty exclusion checks all keys. */
@@ -57,12 +60,27 @@ function observeEnvelope(hlc: Hlc | null, envelope: SyncEnvelope): Hlc {
   return latest;
 }
 
+async function readRecords(reader: ReplicaReader, keys: readonly SyncRecordKey[]) {
+  if (keys.length && reader.getRecordsBatch) return reader.getRecordsBatch(keys);
+  // Don't close a transaction with other reads still using its reader after a failure.
+  const rows = await Promise.allSettled(keys.map(async ({ coll, logicalKey }) => reader.getRecord(coll, logicalKey)));
+  const found = new Map<string, ReplicaRow>();
+  for (const row of rows) {
+    if (row.status === "rejected") throw row.reason;
+    if (row.value) found.set(syncRecordKey(row.value.coll, row.value.envelope.logicalKey), row.value);
+  }
+  return found;
+}
+
 export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
   constructor(private readonly options: { store: ReplicaStore; deviceId: string; blobs?: ReplicaBlobs; hooks?: ReplicaHooks }) {}
 
   loadCheckpoint() { return this.options.store.read(reader => reader.getCheckpoint()); }
   getLocalRecord<C extends SyncCollection>(coll: C, logicalKey: string) {
     return this.options.store.read(reader => reader.getRecord(coll, logicalKey));
+  }
+  getLocalRecordsBatch(keys: readonly SyncRecordKey[]) {
+    return this.options.store.read(reader => readRecords(reader, keys));
   }
   listDirtyRecords() {
     return this.options.store.read(async reader => (await reader.listDirtyRecords()).filter(row =>
@@ -89,8 +107,9 @@ export class EnvelopeReplicaAdapter implements SyncStorageAdapter {
       if (cursor < current.cursor || (current.incarnation && incarnation && current.incarnation !== incarnation)) throw new ReplicaRaceError();
       let hlc = maxClock(current.hlc, batch.checkpoint.hlc);
       // Check the whole page's preconditions before mutating the replica.
+      const rows = await readRecords(writer, batch.records.map(({ coll, envelope }) => ({ coll, logicalKey: envelope.logicalKey })));
       for (const record of batch.records) {
-        const existing = await writer.getRecord(record.coll, record.envelope.logicalKey);
+        const existing = rows.get(syncRecordKey(record.coll, record.envelope.logicalKey));
         if ((existing?.localHash ?? null) !== record.expectedLocalHash) throw new ReplicaRaceError();
         hlc = observeEnvelope(hlc, record.envelope);
       }

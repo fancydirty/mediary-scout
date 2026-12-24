@@ -104,6 +104,7 @@ import {
   MUSE_THREAD_EPOCH_SETTING_KEY,
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
+  SYNC_LOCAL_PRESENCE_SQL,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
@@ -1605,6 +1606,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   async readSyncProjection(accountId: string): Promise<SyncProjection> {
     return this.db.transaction(() => this.readSyncProjectionRows(accountId))();
+  }
+
+  async readSyncLocalPresence(accountId: string) {
+    const row = this.db.prepare(SYNC_LOCAL_PRESENCE_SQL).get({ 1: accountId }) as { localLibrary: number; localDrives: number };
+    return { localLibrary: !!row.localLibrary, localDrives: !!row.localDrives };
   }
 
   private runSyncProjectionStatement(sql: string, values: unknown[]): number {

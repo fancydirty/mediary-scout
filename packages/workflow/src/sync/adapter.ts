@@ -40,9 +40,14 @@ export interface SyncPushReceipt {
   pushedHash: string;
 }
 
+export type SyncRecordKey = { coll: SyncCollection; logicalKey: string };
+export const syncRecordKey = (coll: SyncCollection, logicalKey: string) => `${coll}\0${logicalKey}`;
+
 export interface SyncStorageAdapter {
   loadCheckpoint(): Promise<SyncCheckpoint>;
   getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null>;
+  /** One consistent snapshot, indexed by syncRecordKey. Missing rows are omitted. */
+  getLocalRecordsBatch?(keys: readonly SyncRecordKey[]): Promise<Map<string, LocalSyncRecord>>;
   /**
    * Guard expectedLocalHash before atomically storing records (including mergeState), workspace conflict copies,
    * and the checkpoint (including incarnation). Verified, immutable blobs may be staged before the transaction.

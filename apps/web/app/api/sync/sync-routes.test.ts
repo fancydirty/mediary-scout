@@ -36,7 +36,7 @@ async function check(response: Response, status: number) {
 
 const mutations = [
   { op: "retain-local", confirm: true }, { op: "send", email: "holder@example.org" }, { op: "verify", code: "000009" },
-  { op: "start", driveModes }, { op: "preview" }, { op: "join", choice: "merge", revision, driveModes },
+  { op: "start", driveModes }, { op: "join-viewer" }, { op: "preview" }, { op: "join", choice: "merge", revision, driveModes },
   { op: "join", choice: "cloud-only", revision, driveModes: {} }, { op: "drive", storageId: "a", mode: "synced" },
   { op: "cancel-order", key: revision }, { op: "cancel" }, { op: "leave" }, { op: "sync" }, { op: "check" },
   { op: "quick" }, { op: "redeem", ticket: slot }, { op: "remove", slot }, { op: "drain", target: slot }, { op: "resume" },
@@ -122,6 +122,7 @@ it("only accepts an empty same-origin DELETE to revoke a quick ticket", async ()
 it.each(["{", "null", [], {}, "x".repeat(8193), { op: "pair" }, { op: "role" }, { op: "enable" },
   { op: "verify", code: 123456 }, { op: "verify", code: "12345" }, { op: "redeem", ticket: "MS1-" },
   { op: "redeem", ticket: "mediary-sync://pair?v=1" }, { op: "revoke-quick" }, { op: "drive", storageId: " ", mode: "synced" },
+  { op: "join-viewer", driveModes }, { op: "join-viewer", choice: "merge" },
   { op: "start", driveModes: { d: "global" } }, { op: "remove", slot: "short" }, { op: "wipe", proof, confirm: false },
   { op: "delete-account", code: "123456", confirm: true }, { op: "switch", mode: "standby", code: "123456", confirm: true },
   { op: "cancel-order", key: "patrol" }, { op: "leave", wipeRemoteVault: true }, { op: "retain-local" },

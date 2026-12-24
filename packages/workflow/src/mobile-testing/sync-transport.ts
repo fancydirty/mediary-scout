@@ -30,6 +30,14 @@ export function createInProcessSyncWorker(options: {
   const controls = new Map<string, Login>();
   const redemptions = new Map<string, { ticketHash: string; expiresAt: number; login: Login; epoch: number; passEnd: number }>();
   const challenges = new Map<string, Challenge>();
+  const proofs = new Map<string, { proof: string; expiresAt: number; accountId?: string; slot?: string }>();
+  function issueChallenge(proof: string, value: string, affinity?: { accountId: string; slot: string }) {
+    const issued = now(), expiresAt = issued + 2 * minute;
+    for (const [id, entry] of proofs) if (entry.expiresAt <= issued) proofs.delete(id);
+    const challenge = [issued, value, nonce()].join(".");
+    proofs.set(challenge, { proof, expiresAt, ...affinity });
+    return { challenge, expiresAt };
+  }
   const accounts = new Set<string>();
   const routes: string[] = [];
   const state = { code: "", passEnd: 0, wiping: false };
@@ -46,6 +54,7 @@ export function createInProcessSyncWorker(options: {
   function reset() {
     devices.clear();
     redemptions.clear();
+    proofs.clear();
     box.clear();
     cinema = undefined;
     quick = undefined;
@@ -112,7 +121,11 @@ export function createInProcessSyncWorker(options: {
       return receipt && auth === "Receipt " + receipt ? reply({ state: pending ? "queued" : "done" }) : unauthorized();
     }
     if (!proof) return unauthorized();
-    if (route === "POST /v2/devices/challenge") return reply({ challenge: "fixture." + header("Nonce") });
+    if (route === "POST /v2/devices/challenge") {
+      const value = header("Nonce");
+      if (search || !/^[\w-]{43}$/.test(value)) return reject(400, "bad_request");
+      return reply(issueChallenge(proof, value));
+    }
     const bytes = await request.arrayBuffer();
     const body = headers.get("Content-Type") === "application/json" ? JSON.parse(new TextDecoder().decode(bytes)) : {};
     const account = (user: Login, sessionToken: string) => ({
@@ -195,11 +208,18 @@ export function createInProcessSyncWorker(options: {
     }
 
     // The production client must sign the exact path, body and bearer sent to this fixture.
-    if (!challenge.startsWith("fixture.") || header("Digest") !== await sha256Hex(new Uint8Array(bytes))) return unauthorized();
+    const issued = proofs.get(challenge);
+    if (!issued || issued.proof !== proof || header("Digest") !== await sha256Hex(new Uint8Array(bytes))) return unauthorized();
+    if (issued.accountId !== undefined || issued.slot !== undefined) {
+      if (route !== "GET /v2/changes" || header("Account") !== issued.accountId || header("Device") !== issued.slot) {
+        return unauthorized();
+      }
+    }
     const fields = await cinemaProofFields(method, pathname + search, headers);
     const key = await crypto.subtle.importKey("raw", base64UrlToBytes(proof), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, base64UrlToBytes(header("Signature")),
       encode(["mediary-sync-v2", origin, ...fields]))) return reject(403, "invalid_signature");
+    if (issued.expiresAt <= now() || !proofs.delete(challenge)) return unauthorized();
 
     if (route === "POST /v2/cinema/start") {
       if (!control) return unauthorized();
@@ -335,8 +355,11 @@ export function createInProcessSyncWorker(options: {
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {
-      const page = box.page(searchParams);
+      const nextNonce = headers.get("X-Mediary-Next-Nonce");
+      if (nextNonce !== null && !/^[\w-]{43}$/.test(nextNonce)) return reject(400, "bad_request");
+      const page = box.page(searchParams, device.kind);
       return page ? reply({ ...common, ...page, device: "live",
+        ...(page.hasMore && nextNonce ? { nextChallenge: issueChallenge(proof, nextNonce, { accountId: cinema.accountId, slot: device.slot }).challenge } : {}),
         devices: [...devices.values()].map(({ slot, createdAt, lastSeenAt }) => ({ slot, createdAt, lastSeenAt, evictedAt: null })),
       }) : reject(400, "bad_request");
     }

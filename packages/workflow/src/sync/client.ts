@@ -1,5 +1,7 @@
 import type { Hlc, SyncCollection } from "./identity.js";
 export const SYNC_BATCH_LIMIT = 200;
+export const SYNC_READ_PAGE_LIMIT = 500;
+export const MAX_READ_PAGE_BYTES = 2 * 1024 * 1024;
 export const SYNC_ERROR_CODES = [
   "not_vault_owner", "assignment_changed", "unauthorized", "bad_request", "not_found", "conflict", "vault_reset",
   "device_limit_reached", "device_evicted", "device_unregistered", "payment_required",
@@ -42,6 +44,7 @@ export interface SyncChangesPage {
   changes: SyncChange[];
   nextSeq: number;
   hasMore: boolean;
+  nextChallenge?: string;
   serverTime: number;
   device?: "live" | "evicted" | "unknown";
   devices?: readonly DevicePresence[];

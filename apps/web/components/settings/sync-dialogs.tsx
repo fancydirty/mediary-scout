@@ -80,6 +80,18 @@ function Receipt() {
 
 type Step = SyncScreen | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
 
+export function resolveUnjoinedHostAction(
+  data: Pick<AccountView, "enabled" | "hasCinema" | "phase" | "role" | "surface" | "accountState" | "hasLocalLibrary" | "hasLocalDrives" | "drives">,
+): "start" | "join-viewer" | "preview" | "switch" {
+  const resumingPreparingHost = data.phase === "preparing" && data.role === "host";
+  if (!data.hasCinema || resumingPreparingHost) return "start";
+  if (data.surface === "nas" || data.accountState === "needs_host") {
+    const unjoinedWithLocal = !data.enabled && (data.hasLocalLibrary || data.hasLocalDrives || data.drives.length > 0);
+    return unjoinedWithLocal ? "preview" : "switch";
+  }
+  return "join-viewer";
+}
+
 export function consentSignature(drives: DriveChoice[], modes: Modes, hasCinema: boolean) {
   const sorted = drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]).sort(([a], [b]) => a!.localeCompare(b!));
   return JSON.stringify({ hasCinema: Boolean(hasCinema), drives: sorted });
@@ -305,20 +317,21 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   }
 
   async function join(data: AccountView, approved = choices) {
-    const resumingPreparingHost = data.phase === "preparing" && data.role === "host";
-    const unjoinedWithLocal = !data.enabled && (data.hasLocalLibrary || data.hasLocalDrives);
-    if (data.hasCinema && !resumingPreparingHost && !unjoinedWithLocal && (data.surface === "nas" || data.accountState === "needs_host")) {
+    const nextAction = resolveUnjoinedHostAction(data);
+    if (nextAction === "switch") {
       open("switch");
       return;
     }
-    const isStart = !data.hasCinema || resumingPreparingHost;
-    if (isStart) {
+    if (nextAction === "start") {
       setApprovedStart({
         signature: consentSignature(data.drives, approved, false),
         modes: { ...approved },
       });
     }
-    const result = await run(isStart ? { op: "start", driveModes: approved } : { op: "preview", driveModes: approved });
+    let result: AccountView | null;
+    if (nextAction === "start") result = await run({ op: "start", driveModes: approved });
+    else if (nextAction === "preview") result = await run({ op: "preview", driveModes: approved });
+    else result = await run({ op: "join-viewer" });
     if (!result || !active.current) return;
     if (result.preview) {
       const nextDriveIdsKey = JSON.stringify(result.preview.drives.map(d => d.id).sort());
@@ -379,8 +392,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     case "scan": return <QuickLoginScanner busy={disabled} onEmail={() => open("email")} onTicket={ticket => {
       void run({ op: "redeem", ticket }).then(data => {
         if (!data || !active.current) return;
-        if (data.preview) { setPreview(data.preview); change("merge"); }
-        else home(data);
+        home(data);
       });
     }} />;
     case "retain": return <Summary title="先保留这台设备的片库" body="检测到旧开发版同步配置。片库和网盘仍在本机，旧云端副本无法通过邮箱恢复。确认后将停用旧连接，之后可用邮箱重新加入或新建影院。">
@@ -401,14 +413,28 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     case "otp": return <EmailCode address={sensitive ? account?.email ?? "当前邮箱" : email} busy={disabled} resendAt={resendAt}
       onVerify={code => void verify(code)} onResend={() => void send()} onSwap={sensitive ? undefined : () => { clearMessage(); change("email"); }} />;
     case "consent": {
-      const paid = (account?.passEnd ?? 0) > (account?.serverNow ?? 0);
-      const localPreparingHost = account?.phase === "preparing" && account.role === "host";
-      const creating = (!account?.hasCinema || localPreparingHost) && !mobile;
-      const pending = account?.accountState === "wiping" || (account?.accountState === "preparing" && !localPreparingHost);
+      const state = account ?? s;
+      const paid = (state.passEnd ?? 0) > state.serverNow;
+      const localPreparingHost = state.phase === "preparing" && state.role === "host";
+      const creating = (!state.hasCinema || localPreparingHost) && !mobile;
+      const pending = state.accountState === "wiping" || (state.accountState === "preparing" && !localPreparingHost);
       if (pending || mobile || (!paid && !mayBill)) return <Summary title={pending ? "正在更新影院状态" : "确认影院状态"}
-        body={account?.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" : "请等待主机准备好，再重新检查状态。"}>
+        body={state.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" : "请等待主机准备好，再重新检查状态。"}>
         <Button className="w-full" disabled={disabled} onClick={() => void recheck()}>重新检查状态</Button>
       </Summary>;
+      if (!creating && state.surface === "desktop" && state.accountState !== "needs_host") {
+        let viewerLabel = "确认加入影院";
+        if (!paid) viewerLabel = "去开通通行证";
+        else if (busy === "join-viewer") viewerLabel = "正在加入影院…";
+        return <Summary title="加入这座影院"
+          body="已找到这座影院。这台电脑将作为观影设备，直接同步影院的片库、观看进度、共享网盘和 Cue 偏好。本机原有的单机数据会隔离保留，不会上传，退出影院后仍可恢复。">
+          <Button className="w-full" disabled={disabled || !account} onClick={() => {
+            if (!account) return;
+            if (paid) void join(account); else change("checkout");
+          }}>{viewerLabel}</Button>
+          {cancelButton("暂不加入")}
+        </Summary>;
+      }
       let actionLabel = "开始同步";
       if (busy === "start") actionLabel = "正在启动首次同步…";
       else if (!paid) actionLabel = "去开通通行证";
