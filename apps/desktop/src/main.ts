@@ -15,7 +15,7 @@ import {
 } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -24,6 +24,7 @@ import {
   waitForHealthy,
   httpProbe,
   resolveServerEntry,
+  resolveServerExecutable,
 } from "./server-launch.js";
 import { onWindowClose, trayMenuState, type TrayItem } from "./lifecycle.js";
 import {
@@ -602,7 +603,13 @@ async function startServer(): Promise<string> {
     // dev: apps/desktop/dist/main.js → repo root is three levels up.
     repoRoot: path.resolve(__dirname, "..", "..", ".."),
   });
-  serverProc = spawn(process.execPath, [entry], {
+  const serverExecutable = resolveServerExecutable({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    existsSync,
+  });
+  serverProc = spawn(serverExecutable, [entry], {
     // The standalone server reads BUILD_COMMIT relative to its own folder; Next's server.js also chdirs there, this just does not depend on it.
     cwd: path.dirname(entry),
     env: {

@@ -79,3 +79,29 @@ export function resolveServerEntry(input: { isPackaged: boolean; resourcesPath: 
     ? `${input.resourcesPath}/app/apps/web/server.js`
     : `${input.repoRoot}/apps/web/.next/standalone/apps/web/server.js`;
 }
+
+/**
+ * On packaged macOS builds, spawning the main GUI executable with ELECTRON_RUN_AS_NODE=1
+ * causes LaunchServices to register the background Next.js child as a second Foreground
+ * Dock app ("exec" terminal icon). Spawning the bundled LSUIElement Helper executable
+ * keeps the exact same Electron-as-Node runtime/ABI while suppressing the stray Dock icon.
+ */
+export function resolveServerExecutable(input: {
+  platform: NodeJS.Platform;
+  isPackaged: boolean;
+  execPath: string;
+  existsSync: (filePath: string) => boolean;
+}): string {
+  if (input.platform !== "darwin" || !input.isPackaged) return input.execPath;
+  const base = path.posix.basename(input.execPath);
+  const helper = path.posix.resolve(
+    path.posix.dirname(input.execPath),
+    "..",
+    "Frameworks",
+    `${base} Helper.app`,
+    "Contents",
+    "MacOS",
+    `${base} Helper`,
+  );
+  return input.existsSync(helper) ? helper : input.execPath;
+}

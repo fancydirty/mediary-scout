@@ -29,6 +29,8 @@ exports.default = async function afterPack(context) {
   fs.accessSync(path.join(resources, "bin", target.binary), fs.constants.X_OK);
   fs.accessSync(path.join(resources, "bin", "notices", "LICENSE.GPL"));
 
+  // On macOS, @electron/fuses patches the shared Electron Framework binary used by both
+  // the main app executable and the LSUIElement Helper spawned for the Next.js server.
   await flipFuses(electronBinary, {
     version: FuseVersion.V1,
     [FuseV1Options.RunAsNode]: true,

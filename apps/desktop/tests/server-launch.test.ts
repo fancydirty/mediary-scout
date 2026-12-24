@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { pickFreePort, waitForHealthy, buildServerEnv, httpProbe, resolveServerEntry } from "../src/server-launch.js";
+import {
+  pickFreePort,
+  waitForHealthy,
+  buildServerEnv,
+  httpProbe,
+  resolveServerEntry,
+  resolveServerExecutable,
+} from "../src/server-launch.js";
 
 describe("pickFreePort", () => {
   it("returns a usable positive port", async () => {
@@ -79,5 +86,40 @@ describe("resolveServerEntry", () => {
   it("points at the local standalone build in dev", () => {
     expect(resolveServerEntry({ isPackaged: false, resourcesPath: "/x", repoRoot: "/repo" }))
       .toBe("/repo/apps/web/.next/standalone/apps/web/server.js");
+  });
+});
+
+describe("resolveServerExecutable", () => {
+  it("uses the LSUIElement Helper binary on packaged macOS builds to avoid a second Dock icon", () => {
+    const execPath = "/Applications/Mediary Scout.app/Contents/MacOS/Mediary Scout";
+    const expected = "/Applications/Mediary Scout.app/Contents/Frameworks/Mediary Scout Helper.app/Contents/MacOS/Mediary Scout Helper";
+    expect(resolveServerExecutable({
+      platform: "darwin",
+      isPackaged: true,
+      execPath,
+      existsSync: (p) => p === expected,
+    })).toBe(expected);
+  });
+
+  it("falls back to execPath when the Helper binary is missing or on non-macOS/dev", () => {
+    const execPath = "/Applications/Mediary Scout.app/Contents/MacOS/Mediary Scout";
+    expect(resolveServerExecutable({
+      platform: "darwin",
+      isPackaged: true,
+      execPath,
+      existsSync: () => false,
+    })).toBe(execPath);
+    expect(resolveServerExecutable({
+      platform: "darwin",
+      isPackaged: false,
+      execPath,
+      existsSync: () => true,
+    })).toBe(execPath);
+    expect(resolveServerExecutable({
+      platform: "win32",
+      isPackaged: true,
+      execPath: "C:\\Mediary\\Mediary Scout.exe",
+      existsSync: () => true,
+    })).toBe("C:\\Mediary\\Mediary Scout.exe");
   });
 });
