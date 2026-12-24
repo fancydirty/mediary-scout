@@ -1,9 +1,9 @@
 import { hostname } from "node:os";
 import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
-import { readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
+import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
-  MediarySyncV2Client, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
+  type MediarySyncV2Client, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, deriveCinemaKeys, resolveSyncOrigin, runSyncCycle, sha256Hex,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
@@ -260,7 +260,7 @@ export class ManagedCinema {
     const key = await keys("get", this.disk.installId);
     try {
       if (!this.installKey?.equals(key)) throw unavailable();
-      return new MediarySyncV2Client({
+      return new MediarySyncV2HostClient({
         surface, audience, publicKeys, clock, installation: await installationProof(key, this.auth.installation),
         timeFloor: () => Math.max(this.auth?.floor ?? 0, this.auth?.member?.evidence.anchor?.floor ?? 0),
         transport: async (target, init) => {

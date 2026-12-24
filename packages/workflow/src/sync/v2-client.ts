@@ -11,7 +11,7 @@ import {
   type SignedDeviceLease, type VerifiedDeviceLease,
 } from "./device-lease.js";
 import {
-  cinemaProofFields, installationNonce, signInstallation, type CinemaIdentity, type InstallationProof,
+  bindInstallation, cinemaProofFields, installationNonce, type CinemaIdentity, type InstallationProof, type NativeInstallationSigner,
 } from "./installation.js";
 import { base64UrlToBytes, deriveCinemaKeys, sha256Hex, type CinemaKeys } from "./key.js";
 
@@ -59,7 +59,7 @@ export interface TvPairingDecision {
 }
 type Existing = CinemaSnapshot & { existing: true };
 export interface V2Options {
-  installation: InstallationProof;
+  installation: InstallationProof | NativeInstallationSigner;
   surface: NativeSurface;
   audience: "sync-test" | "sync";
   publicKeys: LeasePublicKeys;
@@ -133,27 +133,35 @@ const controlToken = (s: CinemaAccount) => {
   return s.sessionToken;
 };
 
+// Shared with the host extension, kept out of the portable public API.
+export { bearer, controlToken, malformed, opaque };
+
 /** Fixed endpoints and pinned lease keys come from the build. Neither a QR
  * ticket nor a failed/redirected request can select another origin or v1. */
 export class MediarySyncV2Client {
   readonly #origin: string;
   readonly #opts: V2Options;
+  readonly #installation: ReturnType<typeof bindInstallation>;
   #scope: string | undefined;
 
   constructor(opts: V2Options) {
     this.#origin = resolveSyncOrigin(opts.audience);
+    this.#installation = bindInstallation(opts.installation, this.#origin);
     this.#opts = { ...opts, publicKeys: { ...opts.publicKeys } };
     this.#scope = opts.scope;
   }
 
-  private headers() {
-    const h = new Headers({ "X-Mediary-Client-Proof": this.#opts.installation.clientProof });
+  protected get surface() { return this.#opts.surface; }
+
+  protected headers() {
+    const h = new Headers({ "X-Mediary-Client-Proof": this.#installation.clientProof });
     if (this.#opts.platform) h.set("X-Mediary-Platform", this.#opts.platform);
     if (this.#scope) h.set("X-Mediary-Scope", this.#scope);
     return h;
   }
 
-  private send<T>(method: string, path: string, headers: Headers, body: RequestInit["body"] = null, cas = false): Promise<T> {
+  protected async send<T>(method: string, path: string, headers: Headers, body: RequestInit["body"] = null, cas = false): Promise<T> {
+    await this.#installation.verify();
     const blob = path.startsWith("/v2/blobs/");
     const transport = this.#opts.transport ?? ((target, request) => fetch(target, request));
     const cancelUnread = (response: Response) => {
@@ -205,8 +213,8 @@ export class MediarySyncV2Client {
     });
   }
 
-  private sign(...args: (number | string)[]) {
-    return signInstallation(this.#opts.installation, this.#origin, ...args);
+  protected sign(...args: (number | string)[]) {
+    return this.#installation.sign(...args);
   }
 
   async sendOtp(purpose: Purpose, target: string | CinemaAccount): Promise<OtpChallenge> {
@@ -223,7 +231,7 @@ export class MediarySyncV2Client {
       h.set("X-Mediary-Signature", await this.sign("otp/send", purpose, session.actionChallenge!));
     }
     const sent = await this.send<OtpChallenge>("POST", "/v2/otp/send", h, JSON.stringify({
-      surface: this.#opts.surface, clientProof: this.#opts.installation.clientProof, purpose,
+      surface: this.#opts.surface, clientProof: this.#installation.clientProof, purpose,
       ...(typeof target === "string" ? { email: target } : {}),
     }));
     if (purpose === "login") this.#scope = sent.scope;
@@ -240,7 +248,7 @@ export class MediarySyncV2Client {
     h.set("Content-Type", "application/json");
     h.set("X-Mediary-Signature", await this.sign("otp/verify", purpose, sent.challengeId, code));
     return this.send<CinemaAccount | AccountDeletionIntent | CinemaIntent>("POST", "/v2/otp/verify", h,
-      JSON.stringify({ surface: this.#opts.surface, clientProof: this.#opts.installation.clientProof,
+      JSON.stringify({ surface: this.#opts.surface, clientProof: this.#installation.clientProof,
         purpose, challengeId: sent.challengeId, code }));
   }
 
@@ -248,22 +256,6 @@ export class MediarySyncV2Client {
     const h = this.headers(), sessionToken = controlToken(account);
     bearer(h, sessionToken);
     return { ...await this.send<CinemaAccount>("GET", "/v2/me", h), sessionToken };
-  }
-
-  /** Use the fresh /me challenge obtained by the checkout action. */
-  async handoff(account: CinemaAccount) {
-    const { actionChallenge } = account;
-    if (this.#opts.surface === "mobile" || account.surface !== this.#opts.surface || !account.rights.mayBill ||
-        account.accountState === "wiping" || !actionChallenge) throw new TypeError("Billing unavailable");
-    const h = this.headers();
-    bearer(h, controlToken(account));
-    h.set("Content-Type", "application/json");
-    h.set("X-Mediary-Challenge", actionChallenge);
-    h.set("X-Mediary-Signature", await this.sign("checkout/handoff", actionChallenge));
-    const result = await this.send<{ ticket: string; expiresAt: number }>("POST", "/v2/checkout/handoff", h, "{}");
-    if (!result || typeof result.ticket !== "string" || !Number.isSafeInteger(result.expiresAt) ||
-        result.expiresAt <= account.serverTime) throw malformed();
-    return { ticket: opaque(result.ticket), expiresAt: result.expiresAt };
   }
 
   async logout(account: CinemaAccount) {

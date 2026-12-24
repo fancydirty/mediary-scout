@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, base64UrlToBytes, bytesToBase64Url, canonicalJsonStringify, compareHlc, copyLogicalKey,
   deriveBlobId, deriveEntityKey, deriveCinemaKeys, detectWorkspaceConflict, driveLogicalKey, episodeLogicalKey,
-  createInstallationProof, installationNonce, hashSyncEnvelope, maxDecimalIntStrings,
+  createInstallationProof, installationNonce, hashSyncEnvelope, maxDecimalIntStrings, signInstallation, type NativeInstallationSigner,
   MediarySyncV2Client, mergeSyncEnvelope, mergeWorkspacePayload, openSyncBlob, openSyncRecord,
   progressLogicalKey, receiveHlcRemote, releaseLease,
   runSyncCycle, sanitizeCredentialForSync, sealSyncBlob, sealSyncRecord, seasonLogicalKey, sha256Hex,
@@ -31,6 +31,108 @@ const drive = (extra: Partial<DrivePayload> = {}): DrivePayload => ({ provider: 
 const utf8 = new TextEncoder();
 let keys: CinemaKeys;
 beforeAll(async () => { keys = await deriveCinemaKeys(master); });
+
+describe("V2 installation signing", () => {
+  it.each(["sync", "sync-test"] as const)("signs the same exact %s message through WebCrypto and the native adapter", async audience => {
+    const proof = await createInstallationProof();
+    expect(proof.privateKey.extractable).toBe(false);
+    const key = await crypto.subtle.importKey("raw", base64UrlToBytes(proof.clientProof), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const algorithm = { name: "ECDSA", hash: "SHA-256" };
+    const origin = audience === "sync" ? "https://sync.mediaryscout.app" : testOrigin;
+    const challengeId = 'challenge/影院+"';
+    const expected = utf8.encode(JSON.stringify(["mediary-sync-v2", origin, "otp/verify", "login", challengeId, "012345"]));
+    class Signer implements NativeInstallationSigner {
+      readonly kind = "native";
+      readonly clientProof = proof.clientProof;
+      readonly messages: Uint8Array[] = [];
+      async signBytes(message: Uint8Array) {
+        this.messages.push(message);
+        return new Uint8Array(await crypto.subtle.sign(algorithm, proof.privateKey, new Uint8Array(message)));
+      }
+    }
+    const native = new Signer();
+    const transport = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe(origin + "/v2/otp/verify");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("X-Mediary-Client-Proof")).toBe(proof.clientProof);
+      const signature = base64UrlToBytes(headers.get("X-Mediary-Signature")!);
+      expect(signature).toHaveLength(64);
+      expect(await crypto.subtle.verify(algorithm, key, signature, expected)).toBe(true);
+      return Response.json({ surface: "mobile" });
+    });
+    for (const installation of [proof, native]) {
+      const client = new MediarySyncV2Client({ installation, audience, publicKeys: {}, transport, surface: "mobile" });
+      await client.verifyOtp("login", { challengeId, expiresAt: 1, resendAt: 0 }, "012345");
+    }
+    expect(native.messages).toEqual([expected]);
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the WebCrypto private, non-extractable P-256 key checks", async () => {
+    const proof = await createInstallationProof();
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const other = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, false, ["sign", "verify"]);
+    for (const privateKey of [pair.privateKey, pair.publicKey, other.privateKey]) {
+      await expect(signInstallation({ ...proof, privateKey }, testOrigin, "logout", "challenge")).rejects.toThrow("Invalid installation key");
+    }
+  });
+
+  it("rejects malformed native public keys before even an unsigned login request", async () => {
+    const { clientProof } = await createInstallationProof();
+    const signBytes = vi.fn(), transport = vi.fn<typeof fetch>();
+    for (const invalid of ["", clientProof.slice(1), clientProof + "=", clientProof.slice(0, -1) + "B",
+      clientProof.slice(0, -1) + "+", bytesToBase64Url(new Uint8Array(65)), null, [clientProof]]) {
+      const installation = { kind: "native" as const, clientProof: invalid as string, signBytes };
+      expect(() => new MediarySyncV2Client({ installation, audience: "sync-test", surface: "mobile", publicKeys: {}, transport })).toThrow(TypeError);
+    }
+    expect(signBytes).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("rejects an off-curve native P-256 point (04 || 00*64) before sending an unsigned OTP request", async () => {
+    const signBytes = vi.fn(), transport = vi.fn<typeof fetch>();
+    const offCurve = bytesToBase64Url(Uint8Array.of(4, ...new Uint8Array(64)));
+    const installation: NativeInstallationSigner = { kind: "native", clientProof: offCurve, signBytes };
+    const client = new MediarySyncV2Client({ installation, audience: "sync-test", surface: "mobile", publicKeys: {}, transport });
+    await expect(client.sendOtp("login", "fixture@example.org")).rejects.toThrow("Invalid installation proof");
+    await expect(client.verifyOtp("login", { challengeId: "id", expiresAt: 1, resendAt: 0 }, "012345")).rejects.toThrow("Invalid installation proof");
+    expect(signBytes).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("snapshots the WebCrypto private key when binding an installation", async () => {
+    const proof = await createInstallationProof();
+    const replacement = await createInstallationProof();
+    const originalPublic = await crypto.subtle.importKey("raw", base64UrlToBytes(proof.clientProof),
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const expected = utf8.encode(JSON.stringify(["mediary-sync-v2", testOrigin, "otp/verify", "login", "id", "012345"]));
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("X-Mediary-Client-Proof")).toBe(proof.clientProof);
+      const signature = base64UrlToBytes(headers.get("X-Mediary-Signature")!);
+      expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, originalPublic, signature, expected)).toBe(true);
+      return Response.json({ surface: "mobile" });
+    });
+    const client = new MediarySyncV2Client({ installation: proof, audience: "sync-test", surface: "mobile", publicKeys: {}, transport });
+    proof.privateKey = replacement.privateKey;
+    await client.verifyOtp("login", { challengeId: "id", expiresAt: 1, resendAt: 0 }, "012345");
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects non-byte arrays and any native signature other than raw 64-byte r||s before transport", async () => {
+    const { clientProof } = await createInstallationProof();
+    const transport = vi.fn<typeof fetch>();
+    const reject = async (result: unknown) => {
+      const installation: NativeInstallationSigner = { kind: "native", clientProof, signBytes: async () => result as Uint8Array };
+      const client = new MediarySyncV2Client({ installation, audience: "sync-test", surface: "mobile", publicKeys: {}, transport });
+      await expect(client.verifyOtp("login", { challengeId: "id", expiresAt: 1, resendAt: 0 }, "012345")).rejects.toThrow("Invalid installation signature");
+    };
+    for (const invalid of [null, Array(64).fill(0), new Uint16Array(32), new Uint8ClampedArray(64), new Uint8Array(64).buffer,
+      new Uint8Array(63), new Uint8Array(65), new Uint8Array(72)]) await reject(invalid);
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 128 }).filter(bytes => bytes.length !== 64), reject), options);
+    expect(transport).not.toHaveBeenCalled();
+  });
+});
 
 describe("portable key and identity wire contract", () => {
   it("matches independent SHA-256, HKDF and HMAC golden vectors", async () => {

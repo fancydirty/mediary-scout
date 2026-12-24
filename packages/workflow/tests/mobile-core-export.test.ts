@@ -29,7 +29,7 @@ describe("generated @mediary/core package", () => {
     out = join(temp, "marked");
     await mkdir(out);
     await writeFile(join(out, ".mediary-core-target"), "test fixture\n");
-    const result = await exec(process.execPath, [exporter, "--out", out]);
+    const result = await exec("npm", ["run", "export:mobile-core", "--", "--out", out]);
     expect(result.stdout).toMatch(/AST gate passed/);
   }, 30_000);
   afterAll(async () => { if (temp) await rm(temp, { recursive: true, force: true }); });
@@ -57,12 +57,22 @@ describe("generated @mediary/core package", () => {
     await expect(exec(process.execPath, [exporter, "--out", join(temp, "unmarked")])).rejects.toThrow(/Refusing unmarked/);
   }, 30_000);
 
-  it("runs the emitted client against the memory transport without shipping service code", async () => {
+  it("omits host checkout and service code from every mobile chunk, declaration and testing entry", async () => {
+    const files = (await readdir(out, { recursive: true })).filter(name => /\.(?:js|d\.ts)$/.test(name));
+    expect(files).toEqual(expect.arrayContaining(["sync.js", "sync.d.ts", "direct-play.js", "direct-play.d.ts", "testing.js", "testing.d.ts"]));
     const forbidden = /node:sqlite|CREATE (?:TABLE|TRIGGER)|createD1Store|D1Database|WAFFO_PRIVATE_KEY|LEASE_ED25519_PRIVATE_KEY|OTP_HMAC_KEY|SYNC_KEK|@waffo|deliverOtp|leasePublicKey|servePortal|review-tenant/;
-    for (const name of await readdir(out)) {
-      if (!name.endsWith(".js") && !name.endsWith(".d.ts")) continue;
-      expect(forbidden.test(await readFile(join(out, name), "utf8")), name).toBe(false);
+    const leaks = [];
+    for (const name of files) {
+      const text = await readFile(join(out, name), "utf8");
+      expect(forbidden.test(text), name).toBe(false);
+      if (/checkout\/handoff|checkoutHandoff|Billing unavailable|MediarySyncV2HostClient/.test(text)) leaks.push(name);
     }
+    expect(leaks).toEqual([]);
+    const sync = await importOutput<Sync>(join(out, "sync.js"));
+    expect(sync.MediarySyncV2Client.prototype).not.toHaveProperty("handoff");
+  });
+
+  it.each(["WebCrypto", "native"])("runs the emitted mobile client with %s signing against the memory transport", async kind => {
     const sync = await importOutput<Sync>(join(out, "sync.js"));
     const testing = await importOutput<typeof import("../src/mobile-testing/index.js")>(join(out, "testing.js"));
     const now = 1_800_000_000_000;
@@ -70,7 +80,13 @@ describe("generated @mediary/core package", () => {
     try {
       const options = { transport: fixture.transport, publicKeys: await fixture.publicKeys, audience: "sync-test" } as const;
       const host = new sync.MediarySyncV2Client({ ...options, installation: await sync.createInstallationProof(), surface: "desktop" });
-      const phone = new sync.MediarySyncV2Client({ ...options, installation: await sync.createInstallationProof(), surface: "mobile" });
+      const proof = await sync.createInstallationProof();
+      const phone = new sync.MediarySyncV2Client({ ...options, surface: "mobile", installation: kind === "WebCrypto" ? proof : {
+        kind: "native", clientProof: proof.clientProof,
+        async signBytes(message) {
+          return new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, proof.privateKey, new Uint8Array(message)));
+        },
+      } });
       const challenge = await host.sendOtp("login", "fixture@example.org");
       const account = await host.verifyOtp("login", challenge, fixture.state.code);
       fixture.state.passEnd = now + 86_400_000;

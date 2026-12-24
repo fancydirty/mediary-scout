@@ -9,7 +9,7 @@ import { DirectPlayError, type DirectPlayHttp, type DirectPlayLink, type Rotatin
 
 export type DriveHealth = { state: "not_shared"; epoch: null } |
   { state: "ready" | "awaiting_peer"; epoch: number; credentialHash?: string } |
-  { state: "reauth_required"; epoch: number; credentialHash?: string; checkedAtMs?: number };
+  { state: "reauth_required"; epoch: number; credentialHash?: string; checkedAtMs?: number; refreshAttempted?: boolean };
 
 /** Device-private tables only. These values must never be used as sync rows. */
 export interface DirectPlayLocalState {
@@ -27,6 +27,8 @@ export interface DirectPlayBrokerOptions {
   /** Schedule a sync pull and respect cancellation; the broker also bounds its wait. */
   pullNow(signal: AbortSignal): Promise<unknown>;
   pushNow(reason: "credential_rotation"): Promise<unknown>;
+  /** Set false for viewers that can pull newer credentials but cannot author drive records. */
+  allowDurableRotation?: boolean;
   networkTag?: string;
   peerPullTimeoutMs?: number;
   peerBackoffMs?: readonly number[];
@@ -59,6 +61,7 @@ const queuesByStore = new WeakMap<ReplicaStore, ReturnType<typeof localQueues>>(
 
 export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
   const { store, deviceId, local, http, peerPullTimeoutMs = 1_500, reauthCooldownMs = 60_000, nowMs: now = Date.now } = options;
+  const { allowDurableRotation = true } = options;
   if (!Number.isSafeInteger(reauthCooldownMs) || reauthCooldownMs < 0) throw new RangeError("Invalid reauthentication cooldown");
   const peerBackoffMs = [...(options.peerBackoffMs ?? [0, 150, 400])];
   if (!Number.isInteger(peerPullTimeoutMs) || peerPullTimeoutMs < 1 || peerPullTimeoutMs > 10_000 || peerBackoffMs.length > 5 ||
@@ -141,7 +144,8 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
       throw notShared();
     }
     let credential: SyncedDriveCredential = bound;
-    const pending = pendingRotations.get(driveKey);
+    // A read-only broker sharing this store must also leave a writer's pending commit alone.
+    const pending = allowDurableRotation && pendingRotations.get(driveKey);
     if (pending) {
       if (sameCredential(pending.source, credential)) {
         try { credential = await persistPending(driveKey, pending); }
@@ -156,8 +160,10 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
     const health = await local.getHealth(driveKey);
     const checkedAt = health?.state === "reauth_required" ? health.checkedAtMs : undefined;
     const age = checkedAt === undefined ? Infinity : now() - checkedAt;
-    if (health?.state === "reauth_required" && health.epoch === credential.credentialEpoch &&
-        age >= 0 && age < reauthCooldownMs && health.credentialHash === await fingerprint(credential)) {
+    const viewerOnlyCooldown = health?.state === "reauth_required" && health.refreshAttempted === false;
+    if (health?.state === "reauth_required" && !(allowDurableRotation && rotating(credential) && viewerOnlyCooldown) &&
+        health.epoch === credential.credentialEpoch && age >= 0 && age < reauthCooldownMs &&
+        health.credentialHash === await fingerprint(credential)) {
       await pull(signal);
       const next = await readCredential(driveKey);
       if (!next) throw notShared();
@@ -193,15 +199,17 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
             if (!sameCredential(peer, used)) throw reauth();
             return null;
           },
-          onDurableRotation: async (rotated, expectedEpoch) => {
-            // Once a provider has consumed the old token, persist the new pair
-            // even if the player cancelled while the rotation was in flight.
-            if (!rotating(used) || expectedEpoch !== used.credentialEpoch) throw new DirectPlayError("protocol", "Invalid drive rotation source");
-            const pending: PendingRotation = { source: used, rotated };
-            pendingRotations.set(driveKey, pending);
-            used = await persistPending(driveKey, pending);
-            return used.credentialEpoch;
-          },
+          ...(allowDurableRotation ? {
+            onDurableRotation: async (rotated, expectedEpoch) => {
+              // Once a provider has consumed the old token, persist the new pair
+              // even if the player cancelled while the rotation was in flight.
+              if (!rotating(used) || expectedEpoch !== used.credentialEpoch) throw new DirectPlayError("protocol", "Invalid drive rotation source");
+              const pending: PendingRotation = { source: used, rotated };
+              pendingRotations.set(driveKey, pending);
+              used = await persistPending(driveKey, pending);
+              return used.credentialEpoch;
+            },
+          } : {}),
         });
       } catch (error) {
         if (signal?.aborted) throw interrupted();
@@ -219,6 +227,7 @@ export function createDirectPlayBroker(options: DirectPlayBrokerOptions) {
         if (!peer) {
           await updateHealth(driveKey, { state: "reauth_required", epoch: used.credentialEpoch,
             credentialHash: await fingerprint(used), checkedAtMs: now(),
+            ...(!allowDurableRotation && rotating(used) ? { refreshAttempted: false } : {}),
           });
           peer = await freshAfter(used);
           if (!peer) throw reauth();

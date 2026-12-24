@@ -14,6 +14,7 @@ export * from "./account-credentials.js";
 export * from "./workflow-scope.js";
 export * from "./auth/password.js";
 export * from "./auth/session.js";
+export { MediarySyncV2HostClient } from "./v2-host-checkout.js";
 export * from "./repository.js";
 export * from "./resource-source-health.js";
 export * from "./postgres.js";

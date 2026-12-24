@@ -242,6 +242,95 @@ it("lets an in-flight refresh commit after cancellation without using its token 
   expect(http).toHaveBeenCalledTimes(2);
 });
 
+it.each(["guangya", "tianyi"] as const)("read-only %s pulls and backs off without refreshing or writing the shared pair", async provider => {
+  const driveKey = provider + ":example-uid";
+  const store = createMemoryReplicaStore(), local = new LocalDriveState();
+  const publish = (accessToken: string, epoch = 1) => authorReplicaRecord({ store, coll: "drive", logicalKey: driveKey, deviceId: "host", nowMs,
+    payload: makeDrive(provider, { accessToken, refreshToken: "single-use" }, epoch),
+  });
+  await publish("expired");
+  const read = () => store.read(tx => tx.getRecord("drive", driveKey));
+  const original = await read();
+  const refresh = vi.fn(), pushNow = vi.fn(), pullNow = vi.fn(async () => {});
+  const http = vi.fn(async (req: DirectPlayHttpRequest) => {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/auth/token") || url.pathname.endsWith("/refreshToken.do")) {
+      refresh();
+      return jsonReply({}, 400);
+    }
+    if (provider === "guangya") return access(req) === "peer" ? guangyaLink() : jsonReply({ code: 110 });
+    if (url.pathname.includes("getSessionForPC")) return jsonReply(url.searchParams.get("accessToken") === "peer"
+      ? { sessionKey: "peer-pc", sessionSecret: "pc-secret" } : {});
+    if (url.pathname.includes("getFileDownloadUrl")) return jsonReply({ fileDownloadUrl: cdn });
+    return { status: 206, headers: new Headers(), text: "" };
+  });
+  const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow, pushNow, allowDurableRotation: false,
+    peerBackoffMs: [0, 0], nowMs: () => nowMs,
+  });
+  const play = () => broker.resolve({ ...base, driveKey });
+  await expect(play()).rejects.toMatchObject({ code: "auth" });
+  expect(refresh).not.toHaveBeenCalled();
+  expect(pullNow).toHaveBeenCalledTimes(3); // beforeRefresh and both bounded retries
+  expect(await read()).toEqual(original);
+  expect(await local.getHealth(driveKey)).toMatchObject({ state: "reauth_required", epoch: 1, credentialHash: expect.any(String) });
+  http.mockClear();
+  await expect(play()).rejects.toMatchObject({ code: "auth" });
+  expect(http).not.toHaveBeenCalled();
+  expect(pullNow).toHaveBeenCalledTimes(4);
+  // A different same-epoch winner clears the cooldown. A newer pair can then
+  // arrive on the very first pre-refresh pull, without a new local write.
+  await publish("also-expired");
+  await broker.onReplicaDriveChanged(driveKey, 1);
+  expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 1 });
+  pullNow.mockImplementationOnce(async () => { await publish("peer", 2); });
+  await expect(play()).resolves.toMatchObject({ headers: {}, overlay: null });
+  expect(pullNow).toHaveBeenCalledTimes(5);
+  expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 2 });
+  expect((await read())?.envelope).toMatchObject({ deviceId: "host", payload: { credentialEpoch: 2 } });
+  expect(refresh).not.toHaveBeenCalled();
+  expect(pushNow).not.toHaveBeenCalled();
+});
+
+it.each(["guangya", "tianyi"] as const)("lets a writer sharing local state rotate %s immediately after a read-only viewer backs off", async provider => {
+  const driveKey = provider + ":example-uid";
+  const store = createMemoryReplicaStore(), local = new LocalDriveState();
+  await authorReplicaRecord({ store, coll: "drive", logicalKey: driveKey, deviceId: "host", nowMs,
+    payload: makeDrive(provider, { accessToken: "expired", refreshToken: "single-use" }, 1),
+  });
+  let refreshes = 0;
+  const http = vi.fn(async (req: DirectPlayHttpRequest) => {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/auth/token")) {
+      refreshes++;
+      return jsonReply({ access_token: "fresh", refresh_token: "next" });
+    }
+    if (url.pathname.endsWith("/refreshToken.do")) {
+      refreshes++;
+      return jsonReply({ accessToken: "fresh", refreshToken: "next" });
+    }
+    if (provider === "guangya") return access(req) === "fresh" ? guangyaLink() : jsonReply({ code: 110 });
+    if (url.pathname.includes("getSessionForPC")) return jsonReply(url.searchParams.get("accessToken") === "fresh"
+      ? { sessionKey: "fresh-pc", sessionSecret: "pc-secret" } : {});
+    if (url.pathname.includes("getFileDownloadUrl")) return jsonReply({ fileDownloadUrl: cdn });
+    return { status: 206, headers: new Headers(), text: "" };
+  });
+  const shared = { store, local, http, pullNow: vi.fn(async () => {}), peerBackoffMs: [], nowMs: () => nowMs };
+  const reader = createDirectPlayBroker({ ...shared, deviceId: "viewer", pushNow: vi.fn(), allowDurableRotation: false });
+  const pushNow = vi.fn(async () => {});
+  const writer = createDirectPlayBroker({ ...shared, deviceId: "host", pushNow, allowDurableRotation: true });
+  await expect(reader.resolve({ ...base, driveKey })).rejects.toMatchObject({ code: "auth" });
+  expect(refreshes).toBe(0);
+  expect(await local.getHealth(driveKey)).toMatchObject({ state: "reauth_required", epoch: 1, refreshAttempted: false });
+  http.mockClear();
+  await expect(reader.resolve({ ...base, driveKey })).rejects.toMatchObject({ code: "auth" });
+  expect(http).not.toHaveBeenCalled();
+  await expect(writer.resolve({ ...base, driveKey })).resolves.toMatchObject({ headers: {}, overlay: null });
+  expect(refreshes).toBe(1);
+  expect(pushNow).toHaveBeenCalledExactlyOnceWith("credential_rotation");
+  expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 2 });
+  expect((await store.read(tx => tx.getRecord("drive", driveKey)))?.envelope.payload).toMatchObject({ credentialEpoch: 2 });
+});
+
 it("retains a rotated pair across a persistence failure, and repairs it without a second upstream refresh", async () => {
   const driveKey = "guangya:example-uid";
   const mem = createMemoryReplicaStore();
@@ -268,6 +357,14 @@ it("retains a rotated pair across a persistence failure, and repairs it without 
   const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow: vi.fn(), pushNow: vi.fn() });
   const play = () => broker.resolve({ ...base, driveKey });
   await expect(play()).rejects.toMatchObject({ code: "protocol" });
+  // Brokers share their queue by store. Only a writer may retry the failed commit.
+  const pushNow = vi.fn();
+  const reader = createDirectPlayBroker({ store, local, http, deviceId: "viewer", pullNow: vi.fn(), pushNow,
+    allowDurableRotation: false, peerBackoffMs: [],
+  });
+  await expect(reader.resolve({ ...base, driveKey })).rejects.toMatchObject({ code: "auth" });
+  expect((await store.read(tx => tx.getRecord("drive", driveKey)))?.envelope.payload?.credentialEpoch).toBe(1);
+  expect(pushNow).not.toHaveBeenCalled();
   await expect(play()).resolves.toMatchObject({ headers: {} });
   expect(refresh).toHaveBeenCalledTimes(1);
 });
@@ -362,7 +459,7 @@ it("does not publish a credential-bearing link when the drive is unshared while 
   expect(await local.getOverlay(driveKey)).toBeNull();
 });
 
-it("broker serializes distinct file resolutions on a drive and does not remint the Tianyi session until network invalidation", async () => {
+it.each([true, false])("broker serializes Tianyi resolutions and remints only after network invalidation (rotation %s)", async allowDurableRotation => {
   const driveKey = "tianyi:example-uid";
   const store = createMemoryReplicaStore();
   const local = new LocalDriveState();
@@ -379,7 +476,7 @@ it("broker serializes distinct file resolutions on a drive and does not remint t
     if (u.pathname.includes("getFileDownloadUrl")) return jsonReply({ fileDownloadUrl: `${cdn}/${u.searchParams.get("fileId")}` });
     return { status: 206, headers: new Headers(), text: "" };
   };
-  const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow: vi.fn(), pushNow: vi.fn(), networkTag: "wifi" });
+  const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow: vi.fn(), pushNow: vi.fn(), networkTag: "wifi", allowDurableRotation });
   const play = (fileId: string) => broker.resolve({ driveKey, fileId, playerUserAgent });
   await expect(Promise.all([play("1"), play("2")])).resolves.toEqual([expect.objectContaining({ url: `${cdn}/1` }), expect.objectContaining({ url: `${cdn}/2` })]);
   expect(mints).toBe(1);

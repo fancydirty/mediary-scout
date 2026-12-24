@@ -14,7 +14,10 @@ type Challenge = Pick<Login, "email" | "surface" | "proof"> & { purpose: string;
 
 /** One disposable test household. Only HTTP replies and observable client state
  * are modeled. All credentials and the lease signing key die with the fixture. */
-export function createInProcessSyncWorker(options: { clock?: () => number } = {}) {
+export function createInProcessSyncWorker(options: {
+  clock?: () => number;
+  controlRoute?: (route: string, headers: Headers, hasSession: boolean) => Response | undefined;
+} = {}) {
   const now = () => options.clock?.() ?? Date.now();
   const box = new MemoryMailbox();
   const pair = crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]) as Promise<CryptoKeyPair>;
@@ -141,10 +144,8 @@ export function createInProcessSyncWorker(options: { clock?: () => number } = {}
         : reply({ cinemaIntent: intent.id, purpose: intent.purpose, expiresAt });
     }
     if (route === "GET /v2/me") return control ? account(control, token) : unauthorized();
-    if (route === "POST /v2/checkout/handoff") {
-      if (!control || !challenge || !header("Signature")) return unauthorized();
-      return reply({ ticket: nonce(), expiresAt: serverTime + minute });
-    }
+    const extra = options.controlRoute?.(route, headers, !!control);
+    if (extra) return extra;
     if (route === "POST /v2/logout") {
       if (!control) return unauthorized();
       controls.delete(token);

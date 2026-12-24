@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 import { createInProcessSyncWorker } from "../../src/mobile-testing/index.js";
-import { createInstallationProof, MediarySyncV2Client, type V2Options } from "../../src/sync/index.js";
+import { reject, reply } from "../../src/mobile-testing/mailbox.js";
+import { createInstallationProof, installationNonce, MediarySyncV2Client, type V2Options } from "../../src/sync/index.js";
 
 export const address = "test.person+sync@example.org";
 export const second = "second@example.org";
@@ -10,7 +11,14 @@ export async function cinemaFixture() {
   const clock = { now: 1_800_000_000_000 };
   const timer = vi.isFakeTimers() ? undefined : vi.spyOn(Date, "now").mockImplementation(() => clock.now);
   if (!timer) Object.defineProperty(clock, "now", { get: () => Date.now(), set: (t: number) => vi.setSystemTime(t) });
-  const fixture = createInProcessSyncWorker({ clock: () => clock.now });
+  const fixture = createInProcessSyncWorker({
+    clock: () => clock.now,
+    controlRoute(route, headers, hasSession) {
+      if (route !== "POST /v2/checkout/handoff") return;
+      if (!hasSession || !headers.get("X-Mediary-Challenge") || !headers.get("X-Mediary-Signature")) return reject(401, "unauthorized");
+      return reply({ ticket: installationNonce(), expiresAt: clock.now + 60_000 });
+    },
+  });
   const publicKeys = await fixture.publicKeys;
   const advance = (ms = 60_000) => { clock.now += ms; };
   const pay = () => { fixture.state.passEnd = clock.now + 30 * 86_400_000; };
