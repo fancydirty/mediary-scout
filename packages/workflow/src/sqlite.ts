@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
@@ -130,6 +131,7 @@ import {
   type MuseMessageSearchHit,
 } from "./repository.js";
 import type {
+  GenreIndexFill, GenreIndexTarget,
   PersistedWorkflowRunSnapshot,
   PersistWorkflowRunSnapshotInput,
   QueuedRunDriveFilter,
@@ -744,11 +746,17 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const writeSeasonState = options.runOnly !== true;
 
     if (writeSeasonState) {
-      this.db
+      const titleRow = this.db
         .prepare(
-          "INSERT INTO media_titles (id, payload) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
+          `INSERT INTO media_titles (id, payload) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET payload = CASE
+            WHEN json_type(excluded.payload, '$.genres') IS NULL AND json_type(media_titles.payload, '$.genres') = 'array'
+            THEN json_set(excluded.payload, '$.genres', json_extract(media_titles.payload, '$.genres')) ELSE excluded.payload END
+           RETURNING payload`,
         )
-        .run(snapshot.title.id, JSON.stringify(snapshot.title));
+        .get(snapshot.title.id, JSON.stringify(withTitleGenres(snapshot.title))) as { payload: string } | undefined;
+      if (titleRow?.payload) {
+        snapshot.title = JSON.parse(titleRow.payload) as MediaTitle;
+      }
       this.upsertTrackedSeason(snapshot.season, accountId, connectedStorageId);
     }
     this.upsertWorkflowRun(snapshot.workflowRun, accountId, connectedStorageId);
@@ -2623,6 +2631,26 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return mapSqliteLocalSubtitleRow(row);
   }
 
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    return this.db.prepare(`
+      SELECT t.id, json_extract(t.payload, '$.type') AS type, json_extract(t.payload, '$.tmdbId') AS tmdbId
+      FROM media_titles t WHERE json_type(t.payload, '$.genres') IS NULL AND t.id IN (
+        SELECT media_title_id FROM tracked_seasons WHERE account_id = ? AND id NOT LIKE 'staging-janitor%'
+      ) ORDER BY t.id`).all(accountId) as GenreIndexTarget[];
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    return this.db.prepare(`
+      UPDATE media_titles SET payload = json_set(payload, '$.genres', json(?)) WHERE id = ?
+        AND json_extract(payload, '$.type') = ? AND json_extract(payload, '$.tmdbId') = ?
+        AND json_type(payload, '$.genres') IS NULL AND EXISTS (
+          SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = media_titles.id AND s.account_id = ?
+            AND s.id NOT LIKE 'staging-janitor%'
+        )`).run(JSON.stringify(genres), input.id, input.type, input.tmdbId, input.accountId).changes === 1;
+  }
+
   async getTmdbEnrichment(input: {
     tmdbKind: TmdbEnrichmentKind;
     tmdbId: number;
@@ -2684,6 +2712,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         const rows = this.db
           .prepare(
             `SELECT tmdb_kind, tmdb_id, season_number, ` +
+              `CASE WHEN json_valid(payload) AND json_type(payload, '$.genreIds') = 'array' THEN json_extract(payload, '$.genreIds') END AS genre_ids, ` +
               `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, CASE WHEN json_valid(payload) THEN json_type(payload, '$.lastEpisodeToAir') IS NOT NULL ELSE 0 END AS broadcast_checked, fetched_at ` +
               `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND ` +
               `CASE WHEN json_valid(payload) = 1 THEN (` +
@@ -2697,6 +2726,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           season_number: number;
           status: string | null;
           broadcast_checked: number;
+          genre_ids: string | null;
           fetched_at: string;
         }>;
         for (const row of rows) {
@@ -2704,7 +2734,9 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           const tmdbId = Number(row.tmdb_id);
           const seasonNumber = Number(row.season_number);
           if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+          const genreIds = seasonNumber === 0 && row.genre_ids && normalizeGenreIds(JSON.parse(row.genre_ids));
           out.push({
+            ...(genreIds ? { genreIds } : {}),
             tmdbKind: row.tmdb_kind,
             tmdbId,
             seasonNumber,

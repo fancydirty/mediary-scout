@@ -22,7 +22,7 @@ import {
 } from "./cinema-overlay-context";
 
 import {
-  buildWallQueryUrl, filterAndSortLibraryPosters, isCinemaEntryPlayable, isPosterEntryMissing, parseWallQueryState,
+  buildWallQueryUrl, filterAndSortLibraryPosters, isCinemaEntryPlayable, isPosterEntryMissing, libraryGenreOptions, parseWallQueryState,
   posterSummary, type WallFilterState,
 } from "../lib/library-wall";
 
@@ -109,6 +109,7 @@ export function CinemaLibraryClient({
   const posters = useMemo(() => filterAndSortLibraryPosters(
     data.posterEntries, filters, data.recentlyAdded,
   ), [data.posterEntries, data.recentlyAdded, filters]);
+  const genreOptions = useMemo(() => libraryGenreOptions(data.posterEntries), [data.posterEntries]);
 
   const open = (entry: CinemaPosterEntry, autoPlay = false) =>
     openMediaSheet({ tmdbId: entry.tmdbId, mediaType: entry.type, autoPlay });
@@ -177,7 +178,7 @@ export function CinemaLibraryClient({
 
       {data.posterEntries.length > 0 && (
         <section aria-label="全部片库" className="min-w-0">
-          <WallControls filters={filters} change={applyWallFilters} count={posters.length} />
+          <WallControls filters={filters} change={applyWallFilters} count={posters.length} genreOptions={genreOptions} />
           {posters.length === 0 ? (
             <div className="flex min-h-44 flex-col items-center justify-center gap-4 text-ink-2">
               <p>没有符合条件的作品</p>
@@ -206,12 +207,16 @@ const sorts = [
   ["added", "最近入库"], ["watched", "最近观看"], ["year", "上映年份"], ["title", "片名"],
 ] as const;
 
-function WallControls({ filters, change, count }: {
+function WallControls({ filters, change, count, genreOptions }: {
   filters: WallFilterState;
   change: (next: WallFilterState) => void;
   count: number;
+  genreOptions: readonly (readonly [number, string])[];
 }) {
   const [options, setOptions] = useState(false);
+  const hasGenre = typeof filters.genre === "number";
+  const selectedGenre = typeof filters.genre === "number" ? filters.genre : null;
+  const genreLabel = genreOptions.find(([id]) => id === selectedGenre)?.[1] ?? (selectedGenre !== null ? `题材 ${selectedGenre}` : "");
   const stateLabel = states.find(([id]) => id === filters.state)?.[1];
   const sortLabel = sorts.find(([id]) => id === filters.sort)?.[1];
   const stateButtons = (
@@ -241,13 +246,26 @@ function WallControls({ filters, change, count }: {
       <div className="m2-wall-wide">{stateButtons}</div>
       <Popover open={options} onOpenChange={setOptions}>
         <PopoverTrigger asChild>
-          <button className="m2-wall-sort" type="button" aria-label={`筛选和排序，${stateLabel}，按${sortLabel}`}
-            data-filtered={filters.state !== "all" || filters.sort !== "added"}>
+          <button className="m2-wall-sort" type="button" aria-label={`筛选和排序，${genreLabel ? `${genreLabel}，` : ""}${stateLabel}，按${sortLabel}`}
+            data-filtered={hasGenre || filters.state !== "all" || filters.sort !== "added"}>
             <ListFilterPlus size={21} aria-hidden="true" />
-            {filters.sort !== "added" && <span>{sortLabel}</span>}
+            {genreLabel ? <span>{genreLabel}</span> : filters.sort !== "added" && <span>{sortLabel}</span>}
           </button>
         </PopoverTrigger>
         <PopoverContent className="m2-wall-options w-[204px] rounded-2xl p-2" collisionPadding={12}>
+          {(genreOptions.length > 0 || hasGenre) && (
+            <label className="block px-3 pt-2 text-[13px] text-ink-3">
+              题材
+              <select className="mt-1 block min-h-11 w-full cursor-pointer text-[15px] text-ink" value={selectedGenre ?? ""}
+                onChange={event => { change({ ...filters, genre: Number(event.target.value) || null }); }}>
+                <option value="">全部题材</option>
+                {selectedGenre !== null && !genreOptions.some(([id]) => id === selectedGenre) && (
+                  <option hidden value={selectedGenre}>{genreLabel}</option>
+                )}
+                {genreOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+          )}
           <div className="m2-wall-compact">
             <h3>筛选</h3>
             {stateButtons}
@@ -264,6 +282,11 @@ function WallControls({ filters, change, count }: {
           </div>
         </PopoverContent>
       </Popover>
+      {hasGenre && (
+        <button className="m2-wall-clear m2-wall-compact" type="button" onClick={() => change({ ...filters, genre: null })}>
+          {genreLabel} <X size={14} aria-label="清除题材" />
+        </button>
+      )}
       {filters.state !== "all" && (
         <button className="m2-wall-clear m2-wall-compact" type="button" onClick={() => change({ ...filters, state: "all" })}>
           {stateLabel} · {count} 部 <X size={14} aria-label="清除筛选" />

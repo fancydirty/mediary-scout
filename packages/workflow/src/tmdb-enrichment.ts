@@ -16,7 +16,8 @@ import type {
   TmdbSeasonEnrichment,
 } from "./domain.js";
 import type { WorkflowRepository } from "./repository.js";
-import { TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
+import { normalizeGenreIds } from "./sync/genres.js";
+import { TmdbHttpError, TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
 
 export const TMDB_MOVIE_ENRICHMENT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days (movies are effectively static)
 export const TMDB_ENDED_TV_ENRICHMENT_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (ended TV & completed seasons)
@@ -167,6 +168,9 @@ function withScheduleChanges(next: TmdbSeasonEnrichment, old: TmdbSeasonEnrichme
 export class TmdbEnrichmentCoordinator {
   private readonly inFlight = new Map<string, Promise<TmdbEnrichmentRecord | null>>();
   private readonly cooldownUntil = new Map<string, number>();
+  private rateLimitedUntil = 0;
+
+  rateLimited(nowMs = Date.now()): boolean { return nowMs < this.rateLimitedUntil; }
 
   isInCooldown(target: TmdbEnrichmentTarget, nowMs: number = Date.now()): boolean {
     const key = tmdbEnrichmentCacheKey(target);
@@ -198,6 +202,9 @@ export class TmdbEnrichmentCoordinator {
     getProvider: () => Promise<TmdbEnrichmentProviderLike | null>;
     target: TmdbEnrichmentTarget;
     nowMs?: number;
+    requireGenreIds?: boolean;
+    stopOnRateLimit?: boolean;
+    signal?: AbortSignal;
   }): Promise<TmdbEnrichmentRecord | null> {
     const { repository, target } = input;
     if (!repository.getTmdbEnrichment || !repository.upsertTmdbEnrichment) {
@@ -217,14 +224,10 @@ export class TmdbEnrichmentCoordinator {
     }
 
     const existing = await repository.getTmdbEnrichment(normalized).catch(() => null);
-    if (
-      existing &&
-      isTmdbEnrichmentFresh(
-        existing,
-        nowMs,
-        target,
-      )
-    ) {
+    // A pre-index cache hit may still have a long TTL but no numeric genre evidence.
+    if (input.signal?.aborted || this.rateLimited(nowMs) || (existing && (input.requireGenreIds
+      ? normalizeGenreIds(existing.titleData?.genreIds) !== undefined
+      : isTmdbEnrichmentFresh(existing, nowMs, target)))) {
       return existing;
     }
 
@@ -237,19 +240,38 @@ export class TmdbEnrichmentCoordinator {
       this.cooldownUntil.delete(key);
     }
 
+    const waitWithSignal = (promise: Promise<TmdbEnrichmentRecord | null>): Promise<TmdbEnrichmentRecord | null> => {
+      const signal = input.signal;
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.resolve(existing);
+      return new Promise((resolve, reject) => {
+        const onAbort = () => resolve(existing);
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+          (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+        );
+      });
+    };
+
     const running = this.inFlight.get(key);
     if (running) {
-      return running;
+      return waitWithSignal(running);
     }
 
+    // Keep the shared single-flight fetch decoupled from caller-local abort signals so a
+    // backfill timeout never cancels or cools down a concurrent interactive request.
+    const requestOptions = input.stopOnRateLimit ? { stopOnRateLimit: true } : undefined;
     const job = (async (): Promise<TmdbEnrichmentRecord | null> => {
       try {
         const provider = await input.getProvider();
-        if (!provider) return existing;
+        if (!provider || this.rateLimited(input.nowMs)) return existing;
         const fetchedAt = new Date(input.nowMs ?? Date.now()).toISOString();
         let record: TmdbEnrichmentRecord;
         if (normalized.tmdbKind === "movie") {
-          const titleData = await provider.getMovieEnrichment(normalized.tmdbId);
+          const titleData = requestOptions
+            ? await provider.getMovieEnrichment(normalized.tmdbId, requestOptions)
+            : await provider.getMovieEnrichment(normalized.tmdbId);
           record = {
             tmdbKind: "movie",
             tmdbId: normalized.tmdbId,
@@ -258,7 +280,9 @@ export class TmdbEnrichmentCoordinator {
             fetchedAt,
           };
         } else if (normalized.seasonNumber === 0) {
-          const titleData = await provider.getTvEnrichment(normalized.tmdbId);
+          const titleData = requestOptions
+            ? await provider.getTvEnrichment(normalized.tmdbId, requestOptions)
+            : await provider.getTvEnrichment(normalized.tmdbId);
           record = {
             tmdbKind: "tv",
             tmdbId: normalized.tmdbId,
@@ -268,7 +292,9 @@ export class TmdbEnrichmentCoordinator {
             fetchedAt,
           };
         } else {
-          const seasonData = await provider.getTvSeasonEnrichment(normalized.tmdbId, normalized.seasonNumber);
+          const seasonData = requestOptions
+            ? await provider.getTvSeasonEnrichment(normalized.tmdbId, normalized.seasonNumber, requestOptions)
+            : await provider.getTvSeasonEnrichment(normalized.tmdbId, normalized.seasonNumber);
           record = {
             tmdbKind: "tv",
             tmdbId: normalized.tmdbId,
@@ -277,11 +303,28 @@ export class TmdbEnrichmentCoordinator {
             fetchedAt,
           };
         }
+        if (record.titleData) {
+          const genreIds = normalizeGenreIds(record.titleData.genreIds) ?? normalizeGenreIds(existing?.titleData?.genreIds);
+          if (genreIds) record.titleData = { ...record.titleData, genreIds };
+          else if (input.requireGenreIds) {
+            this.setCooldown(key, (input.nowMs ?? Date.now()) + TMDB_ENRICHMENT_ERROR_COOLDOWN_MS);
+            return existing;
+          }
+        }
         await repository.upsertTmdbEnrichment!(record);
         this.cooldownUntil.delete(key);
         return record;
       } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return existing;
+        }
         const currentNow = input.nowMs ?? Date.now();
+        if (err instanceof TmdbHttpError && err.status === 429) {
+          const header = err.retryAfter?.trim() ?? "";
+          const until = /^\d+$/.test(header) ? currentNow + Number(header) * 1000 : Date.parse(header);
+          this.rateLimitedUntil = Math.max(this.rateLimitedUntil,
+            Number.isFinite(until) && until > currentNow ? until : currentNow + TMDB_ENRICHMENT_ERROR_COOLDOWN_MS);
+        }
         const cooldownMs =
           err instanceof TmdbNotFoundError
             ? TMDB_ENRICHMENT_NOT_FOUND_COOLDOWN_MS
@@ -294,7 +337,7 @@ export class TmdbEnrichmentCoordinator {
     })();
 
     this.inFlight.set(key, job);
-    return job;
+    return waitWithSignal(job);
   }
 
   /** Warm a small set of targets within a tight wall-clock budget (for interactive Emby opens).
@@ -340,6 +383,87 @@ export class TmdbEnrichmentCoordinator {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+  }
+}
+
+/** Host-only, opportunistic light index. Never saves a run or an entire title snapshot.
+ * Cached IDs win even when stale; names from a pre-index row cannot prove membership. */
+export async function backfillTrackedTitleGenres(input: {
+  repository: WorkflowRepository;
+  accountId: string;
+  coordinator: TmdbEnrichmentCoordinator;
+  getProvider: () => Promise<TmdbEnrichmentProviderLike | null>;
+  signal?: AbortSignal;
+  budgetMs?: number;
+  nowMs?: number;
+}): Promise<{ filled: number; attempted: number; hasMore: boolean }> {
+  const { repository, coordinator, accountId } = input;
+  const result = { filled: 0, attempted: 0, hasMore: false };
+  if (!accountId || !repository.listTitlesMissingGenreIndex ||
+      !repository.compareAndSetTitleGenres || input.signal?.aborted || coordinator.rateLimited(input.nowMs)) return result;
+  const controller = new AbortController();
+  const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal;
+  const budget = Math.min(DEFAULT_WARM_PASS_BUDGET_MS, input.budgetMs ?? DEFAULT_WARM_PASS_BUDGET_MS);
+  if (budget <= 0) return result;
+  const deadline = Date.now() + budget;
+  const expired = () => signal.aborted || Date.now() >= deadline;
+  const run = async () => {
+    const targets = (await repository.listTitlesMissingGenreIndex!(accountId))
+      .filter(t => Number.isSafeInteger(t.tmdbId) && t.tmdbId > 0 && ["movie", "tv", "anime"].includes(t.type))
+      .map(title => ({ title, tmdbKind: tmdbKindForMediaType(title.type), tmdbId: title.tmdbId, seasonNumber: 0 }));
+    if (!targets.length) return;
+    if (expired()) {
+      result.hasMore = true;
+      return;
+    }
+    const meta = await repository.listTmdbEnrichmentMeta?.(targets) ?? [];
+    const cached = new Map<string, number[]>();
+    for (const row of meta) {
+      const ids = normalizeGenreIds(row.genreIds);
+      if (row.seasonNumber === 0 && ids) cached.set(tmdbEnrichmentCacheKey(row), ids);
+    }
+    const hit = (t: TmdbEnrichmentTarget) => cached.has(tmdbEnrichmentCacheKey(t));
+    const queue = targets.filter(t => hit(t) || !coordinator.isInCooldown(t, input.nowMs))
+      .sort((a, b) => Number(hit(b)) - Number(hit(a)));
+    const batch = queue.slice(0, 16);
+    const unattempted = new Set(queue);
+    let providerMissing = false;
+    let pending: ReturnType<typeof input.getProvider> | undefined;
+    const getProvider = () => pending ??= input.getProvider();
+    const worker = async () => {
+      while (!expired()) {
+        const target = batch.shift();
+        if (!target) break;
+        if (coordinator.rateLimited(input.nowMs)) return;
+        let genres = cached.get(tmdbEnrichmentCacheKey(target));
+        if (!genres) {
+          if (providerMissing) continue;
+          if (!await getProvider()) {
+            providerMissing = true;
+            continue;
+          }
+        }
+        unattempted.delete(target);
+        result.attempted++;
+        if (!genres) {
+          const record = await coordinator.ensureOne({ repository, getProvider, target, requireGenreIds: true, stopOnRateLimit: true, signal,
+            ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}) });
+          genres = normalizeGenreIds(record?.titleData?.genreIds);
+        }
+        if (expired() || coordinator.rateLimited(input.nowMs)) return;
+        if (genres && await repository.compareAndSetTitleGenres!({ ...target.title, accountId, genres })) result.filled++;
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    result.hasMore = [...unattempted].some(t => hit(t) || (!providerMissing && !coordinator.isInCooldown(t, input.nowMs)));
+  };
+  const timer = setTimeout(() => controller.abort(), budget);
+  try {
+    await Promise.race([run(), new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
+    return result;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
   }
 }
 
@@ -482,7 +606,7 @@ export async function warmLibraryTmdbEnrichment(input: {
 
   for (const target of toWarm) {
     const remainingMs = budgetMs > 0 ? deadlineMs - Date.now() : 0;
-    if (attempted > 0 && budgetMs > 0 && remainingMs <= 0) {
+    if (coordinator.rateLimited(nowMs) || (budgetMs > 0 && remainingMs <= 0)) {
       break;
     }
     attempted += 1;
@@ -492,6 +616,7 @@ export async function warmLibraryTmdbEnrichment(input: {
       getProvider: input.getProvider,
       target,
       nowMs,
+      stopOnRateLimit: true,
     });
     let after: TmdbEnrichmentRecord | null = null;
     let timedOut = false;

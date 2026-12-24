@@ -94,6 +94,7 @@ async function HomeSurface({
         }}
         initialWallFilters={parseWallQueryState({
           type: stringParam(params.type), state: stringParam(params.state), sort: stringParam(params.sort),
+          genre: stringParam(params.genre),
         })}
         initialQuery={query}
         initialOpen={initialOpen}

@@ -7,7 +7,7 @@ import {
   connectorLogicalKey, connectorSecretLogicalKey, copyLogicalKey, deadLinkLogicalKey, driveLogicalKey, episodeLogicalKey,
   memoryLogicalKey, msgLogicalKey, museSpaceLogicalKey, progressLogicalKey,
   rejectedLogicalKey, seasonLogicalKey, settingLogicalKey, sourceLogicalKey, subtitleLogicalKey, titleLogicalKey,
-  toMediaNamespace, userMemoryLogicalKey, workspaceLogicalKey,
+  toMediaNamespace, userMemoryLogicalKey, workspaceLogicalKey, withTitleGenres,
   type DrivePayload, type EpisodePayload, type EpisodeStatePayload, type SyncCollection, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import { DRIVE_MODES_KEY, UNSCOPED_DRIVE_KEY, credentialMode, exportDrive, isPortableDriveKey, objectValue, portableDriveKey, receiveDriveCredential, toDbProvider, type DriveModes } from "./drive-policy";
@@ -87,6 +87,7 @@ export class Projection {
   private readonly driveAliases = new Map<string, string>();
   private readonly titles = new Map<string, SyncProjectionRow>();
   private readonly titleKeys = new Map<string, string>();
+  private readonly tombstonedTitles = new Set<string>();
   private readonly seasons = new Map<string, SyncProjectionRow>();
   private readonly seasonRefs = new Map<string, SeasonRef>();
   private readonly episodeRows = new Map<string, Map<string, SyncProjectionRow>>();
@@ -161,7 +162,9 @@ export class Projection {
       if (payload) add("drive", driveLogicalKey(payload.provider, payload.providerUid), payload, row);
     }
     const referenced = new Set([...this.seasons.values()].map(r => r.media_title_id));
-    for (const [key, row] of this.titles) if (referenced.has(row.id)) add("title", key, omit(objectValue(row.payload), "id"), row);
+    for (const [key, row] of this.titles) if (referenced.has(row.id)) {
+      add("title", key, withTitleGenres(omit(objectValue(row.payload), "id")), row);
+    }
     for (const [key, row] of this.seasons) {
       const bucket = this.seasonBucket(row);
       const ref = this.seasonRefs.get(bucket)!;
@@ -243,7 +246,7 @@ export class Projection {
   }
 
   apply(coll: SyncCollection, envelope: SyncEnvelope, current: Projected | undefined, titleEnvelope?: SyncEnvelope,
-    adoptGroupLogin = false): void {
+    adoptGroupLogin = false, preserveTitleGenres?: boolean): void {
     const key = envelope.logicalKey;
     const raw = envelope.deleted ? null : envelope.payload;
     const payload = objectValue(raw);
@@ -311,10 +314,20 @@ export class Projection {
       }
       case "title": {
         if (!raw) {
-          if (existing && ![...this.tables.tracked_seasons.values()].some(row => row.media_title_id === existing.id)) this.remove("media_titles", existing);
+          if (existing && ![...this.tables.tracked_seasons.values()].some(row => row.media_title_id === existing.id)) {
+            this.remove("media_titles", existing);
+            this.tombstonedTitles.delete(key);
+          } else if (existing) {
+            this.tombstonedTitles.add(key);
+          }
           break;
         }
-        if (this.titles.has(key)) this.writeTitle(key, raw as MediaTitle);
+        if (this.titles.has(key)) {
+          const keepExisting = preserveTitleGenres === undefined
+            ? !this.tombstonedTitles.has(key) && !envelope.mergeState?.some(v => v.deleted)
+            : preserveTitleGenres && !this.tombstonedTitles.has(key);
+          this.writeTitle(key, raw as MediaTitle, keepExisting);
+        }
         break;
       }
       case "season": {
@@ -454,10 +467,13 @@ export class Projection {
     }
   }
 
-  private writeTitle(key: string, payload: MediaTitle): SyncProjectionRow {
+  private writeTitle(key: string, payload: MediaTitle, preserveExisting = true): SyncProjectionRow {
     if (!mediaTypes.has(payload.type) || !Number.isSafeInteger(payload.tmdbId) || titleKeyOf(payload) !== key) throw new Error("Invalid synced title identity");
-    const id = this.titles.get(key)?.id ?? `tmdb_${toMediaNamespace(payload.type)}_${payload.tmdbId}`;
-    const row = { id, payload: JSON.stringify({ ...payload, id }) };
+    const existing = this.titles.get(key);
+    const id = existing?.id ?? `tmdb_${toMediaNamespace(payload.type)}_${payload.tmdbId}`;
+    const title = withTitleGenres(payload, preserveExisting && existing ? prop(existing.payload, "genres") : undefined);
+    this.tombstonedTitles.delete(key);
+    const row = { id, payload: JSON.stringify({ ...title, id }) };
     this.put("media_titles", row);
     this.indexTitle(row);
     return row;

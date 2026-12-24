@@ -10,7 +10,8 @@ import {
   commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
 } from "@media-track/workflow";
-import { runSyncCycle } from "@media-track/workflow/sync";
+import { advanceHlcLocal, runSyncCycle } from "@media-track/workflow/sync";
+import { Projection, entity } from "./projection";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
 import { computeCueEditionPreferenceFingerprint, computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
@@ -79,6 +80,169 @@ async function writeWorkspace(repo: SqliteWorkflowRepository, notes: Record<stri
 function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: string) {
   return repo.setAccountSetting(accountId, `cue:ws:mem:${name}`, content);
 }
+
+describe("optional title genre projection", () => {
+  it("drops legacy names on collect and preserves local IDs against absent or invalid remote fields", async () => {
+    const { sql, repo } = sqlite();
+    seedSeason(sql, "one", "__unscoped__");
+    sql.prepare("UPDATE media_titles SET payload=?").run(JSON.stringify({ ...title, genres: ["动画"] }));
+    const projection = new Projection(accountId, await repo.readSyncProjection(accountId));
+    const logicalKey = "tv:701";
+    const current = () => projection.collect().get(entity("title", logicalKey))!;
+    expect(current().payload).not.toHaveProperty("genres");
+    const apply = (genres?: unknown) => projection.apply("title", { logicalKey, deviceId: "other", deleted: false,
+      hlc: advanceHlcLocal(null, 1, "other"), payload: { ...title, ...(genres === undefined ? {} : { genres }) } }, current());
+    apply([35, 16, 16]); apply(); apply(["动画", 16]);
+    expect(current().payload).toHaveProperty("genres", [16, 35]);
+    apply([]);
+    expect(current().payload).toHaveProperty("genres", []);
+  });
+
+  it("replicates a pure fill once and converges without another title write", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    seedSeason(a.sql, "one", "__unscoped__");
+    await cycleA(); await cycleB();
+    expect(await a.repo.compareAndSetTitleGenres({ ...title, accountId, genres: [16, 35] })).toBe(true);
+    await cycleA(); await cycleB(); await cycleA();
+    expect((await b.repo.listTrackedSeasonStates(accountId))[0]?.title.genres).toEqual([16, 35]);
+    const writes = vi.spyOn(a.repo, "commitSyncProjection");
+    await cycleA(); await cycleB(); await cycleA();
+    expect(writes.mock.calls.flatMap(([arg]) => arg.states).filter(row => row.coll === "title")).toEqual([]);
+  });
+
+  it.each(["rows", "utf8"])("defers only the optional fill near %s quota, even across an unrelated pull", async mode => {
+    const { repo, sql } = sqlite();
+    seedSeason(sql, "one", "__unscoped__");
+    const adapter = new RepositorySyncAdapter(repo, accountId, "host");
+    await adapter.loadCheckpoint();
+    const read = () => repo.getSyncStateRecord({ accountId, coll: "title", logicalKey: "tv:701" });
+    const prior = (await read())!;
+    const plain = repo.listSyncStateRecords.bind(repo);
+    // Non-projected lease records avoid fabricating a tracked catalogue or storing 56 MiB in SQLite.
+    const pad = mode === "rows" ? "" : "影".repeat(20000);
+    const envelopeJson = JSON.stringify({ ...JSON.parse(prior.envelopeJson), payload: { pad } });
+    const extra = Array.from({ length: mode === "rows" ? 45000 : 980 }, (_, i) => ({ ...prior,
+      coll: "lease", logicalKey: `pad:${i}`, projectionHash: null, envelopeJson }));
+    vi.spyOn(repo, "listSyncStateRecords").mockImplementation(async id => [...await plain(id), ...extra]);
+    expect(await repo.compareAndSetTitleGenres({ ...title, accountId, genres: [16] })).toBe(true);
+    await repo.upsertPlaybackProgress(watch);
+    const checkpoint = await adapter.loadCheckpoint();
+    expect((await adapter.listDirtyRecords()).some(r => r.coll === "progress")).toBe(true);
+    await adapter.applyRemoteBatch({ records: [], blobs: [], checkpoint, workspaceConflicts: [] });
+    expect(await read()).toEqual(prior);
+    sql.prepare("UPDATE media_titles SET payload=json_set(payload, '$.title', 'New name')").run();
+    await adapter.loadCheckpoint();
+    expect(JSON.parse((await read())!.envelopeJson).payload).toMatchObject({ genres: [16], title: "New name" });
+  });
+
+  it("pushes a quota-deferred genre fill exactly once after a self-echo without genres once quota frees up", async () => {
+    const { a, b, cycleA, cycleB } = await setupSync();
+    seedSeason(a.sql, "one", "__unscoped__");
+    // Initial push sends title without genres.
+    await cycleA();
+    await cycleB();
+    // Local genre fill occurs while near quota so loadCheckpoint skips uploading it.
+    expect(await a.repo.compareAndSetTitleGenres({ ...title, accountId, genres: [16] })).toBe(true);
+    const plain = a.repo.listSyncStateRecords.bind(a.repo);
+    const prior = (await a.repo.getSyncStateRecord({ accountId, coll: "title", logicalKey: "tv:701" }))!;
+    const extra = Array.from({ length: 45_000 }, (_, i) => ({
+      ...prior, coll: "lease", logicalKey: `pad:${i}`, projectionHash: null,
+    }));
+    const listSpy = vi.spyOn(a.repo, "listSyncStateRecords").mockImplementation(async id => [...await plain(id), ...extra]);
+
+    // Pull a self-echo of the title (still without genres) by resetting cursor on adapter.
+    const configRow = (await a.repo.getAccountSetting(accountId, configKey))!;
+    await a.repo.setAccountSetting(accountId, configKey, JSON.stringify({ ...JSON.parse(configRow), cursor: 0 }));
+    await cycleA();
+    expect((await a.repo.getSyncStateRecord({ accountId, coll: "title", logicalKey: "tv:701" }))!.localHash)
+      .toBe(prior.localHash);
+
+    // Free quota: the deferred fill must push exactly once and replicate to b.
+    listSpy.mockRestore();
+    const writes = vi.spyOn(a.repo, "commitSyncProjection");
+    await cycleA();
+    const titleUploads = writes.mock.calls.flatMap(([arg]) => arg.states).filter(row => row.coll === "title");
+    expect(titleUploads).toHaveLength(1);
+    expect(JSON.parse(titleUploads[0]!.envelopeJson).payload).toMatchObject({ genres: [16] });
+    await cycleB();
+    expect((await b.repo.listTrackedSeasonStates(accountId))[0]?.title.genres).toEqual([16]);
+
+    // Pull a's own rev-2 ack before asserting zero subsequent title writes.
+    await cycleA();
+    writes.mockClear();
+    await cycleA(); await cycleB(); await cycleA();
+    expect(writes.mock.calls.flatMap(([arg]) => arg.states).filter(row => row.coll === "title")).toEqual([]);
+  });
+
+  it("never defers explicit genre clears or edits to verified genres when near quota", async () => {
+    const { repo, sql } = sqlite();
+    seedSeason(sql, "one", "__unscoped__");
+    sql.prepare("UPDATE media_titles SET payload=json_set(payload, '$.genres', json('[16]'))").run();
+    const adapter = new RepositorySyncAdapter(repo, accountId, "host");
+    await adapter.loadCheckpoint();
+    const read = () => repo.getSyncStateRecord({ accountId, coll: "title", logicalKey: "tv:701" });
+    const prior = (await read())!;
+    const plain = repo.listSyncStateRecords.bind(repo);
+    const extra = Array.from({ length: 45_000 }, (_, i) => ({
+      ...prior, coll: "lease", logicalKey: `pad:${i}`, projectionHash: null,
+    }));
+    vi.spyOn(repo, "listSyncStateRecords").mockImplementation(async id => [...await plain(id), ...extra]);
+
+    // Explicit clear [16] -> [] must still be authored and queued dirty.
+    sql.prepare("UPDATE media_titles SET payload=json_set(payload, '$.genres', json('[]'))").run();
+    await adapter.loadCheckpoint();
+    const cleared = (await read())!;
+    expect(cleared.localHash).not.toBe(prior.localHash);
+    expect(JSON.parse(cleared.envelopeJson).payload).toMatchObject({ genres: [] });
+    expect((await adapter.listDirtyRecords()).some(r => r.coll === "title" && r.envelope.logicalKey === "tv:701")).toBe(true);
+
+    // Editing verified genres [] -> [35] must also not be deferred.
+    sql.prepare("UPDATE media_titles SET payload=json_set(payload, '$.genres', json('[35]'))").run();
+    await adapter.loadCheckpoint();
+    const edited = (await read())!;
+    expect(edited.localHash).not.toBe(cleared.localHash);
+    expect(JSON.parse(edited.envelopeJson).payload).toMatchObject({ genres: [35] });
+  });
+
+  it("does not resurrect pre-tombstone genres when a title with remaining season refs is recreated without genres", async () => {
+    const { sql, repo } = sqlite();
+    seedSeason(sql, "one", "__unscoped__");
+    sql.prepare("UPDATE media_titles SET payload=json_set(payload, '$.genres', json('[16]'))").run();
+    const logicalKey = "tv:701";
+
+    // Direct Projection sequence: season ref keeps SQL row across tombstone; rebuild omits genres.
+    const projection = new Projection(accountId, await repo.readSyncProjection(accountId));
+    const current = () => projection.collect().get(entity("title", logicalKey))!;
+    const h1 = advanceHlcLocal(null, 1, "host");
+    const h2 = advanceHlcLocal(h1, 2, "host");
+    projection.apply("title", { logicalKey, deviceId: "other", deleted: true, hlc: h1, payload: null }, current());
+    expect(projection.tables.media_titles.size).toBe(1);
+    projection.apply("title", { logicalKey, deviceId: "other", deleted: false, hlc: h2, payload: { ...title, title: "Reborn" } }, current());
+    expect(current().payload).not.toHaveProperty("genres");
+
+    // Full RepositorySyncAdapter sequence across separate pull batches (tombstone then reborn without genres).
+    const adapter = new RepositorySyncAdapter(repo, accountId, "host");
+    const cp = await adapter.loadCheckpoint();
+    const h3 = advanceHlcLocal(cp.hlc, 3, "other");
+    const h4 = advanceHlcLocal(h3, 4, "other");
+    const prior = (await repo.getSyncStateRecord({ accountId, coll: "title", logicalKey }))!;
+    const tomb = { logicalKey, deviceId: "other", deleted: true, hlc: h3, payload: null };
+    await adapter.applyRemoteBatch({
+      records: [{ coll: "title", envelope: tomb, remoteRev: 2, localHash: "1".repeat(64), pushedHash: "1".repeat(64), expectedLocalHash: prior.localHash }],
+      blobs: [], checkpoint: { ...cp, cursor: 2, hlc: h3 }, workspaceConflicts: [],
+    });
+    const afterTomb = (await repo.getSyncStateRecord({ accountId, coll: "title", logicalKey }))!;
+    expect(JSON.parse(afterTomb.envelopeJson).deleted).toBe(true);
+    const reborn = { logicalKey, deviceId: "other", deleted: false, hlc: h4, payload: { ...title, title: "Reborn 2" } };
+    await adapter.applyRemoteBatch({
+      records: [{ coll: "title", envelope: reborn, remoteRev: 3, localHash: "2".repeat(64), pushedHash: "2".repeat(64), expectedLocalHash: afterTomb.localHash }],
+      blobs: [], checkpoint: { ...cp, cursor: 3, hlc: h4 }, workspaceConflicts: [],
+    });
+    const row = (await repo.readSyncProjection(accountId)).media_titles[0]!;
+    expect(JSON.parse(String(row.payload))).not.toHaveProperty("genres");
+    expect(JSON.parse(String(row.payload))).toMatchObject({ title: "Reborn 2" });
+  });
+});
 
 describe("two SQLite replicas through the in-memory v2 mailbox", () => {
   it("keeps a PanSou login local even at a public HTTPS origin", async () => {

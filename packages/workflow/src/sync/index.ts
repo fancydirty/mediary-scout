@@ -23,6 +23,7 @@ export * from "./identity.js";
 export {
   base64UrlToBytes, bytesToBase64Url, deriveCinemaKeys, type CinemaKeys, sha256Hex,
 } from "./key.js";
+export * from "./genres.js";
 export * from "./merge.js";
 export * from "./mobile-helpers.js";
 export * from "./cue.js";

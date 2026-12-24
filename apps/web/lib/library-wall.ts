@@ -1,3 +1,4 @@
+import { TMDB_GENRES_ZH_V1 } from "@media-track/workflow/sync";
 import type { CinemaPosterEntry } from "./cinema-library";
 
 export type WallTypeFilter = "all" | "movie" | "tv" | "anime";
@@ -8,6 +9,20 @@ export interface WallFilterState {
   type: WallTypeFilter;
   state: WallStateFilter;
   sort: WallSortMode;
+  genre?: number | null;
+}
+
+export function libraryGenreOptions(entries: readonly CinemaPosterEntry[]) {
+  const labels = new Map<number, string>();
+  for (const entry of entries) {
+    const dictionary = TMDB_GENRES_ZH_V1[entry.type === "movie" ? "movie" : "tv"];
+    for (const id of entry.genreIds ?? []) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const known = dictionary[id];
+      if (known || !labels.has(id)) labels.set(id, known ?? `题材 ${id}`);
+    }
+  }
+  return [...labels].sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
 }
 
 const VALID_WALL_TYPES = new Set<WallTypeFilter>(["all", "movie", "tv", "anime"]);
@@ -38,10 +53,13 @@ export function parseWallQueryState(search: string | Record<string, string>): Wa
   const typeParam = (params.get("type") ?? "").trim() as WallTypeFilter;
   const stateParam = (params.get("state") ?? "").trim() as WallStateFilter;
   const sortParam = (params.get("sort") ?? "").trim() as WallSortMode;
+  const rawGenre = params.get("genre") ?? "";
+  const genre = /^[1-9]\d*$/.test(rawGenre) ? Number(rawGenre) : NaN;
   return {
     type: VALID_WALL_TYPES.has(typeParam) ? typeParam : "all",
     state: VALID_WALL_STATES.has(stateParam) ? stateParam : "all",
     sort: VALID_WALL_SORTS.has(sortParam) ? sortParam : "added",
+    ...(Number.isSafeInteger(genre) ? { genre } : {}),
   };
 }
 
@@ -61,6 +79,11 @@ export function buildWallQueryUrl(currentHref: string, next: WallFilterState): s
     url.searchParams.set("sort", next.sort);
   } else {
     url.searchParams.delete("sort");
+  }
+  if (typeof next.genre === "number" && Number.isSafeInteger(next.genre) && next.genre > 0) {
+    url.searchParams.set("genre", String(next.genre));
+  } else {
+    url.searchParams.delete("genre");
   }
   const qs = url.searchParams.toString();
   return `${url.pathname}${qs ? `?${qs}` : ""}${url.hash}`;
@@ -90,6 +113,7 @@ export function filterAndSortLibraryPosters(
     if (filters.type !== "all" && entry.type !== filters.type) {
       return false;
     }
+    if (typeof filters.genre === "number" && !entry.genreIds?.includes(filters.genre)) return false;
     if (filters.state === "airing" && !entry.airing) {
       return false;
     }

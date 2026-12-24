@@ -5,8 +5,8 @@ import {
   type SyncProjectionCommit, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
-  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, parseCueQuery,
+  advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
+  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
   type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type WorkspacePayload, type SeasonPayload,
@@ -18,6 +18,31 @@ import { householdKey, referencesOf, sourceWrites, withoutDriveCredentials } fro
 
 const payloadHash = (payload: unknown) => wireHash(canonicalJsonStringify(payload));
 const envelopeHash = (envelope: SyncEnvelope) => payloadHash(envelope);
+// Reserve headroom below the sync mailbox record and serialized-state quotas so
+// optional title genre backfills defer before displacing user-authored edits.
+const SYNC_QUOTA_DEFER_RECORD_COUNT = 45_000;
+const SYNC_QUOTA_DEFER_ENVELOPE_BYTES = 56 * 1024 * 1024;
+
+function withoutGenresObject(payload: unknown): Record<string, unknown> {
+  const { genres: _genres, ...rest } = objectValue(payload);
+  return rest;
+}
+const withoutGenres = (payload: unknown): string => canonicalJsonStringify(withoutGenresObject(payload));
+
+function isOptionalGenreFill(previousPayload: unknown, nextPayload: unknown): boolean {
+  return normalizeGenreIds(objectValue(previousPayload).genres) === undefined &&
+    normalizeGenreIds(objectValue(nextPayload).genres) !== undefined;
+}
+
+function nearSyncQuota(states: ReadonlyMap<string, SyncStateRow>): boolean {
+  if (states.size >= SYNC_QUOTA_DEFER_RECORD_COUNT) return true;
+  let bytes = 0;
+  for (const row of states.values()) {
+    bytes += Buffer.byteLength(row.envelopeJson, "utf8");
+    if (bytes >= SYNC_QUOTA_DEFER_ENVELOPE_BYTES) return true;
+  }
+  return false;
+}
 const decode = (row: SyncStateRow) => JSON.parse(row.envelopeJson) as SyncEnvelope;
 const updatedAt = (hlc: string) => new Date(Number(hlc.slice(0, 15))).toISOString();
 const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, season: 2, connector: 3, connector_secret: 4, setting: 6 };
@@ -131,6 +156,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const household = this.household();
     const imports = new Map(this.origins.filter(r => r.origin === "local" && personal(r.coll, r.key))
       .map(r => [r.coll + "\0" + r.key, r.sourceRevision]));
+    let nearQuota: boolean | undefined;
     for (const [id, data] of current) {
       const scoped = this.options?.managed && personal(data.coll, data.key);
       const key = scoped ? `personal:${this.deviceId}:${data.key}` : data.key;
@@ -150,6 +176,12 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         }
         continue;
       }
+      // Leave the baseline untouched so a deferred optional fill can retry after quota frees up.
+      // Explicit clears ([16] -> []) and edits to verified genres are never deferred.
+      if (data.coll === "title" && prior && prev && !prev.deleted &&
+          withoutGenres(data.payload) === withoutGenres(prev.payload) &&
+          isOptionalGenreFill(prev.payload, data.payload) &&
+          (nearQuota ??= nearSyncQuota(this.states))) continue;
       const clock = nextClock();
       let payload = data.payload;
       if (data.coll === "workspace") {
@@ -368,7 +400,21 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         const adoptGroupLogin = coll === "drive" &&
           (!previous || previous.pushedHash !== previous.localHash || previous.projectionHash === null) &&
           !this.canAuthor(coll, envelope.logicalKey);
-        this.projection.apply(coll, envelope, current.get(id), title, adoptGroupLogin);
+        let preserveTitleGenres: boolean | undefined;
+        if (coll === "title" && !envelope.deleted) {
+          const priorEnv = previous && decode(previous);
+          let newestTombstoneHlc: string | undefined;
+          for (const version of envelope.mergeState ?? []) {
+            if (version.deleted && (!newestTombstoneHlc || compareHlc(version.hlc, newestTombstoneHlc) > 0)) {
+              newestTombstoneHlc = version.hlc;
+            }
+          }
+          preserveTitleGenres = !(
+            priorEnv?.deleted ||
+            (newestTombstoneHlc !== undefined && (!priorEnv || compareHlc(priorEnv.hlc, newestTombstoneHlc) < 0))
+          );
+        }
+        this.projection.apply(coll, envelope, current.get(id), title, adoptGroupLogin, preserveTitleGenres);
       }
     }
     applyWorkspaceProjection(this.projection.settings, workspace, batch.workspaceConflicts);
@@ -400,8 +446,13 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const prior = this.states.get(id);
       // An ack/peer observation must not reset a locally computed baseline:
       // otherwise every self-echo or second Primary generates another upload.
+      // When a remote title echo omits genres while the local SQL row kept an
+      // unconfirmed optional fill, hash without those local genres so it stays
+      // pending until quota frees up.
+      const titleData = coll === "title" && !envelope.deleted && data && isOptionalGenreFill(envelope.payload, data.payload)
+        ? withoutGenresObject(data.payload) : data?.payload;
       const baseline = primaryMobileRecord(coll, envelope.logicalKey) ? (this.canAuthorMobileSettings() ? prior?.projectionHash ?? UNPROJECTED : UNPROJECTED)
-        : data ? payloadHash(data.payload) : UNPROJECTED;
+        : titleData ? payloadHash(titleData) : UNPROJECTED;
       writes.push(this.state(coll, envelope, baseline, prior, record.remoteRev, record.pushedHash));
     }
     // A parent tombstone, connector change, or the derived topic index can also
@@ -413,7 +464,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const old = current.get(visible), next = projected.get(visible);
       if (!old && !next) continue;
       const baseline = next ? payloadHash(next.payload) : UNPROJECTED;
-      if (row.projectionHash !== baseline) writes.push({ ...row, projectionHash: baseline, expectedLocalHash: row.localHash });
+      if (row.projectionHash === baseline) continue;
+      // An unrelated pull must not acknowledge a quota-deferred local title edit.
+      if (row.coll === "title" && old && payloadHash(old.payload) === baseline) continue;
+      writes.push({ ...row, projectionHash: baseline, expectedLocalHash: row.localHash });
     }
     // New conflict files have no sync_state record yet. Author them on the next
     // cycle so an identical replay will not produce duplicate copies.

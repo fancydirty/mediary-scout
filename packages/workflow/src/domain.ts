@@ -1,3 +1,4 @@
+import { normalizeGenreIds } from "./sync/genres.js";
 import type { MergedSourceHealth } from "./resource-source-health.js";
 import type { DiscoveryObservation, DiscoveryOrigin } from "./discovery-evidence.js";
 
@@ -71,6 +72,8 @@ export interface MediaTitle {
    *  subtitle floor for 国产片 (CN-origin). Set for tv/anime AND movies (movie
    *  search itself stays origin-independent); absent only for demo titles. */
   originCountries?: string[];
+  /** Portable TMDB genre IDs. Absent = unknown; [] = explicitly none. */
+  genres?: number[];
   /** TMDB release date (YYYY-MM-DD) for a movie — the air-time gate for reserve:
    *  an unreleased film (date in the future) is reserved, not acquired, until it
    *  releases. Absent/null for TV and for movies TMDB has no date for. */
@@ -737,6 +740,8 @@ export interface TmdbTitleEnrichment {
   /** Raw TMDB status (e.g. "Returning Series", "Ended", "Canceled", "Released"). */
   status?: string;
   genres: string[];
+  /** Numeric IDs from the same response, never inferred from display names. */
+  genreIds?: number[];
   studios: string[];
   people: TmdbEnrichedPerson[];
 }
@@ -785,6 +790,8 @@ export type TmdbEnrichmentRecord =
 
 /** Lightweight freshness projection for progressive background warming (avoids deserializing full payloads). */
 export interface TmdbEnrichmentMeta {
+  /** Cached title-level genre IDs, when the row was parsed from a current response. */
+  genreIds?: number[];
   broadcastChecked?: boolean;
   tmdbKind: TmdbEnrichmentKind;
   tmdbId: number;
@@ -837,6 +844,7 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
   }
   if (value["backdropPath"] != null && typeof value["backdropPath"] !== "string") return false;
   if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
+  if (value.genreIds !== undefined && !normalizeGenreIds(value.genreIds)) return false;
   if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
   if (!Array.isArray(value["people"])) return false;
   for (const p of value["people"]) {

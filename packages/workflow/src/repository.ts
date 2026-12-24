@@ -1,3 +1,4 @@
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { isSyncDriveProvider } from "./sync/drive.js";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -246,6 +247,9 @@ export function workflowRunActivitySql(sqlite: boolean): string {
     ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END, COALESCE(${field("finishedAt")}, ${field("startedAt")}) DESC, w.id
     LIMIT ${param(3)}`;
 }
+
+export type GenreIndexTarget = Pick<MediaTitle, "id" | "type" | "tmdbId">;
+export type GenreIndexFill = GenreIndexTarget & { accountId: string; genres: readonly number[] };
 
 export interface TrackedSeasonState {
   /** Resolved owning account of this tracking record. */
@@ -807,6 +811,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   listTmdbEnrichments?(
     keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
   ): Promise<TmdbEnrichmentRecord[]>;
+  /** Current-account tracked title rows with the genre field genuinely absent. */
+  listTitlesMissingGenreIndex?(accountId: string): Promise<GenreIndexTarget[]>;
+  /** CAS-only genre fill; false means the title was untracked, removed or concurrently updated. */
+  compareAndSetTitleGenres?(input: GenreIndexFill): Promise<boolean>;
   /** Lightweight freshness-only projection for the progressive background warmer (omits heavy payloads). */
   listTmdbEnrichmentMeta?(
     keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
@@ -1957,6 +1965,24 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return { ...found };
   }
 
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    const missing = new Map<string, GenreIndexTarget>();
+    for (const { title } of await this.listTrackedSeasonStates(accountId)) {
+      if (title.genres === undefined) missing.set(title.id, { id: title.id, tmdbId: title.tmdbId, type: title.type });
+    }
+    return [...missing.values()];
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    const rows = [...this.workflowRuns.values()].filter(row => isVisibleTrackedSnapshot(row) && row.title.id === input.id);
+    if (!rows.some(row => row.accountId === input.accountId && row.season.mediaTitleId === input.id) ||
+        rows.some(({ title }) => title.tmdbId !== input.tmdbId || title.type !== input.type || title.genres !== undefined)) return false;
+    for (const row of rows) row.title.genres = genres;
+    return true;
+  }
+
   async getTmdbEnrichment(input: {
     tmdbKind: TmdbEnrichmentKind;
     tmdbId: number;
@@ -1989,10 +2015,12 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const out: TmdbEnrichmentMeta[] = [];
     for (const record of this.tmdbEnrichments.values()) {
       if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        const genreIds = record.seasonNumber === 0 ? normalizeGenreIds(record.titleData?.genreIds) : undefined;
         out.push({
           tmdbKind: record.tmdbKind,
           tmdbId: record.tmdbId,
           seasonNumber: record.seasonNumber,
+          ...(genreIds ? { genreIds } : {}),
           ...(record.titleData?.lastEpisodeToAir !== undefined ? { broadcastChecked: true } : {}),
           ...(record.titleData?.status ? { status: record.titleData.status } : {}),
           fetchedAt: record.fetchedAt,
@@ -2641,6 +2669,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
+  // SQL stores a shared title independently of the per-season snapshots.
+  private preserveTitleGenres(title: MediaTitle): MediaTitle {
+    const rows = [...this.workflowRuns.values()].filter(row => row.title.id === title.id);
+    const next = withTitleGenres(title, rows[0]?.title.genres);
+    if (next.genres) for (const row of rows) row.title.genres = next.genres;
+    return next;
+  }
+
   async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
     const { keepCurrentEpisodes, requireTrackedSeason: _requireTrackedSeason, expectedRunning, ...snapshot } = input;
     validateWorkflowRunSnapshot(snapshot);
@@ -2671,11 +2707,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
     if (keepCurrentEpisodes === true) {
-      const current = this.episodesBySeason.get(bucketKey);
-      if (current) cloned.episodes = cloneWorkflowValue(current);
+      const current = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId);
+      if (current) {
+        cloned.title = cloneWorkflowValue(current.title);
+        cloned.season = cloneWorkflowValue(current.season);
+      }
+      const currentEpisodes = this.episodesBySeason.get(bucketKey);
+      if (currentEpisodes) cloned.episodes = cloneWorkflowValue(currentEpisodes);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       return;
     }
+    cloned.title = this.preserveTitleGenres(cloned.title);
     this.workflowRuns.set(cloned.workflowRun.id, cloned);
     this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
   }
@@ -2759,6 +2801,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       cloned.episodes = cloneWorkflowValue(this.episodesBySeason.get(bucketKey) ?? current.episodes);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
     } else {
+      cloned.title = this.preserveTitleGenres(cloned.title);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
     }

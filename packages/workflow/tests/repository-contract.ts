@@ -37,6 +37,76 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("CAS-fills only missing tracked genre IDs, without changing episode/copy evidence or stale-snapshot loss", async () => {
+      const repo = await fresh();
+      const accountId = "acct_default";
+      const fixture = workflowPersistenceFixture();
+      const { id, type, tmdbId } = fixture.title;
+      const target = { id, type, tmdbId };
+      const fill = { ...target, accountId, genres: [35, 16, 35] };
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(false);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId });
+      const before = await repo.listTrackedSeasonStates(accountId);
+      const copies = await repo.listEpisodeCopies!(fixture.season.id);
+      expect(await repo.listTitlesMissingGenreIndex!(accountId)).toEqual([target]);
+      expect(await repo.listTitlesMissingGenreIndex!("other")).toEqual([]);
+      for (const change of [{ accountId: "other" }, { tmdbId: 999 }, { type: "movie" as const }, { genres: [0] }]) {
+        expect(await repo.compareAndSetTitleGenres!({ ...fill, ...change })).toBe(false);
+      }
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(true);
+      expect(await repo.listTrackedSeasonStates(accountId)).toEqual(before.map(s => ({ ...s, title: { ...s.title, genres: [16, 35] } })));
+      expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual(copies);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId });
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([16, 35]);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId, title: { ...fixture.title, genres: [] } });
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(false);
+      expect(await repo.listTitlesMissingGenreIndex!(accountId)).toEqual([]);
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([]);
+      const key = { tmdbKind: "tv", tmdbId, seasonNumber: 0 } as const;
+      await repo.upsertTmdbEnrichment!({ ...key, fetchedAt: "2026-01-01T00:00:00Z",
+        titleData: { genres: ["动画"], genreIds: [35, 16, 35], people: [], studios: [] } });
+      expect(await repo.listTmdbEnrichmentMeta!([key])).toMatchObject([{ ...key, genreIds: [16, 35] }]);
+
+      // runOnly / keepCurrentEpisodes saveWorkflowRunSnapshot must not mutate stored title genres.
+      await repo.saveWorkflowRunSnapshot({
+        ...fixture,
+        accountId,
+        keepCurrentEpisodes: true,
+        title: { ...fixture.title, genres: [99] },
+      });
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([]);
+      expect((await repo.getWorkflowRunSnapshot(fixture.workflowRun.id, accountId))!.title.genres).toEqual([]);
+
+      // reserveWorkflowRun returns normalized and inherited genres matching the database row.
+      const resRepo = await fresh();
+      const resFixture = workflowPersistenceFixture();
+      const reservedNormalized = await resRepo.reserveWorkflowRun({
+        accountId,
+        title: { ...resFixture.title, genres: [35, 16, 35] },
+        season: resFixture.season,
+        workflowRun: { ...resFixture.workflowRun, id: "run_genre_norm", status: "queued" },
+        episodes: resFixture.episodes,
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+      expect(reservedNormalized.status).toBe("reserved");
+      if (reservedNormalized.status === "reserved") {
+        expect(reservedNormalized.snapshot.title.genres).toEqual([16, 35]);
+      }
+      const { genres: _omitted, ...titleWithoutGenres } = resFixture.title;
+      const reservedInherited = await resRepo.reserveWorkflowRun({
+        accountId,
+        title: titleWithoutGenres,
+        season: { ...resFixture.season, id: `${resFixture.title.id}_s2`, seasonNumber: 2 },
+        workflowRun: { ...resFixture.workflowRun, id: "run_genre_inherit", trackedSeasonId: `${resFixture.title.id}_s2`, status: "queued" },
+        episodes: [],
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+      expect(reservedInherited.status).toBe("reserved");
+      if (reservedInherited.status === "reserved") {
+        expect(reservedInherited.snapshot.title.genres).toEqual([16, 35]);
+      }
+    });
+
     if (name !== "InMemory") describe("library calibration snapshots", () => {
       const accountId = "acct_default";
       const guard = { key: "virtual_emby_backfill_status", value: "our-lease" };

@@ -36,6 +36,7 @@ export * from "./user-requests.js";
 export * from "./replace-request.js";
 export * from "./jev-client.js";
 export * from "./jev-prefilter-provider.js";
+export * from "./sync/genres.js";
 export * from "./tmdb-provider.js";
 export * from "./tmdb-enrichment.js";
 export * from "./proactive-policy.js";

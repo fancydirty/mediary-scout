@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildWallQueryUrl, filterAndSortLibraryPosters, libraryGenreOptions, parseWallQueryState } from "./library-wall";
 
 vi.mock("server-only", () => ({}));
 
@@ -103,6 +104,58 @@ describe("getCinemaLibraryData anime enrichment, Up Next promotion, 15-item caps
     mockEnrichments.length = 0;
     mockEpisodeCopies.length = 0;
     mockNotifications.length = 0;
+  });
+
+  it("filters 24 local posters by numeric genre, separately from shelf, origin and localized names", async () => {
+    const variants = [
+      ["movie", "JP", [16, 35], [18]], ["anime", "JP", [16, 10765], undefined],
+      ["anime", "CN", undefined, [16]], ["anime", "US", [16, 18], undefined],
+      ["tv", "KR", [], [16]], ["tv", "CN", undefined, undefined],
+      ["movie", "US", [999999], undefined], ["tv", "GB", ["动画"], [18]],
+    ] as const;
+    for (let i = 0; i < 24; i++) {
+      const [type, country, genres, genreIds] = variants[i % variants.length]!;
+      const tmdbId = i + 1;
+      const row = { type, tmdbId, title: `作品 ${i}`, year: 2000 + i, state: "complete", obtainedEpisodes: 1 };
+      mockWall.push(row);
+      mockStates.push({ title: { ...row, originCountries: [country], genres } });
+      mockEnrichments.push({ tmdbKind: type === "movie" ? "movie" : "tv", tmdbId, seasonNumber: 0,
+        titleData: { genres: ["动画"], genreIds } });
+    }
+    const fetch = vi.spyOn(globalThis, "fetch");
+    try {
+      const { posterEntries: posters } = await getCinemaLibraryData();
+      expect(posters).toHaveLength(24);
+      const selected = parseWallQueryState("?genre=16&sort=year&state=complete");
+      const animated = filterAndSortLibraryPosters(posters, selected);
+      expect(animated).toHaveLength(12);
+      expect(animated[0]?.year).toBe(2019);
+      expect(filterAndSortLibraryPosters(posters, { ...selected, type: "movie" })).toHaveLength(3);
+      const series = filterAndSortLibraryPosters(posters, { ...selected, type: "anime" });
+      expect(series).toHaveLength(9);
+      expect(series.filter(s => s.originCountries?.includes("JP"))).toHaveLength(3);
+      expect(filterAndSortLibraryPosters(posters, { ...selected, state: "recent" }, posters.slice(0, 8))).toHaveLength(4);
+      expect(posters.find(e => e.tmdbId === 5)?.genreIds).toEqual([]);
+      expect(posters.find(e => e.tmdbId === 6)?.genreIds).toBeUndefined();
+      expect(filterAndSortLibraryPosters(posters, { ...selected, genre: 999999 })).toHaveLength(3);
+      expect(Object.fromEntries(libraryGenreOptions(posters))).toEqual({
+        16: "动画", 18: "剧情", 35: "喜剧", 10765: "科幻奇幻", 999999: "题材 999999",
+      });
+      expect(Object.fromEntries(libraryGenreOptions([
+        { ...posters[0]!, type: "movie", genreIds: [0, -1, 16, 888888] },
+        { ...posters[1]!, type: "tv", genreIds: [16, 888888] },
+      ]))).toEqual({ 16: "动画", 888888: "题材 888888" });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
+  it("round trips genre links without changing playback, workspace, or fragments", () => {
+    const url = buildWallQueryUrl("/?open=10&t=movie&w=local#x", parseWallQueryState("?genre=16"));
+    expect(url).toBe("/?open=10&t=movie&w=local&genre=16#x");
+    expect(buildWallQueryUrl(url, { ...parseWallQueryState(""), genre: null })).toBe("/?open=10&t=movie&w=local#x");
+    for (const bad of ["0", "1.5", "-2", "16,35", "动画", "1e2", "9007199254740992"]) {
+      expect(parseWallQueryState({ genre: bad }).genre).toBeUndefined();
+    }
   });
 
   it("enriches anime via tv:<tmdbId> key and preserves playable in-progress series across the poster wall and Continue Watching while hiding unplayable brand-new in-progress titles from Poster Wall", async () => {

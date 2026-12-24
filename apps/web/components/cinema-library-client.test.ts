@@ -357,6 +357,20 @@ describe("CinemaLibraryClient streaming rails, wall filters, and URL helpers", (
     expect(emptyFilterHtml).toContain("重置筛选");
   });
 
+  it("renders the selected local genre on the initial wall without changing the movie shelf", () => {
+    const html = renderToStaticMarkup(createElement(CinemaLibraryClient, {
+      data: { posterEntries: [
+        { ...makePoster({ tmdbId: 1, title: "千与千寻" }), genreIds: [16] },
+        { ...makePoster({ tmdbId: 2, title: "其他电影" }), genreIds: [35, 999999] },
+      ], continueWatching: [], recentlyAdded: [], inProgress: [] },
+      initialWallFilters: parseWallQueryState("?type=movie&genre=16"),
+    }));
+    expect(html).toContain("筛选和排序，动画");
+    expect(html).toContain("清除题材");
+    expect(html).toContain("千与千寻");
+    expect(html).not.toContain("其他电影");
+  });
+
   it("parses and builds ?open=&t= and wall query params cleanly while preserving sibling params", () => {
     expect(parseOpenMediaFromSearch("?open=335790&t=tv")).toEqual({ tmdbId: 335790, mediaType: "tv" });
     expect(parseOpenMediaFromSearch("?open=693134")).toEqual({ tmdbId: 693134 });

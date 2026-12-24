@@ -11,13 +11,14 @@ import {
 } from "./domain.js";
 import type { MetadataProvider } from "./ports.js";
 import { classifyMediaType } from "./media-classification.js";
+import { MAX_TITLE_GENRES, normalizeGenreIds } from "./sync/genres.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
 
 /** Refine a TV details record into tv/anime by genre + origin. */
 function tvMediaType(details: TmdbTvDetails): MediaType {
   return classifyMediaType({
     baseType: "tv",
-    genreIds: details.genres,
+    genreIds: details.genres ?? [],
     originCountries: details.origin_country,
   });
 }
@@ -28,6 +29,7 @@ export interface TmdbFetchInit {
   /** Per-hop timeout the access chain picked for this access (direct = fail-fast,
    *  proxy = patient). defaultFetchJson honors it; injected fetchJson may ignore. */
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export type TmdbFetchJson = (url: string, init: TmdbFetchInit) => Promise<unknown>;
@@ -35,7 +37,7 @@ export type TmdbFetchJson = (url: string, init: TmdbFetchInit) => Promise<unknow
 export class TmdbHttpError extends Error {
   readonly status: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly retryAfter: string | null = null) {
     super(message);
     this.name = "TmdbHttpError";
     this.status = status;
@@ -76,13 +78,22 @@ function normalizeAccess(access: TmdbAccess): TmdbAccess {
  *  — a failing user key must not skip a still-working env-token access. When every
  *  access is already marked dead the set is left untouched and all are retried
  *  (the prior failures may have been transient) rather than throwing blind. */
+export interface TmdbEnrichmentRequestOptions {
+  signal?: AbortSignal;
+  /** Stop immediately on the first HTTP 429 so background maintenance preserves Retry-After. */
+  stopOnRateLimit?: boolean;
+}
+
 async function fetchViaAccessChain(
   accesses: TmdbAccess[],
   path: string,
   query: Record<string, string>,
   fetchJson: TmdbFetchJson,
   deadAccesses?: Set<string>,
+  options?: TmdbEnrichmentRequestOptions,
 ): Promise<unknown> {
+  const signal = options?.signal;
+  const stopOnRateLimit = options?.stopOnRateLimit === true;
   let lastError: unknown = new Error("no TMDB access configured");
   let sawTimeout = false;
   let allErrorsWereNotFound = accesses.length > 0;
@@ -94,6 +105,7 @@ async function fetchViaAccessChain(
     (error instanceof Error && error.name === "TimeoutError") || /timeout/i.test(String(error));
   const tryOnce = async (list: TmdbAccess[]): Promise<{ ok: true; value: unknown } | { ok: false }> => {
     for (const access of list) {
+      signal?.throwIfAborted();
       const url = `${access.baseURL}/${path}?${new URLSearchParams(query).toString()}`;
       const headers: Record<string, string> = { "Content-Type": "application/json;charset=utf-8" };
       if (access.readToken !== undefined) {
@@ -109,13 +121,16 @@ async function fetchViaAccessChain(
         ? TMDB_DIRECT_TIMEOUT_MS
         : TMDB_PROXY_TIMEOUT_MS;
       try {
-        const value = await fetchJson(url, { method: "GET", headers, timeoutMs });
+        const value = await fetchJson(url, { method: "GET", headers, timeoutMs, ...(signal ? { signal } : {}) });
         // Self-heal: a hop that answers is not dead — clear any stale mark so
         // later calls go straight through instead of relying on the all-dead
         // retry fallback.
         deadAccesses?.delete(accessKey(access));
         return { ok: true, value };
       } catch (error) {
+        signal?.throwIfAborted();
+        // Background maintenance must respect rate limits even on a multi-hop chain.
+        if (stopOnRateLimit && error instanceof TmdbHttpError && error.status === 429) throw error;
         lastError = error;
         const notFound = error instanceof TmdbHttpError && error.status === 404;
         if (!notFound) {
@@ -151,6 +166,7 @@ async function fetchViaAccessChain(
   if (allErrorsWereNotFound) {
     throw new TmdbNotFoundError(`All ${candidates.length} TMDB access(es) returned HTTP 404`);
   }
+  if (lastError instanceof TmdbHttpError && lastError.status === 429) throw lastError;
   throw new Error(`All ${candidates.length} TMDB access(es) failed: ${String(lastError)}`);
 }
 
@@ -216,7 +232,7 @@ interface TmdbTvDetails {
     season_number?: number;
     episode_count?: number;
   }>;
-  genres: number[];
+  genres: number[] | undefined;
   origin_country: string[];
 }
 
@@ -262,7 +278,7 @@ interface TmdbMovieDetails {
   overview: string;
   poster_path: string | null;
   backdrop_path: string | null;
-  genres: number[];
+  genres: number[] | undefined;
   origin_country: string[];
 }
 
@@ -335,31 +351,39 @@ export class TmdbMetadataProvider implements MetadataProvider {
     return { imdbId: typeof imdbId === "string" && /^tt[0-9]{7,12}$/.test(imdbId) ? imdbId : null };
   }
 
-  async getMovieEnrichment(tmdbId: number): Promise<TmdbTitleEnrichment> {
+  async getMovieEnrichment(tmdbId: number, options?: TmdbEnrichmentRequestOptions): Promise<TmdbTitleEnrichment> {
     const raw = await this.get(`movie/${tmdbId}`, {
       language: this.language,
       append_to_response: "credits",
-    });
-    return parseTitleEnrichment(raw, "movie");
+    }, options);
+    return parseTitleEnrichment(raw, "movie", tmdbId);
   }
 
-  async getTvEnrichment(tmdbId: number): Promise<TmdbTitleEnrichment> {
+  async getTvEnrichment(tmdbId: number, options?: TmdbEnrichmentRequestOptions): Promise<TmdbTitleEnrichment> {
     const raw = await this.get(`tv/${tmdbId}`, {
       language: this.language,
       append_to_response: "credits",
-    });
-    return parseTitleEnrichment(raw, "tv");
+    }, options);
+    return parseTitleEnrichment(raw, "tv", tmdbId);
   }
 
-  async getTvSeasonEnrichment(tmdbId: number, seasonNumber: number): Promise<TmdbSeasonEnrichment> {
+  async getTvSeasonEnrichment(
+    tmdbId: number,
+    seasonNumber: number,
+    options?: TmdbEnrichmentRequestOptions,
+  ): Promise<TmdbSeasonEnrichment> {
     const raw = await this.get(`tv/${tmdbId}/season/${seasonNumber}`, {
       language: this.language,
-    });
+    }, options);
     return parseSeasonEnrichment(raw, seasonNumber);
   }
 
-  private async get(path: string, query: Record<string, string>): Promise<unknown> {
-    return fetchViaAccessChain(this.accesses, path, query, this.fetchJson, this.deadAccesses);
+  private async get(
+    path: string,
+    query: Record<string, string>,
+    options?: TmdbEnrichmentRequestOptions,
+  ): Promise<unknown> {
+    return fetchViaAccessChain(this.accesses, path, query, this.fetchJson, this.deadAccesses, options);
   }
 }
 
@@ -511,6 +535,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
 
   return {
     title: {
+      ...(details.genres ? { genres: details.genres } : {}),
       id: titleId,
       tmdbId: details.id,
       type: tvMediaType(details),
@@ -656,9 +681,10 @@ export async function prepareMovieTarget(input: {
       tmdbId: details.id,
       type: classifyMediaType({
         baseType: "movie",
-        genreIds: details.genres,
+        genreIds: details.genres ?? [],
         originCountries: details.origin_country,
       }),
+      ...(details.genres ? { genres: details.genres } : {}),
       // Carried so the movie agent can skip the 中文 subtitle floor for 国产片
       // (CN-origin = natively Chinese-spoken; details.origin_country is mapped from
       // the movie's production_countries). Search itself stays origin-independent.
@@ -735,6 +761,7 @@ export async function prepareSeriesTarget(input: {
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
+      ...(details.genres ? { genres: details.genres } : {}),
     },
     seasons,
     // Quality preference NEVER enters the keyword (search-methodology law): it
@@ -758,15 +785,21 @@ const TMDB_DIRECT_TIMEOUT_MS = 4500;
 const TMDB_PROXY_TIMEOUT_MS = 12000;
 
 async function defaultFetchJson(url: string, init: TmdbFetchInit): Promise<unknown> {
+  const deadline = AbortSignal.timeout(init.timeoutMs ?? TMDB_DIRECT_TIMEOUT_MS);
   const response = await fetch(url, {
     method: init.method,
     headers: init.headers,
-    signal: AbortSignal.timeout(init.timeoutMs ?? TMDB_DIRECT_TIMEOUT_MS),
+    signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
   });
   if (!response.ok) {
-    throw new TmdbHttpError(`TMDB request failed with HTTP ${response.status}`, response.status);
+    throw new TmdbHttpError(`TMDB request failed with HTTP ${response.status}`, response.status, response.headers.get("Retry-After"));
   }
   return response.json();
+}
+
+function parseGenreIds(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_TITLE_GENRES) return undefined;
+  return normalizeGenreIds(value.map(genre => isRecord(genre) ? genre.id : undefined));
 }
 
 function parseTvDetails(value: unknown): TmdbTvDetails {
@@ -788,12 +821,7 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     seasons: Array.isArray(value["seasons"])
       ? value["seasons"].filter(isRecord).map(optionalSeasonSummary)
       : [],
-    genres: Array.isArray(value["genres"])
-      ? value["genres"]
-          .filter(isRecord)
-          .map((genre) => optionalNumberValue(genre["id"]))
-          .filter((id): id is number => id !== undefined)
-      : [],
+    genres: parseGenreIds(value["genres"]),
     origin_country: Array.isArray(value["origin_country"])
       ? value["origin_country"].filter((country): country is string => typeof country === "string")
       : [],
@@ -812,12 +840,7 @@ function parseMovieDetails(value: unknown): TmdbMovieDetails {
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
     backdrop_path: optionalStringOrNull(value["backdrop_path"]),
-    genres: Array.isArray(value["genres"])
-      ? value["genres"]
-          .filter(isRecord)
-          .map((genre) => optionalNumberValue(genre["id"]))
-          .filter((id): id is number => id !== undefined)
-      : [],
+    genres: parseGenreIds(value["genres"]),
     // Movies expose production_countries rather than origin_country.
     origin_country: Array.isArray(value["production_countries"])
       ? value["production_countries"]
@@ -1274,8 +1297,8 @@ function parseEnrichedPeople(raw: Record<string, unknown>, kind: "movie" | "tv")
   return people;
 }
 
-function parseTitleEnrichment(value: unknown, kind: "movie" | "tv"): TmdbTitleEnrichment {
-  if (!isRecord(value)) {
+function parseTitleEnrichment(value: unknown, kind: "movie" | "tv", tmdbId: number): TmdbTitleEnrichment {
+  if (!isRecord(value) || (value.id !== undefined && value.id !== tmdbId)) {
     throw new Error(`Invalid TMDB ${kind} enrichment response`);
   }
   const overview = stringValue(value["overview"]).trim() || undefined;
@@ -1305,6 +1328,7 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv"): TmdbTitleEn
   }
 
   const genres = uniqueNonEmptyNames(value["genres"], 8);
+  const genreIds = parseGenreIds(value["genres"]);
   const networks = kind === "tv" ? uniqueNonEmptyNames(value["networks"], 5) : [];
   const studios =
     networks.length > 0 ? networks : uniqueNonEmptyNames(value["production_companies"], 5);
@@ -1332,6 +1356,7 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv"): TmdbTitleEn
     ...(releaseDate !== undefined ? { releaseDate } : {}),
     ...(status !== undefined ? { status } : {}),
     genres,
+    ...(genreIds ? { genreIds } : {}),
     studios,
     people,
   };

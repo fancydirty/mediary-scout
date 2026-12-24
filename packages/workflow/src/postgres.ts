@@ -1,4 +1,5 @@
 import pg from "pg";
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -69,6 +70,7 @@ import {
   reservationRequiresTrackedSeason,
   titleBlockFilter,
   type MuseMessageSearchHit,
+  type GenreIndexFill, type GenreIndexTarget,
   type PersistedWorkflowRunSnapshot,
   type PersistWorkflowRunSnapshotInput,
   type QueuedRunDriveFilter,
@@ -2514,6 +2516,30 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
   }
 
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<GenreIndexTarget>(`
+      SELECT t.id, t.payload->>'type' AS type, t.payload->'tmdbId' AS "tmdbId" FROM media_titles t
+      WHERE NOT (t.payload ? 'genres') AND t.id IN (
+        SELECT media_title_id FROM tracked_seasons WHERE account_id = $1 AND id NOT LIKE 'staging-janitor%'
+      ) ORDER BY t.id`, [accountId]);
+    return result.rows;
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    await this.ensureSchema();
+    const result = await this.pool.query(`
+      UPDATE media_titles t SET payload = jsonb_set(t.payload, '{genres}', $5::jsonb)
+      WHERE t.id = $1 AND t.payload->>'type' = $2 AND t.payload->'tmdbId' = $3::jsonb
+        AND NOT (t.payload ? 'genres') AND EXISTS (
+          SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = t.id AND s.account_id = $4
+            AND s.id NOT LIKE 'staging-janitor%'
+        )`, [input.id, input.type, json(input.tmdbId), input.accountId, json(genres)]);
+    return result.rowCount === 1;
+  }
+
   async getTmdbEnrichment(input: {
     tmdbKind: TmdbEnrichmentKind;
     tmdbId: number;
@@ -2577,9 +2603,10 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       season_number: number | string;
       status: string | null;
       broadcast_checked: boolean;
+      genre_ids: unknown;
       fetched_at: string;
     }>(
-      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, payload ? 'lastEpisodeToAir' AS broadcast_checked, fetched_at ` +
+      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, payload ? 'lastEpisodeToAir' AS broadcast_checked, payload->'genreIds' AS genre_ids, fetched_at ` +
         `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
         `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array' AND (payload->'status' IS NULL OR jsonb_typeof(payload->'status') = 'string')) ` +
         `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND jsonb_typeof(payload->'seasonNumber') = 'number' AND payload->'seasonNumber' = to_jsonb(season_number))` +
@@ -2592,7 +2619,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       const tmdbId = Number(row.tmdb_id);
       const seasonNumber = Number(row.season_number);
       if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+      const genreIds = seasonNumber === 0 && normalizeGenreIds(row.genre_ids);
       out.push({
+        ...(genreIds ? { genreIds } : {}),
         tmdbKind: row.tmdb_kind,
         tmdbId,
         seasonNumber,
@@ -3652,7 +3681,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       snapshot.connectedStorageId ?? existing.rows[0]?.connected_storage_id ?? UNSCOPED_STORAGE;
     const writeSeasonState = options.runOnly !== true;
     if (writeSeasonState) {
-      await this.upsert(client, "media_titles", "(id, payload)", [snapshot.title.id, json(snapshot.title)], "$1, $2::jsonb");
+      const titleResult = await client.query<{ payload: MediaTitle }>(`INSERT INTO media_titles (id, payload) VALUES ($1, $2::jsonb)
+        ON CONFLICT (id) DO UPDATE SET payload = CASE
+          WHEN NOT (excluded.payload ? 'genres') AND jsonb_typeof(media_titles.payload->'genres') = 'array'
+          THEN jsonb_set(excluded.payload, '{genres}', media_titles.payload->'genres') ELSE excluded.payload END
+        RETURNING payload`,
+      [snapshot.title.id, json(withTitleGenres(snapshot.title))]);
+      if (titleResult.rows[0]?.payload) {
+        snapshot.title = titleResult.rows[0].payload;
+      }
       await this.upsertTrackedSeason(client, snapshot.season, accountId, connectedStorageId);
     }
     await this.upsertWorkflowRun(client, snapshot.workflowRun, accountId, connectedStorageId);
@@ -3726,19 +3763,6 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       "INSERT INTO workflow_runs (id, tracked_season_id, account_id, connected_storage_id, payload) VALUES ($1, $2, $3, $4, $5::jsonb) " +
         "ON CONFLICT (id) DO UPDATE SET tracked_season_id = EXCLUDED.tracked_season_id, payload = EXCLUDED.payload",
       [workflowRun.id, workflowRun.trackedSeasonId, accountId, connectedStorageId, json(workflowRun)],
-    );
-  }
-
-  private async upsert(
-    client: PoolClient,
-    table: string,
-    columns: string,
-    params: unknown[],
-    placeholders: string,
-  ): Promise<void> {
-    await client.query(
-      `INSERT INTO ${table} ${columns} VALUES (${placeholders}) ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
-      params,
     );
   }
 

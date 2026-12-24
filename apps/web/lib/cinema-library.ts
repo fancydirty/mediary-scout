@@ -1,4 +1,5 @@
 import {
+  normalizeGenreIds,
   type EpisodeCopy,
   type PlaybackProgress,
   type TmdbEnrichmentKind,
@@ -36,6 +37,7 @@ export interface CinemaPosterEntry extends LibraryWallEntry {
   backdropPath: string | null;
   overview: string;
   genres?: string[] | undefined;
+  genreIds?: number[];
   runtimeMinutes?: number | null | undefined;
   originCountries?: string[] | undefined;
   addedAt?: string | null | undefined;
@@ -172,6 +174,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       backdropPath: string | null;
       overview: string;
       genres: string[];
+      genreIds: number[] | undefined;
       runtimeMinutes: number | null;
       originCountries: string[];
     }
@@ -211,12 +214,13 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
 
     if (!titleMetaByKey.has(key)) {
       const extTitle = state.title as typeof state.title & {
-        genres?: unknown;
         runtime?: unknown;
         runtimeMinutes?: unknown;
       };
-      const directGenres = Array.isArray(extTitle.genres)
-        ? extTitle.genres.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+      // Legacy display names remain useful for Spaces, but are never numeric filter evidence.
+      const legacyGenres: unknown = extTitle.genres;
+      const directGenres = Array.isArray(legacyGenres)
+        ? legacyGenres.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
         : [];
       const rawRuntime =
         typeof extTitle.runtimeMinutes === "number"
@@ -233,6 +237,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
         backdropPath: state.title.backdropPath ?? null,
         overview: state.title.overview ?? "",
         genres: directGenres,
+        genreIds: normalizeGenreIds(state.title.genres),
         runtimeMinutes,
         originCountries,
       });
@@ -252,7 +257,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   ]);
 
   const rawWall = await getLibraryWall(storageId, { states, copies: episodeCopies });
-  const enrichmentByKey = new Map<string, { genres: string[]; runtimeMinutes: number | null }>();
+  const enrichmentByKey = new Map<string, { genres: string[]; genreIds: number[] | undefined; runtimeMinutes: number | null }>();
   for (const rec of enrichmentRecords) {
     if (rec.seasonNumber !== 0 || !rec.titleData) continue;
     const key = `${rec.tmdbKind}:${rec.tmdbId}`;
@@ -265,7 +270,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       rec.titleData.runtimeMinutes > 0
         ? Math.round(rec.titleData.runtimeMinutes)
         : null;
-    enrichmentByKey.set(key, { genres, runtimeMinutes });
+    enrichmentByKey.set(key, { genres, genreIds: normalizeGenreIds(rec.titleData.genreIds), runtimeMinutes });
   }
 
   // Trigger a polite non-blocking TMDB metadata warm for uncached library titles (genres &
@@ -371,6 +376,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     const meta = titleMetaByKey.get(key);
     const enrichmentKey = `${entry.type === "movie" ? "movie" : "tv"}:${entry.tmdbId}`;
     const enriched = enrichmentByKey.get(enrichmentKey);
+    const genreIds = meta?.genreIds ?? enriched?.genreIds;
     const mergedGenres = Array.from(
       new Set([
         ...(enriched?.genres ?? []),
@@ -385,6 +391,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
       backdropPath: meta?.backdropPath ?? null,
       overview: meta?.overview ?? "",
       genres: mergedGenres,
+      ...(genreIds ? { genreIds } : {}),
       runtimeMinutes,
       originCountries: meta?.originCountries ?? [],
       addedAt: addedAtByKey.get(key) ?? null,

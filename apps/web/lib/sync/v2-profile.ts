@@ -22,7 +22,7 @@ const partitionSetting = (key: string) => settings.has(key) || key === "virtual_
   ["sync:", "discovery:", "cue:ws:", "subtitle", "muse:tool_call:", "library:", "playback:"].some(p => key.startsWith(p));
 const writes = new Set<keyof WorkflowRepository>([
   "reserveWorkflowRun", "claimNextQueuedWorkflowRun", "requeueRunningWorkflowRuns", "retryFailedWorkflowRun",
-  "untrackTitle", "upsertIndexedEpisodeCopies", "insertEpisodeCopiesIfAbsent",
+  "untrackTitle", "upsertIndexedEpisodeCopies", "insertEpisodeCopiesIfAbsent", "compareAndSetTitleGenres",
 ]);
 
 /** Authentication, installation settings and raw chats never migrate with

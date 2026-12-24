@@ -30,6 +30,8 @@ import {
   resolveLocalImageCacheMaxBytes,
   resolveLocalImageCacheRootDir,
   warmLibraryTmdbEnrichment,
+  backfillTrackedTitleGenres,
+  DEFAULT_WARM_PASS_BUDGET_MS,
   type TmdbAccess,
   type TmdbEnrichmentTarget,
   type ConnectedStorage,
@@ -3043,6 +3045,24 @@ const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progres
 const TMDB_WARM_BATCH_SIZE = 6;
 let nextTmdbWarmAtMs = 0;
 let tmdbWarmInFlight = false;
+let genreAccountCursor = 0;
+const genreBacklogAccounts = new Set<string>();
+
+/** One account per turn, even on a multi-account NAS. Never write to a mounted viewer or restore replica. */
+export async function warmHostGenreIndex(repository: WorkflowRepository, accountId: string, budgetMs: number) {
+  if (isDemoMode() || budgetMs <= 0 || isUpdateHoldActive(Date.now()) ||
+      !await canManageCinema(accountId, repository)) return;
+  const managed = managedFor(repository);
+  if (managed?.attached && (!managed.activeDirectory || !await managed.maySchedule())) return;
+  return backfillTrackedTitleGenres({
+    repository, accountId, coordinator: tmdbEnrichmentCoordinator, budgetMs,
+    ...(managed ? { signal: managed.signal } : {}),
+    getProvider: async () => {
+      const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId, repository));
+      return accesses.length ? createTmdbMetadataProvider(accesses) : null;
+    },
+  });
+}
 
 /** Lazily warm TMDB cinema metadata (ratings, genres, cast, studios, runtimes, season posters,
  *  episode titles/overviews/stills) for a small set of focused Virtual Emby targets within a
@@ -3086,7 +3106,20 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
         return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
       },
     });
-    if (res.hasMore) {
+    const accounts = [...new Set([DEFAULT_ACCOUNT_ID, ...(await repository.listAccounts()).map(a => a.id)])];
+    const accountSet = new Set(accounts);
+    for (const id of genreBacklogAccounts) {
+      if (!accountSet.has(id)) genreBacklogAccounts.delete(id);
+    }
+    const accountId = accounts[genreAccountCursor++ % accounts.length]!;
+    const remainingBudgetMs = DEFAULT_WARM_PASS_BUDGET_MS - (Date.now() - nowMs);
+    const genres = await warmHostGenreIndex(repository, accountId, remainingBudgetMs);
+    if (genres?.hasMore) {
+      genreBacklogAccounts.add(accountId);
+    } else if (remainingBudgetMs > 0 && !isUpdateHoldActive(Date.now())) {
+      genreBacklogAccounts.delete(accountId);
+    }
+    if (res.hasMore || genreBacklogAccounts.size > 0) {
       // Unattempted eligible backlog remains — schedule next polite batch in 2 minutes.
       nextTmdbWarmAtMs = Date.now() + TMDB_WARM_BACKFILL_INTERVAL_MS;
     }

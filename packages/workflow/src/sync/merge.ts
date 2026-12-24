@@ -1,4 +1,5 @@
 import { assertDeviceNotTombstoned, canonicalJsonStringify, type SyncEnvelope, type SyncVersion } from "./codec.js";
+import { withTitleGenres } from "./genres.js";
 import type { DrivePayload } from "./drive.js";
 export { sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "./drive.js";
 import { compareHlc, deviceShortId, isJoinedSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
@@ -9,6 +10,7 @@ export interface TitlePayload {
   poster?: string | null;
   posterPath?: string | null;
   aliases?: readonly string[];
+  genres?: number[];
   [field: string]: unknown;
 }
 export interface SeasonPayload {
@@ -140,8 +142,11 @@ function titleTextFields(history: readonly Live<TitlePayload>[]): Set<string> {
 }
 function mergeTitle(history: readonly Live<TitlePayload>[]): TitlePayload {
   const latest = history[0]!.payload;
+  // Like a register, not a set: the newest verified array (even []) replaces the entire list.
+  const genres = history.find(v => v.payload.genres !== undefined)?.payload.genres;
   return {
     ...addPreferredStrings(latest, history, titleTextFields(history)),
+    ...(genres ? { genres } : {}),
     ...(history.some(v => v.payload.aliases !== undefined) ? { aliases: union(history.map(v => v.payload.aliases ?? [])) } : {}),
   };
 }
@@ -322,7 +327,8 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
   switch (coll) {
     case "title": {
       const left = a as TitlePayload, right = b as TitlePayload;
-      return stringsCover(left, right, Object.keys(right)) && coversSorted(left.aliases, right.aliases);
+      return (right.genres === undefined || left.genres !== undefined) &&
+        stringsCover(left, right, Object.keys(right)) && coversSorted(left.aliases, right.aliases);
     }
     case "season": {
       const left = a as SeasonPayload, right = b as SeasonPayload;
@@ -378,6 +384,25 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
   }
 }
 
+export type NormalizedTitlePayload<T> = T extends object ? Omit<T, "genres"> & { genres?: number[] } : T;
+
+// Normalize the witnesses as well as the head so bad old fields cannot survive compaction
+// (including the single-winner and exactly-tied paths) or be treated as preferred strings.
+export function normalizeTitleEnvelope<T>(envelope: SyncEnvelope<T>): SyncEnvelope<NormalizedTitlePayload<T>> {
+  const clean = (v: SyncVersion<T>): SyncVersion<NormalizedTitlePayload<T>> => {
+    if (!v.payload || typeof v.payload !== "object" || !("genres" in v.payload)) {
+      return v as SyncVersion<NormalizedTitlePayload<T>>;
+    }
+    return { ...v, payload: withTitleGenres(v.payload) as NormalizedTitlePayload<T> };
+  };
+  const head = clean(envelope);
+  return {
+    ...head,
+    logicalKey: envelope.logicalKey,
+    ...(envelope.mergeState ? { mergeState: envelope.mergeState.map(clean) } : {}),
+  };
+}
+
 export function mergeSyncEnvelope<C extends SyncCollection>(coll: C, a: SyncEnvelope<SyncPayloads[C]>, b: SyncEnvelope<SyncPayloads[C]>): SyncEnvelope<SyncPayloads[C]> {
   if (coll === "device") {
     assertDeviceNotTombstoned(a);
@@ -385,7 +410,11 @@ export function mergeSyncEnvelope<C extends SyncCollection>(coll: C, a: SyncEnve
   }
   if (a.logicalKey !== b.logicalKey) throw new TypeError("Cannot merge different sync entities");
   if (!isJoinedSyncCollection(coll)) return totalOrder(a, b) >= 0 ? a : b;
-  if (canonicalJsonStringify(a) === canonicalJsonStringify(b)) return a;
+  if (coll === "title") {
+    a = normalizeTitleEnvelope(a) as SyncEnvelope<SyncPayloads[C]>;
+    b = normalizeTitleEnvelope(b) as SyncEnvelope<SyncPayloads[C]>;
+  }
+  if (canonicalJsonStringify(a) === canonicalJsonStringify(b) && !(coll === "title" && a.mergeState)) return a;
 
   const values = [...(a.mergeState ?? [snapshot(a)]), ...(b.mergeState ?? [snapshot(b)])];
   const distinct = new Map(values.map(value => [canonicalJsonStringify(value), value]));
