@@ -1,4 +1,5 @@
 import { withRequestTimeout } from "../fetch-with-timeout.js";
+import { frameSubtitleUpload, SUBTITLE_INBOX_MAX } from "./subtitle.js";
 import { readResponseBytes } from "../web-response.js";
 import { MAX_GROUP_DEVICES, type SyncCollection } from "./identity.js";
 import type { Surface } from "./access.js";
@@ -84,6 +85,10 @@ export interface CinemaDataClient {
   getBlob(id: string): Promise<Uint8Array>;
   putBlob(id: string, bytes: Uint8Array): Promise<{ ok: true; sizeBytes: number; serverTime: number }>;
   deleteBlob(id: string): Promise<{ ok: true; deleted: boolean; serverTime: number }>;
+}
+export interface CinemaSubtitleInbox {
+  putSubtitleUpload(id: string, record: SyncBatchWrite, ciphertext: Uint8Array): Promise<SyncSingleWriteResult>;
+  takeSubtitleUpload(id: string): Promise<Uint8Array>;
 }
 type Action = {
   token?: string; identity?: CinemaIdentity; body?: unknown; binary?: Uint8Array; cas?: boolean;
@@ -190,7 +195,8 @@ export class MediarySyncV2Client {
 
   protected async send<T>(method: string, path: string, headers: Headers, body: RequestInit["body"] = null, cas = false): Promise<T> {
     await this.#installation.verify();
-    const blob = path.startsWith("/v2/blobs/");
+    const inbox = path.startsWith("/v2/subtitle-inbox/");
+    const blob = inbox || path.startsWith("/v2/blobs/");
     const transport = this.#opts.transport ?? ((target, request) => fetch(target, request));
     const cancelUnread = (response: Response) => {
       const stream = response.body;
@@ -226,7 +232,7 @@ export class MediarySyncV2Client {
           throw new SyncHttpError(response.status, response.headers.get("Retry-After"), code ?? null);
         }
         if (response.status === 204) return undefined as T;
-        if (blob && method === "GET") return await readResponseBytes(response, MAX_ENCRYPTED_BLOB_BYTES, { signal }) as T;
+        if (blob && method === "GET") return await readResponseBytes(response, inbox ? SUBTITLE_INBOX_MAX : MAX_ENCRYPTED_BLOB_BYTES, { signal }) as T;
         // The pull cap covers ciphertext. Allow framing and metadata for 500 rows.
         let max = 300 * 1024;
         if (path.startsWith("/v2/changes?")) max = MAX_READ_PAGE_BYTES + 1024 * 1024;
@@ -459,7 +465,7 @@ export class MediarySyncV2Client {
       "slot" in who ? { identity: who } : { token: controlToken(who) });
   }
 
-  data(grant: DeviceGrant): CinemaDataClient {
+  data(grant: DeviceGrant): CinemaDataClient & CinemaSubtitleInbox {
     const auth = { identity: grant, token: grant.deviceSessionToken };
     let next: { challenge: string; cursor: number; requestedAt: number } | undefined;
     const blob = (id: string) => "blobs/" + opaque(id);
@@ -497,6 +503,9 @@ export class MediarySyncV2Client {
       deleteRecord: (coll, ek, { expectedRev, hlc, device, ct }, expectedIncarnation) => this.call<SyncSingleWriteResult>("DELETE", record(coll, ek),
         { ...auth, cas: true, body: { expectedRev, hlc, device, ct, expectedIncarnation: expectedIncarnation ?? grant.incarnation } }),
       request: item => this.call("POST", "requests", { ...auth, cas: true, body: item }),
+      putSubtitleUpload: (id, record, ciphertext) => this.call("PUT", "subtitle-inbox/" + opaque(id),
+        { ...auth, cas: true, binary: frameSubtitleUpload(record, ciphertext) }),
+      takeSubtitleUpload: id => this.call("GET", "subtitle-inbox/" + opaque(id), auth),
       headBlob: id => this.call("HEAD", blob(id), auth),
       getBlob: id => this.call("GET", blob(id), auth),
       putBlob: (id, bytes) => this.call("PUT", blob(id), { ...auth, binary: bytes }),

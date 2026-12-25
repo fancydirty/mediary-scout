@@ -11,9 +11,10 @@
 
 import type { LocalSubtitle, PackageTreeFile } from "./domain.js";
 import type { EpisodeCopyBindingSource } from "./episode-binding.js";
+import { MAX_SINGLE_SUBTITLE_BYTES } from "./sync/subtitle-limits.js";
 
 export const LOCAL_SUBTITLE_FILE_ID_PREFIX = "local:";
-export const MAX_VIRTUAL_EMBY_SUBTITLE_BYTES = 20 * 1024 * 1024; // 20 MiB
+export const MAX_VIRTUAL_EMBY_SUBTITLE_BYTES = MAX_SINGLE_SUBTITLE_BYTES; // 20 MiB
 const MAX_SUBTITLES_PER_MEDIA_SOURCE = 24;
 const DEFAULT_TREE_POSITIVE_TTL_MS = 10 * 60 * 1000; // 10 min
 const DEFAULT_TREE_NEGATIVE_TTL_MS = 2 * 60 * 1000; // 2 min

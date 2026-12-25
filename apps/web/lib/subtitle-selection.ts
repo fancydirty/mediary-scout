@@ -74,6 +74,15 @@ export function desktopSubtitle(s: MediaSheetSubtitle) {
   };
 }
 
+/** The native player admits 12 tracks. Reserve the first slot for this
+ * play's explicit selection without changing anyone's saved preference. */
+export function desktopSubtitles(tracks: readonly MediaSheetSubtitle[], selectedId?: string) {
+  const explicit = tracks.some(t => t.id === selectedId);
+  const refs = tracks.map(desktopSubtitle);
+  if (explicit) for (const ref of refs) ref.isDefault = ref.id === selectedId;
+  return refs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+}
+
 // Preferences choose between verified, in-scope playback tracks. They do not
 // choose subtitle packages, which still requires release matching by the agent.
 export function rankPlaybackSubtitles(

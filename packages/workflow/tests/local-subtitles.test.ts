@@ -703,3 +703,173 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
     ).toEqual([]);
   });
 });
+
+it("limits delegated ZIPs to one episode and keeps ordinary multi-episode uploads intact", async () => {
+  const text = "1\n00:00:01,000 --> 00:00:02,000\n测试字幕\n";
+  const data = buildTestZip(["S01E01", "S01E02"].map(code => ({ name: code + ".zh.srt", data: Buffer.from(text), compress: true })));
+  const upload = { fileName: "show.zip", mediaType: "tv" as const, accountId: "test", tmdbId: 43,
+    allowedSeasons: [1], defaultSeasonNumber: 1, rootDir: await makeTempDir(), data };
+  const repository = new InMemoryWorkflowRepository();
+  const first = await ingestUploadedSubtitlePayload({ ...upload, repository, matchEpisodeCodes: ["S01E01"] });
+  expect(first).toMatchObject({ landedCount: 1, skippedCount: 1, episodes: ["S01E01"] });
+  const second = await ingestUploadedSubtitlePayload({ ...upload, repository });
+  expect(second).toMatchObject({ landedCount: 2, deduplicatedCount: 1, episodes: ["S01E01", "S01E02"] });
+});
+
+function buildPgsSegment(type: number, payload: Buffer): Buffer {
+  const header = Buffer.alloc(13);
+  header.writeUInt16BE(0x5047, 0);
+  header.writeUInt32BE(0, 2);
+  header.writeUInt32BE(0, 6);
+  header.writeUInt8(type, 10);
+  header.writeUInt16BE(payload.length, 11);
+  return Buffer.concat([header, payload]);
+}
+
+function buildValidPgsDisplaySet(objectId = 0): Buffer {
+  // PCS referencing objectId
+  const pcs = Buffer.alloc(19);
+  pcs.writeUInt16BE(1920, 0);
+  pcs.writeUInt16BE(1080, 2);
+  pcs.writeUInt8(0x10, 4); // frame rate
+  pcs.writeUInt16BE(1, 5); // composition number
+  pcs.writeUInt8(0x80, 7); // epoch start
+  pcs.writeUInt8(0, 8); // palette update
+  pcs.writeUInt8(0, 9); // palette id
+  pcs.writeUInt8(1, 10); // 1 composition object
+  pcs.writeUInt16BE(objectId, 11);
+  pcs.writeUInt8(0, 13); // window id
+  pcs.writeUInt8(0, 14); // not cropped
+  pcs.writeUInt16BE(100, 15);
+  pcs.writeUInt16BE(900, 17);
+
+  // ODS defining objectId with complete header & RLE data
+  const rleData = Buffer.from([0x01, 0x02, 0x00, 0x00]);
+  const ods = Buffer.alloc(11 + rleData.length);
+  ods.writeUInt16BE(objectId, 0);
+  ods.writeUInt8(0, 2); // version
+  ods.writeUInt8(0xc0, 3); // first + last in sequence
+  ods.writeUIntBE(4 + rleData.length, 4, 3);
+  ods.writeUInt16BE(100, 7);
+  ods.writeUInt16BE(40, 9);
+  rleData.copy(ods, 11);
+
+  return Buffer.concat([
+    buildPgsSegment(0x16, pcs),
+    buildPgsSegment(0x15, ods),
+    buildPgsSegment(0x80, Buffer.alloc(0)),
+  ]);
+}
+
+it("validates a complete PGS display set and rejects 1-byte stub or unreferenced ODS segments", async () => {
+  const rootDir = await makeTempDir();
+  const repository = new InMemoryWorkflowRepository();
+  const base = {
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 88,
+    mediaType: "movie" as const,
+    seasonNumber: 0,
+    episodeCode: "MOVIE",
+    fileName: "test.zh.sup",
+    source: "upload" as const,
+    requireTimedDialogue: true,
+  };
+
+  // 1-byte stub ODS rejected
+  await expect(saveLocalSubtitleFile({ ...base, rawBytes: buildPgsSegment(0x15, Buffer.from([0x00])) }))
+    .rejects.toThrow("LOCAL_SUBTITLE_INVALID_CONTENT");
+  // Unreferenced complete ODS rejected
+  const unrefOds = Buffer.alloc(15);
+  unrefOds.writeUInt16BE(0, 0);
+  unrefOds.writeUInt8(0xc0, 3);
+  unrefOds.writeUIntBE(8, 4, 3);
+  unrefOds.writeUInt16BE(10, 7);
+  unrefOds.writeUInt16BE(10, 9);
+  await expect(saveLocalSubtitleFile({ ...base, rawBytes: Buffer.concat([buildPgsSegment(0x15, unrefOds), buildPgsSegment(0x80, Buffer.alloc(0))]) }))
+    .rejects.toThrow("LOCAL_SUBTITLE_INVALID_CONTENT");
+  // Complete display set accepted
+  const saved = await saveLocalSubtitleFile({ ...base, rawBytes: buildValidPgsDisplaySet(7) });
+  expect(saved.subtitle.ext).toBe("sup");
+});
+
+it("aborts persistSubtitlePayloads and Assrt direct ingestion instead of skipping or reporting success", async () => {
+  const rootDir = await makeTempDir();
+  const repository = new InMemoryWorkflowRepository();
+  const text = "1\n00:00:01,000 --> 00:00:02,000\n你好世界\n";
+  const zip = buildTestZip([
+    { name: "S01E01.zh.srt", data: Buffer.from(text), compress: true },
+    { name: "S01E02.zh.srt", data: Buffer.from(text), compress: true },
+  ]);
+
+  const controller = new AbortController();
+  let calls = 0;
+  await expect(ingestUploadedSubtitlePayload({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 90,
+    mediaType: "tv",
+    defaultSeasonNumber: 1,
+    fileName: "subs.zip",
+    data: zip,
+    signal: controller.signal,
+    saveFile: async (args) => {
+      calls += 1;
+      const saved = await saveLocalSubtitleFile(args);
+      controller.abort(new DOMException("cancelled", "AbortError"));
+      return saved;
+    },
+  })).rejects.toThrow();
+  expect(calls).toBe(1);
+
+  const assrtController = new AbortController();
+  await expect(ingestAssrtSubtitlePackage({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 91,
+    mediaType: "tv",
+    defaultSeasonNumber: 1,
+    candidateId: 1,
+    signal: assrtController.signal,
+    files: [
+      { filename: "S01E01.zh.srt", url: "https://assrt.test/1.srt", inlineText: text },
+      { filename: "S01E02.zh.srt", url: "https://assrt.test/2.srt", inlineText: text },
+    ],
+    saveFile: async (args) => {
+      assrtController.abort(new DOMException("cancelled", "AbortError"));
+      throw new DOMException("cancelled", "AbortError");
+    },
+  })).rejects.toThrow();
+});
+
+it("does not rename live subtitle to .del when delete signal is already aborted", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const rootDir = await makeTempDir();
+  const repository = new InMemoryWorkflowRepository();
+  const { subtitle } = await saveLocalSubtitleFile({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 92,
+    mediaType: "movie",
+    seasonNumber: 0,
+    episodeCode: "MOVIE",
+    fileName: "movie.zh.srt",
+    rawBytes: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\n正文\n"),
+    source: "upload",
+  });
+  const controller = new AbortController();
+  controller.abort(new DOMException("cancelled", "AbortError"));
+  await expect(deleteLocalSubtitleFileAndRecord({
+    repository,
+    rootDir,
+    accountId: "acct",
+    id: subtitle.id,
+    signal: controller.signal,
+  })).rejects.toThrow();
+  const onDisk = await readFile(path.join(rootDir, subtitle.storageKey), "utf8");
+  expect(onDisk).toContain("正文");
+});

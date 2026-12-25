@@ -19,9 +19,16 @@ export type DiscoveryEndpointFailureReason =
   | "redirect" | "invalid_json" | "body_too_large" | "request_too_large";
 
 export class DiscoveryEndpointError extends Error {
-  constructor(readonly reason: DiscoveryEndpointFailureReason, message: string, readonly status?: number) {
-    super(message);
+  readonly timedOut?: boolean;
+  constructor(
+    readonly reason: DiscoveryEndpointFailureReason,
+    message: string,
+    readonly status?: number,
+    options?: { cause?: unknown; timedOut?: boolean },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "DiscoveryEndpointError";
+    if (options?.timedOut) this.timedOut = true;
   }
 }
 
@@ -204,7 +211,15 @@ export async function fetchResolvedDiscoveryJson(url: string, options: FetchDisc
   if (body !== undefined && options.maxRequestBytes !== undefined && Buffer.byteLength(body) > options.maxRequestBytes) {
     throw new DiscoveryEndpointError("request_too_large", "Discovery request exceeds its byte limit");
   }
-  const endpoint = await validateAndResolveDiscoveryEndpoint(url, { ...options, signal });
+  let endpoint: ResolvedDiscoveryEndpoint;
+  try {
+    endpoint = await validateAndResolveDiscoveryEndpoint(url, { ...options, signal });
+  } catch (error) {
+    if (timeout.aborted && error instanceof DiscoveryEndpointError && error.reason === "unreachable") {
+      throw new DiscoveryEndpointError("unreachable", error.message, undefined, { cause: error, timedOut: true });
+    }
+    throw error;
+  }
   if (options.searchParams) endpoint.url.search = options.searchParams.toString();
   const headers: Record<string, string> = { Accept: "application/json", "Accept-Encoding": "identity" };
   if (body !== undefined) {
@@ -242,7 +257,12 @@ export async function fetchResolvedDiscoveryJson(url: string, options: FetchDisc
     }
   } catch (error) {
     if (error instanceof DiscoveryEndpointError) throw error;
-    throw new DiscoveryEndpointError("unreachable", "Could not reach the discovery endpoint or read its response");
+    throw new DiscoveryEndpointError(
+      "unreachable",
+      "Could not reach the discovery endpoint or read its response",
+      undefined,
+      { cause: error, timedOut: timeout.aborted || (error instanceof Error && error.name === "TimeoutError") },
+    );
   }
 }
 

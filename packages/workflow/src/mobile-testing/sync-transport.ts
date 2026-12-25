@@ -1,5 +1,6 @@
 import {
   MAX_DEVICE_LEASE_MS, MAX_GROUP_DEVICES, NATIVE_CONTROL_SESSION_MS, base64UrlToBytes, bytesToBase64Url, cinemaProofFields,
+  parseSubtitleQuery, readSubtitleUploadFrame, subtitleQueryKey, SYNC_ENVELOPE_OVERHEAD, type SubtitleUpload,
   cinemaRequestKey, cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery,
   resolveSyncOrigin, sha256Hex, type CinemaAccount, type CinemaKeys, type CinemaRoster, type CinemaSnapshot,
   type DeviceLeaseClaims, type SyncBatchWrite, type SyncCollection,
@@ -22,6 +23,14 @@ export function createInProcessSyncWorker(options: {
 } = {}) {
   const now = () => options.clock?.() ?? Date.now();
   const box = new MemoryMailbox();
+  const inbox = new Map<string, { q: SubtitleUpload; wire: Uint8Array; record: SyncBatchWrite }>();
+  function pruneInbox(at: number) {
+    for (const [key, entry] of inbox) {
+      if (entry.q.deadline <= at || entry.q.hostEpoch !== cinema?.hostEpoch || !devices.has(entry.q.slot)) {
+        inbox.delete(key);
+      }
+    }
+  }
   const pair = crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]) as Promise<CryptoKeyPair>;
   const publicKeys = pair.then(async key => ({
     fixture: bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey))),
@@ -56,6 +65,7 @@ export function createInProcessSyncWorker(options: {
     redemptions.clear();
     proofs.clear();
     box.clear();
+    inbox.clear();
     cinema = undefined;
     quick = undefined;
     intent = undefined;
@@ -351,7 +361,7 @@ export function createInProcessSyncWorker(options: {
     const { incarnation } = cinema;
     const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
-    if (route === "GET /v2/status") return reply({ ...common, nextSeq: box.nextSeq, recordCount: box.records.size,
+    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {
@@ -362,6 +372,42 @@ export function createInProcessSyncWorker(options: {
         ...(page.hasMore && nextNonce ? { nextChallenge: issueChallenge(proof, nextNonce, { accountId: cinema.accountId, slot: device.slot }).challenge } : {}),
         devices: [...devices.values()].map(({ slot, createdAt, lastSeenAt }) => ({ slot, createdAt, lastSeenAt, evictedAt: null })),
       }) : reject(400, "bad_request");
+    }
+    const subtitleHost = { v: 1 as const, hostId: cinema.ownerSlot!, hostEpoch: cinema.hostEpoch, incarnation };
+    if (pathname.startsWith("/v2/subtitle-inbox/")) {
+      pruneInbox(serverTime);
+      const id = pathname.split("/").pop()!;
+      if (method === "GET") {
+        if (!host) return forbidden();
+        const file = inbox.get(id);
+        if (!file) return reject(404, "not_found");
+        if (box.records.get("setting/" + file.record.ek)?.ct !== file.record.ct) {
+          inbox.delete(id);
+          return reject(404, "not_found");
+        }
+        inbox.delete(id);
+        return new Response(new Uint8Array(file.wire), { headers: { "Cache-Control": "no-store" } });
+      }
+      const frame = readSubtitleUploadFrame(new Uint8Array(bytes));
+      if (method !== "PUT" || !frame || host || device.kind === "tv") return forbidden();
+      if (inbox.has(id)) return reject(409, "conflict");
+      const record = frame.record;
+      let row;
+      try {
+        row = await openSyncRecord(await keys, { ...record, rev: record.expectedRev + 1 });
+      } catch {
+        return reject(400, "bad_request");
+      }
+      const q = parseSubtitleQuery(row.payload, subtitleHost, device.slot, serverTime);
+      if (row.coll !== "setting" || row.logicalKey !== subtitleQueryKey(device.slot) || row.deviceId !== device.slot ||
+          q?.op !== "upload" || q.requestId !== id || frame.ciphertext.length !== q.sizeBytes + SYNC_ENVELOPE_OVERHEAD) return forbidden();
+      const result = box.cas(record);
+      if (!result.ok) return reply({ ...common, ...result }, 409);
+      for (const [key, entry] of inbox) {
+        if (entry.q.slot === device.slot && key !== id) inbox.delete(key);
+      }
+      inbox.set(id, { q, wire: frame.ciphertext, record });
+      return reply({ ...common, ...result });
     }
     if (pathname.startsWith("/v2/blobs/")) {
       const id = pathname.split("/").pop()!;
@@ -400,8 +446,17 @@ export function createInProcessSyncWorker(options: {
         if (canMerge && !item.deleted && !item.expectedRev &&
             ["title", "season", "episode", "copy", "subtitle", "workspace", "drive"].includes(item.coll)) continue;
         if (item.coll !== "setting" && item.coll !== "progress") return forbidden();
-        const row = await openSyncRecord<{ value: string }>(await keys, { ...item, rev: item.expectedRev + 1 });
-        if (row.logicalKey === cueQueryKey(device.slot)) {
+        let row;
+        try {
+          row = await openSyncRecord<{ value: string }>(await keys, { ...item, rev: item.expectedRev + 1 });
+        } catch {
+          return reject(400, "bad_request");
+        }
+        if (row.logicalKey === subtitleQueryKey(device.slot)) {
+          if (row.coll !== "setting") return forbidden();
+          const q = parseSubtitleQuery(row.payload, subtitleHost, device.slot, serverTime);
+          if (row.deviceId !== device.slot || (!row.deleted && (!q || q.op === "upload"))) return forbidden();
+        } else if (row.logicalKey === cueQueryKey(device.slot)) {
           if (!row.deleted && !parseCueQuery(row.payload?.value, cinema.ownerSlot!, serverTime)) return forbidden();
         } else if (!row.logicalKey.startsWith("personal:" + device.slot + ":")) return forbidden();
       }

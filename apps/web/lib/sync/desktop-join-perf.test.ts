@@ -19,7 +19,9 @@ vi.mock("next/server", async original => ({ ...await original<typeof import("nex
 vi.mock("../settings-attention-server", () => ({ resolveCurrentIsOwner: async () => true }));
 vi.mock("../demo-mode", () => ({ isDemoMode: () => false }));
 let repository: WorkflowRepository;
-vi.mock("../workflow-runtime", () => ({ isRemoteRequest: () => false, getVirtualEmbyTmdbImageBaseUrl: () => "",
+vi.mock("../workflow-runtime", async original => ({
+  ...await original<typeof import("../workflow-runtime")>(),
+  isRemoteRequest: () => false, getVirtualEmbyTmdbImageBaseUrl: () => "",
   ensureVirtualEmbyTmdbEnrichment: async () => {}, getWorkflowRepository: () => repository, getCurrentAccountId: async () => "acct_default" }));
 
 async function seed(f: ManagedFixture["f"], count: number) {

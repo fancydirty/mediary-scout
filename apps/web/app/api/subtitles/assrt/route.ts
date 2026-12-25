@@ -1,4 +1,7 @@
-import { mediaSignal, mediaDenial, subtitleRoot } from "../../../../lib/sync/v2-access";
+import {
+  exactSubtitleTarget, localSubtitleConfig, searchSubtitleSources, subtitleCapabilities, subtitleError, subtitleTracks,
+} from "../../../../lib/subtitle-service";
+import { mediaSignal, subtitleRoot, wakeProgressSync } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   CONNECTOR_SYNTHETIC_MAX_ID,
@@ -8,12 +11,11 @@ import {
   XUNLEI_SYNTHETIC_MIN_ID,
   XUNLEI_SYNTHETIC_MAX_ID,
   createSubtitleProviderFromConfig,
-  hasAnySubtitleSource,
   ingestAssrtSubtitlePackage,
   type SubtitleCandidateSource,
 } from "@media-track/workflow";
 import {
-  BodyTooLargeError,
+  BodyTooLargeError, delegatedSubtitleResponse, isSameOriginMutation, subtitleDenial, subtitleRequestFailure,
   SUBTITLE_NO_STORE,
   parseAllowedSeasons,
   parsePositiveInt,
@@ -23,11 +25,7 @@ import {
   requireSubtitleApiAuth,
   serializeLocalSubtitle,
 } from "../../../../lib/subtitle-api-auth";
-import {
-  getAccountScopedSettings,
-  getAccountSubtitleConfig,
-  getWorkflowRepository,
-} from "../../../../lib/workflow-runtime";
+import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 
 const MAX_ASSRT_JSON_BODY_BYTES = 64 * 1024;
 
@@ -41,51 +39,60 @@ export async function GET(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request);
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
-
-  const keyword = (request.nextUrl.searchParams.get("q") ?? "").trim();
-  if (!keyword) {
-    return NextResponse.json(
-      { error: "请输入搜索关键词" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
+  const signal = mediaSignal(repository, request.signal);
+  const params = request.nextUrl.searchParams;
+  const keyword = (params.get("q") ?? "").trim();
+  if (!keyword) return subtitleError("empty_query");
+  if (keyword.length > 200 || /[\x00-\x1f\x7f]/.test(keyword)) return subtitleError("invalid_query");
+  const tmdbId = parsePositiveInt(params.get("tmdbId"));
+  const mediaType = parseSubtitleMediaType(params.get("mediaType"));
+  const seasonNumber = parseSeasonNumber(params.get("seasonNumber"));
+  const episodeNumber = parsePositiveInt(params.get("episodeNumber"));
+  const capabilities = await subtitleCapabilities(repository, auth.accountId, mediaType ?? "movie");
+  if (signal.aborted) return subtitleError("partition_changed");
+  if (capabilities.availability !== "ready") return subtitleError(capabilities.availability);
+  if (capabilities.lookupMode === "host") {
+    if (!isSameOriginMutation(request)) return subtitleError("restricted");
+    const target = tmdbId && mediaType && exactSubtitleTarget(tmdbId, mediaType, seasonNumber, episodeNumber);
+    if (!target || (params.has("seasonNumber") && seasonNumber === null) ||
+        (params.has("episodeNumber") && !episodeNumber) || (params.has("episodeCode") && params.get("episodeCode") !== target.episodeCode)) {
+      return subtitleError("invalid_target");
+    }
+    try {
+      return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: "search", query: keyword }, signal);
+    } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
   }
-
-  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
-  if (!hasAnySubtitleSource(subtitleCfg)) {
-    return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请前往「设置 → 网盘与片源」添加字幕连接器或配置其他字幕来源。" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
+  if (!capabilities.canConfigureSources) return subtitleError("restricted");
+  const cfg = await localSubtitleConfig(repository, auth.accountId);
+  let candidates: Awaited<ReturnType<typeof searchSubtitleSources>>["candidates"];
+  let issue: Awaited<ReturnType<typeof searchSubtitleSources>>["issue"];
+  try {
+    ({ candidates, issue } = await searchSubtitleSources({
+      ...cfg, ...(tmdbId ? { tmdbId } : {}), ...(mediaType ? { mediaType } : {}),
+      ...(seasonNumber !== null ? { seasonNumber } : {}), ...(episodeNumber ? { episodeNumber } : {}),
+    }, keyword, signal));
+  } catch (error) {
+    if (signal.aborted) return subtitleError("partition_changed");
+    const code = subtitleRequestFailure(error);
+    return subtitleError(code === "unavailable" ? "source_failed" : code);
   }
-
-  const tmdbIdParam = parsePositiveInt(request.nextUrl.searchParams.get("tmdbId"));
-  const mediaTypeParam = parseSubtitleMediaType(request.nextUrl.searchParams.get("mediaType"));
-  const seasonParam = parseSeasonNumber(request.nextUrl.searchParams.get("seasonNumber"));
-  const episodeParam = parsePositiveInt(request.nextUrl.searchParams.get("episodeNumber"));
-  const provider = createSubtitleProviderFromConfig({
-    ...subtitleCfg,
-    ...(tmdbIdParam ? { tmdbId: tmdbIdParam } : {}),
-    ...(mediaTypeParam ? { mediaType: mediaTypeParam } : {}),
-    ...(seasonParam !== null ? { seasonNumber: seasonParam } : {}),
-    ...(episodeParam ? { episodeNumber: episodeParam } : {}),
-    signal: mediaSignal(getWorkflowRepository(), request.signal),
-  });
-  if (!provider) {
-    return NextResponse.json({ candidates: [] }, { headers: SUBTITLE_NO_STORE });
-  }
-  let incomplete = false;
-  const candidates = await provider.search(keyword, () => { incomplete = true; });
-  return NextResponse.json({ candidates, ...(incomplete ? { warning: "有字幕来源未能完成查询。" } : {}) }, { headers: SUBTITLE_NO_STORE });
+  if (signal.aborted) return subtitleError("partition_changed");
+  if (issue && !candidates.length) return subtitleError(issue);
+  return NextResponse.json({ candidates, capabilities, ...(issue ? { warning: "部分字幕来源未能完成查询。" } : {}) },
+    { headers: SUBTITLE_NO_STORE });
 }
 
 export async function POST(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
-  const denial = await mediaDenial(getWorkflowRepository());
+  const repository = getWorkflowRepository();
+  const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
+  const signal = mediaSignal(repository, request.signal);
 
   let body: Record<string, unknown>;
   try {
@@ -111,7 +118,24 @@ export async function POST(request: NextRequest) {
   const candidateId = parsePositiveInt(body["candidateId"]);
   const tmdbId = parsePositiveInt(body["tmdbId"]);
   const mediaType = parseSubtitleMediaType(body["mediaType"]);
-  if (!candidateId || !tmdbId || !mediaType) {
+  if (!tmdbId || !mediaType) return subtitleError("invalid_target");
+  const capabilities = await subtitleCapabilities(repository, auth.accountId, mediaType);
+  if (signal.aborted) return subtitleError("partition_changed");
+  if (capabilities.availability !== "ready") return subtitleError(capabilities.availability);
+  if (capabilities.lookupMode === "host") {
+    const season = parseSeasonNumber(body.seasonNumber);
+    const target = exactSubtitleTarget(tmdbId, mediaType, season, typeof body.episodeCode === "string" ? body.episodeCode : null);
+    if (!target || (body.seasonNumber !== undefined && season === null) ||
+        (body.episodeCode !== undefined && body.episodeCode !== target.episodeCode) || typeof body.ref !== "string" || !/^[\w-]{43}$/.test(body.ref) ||
+        Object.keys(body).some(k => !["tmdbId", "mediaType", "seasonNumber", "episodeCode", "ref"].includes(k))) {
+      return subtitleError("invalid_target");
+    }
+    try {
+      return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: "import", ref: body.ref }, signal);
+    } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+  }
+  if (!capabilities.canConfigureSources) return subtitleError("restricted");
+  if (!candidateId) {
     return NextResponse.json(
       { error: "缺少有效的 candidateId、tmdbId 或 mediaType" },
       { status: 400, headers: SUBTITLE_NO_STORE },
@@ -171,20 +195,13 @@ export async function POST(request: NextRequest) {
     }
   }
   const episodeNumber = parsePositiveInt(body["episodeNumber"] ?? /^S\d+E(\d+)$/i.exec(matchEpisodeCode ?? rawEpisodeCode)?.[1]);
-  const repository = getWorkflowRepository();
-  const signal = mediaSignal(repository, request.signal);
-  const subtitleCfg = await getAccountSubtitleConfig(getAccountScopedSettings(auth.accountId));
+  const subtitleCfg = await localSubtitleConfig(repository, auth.accountId);
   const provider = createSubtitleProviderFromConfig({
     ...subtitleCfg, tmdbId, mediaType, signal,
     ...(seasonNumber !== null ? { seasonNumber } : {}),
     ...(episodeNumber !== null ? { episodeNumber } : {}),
   });
-  if (!provider) {
-    return NextResponse.json(
-      { error: "当前所有字幕来源均已关闭，请前往「设置 → 网盘与片源」添加字幕连接器或配置其他字幕来源。" },
-      { status: 400, headers: SUBTITLE_NO_STORE },
-    );
-  }
+  if (!provider) return subtitleError("unconfigured");
 
   let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
   try {
@@ -215,7 +232,7 @@ export async function POST(request: NextRequest) {
       candidateId,
       files,
       source,
-      sourceRef: `${source}:${source === "connector" ? candidateId : externalId ?? candidateId}`,
+      sourceRef: `${source}:${candidateId}`,
       refreshFiles: fetchFiles,
       ...(allowedSeasons ? { allowedSeasons } : {}),
       ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
@@ -229,11 +246,11 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (signal.aborted) return subtitleError("partition_changed");
+  if (result.status === "succeeded") wakeProgressSync(repository, auth.accountId);
   let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
   try {
-    const allRows = repository.listLocalSubtitles
-      ? await repository.listLocalSubtitles({ accountId: auth.accountId, tmdbId, mediaType })
-      : [];
+    const allRows = await subtitleTracks(repository, { accountId: auth.accountId, tmdbId, mediaType }, capabilities);
     subtitlesPayload = allRows.map(serializeLocalSubtitle);
   } catch {
     subtitlesPayload = undefined;
@@ -241,6 +258,8 @@ export async function POST(request: NextRequest) {
   return NextResponse.json(
     {
       ok: result.status === "succeeded",
+      ...(result.savedSubtitles.length === 1 ? { selectedId: result.savedSubtitles[0]!.id } : {}),
+      capabilities,
       landedCount: result.landedCount,
       deduplicatedCount: result.deduplicatedCount,
       skippedCount: result.skippedCount,

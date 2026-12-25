@@ -6,6 +6,7 @@ import { getDesktopBridge } from "../lib/desktop-player";
 import { useRouter } from "next/navigation";
 import * as Popover from "@radix-ui/react-popover";
 import {
+  Captions,
   Check,
   ChevronDown,
   Copy,
@@ -25,9 +26,9 @@ import {
   requestTrackingAction,
 } from "../app/actions";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
-import { desktopSubtitle, playbackSubtitles } from "../lib/subtitle-selection";
+import { desktopSubtitles, playbackSubtitles } from "../lib/subtitle-selection";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
-import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/activity-observation";
 import { CATALOG_CHANGE_EVENT } from "../lib/activity-poll";
@@ -156,7 +157,7 @@ export function MediaDetailSheet({
   const [isIndexingPlayback, setIsIndexingPlayback] = useState(false);
   const [indexSettledSessionKey, setIndexSettledSessionKey] = useState<string | null>(null);
 
-  const [desktopSubtitlesOpen, setDesktopSubtitlesOpen] = useState(false);
+  const [subtitlesOpen, setSubtitlesOpen] = useState(false);
   const [preferredSubSelection, setPreferredSubSelection] = useState<{ id: string; seq: number } | null>(null);
 
   const reloadAbortRef = useRef<AbortController | null>(null);
@@ -302,7 +303,7 @@ export function MediaDetailSheet({
     setEpisodeSourceOverrides({});
     setIsIndexingPlayback(false);
     setIndexSettledSessionKey(null);
-    setDesktopSubtitlesOpen(false);
+    setSubtitlesOpen(false);
     setPreferredSubSelection(null);
 
     loadMediaSheet(true);
@@ -554,7 +555,7 @@ export function MediaDetailSheet({
                   ...(q.knownDurationSeconds !== undefined ? { knownDurationSeconds: q.knownDurationSeconds } : {}),
                   ...(qSubs.length > 0
                     ? {
-                        subtitles: qSubs.map(desktopSubtitle),
+                        subtitles: desktopSubtitles(qSubs, preferredSubSelection?.id),
                       }
                     : {}),
                   embyItemId: q.embyItemId,
@@ -571,7 +572,7 @@ export function MediaDetailSheet({
             title,
             startSeconds,
             ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
-            subtitles: matchedSubs.map(desktopSubtitle),
+            subtitles: desktopSubtitles(matchedSubs, preferredSubSelection?.id),
             ...(queue.length > 0 ? { queue } : {}),
             embyItemId,
             tmdbId: view.tmdbId,
@@ -608,7 +609,7 @@ export function MediaDetailSheet({
         setTimeout(() => setCopied(false), 1500);
       });
     },
-    [desktop, effectiveSubtitles, episodeSourceOverrides, payload,
+    [desktop, effectiveSubtitles, episodeSourceOverrides, payload, preferredSubSelection,
       preferredStorageId, rememberPlaybackSource, resolvePlaybackSource, showToast, sourcesForItem, view],
   );
 
@@ -898,16 +899,34 @@ export function MediaDetailSheet({
   function subtitleManager(seasonNumber: number, episodeNumber: number, tracks: MediaSheetSubtitle[]) {
     if (!view) return null;
     const season = view.kind === "tv" ? view.seasons.find(s=>s.seasonNumber === seasonNumber) : null;
+    const episodeMap = new Map<number, NonNullable<typeof season>["episodes"][number]>();
+    for (const ep of season?.episodes ?? []) {
+      const n = episodeNumFromCode(ep.episodeCode);
+      if (n && !episodeMap.has(n)) episodeMap.set(n, ep);
+    }
+    const episodeNumbers = Array.from(episodeMap.keys());
     const session = openSessionSeqRef.current;
     return (
       <SubtitleManager
-        key={`${view.tmdbId}:${seasonNumber}:${episodeNumber}`}
+        key={`${viewScope}:${view.tmdbId}:${seasonNumber}:${episodeNumber}`}
         tmdbId={view.tmdbId}
         mediaType={mediaType}
         title={view.title}
+        viewScope={viewScope}
+        capabilities={payload?.subtitleCapabilities}
+        artwork={view.backdropPath ?? view.posterPath}
+        episodeInfo={n => {
+          const episode = episodeMap.get(n);
+          return { name: episode?.realTitle, still: episode?.stillPath };
+        }}
+        onSelect={id => {
+          if (session === openSessionSeqRef.current) {
+            setPreferredSubSelection(old => ({ id, seq: (old?.seq ?? 0) + 1 }));
+          }
+        }}
         seasonNumber={seasonNumber}
         episodeNumber={episodeNumber}
-        episodeNumbers={season?.episodes.flatMap(ep => episodeNumFromCode(ep.episodeCode) || []) ?? []}
+        episodeNumbers={episodeNumbers}
         subtitles={tracks}
         tracksForEpisode={n => playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, n,
           resolvePlaybackSource(seasonNumber, n)?.mediaSourceId)}
@@ -917,13 +936,41 @@ export function MediaDetailSheet({
         onCloseSheet={handleCloseSheet}
         onReload={() => { if (session === openSessionSeqRef.current) reloadMediaSheet(); }}
         onDefault={(sub, enabled) => {
-          if (session === openSessionSeqRef.current && !desktop && enabled && sub.ext !== "sup") {
+          if (session !== openSessionSeqRef.current) return;
+          if (desktop) {
+            setPreferredSubSelection(null);
+          } else if (enabled && sub.ext !== "sup") {
             setPreferredSubSelection(old => ({ id: sub.id, seq: (old?.seq ?? 0) + 1 }));
+          } else if (!enabled) {
+            setPreferredSubSelection(old => (old && old.id === sub.id ? { id: "", seq: old.seq + 1 } : old));
           }
         }}
       />
     );
   }
+
+  const subtitleDialog = primaryPlay && view && !payload?.isDemo ? (
+    <Dialog open={subtitlesOpen} onOpenChange={setSubtitlesOpen}>
+      <DialogTrigger asChild>
+        <Button variant={desktop ? "primary" : "heroGhost"} aria-label="更多字幕" title="更多字幕"
+          className={desktop ? "w-11 rounded-l-none p-0" : "ml-2 w-11 shrink-0 p-0"}>
+          {desktop ? <ChevronDown size={16} aria-hidden /> : <Captions size={18} aria-hidden />}
+        </Button>
+      </DialogTrigger>
+      <DialogContent aria-describedby={undefined} overlayClassName="z-[570]"
+        className="z-[580] max-w-[504px] overflow-y-auto overscroll-contain p-6 text-sm max-sm:p-5">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <DialogTitle className="text-xl font-semibold tracking-tight">更多字幕</DialogTitle>
+          <DialogClose asChild>
+            <Button aria-label="关闭字幕面板" variant="ghost" size="icon" className="-mr-2"><X size={18} /></Button>
+          </DialogClose>
+        </div>
+        {subtitleManager(primaryPlay.seasonNumber, primaryPlay.episodeNumber, playbackSubtitles(effectiveSubtitles,
+          view.kind, primaryPlay.seasonNumber, primaryPlay.episodeNumber,
+          resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.mediaSourceId))}
+      </DialogContent>
+    </Dialog>
+  ) : null;
 
   const webPlayer = webPlayItem && view ? (() => {
     const sources = sourcesForItem(webPlayItem.seasonNumber, webPlayItem.episodeNumber);
@@ -1078,24 +1125,7 @@ export function MediaDetailSheet({
                         : <Play size={17} fill="currentColor" aria-hidden="true" />}
                       {openingNative ? "正在打开…" : primaryPlay.label}
                     </Button>
-                    <Popover.Root open={desktopSubtitlesOpen} onOpenChange={setDesktopSubtitlesOpen}>
-                      <Popover.Trigger asChild>
-                        <Button variant="primary" aria-label="更多字幕" title="更多字幕" className="w-11 rounded-l-none p-0">
-                          <ChevronDown size={16} aria-hidden="true"/>
-                        </Button>
-                      </Popover.Trigger>
-                      <Popover.Portal>
-                        <Popover.Content align="start" sideOffset={8} collisionPadding={12} aria-label="更多字幕"
-                          onOpenAutoFocus={event=>{event.preventDefault();(event.currentTarget as HTMLElement)?.focus?.();}}
-                          className="m2-dialog z-[580] max-h-[min(68dvh,520px,var(--radix-popover-content-available-height))] w-[min(380px,calc(100vw-24px))] overflow-y-auto rounded-2xl bg-[var(--m2-paper-2)] p-4 text-sm shadow-[var(--m2-shadow-overlay)]">
-                          <h3 className="m-0 font-semibold">更多字幕</h3>
-                          <p className="mt-1 mb-4 text-[13px] text-[var(--m2-ink-2)]">播放时按 J 切换字幕，按 Z 或 X 调整时间。</p>
-                          {subtitleManager(primaryPlay.seasonNumber,primaryPlay.episodeNumber,playbackSubtitles(effectiveSubtitles,
-                            view.kind, primaryPlay.seasonNumber, primaryPlay.episodeNumber,
-                            resolvePlaybackSource(primaryPlay.seasonNumber,primaryPlay.episodeNumber)?.mediaSourceId))}
-                        </Popover.Content>
-                      </Popover.Portal>
-                    </Popover.Root>
+                    {subtitleDialog}
                   </div>
                 ) : primaryPlay ? (
                   <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
@@ -1109,6 +1139,7 @@ export function MediaDetailSheet({
                           <ChevronDown size={16} aria-hidden="true" />
                         </Button>
                       </Popover.Trigger>
+                      {subtitleDialog}
                     </div>
                     <Popover.Portal>
                       <Popover.Content

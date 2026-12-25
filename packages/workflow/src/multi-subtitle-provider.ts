@@ -10,7 +10,7 @@
  * stateless source-aware detail fetches from `/api/subtitles/assrt` and Muse tools.
  */
 import {
-  AssrtSubtitleProvider,
+  AssrtSubtitleProvider, type SubtitleSearchWarning,
   type AssrtCandidate,
   type AssrtProviderPort,
   type AssrtSubtitleFile,
@@ -86,7 +86,7 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     return syntheticSource(id) ?? this.routeById.get(id)?.source;
   }
 
-  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: SubtitleSearchWarning): Promise<AssrtCandidate[]> {
     const tasks: Array<{ source: SubtitleCandidateSource; run: () => Promise<AssrtCandidate[]>; connector?: ConnectorSubtitleProvider }> = [];
     if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword, onIncomplete) });
     if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword, onIncomplete) });
@@ -165,18 +165,7 @@ export function createSubtitleProviderFromConfig(
   const assrt = config.assrtToken?.trim()
     ? new AssrtSubtitleProvider({
         token: config.assrtToken.trim(),
-        ...(sig
-          ? {
-              fetchJson: async (url: string) => {
-                const resp = await fetch(url, {
-                  headers: { Accept: "application/json" },
-                  signal: AbortSignal.any([sig, AbortSignal.timeout(15_000)]),
-                });
-                if (!resp.ok) throw new Error(`assrt request failed with HTTP ${resp.status}`);
-                return resp.json();
-              },
-            }
-          : {}),
+        ...(sig ? { signal: sig } : {}),
       })
     : undefined;
   const subdl = config.subdlApiKey?.trim()

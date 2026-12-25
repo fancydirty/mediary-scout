@@ -1279,6 +1279,11 @@ export function isUserDiscoveryRun(run: Pick<WorkflowRun, "kind" | "auditEvents"
     (run.kind === "type2_init" && event.type === "tracking_request_queued"));
 }
 
+function runnerSubtitleRoot(repo: WorkflowRepository): { subtitlesRootDir?: string } {
+  const { rootDir } = subtitleRoot(repo);
+  return rootDir === undefined ? {} : { subtitlesRootDir: rootDir };
+}
+
 export function buildAccountContextResolver(
   resolveRunTarget?: (
     accountId: string,
@@ -1342,6 +1347,7 @@ export function buildAccountContextResolver(
       llmConfig,
       ...(assrtToken === undefined ? {} : { assrtToken }),
       subtitleConfig,
+      ...runnerSubtitleRoot(getWorkflowRepository()),
       metadataProvider,
       titleResearch,
       ...(jevJudge === undefined ? {} : { jevJudge }),
@@ -1596,6 +1602,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (type2.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: type2.workflowRunId });
@@ -1619,6 +1626,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (series.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: series.workflowRunId });
@@ -1641,6 +1649,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (movie.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: movie.workflowRunId });
@@ -1665,6 +1674,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
     // A work with 待换 episodes skips the patrol, where TMDB sync normally happens.
     ...syncOption(),
   });
@@ -1689,6 +1699,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
 }
 
@@ -2014,6 +2025,7 @@ export async function getSubdlApiKey(
 export async function getAccountSubtitleConfig(
   settings: ScopedSettingsReader,
   repository?: WorkflowRepository,
+  mode: "use" | "inspect" = "use",
 ): Promise<SubtitleProviderConfig> {
   const accountId = settings.accountId;
   const [assrtToken, subdlApiKey] = await Promise.all([getAssrtToken(settings), getSubdlApiKey(settings)]);
@@ -2025,7 +2037,12 @@ export async function getAccountSubtitleConfig(
   try {
     const repo = repository ?? getWorkflowRepository();
     const supportsSubtitles = (item: Awaited<ReturnType<typeof listConnectorsForUi>>[number]) => item.manifest.capabilities.subtitles === "text-v1";
-    if (!(await listConnectorsForUi(repo, accountId)).some((item) => item.enabled && supportsSubtitles(item))) return config;
+    // Detail reads and capability announcements must not mint tickets or
+    // write connector health just because someone opened the subtitle panel.
+    if (mode === "inspect") {
+      const bindings = await readConnectorBindings(repo, accountId, item => item.enabled && supportsSubtitles(item));
+      return { ...config, connectors: bindings.filter(item => !missingSourceKey(item)).map(binding => subtitleOptions(binding)) };
+    }
     const enabled = await loadEnabledConnectorsWithSecrets(repo, accountId, supportsSubtitles);
     if (enabled.length === 0) return config;
     const ticketSecret = await getOrCreateSubtitleTicketSecret(repo);
@@ -2035,8 +2052,9 @@ export async function getAccountSubtitleConfig(
         ...subtitleOptions(binding, { repo, accountId }), accountId, ticketSecret,
       })),
     };
-  } catch {
-    console.warn(`[subtitles] could not load connector settings for ${accountId}`);
+  } catch (error) {
+    if (mode === "inspect" && !assrtToken && !subdlApiKey) throw error;
+    console.warn("[subtitles] could not load connector settings");
     return config;
   }
 }
@@ -3527,6 +3545,7 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       isPatrolPaused,
       ...(!isFakeWorkflowAdapter() ? { checkAcquisition: checkPatrolAcquisition } : {}),
       mayStartRun: mayStartPatrolWork,
+      ...runnerSubtitleRoot(repository),
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,

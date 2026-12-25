@@ -258,4 +258,36 @@ describe("connector subtitle search and detail", () => {
       await rm(rootDir, { recursive: true, force: true });
     }
   });
+
+  it("reports timeout for both stalled connector requests and HTTP 504", async () => {
+    const onObservation = vi.fn();
+    const incomplete: Array<string | undefined> = [];
+
+    // 1. HTTP 504
+    const provider504 = new ConnectorSubtitleProvider(config(
+      vi.fn<typeof fetch>(async () => new Response("gateway timeout", { status: 504 })),
+      { onObservation },
+    ));
+    expect(await provider504.search("Test", (issue) => incomplete.push(issue))).toEqual([]);
+    expect(incomplete).toEqual(["timeout"]);
+    expect(onObservation).toHaveBeenLastCalledWith("search", expect.objectContaining({ status: "failed", reason: "timeout" }));
+
+    // 2. Stalled request hitting the endpoint deadline
+    const timeoutController = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutController.signal);
+    try {
+      const stalled = vi.fn<typeof fetch>(async (_url, init) => {
+        queueMicrotask(() => timeoutController.abort(new DOMException("The operation timed out.", "TimeoutError")));
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+        });
+      });
+      const providerStalled = new ConnectorSubtitleProvider(config(stalled, { onObservation }));
+      expect(await providerStalled.search("Test", (issue) => incomplete.push(issue))).toEqual([]);
+      expect(incomplete).toEqual(["timeout", "timeout"]);
+      expect(onObservation).toHaveBeenLastCalledWith("search", expect.objectContaining({ status: "failed", reason: "timeout" }));
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
 });

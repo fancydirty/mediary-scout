@@ -1,7 +1,9 @@
 import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
-import { canManageCinema } from "../../../../lib/sync/access";
+import {
+  subtitleCapabilities, subtitleTracks, type SubtitleAvailability, type SubtitleCapabilities, type SubtitleOrigin,
+} from "../../../../lib/subtitle-service";
 import { readViewerActivity } from "../../../../lib/sync/viewer-activity";
 import { headers } from "next/headers";
 import { connection, NextResponse, type NextRequest } from "next/server";
@@ -74,6 +76,8 @@ export interface MediaSheetSubtitle {
   isHearingImpaired?: boolean;
   mediaSourceId?: string;
   source: "local" | "drive";
+  origin?: SubtitleOrigin;
+  availability?: SubtitleAvailability;
   deletable: boolean;
 }
 
@@ -88,6 +92,7 @@ export interface MediaSheetResponse {
   progressByEpisode: Record<string, EpisodePlaybackInfo>;
   isDemo: boolean;
   canConfigureSources?: boolean;
+  subtitleCapabilities?: SubtitleCapabilities;
   virtualEmbyEnabled: boolean;
   desktopPlayback?: boolean;
   autoplayNext?: boolean;
@@ -202,10 +207,9 @@ export async function GET(
     };
   }
 
-  const subtitles =
-    accountId && accountId !== "acct_unauthenticated" && repo.listLocalSubtitles
-      ? await repo.listLocalSubtitles({ accountId, tmdbId, mediaType })
-      : [];
+  const capabilities = await subtitleCapabilities(repo, accountId, mediaType, demo || !hasAuthenticatedAccount);
+  const subtitleTitle = { accountId, tmdbId, mediaType };
+  const subtitles = hasAuthenticatedAccount && !demo ? await subtitleTracks(repo, subtitleTitle, capabilities) : [];
 
   const savedDefaults =
     accountId && accountId !== "acct_unauthenticated" && typeof repo.getAccountSetting === "function"
@@ -365,10 +369,10 @@ export async function GET(
   }
   const formattedSubtitles = formatSheetSubtitles(
     [
-      ...subtitles.map((subtitle) => ({ ...subtitle, source: "local" as const, deletable: true })),
-      ...driveSubtitles.map((subtitle) => ({ ...subtitle, source: "drive" as const, deletable: false })),
+      ...subtitles.map((subtitle) => ({ ...subtitle, source: "local" as const })),
+      ...driveSubtitles.map((subtitle) => ({ ...subtitle, source: "drive" as const, origin: "drive" as const, availability: "needs_network" as const, deletable: false })),
     ],
-    savedDefaults,
+    { ...savedDefaults, ...managed?.subtitleSession?.preferences(subtitleTitle) },
   );
   const obtainedEpisodes =
     view.kind === "movie"
@@ -384,7 +388,7 @@ export async function GET(
           0,
         );
   const unindexedEpisodes = Math.max(0, obtainedEpisodes - indexedEpisodes);
-  const manager = !demo && hasAuthenticatedAccount && await canManageCinema(accountId, repo).catch(() => false);
+  const manager = capabilities.canConfigureSources;
   const repairable = canStream && hasUnindexedSeason && !view.acquiring && manager;
 
   const enrichmentTargets: TmdbEnrichmentTarget[] =
@@ -576,6 +580,7 @@ export async function GET(
       progressByEpisode,
       isDemo: demo,
       canConfigureSources: manager,
+      subtitleCapabilities: capabilities,
       virtualEmbyEnabled: mode === "server",
       desktopPlayback: mode === "desktop",
       ...(autoplayNext !== undefined ? { autoplayNext } : {}),
@@ -596,7 +601,7 @@ function isEpisodeAired(airDate: string | null | undefined, today: string, fallb
   return airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? airDate <= today : fallback;
 }
 
-type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; deletable: boolean; mediaSourceId?: string };
+type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };
 
 function formatSheetSubtitles(
   subtitles: readonly SheetSubtitleInput[],
@@ -679,7 +684,9 @@ function formatSheetSubtitles(
       isHearingImpaired: sub.isHearingImpaired,
       ...(sub.mediaSourceId ? { mediaSourceId: sub.mediaSourceId } : {}),
       source: sub.source ?? "local",
-      deletable: sub.source !== "drive",
+      origin: sub.origin,
+      availability: sub.availability,
+      deletable: sub.deletable,
     };
   });
 }

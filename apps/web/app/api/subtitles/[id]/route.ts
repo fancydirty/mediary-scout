@@ -1,4 +1,6 @@
-import { managedFor, mediaSignal, mediaDenial, subtitleRoot } from "../../../../lib/sync/v2-access";
+import { getCinemaRole } from "../../../../lib/sync/access";
+import { subtitleError } from "../../../../lib/subtitle-service";
+import { managedFor, mediaSignal, subtitleRoot, wakeProgressSync } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -19,7 +21,7 @@ import {
   type EpisodeCopy,
   type VirtualEmbyContext,
 } from "@media-track/workflow";
-import { SUBTITLE_NO_STORE, requireSubtitleApiAuth } from "../../../../lib/subtitle-api-auth";
+import { SUBTITLE_NO_STORE, requireSubtitleApiAuth, subtitleDenial } from "../../../../lib/subtitle-api-auth";
 import { getWorkflowRepository, isRemoteRequest } from "../../../../lib/workflow-runtime";
 import {
   getDownloadLinkCache,
@@ -86,7 +88,7 @@ export async function GET(
   const auth = await requireSubtitleApiAuth(request, { allowBearerRead: true });
   if (!auth.ok) return auth.response;
   const repository = getWorkflowRepository();
-  const denial = await mediaDenial(repository);
+  const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
   const signal = managedFor(repository)?.signal;
 
@@ -235,9 +237,10 @@ export async function GET(
       },
     });
   }
-  const record = repository.getLocalSubtitleById
+  const temporary = managedFor(repository)?.subtitleSession?.get(auth.accountId, trimmed);
+  const record = temporary?.record ?? (repository.getLocalSubtitleById
     ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
-    : null;
+    : null);
   if (!record) {
     return NextResponse.json(
       { error: "字幕不存在" },
@@ -250,9 +253,9 @@ export async function GET(
   const cinema = managedFor(repository);
   let bytes: Uint8Array | Buffer | null;
   try {
-    bytes = cinema?.activeDirectory
+    bytes = temporary?.bytes ?? (cinema?.activeDirectory
       ? await cinema.ensureLocalSubtitleFile(record)
-      : await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey });
+      : await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey }));
   } catch {
     if (signal?.aborted || (cinema && !cinema.activeDirectory)) {
       return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
@@ -363,7 +366,7 @@ export async function PATCH(
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
   const repository = getWorkflowRepository();
-  const denial = await mediaDenial(repository);
+  const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
   const signal = managedFor(repository)?.signal;
 
@@ -409,6 +412,28 @@ export async function PATCH(
       }
       isDefault = rawIsDefault;
     }
+  }
+
+  const session = managedFor(repository)?.subtitleSession;
+  const temporary = session?.get(auth.accountId, trimmed);
+  if (signal?.aborted) return subtitleError("partition_changed");
+  if (session && temporary) {
+    const { record } = temporary;
+    const settingKey = subtitleDefaultsSettingKey(record.mediaType, record.tmdbId);
+    const lockKey = `${auth.accountId}::${settingKey}`;
+    const result = await serializeSubtitleDefaultsWrite(lockKey, async () => {
+      if (signal?.aborted) return "aborted" as const;
+      const current = session.get(auth.accountId, trimmed);
+      if (!current) return "missing" as const;
+      const key = normalizeSubtitleScopeKey(current.record.seasonNumber, current.record.episodeCode);
+      if (isDefault || session.preferences(current.record)[key] === trimmed) {
+        session.setDefault(current.record, key, isDefault ? trimmed : undefined);
+      }
+      return "ok" as const;
+    });
+    if (result === "aborted") return subtitleError("partition_changed");
+    if (result === "missing") return NextResponse.json({ error: "字幕不存在" }, { status: 404, headers: SUBTITLE_NO_STORE });
+    return NextResponse.json({ ok: true, id: trimmed, isDefault }, { headers: SUBTITLE_NO_STORE });
   }
 
   if (trimmed.startsWith("dsub_")) {
@@ -517,6 +542,7 @@ export async function PATCH(
       else if (defaults[scopeKey] === trimmed) delete defaults[scopeKey];
       if (signal?.aborted) return false;
       await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(defaults));
+      if (isDefault && !signal?.aborted) session?.setDefault({ accountId: auth.accountId, ...scope }, scopeKey);
       return true;
     });
     return updated
@@ -546,13 +572,13 @@ export async function PATCH(
   const lockKey = `${auth.accountId}::${settingKey}`;
   const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {
     if (signal?.aborted) return false;
+    const currentRaw = await repository.getAccountSetting(auth.accountId, settingKey);
     const stillExists = repository.getLocalSubtitleById
       ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
       : null;
     if (!stillExists) {
       return false;
     }
-    const currentRaw = await repository.getAccountSetting(auth.accountId, settingKey);
     const nextMap = parseSubtitleDefaultsMap(currentRaw);
     const scopeKey = normalizeSubtitleScopeKey(stillExists.seasonNumber, stillExists.episodeCode);
     if (isDefault) {
@@ -562,6 +588,7 @@ export async function PATCH(
     }
     if (signal?.aborted) return false;
     await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(nextMap));
+    if (isDefault && !signal?.aborted) session?.setDefault(stillExists, scopeKey);
     return true;
   });
 
@@ -586,7 +613,7 @@ export async function DELETE(
   const auth = await requireSubtitleApiAuth(request, { mutating: true });
   if (!auth.ok) return auth.response;
   const repository = getWorkflowRepository();
-  const denial = await mediaDenial(repository);
+  const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
   const signal = managedFor(repository)?.signal;
 
@@ -603,8 +630,15 @@ export async function DELETE(
   if (signal?.aborted) {
     return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
   }
+  const temporary = managedFor(repository)?.subtitleSession;
+  if (temporary?.remove(auth.accountId, trimmed)) {
+    return NextResponse.json({ ok: true, id: trimmed }, { headers: SUBTITLE_NO_STORE });
+  }
+  const role = await getCinemaRole(auth.accountId, repository);
+  if (role !== "host" && role !== "standalone") return subtitleError("restricted");
+  if (signal?.aborted) return subtitleError("partition_changed");
   const deleted = await deleteLocalSubtitleFileAndRecord({
-    ...subtitleRoot(repository), repository,
+    ...subtitleRoot(repository), repository, signal,
     accountId: auth.accountId,
     id: trimmed,
   });
@@ -633,5 +667,7 @@ export async function DELETE(
     });
   }
 
+  if (signal?.aborted) return subtitleError("partition_changed");
+  wakeProgressSync(repository, auth.accountId);
   return NextResponse.json({ ok: true, id: deleted.id }, { headers: SUBTITLE_NO_STORE });
 }

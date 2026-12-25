@@ -8,6 +8,18 @@
 const ASSRT_BASE_URL = "https://api.assrt.net/v1";
 const ASSRT_FETCH_TIMEOUT_MS = 15000;
 
+export type SubtitleSearchIssue = "timeout" | "rate_limited" | "source_failed";
+export type SubtitleSearchWarning = (issue?: SubtitleSearchIssue) => void;
+export class SubtitleSourceHttpError extends Error {
+  constructor(readonly status: number) { super("Subtitle source HTTP " + status); }
+}
+export function subtitleSearchIssue(error: unknown): SubtitleSearchIssue {
+  if (error instanceof SubtitleSourceHttpError && error.status === 429) return "rate_limited";
+  if (error instanceof Error && error.name === "TimeoutError" ||
+      error instanceof SubtitleSourceHttpError && (error.status === 408 || error.status === 504)) return "timeout";
+  return "source_failed";
+}
+
 export type AssrtFetchJson = (url: string) => Promise<unknown>;
 
 export type SubtitleCandidateSource = "assrt" | "subdl" | "xunlei" | "connector";
@@ -56,6 +68,7 @@ export interface AssrtProviderPort {
 
 export interface AssrtSubtitleProviderOptions {
   token: string;
+  signal?: AbortSignal | undefined;
   fetchJson?: AssrtFetchJson;
 }
 
@@ -72,19 +85,20 @@ export class AssrtSubtitleProvider {
 
   constructor(options: AssrtSubtitleProviderOptions) {
     this.token = options.token;
-    this.fetchJson = options.fetchJson ?? defaultAssrtFetchJson;
+    this.fetchJson = options.fetchJson ?? ((url: string) => defaultAssrtFetchJson(url, options.signal));
   }
 
   /** Search assrt for a keyword. Returns [] on ANY miss/error (never throws). */
-  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
-    const failed = () => { onIncomplete?.(); return []; };
+  async search(keyword: string, onIncomplete?: SubtitleSearchWarning): Promise<AssrtCandidate[]> {
+    const failed = (issue: SubtitleSearchIssue = "source_failed") => { onIncomplete?.(issue); return []; };
     const url = `${ASSRT_BASE_URL}/sub/search?token=${encodeURIComponent(this.token)}&q=${encodeURIComponent(keyword)}&cnt=15`;
     let body: unknown;
     try {
       body = await this.fetchJson(url);
-    } catch {
-      return failed();
+    } catch (error) {
+      return failed(subtitleSearchIssue(error));
     }
+    if (isRecord(body) && body["status"] === 30900) return failed("rate_limited");
     if (!isRecord(body) || body["status"] !== 0) return failed();
     const sub = body["sub"];
     if (!isRecord(sub)) return failed();
@@ -153,10 +167,17 @@ export class AssrtSubtitleProvider {
   }
 }
 
-async function defaultAssrtFetchJson(url: string): Promise<unknown> {
-  const response = await fetch(url, { method: "GET", signal: AbortSignal.timeout(ASSRT_FETCH_TIMEOUT_MS) });
+async function defaultAssrtFetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  const timeoutSignal = AbortSignal.timeout(ASSRT_FETCH_TIMEOUT_MS);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    headers: { Accept: "application/json" },
+    signal: combinedSignal,
+  });
   if (!response.ok) {
-    throw new Error(`assrt request failed with HTTP ${response.status}`);
+    throw new SubtitleSourceHttpError(response.status);
   }
   return response.json();
 }

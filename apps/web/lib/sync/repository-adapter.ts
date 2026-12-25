@@ -277,6 +277,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const managed = this.options?.managed;
     if (managed) {
       if (managed.pullOnly || coll === "muse_msg" || coll === "muse_thread") return false;
+      // Short-lived subtitle commands have direct CAS receipts. Never merge
+      // or replay an expired query during a later sync or after a handoff.
+      if (coll === "setting" && key.startsWith("subtitle:")) return false;
       if (coll === "setting" && key === cueQueryKey(this.deviceId)) return true;
       if (personal(coll, key)) return key.startsWith(`personal:${this.deviceId}:`);
       if (managed.role !== "host") return false;

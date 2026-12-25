@@ -77,6 +77,8 @@ interface TvV2Common {
   assrtToken?: string;
   /** Multi-source subtitle config (assrt.net + SubDL). */
   subtitleConfig?: SubtitleProviderConfig;
+  /** Optional local subtitle storage directory override (defaults to MEDIA_TRACK_DATA_DIR/subtitles). */
+  subtitlesRootDir?: string;
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   /** Agent memory on/off (Settings → AI 模型, default on). When on, the repository
@@ -148,6 +150,7 @@ function localSubtitlePortOption(input: {
   seasons?: readonly number[];
   assrtToken?: string;
   subtitleConfig?: SubtitleProviderConfig;
+  subtitlesRootDir?: string;
 }): { localSubtitlePort?: LocalSubtitleLandingPort } {
   const effectiveCfg: SubtitleProviderConfig = {
     ...(input.subtitleConfig ?? {}),
@@ -164,6 +167,7 @@ function localSubtitlePortOption(input: {
       mediaType: input.title.type,
       ...(allowedSeasons && allowedSeasons.length > 0 ? { allowedSeasons } : {}),
       ...(allowedSeasons && allowedSeasons.length === 1 ? { defaultSeasonNumber: allowedSeasons[0] } : {}),
+      ...(input.subtitlesRootDir !== undefined ? { rootDir: input.subtitlesRootDir } : {}),
     }),
   };
 }
@@ -1924,6 +1928,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
   assrtToken?: string;
   /** Multi-source subtitle config (assrt.net + SubDL). */
   subtitleConfig?: SubtitleProviderConfig;
+  /** Optional local subtitle storage directory override (defaults to MEDIA_TRACK_DATA_DIR/subtitles). */
+  subtitlesRootDir?: string;
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   /** See TvV2Common.agentMemory. */

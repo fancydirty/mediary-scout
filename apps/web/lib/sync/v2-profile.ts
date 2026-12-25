@@ -85,6 +85,11 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
         }
         const db = await service.currentRepository();
         if (db === target) return fn.apply(target, args);
+        // Replication uses the partition repository directly. App-facing
+        // callers cannot turn viewer attachments into household DB writes.
+        if ((prop === "upsertLocalSubtitle" || prop === "deleteLocalSubtitle") && service.role !== "host") {
+          throw new CinemaError("host_required", 403);
+        }
         if (writes.has(prop) && !await service.maySchedule()) throw new CinemaError("host_required", 403);
         if (prop === "upsertConnectedStorage") {
           const row = args[0] as Parameters<WorkflowRepository["upsertConnectedStorage"]>[0];

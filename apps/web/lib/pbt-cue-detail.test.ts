@@ -19,8 +19,8 @@ beforeEach(() => {
   repo = new InMemoryWorkflowRepository();
 });
 const now = "2026-12-12T00:00:00Z";
-async function save(id: number, type: MediaTitle["type"], active = false, files: string[] = []) {
-  const title = { id: "tmdb_" + type + "_" + id, type, tmdbId: id, title: type, originalTitle: type, year: 2008, aliases: [] };
+async function save(id: number, type: MediaTitle["type"], active = false, files: string[] = [], posterPath?: string) {
+  const title = { id: "tmdb_" + type + "_" + id, type, tmdbId: id, title: type, originalTitle: type, year: 2008, aliases: [], ...(posterPath ? { posterPath } : {}) };
   const season = { id: title.id + "_s1", mediaTitleId: title.id, seasonNumber: 1, status: "active" as const,
     qualityPreference: "HD", storageDirectoryId: type, totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata" as const };
   const episodes = createEpisodeStates({ ...season, trackedSeasonId: season.id }).map(ep => ({ ...ep, obtained: true, verifiedFileIds: files }));
@@ -53,11 +53,11 @@ it("never starts external discovery for a missing playback target in either name
   expect(movieTargetFromTmdbId).not.toHaveBeenCalled();
 });
 
-it("uses the persisted season list for tracked titles without losing untracked seasons on a cold desktop process", async () => {
+it.each([true, false])("keeps persisted seasons on a cold desktop and requests missing artwork only (poster=%s)", async hasPoster => {
   vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
   vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
-  const id = 70702;
-  await save(id, "anime", false, ["sample"]);
+  const id = hasPoster ? 70702 : 70703;
+  await save(id, "anime", false, ["sample"], hasPoster ? "/cached.jpg" : undefined);
   await repo.upsertTmdbEnrichment({ tmdbKind: "tv", tmdbId: id, seasonNumber: 0,
     fetchedAt: new Date().toISOString(), titleData: { genres: [], studios: [], people: [],
       seasonSummaries: [{ seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 },
@@ -69,8 +69,11 @@ it("uses the persisted season list for tracked titles without losing untracked s
     expect(details).toMatchObject({ untrackedSeasonNumbers: [2], seasons: [
       { tracked: true, seasonNumber: 1 }, { tracked: false, seasonNumber: 2, totalEpisodes: 6, latestAiredEpisode: 2 },
     ] });
-    expect(fetch).not.toHaveBeenCalled();
+    if (hasPoster) expect(fetch).not.toHaveBeenCalled();
+    else expect(fetch).toHaveBeenCalledOnce();
+    fetch.mockClear();
     expect(await getDetailView(id, undefined, "anime", { playbackOnly: true })).toMatchObject({ untrackedSeasonNumbers: [] });
+    expect(fetch).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
 });
 

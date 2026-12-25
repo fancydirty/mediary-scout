@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { showSingleTrack } from "../components/media-sheet/browser-captions";
 import {
-  desktopSubtitle,
+  desktopSubtitle, desktopSubtitles,
   playbackSubtitles,
   rankPlaybackSubtitles,
   subtitleLabel,
@@ -96,4 +96,18 @@ it("controls leave room for subtitles without displacing hand-positioned signs",
     expect(dialogue.line).toBe("auto");
     expect(signs).toEqual(before);
   }
+});
+
+
+it("keeps a just-selected session track or saved local default inside the native player's 12-track input", () => {
+  fc.assert(fc.property(fc.integer({ min: 12, max: 40 }), n => {
+    const tracks = Array.from({ length: n }, (_, i) => ({ ...base, id: "lsub_" + i.toString(16).padStart(24,"0"),
+      userDefault: i === n - 2, origin: i === n - 1 ? "session" as const : "cinema" as const }));
+    const chosen = tracks.at(-1)!;
+    const list = desktopSubtitles(tracks, chosen.id);
+    expect(list[0]).toMatchObject({ id: chosen.id, isDefault: true });
+    expect(list.filter(t => t.isDefault)).toHaveLength(1);
+    expect(desktopSubtitles(tracks, "other-episode")[0]?.id).toBe(tracks[n - 2]!.id);
+    expect(chosen.userDefault).toBe(false);
+  }));
 });

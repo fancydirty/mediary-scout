@@ -13,7 +13,7 @@ import {
 } from "./discovery-evidence.js";
 import { createDiscoveryCredentialGuard, type DiscoveryCredentialGuard } from "./discovery-credentials.js";
 import { DISCOVERY_LIMITS, DiscoveryEndpointError, fetchDiscoveryJson, normalizeDiscoveryBaseUrl, type DiscoveryEndpointOptions } from "./discovery-endpoint.js";
-import type { AssrtCandidate, AssrtProviderPort, AssrtSubtitleFile, SubtitleCandidateRef } from "./subtitle-provider.js";
+import type { AssrtCandidate, AssrtProviderPort, AssrtSubtitleFile, SubtitleCandidateRef, SubtitleSearchWarning } from "./subtitle-provider.js";
 
 export const CONNECTOR_SYNTHETIC_MIN_ID = 3_000_000_001;
 export const CONNECTOR_SYNTHETIC_MAX_ID = 3_999_999_999;
@@ -96,12 +96,14 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
     return !query?.types || !mediaContext || query.types.includes(mediaContext.mediaType);
   }
 
-  private async record(stage: "search" | "fetch", observation: DiscoveryObservation, onIncomplete?: () => void) {
-    if (observation.status !== "empty" && observation.status !== "found") onIncomplete?.();
+  private async record(stage: "search" | "fetch", observation: DiscoveryObservation, onIncomplete?: SubtitleSearchWarning) {
+    if (observation.status !== "empty" && observation.status !== "found") {
+      onIncomplete?.(observation.reason === "timeout" || observation.reason === "rate_limited" ? observation.reason : "source_failed");
+    }
     try { await this.options.onObservation?.(stage, observation); } catch { /* Advisory only. */ }
   }
 
-  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: SubtitleSearchWarning): Promise<AssrtCandidate[]> {
     const { mediaContext, episode, query, connectorId: sourceId } = this.options;
     const input = { keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode !== undefined ? { episode } : {}) };
     const excluded = queryExclusion(query, input);
@@ -157,7 +159,12 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
       await this.record("search", discoveryObservation({ sourceId }, health, candidates.length, { received }), onIncomplete);
       return candidates;
     } catch (error) {
-      await this.record("search", discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0), onIncomplete);
+      const failure = discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0);
+      if (error instanceof DiscoveryEndpointError && error.status === 429) failure.reason = "rate_limited";
+      if (error instanceof DiscoveryEndpointError && (error.status === 408 || error.status === 504 || error.timedOut)) {
+        failure.reason = "timeout";
+      }
+      await this.record("search", failure, onIncomplete);
       return []; // External subtitles remain a soft goal, not an acquisition failure.
     }
   }
@@ -218,7 +225,12 @@ export class ConnectorSubtitleProvider implements AssrtProviderPort {
       await this.record("fetch", { sourceId, status: "found", count: 1 });
       return [{ filename: file.data.filename, url: "", inlineText: file.data.text }];
     } catch (error) {
-      await this.record("fetch", discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0));
+      const failure = discoveryObservation({ sourceId }, connectorFailure(sourceId, error), 0);
+      if (error instanceof DiscoveryEndpointError && error.status === 429) failure.reason = "rate_limited";
+      if (error instanceof DiscoveryEndpointError && (error.status === 408 || error.status === 504 || error.timedOut)) {
+        failure.reason = "timeout";
+      }
+      await this.record("fetch", failure);
       return [];
     }
   }

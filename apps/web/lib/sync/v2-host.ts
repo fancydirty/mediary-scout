@@ -2,7 +2,7 @@ import type { WorkflowRepository } from "@media-track/workflow";
 import {
   buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
   isTicketClaimLive, parseAcquireTicket, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
-  type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope,
+  type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope, type SyncVaultStatus,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY, wireHash } from "./projection";
 import { commitRuntimeRecord } from "./repository-adapter";
@@ -33,11 +33,14 @@ export async function readHostTicket(repo: WorkflowRepository, accountId: string
 
 /** The signed data session fences the CAS at the Worker. A forced successor
  * must still respect the last *issued* write window of the previous host. */
-export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTicket, "drainedTo" | "completed" | "times">>) {
+export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTicket, "drainedTo" | "completed" | "times">>,
+  observe?: (status: SyncVaultStatus) => void) {
   const { grant, repo, client, accountId } = ctx;
   if (grant.role !== "host" || grant.ownerSlot !== grant.slot) throw new CinemaError("host_required", 403);
-  const { serverTime, incarnation } = await client.status();
+  const status = await client.status();
+  const { serverTime, incarnation } = status;
   if (incarnation !== grant.incarnation || serverTime >= grant.verifiedLease.exp) throw new CinemaError("assignment_changed");
+  observe?.(status);
   const { row, ticket } = await readHostTicket(repo, accountId);
   const own = ticket?.holderDeviceId === grant.slot && ticket.hostEpoch === grant.hostEpoch;
   if (ticket && ticket.expiresAt > serverTime && !own) return null;

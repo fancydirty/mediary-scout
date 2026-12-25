@@ -1,11 +1,13 @@
+import { SubtitleSession } from "../subtitle-session";
+import { askForSubtitles, SubtitleHostBroker, type SubtitleCommand } from "./subtitle-delegation";
 import { hostname } from "node:os";
 import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
-  base64UrlToBytes, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
-  MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
+  base64UrlToBytes, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
+  MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
 import { CINEMA_STARTED_KEY } from "../cinema-start";
@@ -57,7 +59,7 @@ const vaultErased = (err: unknown) => err instanceof SyncVaultResetError ||
   err instanceof SyncHttpError && (err.code === "cinema_wiping" || err.code === "vault_reset");
 const revoked = (err: unknown) => vaultErased(err) || err instanceof SyncDeviceEvictedError ||
   err instanceof SyncHttpError && err.code === "device_evicted";
-class Offline extends Error {}
+class Offline extends Error { override name = "Offline"; }
 const transient = (err: unknown) => err instanceof Offline ||
   err instanceof SyncHttpError && (err.status === 408 || err.status === 429 || err.status >= 500) ||
   err instanceof Error && ["AbortError", "TimeoutError"].includes(err.name);
@@ -79,7 +81,7 @@ function syncRequestTimeoutMs(target: RequestInfo | URL): number {
   } catch {
     return SYNC_DEFAULT_TIMEOUT_MS;
   }
-  if (pathname.startsWith("/v2/blobs/")) return SYNC_BLOB_TIMEOUT_MS;
+  if (pathname.startsWith("/v2/blobs/") || pathname.startsWith("/v2/subtitle-inbox/")) return SYNC_BLOB_TIMEOUT_MS;
   if (pathname === "/v2/changes" || pathname === "/v2/push" || pathname === "/v2/pull" || pathname.startsWith("/v2/cinema/")) {
     return SYNC_DATA_TIMEOUT_MS;
   }
@@ -155,6 +157,17 @@ export class ManagedCinema {
   private activeWrites = 0;
   private destructiveInFlight = false;
   private syncProgress: ManagedSummary["syncProgress"];
+  readonly subtitleSession = new SubtitleSession();
+  private readonly subtitleBroker = new SubtitleHostBroker();
+  private subtitleActive = false;
+  private readonly subtitleWaiters: Array<{
+    run: () => void;
+    cancel: (err: unknown) => void;
+    cleanup: () => void;
+  }> = [];
+  private pendingSubtitleServe = false;
+  private subtitleServeQueue = Promise.resolve();
+  private supportsSubtitleDelegation = false;
   private readonly subtitleDownloads = new Map<string, Promise<Uint8Array>>();
   private readonly subtitlePathWrites = new Map<string, Promise<void>>();
   private readonly subtitleWrites = new Set<Promise<void>>();
@@ -415,6 +428,15 @@ export class ManagedCinema {
     clearTimeout(this.progressWake);
     this.progressWake = undefined;
     this.bucket.abort();
+    this.subtitleSession.clear();
+    this.subtitleBroker.clear();
+    this.pendingSubtitleServe = false;
+    while (this.subtitleWaiters.length) {
+      const waiter = this.subtitleWaiters.shift()!;
+      waiter.cleanup();
+      waiter.cancel(new CinemaError("partition_changed", 403));
+    }
+    this.supportsSubtitleDelegation = false;
     this.subtitleDownloads.clear();
     this.subtitlePathWrites.clear();
     this.bucket = new AbortController();
@@ -773,6 +795,167 @@ export class ManagedCinema {
     await this.save();
   }
 
+  get acceptsSubtitleUploads() {
+    return this.supportsSubtitleDelegation && this.inspect().decision.mayRunCinemaJobs;
+  }
+
+  get subtitleHost() {
+    const m = this.auth?.member;
+    return m?.ownerSlot && this.disk.phase === "mounted"
+      ? { v: 1 as const, hostId: m.ownerSlot, hostEpoch: m.hostEpoch, incarnation: m.incarnation } : null;
+  }
+
+  requestSubtitle(accountId: string, command: SubtitleCommand, signal: AbortSignal): Promise<SubtitleResult> {
+    const MAX_PENDING_SUBTITLE_WAITERS = 4;
+    const origin = this.signal;
+    const combined = AbortSignal.any([origin, signal]);
+    if (combined.aborted) {
+      return Promise.reject(combined.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    }
+    if (this.subtitleActive && this.subtitleWaiters.length >= MAX_PENDING_SUBTITLE_WAITERS) {
+      return Promise.reject(new CinemaError("busy", 503));
+    }
+    const scope = this.mediaScope;
+    const current = () => !origin.aborted && !this.stopped && this.mediaScope === scope && accountId === this.profile &&
+      this.disk.phase === "mounted" && (this.role === "viewer" || this.role === "standby") &&
+      this.inspect().decision.access.view === "cinema";
+    const startRequest = () => askForSubtitles({
+      signal: combined, now: () => this.estimatedServerNow(),
+      step: run => this.exclusive(async () => {
+        if (!current()) throw new CinemaError("partition_changed", 403);
+        if (!this.online) throw new CinemaError("offline", 503);
+        try {
+          const ctx = await this.context();
+          const result = await run(ctx, async () => {
+            await this.replica();
+            if (!current()) throw new CinemaError("partition_changed", 403);
+            const host = this.auth?.devices?.find(d => d.slot === ctx.grant.ownerSlot && d.role === "host");
+            if (classifyDevicePresence(host?.lastSeenAt, this.estimatedServerNow()) !== "online") throw new CinemaError("offline", 503);
+          });
+          if (!current()) throw new CinemaError("partition_changed", 403);
+          return result;
+        } catch (error) {
+          if (revoked(error) || expired(error) || error instanceof SyncHttpError &&
+              (error.status === 401 || error.code === "assignment_changed" || error.code === "needs_host")) {
+            await this.failure(error, scope);
+            throw new CinemaError("partition_changed", 403);
+          }
+          if (error instanceof Offline || error instanceof SyncHttpError &&
+              (error.status === 408 || error.status >= 500 && error.status !== 507)) {
+            await this.failure(error, scope);
+            throw new CinemaError("offline", 503);
+          }
+          throw error;
+        }
+      }),
+    }, command);
+
+    const runAndDrain = (resolve: (value: SubtitleResult) => void, reject: (reason?: unknown) => void) => {
+      this.subtitleActive = true;
+      startRequest().then(resolve, reject).finally(() => {
+        const next = this.subtitleWaiters.shift();
+        if (next) {
+          next.cleanup();
+          next.run();
+        } else {
+          this.subtitleActive = false;
+        }
+      });
+    };
+
+    if (!this.subtitleActive) {
+      return new Promise<SubtitleResult>((resolve, reject) => runAndDrain(resolve, reject));
+    }
+    return new Promise<SubtitleResult>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = this.subtitleWaiters.indexOf(waiter);
+        if (idx !== -1) this.subtitleWaiters.splice(idx, 1);
+        cleanup();
+        reject(combined.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      };
+      const cleanup = () => combined.removeEventListener("abort", onAbort);
+      const waiter = {
+        run: () => runAndDrain(resolve, reject),
+        cancel: reject,
+        cleanup,
+      };
+      this.subtitleWaiters.push(waiter);
+      combined.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async renewHostAndServeSubtitles(ctx: Awaited<ReturnType<ManagedCinema["context"]>>, announceOnly = false) {
+    this.ticket = await hostTicket(ctx, undefined, status => {
+      this.supportsSubtitleDelegation = status.subtitleVersion === 1;
+    });
+    if (!this.ticket || !this.supportsSubtitleDelegation) return;
+    const signal = this.signal;
+    try {
+      await this.subtitleBroker.serve({ ...ctx, profile: this.repository, signal,
+        now: () => this.estimatedServerNow(),
+        authorized: () => !signal.aborted && !this.stopped && !this.auth?.draining &&
+          this.epoch === ctx.grant.hostEpoch && this.inspect().decision.mayRunCinemaJobs,
+        peers: () => this.auth?.devices?.filter(d => d.role !== "host" && d.kind !== "tv").map(d => d.slot) ?? [],
+        replicate: async () => { await this.replica(); },
+      }, true);
+    } catch (error) {
+      // A superseded request cannot lock the entire cinema or poison patrol.
+      if (error instanceof SyncHttpError && (error.code === "conflict" || error.code === "forbidden" ||
+          error.status === 429 || error.status === 507) || error instanceof CinemaError && error.code === "subtitle_conflict") return;
+      throw error;
+    }
+    if (!announceOnly) this.pendingSubtitleServe = true;
+  }
+
+  private drainHostSubtitles(): Promise<void> {
+    const task = this.subtitleServeQueue.then(async () => {
+      const signal = this.signal;
+      if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining) return;
+      const hostEpoch = this.epoch;
+      if (hostEpoch === null || !this.supportsSubtitleDelegation || !this.ticket) return;
+      const buildRuntime = async () => {
+        const ctx = await this.context();
+        return {
+          ...ctx,
+          profile: this.repository,
+          signal,
+          now: () => this.estimatedServerNow(),
+          authorized: () => !signal.aborted && !this.stopped && !this.auth?.draining &&
+            this.epoch === hostEpoch && this.inspect().decision.mayRunCinemaJobs,
+          ticketValid: () => this.ticket !== null && this.supportsSubtitleDelegation,
+          peers: () => this.auth?.devices?.filter(d => d.role !== "host" && d.kind !== "tv").map(d => d.slot) ?? [],
+          replicate: async () => { await this.replica(); },
+        };
+      };
+      const initial = await this.exclusive(async () => {
+        if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
+            this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
+            !this.inspect().decision.mayRunCinemaJobs) return null;
+        return buildRuntime();
+      });
+      if (!initial) return;
+      try {
+        await this.subtitleBroker.serve({
+          ...initial,
+          withLock: fn => this.exclusive(async () => {
+            if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
+                this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
+                !this.inspect().decision.mayRunCinemaJobs) throw new CinemaError("partition_changed", 403);
+            const fresh = await buildRuntime();
+            return fn(fresh);
+          }),
+        }, false);
+      } catch (error) {
+        if (error instanceof SyncHttpError && (error.code === "conflict" || error.code === "forbidden" ||
+            error.status === 429 || error.status === 507) ||
+            error instanceof CinemaError && (error.code === "subtitle_conflict" || error.code === "partition_changed")) return;
+        throw error;
+      }
+    });
+    this.subtitleServeQueue = task.then(() => {}, () => {});
+    return task;
+  }
+
   async ensureLocalSubtitleFile(file: SubtitleFile): Promise<Uint8Array | null> {
     if (!this.activeDirectory || !permits(this.inspect().decision)) return null;
     try {
@@ -917,7 +1100,7 @@ export class ManagedCinema {
       this.auth!.member!.ready = true;
     }
     await this.save({ ...this.disk, phase: "mounted" });
-    if (!this.auth?.draining) this.ticket = await hostTicket(ctx);
+    if (!this.auth?.draining) await this.renewHostAndServeSubtitles(ctx, true);
     this.publish();
   }
 
@@ -1280,7 +1463,7 @@ export class ManagedCinema {
       }
       await this.replica(this.auth.draining !== undefined);
       if (context.grant.role === "host" && !this.auth.draining) {
-        this.ticket = await hostTicket(context);
+        await this.renewHostAndServeSubtitles(context, checkOnly);
         if (this.ticket && !checkOnly) {
           const changed = await acceptRequests(await hostOrders(context, t => this.execute(t)));
           const { answerCueQueries } = await import("./viewer-answer");
@@ -1325,10 +1508,18 @@ export class ManagedCinema {
       this.currentTask = entry;
       try {
         const extra = await this.perform(request);
-        return { ...await this.summary(), ...extra };
+        const serveSubtitles = this.pendingSubtitleServe;
+        if (serveSubtitles) this.pendingSubtitleServe = false;
+        return { reply: { ...await this.summary(), ...extra }, extra, serveSubtitles };
       } finally {
         if (this.currentTask === entry) this.currentTask = undefined;
       }
+    }).then(async ({ reply, extra, serveSubtitles }) => {
+      if (serveSubtitles && !this.stopped && !this.signal.aborted) {
+        await this.drainHostSubtitles();
+        return { ...await this.summary(), ...extra };
+      }
+      return reply;
     });
     entry = { task, tracker };
     if (request.op === "sync") {

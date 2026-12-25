@@ -1,3 +1,4 @@
+import { subtitleSearchIssue, SubtitleSourceHttpError, type SubtitleSearchIssue, type SubtitleSearchWarning } from "./subtitle-provider.js";
 /**
  * SubDL official free REST API subtitle client (`https://api.subdl.com/api/v1/subtitles`).
  * - Official API, zero CAPTCHA, supports precise `tmdb_id` + `languages=ZH` matching.
@@ -125,14 +126,20 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
     this.pathById.set(id, { path, filename });
   }
 
-  private async queryApi(params: URLSearchParams, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
-    const failed = () => { onIncomplete?.(); return []; };
+  private async queryApi(
+    params: URLSearchParams,
+    onIncomplete?: SubtitleSearchWarning,
+  ): Promise<{ candidates: AssrtCandidate[]; rateLimited: boolean }> {
+    const failed = (issue: SubtitleSearchIssue = "source_failed") => {
+      onIncomplete?.(issue);
+      return { candidates: [] as AssrtCandidate[], rateLimited: issue === "rate_limited" };
+    };
     const url = `${SUBDL_API_BASE}?${params.toString()}`;
     let body: unknown;
     try {
       body = await this.fetchJson(url);
-    } catch {
-      return failed();
+    } catch (error) {
+      return failed(subtitleSearchIssue(error));
     }
     if (!isRecord(body) || body["status"] !== true) return failed();
     const subs = body["subtitles"];
@@ -171,10 +178,10 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
       if (out.length >= 15) break;
     }
     if (!out.length && subs.length) onIncomplete?.();
-    return out;
+    return { candidates: out, rateLimited: false };
   }
 
-  async search(keyword: string, onIncomplete?: () => void): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: SubtitleSearchWarning): Promise<AssrtCandidate[]> {
     if (!this.apiKey) return [];
 
     const applyMediaParams = (params: URLSearchParams) => {
@@ -198,7 +205,7 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
       });
       applyMediaParams(tmdbParams);
       const byTmdb = await this.queryApi(tmdbParams, onIncomplete);
-      if (byTmdb.length > 0) return byTmdb;
+      if (byTmdb.candidates.length > 0 || byTmdb.rateLimited) return byTmdb.candidates;
     }
 
     const trimmed = keyword.trim();
@@ -210,7 +217,7 @@ export class SubdlSubtitleProvider implements AssrtProviderPort {
       subs_per_page: "15",
     });
     applyMediaParams(kwParams);
-    return this.queryApi(kwParams, onIncomplete);
+    return (await this.queryApi(kwParams, onIncomplete)).candidates;
   }
 
   async detailByExternalId(externalPath: string): Promise<AssrtSubtitleFile[]> {
@@ -236,7 +243,7 @@ async function defaultSubdlFetchJson(url: string, signal?: AbortSignal): Promise
     signal: combinedSignal,
   });
   if (!response.ok) {
-    throw new Error(`subdl request failed with HTTP ${response.status}`);
+    throw new SubtitleSourceHttpError(response.status);
   }
   return response.json();
 }
