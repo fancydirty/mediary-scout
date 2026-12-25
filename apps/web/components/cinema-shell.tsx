@@ -17,6 +17,7 @@ import { ActivityContext, useActivityPoll } from "./use-activity";
 import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
 import { CinemaDevices } from "./cinema-devices";
+import { DesktopUpdatePill } from "./desktop-update";
 import { CinemaAccountProvider, useCinemaAccount, type Status } from "./settings/sync-client";
 import { SyncDialogs } from "./settings/sync-dialogs";
 import { CinemaLock } from "./settings/cinema-lock";
@@ -270,6 +271,7 @@ function CinemaShellFrame({
           </nav>
 
           <div className="m2-topbar-right">
+            <DesktopUpdatePill />
             <button
               type="button"
               onClick={() => { setIsland(null); openSearch(""); }}

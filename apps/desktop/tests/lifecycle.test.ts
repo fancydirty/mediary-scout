@@ -41,6 +41,8 @@ describe("trayMenuState", () => {
     expect(ids(withUpdate.items)).toEqual(["open", "update", "status", "openAtLogin", "quit"]);
     const item = withUpdate.items.find((i) => i.id === "update");
     expect(item).toMatchObject({ label: "下载新版本 v2026.10.02", type: "normal", enabled: true });
+    const ready = trayMenuState({ openAtLogin: false, serverReady: true, update: { tag: "v2026.10.02", ready: true } });
+    expect(ready.items.find(i => i.id === "update")?.label).toBe("重启并完成更新 v2026.10.02");
     expect(ids(trayMenuState({ openAtLogin: false, serverReady: true, update: null }).items)).toEqual([
       "open",
       "status",

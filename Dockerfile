@@ -105,6 +105,7 @@ COPY --from=builder /app/apps/web/public ./apps/web/public
 # script is self-contained (raw pg + scrypt), so it needs no workflow dist (which
 # standalone bundles into .next and doesn't expose as a module).
 COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
+COPY --from=builder /app/scripts/restore-v2-snapshot.mjs ./scripts/restore-v2-snapshot.mjs
 # Records the git commit this image was built from. `docker compose exec web cat
 # BUILD_COMMIT` tells you exactly which code the running container serves — the host's
 # `git rev-parse HEAD` does NOT (a stale image can outlive a pulled HEAD). scripts/deploy.sh

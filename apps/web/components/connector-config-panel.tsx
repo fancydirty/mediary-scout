@@ -253,15 +253,19 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
 }
 
 export function LegacyDiscoveryUpgradeNotice({
-  legacyHint, connectorCount,
+  legacyHint, connectorCount, hasProwlarr, needsDriveSource, composeAddress,
 }: {
-  legacyHint: { hasDbLegacy: boolean; hasEnvLegacy: boolean };
+  legacyHint: { hasDbLegacy: boolean; hasEnvLegacy: boolean; upgradedFromV1?: boolean };
   connectorCount: number;
+  hasProwlarr?: boolean;
+  needsDriveSource?: boolean | undefined;
+  composeAddress?: string | undefined;
 }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [feedback, setFeedback] = useState<Feedback | null>(null);
-  if (!legacyHint.hasDbLegacy && (!legacyHint.hasEnvLegacy || connectorCount > 0)) return null;
+  const needsSource = Boolean(legacyHint.upgradedFromV1 && (needsDriveSource ?? (connectorCount === 0 && !hasProwlarr)));
+  if (!needsSource && !legacyHint.hasDbLegacy && (!legacyHint.hasEnvLegacy || connectorCount > 0)) return null;
 
   function dismiss() {
     setFeedback(null);
@@ -276,7 +280,11 @@ export function LegacyDiscoveryUpgradeNotice({
   return (
     <div className="mb-4 flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-y border-[var(--m2-rule-subtle)] py-3">
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-        <p>旧版搜索设置已停用。请保留原来的地址和配置，在「连接服务」中重新接入。</p>
+        {needsSource ? <>
+          <p className="font-semibold text-[var(--m2-ink)]">接入片源连接器</p>
+          <p>片库里的影片可以照常播放。要继续自动追更，请在「资源来源」中选择「连接服务」。</p>
+          <p>如果旧版搜索容器仍在同一网络运行，可填入 <code className="select-all">{composeAddress}</code>，也可以接入新连接器。</p>
+        </> : <p>旧版搜索设置已停用。请保留原来的地址和配置，在「连接服务」中重新接入。</p>}
         {legacyHint.hasEnvLegacy ? <p>旧版环境变量不再用于搜索。确认新连接可用后，可以移除旧配置。</p> : null}
         <p>如果旧版搜索服务与巡影一起部署，请先保留原容器和配置。清理孤立容器可能会移除旧服务。</p>
         <ActionFeedback feedback={feedback} />

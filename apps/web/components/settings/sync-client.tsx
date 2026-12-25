@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
-import { deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/device-summary";
+import { CLIENT_UPGRADE_MESSAGE, deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 
@@ -30,6 +30,7 @@ export async function submitSyncRequest(action: RequestAction, scope?: string): 
 }
 
 const errors: Record<string, string> = {
+  client_upgrade_required: CLIENT_UPGRADE_MESSAGE,
   invalid_email: "请检查邮箱地址。", invalid_input: "请检查输入的内容。",
   invalid_code: "验证码不对，请核对最新邮件。", otp_expired: "验证码已失效，请重新发送。",
   ticket_expired: "二维码已使用或已过期，请让主机重新显示。", mail_unavailable: "邮件暂时无法送达，请稍后再试。",
@@ -208,14 +209,14 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
           checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
         setAccount(details);
       }
-      if (action.op === "sync") {
+      if (action.op === "sync" && !next.upgradeRequired) {
         if (next.phase === "preparing" && next.preparingActive) {
           setNotice("已在后台继续加密上传片库…");
         } else {
           setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");
         }
       }
-      if (action.op === "check" && next.access.view === "locked") {
+      if (action.op === "check" && next.access.view === "locked" && !next.upgradeRequired) {
         setNotice(next.expired ? "同步仍处于暂停状态。" : "暂时无法确认影院状态。");
       }
       if (before && (before.access.view === "locked") !== (next.access.view === "locked")) router.refresh();

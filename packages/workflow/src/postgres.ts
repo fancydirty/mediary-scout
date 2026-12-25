@@ -1,4 +1,6 @@
 import pg from "pg";
+import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
+export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import type { Pool, PoolClient } from "pg";
 import {
@@ -559,7 +561,14 @@ export async function initializeWorkflowPostgresSchema(pool: Pool): Promise<void
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock($1)", [WORKFLOW_SCHEMA_ADVISORY_LOCK_KEY]);
+    const upgrade = await prepareV1Upgrade(client);
     await client.query(SCHEMA);
+    if (upgrade) {
+      await client.query(
+        "INSERT INTO app_settings (key, value) VALUES ('mediary_v2_upgraded_from_v1', $1) ON CONFLICT (key) DO NOTHING",
+        [upgrade],
+      );
+    }
     await client.query("COMMIT");
   } catch (error) {
     try {

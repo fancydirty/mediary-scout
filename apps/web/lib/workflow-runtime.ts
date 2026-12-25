@@ -94,6 +94,7 @@ import {
   extractLandedMediaEvents,
   refreshConfiguredMediaServers,
   createPostgresWorkflowRepositorySync,
+  MigrationSnapshotError,
   createSqliteWorkflowRepository,
   migrateLegacyCookieToDefaultAccount,
   resolveStorageBinding,
@@ -1205,7 +1206,8 @@ export async function recoverOrphanedRuns(): Promise<number> {
  * single global 115 cookie into a `connected_storages` row owned by the implicit
  * default account, with CIDs from the env the worker used to read. Single-user
  * deployments see no behavior change — the worker resolves the same cookie, just
- * from the per-account connection record. Best-effort; logged, never throws.
+ * from the per-account connection record. Only a failed pre-upgrade snapshot
+ * must stop startup. Ordinary transient DB failures recover on the next poll.
  */
 export async function runStartupMigrations(): Promise<void> {
   try {
@@ -1235,6 +1237,12 @@ export async function runStartupMigrations(): Promise<void> {
       console.log(`[media-track] backfilled connected_storage_id on ${filled} legacy row(s)`);
     }
   } catch (error) {
+    // A rejected Next instrumentation hook can leave standalone listening
+    // forever with HTTP 500. The snapshot transaction has already rolled back.
+    if (error instanceof MigrationSnapshotError) {
+      console.error("[media-track]", error.message);
+      process.exit(1);
+    }
     console.error(`[media-track] startup migration failed: ${String(error)}`);
   }
 }
@@ -2171,20 +2179,48 @@ export { resolveIsDesktop };
 const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
 export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
 
+function parseV1UpgradedAt(raw: string | null): number | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "string") {
+      const ts = Date.parse(parsed);
+      return Number.isFinite(ts) ? ts : null;
+    }
+    if (parsed && typeof parsed === "object" && "upgradedAt" in parsed &&
+        typeof (parsed as { upgradedAt?: unknown }).upgradedAt === "string") {
+      const ts = Date.parse((parsed as { upgradedAt: string }).upgradedAt);
+      return Number.isFinite(ts) ? ts : null;
+    }
+    return null;
+  } catch {
+    const ts = Date.parse(raw);
+    return Number.isFinite(ts) ? ts : null;
+  }
+}
+
 /** Migration UI only. Legacy settings no longer configure any provider. */
 export async function hasLegacyDiscoveryConfigHint(
   accountId: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ hasDbLegacy: boolean; hasEnvLegacy: boolean }> {
+): Promise<{ hasDbLegacy: boolean; hasEnvLegacy: boolean; upgradedFromV1?: true }> {
   if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return { hasDbLegacy: false, hasEnvLegacy: false };
   const repo = getWorkflowRepository();
   if (await repo.getAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY) === "1") {
     return { hasDbLegacy: false, hasEnvLegacy: false };
   }
-  const values = await Promise.all(LEGACY_DISCOVERY_CONFIG_KEYS.flatMap((key) => [
-    repo.getAccountSetting(accountId, key), repo.getSetting(key),
-  ]));
+  // The old compose injected the address itself. Upgrading the stack removes
+  // that environment variable without ever leaving a user setting behind.
+  const [upgrade, account, ...values] = await Promise.all([
+    repo.getSetting("mediary_v2_upgraded_from_v1"),
+    repo.getAccountById(accountId),
+    ...LEGACY_DISCOVERY_CONFIG_KEYS.flatMap(key => [repo.getAccountSetting(accountId, key), repo.getSetting(key)]),
+  ]);
+  const upgradedAtMs = parseV1UpgradedAt(upgrade);
+  const accountCreatedAtMs = account?.createdAt ? Date.parse(account.createdAt) : Number.NaN;
+  const createdAfterUpgrade = upgradedAtMs !== null && Number.isFinite(accountCreatedAtMs) && accountCreatedAtMs > upgradedAtMs;
   return {
+    ...(upgrade && !createdAfterUpgrade && (await repo.listConnectedStorages(accountId)).length > 0 ? { upgradedFromV1: true } : {}),
     hasDbLegacy: values.some((value) => Boolean(value?.trim())),
     hasEnvLegacy: Boolean(env.PANSOU_BASE_URL?.trim() || env.HAISOU_API_KEY?.trim()),
   };

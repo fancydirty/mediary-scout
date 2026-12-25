@@ -81,6 +81,36 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("v2 account and device controls", () => {
+  it("distinguishes a protocol pause from expiration or removal and keeps the last sync time", () => {
+    const paused = { ...active, upgradeRequired: true, online: false };
+    const html = render(paused);
+    expect(html).toContain("需要更新客户端后继续同步");
+    expect(html).toContain("上次同步于");
+    expect(html).not.toMatch(/暂时无法联网|通行证已到期|前往续费|已移出影院|已同步，内容是最新/);
+    expect(syncError("client_upgrade_required")).toBe("需要更新客户端后继续同步");
+    expect(render({ ...paused, access: { view: "locked", cause: "recheck" } }, createElement(CinemaLock)))
+      .toContain("需要更新客户端后继续同步");
+    const login = render({ ...solo, upgradeRequired: true });
+    expect(login).toContain("需要更新客户端后继续同步");
+    expect(login).toContain("用邮箱开通或登录");
+    const expiredUpgrading = { ...active, upgradeRequired: true, online: false, hostExpired: true,
+      access: { view: "solo" as const, scope: "current-host" as const, cloud: false as const } };
+    const expiredHtml = render(expiredUpgrading);
+    expect(expiredHtml).toContain("同步已暂停");
+    expect(expiredHtml).toContain("需要更新客户端后继续同步");
+    const expiredLock = render({ ...guest, upgradeRequired: true, access: { view: "locked", cause: "expired" } }, createElement(CinemaLock));
+    expect(expiredLock).toContain(lockCopy("expired", false)[0]);
+    expect(expiredLock).toContain("需要更新客户端后继续同步");
+    for (const cause of ["recheck", "needs-host"] as const) {
+      const mobileAccount = render({ ...guest, surface: "mobile", upgradeRequired: true, access: { view: "locked", cause } },
+        createElement(MobileAccount, { back: vi.fn() }));
+      expect(mobileAccount).toContain("需要更新客户端后继续同步");
+    }
+    const mobileExpired = render({ ...guest, surface: "mobile", upgradeRequired: true, access: { view: "locked", cause: "expired" } },
+      createElement(MobileAccount, { back: vi.fn() }));
+    expect(mobileExpired).toContain(lockCopy("expired", true)[0]);
+    expect(mobileExpired).toContain("需要更新客户端后继续同步");
+  });
   it("reports only committed page counts during join, without exposing the cursor", () => {
     const unjoined = { ...solo, phase: "account", hasCinema: true, passEnd: active.passEnd, mayBill: true };
     expect(renderConsent(unjoined)).not.toContain("m2-sync-progress");

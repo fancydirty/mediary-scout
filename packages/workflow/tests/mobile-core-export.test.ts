@@ -29,7 +29,7 @@ describe("generated @mediary/core package", () => {
     out = join(temp, "marked");
     await mkdir(out);
     await writeFile(join(out, ".mediary-core-target"), "test fixture\n");
-    const result = await exec("npm", ["run", "export:mobile-core", "--", "--out", out]);
+    const result = await exec(process.execPath, [exporter, "--out", out]);
     expect(result.stdout).toMatch(/AST gate passed/);
   }, 30_000);
   afterAll(async () => { if (temp) await rm(temp, { recursive: true, force: true }); });
@@ -70,6 +70,8 @@ describe("generated @mediary/core package", () => {
     expect(leaks).toEqual([]);
     const sync = await importOutput<Sync>(join(out, "sync.js"));
     expect(sync.MediarySyncV2Client.prototype).not.toHaveProperty("handoff");
+    expect(sync.MEDIARY_CLIENT_PROTOCOL).toBe(1);
+    expect(sync.SYNC_ERROR_CODES).toContain("client_upgrade_required");
   });
 
   it.each(["WebCrypto", "native"])("runs the emitted mobile client with %s signing against the memory transport", async kind => {

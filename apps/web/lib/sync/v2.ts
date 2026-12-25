@@ -7,13 +7,14 @@ import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRo
 import {
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
+  isClientUpgradeRequired as needsUpgrade,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
 import { CINEMA_STARTED_KEY } from "../cinema-start";
 import { CONFIG_KEY, Projection, wireHash } from "./projection";
 import { consent, importLocal, originRow, preview, sharedLoginWitnesses } from "./partition";
-import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
+import { recoverLegacySubtitleFile, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { DRIVE_MODES_KEY, credentialMode, hasUsableCredential, isPortableDriveKey, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CinemaError, decide, evidenceOf, permits, verifyEvidence, type AccessState, type Evidence } from "./v2-access";
 import { type AccountView, type ManagedAction, type ManagedReply, type ManagedSummary } from "./v2-actions";
@@ -153,6 +154,7 @@ export class ManagedCinema {
   private db: Awaited<ReturnType<typeof openPartition>> | undefined;
   private lease: VerifiedDeviceLease | null = null;
   private online = false;
+  private upgradeRequired = false;
   private ticket: HostTicket | null = null;
   private started: Promise<void> | undefined;
   private pending = Promise.resolve();
@@ -413,7 +415,7 @@ export class ManagedCinema {
           const timeout = AbortSignal.timeout(syncRequestTimeoutMs(target));
           const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
           try { return await (transport ?? fetch)(target, { ...init, cache: "no-store", signal }); }
-          catch { throw new Offline(); }
+          catch (err) { if (needsUpgrade(err)) throw err; throw new Offline(); }
         },
         ...(this.auth.scope ? { scope: this.auth.scope } : {}),
       });
@@ -526,7 +528,7 @@ export class ManagedCinema {
         if (!status.exists || status.incarnation !== ctx.grant.incarnation) throw new SyncVaultResetError();
       } catch (err) {
         await this.failure(err);
-        if (this.auth?.member && !transient(err)) await this.refresh();
+        if (this.auth?.member && !needsUpgrade(err) && !transient(err)) await this.refresh();
       }
     });
     const { decision, now } = this.inspect();
@@ -559,6 +561,7 @@ export class ManagedCinema {
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
       online: this.online, epoch: m?.hostEpoch ?? null, passEnd, hostExpired,
+      ...(this.upgradeRequired && { upgradeRequired: true }),
       purgeAt: auth?.account?.purgeAt ?? (expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null),
       serverNow: now, observedAt: auth?.observedAt ?? null, lastSuccessAt: auth?.lastSuccessAt ?? null,
       mayBill: decision.mayBill && !!auth?.account?.rights.mayBill, mayRequestOwnDeletion: holder,
@@ -611,6 +614,7 @@ export class ManagedCinema {
           this.bumpRevision();
         }
       } catch (err) {
+        if (needsUpgrade(err) && this.auth === auth) return this.pauseForUpgrade();
         if (err instanceof SyncHttpError && err.status === 401 &&
             this.auth === auth && auth.account?.sessionToken === token) {
           delete auth.account;
@@ -695,6 +699,7 @@ export class ManagedCinema {
       throw err;
     }
     this.lease = grant.verifiedLease;
+    this.upgradeRequired = false;
     this.online = true;
     this.sampleServerTime(grant.serverTime);
     if (!previous || previous.hostEpoch !== hostEpoch || previous.role !== role) {
@@ -762,6 +767,7 @@ export class ManagedCinema {
       if ("accountState" in result) {
         if (result.incarnation !== member.incarnation || result.hostEpoch < member.hostEpoch ||
             (result.role === "host") !== (result.ownerSlot === member.slot)) throw unavailable();
+        this.upgradeRequired = false;
         this.online = true;
         this.ticket = null;
         this.sampleServerTime(result.serverTime);
@@ -782,14 +788,26 @@ export class ManagedCinema {
       return true;
     } catch (err) {
       await this.failure(err);
+      if (needsUpgrade(err)) return false;
       if (!transient(err) && !revoked(err) && !expired(err)) throw err;
       return false;
     }
   }
 
+  // A protocol floor says nothing about membership. Keep the signed lease,
+  // mount, cursor, pending writes and receipts intact. The normal tick retries
+  // refresh, and the existing offline lease still bounds playback.
+  private pauseForUpgrade() {
+    if (this.upgradeRequired && !this.online) return;
+    this.upgradeRequired = true;
+    this.online = false;
+    this.publish();
+  }
+
   private async failure(err: unknown, expectedScope?: string) {
     if (!this.auth?.member || this.disk.phase === "purge_pending" || this.disk.hostRestorePending || retryable(err)) return;
     if (expectedScope && this.viewScope() !== expectedScope) return;
+    if (needsUpgrade(err)) return this.pauseForUpgrade();
     this.ticket = null;
     this.online = false;
     if (revoked(err)) {
@@ -845,6 +863,10 @@ export class ManagedCinema {
           if (!current()) throw new CinemaError("partition_changed", 403);
           return result;
         } catch (error) {
+          if (needsUpgrade(error)) {
+            await this.failure(error, scope);
+            throw error;
+          }
           if (revoked(error) || expired(error) || error instanceof SyncHttpError &&
               (error.status === 401 || error.code === "assignment_changed" || error.code === "needs_host")) {
             await this.failure(error, scope);
@@ -984,31 +1006,7 @@ export class ManagedCinema {
       (host ? this.preparingHost && this.db?.repo === host.repo : !!this.activeDirectory && permits(this.inspect().decision));
     if (!directory || !current()) return null;
     const rootDir = resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: directory });
-    const local = await readLocalSubtitleFile({ rootDir, storageKey });
-    if (local && await sha256Hex(local) === sha256) return local.length === sizeBytes && current() ? local : null;
-    if (!current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
-    // Identical content may belong to several different per-title paths.
-    const key = partitionId + ":" + sha256;
-    let download = this.subtitleDownloads.get(key);
-    if (!download) {
-      download = (async () => {
-        const ctx = host ?? await this.context();
-        if (!current()) throw unavailable();
-        try {
-          return await downloadSyncBlob({ client: ctx.client, keys: ctx.grant.keys, sha256 });
-        } catch (err) {
-          if (!host && !signal.aborted && !this.stopped && this.partitionId === partitionId &&
-              (revoked(err) || expired(err) || (err instanceof SyncHttpError && err.code === "needs_host"))) {
-            await this.exclusive(() => this.failure(err, expectedScope)).catch(() => {});
-          }
-          throw err;
-        }
-      })();
-      this.subtitleDownloads.set(key, download);
-    }
-    try {
-      const bytes = await download;
-      if (bytes.byteLength !== sizeBytes || !current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
+    const writePartitionFile = async (bytes: Uint8Array) => {
       const writeKey = `${partitionId}:${storageKey}:${sha256}`;
       let write = this.subtitlePathWrites.get(writeKey);
       if (!write) {
@@ -1021,6 +1019,37 @@ export class ManagedCinema {
         this.subtitlePathWrites.set(writeKey, write);
       }
       await write;
+    };
+    const local = await readLocalSubtitleFile({ rootDir, storageKey });
+    if (local && await sha256Hex(local) === sha256) return local.length === sizeBytes && current() ? local : null;
+    const recovered = await recoverLegacySubtitleFile({
+      rootDir, storageKey, sha256, sizeBytes, isCurrent: current, write: writePartitionFile,
+    });
+    if (recovered) return current() ? recovered : null;
+    if (!current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
+    // Identical content may belong to several different per-title paths.
+    const key = partitionId + ":" + sha256;
+    let download = this.subtitleDownloads.get(key);
+    if (!download) {
+      download = (async () => {
+        const ctx = host ?? await this.context();
+        if (!current()) throw unavailable();
+        try {
+          return await downloadSyncBlob({ client: ctx.client, keys: ctx.grant.keys, sha256 });
+        } catch (err) {
+          if (!host && !signal.aborted && !this.stopped && this.partitionId === partitionId &&
+              (needsUpgrade(err) || revoked(err) || expired(err) || (err instanceof SyncHttpError && err.code === "needs_host"))) {
+            await this.exclusive(() => this.failure(err, expectedScope)).catch(() => {});
+          }
+          throw err;
+        }
+      })();
+      this.subtitleDownloads.set(key, download);
+    }
+    try {
+      const bytes = await download;
+      if (bytes.byteLength !== sizeBytes || !current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
+      await writePartitionFile(bytes);
       return current() ? bytes : null;
     } finally {
       if (this.subtitleDownloads.get(key) === download) this.subtitleDownloads.delete(key);
@@ -1326,6 +1355,7 @@ export class ManagedCinema {
   }
 
   private async finishPurge() {
+    this.upgradeRequired = false;
     const { partition, installId, removed, remoteReleasePending } = this.disk;
     this.installKey?.fill(0);
     this.installKey = undefined;
@@ -1443,6 +1473,7 @@ export class ManagedCinema {
         await this.runPreparing(() => this.activateHost());
       } else {
         this.auth.account = await (await this.client()).me(this.owner());
+        this.upgradeRequired = false;
         this.online = true;
         await this.save();
       }
@@ -1517,16 +1548,35 @@ export class ManagedCinema {
       if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
       this.currentTask = entry;
       try {
-        const extra = await this.perform(request);
+        const extra = await this.perform(request).catch((err: unknown) => {
+          if (needsUpgrade(err)) {
+            this.pauseForUpgrade();
+            if (request.op === "sync" || request.op === "check") return {};
+          }
+          throw err;
+        });
         const serveSubtitles = this.pendingSubtitleServe;
         if (serveSubtitles) this.pendingSubtitleServe = false;
-        return { reply: { ...await this.summary(), ...extra }, extra, serveSubtitles };
+        const scope = this.viewScope();
+        return { reply: { ...await this.summary(), ...extra }, extra, serveSubtitles, scope };
       } finally {
         if (this.currentTask === entry) this.currentTask = undefined;
       }
-    }).then(async ({ reply, extra, serveSubtitles }) => {
+    }).then(async ({ reply, extra, serveSubtitles, scope }) => {
       if (serveSubtitles && !this.stopped && !this.signal.aborted) {
-        await this.drainHostSubtitles();
+        try {
+          await this.drainHostSubtitles();
+        } catch (err) {
+          if (needsUpgrade(err)) {
+            await this.exclusive(async () => {
+              if (this.viewScope() === scope) this.pauseForUpgrade();
+            });
+            if (request.op === "sync" || request.op === "check") {
+              return { ...await this.summary(), ...extra };
+            }
+          }
+          throw err;
+        }
         return { ...await this.summary(), ...extra };
       }
       return reply;
@@ -1593,6 +1643,7 @@ export class ManagedCinema {
       try {
         deletion = await receiptStatus(this.options, false);
       } catch (err) {
+        if (needsUpgrade(err)) throw err;
         if (err instanceof SyncHttpError && err.status === 401) {
           await clearReceipt(this.options);
           this.deletionPending = false;
@@ -1606,6 +1657,7 @@ export class ManagedCinema {
         }
         throw err;
       }
+      this.upgradeRequired = false;
       if (this.auth?.awaitingDeletion) {
         await this.keepHostWork(true, true);
         await this.purge();
@@ -1648,6 +1700,7 @@ export class ManagedCinema {
           throw new CinemaError("leave_before_switch");
         }
         this.rememberLogin(account);
+        this.upgradeRequired = false;
         this.online = true;
         await this.upgradeOwnerVerification(client, account);
         await this.save();
@@ -1824,6 +1877,7 @@ export class ManagedCinema {
           await this.save();
           try { await client.deleteAccount(owner, value); }
           catch (error) {
+            if (needsUpgrade(error)) throw error;
             if (!transient(error)) {
               await clearReceipt(this.options);
               this.deletionPending = false;
@@ -1836,6 +1890,7 @@ export class ManagedCinema {
             try {
               await receiptStatus(this.options, false);
             } catch (receiptError) {
+              if (needsUpgrade(receiptError)) throw receiptError;
               if (receiptError instanceof SyncHttpError && receiptError.status === 401) {
                 await clearReceipt(this.options);
                 this.deletionPending = false;
@@ -1911,7 +1966,7 @@ export class ManagedCinema {
     } catch (err) {
       if (!stale() && !this.auth?.draining && !retryable(err)) {
         await this.failure(err, captured.scope);
-        if (!stale() && !transient(err) && this.auth?.member) await this.refresh().catch(() => false);
+        if (!stale() && !needsUpgrade(err) && !transient(err) && this.auth?.member) await this.refresh().catch(() => false);
       }
       return false;
     }

@@ -22,7 +22,7 @@ export function onWindowClose(input: { isQuitting: boolean; keepRunning: boolean
 export function trayMenuState(input: {
   openAtLogin: boolean;
   serverReady: boolean;
-  update?: { tag: string } | null;
+  update?: { tag: string; ready?: boolean } | null;
 }): TrayMenuState {
   // 刻意只用中文短名(不是完整的「巡影 · Mediary Scout」):兄弟项都是
   // 「● 运行中」「开机自启」「退出」这种短标签,塞完整品牌名会突兀。
@@ -31,7 +31,7 @@ export function trayMenuState(input: {
   // 后才看到的,此时用户已知道点的是谁。
   const items: TrayItem[] = [{ id: "open", label: "打开 巡影", type: "normal", enabled: true }];
   if (input.update) {
-    items.push({ id: "update", label: `下载新版本 ${input.update.tag}`, type: "normal", enabled: true });
+    items.push({ id: "update", label: `${input.update.ready ? "重启并完成更新" : "下载新版本"} ${input.update.tag}`, type: "normal", enabled: true });
   }
   items.push(
     // The tray is only created after the server boots, so serverReady=false means the

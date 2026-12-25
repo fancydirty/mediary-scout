@@ -182,6 +182,37 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     expect(await repo.listActiveWorkflowRuns({ accountId, connectedStorageId: null })).toEqual([]);
   });
 
+  it("recognizes the compose-only 1.x default only for a bound account and honors dismissal", async () => {
+    await attachDrive(repo, "quark");
+    expect((await rt.hasLegacyDiscoveryConfigHint(accountId, live)).upgradedFromV1).toBeFalsy();
+    await repo.setSetting("mediary_v2_upgraded_from_v1", '{"file":"private.snapshot.json.gz"}');
+    expect((await rt.hasLegacyDiscoveryConfigHint("other", live)).upgradedFromV1).toBeFalsy();
+    expect(await rt.hasLegacyDiscoveryConfigHint(accountId, live)).toEqual({
+      upgradedFromV1: true, hasDbLegacy: false, hasEnvLegacy: false,
+    });
+    // Accounts created strictly after upgradedAt must not see the 1.x upgrade prompt.
+    const newAccountId = "acct_post_upgrade";
+    await repo.createAccount({
+      id: newAccountId, username: newAccountId, groupId: null, passwordHash: "unused", isOwner: false,
+      createdAt: "2026-10-02T00:00:00.000Z",
+    });
+    await repo.upsertConnectedStorage({
+      id: "cs_post_upgrade", accountId: newAccountId, provider: "quark", providerUid: "post_upgrade",
+      payload: { cookie: "session" }, createdAt: "2026-10-02T00:00:00.000Z",
+    });
+    await repo.setSetting("mediary_v2_upgraded_from_v1", JSON.stringify({ upgradedAt: "2026-10-01T00:00:00.000Z", file: "p.gz" }));
+    expect((await rt.hasLegacyDiscoveryConfigHint(newAccountId, live)).upgradedFromV1).toBeFalsy();
+    expect((await rt.hasLegacyDiscoveryConfigHint(accountId, live)).upgradedFromV1).toBe(true);
+    await repo.setSetting("mediary_v2_upgraded_from_v1", "2026-10-01T00:00:00.000Z");
+    expect((await rt.hasLegacyDiscoveryConfigHint(newAccountId, live)).upgradedFromV1).toBeFalsy();
+    expect((await rt.hasLegacyDiscoveryConfigHint(accountId, live)).upgradedFromV1).toBe(true);
+    await repo.setSetting("mediary_v2_upgraded_from_v1", '{"file":"private.snapshot.json.gz"}');
+    const { dismissLegacyDiscoveryUpgradeHintAction } = await import("../app/actions");
+    expect(await dismissLegacyDiscoveryUpgradeHintAction()).toEqual({ ok: true });
+    expect((await rt.hasLegacyDiscoveryConfigHint(accountId, live)).upgradedFromV1).toBeFalsy();
+    expect(await repo.getSetting("mediary_v2_upgraded_from_v1")).toContain("private.snapshot.json.gz");
+  });
+
   it("hides both legacy hints on dismissal without deleting the settings", async () => {
     await attachDrive(repo, "quark");
     const keys = ["pansou_base_url", "haisou_api_key", "pansou_last_probe"];

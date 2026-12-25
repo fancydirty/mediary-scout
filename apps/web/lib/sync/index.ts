@@ -7,6 +7,7 @@ import { managedFor } from "./v2-access";
 import { WRITE_TTL } from "./v2-host";
 import { getCinemaRole } from "./access";
 import { buildRoster } from "./roster";
+import { CLIENT_UPGRADE_MESSAGE } from "./device-summary";
 import { CONFIG_KEY } from "./projection";
 import {
   localTicket, QUARANTINED_ACQUISITION_MESSAGE, ticketKeyFor, viewOrders, type AcquisitionOrder,
@@ -67,7 +68,8 @@ export async function getSyncStatusSnapshot(accountId?: string): Promise<SyncSta
   return {
     enabled, deviceId, deviceLabel: state?.localLabel ?? "", role: role === "host" ? "primary" : "follower",
     cinemaRole: state?.access.view === "locked" ? "quarantined" : role, vaultId: typeof config.vaultId === "string" ? config.vaultId : null,
-    cursor: Number(config.cursor ?? 0), lastSyncAt: at, lastSyncResult: at ? { ...service?.lastCycle, at, ok: !!state?.online } : null,
+    cursor: Number(config.cursor ?? 0), lastSyncAt: at, lastSyncResult: at ? { ...service?.lastCycle, at, ok: !!state?.online,
+      ...(state?.upgradeRequired && { message: CLIENT_UPGRADE_MESSAGE }) } : null,
     patrolLease: { holderDeviceId: hostId ?? null, holderIsSelf: role === "host", expiresAtMs: deadline ?? null, active: !!deadline },
     drives: enabled ? (await repo.listConnectedStorages(ctx.accountId)).map(d => drivePolicy(d, modes)) : [],
     ...(hostId ? { cinema: { hostId, rev: state!.epoch!, standbyIds: [], times: [] } } : {}),
@@ -125,6 +127,7 @@ export async function runMediarySyncNow(accountId?: string, options?: { primaryO
       return { ok: false, code: "not_enabled", message: "此设备未启用这项同步操作。" };
     }
     const result = await service.action({ op: options?.replicaOnly ? "check" : "sync" });
+    if (result.upgradeRequired) return { ok: false, code: "client_upgrade_required", message: CLIENT_UPGRADE_MESSAGE };
     if (result.access.view !== "cinema" || !result.online) return { ok: false, code: "recheck", message: "请联网确认同步状态。" };
     return { ok: true, status: await getSyncStatusSnapshot(ctx.accountId) };
   } catch { return { ok: false, code: "sync_failed", message: "同步未完成，请稍后重试。" }; }

@@ -1,4 +1,5 @@
 import type { CinemaInput, CinemaEdition } from "../../desktop/src/cinema-types";
+import type { DesktopUpdateBridge } from "../../desktop/src/update-check";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { consecutiveEpisode, episodeInSeason, resumeSeconds } from "./episode-continuation";
 import { normalizePlayableSource } from "../components/media-sheet/playback-target";
@@ -33,7 +34,7 @@ export interface DevicePreferences {
   subtitleSize: "sm" | "md" | "lg";
 }
 
-interface DesktopMpvBridge {
+interface DesktopMpvBridge extends Partial<DesktopUpdateBridge> {
   getDevicePreferences?: () => Promise<DevicePreferences>;
   setDevicePreference?: (key: keyof DevicePreferences, value: boolean | number | string) => Promise<DevicePreferences>;
   isDesktop?: boolean;

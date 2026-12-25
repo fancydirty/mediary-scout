@@ -16,6 +16,7 @@ import {
 } from "./installation.js";
 import { base64UrlToBytes, deriveCinemaKeys, sha256Hex, type CinemaKeys } from "./key.js";
 
+export const MEDIARY_CLIENT_PROTOCOL = 1;
 type NativeSurface = Exclude<Surface, "portal">;
 type Purpose = "login" | "switch_host" | "wipe_cinema" | "delete_account";
 export interface CinemaSnapshot {
@@ -188,6 +189,7 @@ export class MediarySyncV2Client {
 
   protected headers() {
     const h = new Headers({ "X-Mediary-Client-Proof": this.#installation.clientProof });
+    h.set("X-Mediary-Client-Protocol", String(MEDIARY_CLIENT_PROTOCOL));
     if (this.#opts.platform) h.set("X-Mediary-Platform", this.#opts.platform);
     if (this.#scope) h.set("X-Mediary-Scope", this.#scope);
     return h;
@@ -214,8 +216,11 @@ export class MediarySyncV2Client {
           throw signal.reason;
         }
         if (response.redirected || response.type === "opaqueredirect") throw malformed();
-        if (method === "HEAD" && (response.status === 404 || response.ok)) return response.ok as T;
         const rawCode = response.headers.get("X-Mediary-Sync-Error");
+        if (response.status === 426 || rawCode === "client_upgrade_required") {
+          throw new SyncHttpError(426, response.headers.get("Retry-After"), "client_upgrade_required");
+        }
+        if (method === "HEAD" && (response.status === 404 || response.ok)) return response.ok as T;
         if (!response.ok) {
           const conflict = cas && response.status === 409 && !rawCode;
           let body: unknown;
@@ -229,7 +234,7 @@ export class MediarySyncV2Client {
               "conflict" in body && "serverTime" in body && Number.isSafeInteger(body.serverTime)) return body as T;
           const candidate = rawCode ?? (body && typeof body === "object" && "error" in body ? body.error : null);
           const code = SYNC_ERROR_CODES.find(item => item === candidate) as SyncErrorCode | undefined;
-          throw new SyncHttpError(response.status, response.headers.get("Retry-After"), code ?? null);
+          throw new SyncHttpError(code === "client_upgrade_required" ? 426 : response.status, response.headers.get("Retry-After"), code ?? null);
         }
         if (response.status === 204) return undefined as T;
         if (blob && method === "GET") return await readResponseBytes(response, inbox ? SUBTITLE_INBOX_MAX : MAX_ENCRYPTED_BLOB_BYTES, { signal }) as T;

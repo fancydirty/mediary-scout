@@ -9,7 +9,7 @@ Mediary Scout 有两种部署方式:
 | 部署 | 下载 DMG / EXE 安装 | `docker compose up -d` |
 | 下载 | [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases) | 本指南下方 |
 
-**桌面版**:去 [Releases](https://github.com/fancydirty/mediary-scout/releases) 下载 `.dmg` 或 `.exe`,打开安装,启动后在设置里配网盘和 AI 模型即可,有新版本时应用会提示你下载。详见 [README → 安装](../README.md#安装)。
+**桌面版**可从 [Releases](https://github.com/fancydirty/mediary-scout/releases) 下载 `.dmg` 或 `.exe`。装好带更新功能的版本后，macOS 会在后台下载并验证新版本。点击顶栏「重启更新」才会停止播放、备份 SQLite 并替换应用。直接从磁盘映像启动、应用目录不可写或验证未通过时，请手动安装。Windows 安装包尚未签名，只提供手动下载。详见 [README → 安装](../README.md#安装)。
 
 **Docker 版**:继续往下看。
 
@@ -378,6 +378,24 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 只有更新助手容器挂 Docker socket。它不映射任何端口，只接受「更新到这个发布标签」，令牌只有 web 容器能读。更新助手不会更新自己：一键更新只替换 web 容器。某个版本如果改了 `updater/`，发布说明会写明，那时在部署目录运行 `docker compose up -d --build updater`；运行 `./scripts/deploy.sh` 时它也会一并重建。
 
 ## 备份与恢复（pgdata）
+
+### 从 1.x 升级与回退
+
+2.0 首次启动时会在改表前锁定旧表，把当前 PostgreSQL schema 的快照写入数据卷的 `/app/data/backups/pre-v2-*.snapshot.json.gz`，保留最近 5 份。备份失败会中止启动，请检查卷权限、空间及旧表结构。全新安装和已升级的库跳过此步骤。仅在已有可恢复的独立备份时，才考虑用 `MEDIA_TRACK_V2_MIGRATION_BACKUP=0` 显式跳过。快照含账号、网盘凭据等敏感信息，压缩和校验不能替代加密保管。
+
+旧版影片可以照常播放。需要自动追更时，可在「设置 → 网盘与片源 → 资源来源」重新连接仍在运行的旧搜索服务，或接入新连接器。旧网页会话需要重新登录。
+
+**回退会覆盖目标库中升级以来的改动。** 先另存当前数据库及数据卷，停止所有写入者，保留 PostgreSQL 和 2.0 的 Web 镜像。以下命令使用该镜像内的脚本，第一条恢复命令只校验文件。
+
+```bash
+docker compose stop web
+docker compose run --rm --no-deps web node scripts/restore-v2-snapshot.mjs --latest --dry-run
+docker compose run --rm --no-deps web node scripts/restore-v2-snapshot.mjs --latest
+```
+
+可用 `--file /app/data/backups/<文件名>` 指定快照。默认恢复到快照中的 schema，`--schema <名称>` 可指定另一已存在的目标 schema。恢复成功后再启动匹配的 1.x 版本。再次启动 2.0 会重新升级。此快照只含数据库表，字幕文件、同步密钥和远程访问身份仍需单独备份。
+
+### 数据卷与日常备份
 
 使用 Tailscale 时请加密备份同一数据卷中的 `/app/data/tailnet/`，包括节点密钥及启用状态。不要共享、提交到仓库或同时在多台主机使用这份身份。迁移前先停止旧主机。仅恢复数据库不会恢复私网设备身份。
 

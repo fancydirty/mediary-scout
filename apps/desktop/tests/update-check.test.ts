@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   decideUpdateNotice,
   parseLatestRelease,
+  PUBLIC_RELEASE_NOTES_PAGE,
+  PUBLIC_RELEASES_LATEST_PAGE,
+  RELEASES_REPO,
   shouldCheckForUpdate,
   UPDATE_CHECK_INTERVAL_MS,
 } from "../src/update-check.js";
@@ -22,6 +25,8 @@ describe("parseLatestRelease", () => {
       tag: "v2026.10.02",
       version: "2026.1002.0",
       pageUrl: PAGE,
+      dmgAsset: { name: "Mediary.Scout-2026.1002.0-arm64.dmg", size: null, url: DOWNLOAD + "/Mediary.Scout-2026.1002.0-arm64.dmg" },
+      exeAsset: { name: "Mediary.Scout.Setup.2026.1002.0.exe", size: null, url: DOWNLOAD + "/Mediary.Scout.Setup.2026.1002.0.exe" },
     });
   });
 
@@ -42,10 +47,23 @@ describe("parseLatestRelease", () => {
       expect(parseLatestRelease(body)).toBeNull();
     }
   });
+
+  it("allows missing or null digest while rejecting malformed digests and shares public URLs", () => {
+    expect(parseLatestRelease({
+      tag_name: "v2026.10.02",
+      assets: [{ ...asset("a.dmg"), digest: null }, { ...asset("a.exe"), digest: undefined }],
+    })).not.toBeNull();
+    expect(parseLatestRelease({
+      tag_name: "v2026.10.02",
+      assets: [{ ...asset("a.dmg"), digest: 123 }, asset("a.exe")],
+    })).toBeNull();
+    expect(PUBLIC_RELEASES_LATEST_PAGE).toBe(`https://github.com/${RELEASES_REPO}/releases/latest`);
+    expect(PUBLIC_RELEASE_NOTES_PAGE).toBe(`https://github.com/${RELEASES_REPO}/tree/main/release-notes`);
+  });
 });
 
 describe("decideUpdateNotice", () => {
-  const latest = { tag: "v2026.10.02", version: "2026.1002.0", pageUrl: PAGE };
+  const latest = parseLatestRelease({ tag_name: "v2026.10.02", assets: [asset("a.dmg"), asset("a.exe")] })!;
 
   it("offers a newer release, and notifies once per release", () => {
     expect(decideUpdateNotice({ latest, currentVersion: "2026.928.0", notifiedTag: null })).toEqual({

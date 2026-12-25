@@ -11,6 +11,7 @@ export interface DeviceSource {
   role: Role;
   access: Access;
   online: boolean;
+  upgradeRequired?: boolean;
   observedAt: number | null;
   serverNow: number;
   lastSuccessAt: number | null;
@@ -52,9 +53,9 @@ export function deviceSummary(source: DeviceSource) {
   const locked = access.view === "locked";
   const expired = access.view === "solo" && access.scope === "current-host" && source.hostExpired === true ||
     locked && access.cause === "expired";
-  const fresh = source.online && observedAt != null && serverNow >= observedAt - 60_000 &&
+  const fresh = !source.upgradeRequired && source.online && observedAt !== null && serverNow >= observedAt - 60_000 &&
     serverNow - observedAt <= PRESENCE_ONLINE_WINDOW_MS;
-  const active = enabled && phase === "mounted" && access.view === "cinema" && access.role === role && access.until > serverNow;
+  const active = !source.upgradeRequired && enabled && phase === "mounted" && access.view === "cinema" && access.role === role && access.until > serverNow;
   const devices = !locked && enabled ? source.devices ?? [] : [];
   const used = devices.length;
   const roster: DeviceRow[] = devices.map((d, i) => ({
@@ -75,6 +76,7 @@ export function deviceSummary(source: DeviceSource) {
         syncProgress: { pulled: source.syncProgress.pulled, hasMore: source.syncProgress.hasMore },
       }),
     ...(source.preparingActive ? { preparingActive: true } : {}),
+    ...(source.upgradeRequired ? { upgradeRequired: true } : {}),
     ...(source.preparingError ? { preparingError: source.preparingError } : {}),
     holder, mayBill: surface !== "mobile" && holder && source.mayBill,
     canIssue: readyHost && used < MAX_GROUP_DEVICES,
@@ -83,6 +85,7 @@ export function deviceSummary(source: DeviceSource) {
 }
 
 export type DeviceSummary = ReturnType<typeof deviceSummary>;
+export const CLIENT_UPGRADE_MESSAGE = "需要更新客户端后继续同步";
 
 export function deviceWarning(s: DeviceSummary): "soon" | "expired" | null {
   if (!s.enabled || s.surface === "mobile" || s.phase !== "mounted" || s.role !== "host") return null;

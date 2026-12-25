@@ -2,7 +2,7 @@ import {
   hashSyncEnvelope, syncRecordKey, type LocalSyncRecord, type RemoteSyncApplication, type SyncApplyBatch, type SyncCheckpoint,
   type SyncStorageAdapter,
 } from "./adapter.js";
-import { MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncChange, type SyncStoredRecord } from "./client.js";
+import { isClientUpgradeRequired, MAX_ENCRYPTED_BLOB_BYTES, SYNC_BATCH_LIMIT, SyncHttpError, type DevicePresence, type SyncBatchWrite, type SyncChange, type SyncStoredRecord } from "./client.js";
 import { assertDeviceNotTombstoned, openSyncBlob, openSyncRecord, sealSyncBlob, sealSyncRecord, SyncCryptoError, type SyncEnvelope } from "./codec.js";
 import { sanitizeDriveEnvelope } from "./drive.js";
 import { advanceHlcLocal, compareHlc, deriveBlobId, deriveEntityKey, deviceShortId, isHlc, isSyncCollection, receiveHlcRemote, type Hlc, type SyncCollection } from "./identity.js";
@@ -34,7 +34,7 @@ const evictedDeviceError = () => new SyncDeviceEvictedError("This device was rem
 const vaultResetError = () => new SyncVaultResetError("Remote sync vault was wiped or recreated");
 
 export function mapSyncHttpError(error: unknown): unknown {
-  if (!(error instanceof SyncHttpError)) return error;
+  if (!(error instanceof SyncHttpError) || isClientUpgradeRequired(error)) return error;
   if (error.code === "vault_reset") return vaultResetError();
   if ((error.status === 403 || error.status === 410) && error.code === "device_evicted") return evictedDeviceError();
   if ((error.status === 403 || error.status === 409) && error.code === "device_limit_reached") return new SyncDeviceLimitError("The sync group has reached its device limit");

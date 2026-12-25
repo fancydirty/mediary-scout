@@ -440,6 +440,33 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Hash final signed DMG and Windows installer
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # Normalize spaces before hashing so the manifest matches GitHub asset names.
+          for file in *.dmg *.exe; do
+            test -s "$file"
+            name="${file// /.}"
+            if [[ "$name" != "$file" ]]; then
+              test ! -e "$name"
+              mv -- "$file" "$name"
+            fi
+          done
+          dmgs=( *.dmg )
+          exes=( *.exe )
+          if [[ ${#dmgs[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .dmg artifact, found ${#dmgs[@]}: ${dmgs[*]-none}"
+            exit 1
+          fi
+          if [[ ${#exes[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .exe artifact, found ${#exes[@]}: ${exes[*]-none}"
+            exit 1
+          fi
+          sha256sum -- "${dmgs[0]}" "${exes[0]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
       # A newly created Release becomes Latest unless we say otherwise. Re-publishing an
       # older tag must not steal Latest from a newer date release.
       - name: Decide whether this release is Latest
@@ -471,5 +498,6 @@ jobs:
           files: |
             dist/*.dmg
             dist/*.exe
+            dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: false

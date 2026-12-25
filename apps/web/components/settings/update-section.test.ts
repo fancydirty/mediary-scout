@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { UpdateView } from "../../lib/update-state";
 import type { UpdaterStatus } from "../../lib/updater-client";
+import { PUBLIC_RELEASE_NOTES_PAGE } from "../../lib/release-version";
+import { resolveDesktopUpdateView } from "../desktop-update";
 import { nextPollStep } from "./update-actions";
 import { ReleaseBlock, UpdateTab } from "./update-section";
 
@@ -60,6 +62,8 @@ describe("UpdateTab on desktop", () => {
       view: view({ available: newer, status: "available", download: { url: DMG.replace(".dmg", ".exe"), file: "exe" } }),
     });
     expect(html).toContain("下载后运行安装包，它会先关掉正在运行的巡影再安装");
+    expect(html).toContain("Windows 安装包尚未签名，请手动下载");
+    expect(html).not.toContain("重启并完成更新");
   });
 
   it("shows nothing extra when already on the newest release", () => {
@@ -77,6 +81,48 @@ describe("UpdateTab on desktop", () => {
     const html = render({ desktop: false, view: view({ available: newer, status: "available" }) });
     expect(html).not.toContain("下载新版本");
     expect(html).not.toContain("releases/latest");
+  });
+
+  it("prioritizes error state over stale SSR tag and hides unverified DMG instructions", () => {
+    const errVm = resolveDesktopUpdateView({
+      state: { status: "error", canRestartToUpdate: false },
+      status: "available",
+      tag: "v2026.10.02",
+      download: { url: DMG, file: "dmg" },
+    });
+    expect(errVm.message).toBe("检查更新失败，请稍后重试。");
+    expect(errVm.asset).toBeNull();
+    expect(errVm.checkLabel).toBe("重新检查");
+
+    const verifyVm = resolveDesktopUpdateView({
+      state: { status: "manual", reason: "verification", tag: "v2026.10.02", canRestartToUpdate: false },
+      status: "available",
+      tag: "v2026.10.02",
+      download: { url: DMG, file: "dmg" },
+    });
+    expect(verifyVm.message).toBe("安装包安全签名校验未通过，已拦截自动更新。");
+    expect(verifyVm.asset).toBeNull();
+    expect(verifyVm.showFallbackLink).toBe(false);
+    expect(verifyVm.checkLabel).toBe("重新检查");
+
+    const downloadVm = resolveDesktopUpdateView({
+      state: { status: "manual", reason: "download", tag: "v2026.10.02", download: { url: DMG, file: "dmg" }, canRestartToUpdate: false },
+      status: "available",
+      tag: "v2026.10.02",
+      download: { url: DMG, file: "dmg" },
+    });
+    expect(downloadVm.message).toBe("后台下载失败，请重新检查或手动下载安装包。");
+    expect(downloadVm.asset).toEqual({ url: DMG, file: "dmg" });
+    expect(downloadVm.checkLabel).toBe("检查更新");
+
+    const manyReleases = Array.from({ length: 11 }, (_, i) => ({
+      tag: `v2026.10.${String(11 - i).padStart(2, "0")}`,
+      date: `2026-10-${String(11 - i).padStart(2, "0")}`,
+      commit: "c".repeat(40),
+      isCurrent: i === 0,
+      notes: [],
+    }));
+    expect(render({ desktop: false, view: view({ releases: manyReleases }) })).toContain(`href="${PUBLIC_RELEASE_NOTES_PAGE}"`);
   });
 });
 

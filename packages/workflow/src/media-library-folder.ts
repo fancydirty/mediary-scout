@@ -57,17 +57,19 @@ export function legacyMediaLibraryFolderName(input: {
   return `${sanitizeCloudFolderTitle(input.title)} (${folderYear(input.year)})`;
 }
 
-/** Match helper covering both sanitized names and pre-sanitization legacy pan folders (e.g. on 115). */
+/** A recovery may move or discard files. Unlike a read-only directory
+ * lookup it must not infer ownership solely from a matching TMDB suffix. */
 export function matchesMediaLibraryFolderName(
   folderName: string,
   input: { title: string; year: number | string | null | undefined; tmdbId: number },
 ): boolean {
   const trimmed = folderName.trim();
-  if (tmdbIdFromMediaLibraryFolderName(trimmed) === input.tmdbId) return true;
+  const suffix = ` {tmdb-${input.tmdbId}}`;
+  const name = trimmed.endsWith(suffix) ? trimmed.slice(0, -suffix.length) : trimmed;
   const year = folderYear(input.year);
   return (
-    trimmed === legacyMediaLibraryFolderName(input) ||
-    trimmed === `${input.title.trim()} (${year})`
+    name === legacyMediaLibraryFolderName(input) ||
+    name === `${input.title.trim()} (${year})`
   );
 }
 

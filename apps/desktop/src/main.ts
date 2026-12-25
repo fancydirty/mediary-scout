@@ -16,6 +16,7 @@ import {
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -45,13 +46,9 @@ import { APP_ID } from "./app-identity.js";
 import { linkTarget, mayOpenExternal } from "./external-links.js";
 import { attachPlaybackAuthority, isLocalPlaybackUrl } from "./playback-cutoff.js";
 import { attachProtectedKeys } from "./sync-keys.js";
-import {
-  RELEASES_LATEST_URL,
-  decideUpdateNotice,
-  parseLatestRelease,
-  shouldCheckForUpdate,
-  type LatestRelease,
-} from "./update-check.js";
+import { decideUpdateNotice, shouldCheckForUpdate, type LatestRelease } from "./update-check.js";
+import { DesktopUpdater, platformDownload, removeStage, writableApp } from "./silent-update.js";
+import { bootOkReceiptPath, installPreparedUpdate } from "./update-install.js";
 import {
   FileAudioPreferenceStore,
   MpvPlayerManager,
@@ -75,6 +72,9 @@ let serverAgentToken: string | null = null;
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let applyingUpdate = false;
+let finalProgressFailed = false;
+let updater: DesktopUpdater;
 let serverBooted = false;
 const mpvManager = new MpvPlayerManager();
 let playback: ReturnType<typeof attachPlaybackAuthority> | undefined;
@@ -124,6 +124,7 @@ if (!gotLock) {
     isQuitting = true;
     if (quitCleanupDone) return;
     event.preventDefault();
+    if (applyingUpdate) return;
     // Re-entrancy guard: double-pressing Cmd+Q MUST wait for the in-flight cleanup instead of
     // synchronously killing `serverProc` while final playback progress is still writing to SQLite!
     if (quitCleanupStarted) return;
@@ -141,7 +142,7 @@ if (!gotLock) {
     void (async () => {
       try {
         // 1. Allow the best-effort final progress sync extra time before beginning mpv teardown.
-        await mpvManager.stop({ flushTimeoutMs: 4_500 });
+        await Promise.all([mpvManager.stop({ flushTimeoutMs: 4_500 }), updater?.shutdown()]);
       } finally {
         clearTimeout(failsafe);
         // 2. Now SIGTERM the local Next.js server cleanly; WAL keeps SQLite durable.
@@ -174,7 +175,9 @@ async function bootstrap(): Promise<void> {
   }
   registerDevicePreferenceIpcHandlers();
   registerMpvIpcHandlers();
+  registerUpdateIpcHandlers();
   const url = await startServer();
+  void recordUpdateBootOk();
   powerMonitor.on("resume", () => {
     playback?.cutoff.wake();
     void playback?.authorize();
@@ -185,6 +188,40 @@ async function bootstrap(): Promise<void> {
   createWindow(url);
   createTray();
   startUpdateChecks();
+}
+
+async function recordUpdateBootOk(): Promise<void> {
+  try {
+    const receipt = bootOkReceiptPath(app.getPath("userData"), app.getVersion());
+    const dir = path.dirname(receipt);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const temp = `${receipt}.tmp-${process.pid}`;
+    await writeFile(temp, `${process.pid}\n`, { mode: 0o600 });
+    await rename(temp, receipt);
+  } catch (error: unknown) {
+    console.warn("[desktop] 无法写入启动健康回执:", error instanceof Error ? error.message : String(error));
+  }
+  if (!app.isPackaged || process.platform !== "darwin") return;
+  try {
+    const targetApp = writableApp(process.execPath);
+    if (!targetApp) return;
+    const parentDir = path.dirname(targetApp);
+    const base = path.basename(targetApp);
+    const entries = await readdir(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const isPrev = entry.name.startsWith(`${base}.prev-`) && /^\d+$/.test(entry.name.slice(base.length + 6));
+      const isFailed = entry.name.startsWith(`${base}.failed-`) && /^\d+$/.test(entry.name.slice(base.length + 8));
+      if (!isPrev && !isFailed) continue;
+      const fullPath = path.join(parentDir, entry.name);
+      const info = await lstat(fullPath).catch(() => null);
+      // Use ctimeMs so a recently moved bundle (swap helper still alive within its 45s window) is never raced.
+      if (!info || Date.now() - info.ctimeMs <= 60_000) continue;
+      await removeStage(fullPath).catch(() => {});
+    }
+  } catch (error: unknown) {
+    console.warn("[desktop] 无法清理历史更新残留目录:", error instanceof Error ? error.message : String(error));
+  }
 }
 
 function devicePreferencesPath(): string {
@@ -213,12 +250,12 @@ function setOpenAtLogin(openAtLogin: boolean): boolean {
   }
 }
 
-function registerDevicePreferenceIpcHandlers(): void {
-  const requireAppWindow = (event: Electron.IpcMainInvokeEvent) => {
-    const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;
-    assertDevicePreferenceSender(event, contents, serverBaseUrl);
-  };
+function requireAppWindow(event: Electron.IpcMainInvokeEvent) {
+  const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;
+  assertDevicePreferenceSender(event, contents, serverBaseUrl);
+}
 
+function registerDevicePreferenceIpcHandlers(): void {
   ipcMain.handle("mediary:get-device-preferences", (event): DevicePreferences => {
     requireAppWindow(event);
     return {
@@ -572,13 +609,17 @@ function registerMpvIpcHandlers(): void {
         sendMpvEventToRenderer(ev);
       },
       onProgress: async (ev) => {
-        if (!authorized() || !isLoopbackBaseUrl(serverBaseUrl)) return;
+        if (!authorized() || !isLoopbackBaseUrl(serverBaseUrl)) {
+          if (applyingUpdate && ev.ended) finalProgressFailed = true;
+          return;
+        }
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (serverAgentToken) headers.Authorization = `Bearer ${serverAgentToken}`;
         const result = await postMpvProgress(ev, body => net.fetch(`${serverBaseUrl}api/playback/progress`, {
           method: "POST", headers, body, redirect: "manual",
           signal: AbortSignal.any([permit, AbortSignal.timeout(3_500)]),
         }));
+        if (applyingUpdate && ev.ended && (result.kind === "failed" || result.kind === "denied")) finalProgressFailed = true;
         if (!authorized()) return;
         if (result.kind === "denied") {
           authority.cutoff.invalidate();
@@ -709,7 +750,7 @@ function createWindow(url: string): void {
       sandbox: true,
     },
   });
-  const serverOrigin = new URL(url).origin;
+  const serverOrigin = () => new URL(serverBaseUrl ?? url).origin;
   const external = (target: string) => {
     if (mayOpenExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer)) {
       void shell.openExternal(target).catch(() => undefined);
@@ -718,13 +759,13 @@ function createWindow(url: string): void {
   // Links out of the app (GitHub, installer downloads) open in the system
   // browser; Electron would otherwise open them in a new app window.
   mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
-    const kind = linkTarget(target, serverOrigin);
+    const kind = linkTarget(target, serverOrigin());
     if (kind === "external") external(target);
     else if (kind === "app") void mainWindow?.loadURL(target);
     return { action: "deny" };
   });
   mainWindow.webContents.on("will-navigate", (event) => {
-    const kind = linkTarget(event.url, serverOrigin);
+    const kind = linkTarget(event.url, serverOrigin());
     // Only the app's own server may navigate this window. file:, javascript:, data:
     // and other schemes are dropped; http(s) elsewhere opens in the system browser.
     if (kind === "app") return;
@@ -732,6 +773,7 @@ function createWindow(url: string): void {
     if (kind === "external") external(event.url);
   });
   mainWindow.on("close", (event) => {
+    if (applyingUpdate) { event.preventDefault(); return; }
     const decision = onWindowClose({
       isQuitting,
       keepRunning: isQuitting || localPreferencesForRuntime().keepRunning,
@@ -766,7 +808,7 @@ function refreshTray(): void {
     // spawn() returns (before the health check passes), so serverProc would falsely show
     // "running" during startup / after an early crash.
     serverReady: serverBooted,
-    update: offeredUpdate ? { tag: offeredUpdate.tag } : null,
+    update: offeredUpdate ? { tag: offeredUpdate.tag, ready: updater.state.canRestartToUpdate } : null,
   });
   const template: MenuItemConstructorOptions[] = state.items.map((item: TrayItem) => ({
     id: item.id,
@@ -786,7 +828,11 @@ function handleTrayClick(id: TrayItem["id"]): void {
     mainWindow?.show();
     mainWindow?.focus();
   } else if (id === "update") {
-    if (offeredUpdate) void shell.openExternal(offeredUpdate.pageUrl).catch(() => undefined);
+    if (updater.state.canRestartToUpdate) {
+      void applyDesktopUpdate();
+    } else if (offeredUpdate && !applyingUpdate) {
+      void shell.openExternal(platformDownload(process.platform, offeredUpdate).url).catch(() => undefined);
+    }
   } else if (id === "openAtLogin") {
     try {
       setOpenAtLogin(!app.getLoginItemSettings().openAtLogin);
@@ -802,40 +848,102 @@ function handleTrayClick(id: TrayItem["id"]): void {
 /** Packaged builds only: a dev build reports the repo's placeholder version. */
 function startUpdateChecks(): void {
   if (!app.isPackaged) return;
-  setTimeout(() => void checkForUpdate(), FIRST_UPDATE_CHECK_DELAY_MS);
+  setTimeout(() => void updater.check(), FIRST_UPDATE_CHECK_DELAY_MS);
   // Hourly against the wall clock: a laptop that slept through the day still checks when it wakes.
   setInterval(() => {
-    if (shouldCheckForUpdate({ now: Date.now(), lastCheckedAt: lastUpdateCheckAt })) void checkForUpdate();
+    if (shouldCheckForUpdate({ now: Date.now(), lastCheckedAt: lastUpdateCheckAt })) void updater.check();
   }, UPDATE_TICK_MS);
 }
 
-async function checkForUpdate(): Promise<void> {
+// In Electron 33 net.fetch with redirect:"manual" rejects on a 302, and
+// "follow" hides the final URL. Ask Chromium for the first hop explicitly
+// so the updater can validate GitHub's CDN before requesting any bytes.
+async function fetchDesktopRelease(url: string, init: RequestInit) {
+  if (init.redirect !== "manual") return net.fetch(url, init);
+  const request = net.request({ url, method: "HEAD", redirect: "manual", credentials: "omit", cache: "no-store" });
+  const abort = () => request.abort();
   try {
-    // Electron's network stack: follows the system proxy settings, unlike Node's fetch.
-    const response = await net.fetch(RELEASES_LATEST_URL, {
-      headers: { accept: "application/vnd.github+json", "user-agent": `mediary-scout-desktop/${app.getVersion()}` },
-      signal: AbortSignal.timeout(10_000),
+    const redirect = await new Promise<Response | null>((resolve, reject) => {
+      request.once("redirect", (status, _method, location) => resolve(new Response(null, { status, headers: { location } })));
+      request.once("response", () => resolve(null));
+      request.once("error", reject);
+      request.once("abort", () => reject(new Error("Update request aborted")));
+      init.signal?.addEventListener("abort", abort, { once: true });
+      if (init.signal?.aborted) abort();
+      else request.end();
     });
-    if (!response.ok) {
-      console.log(`[update] check failed: HTTP ${response.status}`);
-      return;
+    return redirect ?? net.fetch(url, { ...init, redirect: "error" });
+  } finally {
+    init.signal?.removeEventListener("abort", abort);
+  }
+}
+
+function registerUpdateIpcHandlers() {
+  updater = new DesktopUpdater({
+    platform: process.platform, isPackaged: app.isPackaged, execPath: process.execPath,
+    currentVersion: app.getVersion(), userData: app.getPath("userData"),
+    fetch: fetchDesktopRelease,
+  }, state => {
+    const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;
+    if (contents && serverBaseUrl && linkTarget(contents.mainFrame.url, new URL(serverBaseUrl).origin) === "app") {
+      contents.send("mediary:desktop-update-state", state);
     }
-    const latest = parseLatestRelease(await response.json());
-    if (latest === null) {
-      // Keep the tray offer; a hiccup or a half-uploaded release is not a reason to forget it.
-      console.log("[update] latest release is not complete yet; will retry");
-      return;
-    }
+  }, latest => {
     lastUpdateCheckAt = Date.now();
     const notice = decideUpdateNotice({ latest, currentVersion: app.getVersion(), notifiedTag: readNotifiedTag() });
     offeredUpdate = notice.offer;
     refreshTray();
-    console.log(`[update] ${notice.offer ? `offering ${notice.offer.tag}` : `up to date (${app.getVersion()})`}`);
-    if (notice.notify && notice.offer) showUpdateNotification(notice.offer);
-  } catch (error) {
-    // Offline or rate-limited: the hourly tick tries again.
-    console.log(`[update] check failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (updater.state.status === "manual" && updater.state.reason !== "verification" && notice.notify && notice.offer) {
+      showUpdateNotification(notice.offer);
+    }
+  });
+  ipcMain.handle("mediary:get-desktop-update-state", event => {
+    requireAppWindow(event);
+    return updater.state;
+  });
+  ipcMain.handle("mediary:check-desktop-update", event => {
+    requireAppWindow(event);
+    return isQuitting ? updater.state : updater.check();
+  });
+  ipcMain.handle("mediary:apply-desktop-update", event => {
+    requireAppWindow(event);
+    return applyDesktopUpdate();
+  });
+}
+
+async function applyDesktopUpdate() {
+  const server = serverProc;
+  if (isQuitting || applyingUpdate || !server || !serverBooted || !updater.state.canRestartToUpdate) return updater.state;
+  isQuitting = applyingUpdate = true;
+  finalProgressFailed = false;
+  ++playRequestSeq;
+  clearQueue?.();
+  try {
+    await updater.apply(update => installPreparedUpdate(update, {
+      server, userData: app.getPath("userData"),
+      stopPlayer: async () => {
+        await mpvManager.stop({ flushTimeoutMs: 4_500 });
+        if (finalProgressFailed || mpvManager.hasPendingProgress) throw new Error("播放进度尚未保存");
+      },
+    }));
+    app.exit(0);
+  } catch {
+    // A rejected package or a failed backup must leave a usable old app.
+    const recover = async () => {
+      if (serverProc || isQuitting) return;
+      try {
+        const url = await startServer();
+        if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(url);
+      } catch { dialog.showErrorBox("巡影", "本机服务恢复失败，请重新打开巡影。"); }
+    };
+    applyingUpdate = isQuitting = false;
+    if (serverProc?.killed) serverProc.once("exit", () => void recover());
+    else await recover();
+    refreshTray();
+    dialog.showErrorBox("更新未完成", finalProgressFailed || mpvManager.hasPendingProgress ?
+      "未能确认最后的播放进度，已取消更新。请在片库中确认进度。" : "已保留当前版本。可在设置里重新检查或手动下载。");
   }
+  return updater.state;
 }
 
 function showUpdateNotification(update: LatestRelease): void {

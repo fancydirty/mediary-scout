@@ -106,7 +106,7 @@ describe("restoreFreeLlmAction", () => {
     });
 
     expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
-    expect(duringRestore).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: previousModel, source: "db" });
+    expect(duringRestore).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: previousModel, source: "db", shareWithMobile: true });
   });
 
   it("只写当前账号的行，别的账号配置不受影响", async () => {
@@ -306,14 +306,14 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
     const kilo = { baseURL: FREE_LLM_PRESET.baseURL, modelId: "nvidia/nemotron-3.5-lightning:free" };
     const apiKey = "sk-kilo-test";
     expect(await actions.saveLlmConfigAction({ ...kilo, apiKey })).toEqual({ success: true });
-    expect(await resolve()).toEqual({ ...kilo, apiKey, source: "db" });
+    expect(await resolve()).toEqual({ ...kilo, apiKey, source: "db", shareWithMobile: true });
 
     const paid = { ...kilo, modelId: "vendor/paid" };
     expect(await actions.saveLlmConfigAction({ ...paid, apiKey: "" })).toEqual({ success: true });
-    expect(await resolve()).toEqual({ ...paid, apiKey, source: "db" });
+    expect(await resolve()).toEqual({ ...paid, apiKey, source: "db", shareWithMobile: true });
 
     expect(await actions.saveLlmConfigAction({ ...kilo, apiKey, keylessKilo: true })).toEqual({ success: true });
-    expect(await resolve()).toEqual({ ...kilo, source: "db" });
+    expect(await resolve()).toEqual({ ...kilo, source: "db", shareWithMobile: true });
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
   });
 
@@ -325,7 +325,7 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
     expect(await actions.saveLlmConfigAction({ baseURL: FREE_LLM_PRESET.baseURL, modelId, apiKey: "" }))
       .toEqual({ success: true });
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
-    expect(await resolve()).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
+    expect(await resolve()).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db", shareWithMobile: true });
   });
 
   it("评估前置拦截：拒绝将不支持工具调用或上下文 <128K 的 block 模型写库，同时放行警告模型与免费兜底预设", async () => {

@@ -68,6 +68,23 @@ it("keeps declared support separate from observed media, subtitle and text outco
 });
 
 describe("LegacyDiscoveryUpgradeNotice", () => {
+  it("only guides unconfigured 1.x instances to the old compose address or a new connector", () => {
+    const migrated = (connectorCount: number, hasProwlarr: boolean) =>
+      renderToStaticMarkup(createElement(LegacyDiscoveryUpgradeNotice, {
+        legacyHint: { upgradedFromV1: true, hasDbLegacy: false, hasEnvLegacy: false },
+        connectorCount, hasProwlarr, composeAddress: "http://pansou",
+      }));
+    const html = migrated(0, false);
+    for (const label of ["片库", "照常播放", "http://pansou", "连接服务", "新连接器", "不再提示", "保留原容器和配置"]) expect(html).toContain(label);
+    expect(migrated(1, false)).toBe("");
+    expect(migrated(0, true)).toBe("");
+    const overrideHtml = renderToStaticMarkup(createElement(LegacyDiscoveryUpgradeNotice, {
+      legacyHint: { upgradedFromV1: true, hasDbLegacy: false, hasEnvLegacy: false },
+      connectorCount: 1, hasProwlarr: true, needsDriveSource: true, composeAddress: "http://pansou",
+    }));
+    expect(overrideHtml).toContain("接入片源连接器");
+    expect(overrideHtml).toContain("保留原容器和配置");
+  });
   const render = (hasDbLegacy: boolean, hasEnvLegacy: boolean, connectorCount: number) =>
     renderToStaticMarkup(createElement(LegacyDiscoveryUpgradeNotice, { legacyHint: { hasDbLegacy, hasEnvLegacy }, connectorCount }));
 

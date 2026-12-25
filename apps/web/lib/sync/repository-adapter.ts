@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { unlink } from "node:fs/promises";
+import { dirname, relative, sep } from "node:path";
 import {
   readLocalSubtitleFile, resolveLocalSubtitleFilePath, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile,
-  type SyncProjectionCommit, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
+  type SyncProjectionCommit, type SyncProjectionRow, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
@@ -595,8 +596,26 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   async readBlob(sha256: string): Promise<Uint8Array | null> {
     for (const row of this.projection.before.local_subtitles) if (row.sha256 === sha256) {
-      const bytes = await readLocalSubtitleFile({ rootDir: this.rootDir, storageKey: String(row.storage_key) });
-      if (bytes && bytes.length === Number(row.size_bytes) && wireHashBytes(bytes) === sha256) return bytes;
+      const bytes = await this.readSubtitle(row);
+      if (bytes) return bytes;
+    }
+    return null;
+  }
+
+  private async readSubtitle(row: SyncProjectionRow, change?: { staged?: string[] | undefined }) {
+    const storageKey = String(row.storage_key), sha256 = String(row.sha256);
+    const local = await readLocalSubtitleFile({ rootDir: this.rootDir, storageKey });
+    if (local && wireHashBytes(local) === sha256) {
+      if (local.byteLength === Number(row.size_bytes)) return local;
+      if (change) throw new Error("Invalid synced subtitle size");
+      return null;
+    }
+    const recovered = await recoverLegacySubtitleFile({
+      rootDir: this.rootDir, storageKey, sha256, sizeBytes: Number(row.size_bytes),
+    });
+    if (recovered) {
+      change?.staged?.push(storageKey);
+      return recovered;
     }
     return null;
   }
@@ -604,11 +623,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   private async ensureSubtitle(change: SyncProjectionCommit["changes"][number], candidates: Map<string, Uint8Array>, staged: string[]) {
     const row = change.after!;
     const storageKey = String(row.storage_key), sha256 = String(row.sha256);
-    const local = await readLocalSubtitleFile({ rootDir: this.rootDir, storageKey });
-    if (local && wireHashBytes(local) === sha256) {
-      if (local.length !== Number(row.size_bytes)) throw new Error("Invalid synced subtitle size");
-      return;
-    }
+    if (await this.readSubtitle(row, { staged: change.before ? undefined : staged })) return;
     if (!candidates.has(sha256) && await this.deferBlob(sha256)) return;
     const bytes = candidates.get(sha256) ?? await this.readBlob(sha256);
     if (!bytes || bytes.byteLength !== Number(row.size_bytes)) throw new Error("Missing or invalid synced subtitle bytes");
@@ -623,6 +638,29 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 }
 
 const wireHashBytes = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** Only a partition of this installation may import its old root file.
+ * Never search sibling cinemas or move the standalone library's copy. */
+export async function recoverLegacySubtitleFile(input: {
+  rootDir: string;
+  storageKey: string;
+  sha256: string;
+  sizeBytes: number;
+  write?: (bytes: Uint8Array) => Promise<void>;
+  isCurrent?: () => boolean;
+}): Promise<Uint8Array | null> {
+  const legacyRoot = resolveLocalSubtitlesRootDir();
+  const parts = relative(dirname(legacyRoot), input.rootDir).split(sep);
+  if (parts.length !== 3 || parts[0] !== "cinemas" || !/^cinema_[\w-]+$/.test(parts[1]!) || parts[2] !== "subtitles") {
+    return null;
+  }
+  const bytes = await readLocalSubtitleFile({ rootDir: legacyRoot, storageKey: input.storageKey });
+  if (!bytes || bytes.byteLength !== input.sizeBytes || wireHashBytes(bytes) !== input.sha256) return null;
+  if (input.isCurrent && !input.isCurrent()) return null;
+  if (input.write) await input.write(bytes);
+  else await writeSyncedLocalSubtitleFile({ rootDir: input.rootDir, storageKey: input.storageKey, sha256: input.sha256, bytes });
+  return input.isCurrent && !input.isCurrent() ? null : bytes;
+}
 const deferredCollections = new Set<SyncCollection>(["title", "season", "episode", "copy", "source", "memory", "msg", "connector_secret", "setting"]);
 
 function localRecord(coll: SyncCollection, row: SyncStateRow): LocalSyncRecord {

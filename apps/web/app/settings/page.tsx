@@ -117,6 +117,7 @@ import {
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
+  COMPAT_SEARCH_DRIVER,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
@@ -492,7 +493,9 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
           <SourceSetupLink state="repair" />
         )}
       </div>
-      <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} />
+      <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} hasProwlarr={hasIndex}
+        needsDriveSource={missing.length > 0}
+        composeAddress={legacyHint.upgradedFromV1 ? `http://${COMPAT_SEARCH_DRIVER}` : undefined} />
       <SourceSetup desktop={resolveIsDesktop()} agentOrigin={control}
         publicSearch={canUseExaMcp()} missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
         <ServiceBlock

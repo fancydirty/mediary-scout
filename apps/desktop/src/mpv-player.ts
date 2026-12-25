@@ -999,6 +999,9 @@ export class MpvPlayerManager {
   private nextSessionId = 1;
   private launchGeneration = 0;
   private readonly itemProgressQueues = new Map<string, Promise<void>>();
+  // A normal quit has a best-effort timeout. An installer must leave the
+  // server running if a queued checkpoint outlives that timeout.
+  get hasPendingProgress() { return this.itemProgressQueues.size !== 0; }
   private readonly itemProgressGenerations = new Map<string, number>();
   private readonly itemPendingCheckpoints = new Map<string, {
     positionSeconds: number; durationSeconds: number; played: boolean; gen: number;
@@ -1537,7 +1540,8 @@ export class MpvPlayerManager {
       if (options.onProgress) void this.queueProgress(session, event);
     };
 
-    const attachSubtitlesViaIpc = async (initialSidOff = subtitlePreference === "off") => {
+    const readTrackList = () => ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+    const attachSubtitlesViaIpc = async (initialSidOff = subtitlePreference === "off", list?: Promise<unknown>) => {
       if (subtitlesAttached || !ipc.connected || abortController.signal.aborted) return;
       subtitlesAttached = true;
 
@@ -1545,7 +1549,7 @@ export class MpvPlayerManager {
       const load = ++subtitleLoad;
       const current = () => authorized() && load === subtitleLoad && track === activeTrack &&
         !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
-      const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+      const tracks = await (list ?? readTrackList());
       if (!current()) return;
       if (osc.enabled && Array.isArray(tracks)) cinema.updateTracks(tracks);
       const locals = track.localSubtitles ?? [];
@@ -1605,7 +1609,7 @@ export class MpvPlayerManager {
       }
     };
 
-    const applyPreferredAudioViaIpc = async () => {
+    const applyPreferredAudioViaIpc = async (list: Promise<unknown>) => {
       if (audioAttached || !ipc.connected || abortController.signal.aborted) return;
       audioAttached = true;
 
@@ -1616,7 +1620,7 @@ export class MpvPlayerManager {
       const current = () => authorized() && load === audioLoad && track === activeTrack &&
         !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
       try {
-        const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+        const tracks = await list;
         if (!current() || !Array.isArray(tracks)) return;
         const saved = options.audioPreferences?.get(session.currentTrack);
         const chosen = choosePreferredAudioTrack(tracks, saved);
@@ -1870,8 +1874,13 @@ export class MpvPlayerManager {
           type: "started",
           ...session.currentTrack,
         });
-        void attachSubtitlesViaIpc();
-        void applyPreferredAudioViaIpc();
+        // Both selections belong to the same file-loaded event. Read the
+        // track list once, before either asynchronous selection can alter it.
+        if (!subtitlesAttached || !audioAttached) {
+          const tracks = readTrackList();
+          void attachSubtitlesViaIpc(undefined, tracks);
+          void applyPreferredAudioViaIpc(tracks);
+        }
         cinema.publish();
         return;
       }

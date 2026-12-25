@@ -2,22 +2,16 @@ import { connection } from "next/server";
 import { isDemoMode } from "../../lib/demo-mode";
 import { getAutoUpdateSettings, getWorkflowRepository, resolveIsDesktop } from "../../lib/workflow-runtime";
 import { ACTIVE_UPDATER_PHASES, type UpdateView } from "../../lib/update-state";
-import { humanizeReleaseNoteText } from "../../lib/release-version";
+import { humanizeReleaseNoteText, PUBLIC_RELEASE_NOTES_PAGE } from "../../lib/release-version";
 import { loadUpdateView } from "../../lib/update-view-server";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import type { UpdaterPhase } from "../../lib/updater-client";
+import { DesktopUpdateControls } from "../desktop-update";
 import { AutoUpdateSwitch, CheckUpdatesButton, CopyCommandButton, UpdateNowButton } from "./update-actions";
 
 const MIGRATE_COMMAND = "./scripts/deploy.sh";
 
 const KIND_LABEL = { add: "新增", improve: "改进", fix: "修复" } as const;
-
-/** How to install the download, by installer type ("page" = the release page). */
-const INSTALL_HINT = {
-  dmg: "下载后打开 .dmg，先从菜单栏图标退出巡影，再把新版拖进「应用程序」替换。数据和设置都会保留。",
-  exe: "下载后运行安装包，它会先关掉正在运行的巡影再安装。数据和设置都会保留。",
-  page: "在发布页下载对应系统的安装包。数据和设置都会保留。",
-} as const;
 
 /* Hallmark · component: update-tab · genre: modern-minimal · theme: Emerald Cinema (apps/web/DESIGN.md)
  * states: up-to-date · update-available · desktop-download · updating · waiting · rolled-back · no-updater · offline feed · auto-update row
@@ -60,42 +54,6 @@ export function ReleaseBlock({ release }: { release: UpdateView["releases"][numb
   );
 }
 
-/** Desktop: a newer published release → download it here; cannot tell → the release page; up to date → nothing. */
-function DesktopUpdateHint({ view }: { view: UpdateView }) {
-  if (view.download) {
-    return (
-      <div className="mt-4 flex flex-col items-start gap-2.5">
-        <a
-          className="inline-flex h-9 items-center justify-center rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] no-underline transition hover:bg-[var(--m2-cta-hover)]"
-          href={view.download.url}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          下载新版本
-        </a>
-        <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-          {INSTALL_HINT[view.download.file ?? "page"]}
-        </p>
-      </div>
-    );
-  }
-  if (view.status === "latest") return null;
-  return (
-    <p className="mt-3 mb-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-      桌面版在{" "}
-      <a
-        href="https://github.com/fancydirty/mediary-scout/releases/latest"
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-[var(--m2-accent-text)] hover:underline"
-      >
-        发布页
-      </a>{" "}
-      下载新版本安装包。
-    </p>
-  );
-}
-
 function outcomeLabel(phase: UpdaterPhase): string {
   if (phase === "done") return "成功";
   if (phase === "rolled_back") return "已回滚";
@@ -130,7 +88,8 @@ export function UpdateTab({
   return (
     <div className="m2-form-col flex flex-col gap-5">
       <section className="m2-card">
-        <div className="flex flex-wrap items-start justify-between gap-4">
+        {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={view.available?.tag}
+          download={view.download} /> : <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="text-xs text-[var(--m2-ink-3)]">当前版本</div>
             <div className="m2-tabular mt-1 text-xl font-semibold tracking-tight text-[var(--m2-ink)]">
@@ -147,10 +106,9 @@ export function UpdateTab({
             ) : (
               <span className="m2-badge">已是最新</span>
             )}
-            {!desktop && !updating && !view.available ? <CheckUpdatesButton /> : null}
+            {!updating && !view.available ? <CheckUpdatesButton /> : null}
           </div>
-        </div>
-        {desktop ? <DesktopUpdateHint view={view} /> : null}
+        </div>}
         {!desktop && view.updater && (updating || (view.available && !view.updater.needsManualRecovery && !view.updater.servingUnknown)) ? (
           <UpdateNowButton tag={updating ? null : (view.available?.tag ?? null)} initial={view.updater} />
         ) : null}
@@ -214,7 +172,7 @@ export function UpdateTab({
                 <p className="mt-3 mb-0 text-xs text-[var(--m2-ink-3)]">
                   这里只列最近 10 个版本，更早的见{" "}
                   <a
-                    href="https://github.com/fancydirty/mediary-scout/tree/main/release-notes"
+                    href={PUBLIC_RELEASE_NOTES_PAGE}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-[var(--m2-accent-text)] hover:underline"

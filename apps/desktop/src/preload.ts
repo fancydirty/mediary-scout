@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { DevicePreferences } from "./device-preferences.js";
 import type { MpvStructuredSubtitleRef } from "./mpv-subtitles.js";
+import type { DesktopUpdateBridge, DesktopUpdateState } from "./update-check.js";
 
 export type DesktopMpvSubtitleRef = MpvStructuredSubtitleRef;
 
@@ -56,8 +57,20 @@ ipcRenderer.on("mediary:playback-cutoff", () => {
   if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
 });
 
+const updates: DesktopUpdateBridge = {
+  getDesktopUpdateState: () => ipcRenderer.invoke("mediary:get-desktop-update-state"),
+  checkDesktopUpdate: () => ipcRenderer.invoke("mediary:check-desktop-update"),
+  applyDesktopUpdate: () => ipcRenderer.invoke("mediary:apply-desktop-update"),
+  onDesktopUpdateState(cb) {
+    const listener = (_event: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state);
+    ipcRenderer.on("mediary:desktop-update-state", listener);
+    return () => { ipcRenderer.removeListener("mediary:desktop-update-state", listener); };
+  },
+};
+
 contextBridge.exposeInMainWorld("mediaryDesktop", {
   isDesktop: true,
+  ...updates,
   getDevicePreferences: async (): Promise<DevicePreferences> =>
     ipcRenderer.invoke("mediary:get-device-preferences"),
   setDevicePreference: async (

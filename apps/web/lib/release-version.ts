@@ -1,3 +1,7 @@
+export const RELEASES_REPO = "fancydirty/mediary-scout";
+export const PUBLIC_RELEASES_LATEST_PAGE = `https://github.com/${RELEASES_REPO}/releases/latest`;
+export const PUBLIC_RELEASE_NOTES_PAGE = `https://github.com/${RELEASES_REPO}/tree/main/release-notes`;
+
 /** Release tags are `vYYYY.MM.DD` (first release that day) or `vYYYY.MM.DD.N` (N ≥ 2).
  *  Only author-verified commits get a tag; instances auto-update to these and nothing else. */
 export interface ReleaseTag {

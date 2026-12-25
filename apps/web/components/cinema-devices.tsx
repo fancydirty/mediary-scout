@@ -1,9 +1,9 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
   ScanLine, Server, Smartphone, TvMinimal, X } from "lucide-react";
-import { deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
+import { CLIENT_UPGRADE_MESSAGE, deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
 import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
@@ -91,12 +91,94 @@ export function CinemaDevices({ visible, toggle, storageId }: {
     window.location.assign("/settings?" + q.toString());
   }
   const renew = () => action(s?.mayBill ? "checkout" : "email");
-  const label = warning ? "影院设备，" + (paused ? "同步已暂停" : deadline(s!)) : "影院设备";
+  let label = "影院设备";
+  if (paused) label += "，同步已暂停";
+  else if (soon && s) label += "，" + deadline(s);
+  if (s?.upgradeRequired) label += "，" + CLIENT_UPGRADE_MESSAGE;
+
+  function renderBody() {
+    if (!s) return <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p>;
+    if (s.upgradeRequired && s.enabled && !paused) {
+      return <div className="m2-devices-intro" role="status">
+        <h3>{CLIENT_UPGRADE_MESSAGE}</h3>
+        <p>本机片库和待同步的播放进度已保留。</p>
+      </div>;
+    }
+    if (standalone) {
+      let buttonLabel: ReactNode;
+      if (s.legacy) buttonLabel = "保留本机片库";
+      else if (s.holder) buttonLabel = "继续设置同步";
+      else if (!intro || s.surface === "mobile") buttonLabel = "用邮箱登录";
+      else buttonLabel = <><Mail size={17} aria-hidden />用邮箱开通或登录</>;
+      let nextScreen: SyncScreen = "email";
+      if (s.legacy) nextScreen = "retain";
+      else if (s.holder) nextScreen = "consent";
+      let introCopy: ReactNode;
+      if (s.legacy) {
+        introCopy = "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
+      } else if (s.holder) {
+        if (s.accountState === "wiping") introCopy = "正在清理云端副本。旧副本无法恢复，请等清理完成后再继续。";
+        else if (s.accountState === "preparing") introCopy = "影院正在准备中。完成首次同步后再检查。";
+        else introCopy = s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。";
+      } else if (s.surface === "mobile" || s.needsEmail) {
+        introCopy = "使用影院主机上的邮箱登录，接着看之前的片库。";
+      } else {
+        introCopy = <>最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。主机还是这台，负责找片和追更。</>;
+      }
+      return <div className="m2-devices-intro">
+        {s.upgradeRequired && <p role="status">{CLIENT_UPGRADE_MESSAGE}</p>}
+        {intro && s.surface !== "mobile" && <h3>合上电脑，手机接着看</h3>}
+        <p>{introCopy}</p>
+        {intro && s.surface !== "mobile" && <Continuity />}
+        <Button disabled={!!busy} onClick={() => action(nextScreen)}>{buttonLabel}</Button>
+        {intro && s.surface !== "mobile" && <p className="pop-note">第一次用会自动开通，已有账号会直接登录。</p>}
+        {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
+          <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
+        )}
+      </div>;
+    }
+    if (paused) {
+      return <div className="m2-devices-intro is-paused">
+        <h3>同步已暂停 · 本机照常可用</h3>
+        {s.upgradeRequired && <p role="status">{CLIENT_UPGRADE_MESSAGE}</p>}
+        <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
+          ? "云端副本保留至 " + localDate(s.purgeAt) + "。" : "请先确认云端副本是否仍在。"}</p>
+        {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={16} /></Button> : null}
+      </div>;
+    }
+    if (preparing) {
+      return <div className="m2-devices-intro">
+        <h3>{s.preparingActive ? "正在首次上传片库" : "首次同步尚未完成"}</h3>
+        <p>{s.preparingActive
+          ? "片库和外挂字幕正在后台加密上传，完成后会自动连接。"
+          : "上次首次同步未完成，请前往设备与同步继续上传。"}</p>
+      </div>;
+    }
+    return <>
+      {soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
+        {(s.mayBill || s.needsEmail) && <button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={15} /></button>}
+      </div>}
+      <div className="m2-devices-line">
+        <span role="status">{s.fresh ? <CloudCheck size={17} /> : <CloudOff size={17} />}{busy === "sync" ? "同步中…" : notice || syncTime(s)}</span>
+        <button disabled={!!busy} onClick={() => void run({ op: "sync" })}><RefreshCw size={14}
+          className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
+      </div>
+      {(s.canIssue || s.canAddTv) && <div className="mb-4 flex flex-wrap gap-2">
+        {s.canAddTv && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
+          <TvMinimal size={17} aria-hidden />添加电视</Button>}
+        {s.canIssue && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
+          <QrCode size={17} aria-hidden />显示快捷登录二维码</Button>}
+      </div>}
+      {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
+      {full && s.canAddTv && <p className="m2-device-note">已满 {s.limit} 台。添加电视时可选择替换一台设备。</p>}
+    </>;
+  }
+
   return <Popover open={visible} onOpenChange={value => { clearMessage(); toggle(value); }}>
     <PopoverTrigger asChild>
       <button ref={trigger} className="m2-activity-bell m2-devices" type="button" aria-label={label} title="影院设备">
         <MonitorSmartphone size={22} strokeWidth={1.8} aria-hidden />
-        {warning && <i className="m2-device-warning" aria-hidden />}
+        {(warning || s?.upgradeRequired) && <i className="m2-device-warning" aria-hidden />}
       </button>
     </PopoverTrigger>
     <PopoverContent align="end" sideOffset={10} collisionPadding={12} aria-label="影院设备" className="m2-devices-pop"
@@ -107,56 +189,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
       </header>
       <div className="m2-devices-body">
         <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={showPresence} />)}</ul>
-        {!s ? <p role="status" className="py-6">设备状态暂不可用，请稍后再试。</p> : standalone ?
-          <div className="m2-devices-intro">
-            {intro && s.surface !== "mobile" && <h3>合上电脑，手机接着看</h3>}
-            <p>{(() => {
-              if (s.legacy) return "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
-              if (s.holder) {
-                if (s.accountState === "wiping") return "正在清理云端副本。旧副本无法恢复，请等清理完成后再继续。";
-                if (s.accountState === "preparing") return "影院正在准备中。完成首次同步后再检查。";
-                return s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。";
-              }
-              if (s.surface === "mobile" || s.needsEmail) return "使用影院主机上的邮箱登录，接着看之前的片库。";
-              return <>最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。主机还是这台，负责找片和追更。</>;
-            })()}</p>
-            {intro && s.surface !== "mobile" && <Continuity />}
-            <Button disabled={!!busy} onClick={() => action(s.legacy ? "retain" : s.holder ? "consent" : "email")}>
-              {s.legacy ? "保留本机片库" : s.holder ? "继续设置同步" : !intro || s.surface === "mobile" ? "用邮箱登录"
-                : <><Mail size={17} aria-hidden />用邮箱开通或登录</>}
-            </Button>
-            {intro && s.surface !== "mobile" && <p className="pop-note">第一次用会自动开通，已有账号会直接登录。</p>}
-            {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
-              <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
-            )}
-          </div> : paused ? <div className="m2-devices-intro is-paused">
-            <h3>同步已暂停 · 本机照常可用</h3>
-            <p>手机和观影电脑已暂停访问。<br />{s.purgeAt && s.purgeAt > s.serverNow
-              ? "云端副本保留至 " + localDate(s.purgeAt) + "。" : "请先确认云端副本是否仍在。"}</p>
-            {s.mayBill || s.needsEmail ? <Button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={16} /></Button> : null}
-          </div> : preparing ? <div className="m2-devices-intro">
-            <h3>{s.preparingActive ? "正在首次上传片库" : "首次同步尚未完成"}</h3>
-            <p>{s.preparingActive
-              ? "片库和外挂字幕正在后台加密上传，完成后会自动连接。"
-              : "上次首次同步未完成，请前往设备与同步继续上传。"}</p>
-          </div> : <>
-            {soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
-              {(s.mayBill || s.needsEmail) && <button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={15} /></button>}
-            </div>}
-            <div className="m2-devices-line">
-              <span role="status">{s.fresh ? <CloudCheck size={17} /> : <CloudOff size={17} />}{busy === "sync" ? "同步中…" : notice || syncTime(s)}</span>
-              <button disabled={!!busy} onClick={() => void run({ op: "sync" })}><RefreshCw size={14}
-                className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
-            </div>
-            {(s.canIssue || s.canAddTv) && <div className="mb-4 flex flex-wrap gap-2">
-              {s.canAddTv && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
-                <TvMinimal size={17} aria-hidden />添加电视</Button>}
-              {s.canIssue && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
-                <QrCode size={17} aria-hidden />显示快捷登录二维码</Button>}
-            </div>}
-            {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
-            {full && s.canAddTv && <p className="m2-device-note">已满 {s.limit} 台。添加电视时可选择替换一台设备。</p>}
-          </>}
+        {renderBody()}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>
       {s && <footer className={intro ? "is-intro" : undefined}>

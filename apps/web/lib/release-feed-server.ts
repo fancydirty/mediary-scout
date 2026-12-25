@@ -186,7 +186,9 @@ function desktopReleaseFrom(body: unknown): DesktopRelease | null {
   const installer = (extension: string): string | null => {
     for (const asset of assets) {
       const url = asset?.browser_download_url;
-      if (typeof asset?.name === "string" && asset.name.endsWith(extension) && typeof url === "string" && url.startsWith(DOWNLOAD_PREFIX)) {
+      if (typeof asset?.name === "string" && asset.name.endsWith(extension) &&
+          /^[A-Za-z0-9][A-Za-z0-9._ -]{0,179}$/.test(asset.name) &&
+          url === DOWNLOAD_PREFIX + data.tag_name + "/" + encodeURIComponent(asset.name)) {
         return url;
       }
     }
