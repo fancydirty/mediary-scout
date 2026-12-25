@@ -525,6 +525,19 @@ describe("Virtual Emby Server", () => {
       expect(items[0]?.UserData.PlaybackPositionTicks).toBe(18_000_000_000);
     }
 
+    const resumeMovies = () => handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Resume", { token: ownerToken }), ctx);
+    await handleVirtualEmbyRequest(makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }), ctx);
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 30_000_000 },
+    }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [] } });
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 150_000_000 },
+    }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [{
+      Id: "mov_550", UserData: { Played: false, PlaybackPositionTicks: 150_000_000, PlayCount: 1 },
+    }] } });
+
     // Mark S01E01 played → NextUp returns S01E02!
     const played = await handleVirtualEmbyRequest(
       makeReq("POST", "/Users/u1/PlayedItems/ep_tv_1399_1_1", { token: ownerToken }),
@@ -1642,5 +1655,93 @@ describe("Virtual Emby Server", () => {
     if (poster.kind === "redirect") {
       expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
     }
+  });
+
+  it("applies the same resume floor to Filters=IsResumable as Resume for movies and episodes", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx: VirtualEmbyContext = { repository: repo, resolveDownloadLink: vi.fn() };
+    const ticks = 10_000_000;
+    // Sub-floor movie (3s / 7200s) and resumable episode (120s / 1440s)
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 3 * ticks,
+      durationTicks: 7200 * ticks,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 120 * ticks,
+      durationTicks: 1440 * ticks,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-12-01T00:01:00.000Z",
+    });
+
+    const filtered = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { Recursive: "true", Filters: "IsResumable" },
+      }),
+      ctx,
+    );
+    const resume = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/Resume", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(filtered)).toBe(200);
+    expect(statusOf(resume)).toBe(200);
+    const filteredIds = filtered.kind === "json"
+      ? (filtered.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)
+      : [];
+    const resumeIds = resume.kind === "json"
+      ? (resume.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)
+      : [];
+    expect(resumeIds).toEqual(["ep_tv_1399_1_1"]);
+    expect(filteredIds).toEqual(resumeIds);
+  });
+
+  it("persists manual PlayedItems toggles even when repo omits getPlaybackProgress", async () => {
+    const base = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(base);
+    const repoWithoutGet = Object.create(base) as InMemoryWorkflowRepository;
+    Object.defineProperty(repoWithoutGet, "getPlaybackProgress", { value: undefined });
+    const ctx: VirtualEmbyContext = { repository: repoWithoutGet, resolveDownloadLink: vi.fn() };
+
+    const mark = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(mark)).toBe(200);
+    expect(await base.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    })).toMatchObject({ played: true, playCount: 1 });
+
+    const unmark = await handleVirtualEmbyRequest(
+      makeReq("DELETE", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(unmark)).toBe(200);
+    expect(await base.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    })).toMatchObject({ played: false, positionTicks: 0 });
   });
 });

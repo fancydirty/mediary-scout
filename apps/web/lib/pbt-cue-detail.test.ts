@@ -11,7 +11,7 @@ let repo: InMemoryWorkflowRepository;
 vi.mock("./workflow-runtime", async importOriginal => ({
   ...await importOriginal<typeof import("./workflow-runtime")>(),
   getWorkflowRepository: () => repo, getActiveWorkspaceScope: async () => ({ accountId, connectedStorageId }),
-  movieTargetFromTmdbId: async () => null,
+  movieTargetFromTmdbId: vi.fn(async () => null),
 }));
 afterEach(() => { vi.unstubAllEnvs(); });
 beforeEach(() => {
@@ -42,6 +42,36 @@ it("keeps movie and TV details and in-flight states isolated even at the same TM
     await save(id, kind);
     expect(await getDetailView(id, undefined, "movie")).toBeNull();
   }), { numRuns: 24 });
+});
+
+it("never starts external discovery for a missing playback target in either namespace", async () => {
+  const { movieTargetFromTmdbId } = await import("./workflow-runtime");
+  vi.mocked(movieTargetFromTmdbId).mockClear();
+  for (const type of ["movie", "tv", "anime", undefined] as const) {
+    expect(await getDetailView(1399, undefined, type, { playbackOnly: true })).toBeNull();
+  }
+  expect(movieTargetFromTmdbId).not.toHaveBeenCalled();
+});
+
+it("uses the persisted season list for tracked titles without losing untracked seasons on a cold desktop process", async () => {
+  vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  const id = 70702;
+  await save(id, "anime", false, ["sample"]);
+  await repo.upsertTmdbEnrichment({ tmdbKind: "tv", tmdbId: id, seasonNumber: 0,
+    fetchedAt: new Date().toISOString(), titleData: { genres: [], studios: [], people: [],
+      seasonSummaries: [{ seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 },
+        { seasonNumber: 2, totalEpisodes: 6, latestAiredEpisode: 2 }] } });
+  const fetch = vi.fn().mockRejectedValue(new Error("offline"));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const details = await getDetailView(id, undefined, "anime");
+    expect(details).toMatchObject({ untrackedSeasonNumbers: [2], seasons: [
+      { tracked: true, seasonNumber: 1 }, { tracked: false, seasonNumber: 2, totalEpisodes: 6, latestAiredEpisode: 2 },
+    ] });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await getDetailView(id, undefined, "anime", { playbackOnly: true })).toMatchObject({ untrackedSeasonNumbers: [] });
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it("applies actual playback constraints to current and older recommendations in a single batch", async () => {

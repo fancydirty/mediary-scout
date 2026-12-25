@@ -80,6 +80,8 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
             networks: [{ id: 174, name: "AMC" }],
             production_companies: [{ id: 2, name: "Sony Pictures" }],
             last_episode_to_air: { season_number: 5, episode_number: 16, air_date: "2013-09-29" },
+            seasons: [{ season_number: 0, episode_count: 4 }, { season_number: 1, episode_count: 7 },
+              { season_number: 5, episode_count: 16 }],
             created_by: [{ id: 66633, name: "文斯·吉里根", profile_path: "/vince.jpg" }],
             credits: {
               cast: [{ id: 17419, name: "布莱恩·科兰斯顿", character: "Walter White", order: 0, profile_path: "/ww.jpg" }],
@@ -134,6 +136,10 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
     ]);
 
     const tv = await provider.getTvEnrichment(1396);
+    expect(tv.seasonSummaries).toEqual([
+      { seasonNumber: 1, totalEpisodes: 7, latestAiredEpisode: 7 },
+      { seasonNumber: 5, totalEpisodes: 16, latestAiredEpisode: 16 },
+    ]);
     expect(tv.lastEpisodeToAir).toEqual({seasonNumber: 5, episodeNumber: 16, airDate: "2013-09-29"});
     expect(tv.studios).toEqual(["AMC"]); // networks preferred over production_companies for TV
     expect(tv.status).toBe("Ended");
@@ -151,6 +157,25 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
 });
 
 describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progressive library warming", () => {
+  it("does not publish a late fetch after the owning partition has been removed", async () => {
+    const owner = new AbortController();
+    const coordinator = new TmdbEnrichmentCoordinator(owner.signal);
+    const repository = new InMemoryWorkflowRepository();
+    const target = { tmdbKind: "tv" as const, tmdbId: 7, seasonNumber: 0 };
+    let release!: () => void;
+    const fetch = vi.fn(async (_id: number, _options?: { signal?: AbortSignal }) => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { studios: [], people: [], genres: ["history"] };
+    });
+    const getProvider = async () => ({ getTvEnrichment: fetch, getMovieEnrichment: vi.fn(), getTvSeasonEnrichment: vi.fn() });
+    const job = coordinator.ensureOne({ target, repository, getProvider });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    owner.abort();
+    release();
+    expect(await job).toBeNull();
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(await repository.getTmdbEnrichment(target)).toBeNull();
+  });
   it("persists and batch-queries enrichment records cleanly in both InMemory and SQLite repositories", async () => {
     const tmpDir = await makeTempDir();
     const sqliteRepo = createSqliteWorkflowRepository({ path: path.join(tmpDir, "enrich.db") });
@@ -907,4 +932,29 @@ it("passes stopOnRateLimit during warmLibraryTmdbEnrichment so HTTP 429 preserve
   expect(calls).toHaveLength(1);
   expect(coordinator.rateLimited(nowMs + 89_999)).toBe(true);
   expect(coordinator.rateLimited(nowMs + 90_000)).toBe(false);
+});
+
+it("ensureTargetsWithinBudget returns false when no provider is configured and true while a fetch remains in flight", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const target = { tmdbKind: "movie" as const, tmdbId: 88, seasonNumber: 0 as const };
+
+  expect(await coordinator.ensureTargetsWithinBudget({
+    repository: repo, targets: [target], timeoutMs: 100, getProvider: async () => null,
+  })).toBe(false);
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending = coordinator.ensureTargetsWithinBudget({
+    repository: repo, targets: [target], timeoutMs: 20,
+    getProvider: async () => ({
+      getMovieEnrichment: async () => { await gate; return { genres: [], studios: [], people: [] }; },
+      getTvEnrichment: vi.fn(),
+      getTvSeasonEnrichment: vi.fn(),
+    }),
+  });
+  expect(await pending).toBe(true);
+  expect(coordinator.hasInFlight(target)).toBe(true);
+  release();
+  await vi.waitFor(() => expect(coordinator.hasInFlight(target)).toBe(false));
 });

@@ -3,10 +3,7 @@
 import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Check, ChevronDown, Loader2, Play } from "lucide-react";
-import {
-  PLAYBACK_TICKS_PER_SECOND,
-  isMeaningfulResumePosition,
-} from "@media-track/workflow/playback-thresholds";
+import { resumeSeconds } from "../../lib/episode-continuation";
 import type { EpisodePlaybackInfo } from "../../app/api/media/[tmdbId]/route";
 import type { TitleHubSeason } from "../../lib/library-catalog";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
@@ -28,6 +25,7 @@ import {
 export interface EpisodeGuideProps {
   ref?: Ref<HTMLElement>;
   showTitle: string;
+  viewScope?: string | undefined;
   preferredStorageId?: string | undefined;
   episodeSourceOverrides?: Readonly<Record<string, string>>;
   seasons: TitleHubSeason[];
@@ -61,6 +59,7 @@ export interface EpisodeGuideProps {
 export function EpisodeGuide({
   ref,
   showTitle,
+  viewScope,
   preferredStorageId,
   episodeSourceOverrides,
   seasons,
@@ -176,16 +175,13 @@ export function EpisodeGuide({
                 (currentSeason.latestAiredEpisode > 0 && epNum > currentSeason.latestAiredEpisode) ||
                 ep.airStatus === "unaired");
 
-            const epPosSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
-            const epDurSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
-            const epCanResume = Boolean(
-              prog && !prog.played && isMeaningfulResumePosition(epPosSec, epDurSec),
-            );
+            const epPosSec = resumeSeconds(prog);
+            const epCanResume = epPosSec > 0;
             const isWatching = Boolean(ep.obtained && !ep.allMissingOnDrive && epCanResume);
             const isWatched = Boolean(ep.obtained && !ep.allMissingOnDrive && prog?.played);
 
             const displayTitle = ep.realTitle ?? `第 ${epNum} 集`;
-            const stillUrl = tmdbImageUrl(ep.stillPath, "w342");
+            const stillUrl = tmdbImageUrl(ep.stillPath, "w342", viewScope);
             const airDateLabel = formatMonthDayLabel(ep.airDate, { currentYear, forceFullYear });
             const badges = ep.driveBadges ?? [];
             const playableBadges = playableMediaSources(badges);

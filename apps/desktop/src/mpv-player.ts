@@ -33,6 +33,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { DevicePreferences } from "./device-preferences.js";
+import type { PlaybackReceipt } from "@media-track/workflow";
 import {
   CHINESE_SUBTITLE_LANGUAGES,
   embeddedSubtitles,
@@ -90,6 +91,9 @@ export interface MpvTrackIdentity {
 }
 
 export interface MpvProgressEvent {
+  clientSessionId: string;
+  clientTimestampMs: number;
+  event: "timeupdate" | "pause" | "seek" | "close" | "ended";
   positionSeconds: number;
   durationSeconds: number;
   played: boolean;
@@ -98,7 +102,9 @@ export interface MpvProgressEvent {
 }
 
 export interface MpvUiEvent {
-  type: "started" | "progress" | "ended" | "error";
+  type: "started" | "progress" | "progress-saved" | "ended" | "error";
+  receipt?: PlaybackReceipt;
+  clientSessionId?: string;
   title?: string;
   embyItemId?: string;
   tmdbId?: number;
@@ -111,6 +117,48 @@ export interface MpvUiEvent {
   paused?: boolean;
   reason?: string;
   message?: string;
+}
+
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const MIN_TRACKED_DURATION_SECONDS = 60;
+
+/** Only an authenticated write for this exact sample can produce a saved event.
+ * Keep the URL, headers and token entirely in the main process. */
+export async function postMpvProgress(
+  sample: MpvProgressEvent,
+  send: (body: string) => Promise<Response>,
+): Promise<{ kind: "denied" | "failed" | "ignored" } | { kind: "committed"; receipt: PlaybackReceipt }> {
+  const { track, clientSessionId, clientTimestampMs, event, positionSeconds, durationSeconds } = sample;
+  if (!track?.tmdbId || !track.mediaType) return { kind: "failed" };
+  const { tmdbId, mediaType } = track;
+  const seasonNumber = mediaType === "movie" ? 1 : track.seasonNumber ?? 1;
+  const episodeNumber = mediaType === "movie" ? 1 : track.episodeNumber ?? 1;
+  try {
+    const response = await send(JSON.stringify({ tmdbId, mediaType, seasonNumber, episodeNumber,
+      positionSeconds, durationSeconds, event, clientSessionId, clientTimestampMs }));
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { kind: [401, 402, 403].includes(response.status) ? "denied" : "failed" };
+    }
+    const saved = await response.json();
+    if (saved?.ok !== true) return { kind: "failed" };
+    if (saved.ignored) return { kind: "ignored" };
+    if (saved.tmdbId !== tmdbId || saved.mediaType !== mediaType || saved.seasonNumber !== seasonNumber ||
+        saved.episodeNumber !== episodeNumber || saved.clientSessionId !== clientSessionId ||
+        saved.clientTimestampMs !== clientTimestampMs || typeof saved.played !== "boolean" ||
+        typeof saved.lastPlayedAt !== "string" || !ISO_TIMESTAMP_RE.test(saved.lastPlayedAt) ||
+        !Number.isFinite(Date.parse(saved.lastPlayedAt)) ||
+        ![saved.positionTicks, saved.durationTicks, saved.playCount, saved.progressPercent, saved.remainingMinutes]
+          .every(n => Number.isSafeInteger(n) && n >= 0) ||
+        saved.progressPercent > 100 ||
+        (durationSeconds > 0 && saved.durationTicks <= 0) ||
+        (saved.durationTicks > 0 && saved.positionTicks > saved.durationTicks)) return { kind: "failed" };
+    const { positionTicks, durationTicks, played, playCount, progressPercent, remainingMinutes, lastPlayedAt } = saved;
+    return { kind: "committed", receipt: { tmdbId, mediaType, seasonNumber, episodeNumber, clientSessionId,
+      clientTimestampMs, positionTicks, durationTicks, played, playCount, progressPercent, remainingMinutes, lastPlayedAt } };
+  } catch {
+    return { kind: "failed" };
+  }
 }
 
 export interface MpvResolutionDeps {
@@ -861,6 +909,11 @@ interface ActiveSession {
   abortController: AbortController;
   state: MpvSessionState;
   currentTrack: MpvTrackIdentity;
+  clientSessionId: string;
+  lastTimestamp: number;
+  clockSeen: boolean;
+  progressQueue: Promise<void>;
+  itemGenerations: Map<string, number>;
   finalFlushPromise: Promise<void> | null;
   endedEventEmitted: boolean;
   quitWaitMs: number;
@@ -869,6 +922,14 @@ interface ActiveSession {
   onCleanup?: (() => void) | undefined;
   emitEndedOnStop?: (() => void) | undefined;
   cleanedUp: boolean;
+}
+
+function progressItemKey(track: MpvTrackIdentity): string {
+  const mediaType = track.mediaType ?? "";
+  const id = track.tmdbId ?? track.embyItemId ?? track.title;
+  const season = mediaType === "movie" ? 1 : (track.seasonNumber ?? 1);
+  const episode = mediaType === "movie" ? 1 : (track.episodeNumber ?? 1);
+  return JSON.stringify([mediaType, id, season, episode]);
 }
 
 function appendCacheBustAttempt(rawUrl: string, attempt: number): string {
@@ -887,6 +948,50 @@ export class MpvPlayerManager {
   private stoppingPromise: Promise<void> | null = null;
   private nextSessionId = 1;
   private launchGeneration = 0;
+  private readonly itemProgressQueues = new Map<string, Promise<void>>();
+  private readonly itemProgressGenerations = new Map<string, number>();
+
+  private claimItemGeneration(session: ActiveSession, track: MpvTrackIdentity): void {
+    const itemKey = progressItemKey(track);
+    const nextGen = (this.itemProgressGenerations.get(itemKey) ?? 0) + 1;
+    this.itemProgressGenerations.set(itemKey, nextGen);
+    session.itemGenerations.set(itemKey, nextGen);
+  }
+
+  private queueProgress(session: ActiveSession, event: MpvProgressEvent["event"]): Promise<void> {
+    const { state, currentTrack, clientSessionId } = session;
+    session.lastTimestamp = Math.max(Date.now(), session.lastTimestamp + 1);
+    const payload: MpvProgressEvent = {
+      clientSessionId, clientTimestampMs: session.lastTimestamp, event, track: { ...currentTrack },
+      positionSeconds: state.positionSeconds, durationSeconds: state.durationSeconds,
+      played: computePlayedFlag(state), ended: event === "ended" || event === "close",
+    };
+    const itemKey = progressItemKey(payload.track!);
+    const itemGen = session.itemGenerations.get(itemKey) ?? this.itemProgressGenerations.get(itemKey) ?? 0;
+    const prevItem = this.itemProgressQueues.get(itemKey) ?? Promise.resolve();
+    const prevSession = session.progressQueue;
+    // Serialize sends per item across sessions so an in-flight old close can never
+    // overtake a replacement session's newer checkpoint, and drop queued stale writes.
+    const run = async () => {
+      if ((this.itemProgressGenerations.get(itemKey) ?? 0) !== itemGen) return;
+      if (!session.onProgress) return;
+      try {
+        await session.onProgress(payload);
+      } catch {
+        // Ignore progress transport errors so the serial queue never stalls or rejects unhandled.
+      }
+    };
+    // Capture the track and time now, never when a preceding HTTP request finishes.
+    const task = Promise.all([prevSession, prevItem]).then(run, run);
+    session.progressQueue = task;
+    this.itemProgressQueues.set(itemKey, task);
+    void task.finally(() => {
+      if (this.itemProgressQueues.get(itemKey) === task) {
+        this.itemProgressQueues.delete(itemKey);
+      }
+    });
+    return task;
+  }
 
   private cleanupSessionFiles(session: ActiveSession): void {
     if (session.cleanedUp) return;
@@ -919,20 +1024,12 @@ export class MpvPlayerManager {
    */
   private flushFinalProgress(session: ActiveSession, timeoutMs: number): Promise<void> {
     if (!session.finalFlushPromise) {
-      if (!session.onProgress || !session.state.fileLoaded || session.state.durationSeconds <= 0) {
+      if (!session.onProgress || !session.state.fileLoaded || session.state.durationSeconds <= 0 ||
+          (!session.clockSeen && !session.state.eofReached)) {
         // CRITICAL DATA-CORRUPTION GUARD: NEVER overwrite DB progress when file never loaded or duration <= 0!
         session.finalFlushPromise = Promise.resolve();
       } else {
-        const payload: MpvProgressEvent = {
-          positionSeconds: session.state.positionSeconds,
-          durationSeconds: session.state.durationSeconds,
-          played: computePlayedFlag(session.state),
-          ended: true,
-          track: { ...session.currentTrack },
-        };
-        session.finalFlushPromise = Promise.resolve()
-          .then(() => session.onProgress!(payload))
-          .catch(() => undefined);
+        session.finalFlushPromise = this.queueProgress(session, session.state.eofReached ? "ended" : "close");
       }
     }
 
@@ -1204,6 +1301,11 @@ export class MpvPlayerManager {
       abortController,
       state,
       currentTrack: toTrackIdentity(activeTrack),
+      clientSessionId: randomBytes(16).toString("hex"),
+      lastTimestamp: 0,
+      clockSeen: false,
+      progressQueue: Promise.resolve(),
+      itemGenerations: new Map(),
       finalFlushPromise: null,
       endedEventEmitted: false,
       quitWaitMs: options.quitWaitMs ?? 1_500,
@@ -1225,6 +1327,7 @@ export class MpvPlayerManager {
       cleanedUp: false,
     };
     this.session = session;
+    this.claimItemGeneration(session, session.currentTrack);
 
     const emitEndedOnce = (reason: string, played: boolean) => {
       if (session.endedEventEmitted) return;
@@ -1269,9 +1372,13 @@ export class MpvPlayerManager {
     });
 
     let lastEmitAt = 0;
+    let lastSentPosition = 0;
     let progressAnchorAtMs = 0;
     let progressAnchorPos = -1;
     let lastObservedPos = -1;
+    let seekSawPosition = false;
+    let seekHadClock = false;
+    let seekStartPosition: number | null = null;
     let subtitlesAttached = false;
     let subtitleLoad = 0;
     let manualSubtitle: string | null | undefined;
@@ -1279,8 +1386,8 @@ export class MpvPlayerManager {
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
-    const emitPeriodic = (force: boolean) => {
-      if (!state.fileLoaded || state.durationSeconds <= 0) return;
+    const emitPeriodic = (event: "timeupdate" | "pause" | "seek") => {
+      if (!state.fileLoaded || !session.clockSeen || state.seeking || session.finalFlushPromise) return;
       const now = Date.now();
       // Reset URL-refresh retry budget ONLY after actual forward playback progress over >= 10s
       // (a stalled stream emitting periodic/pause events at the same position can NEVER reset it).
@@ -1298,28 +1405,29 @@ export class MpvPlayerManager {
           urlRefreshRetries = 0;
         }
       }
-      if (!options.onProgress) return;
-      if (!force && now - lastEmitAt < 5_000) return;
-      lastEmitAt = now;
+      // Wait until duration is confirmed > 60s before announcing Continue Watching clocks
+      // so short clips never flash a provisional shortcut before their duration arrives.
+      if (state.durationSeconds <= MIN_TRACKED_DURATION_SECONDS) return;
+      // The Electron main process ships without the workflow runtime. These
+      // thresholds affect sampling only. The server decides whether to save.
+      const floor = Math.max(15, Math.min(30, Math.floor(state.durationSeconds * 0.05)));
+      const crossed = [15, floor, state.durationSeconds * 0.9].some(
+        at => lastSentPosition < at && state.positionSeconds >= at,
+      );
+      if (event === "timeupdate" && lastEmitAt && !crossed && now - lastEmitAt < 5_000) return;
       const played = computePlayedFlag(state);
-      const trackSnap = { ...session.currentTrack };
-      void Promise.resolve(
-        options.onProgress({
-          positionSeconds: state.positionSeconds,
-          durationSeconds: state.durationSeconds,
-          played,
-          ended: false,
-          track: trackSnap,
-        }),
-      ).catch(() => undefined);
       options.onEvent?.({
         type: "progress",
-        ...trackSnap,
+        ...session.currentTrack,
+        clientSessionId: session.clientSessionId,
         positionSeconds: state.positionSeconds,
         durationSeconds: state.durationSeconds,
         played,
         paused: state.paused,
       });
+      lastEmitAt = now;
+      lastSentPosition = state.positionSeconds;
+      if (options.onProgress) void this.queueProgress(session, event);
     };
 
     const attachSubtitlesViaIpc = async () => {
@@ -1450,12 +1558,17 @@ export class MpvPlayerManager {
     ipc.onEvent((msg) => {
       if (this.session?.id !== sessionId || session.endedEventEmitted || !authorized()) return;
       if (msg.event === "property-change" && msg.name === "track-list") watchSubtitle?.(msg.data);
+      const wasSeeking = state.seeking;
+      const prevPosBeforeMsg = state.positionSeconds;
       const kind = applyMpvIpcMessage(state, msg);
       if (kind === "file_loaded") {
         advancingTrack = false;
         progressAnchorAtMs = 0;
         progressAnchorPos = -1;
         lastObservedPos = -1;
+        seekSawPosition = false;
+        seekHadClock = false;
+        seekStartPosition = null;
         // Do NOT reset `urlRefreshRetries = 0` here: a stream that emits `file-loaded` and
         // immediately fails with `end-file (error)` would otherwise retry forever.
         // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`
@@ -1468,12 +1581,33 @@ export class MpvPlayerManager {
         void attachSubtitlesViaIpc();
         return;
       }
+      if (msg.event === "property-change" && msg.name === "seeking" && !wasSeeking && state.seeking) {
+        seekSawPosition = false;
+        seekHadClock = session.clockSeen;
+        seekStartPosition = prevPosBeforeMsg;
+      }
       if (kind === "position") {
-        emitPeriodic(false);
+        if (msg.name === "time-pos" && state.fileLoaded) {
+          if (state.seeking) seekSawPosition = true;
+          if (state.positionSeconds > 0) session.clockSeen = true;
+        }
+        emitPeriodic("timeupdate");
         return;
       }
       if (kind === "pause_flush" || kind === "seek_finished") {
-        emitPeriodic(true);
+        if (kind === "seek_finished") {
+          const confirmedUserSeek =
+            seekHadClock &&
+            seekSawPosition &&
+            seekStartPosition !== null &&
+            state.positionSeconds !== seekStartPosition;
+          seekSawPosition = false;
+          seekHadClock = false;
+          seekStartPosition = null;
+          emitPeriodic(confirmedUserSeek ? "seek" : "timeupdate");
+        } else {
+          emitPeriodic("pause");
+        }
         return;
       }
       if (kind === "eof") {
@@ -1505,6 +1639,14 @@ export class MpvPlayerManager {
               activeTrack = nextResolved.track;
               activeTrackCleanup = nextResolved.onCleanup;
               session.currentTrack = toTrackIdentity(activeTrack);
+              this.claimItemGeneration(session, session.currentTrack);
+              session.clientSessionId = randomBytes(16).toString("hex");
+              session.clockSeen = false;
+              lastEmitAt = 0;
+              lastSentPosition = 0;
+              seekSawPosition = false;
+              seekHadClock = false;
+              seekStartPosition = null;
               try {
                 prevCleanup?.();
               } catch {

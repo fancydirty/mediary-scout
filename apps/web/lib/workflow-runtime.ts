@@ -2091,8 +2091,7 @@ export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): Lo
     signal,
     cache: new LocalTmdbImageCache({
       rootDir,
-      ...(directory && signal ? { fetchFn: (url, init) => fetch(url, { ...init,
-        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }) } : {}),
+      ...(signal ? { signal } : {}),
       maxBytes: resolveLocalImageCacheMaxBytes(env),
       proxyBaseOrigin: proxyBase,
       ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
@@ -3039,7 +3038,21 @@ export async function runAutoUpdateIfDue(): Promise<void> {
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
 
-const tmdbEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+// Route bundles and the background worker share flights only within a mount.
+const enrichmentRuntime = globalThis as typeof globalThis & {
+  __mediaryEnrichment?: WeakMap<object, TmdbEnrichmentCoordinator>;
+};
+function enrichmentCoordinator(repo: WorkflowRepository) {
+  const signal = managedFor(repo)?.signal;
+  const owner = signal ?? repo;
+  const coordinators = enrichmentRuntime.__mediaryEnrichment ??= new WeakMap();
+  let coordinator = coordinators.get(owner);
+  if (!coordinator) {
+    coordinator = new TmdbEnrichmentCoordinator(signal);
+    coordinators.set(owner, coordinator);
+  }
+  return coordinator;
+}
 const TMDB_WARM_IDLE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes when library is caught up
 const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progressive backfill has more items
 const TMDB_WARM_BATCH_SIZE = 6;
@@ -3055,7 +3068,7 @@ export async function warmHostGenreIndex(repository: WorkflowRepository, account
   const managed = managedFor(repository);
   if (managed?.attached && (!managed.activeDirectory || !await managed.maySchedule())) return;
   return backfillTrackedTitleGenres({
-    repository, accountId, coordinator: tmdbEnrichmentCoordinator, budgetMs,
+    repository, accountId, coordinator: enrichmentCoordinator(repository), budgetMs,
     ...(managed ? { signal: managed.signal } : {}),
     getProvider: async () => {
       const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId, repository));
@@ -3069,11 +3082,15 @@ export async function warmHostGenreIndex(repository: WorkflowRepository, account
  *  tight latency budget. No-op in demo mode. */
 export async function ensureVirtualEmbyTmdbEnrichment(
   targets: readonly TmdbEnrichmentTarget[],
-): Promise<void> {
-  if (isDemoMode() || targets.length === 0) return;
+): Promise<boolean | void> {
+  if (isDemoMode() || targets.length === 0) return false;
   const repository = getWorkflowRepository();
-  await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
-    repository,
+  const coordinator = enrichmentCoordinator(repository);
+  // Capture the database now. A late completion must never resolve a profile
+  // proxy against a different cinema after a mount switch.
+  const owner = await managedFor(repository)?.currentRepository() ?? repository;
+  return coordinator.ensureTargetsWithinBudget({
+    repository: owner,
     getProvider: async () => {
       const accesses = await getTmdbAccesses(repository);
       return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
@@ -3094,11 +3111,22 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   tmdbWarmInFlight = true;
   try {
     const repository = getWorkflowRepository();
+    const managed = managedFor(repository);
+    await managed?.start();
+    // Local TMDB enrichment is device-local (not replicated via sync), so allow
+    // mounted viewers with valid read access to warm their own cache; keep
+    // host-only genre indexing gated by `maySchedule()` inside `warmHostGenreIndex`.
+    if (managed?.attached) {
+      const decision = await managed.decision();
+      if (!managed.activeDirectory || decision.access.view === "locked") return;
+    }
+    const coordinator = enrichmentCoordinator(repository);
+    const owner = await managed?.currentRepository() ?? repository;
     // Reserve next window before running so concurrent checks never pile up.
     nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
     const res = await warmLibraryTmdbEnrichment({
-      repository,
-      coordinator: tmdbEnrichmentCoordinator,
+      repository: owner,
+      coordinator,
       maxFetches: TMDB_WARM_BATCH_SIZE,
       nowMs,
       getProvider: async () => {

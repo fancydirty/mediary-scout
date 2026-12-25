@@ -16,6 +16,11 @@ export function managedFor(repo: unknown): ManagedCinema | undefined {
     ? (repo as { [managedSession]: ManagedCinema })[managedSession] : undefined;
 }
 
+export function wakeProgressSync(repo: unknown, accountId: string) {
+  const service = managedFor(repo);
+  if (service?.attached) service.wakeProgressSync(accountId);
+}
+
 export function subtitleRoot(repo: unknown) {
   const directory = managedFor(repo)?.activeDirectory;
   return directory ? { rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: directory }) } : {};

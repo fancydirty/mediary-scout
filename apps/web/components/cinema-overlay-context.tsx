@@ -3,6 +3,18 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ACTIVITY_REFRESH_EVENT } from "../lib/activity-poll";
+import { getDesktopBridge } from "../lib/desktop-player";
+import {
+  desktopPlaybackUpdate,
+  isPlaybackCutoffForView,
+  nextLocalPlaybackExpiry,
+  observePlayback,
+  PLAYBACK_CUTOFF_EVENT,
+  PLAYBACK_LOCAL_LIFETIME_MS,
+  pruneExpiredPlayback,
+  type LocalPlayback,
+  type PlaybackUpdate,
+} from "../lib/playback-updates";
 
 export interface MediaSheetTarget {
   tmdbId: number;
@@ -12,9 +24,14 @@ export interface MediaSheetTarget {
   episodeNumber?: number | undefined;
   /** Timeline links name an episode. Continue-watching links must recheck the latest progress. */
   fromTimeline?: boolean;
+  localStart?: boolean;
 }
 
 interface CinemaOverlayContextValue {
+  viewScope?: string | undefined;
+  viewGeneration?: number | undefined;
+  recentPlayback: LocalPlayback[];
+  publishPlayback: (update: PlaybackUpdate) => void;
   mediaTarget: MediaSheetTarget | null;
   openMediaSheet: (target: MediaSheetTarget) => void;
   closeMediaSheet: () => void;
@@ -122,13 +139,21 @@ export function computeCloseSheetHistoryTransition(
   };
 }
 
-export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
+let nextViewGeneration = 0;
+
+export function CinemaOverlayProvider({ children, viewScope }: { children: ReactNode; viewScope?: string | undefined }) {
+  const [viewGeneration] = useState(() => ++nextViewGeneration);
   const [mediaTarget, setMediaTarget] = useState<MediaSheetTarget | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInitialQuery, setSearchInitialQuery] = useState("");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pushedHistoryRef = useRef(false);
+  const [recentPlayback, setRecentPlayback] = useState<LocalPlayback[]>([]);
+  const publishPlayback = useCallback((update: PlaybackUpdate) => {
+    const now = Date.now();
+    setRecentPlayback(rows => observePlayback(rows, update, now));
+  }, []);
 
   const clearOpenFromUrlReplace = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -138,6 +163,64 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
     }
     pushedHistoryRef.current = false;
   }, []);
+
+  const closeOpenFromUrl = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const transition = computeCloseSheetHistoryTransition(
+      window.location.href,
+      pushedHistoryRef.current,
+    );
+    pushedHistoryRef.current = transition.nextPushed;
+    if (transition.kind === "back") {
+      window.history.back();
+    } else if (transition.kind === "replace") {
+      window.history.replaceState(window.history.state, "", transition.url);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!recentPlayback.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const now = Date.now();
+      if (recentPlayback.some(row => now - row.at >= PLAYBACK_LOCAL_LIFETIME_MS)) {
+        setRecentPlayback(rows => pruneExpiredPlayback(rows, now));
+        return;
+      }
+      const nextExpiry = nextLocalPlaybackExpiry(recentPlayback, now);
+      if (nextExpiry === null) return;
+      timer = setTimeout(() => {
+        const tickNow = Date.now();
+        if (tickNow < nextExpiry) {
+          schedule();
+          return;
+        }
+        setRecentPlayback(rows => pruneExpiredPlayback(rows, tickNow));
+      }, Math.min(Math.max(1, nextExpiry - now), 2_147_483_647));
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, [recentPlayback]);
+
+  useEffect(() => {
+    const bridge = getDesktopBridge();
+    const unsubscribe = bridge?.onMpvEvent?.(event => {
+      const update = desktopPlaybackUpdate(event);
+      if (update) publishPlayback(update);
+    });
+    const clear = (event: Event) => {
+      if (!isPlaybackCutoffForView(event, viewScope, viewGeneration)) return;
+      setRecentPlayback([]);
+      setMediaTarget(null);
+      closeOpenFromUrl();
+      dispatchActivityRefresh();
+    };
+    window.addEventListener(PLAYBACK_CUTOFF_EVENT, clear);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener(PLAYBACK_CUTOFF_EVENT, clear);
+    };
+  }, [closeOpenFromUrl, publishPlayback, viewGeneration, viewScope]);
 
   const openMediaSheet = useCallback((target: MediaSheetTarget) => {
     // A result opens above its search. Keep the list and query alive for Back.
@@ -164,20 +247,8 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
 
   const closeMediaSheet = useCallback(() => {
     setMediaTarget(null);
-
-    if (typeof window !== "undefined") {
-      const transition = computeCloseSheetHistoryTransition(
-        window.location.href,
-        pushedHistoryRef.current,
-      );
-      pushedHistoryRef.current = transition.nextPushed;
-      if (transition.kind === "back") {
-        window.history.back();
-      } else if (transition.kind === "replace") {
-        window.history.replaceState(window.history.state, "", transition.url);
-      }
-    }
-  }, []);
+    closeOpenFromUrl();
+  }, [closeOpenFromUrl]);
 
   const dismissMediaSheetForNavigation = useCallback(() => {
     // Leave ?open= in this history entry so Back can restore the sheet.
@@ -268,6 +339,10 @@ export function CinemaOverlayProvider({ children }: { children: ReactNode }) {
   return (
     <CinemaOverlayContext.Provider
       value={{
+        viewScope,
+        viewGeneration,
+        recentPlayback,
+        publishPlayback,
         mediaTarget,
         openMediaSheet,
         closeMediaSheet,

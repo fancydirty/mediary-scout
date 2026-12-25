@@ -26,6 +26,7 @@ export interface CinemaContinueItem {
   progressPercent: number;
   remainingLabel: string;
   isUpNext?: boolean;
+  localStart?: boolean;
   seasonNumber?: number;
   episodeNumber?: number;
   lastPlayedAt?: string | null;

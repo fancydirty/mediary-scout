@@ -1,4 +1,4 @@
-import { managedFor, mediaDenial, mediaSignal, subtitleRoot } from "../../../lib/sync/v2-access";
+import { managedFor, mediaDenial, mediaSignal, subtitleRoot, wakeProgressSync } from "../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -151,6 +151,7 @@ async function dispatch(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
 ): Promise<Response> {
+  await connection();
   // Desktop upgrades may still have the old server switch saved.
   if (resolveIsDesktop()) return new Response(null, { status: 404 });
   const requestOrigin = resolveRequestOrigin(request.headers);
@@ -164,7 +165,6 @@ async function dispatch(
     return new Response(null, { status: 204, headers: corsHeaders });
   }
 
-  await connection();
   const repository = getWorkflowRepository();
   const denied = await mediaDenial(repository, "emby");
   if (denied) return denied;
@@ -237,11 +237,16 @@ async function dispatch(
         allowProxyStreams,
         ensureTmdbEnrichment: ensureVirtualEmbyTmdbEnrichment,
         catalogCache,
+        playbackSignal: managed?.signal,
+        onProgressBoundary: accountId => wakeProgressSync(repository, accountId),
       },
-    );
+    ).catch((error: unknown) => {
+      if (signal.aborted) return null;
+      throw error;
+    });
 
     const lost = await mediaDenial(repository, "emby");
-    if (lost || signal.aborted) return lost ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    if (!result || lost || signal.aborted) return lost ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
     const abortedResponse = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
     const imageCacheControl = managedAttached ? "private, no-store" : "public, max-age=31536000, immutable";
     const subtitleCacheControl = managedAttached ? "private, no-store" : "private, max-age=300";

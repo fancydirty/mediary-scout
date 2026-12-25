@@ -54,6 +54,7 @@ import {
 } from "./update-check.js";
 import {
   MpvPlayerManager,
+  postMpvProgress,
   getMpvInstallHint,
   isAllowedMpvMediaUrl,
   orderMpvSubtitles,
@@ -431,8 +432,10 @@ function registerMpvIpcHandlers(): void {
 
   ipcMain.handle("mediary:mpv-stop", async event => {
     requireWindow(event);
+    // Cancel any in-flight mpv-play request, but keep activeSessionSeq intact so
+    // the stopping session's final close receipt can still reach the renderer
+    // unless a newer session supersedes it or cutoffPlayback revokes access.
     playRequestSeq += 1;
-    activeSessionSeq += 1;
     clearQueue?.();
     await mpvManager.stop();
     return { ok: true };
@@ -539,43 +542,20 @@ function registerMpvIpcHandlers(): void {
         sendMpvEventToRenderer(ev);
       },
       onProgress: async (ev) => {
-        if (!authorized()) return;
-        const activeTmdbId = ev.track?.tmdbId ?? launchRequest.tmdbId;
-        const activeMediaType = ev.track?.mediaType ?? launchRequest.mediaType;
-        if (!isLoopbackBaseUrl(serverBaseUrl) || !activeTmdbId || !activeMediaType) {
-          return;
-        }
+        if (!authorized() || !isLoopbackBaseUrl(serverBaseUrl)) return;
         const headers: Record<string, string> = { "Content-Type": "application/json" };
-        if (serverAgentToken) {
-          headers["Authorization"] = `Bearer ${serverAgentToken}`;
-        }
-        // CRITICAL:
-        //  1. Omit `played` unless `ev.played === true` (protects sticky `played: true`).
-        //  2. Send `event: "ended"` ONLY when `ev.played === true`, else `"close"` on non-EOF exit
-        //     (so server never misinterprets an early close as finished!) + `clientTimestampMs` for reorder guard.
-        const payload: Record<string, unknown> = {
-          tmdbId: activeTmdbId,
-          mediaType: activeMediaType,
-          seasonNumber: ev.track?.seasonNumber ?? launchRequest.seasonNumber ?? 1,
-          episodeNumber: ev.track?.episodeNumber ?? launchRequest.episodeNumber ?? 1,
-          positionSeconds: ev.positionSeconds,
-          durationSeconds: ev.durationSeconds,
-          event: ev.ended ? (ev.played ? "ended" : "close") : "timeupdate",
-          clientTimestampMs: Date.now(),
-        };
-        if (ev.played) {
-          payload.played = true;
-        }
-        try {
-          await net.fetch(`${serverBaseUrl}api/playback/progress`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(payload),
-            redirect: "manual",
-            signal: AbortSignal.any([permit, AbortSignal.timeout(3_500)]),
-          });
-        } catch {
-          // Best-effort sync
+        if (serverAgentToken) headers.Authorization = `Bearer ${serverAgentToken}`;
+        const result = await postMpvProgress(ev, body => net.fetch(`${serverBaseUrl}api/playback/progress`, {
+          method: "POST", headers, body, redirect: "manual",
+          signal: AbortSignal.any([permit, AbortSignal.timeout(3_500)]),
+        }));
+        if (!authorized()) return;
+        if (result.kind === "denied") {
+          authority.cutoff.invalidate();
+        } else if (result.kind === "failed") {
+          console.warn("[desktop] 未收到有效的本机播放进度回执");
+        } else if (result.kind === "committed" && activeSessionSeq === sessionSeq) {
+          sendMpvEventToRenderer({ type: "progress-saved", receipt: result.receipt, reason: ev.event });
         }
       },
     });

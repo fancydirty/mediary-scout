@@ -17,12 +17,49 @@ import {
   createInitialSessionState,
   formatIpcHttpHeaderFields,
   getMpvInstallHint,
+  postMpvProgress,
   redactSensitiveText,
   resolveMpvBinary,
   shouldResetResumeOnStartup,
   type MpvProgressEvent,
   type MpvUiEvent,
 } from "./mpv-player.js";
+import { createInterface } from "node:readline";
+
+describe("mpv progress acknowledgements", () => {
+  const sample = { clientSessionId: "movie", clientTimestampMs: 200, event: "pause", ended: false, played: false,
+    positionSeconds: 320, durationSeconds: 7200, track: { title: "film", tmdbId: 550, mediaType: "movie",
+      seasonNumber: 1, episodeNumber: 1 } } as const;
+  const receipt = { ...sample.track, ok: true, clientSessionId: "movie", clientTimestampMs: 200, playCount: 0,
+    lastPlayedAt: "2026-12-25T08:00:00Z", positionTicks: 3200000000, durationTicks: 72000000000,
+    played: false, progressPercent: 4, remainingMinutes: 115 };
+  it.each([401, 402, 403, 409, 500])("distinguishes HTTP %i from a saved position", async status => {
+    expect(await postMpvProgress(sample, async () => Response.json(receipt, { status }))).toMatchObject({
+      kind: status === 401 || status === 402 || status === 403 ? "denied" : "failed",
+    });
+  });
+  it("requires a matching positive receipt, never a stale packet, failed transport or an uncommitted success", async () => {
+    const send = (body: unknown) => postMpvProgress(sample, async () => Response.json(body));
+    expect((await send({ ...receipt, ignored: "stale" })).kind).toBe("ignored");
+    expect((await send({ ...receipt, ignored: "below_floor" })).kind).toBe("ignored");
+    for (const changes of [{ ok: false }, { clientTimestampMs: 201 }, { clientSessionId: "late" },
+      { tmdbId: 222 }, { episodeNumber: 2 }, { positionTicks: "300" }, { played: null },
+      { lastPlayedAt: 0 }, { lastPlayedAt: "not-a-date" }, { lastPlayedAt: "2026-12-25" },
+      { progressPercent: 150 }, { durationTicks: 0 }, { positionTicks: 72000000001 }]) {
+      expect((await send({ ...receipt, ...changes })).kind).toBe("failed");
+    }
+    expect((await postMpvProgress(sample, async () => { throw Error("offline"); })).kind).toBe("failed");
+    expect((await postMpvProgress(sample, async () => new Response("bad json"))).kind).toBe("failed");
+    const result = await postMpvProgress(sample, async body => {
+      const posted = JSON.parse(body);
+      expect(posted).toMatchObject({ event: "pause", clientSessionId: "movie", positionSeconds: 320 });
+      expect(posted).not.toHaveProperty("played");
+      expect(posted).not.toHaveProperty("title");
+      return Response.json(receipt);
+    });
+    expect(result).toMatchObject({ kind: "committed", receipt: { positionTicks: 3200000000 } });
+  });
+});
 
 /** Fake ChildProcess backed by a real local Unix socket server emulating mpv JSON IPC! */
 class FakeMpvChild extends EventEmitter {
@@ -245,6 +282,58 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
       } catch {
         // ignore
       }
+    }
+  });
+
+  it("reports only a real clock, bypasses throttling at the floor, and serializes pause, seek and close", async () => {
+    const manager = new MpvPlayerManager();
+    const events: MpvUiEvent[] = [];
+    const writes: MpvProgressEvent[] = [];
+    const child = new FakeMpvChild();
+    let socket!: net.Socket;
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const property = (name: string, data: unknown) => socket.write(JSON.stringify({ event: "property-change", name, data }) + "\n");
+    try {
+      const launched = await manager.launch({ url: "http://localhost/stream", title: "movie", tmdbId: 550, mediaType: "movie" }, {
+        binaryPath: "test-mpv",
+        spawnImpl: ((_bin: string, args: readonly string[]) => {
+          const server = net.createServer(conn => {
+            socket = conn;
+            createInterface({ input: conn }).on("line", line => child.reply(conn, JSON.parse(line)));
+          });
+          serversToClose.push(server);
+          server.listen(args.find(a => a.startsWith("--input-ipc-server="))!.split("=")[1]!);
+          return child;
+        }) as unknown as typeof import("node:child_process").spawn,
+        onProgress: async sample => { writes.push(sample); if (writes.length === 1) await barrier; },
+        onEvent: event => { events.push(event); },
+      });
+      expect(launched.ok).toBe(true);
+      socket.write('{"event":"file-loaded"}\n');
+      property("duration", 7200);
+      property("time-pos", 0);
+      await vi.waitFor(() => expect(events[0]?.type).toBe("started"));
+      expect(events).toHaveLength(1);
+      expect(writes).toHaveLength(0);
+      property("time-pos", 0.2);
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "progress", positionSeconds: 0.2 }), { timeout: 240 });
+      property("time-pos", 30);
+      property("pause", true);
+      property("seeking", true);
+      property("time-pos", 92);
+      property("seeking", false);
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "progress", positionSeconds: 92 }));
+      expect(writes).toHaveLength(1);
+      release();
+      await manager.stop();
+      expect(writes.map(w => w.event)).toEqual(["timeupdate", "timeupdate", "pause", "seek", "close"]);
+      expect(new Set(writes.map(w => w.clientSessionId)).size).toBe(1);
+      expect(writes[0]?.clientSessionId).toBeTruthy();
+      expect(writes.every((w, i) => i === 0 || w.clientTimestampMs > writes[i - 1]!.clientTimestampMs)).toBe(true);
+    } finally {
+      release();
+      await manager.stop();
     }
   });
 
@@ -774,5 +863,141 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
     expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof_next" && e.episodeNumber === 1)).toBe(true);
     expect(uiEvents.some((e) => e.type === "ended" && e.reason === "eof" && e.episodeNumber === 2)).toBe(true);
     expect(subAddCalls).not.toContain("/tmp/late.ass");
+  });
+
+  it("ignores seeking transitions without a settled position change and suppresses progress for <=60s clips", async () => {
+    const manager = new MpvPlayerManager();
+    const events: MpvUiEvent[] = [];
+    const writes: MpvProgressEvent[] = [];
+    const child = new FakeMpvChild();
+    let socket!: net.Socket;
+    const property = (name: string, data: unknown) =>
+      socket.write(JSON.stringify({ event: "property-change", name, data }) + "\n");
+    const spawnImpl = ((_bin: string, args: readonly string[]) => {
+      const server = net.createServer(conn => {
+        socket = conn;
+        createInterface({ input: conn }).on("line", line => child.reply(conn, JSON.parse(line)));
+      });
+      serversToClose.push(server);
+      server.listen(args.find(a => a.startsWith("--input-ipc-server="))!.split("=")[1]!);
+      return child;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    try {
+      // 1. Short clip: time-pos arrives BEFORE duration (<=60s) -> zero progress UI events or writes.
+      const shortRes = await manager.launch(
+        { url: "http://localhost/short", title: "short", tmdbId: 77, mediaType: "movie" },
+        { binaryPath: "test-mpv", spawnImpl, onProgress: (p) => { writes.push(p); }, onEvent: (e) => events.push(e) },
+      );
+      expect(shortRes.ok).toBe(true);
+      socket.write('{"event":"file-loaded"}\n');
+      property("time-pos", 5);
+      property("duration", 45);
+      await vi.waitFor(() => expect(events.some(e => e.type === "started")).toBe(true));
+      await new Promise(r => setTimeout(r, 30));
+      expect(events.filter(e => e.type === "progress")).toHaveLength(0);
+      expect(writes).toHaveLength(0);
+      await manager.stop();
+
+      // 2. Long clip: seeking true -> false without a new time-pos emits timeupdate, NOT destructive seek.
+      events.length = 0;
+      writes.length = 0;
+      const child2 = new FakeMpvChild();
+      const spawnImpl2 = ((_bin: string, args: readonly string[]) => {
+        const server = net.createServer(conn => {
+          socket = conn;
+          createInterface({ input: conn }).on("line", line => child2.reply(conn, JSON.parse(line)));
+        });
+        serversToClose.push(server);
+        server.listen(args.find(a => a.startsWith("--input-ipc-server="))!.split("=")[1]!);
+        return child2;
+      }) as unknown as typeof import("node:child_process").spawn;
+      const longRes = await manager.launch(
+        { url: "http://localhost/long", title: "long", tmdbId: 78, mediaType: "movie" },
+        { binaryPath: "test-mpv", spawnImpl: spawnImpl2, onProgress: (p) => { writes.push(p); }, onEvent: (e) => events.push(e) },
+      );
+      expect(longRes.ok).toBe(true);
+      socket.write('{"event":"file-loaded"}\n');
+      property("duration", 7200);
+      property("time-pos", 5);
+      await vi.waitFor(() => expect(writes.length).toBe(1));
+      // Startup/internal seeking flip with no updated time-pos must not send "seek"
+      property("seeking", true);
+      property("seeking", false);
+      await new Promise(r => setTimeout(r, 30));
+      expect(writes.every(w => w.event !== "seek")).toBe(true);
+      await manager.stop();
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  it("drops queued stale writes from a replaced session and serializes same-item writes across sessions", async () => {
+    const manager = new MpvPlayerManager();
+    const order: string[] = [];
+    let releaseSlow!: () => void;
+    const slowBarrier = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const makeSpawn = (holder: { socket?: net.Socket; child?: FakeMpvChild }) => ((_bin: string, args: readonly string[]) => {
+      const child = new FakeMpvChild();
+      holder.child = child;
+      const server = net.createServer(conn => {
+        holder.socket = conn;
+        createInterface({ input: conn }).on("line", line => child.reply(conn, JSON.parse(line)));
+      });
+      serversToClose.push(server);
+      server.listen(args.find(a => a.startsWith("--input-ipc-server="))!.split("=")[1]!);
+      return child;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const first: { socket?: net.Socket; child?: FakeMpvChild } = {};
+    const second: { socket?: net.Socket; child?: FakeMpvChild } = {};
+    try {
+      await manager.launch(
+        { url: "http://localhost/movie1", title: "m1", tmdbId: 901, mediaType: "movie" },
+        {
+          binaryPath: "test-mpv",
+          spawnImpl: makeSpawn(first),
+          onProgress: async (p) => {
+            order.push(`A:${p.event}:start`);
+            if (p.event === "timeupdate") await slowBarrier;
+            order.push(`A:${p.event}:end`);
+          },
+        },
+      );
+      first.socket!.write('{"event":"file-loaded"}\n');
+      first.socket!.write(JSON.stringify({ event: "property-change", name: "duration", data: 7200 }) + "\n");
+      first.socket!.write(JSON.stringify({ event: "property-change", name: "time-pos", data: 40 }) + "\n");
+      await vi.waitFor(() => expect(order).toContain("A:timeupdate:start"));
+
+      // Replace with session B for the exact same movie while A's timeupdate is still stuck (2.5s flush times out)
+      const launchB = manager.launch(
+        { url: "http://localhost/movie1-new", title: "m1", tmdbId: 901, mediaType: "movie" },
+        {
+          binaryPath: "test-mpv",
+          spawnImpl: makeSpawn(second),
+          onProgress: async (p) => {
+            order.push(`B:${p.event}:start`);
+            order.push(`B:${p.event}:end`);
+          },
+        },
+      );
+      const resB = await launchB;
+      expect(resB.ok).toBe(true);
+      second.socket!.write('{"event":"file-loaded"}\n');
+      second.socket!.write(JSON.stringify({ event: "property-change", name: "duration", data: 7200 }) + "\n");
+      second.socket!.write(JSON.stringify({ event: "property-change", name: "time-pos", data: 120 }) + "\n");
+      await new Promise(r => setTimeout(r, 30));
+      // B must wait for A's in-flight request to settle before dispatching!
+      expect(order).not.toContain("B:timeupdate:start");
+
+      releaseSlow();
+      await vi.waitFor(() => expect(order).toContain("B:timeupdate:end"));
+      // A's queued close (behind the slow timeupdate) must have been dropped on supersede!
+      expect(order).not.toContain("A:close:start");
+      expect(order.indexOf("A:timeupdate:end")).toBeLessThan(order.indexOf("B:timeupdate:start"));
+    } finally {
+      releaseSlow();
+      await manager.stop();
+    }
   });
 });

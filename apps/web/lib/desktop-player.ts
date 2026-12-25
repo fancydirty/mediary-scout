@@ -4,8 +4,14 @@ import type { WebPlaybackPreferences } from "./web-playback-preferences";
 type SubtitleRef = Pick<MediaSheetSubtitle, "id" | "ext" | "displayTitle" | "language" | "isDefault"
   | "isForced" | "isHearingImpaired" | "variant">;
 
-interface DesktopMpvEvent {
-  type: "started" | "progress" | "ended" | "error";
+export interface DesktopMpvEvent {
+  type: "started" | "progress" | "progress-saved" | "ended" | "error";
+  tmdbId?: number;
+  mediaType?: "movie" | "tv" | "anime";
+  seasonNumber?: number;
+  episodeNumber?: number;
+  clientSessionId?: string;
+  receipt?: import("@media-track/workflow").PlaybackReceipt;
   title?: string;
   embyItemId?: string;
   positionSeconds?: number;

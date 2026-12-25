@@ -1,15 +1,15 @@
-import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
+import { managedFor, mediaDenial, wakeProgressSync } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   DEFAULT_ACCOUNT_ID,
-  PLAYBACK_RESUME_MIN_SECONDS,
+  hasPlaybackResume,
   PLAYBACK_TICKS_PER_SECOND,
-  computeResumeFloorSeconds,
-  hasReachedWatchedThreshold,
-  isMeaningfulResumePosition,
+  withPlaybackTitle,
+  writePlaybackReport,
 } from "@media-track/workflow";
 import { z } from "zod";
 import { verifyAgentApiToken } from "../../../../lib/agent-api/auth";
+import { getVirtualEmbyCatalogCache } from "../../../../lib/virtual-emby-proxy";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import { getCurrentAccountId, getWorkflowRepository } from "../../../../lib/workflow-runtime";
@@ -29,36 +29,14 @@ const PlaybackProgressInputSchema = z.object({
   event: z.enum(["timeupdate", "pause", "seek", "ended", "close"]).optional(),
   clientTimestampMs: z.number().int().positive().optional(),
   clientSessionId: z.string().min(1).max(64).optional(),
+  viewScope: z.string().min(1).max(64).optional(),
 });
 
-// Bounded per-item client clock watermark so we only reject truly out-of-order packets
-// from the SAME client clock (never comparing browser wall clock against NAS/Docker server clock!).
-const MAX_WATERMARK_ENTRIES = 1000;
-const lastClientTimestampByItem = new Map<string, number>();
-
-export function __resetPlaybackWatermarksForTests(): void {
-  lastClientTimestampByItem.clear();
-}
-
-function recordClientWatermark(key: string, ts: number): void {
-  const prev = lastClientTimestampByItem.get(key) ?? 0;
-  if (ts > prev) {
-    lastClientTimestampByItem.delete(key);
-    lastClientTimestampByItem.set(key, ts);
-    if (lastClientTimestampByItem.size > MAX_WATERMARK_ENTRIES) {
-      const oldest = lastClientTimestampByItem.keys().next().value;
-      if (oldest !== undefined) lastClientTimestampByItem.delete(oldest);
-    }
-  }
-}
-
-function computeProgressMetrics(played: boolean, positionTicks: number, durationTicks: number): {
+function computeProgressMetrics(played: boolean, positionTicks: number, durationTicks: number, playCount: number): {
   progressPercent: number;
   remainingMinutes: number;
 } {
-  const posSec = positionTicks / PLAYBACK_TICKS_PER_SECOND;
-  const durSec = durationTicks / PLAYBACK_TICKS_PER_SECOND;
-  const hasResume = !played && isMeaningfulResumePosition(posSec, durSec);
+  const hasResume = hasPlaybackResume({ played, positionTicks, durationTicks, playCount });
   const progressPercent = played
     ? 100
     : hasResume && durationTicks > 0
@@ -112,21 +90,24 @@ export async function POST(request: NextRequest) {
   const repo = getWorkflowRepository();
   const denial = await mediaDenial(repo);
   if (denial) return denial;
-  const signal = managedFor(repo)?.signal;
+  const managed = managedFor(repo);
+  const signal = managed?.signal;
+  const changed = () => NextResponse.json({ error: "partition_changed" }, {
+    status: 403, headers: { "Cache-Control": "private, no-store" },
+  });
   let rawBody: unknown;
   try {
     rawBody = await request.json();
   } catch {
     return NextResponse.json({ error: "播放进度数据格式无效" }, { status: 400, headers: NO_STORE });
   }
-  if (signal?.aborted) {
-    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
-  }
+  if (signal?.aborted) return changed();
 
   const parsed = PlaybackProgressInputSchema.safeParse(rawBody);
   if (!parsed.success) {
     return NextResponse.json({ error: "播放进度参数无效" }, { status: 400, headers: NO_STORE });
   }
+  if (parsed.data.viewScope && parsed.data.viewScope !== managed?.mediaScope) return changed();
 
   const {
     tmdbId,
@@ -147,220 +128,128 @@ export async function POST(request: NextRequest) {
   // Updates every episode row consistently so unmarking never snaps back on reload.
   if (applyToTitle && mediaType !== "movie" && parsed.data.played !== undefined) {
     const targetPlayed = parsed.data.played;
-    const nowIso = new Date().toISOString();
-    const existingRows = repo.listPlaybackProgress
-      ? (await repo.listPlaybackProgress(accountId, { tmdbId })).filter((r) => r.mediaType !== "movie")
-      : [];
+    return withPlaybackTitle(signal ?? repo, { accountId, tmdbId, mediaType }, async () => {
+      if (signal?.aborted) return changed();
+      const nowIso = new Date().toISOString();
+      const existingRows = repo.listPlaybackProgress
+        ? (await repo.listPlaybackProgress(accountId, { tmdbId })).filter((r) => r.mediaType !== "movie")
+        : [];
 
-    if (!targetPlayed) {
-      for (const row of existingRows) {
-        if (signal?.aborted) {
-          return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+      let changedRows = false;
+      if (!targetPlayed) {
+        for (const row of existingRows) {
+          if (signal?.aborted) return changed();
+          // Skip timestamp-free Emby runtime placeholders with no viewing history to clear.
+          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+          changedRows = true;
+          await repo.upsertPlaybackProgress!({
+            accountId,
+            tmdbId,
+            mediaType: row.mediaType,
+            seasonNumber: row.seasonNumber,
+            episodeNumber: row.episodeNumber,
+            positionTicks: 0,
+            durationTicks: row.durationTicks,
+            played: false,
+            playCount: row.playCount,
+            lastPlayedAt: nowIso,
+          });
         }
-        await repo.upsertPlaybackProgress({
-          accountId,
-          tmdbId,
-          mediaType: row.mediaType,
-          seasonNumber: row.seasonNumber,
-          episodeNumber: row.episodeNumber,
-          positionTicks: 0,
-          durationTicks: row.durationTicks,
-          played: false,
-          playCount: row.playCount,
-          lastPlayedAt: nowIso,
-        });
-      }
-    } else {
-      const states = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
-      const matchingStates = states.filter((s) => s.title.tmdbId === tmdbId && s.title.type !== "movie");
-      const targets: Array<{ seasonNumber: number; episodeNumber: number }> = [];
-      const seenTargets = new Set<string>();
-      for (const st of matchingStates) {
-        for (const ep of st.episodes) {
-          if (!ep.obtained) continue;
-          // Production `episodeCode` uses `S01E01` / `S02E05` (also accept legacy `E01`)
-          const m = ep.episodeCode.trim().match(/^(?:S0*(\d+))?E0*(\d+)$/i);
-          if (!m) continue;
-          const sNum = m[1] ? Number(m[1]) : st.season.seasonNumber;
-          const epNum = Number(m[2]);
-          if (Number.isInteger(sNum) && sNum >= 0 && Number.isInteger(epNum) && epNum >= 1) {
-            const key = `${sNum}:${epNum}`;
-            if (!seenTargets.has(key)) {
-              seenTargets.add(key);
-              targets.push({ seasonNumber: sNum, episodeNumber: epNum });
+      } else {
+        const states = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
+        const matchingStates = states.filter((s) => s.title.tmdbId === tmdbId && s.title.type !== "movie");
+        const targets: Array<{ seasonNumber: number; episodeNumber: number }> = [];
+        const seenTargets = new Set<string>();
+        for (const st of matchingStates) {
+          for (const ep of st.episodes) {
+            if (!ep.obtained) continue;
+            // Production `episodeCode` uses `S01E01` / `S02E05` (also accept legacy `E01`)
+            const m = ep.episodeCode.trim().match(/^(?:S0*(\d+))?E0*(\d+)$/i);
+            if (!m) continue;
+            const sNum = m[1] ? Number(m[1]) : st.season.seasonNumber;
+            const epNum = Number(m[2]);
+            if (Number.isInteger(sNum) && sNum >= 0 && Number.isInteger(epNum) && epNum >= 1) {
+              const key = `${sNum}:${epNum}`;
+              if (!seenTargets.has(key)) {
+                seenTargets.add(key);
+                targets.push({ seasonNumber: sNum, episodeNumber: epNum });
+              }
             }
           }
         }
-      }
-      if (targets.length === 0) {
-        targets.push({ seasonNumber: 1, episodeNumber: 1 });
-      }
-      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
-      for (const t of targets) {
-        if (signal?.aborted) {
-          return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+        if (targets.length === 0) {
+          targets.push({ seasonNumber: 1, episodeNumber: 1 });
         }
-        const prev = existingMap.get(`${t.seasonNumber}:${t.episodeNumber}`);
-        await repo.upsertPlaybackProgress({
-          accountId,
-          tmdbId,
-          mediaType,
-          seasonNumber: t.seasonNumber,
-          episodeNumber: t.episodeNumber,
-          positionTicks: 0,
-          durationTicks: prev?.durationTicks ?? 0,
-          played: true,
-          playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
-          lastPlayedAt: nowIso,
-        });
+        const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+        for (const t of targets) {
+          if (signal?.aborted) return changed();
+          const prev = existingMap.get(`${t.seasonNumber}:${t.episodeNumber}`);
+          changedRows = true;
+          await repo.upsertPlaybackProgress!({
+            accountId,
+            tmdbId,
+            mediaType,
+            seasonNumber: t.seasonNumber,
+            episodeNumber: t.episodeNumber,
+            positionTicks: 0,
+            durationTicks: prev?.durationTicks ?? 0,
+            played: true,
+            playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
+            lastPlayedAt: nowIso,
+          });
+        }
       }
-    }
 
-    return NextResponse.json(
-      {
-        ok: true,
-        played: targetPlayed,
-        positionTicks: 0,
-        durationTicks: 0,
-        progressPercent: targetPlayed ? 100 : 0,
-        remainingMinutes: 0,
-      },
-      { headers: NO_STORE },
-    );
-  }
-
-  // Normalize movie coordinates BEFORE lookup so existing record is always found accurately
-  const normSeason = mediaType === "movie" ? 1 : seasonNumber;
-  const normEpisode = mediaType === "movie" ? 1 : episodeNumber;
-  const clientScope =
-    parsed.data.clientSessionId?.trim() ||
-    request.headers.get("x-mediary-session")?.trim() ||
-    request.headers.get("user-agent")?.trim().slice(0, 64) ||
-    "default";
-  const watermarkKey = `${managedFor(repo)?.partitionId ?? "local"}:${accountId}:${mediaType}:${tmdbId}:${normSeason}:${normEpisode}:${clientScope}`;
-
-  const existing = repo.getPlaybackProgress
-    ? (await repo.getPlaybackProgress({
-        accountId,
-        tmdbId,
-        mediaType,
-        seasonNumber: normSeason,
-        episodeNumber: normEpisode,
-      })) ?? undefined
-    : repo.listPlaybackProgress
-      ? (await repo.listPlaybackProgress(accountId, { tmdbId, mediaType })).find(
-          (r) => r.seasonNumber === normSeason && r.episodeNumber === normEpisode,
-        )
-      : undefined;
-
-  // Reject stale out-of-order `timeupdate` packets using same-client monotonic timestamps only
-  // (scoped per client session/UA so two devices with different clocks never block each other!).
-  if (clientTimestampMs !== undefined) {
-    const lastClientTs = lastClientTimestampByItem.get(watermarkKey);
-    if (event === "timeupdate" && lastClientTs !== undefined && clientTimestampMs < lastClientTs) {
-      const existingPos = existing?.positionTicks ?? 0;
-      const existingDur = existing?.durationTicks ?? 0;
-      const existingPlayed = Boolean(existing?.played);
-      const metrics = computeProgressMetrics(existingPlayed, existingPos, existingDur);
+      if (signal?.aborted) return changed();
+      if (changedRows) {
+        getVirtualEmbyCatalogCache().invalidate(accountId);
+        wakeProgressSync(repo, accountId);
+      }
       return NextResponse.json(
         {
           ok: true,
-          ignored: "stale",
-          played: existingPlayed,
-          positionTicks: existingPos,
-          durationTicks: existingDur,
-          ...metrics,
+          played: targetPlayed,
+          positionTicks: 0,
+          durationTicks: 0,
+          progressPercent: targetPlayed ? 100 : 0,
+          remainingMinutes: 0,
         },
         { headers: NO_STORE },
       );
-    }
-    recordClientWatermark(watermarkKey, clientTimestampMs);
+    });
   }
 
-  const incomingDurationTicks = Math.round(durationSeconds * PLAYBACK_TICKS_PER_SECOND);
-  // Never clobber known durationTicks with 0 on aborted launches / early tab closes
-  const effectiveDurationTicks =
-    incomingDurationTicks > 0 ? incomingDurationTicks : (existing?.durationTicks ?? 0);
-  const effectiveDurationSeconds = effectiveDurationTicks / PLAYBACK_TICKS_PER_SECOND;
-
-  // Clamp reported positionSeconds to effectiveDurationSeconds when duration is known
-  const normalizedPositionSeconds =
-    effectiveDurationSeconds > 0 ? Math.min(positionSeconds, effectiveDurationSeconds) : positionSeconds;
-  const incomingPositionTicks = Math.round(normalizedPositionSeconds * PLAYBACK_TICKS_PER_SECOND);
-  const reachedEnd =
-    event === "ended" || hasReachedWatchedThreshold(normalizedPositionSeconds, effectiveDurationSeconds);
-
-  const isRewatchActiveEvent = event === "timeupdate" || event === "pause" || event === "seek";
-  const isMeaningfulRewatch =
-    Boolean(existing?.played) &&
-    parsed.data.played === undefined &&
-    isRewatchActiveEvent &&
-    !reachedEnd &&
-    normalizedPositionSeconds >= PLAYBACK_RESUME_MIN_SECONDS;
-
-  // Sticky `played`: protect startup noise (< PLAYBACK_RESUME_MIN_SECONDS) and non-active
-  // close events, while letting an active rewatch at a meaningful position resume tracking.
-  const played =
-    parsed.data.played !== undefined
-      ? parsed.data.played
-      : isMeaningfulRewatch
-        ? false
-        : Boolean(existing?.played || reachedEnd);
-
-  const floorSeconds = computeResumeFloorSeconds(effectiveDurationSeconds);
-  const existingPosTicks = existing?.positionTicks ?? 0;
-  let storedPositionTicks: number;
-
-  if (played) {
-    storedPositionTicks = 0;
-  } else if (isMeaningfulRewatch) {
-    storedPositionTicks = incomingPositionTicks;
-  } else if (
-    parsed.data.played === undefined &&
-    event !== "seek" &&
-    normalizedPositionSeconds < floorSeconds &&
-    existingPosTicks > incomingPositionTicks
-  ) {
-    // Protect an existing meaningful resume point from startup `positionSeconds: 0` or sub-floor
-    // `timeupdate` / `pause` / `close` events before initial resume seek settles.
-    storedPositionTicks = existingPosTicks;
-  } else if (normalizedPositionSeconds < floorSeconds && parsed.data.played === undefined) {
-    // Do not pollute Continue Watching with accidental <15s opens or explicit seek-to-0 restarts
-    storedPositionTicks = 0;
-  } else {
-    storedPositionTicks = incomingPositionTicks;
-  }
-
-  const nextPlayCount =
-    played && !existing?.played ? (existing?.playCount ?? 0) + 1 : (existing?.playCount ?? (played ? 1 : 0));
-  const nowIso = new Date().toISOString();
-
-  if (signal?.aborted) {
-    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
-  }
-  await repo.upsertPlaybackProgress({
-    accountId,
-    tmdbId,
-    mediaType,
-    seasonNumber: normSeason,
-    episodeNumber: normEpisode,
-    positionTicks: storedPositionTicks,
-    durationTicks: effectiveDurationTicks,
-    played,
-    playCount: nextPlayCount,
-    lastPlayedAt: nowIso,
+  const item = {
+    accountId, tmdbId, mediaType,
+    seasonNumber: mediaType === "movie" ? 1 : seasonNumber,
+    episodeNumber: mediaType === "movie" ? 1 : episodeNumber,
+  };
+  const session = parsed.data.clientSessionId?.trim() || request.headers.get("x-mediary-session")?.trim().slice(0, 64)
+    || request.headers.get("user-agent")?.trim().slice(0, 64) || "default";
+  // Legacy watched toggles omit the event or send pause at zero. A player's
+  // ordinary `played: false` sample is not an explicit request to clear history.
+  const mark = parsed.data.played !== undefined && positionSeconds === 0 && (!event || event === "pause");
+  const result = await writePlaybackReport(repo, {
+    item, source: "web", session, order: clientTimestampMs, signal, positionSeconds, durationSeconds,
+    event: mark ? "mark" : event ?? "timeupdate",
+    played: mark || parsed.data.played === true ? parsed.data.played : undefined,
+  }).catch((error: unknown) => {
+    if (signal?.aborted) return null;
+    throw error;
   });
-
-  const metrics = computeProgressMetrics(played, storedPositionTicks, effectiveDurationTicks);
-
-  return NextResponse.json(
-    {
-      ok: true,
-      played,
-      positionTicks: storedPositionTicks,
-      durationTicks: effectiveDurationTicks,
-      ...metrics,
-    },
-    { headers: NO_STORE },
-  );
+  if (!result || signal?.aborted) return changed();
+  const { row, ignored, wake } = result;
+  if (!ignored) {
+    getVirtualEmbyCatalogCache().invalidate(accountId);
+    if (wake) wakeProgressSync(repo, accountId);
+  }
+  const { played = false, positionTicks = 0, durationTicks = 0, playCount = 0, lastPlayedAt = null } = row ?? {};
+  return NextResponse.json({
+    ok: true,
+    ...(ignored ? { ignored } : {}),
+    tmdbId, mediaType, seasonNumber: item.seasonNumber, episodeNumber: item.episodeNumber,
+    clientSessionId: parsed.data.clientSessionId, clientTimestampMs,
+    played, playCount, lastPlayedAt, positionTicks, durationTicks,
+    ...computeProgressMetrics(played, positionTicks, durationTicks, playCount),
+  }, { headers: NO_STORE });
 }

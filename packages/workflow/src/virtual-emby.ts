@@ -48,7 +48,8 @@ import {
   subtitleDefaultsSettingKey,
 } from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
-import { PLAYBACK_TICKS_PER_SECOND, hasReachedWatchedThreshold } from "./playback-thresholds.js";
+import { PLAYBACK_TICKS_PER_SECOND, hasPlaybackResume } from "./playback-thresholds.js";
+import { writePlaybackReport } from "./playback-report.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
@@ -383,10 +384,13 @@ export interface VirtualEmbyContext {
   allowProxyStreams?: boolean;
   /** Optional lazy TMDB enrichment warmer invoked ONLY on focused detail/season/episode/PlaybackInfo
    *  opens when cached metadata is missing or stale (never on library browse endpoints). */
-  ensureTmdbEnrichment?: (targets: readonly TmdbEnrichmentTarget[]) => Promise<void>;
+  ensureTmdbEnrichment?: (targets: readonly TmdbEnrichmentTarget[]) => Promise<boolean | void>;
   /** Optional short-TTL single-flight catalog cache to coalesce concurrent player sync requests
    *  (e.g. VidHub/Yamby issuing 8-12 parallel Views/Items/Latest/Resume calls on launch). */
   catalogCache?: VirtualEmbyCatalogCache;
+  /** Lifetime of the mounted library, independent of an individual HTTP connection. */
+  playbackSignal?: AbortSignal | undefined;
+  onProgressBoundary?: (accountId: string) => void;
 }
 
 export interface VirtualEmbyTmdbImageRef {
@@ -540,7 +544,7 @@ export class VirtualEmbyCatalogCache {
     return `${accountId}::${allowProxyStreams ? "lan" : "remote"}`;
   }
 
-  private currentVersion(accountId: string): number {
+  currentVersion(accountId: string): number {
     return this.globalVersion + (this.accountVersion.get(accountId) ?? 0);
   }
 
@@ -2458,32 +2462,21 @@ export async function handleVirtualEmbyRequest(
       if (lower[2] === "ping") {
         return { kind: "empty", status: 204 };
       }
-      const res = await handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
-      ctx.catalogCache?.invalidate(account.id);
-      return res;
+      const phase = lower[2] === "stopped" ? "stopped" : lower[2] === "progress" ? "progress" : "start";
+      return handlePlaybackReport(phase, req, account.id, ctx, nowIso);
     }
   }
 
   // Legacy playing item endpoints used by some Jellyfin/Emby clients
-  if (lower[0] === "users" && lower[2] === "playingitems" && segments[3]) {
+  if ((method === "POST" || method === "DELETE") && lower[0] === "users" && lower[2] === "playingitems" && segments[3]) {
     const phase = method === "DELETE" ? "stopped" : lower[4] === "progress" ? "progress" : "start";
-    const bodyObj = isRecord(req.body) ? req.body : {};
-    const mergedBody = {
-      ...bodyObj,
-      ItemId: segments[3],
-      ...(req.query.get("positionTicks") ? { PositionTicks: Number(req.query.get("positionTicks")) } : {}),
-    };
-    const res = await handlePlaybackReport(phase, mergedBody, account.id, ctx.repository, nowIso);
-    ctx.catalogCache?.invalidate(account.id);
-    return res;
+    return handlePlaybackReport(phase, req, account.id, ctx, nowIso, segments[3]);
   }
 
   // Mark Played / Unplayed: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
   if (lower[0] === "users" && lower[2] === "playeditems" && segments[3]) {
     if (method === "POST" || method === "DELETE") {
-      const res = await handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
-      ctx.catalogCache?.invalidate(account.id);
-      return res;
+      return handlePlaybackReport("mark", req, account.id, ctx, nowIso, segments[3]);
     }
   }
 
@@ -3620,111 +3613,71 @@ async function handleVideoStream(
   };
 }
 
-async function handlePlaybackReport(
-  phase: string,
-  rawBody: unknown,
-  accountId: string,
-  repo: WorkflowRepository,
-  nowIso: string,
-): Promise<VirtualEmbyResult> {
-  if (!repo.upsertPlaybackProgress || !repo.getPlaybackProgress) {
-    return { kind: "empty", status: 204 };
-  }
-  const body = isRecord(rawBody) ? rawBody : {};
-  const itemId = String(body["ItemId"] ?? body["itemId"] ?? "").trim();
-  const ref = parseEmbyItemId(itemId);
-  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
-    return { kind: "empty", status: 204 };
-  }
-  const mediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const seasonNumber = ref.kind === "movie" ? 1 : ref.seasonNumber;
-  const episodeNumber = ref.kind === "movie" ? 1 : ref.episodeNumber;
-
-  const existing = await repo.getPlaybackProgress({
-    accountId,
-    tmdbId: ref.tmdbId,
-    mediaType,
-    seasonNumber,
-    episodeNumber,
-  });
-
-  const rawPos = Number(body["PositionTicks"] ?? body["positionTicks"]);
-  const positionTicks = Number.isFinite(rawPos) && rawPos >= 0 ? Math.trunc(rawPos) : (existing?.positionTicks ?? 0);
-  const rawDur = Number(body["RunTimeTicks"] ?? body["runTimeTicks"]);
-  const durationTicks =
-    Number.isFinite(rawDur) && rawDur > 0 ? Math.trunc(rawDur) : (existing?.durationTicks ?? 0);
-
-  const clientCompleted =
-    body["Played"] === true || body["played"] === true || body["PlaybackCompleted"] === true;
-  const reachedEnd =
-    clientCompleted ||
-    hasReachedWatchedThreshold(
-      positionTicks / EMBY_TICKS_PER_SECOND,
-      durationTicks / EMBY_TICKS_PER_SECOND,
-    );
-  const played = Boolean(existing?.played || reachedEnd);
-  const playCount = reachedEnd && !existing?.played
-    ? (existing?.playCount ?? 0) + 1
-    : (existing?.playCount ?? (played ? 1 : 0));
-  const storedPosition =
-    phase === "stopped" && reachedEnd ? 0 : positionTicks;
-
-  await repo.upsertPlaybackProgress({
-    accountId,
-    tmdbId: ref.tmdbId,
-    mediaType,
-    seasonNumber,
-    episodeNumber,
-    positionTicks: storedPosition,
-    durationTicks,
-    played,
-    playCount,
-    lastPlayedAt: nowIso,
-  });
-  return { kind: "empty", status: 204 };
+function resolveEmbyPlaybackEvent(
+  phase: "start" | "progress" | "stopped" | "mark",
+  completed: boolean,
+  isPaused: boolean,
+  eventName: unknown,
+): "mark" | "ended" | "stopped" | "pause" | "seek" | "timeupdate" {
+  if (phase === "mark") return "mark";
+  if (completed) return "ended";
+  if (phase === "stopped") return "stopped";
+  if (isPaused) return "pause";
+  if (eventName === "Seek") return "seek";
+  return "timeupdate";
 }
 
-async function handleSetPlayed(
-  itemId: string,
-  played: boolean,
+async function handlePlaybackReport(
+  phase: "start" | "progress" | "stopped" | "mark",
+  req: VirtualEmbyRequest,
   accountId: string,
-  repo: WorkflowRepository,
+  ctx: VirtualEmbyContext,
   nowIso: string,
+  pathItemId?: string,
 ): Promise<VirtualEmbyResult> {
-  const ref = parseEmbyItemId(itemId);
-  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
-    return { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } };
-  }
-  const mediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const seasonNumber = ref.kind === "movie" ? 1 : ref.seasonNumber;
-  const episodeNumber = ref.kind === "movie" ? 1 : ref.episodeNumber;
-
-  const existing = repo.getPlaybackProgress
-    ? await repo.getPlaybackProgress({
-        accountId,
-        tmdbId: ref.tmdbId,
-        mediaType,
-        seasonNumber,
-        episodeNumber,
-      })
-    : null;
-
-  const updated: PlaybackProgress = {
-    accountId,
-    tmdbId: ref.tmdbId,
-    mediaType,
-    seasonNumber,
-    episodeNumber,
-    positionTicks: 0,
-    durationTicks: existing?.durationTicks ?? 0,
-    played,
-    playCount: played ? Math.max(1, (existing?.playCount ?? 0) + (existing?.played ? 0 : 1)) : 0,
-    lastPlayedAt: nowIso,
+  const empty = { kind: "empty", status: 204 } as const;
+  const repo = ctx.repository;
+  if (!repo.upsertPlaybackProgress || (!repo.getPlaybackProgress && !repo.listPlaybackProgress)) return empty;
+  const body = isRecord(req.body) ? req.body : {};
+  // The legacy PlayingItems API sends the same fields as query parameters.
+  const field = (name: string) => {
+    const camel = name[0]!.toLowerCase() + name.slice(1);
+    return body[name] ?? body[camel] ?? req.query.get(name) ?? req.query.get(camel);
   };
-  if (repo.upsertPlaybackProgress) {
-    await repo.upsertPlaybackProgress(updated);
+  const flag = (name: string) => field(name) === true || field(name) === "true";
+  const itemId = pathItemId ?? String(field("ItemId") ?? "").trim();
+  const ref = parseEmbyItemId(itemId);
+  const manual = phase === "mark";
+  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
+    return manual ? { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } : empty;
   }
-  return { kind: "json", status: 200, body: buildUserDataDto(updated) };
+  const item = { accountId, tmdbId: ref.tmdbId, mediaType: ref.kind === "movie" ? "movie" as const : ref.mediaType,
+    seasonNumber: ref.kind === "movie" ? 1 : ref.seasonNumber,
+    episodeNumber: ref.kind === "movie" ? 1 : ref.episodeNumber };
+  const seconds = (name: string) => {
+    const ticks = Number(field(name));
+    return Number.isSafeInteger(ticks) && ticks > 0 ? ticks / EMBY_TICKS_PER_SECOND : 0;
+  };
+  const id = String(field("PlaySessionId") ?? "").trim().slice(0, 128);
+  const session = id && !manual ? JSON.stringify([parseClientHeader(req.headers).deviceId.slice(0, 128), id]) : undefined;
+  const sequence = field("SequenceNumber") ?? field("EventSequence") ?? field("Sequence") ?? field("ClientTimestampMs");
+  const parsedSequence =
+    sequence !== null && sequence !== undefined && (typeof sequence !== "string" || sequence.trim() !== "")
+      ? Number(sequence)
+      : NaN;
+  const order = Number.isSafeInteger(parsedSequence) && parsedSequence >= 0 ? parsedSequence : undefined;
+  const completed = flag("Played") || flag("PlaybackCompleted");
+  const event = resolveEmbyPlaybackEvent(phase, completed, flag("IsPaused"), field("EventName"));
+  const { row, ignored, wake } = await writePlaybackReport(repo, {
+    item, source: "emby", event, session, order, now: nowIso, signal: ctx.playbackSignal,
+    positionSeconds: seconds("PositionTicks"), durationSeconds: seconds("RunTimeTicks"),
+    ...(manual ? { played: req.method.toUpperCase() === "POST" } : {}),
+  });
+  if (!ignored) {
+    ctx.catalogCache?.invalidate(accountId);
+    if (wake) ctx.onProgressBoundary?.(accountId);
+  }
+  return manual ? { kind: "json", status: 200, body: buildUserDataDto(row) } : empty;
 }
 
 // ── Querying, Filtering, Sorting ─────────────────────────────────────────────
@@ -3937,8 +3890,9 @@ function queryItems(
   if (opts.filters && opts.filters.size > 0) {
     if (opts.filters.has("isresumable")) {
       dtos = dtos.filter((d) => {
-        const ud = isRecord(d["UserData"]) ? d["UserData"] : {};
-        return Number(ud["PlaybackPositionTicks"] ?? 0) > 0 && ud["Played"] !== true;
+        const id = typeof d["Id"] === "string" ? d["Id"] : "";
+        const progress = catalog.movieById.get(id)?.progress ?? catalog.episodeById.get(id)?.progress;
+        return Boolean(progress && hasPlaybackResume(progress));
       });
     }
     if (opts.filters.has("isunplayed")) {
@@ -4047,12 +4001,12 @@ function collectResumableItems(
 ): Record<string, unknown>[] {
   const items: Array<{ lastPlayedAt: string; dto: Record<string, unknown> }> = [];
   for (const m of catalog.movies) {
-    if (m.progress && m.progress.positionTicks > 0 && !m.progress.played) {
+    if (m.progress && hasPlaybackResume(m.progress)) {
       items.push({ lastPlayedAt: m.progress.lastPlayedAt, dto: buildMovieDto(m, dtoCtx) });
     }
   }
   for (const ep of catalog.episodeById.values()) {
-    if (ep.progress && ep.progress.positionTicks > 0 && !ep.progress.played) {
+    if (ep.progress && hasPlaybackResume(ep.progress)) {
       items.push({ lastPlayedAt: ep.progress.lastPlayedAt, dto: buildEpisodeDto(ep, dtoCtx) });
     }
   }
@@ -4078,7 +4032,7 @@ function collectNextUpEpisodes(
     let lastInteractedIdx = -1;
     let latestPlayedAt = "";
     flat.forEach((ep, idx) => {
-      if (ep.progress && (ep.progress.played || ep.progress.positionTicks > 0)) {
+      if (ep.progress && (ep.progress.played || hasPlaybackResume(ep.progress))) {
         if (!latestPlayedAt || ep.progress.lastPlayedAt >= latestPlayedAt) {
           latestPlayedAt = ep.progress.lastPlayedAt;
           lastInteractedIdx = idx;

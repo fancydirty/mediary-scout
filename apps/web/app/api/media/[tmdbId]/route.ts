@@ -12,7 +12,8 @@ import {
   buildEmbyItemId,
   encodeDriveSubtitleId,
   ensureVirtualEmbyToken,
-  isMeaningfulResumePosition,
+  hasPlaybackResume,
+  isTmdbEnrichmentFresh,
   countUnindexedSeasonsFromLoadedData,
   parseSubtitleMetadata,
   normalizeSubtitleScopeKey,
@@ -44,12 +45,15 @@ import {
   isRemoteRequest,
 } from "../../../../lib/workflow-runtime";
 
+const COLD_TITLE_ENRICHMENT_WAIT_MS = 150;
+
 export interface EpisodePlaybackInfo {
   seasonNumber: number;
   episodeNumber: number;
   positionTicks: number;
   durationTicks: number;
   played: boolean;
+  playCount?: number;
   progressPercent: number;
   remainingMinutes: number;
   lastPlayedAt?: string | null;
@@ -74,6 +78,7 @@ export interface MediaSheetSubtitle {
 }
 
 export interface MediaSheetResponse {
+  enrichmentPending?: boolean;
   view: DetailView;
   genres: string[];
   runtimeMinutes: number | null;
@@ -122,7 +127,13 @@ export async function GET(
   const repo = getWorkflowRepository();
   const denial = await mediaDenial(repo);
   if (denial) return denial;
-  const signal = managedFor(repo)?.signal;
+  const managed = managedFor(repo);
+  const signal = managed?.signal;
+  const scope = managed?.mediaScope;
+  const expectedScope = request.headers.get("X-Mediary-View");
+  const changed = () => NextResponse.json({ error: "partition_changed" },
+    { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  if (expectedScope && expectedScope !== scope) return changed();
   const { tmdbId: rawId } = await context.params;
   const tmdbId = Number(rawId);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
@@ -142,6 +153,7 @@ export async function GET(
     ...(playbackOnly ? { playbackOnly: true } : {}),
   });
 
+  if (signal?.aborted) return changed();
   if (!view) {
     return NextResponse.json({ error: "not_found" }, { status: 404 });
   }
@@ -166,9 +178,7 @@ export async function GET(
 
   const progressByEpisode: Record<string, EpisodePlaybackInfo> = {};
   for (const row of progressRows) {
-    const posSec = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
-    const durSec = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
-    const hasResume = !row.played && isMeaningfulResumePosition(posSec, durSec);
+    const hasResume = hasPlaybackResume(row);
     let percent = 0;
     if (row.played) {
       percent = 100;
@@ -185,6 +195,7 @@ export async function GET(
       positionTicks: row.positionTicks,
       durationTicks: row.durationTicks,
       played: row.played,
+      playCount: row.playCount,
       progressPercent: percent,
       remainingMinutes,
       lastPlayedAt: row.lastPlayedAt ?? null,
@@ -381,7 +392,7 @@ export async function GET(
       ? [{ tmdbKind: "movie", tmdbId, seasonNumber: 0 }]
       : [
           { tmdbKind: "tv", tmdbId, seasonNumber: 0 },
-          ...view.seasons.map((season) => ({
+          ...view.seasons.filter(season => season.seasonNumber > 0).map((season) => ({
             tmdbKind: "tv" as const,
             tmdbId,
             seasonNumber: season.seasonNumber,
@@ -397,8 +408,15 @@ export async function GET(
     typeof repo.listTmdbEnrichments === "function" && enrichmentLookupKeys.length > 0
       ? await repo.listTmdbEnrichments(enrichmentLookupKeys).catch(() => [])
       : [];
-  const cachedSeasonNums = new Set(enrichmentRecords.map((record) => record.seasonNumber));
-  const missingTargets = enrichmentTargets.filter((target) => !cachedSeasonNums.has(target.seasonNumber));
+  const stale = () => {
+    const cached = new Map(enrichmentRecords.map(record => [record.seasonNumber, record]));
+    return enrichmentTargets.filter(target => {
+      const record = cached.get(target.seasonNumber);
+      return !record || !isTmdbEnrichmentFresh(record, Date.now(), target);
+    });
+  };
+  const missingTargets = playbackOnly || demo ? [] : stale();
+  let enrichmentPending = false;
   if (
     missingTargets.length > 0 &&
     !playbackOnly &&
@@ -407,20 +425,34 @@ export async function GET(
     typeof ensureVirtualEmbyTmdbEnrichment === "function" &&
     typeof repo.listTmdbEnrichments === "function"
   ) {
-    const warmPromise = ensureVirtualEmbyTmdbEnrichment(missingTargets)
-      .then(() => true)
-      .catch(() => false);
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const timeoutPromise = new Promise<false>((resolve) => {
-      timeoutId = setTimeout(() => resolve(false), 2200);
-    });
-    const finishedInTime = await Promise.race([warmPromise, timeoutPromise]);
-    if (timeoutId) clearTimeout(timeoutId);
-    if (finishedInTime) {
-      enrichmentRecords = await repo
-        .listTmdbEnrichments(enrichmentLookupKeys)
-        .catch(() => enrichmentRecords);
+    if (signal?.aborted) return changed();
+    let warmSettled = false;
+    let warmHasActiveWork = false;
+    const warm = Promise.resolve(ensureVirtualEmbyTmdbEnrichment(missingTargets))
+      .then((active: unknown) => {
+        warmSettled = true;
+        warmHasActiveWork = active !== false;
+      })
+      .catch(() => {
+        warmSettled = true;
+        warmHasActiveWork = false;
+      });
+    // Give a cold title a brief head start (and let fast no-provider / cooldown skips
+    // resolve immediately so the client never polls stale records with no active fetch).
+    // Seasons publish independently: read whatever landed even when another season is still in flight.
+    const isColdTitle = !enrichmentRecords.some(record => record.titleData);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        warm,
+        new Promise<void>(resolve => { timer = setTimeout(resolve, COLD_TITLE_ENRICHMENT_WAIT_MS); }),
+      ]);
+    } finally { clearTimeout(timer); }
+    if (signal?.aborted) return changed();
+    if (isColdTitle || warmSettled) {
+      enrichmentRecords = await repo.listTmdbEnrichments(enrichmentLookupKeys).catch(() => enrichmentRecords);
     }
+    enrichmentPending = stale().length > 0 && (!warmSettled || warmHasActiveWork);
   }
 
   const titleEnrichment = enrichmentRecords.find((record) => record.seasonNumber === 0 && record.titleData)?.titleData;
@@ -530,12 +562,12 @@ export async function GET(
         };
 
   const autoplayNext = mode === "desktop" ? await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" : undefined;
-  if (signal?.aborted) {
-    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
-  }
+  const lost = await mediaDenial(repo);
+  if (lost || signal?.aborted || managed?.mediaScope !== scope) return lost ?? changed();
   return NextResponse.json<MediaSheetResponse>(
     {
       view: enrichedView,
+      enrichmentPending,
       genres,
       runtimeMinutes,
       playbackTokens,

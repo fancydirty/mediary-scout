@@ -67,3 +67,17 @@ export function isMeaningfulResumePosition(positionSeconds: number, durationSeco
   }
   return positionSeconds >= PLAYBACK_RESUME_MIN_SECONDS;
 }
+
+/** Already-watched titles can enter a new viewing cycle at 15s. Never
+ * lower the initial resume floor for an ordinary first viewing. */
+export function hasPlaybackResume(row: {
+  played: boolean; positionTicks: number; durationTicks: number; playCount?: number;
+}): boolean {
+  const at = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
+  const duration = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
+  if (row.played) return false;
+  if (isMeaningfulResumePosition(at, duration)) return true;
+  return (row.playCount ?? 0) > 0 && at >= PLAYBACK_RESUME_MIN_SECONDS &&
+    duration > PLAYBACK_MIN_TRACKED_DURATION_SECONDS && !hasReachedWatchedThreshold(at, duration) &&
+    !shouldResetResumeOnStartup(at, duration);
+}

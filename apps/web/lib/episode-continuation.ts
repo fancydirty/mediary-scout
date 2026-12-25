@@ -1,12 +1,13 @@
 import {
   PLAYBACK_TICKS_PER_SECOND,
   hasReachedWatchedThreshold,
-  isMeaningfulResumePosition,
+  hasPlaybackResume,
 } from "@media-track/workflow/playback-thresholds";
 
 interface Coordinate { seasonNumber: number; episodeNumber: number }
 interface Watch extends Coordinate {
   played: boolean;
+  playCount?: number;
   positionTicks: number;
   durationTicks: number;
   lastPlayedAt?: string | null;
@@ -30,9 +31,7 @@ export function finished(row: Watch) {
 }
 
 export function resumeSeconds(row: Watch | undefined) {
-  if (!row || row.played) return 0;
-  const at = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
-  return isMeaningfulResumePosition(at, row.durationTicks / PLAYBACK_TICKS_PER_SECOND) ? Math.floor(at) : 0;
+  return row && hasPlaybackResume(row) ? Math.floor(row.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
 }
 
 export function episodeInSeason(code: string, season: number): number | null {

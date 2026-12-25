@@ -13,7 +13,7 @@ const shared = globalThis as typeof globalThis & {
   [runtime]?: ManagedCinema;
   __mediaryDownloadLinkCache?: { clear(): void };
   __mediaryDirectoryTreeCache?: { clear(): void };
-  __mediaryCatalogCache?: { invalidate(): void };
+  __mediaryCatalogCache?: { invalidate(accountId?: string): void };
   __mediaryLocalTmdbImageCache?: unknown;
   __mediaryVirtualEmbyActiveAborts?: Set<AbortController>;
   __mediaryVirtualEmbyBackfillJobs?: { clear(): void };
@@ -48,7 +48,7 @@ export function createProfile(factory: () => WorkflowRepository, sqlitePath?: st
   };
   const service = new ManagedCinema({ local, profile: DEFAULT_ACCOUNT_ID, dataDir, keys, ...syncBuild(),
     ...(connectionString ? { connectionString } : {}), surface: desktop ? "desktop" : "nas",
-    clock: machineClock(), invalidate, onDecision: send });
+    clock: machineClock(), invalidate, invalidateCatalog: id => shared.__mediaryCatalogCache?.invalidate(id), onDecision: send });
   if (process.env.NODE_ENV !== "test") shared[runtime] = service;
   if (privatePipe && process.send) process.on("message", (msg: { type?: string; requestId?: string; online?: boolean } | null) => {
     if (msg?.type !== "sync:authorize" || !msg.requestId) return;

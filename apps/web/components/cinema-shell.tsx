@@ -98,12 +98,13 @@ function PersistentShell({
 }) {
   const pathname = usePathname();
   const [hasAttention, setAttention] = useState(false);
+  const { summary } = useCinemaAccount();
 
   const active = deriveCinemaNavTab(pathname);
 
   return (
     <CinemaPersistentContext.Provider value={setAttention}>
-      <CinemaOverlayProvider>
+      <CinemaOverlayProvider key={summary?.scope} viewScope={summary?.scope}>
         <CinemaShellFrame
           active={active}
           pathname={pathname}

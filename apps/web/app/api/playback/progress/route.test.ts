@@ -28,7 +28,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   getWorkflowRepository: () => repo,
 }));
 
-import { POST, __resetPlaybackWatermarksForTests } from "./route";
+import { POST } from "./route";
 
 function sameOriginReq(body: unknown, extraHeaders?: Record<string, string>): NextRequest {
   return new NextRequest("http://localhost:3300/api/playback/progress", {
@@ -50,7 +50,6 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
     currentAccountId = "acct_default";
     demoMode = false;
     agentTokenValid = false;
-    __resetPlaybackWatermarksForTests();
   });
 
   it("enforces auth (401), demo read-only (403), CSRF (403), Content-Type (415), and schema/JSON validation (400)", async () => {
@@ -151,7 +150,7 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
   });
 
   it("protects existing resume position from positionSeconds=0 and sub-floor pause/close, while letting explicit seek/played=false reset", async () => {
-    // Sub-floor initial open stores 0 (doesn't pollute Continue Watching)
+    // A sub-floor open is local only. No row can be published by the next replica cycle.
     const rInit = await POST(
       sameOriginReq({
         tmdbId: 157336,
@@ -169,7 +168,8 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
       seasonNumber: 1,
       episodeNumber: 1,
     });
-    expect(afterInit?.positionTicks).toBe(0);
+    expect(afterInit).toBeNull();
+    expect(await rInit.json()).toMatchObject({ ignored: "below_floor", positionTicks: 0 });
 
     // Real mid-playback save (movie normalized to 1:1)
     const r1 = await POST(
@@ -580,5 +580,42 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
     const rowsAfterUnmark = await repo.listPlaybackProgress("acct_default", { tmdbId: 55511 });
     expect(rowsAfterUnmark).toHaveLength(3);
     expect(rowsAfterUnmark.every((r) => r.played === false)).toBe(true);
+  });
+
+  it("skips timestamp-free Emby runtime placeholders when unmarking a series", async () => {
+    await repo.upsertPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 77722,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 0,
+      durationTicks: 1400 * 10_000_000,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "",
+    });
+    const upsertSpy = vi.spyOn(repo, "upsertPlaybackProgress");
+    const res = await POST(
+      sameOriginReq({
+        tmdbId: 77722,
+        mediaType: "tv",
+        positionSeconds: 0,
+        durationSeconds: 0,
+        played: false,
+        applyToTitle: true,
+        event: "pause",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(upsertSpy).not.toHaveBeenCalled();
+    const row = await repo.getPlaybackProgress({
+      accountId: "acct_default",
+      tmdbId: 77722,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    });
+    expect(row?.lastPlayedAt).toBe("");
   });
 });

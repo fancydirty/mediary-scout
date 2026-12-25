@@ -13,6 +13,9 @@ import type {
 } from "../lib/cinema-library";
 import { activityKey, libraryActivityRuns } from "../lib/activity-observation";
 import { useActivityPageRefresh } from "./use-activity";
+import { CATALOG_CHANGE_EVENT } from "../lib/activity-poll";
+import { nextLocalPlaybackExpiry, withLocalPlayback } from "../lib/playback-updates";
+import { useRouter } from "../lib/use-router";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Button } from "./ui/button";
 import {
@@ -44,7 +47,56 @@ export function CinemaLibraryClient({
   initialOpen?: InitialOpenMediaTarget | null;
   initialWallFilters?: Partial<WallFilterState>;
 }) {
-  const { mediaTarget, openMediaSheet, openSearch } = useCinemaOverlay();
+  const { mediaTarget, openMediaSheet, openSearch, recentPlayback } = useCinemaOverlay();
+  const router = useRouter();
+  const latest = recentPlayback?.[0];
+  const [playbackNow, setPlaybackNow] = useState(() => Date.now());
+  const continueWatching = useMemo(
+    () => withLocalPlayback(data.continueWatching, data.posterEntries, recentPlayback, playbackNow),
+    [data.continueWatching, data.posterEntries, recentPlayback, playbackNow],
+  );
+  useEffect(() => {
+    if (!recentPlayback?.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const now = Date.now();
+      const nextExpiry = nextLocalPlaybackExpiry(recentPlayback, playbackNow);
+      if (nextExpiry === null) return;
+      if (nextExpiry <= now) {
+        setPlaybackNow(now);
+        return;
+      }
+      timer = setTimeout(() => {
+        const tickNow = Date.now();
+        if (tickNow < nextExpiry) {
+          schedule();
+          return;
+        }
+        setPlaybackNow(tickNow);
+      }, Math.min(Math.max(1, nextExpiry - now), 2_147_483_647));
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, [recentPlayback, playbackNow]);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scheduleCatalogRefresh = useCallback(() => {
+    clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = undefined;
+      router.refresh();
+    }, 100);
+  }, [router]);
+  useEffect(() => {
+    window.addEventListener(CATALOG_CHANGE_EVENT, scheduleCatalogRefresh);
+    return () => {
+      window.removeEventListener(CATALOG_CHANGE_EVENT, scheduleCatalogRefresh);
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = undefined;
+    };
+  }, [scheduleCatalogRefresh]);
+  useEffect(() => {
+    if (latest?.refresh) scheduleCatalogRefresh();
+  }, [latest, scheduleCatalogRefresh]);
   const activity = useActivityPageRefresh(data.inProgress.map(item => activityKey(item.type, item.tmdbId)));
   const inProgress = activity ? libraryActivityRuns(activity.active, storageId) : data.inProgress;
   const [filters, setFilters] = useState<WallFilterState>({
@@ -140,9 +192,9 @@ export function CinemaLibraryClient({
   return (
     <div className="m2-container m2-library">
       <h1 className="sr-only">片库</h1>
-      {data.continueWatching.length > 0 && (
+      {continueWatching.length > 0 && (
         <ContinueRail>
-          {data.continueWatching.map(item => (
+          {continueWatching.map(item => (
             <ContinueWatchingCard key={`${item.type}-${item.tmdbId}`} item={item} onOpenSheet={openMediaSheet} />
           ))}
         </ContinueRail>
@@ -354,6 +406,7 @@ export function ContinueWatchingCard({ item, onOpenSheet }: {
   onOpenSheet: (target: MediaSheetTarget) => void;
 }) {
   const target = { tmdbId: item.tmdbId, mediaType: item.type,
+    ...(item.localStart ? { localStart: true, episodeNumber: item.episodeNumber } : {}),
     ...(item.type !== "movie" ? { seasonNumber: item.seasonNumber } : {}) };
   return (
     <div className="m2-continue-item">
@@ -400,7 +453,8 @@ export function ContinueWatchingCard({ item, onOpenSheet }: {
 }
 
 function Artwork({ path, wide = false }: { path: string | null; wide?: boolean }) {
-  const src = tmdbImageUrl(path, wide ? "w500" : "w342");
+  const { viewScope } = useCinemaOverlay();
+  const src = tmdbImageUrl(path, wide ? "w500" : "w342", viewScope);
   const [failed, setFailed] = useState<string>();
   return src && failed !== src ? (
     // eslint-disable-next-line @next/next/no-img-element

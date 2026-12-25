@@ -47,6 +47,7 @@ interface Options {
   surface: "desktop" | "nas"; audience: "sync" | "sync-test"; publicKeys: LeasePublicKeys;
   transport?: typeof fetch; clock: () => LeaseClock;
   afterDestroyKey?: () => void; invalidate?: () => void;
+  invalidateCatalog?: (accountId: string) => void;
   execute?: (ticket: AcquireTicketPayload) => Promise<LocalAcquisitionResult>;
   onDecision?: (decision: Decision, partition: string, now: number) => void;
 }
@@ -65,6 +66,7 @@ const retryable = (err: unknown) =>
 const unavailable = () => new CinemaError("recheck", 403);
 const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" || phase === "purge_pending" || phase === "removed";
 const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
+const PROGRESS_SYNC_COALESCE_MS = 100;
 const SYNC_DEFAULT_TIMEOUT_MS = 4_000;
 const SYNC_DATA_TIMEOUT_MS = 15_000;
 const SYNC_BLOB_TIMEOUT_MS = 60_000;
@@ -148,6 +150,7 @@ export class ManagedCinema {
   private preparingActive = false;
   private preparingFailure: string | null = null;
   private cutoff: ReturnType<typeof setTimeout> | undefined;
+  private progressWake: ReturnType<typeof setTimeout> | undefined;
   private bucket = new AbortController();
   private activeWrites = 0;
   private destructiveInFlight = false;
@@ -198,6 +201,7 @@ export class ManagedCinema {
   get directory() { return this.disk.partition && partitionDir(this.options, this.disk.partition); }
   get activeDirectory() { return this.disk.phase === "mounted" ? this.directory : undefined; }
   get signal() { return this.bucket.signal; }
+  get mediaScope() { return this.viewScope(); }
   get role(): Role { return changes(this.disk.phase) ? this.auth?.member?.role ?? "standalone" : "standalone"; }
   get epoch() { return this.auth?.member?.hostEpoch ?? 0; }
   get writeDeadline() {
@@ -239,6 +243,23 @@ export class ManagedCinema {
     const task = this.pending.then(fn);
     this.pending = task.then(() => {}, () => {});
     return task;
+  }
+
+  /** Coalesce a burst of checkpoints into the existing serial replica queue.
+   * Once a check actually starts, a later save can schedule one trailing check. */
+  wakeProgressSync(accountId: string) {
+    const signal = this.signal;
+    const current = () => !signal.aborted && !this.stopped && this.online && this.disk.phase === "mounted" &&
+      !this.auth?.draining && this.inspect().decision.access.view === "cinema";
+    if (accountId !== this.profile || this.progressWake || !current()) return;
+    this.progressWake = setTimeout(() => {
+      void this.exclusive(async () => {
+        if (signal.aborted) return;
+        this.progressWake = undefined;
+        if (current()) await this.sync(true);
+      }).catch(() => { /* The regular sync tick retries any pending revision. */ });
+    }, PROGRESS_SYNC_COALESCE_MS);
+    this.progressWake.unref?.();
   }
 
   async start() {
@@ -391,6 +412,8 @@ export class ManagedCinema {
     await db?.close();
   }
   private invalidate() {
+    clearTimeout(this.progressWake);
+    this.progressWake = undefined;
     this.bucket.abort();
     this.subtitleDownloads.clear();
     this.subtitlePathWrites.clear();
@@ -844,6 +867,7 @@ export class ManagedCinema {
       }),
     });
     const { pulled, pushed, remainingConflicts, skippedOversized } = result;
+    if (pulled) this.options.invalidateCatalog?.(accountId);
     this.counts = { pulled, pushed, remainingConflicts, skippedOversized };
     if (result.remainingConflicts || result.skippedOversized) throw new CinemaError("incomplete_snapshot");
     if (result.presence) {

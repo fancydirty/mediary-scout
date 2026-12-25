@@ -62,6 +62,8 @@ export type LocalTmdbImageHeadResult =
 
 export interface LocalTmdbImageCacheOptions {
   rootDir: string;
+  /** Aborted when the owning library is unmounted, never on a single client disconnect. */
+  signal?: AbortSignal;
   /** Optional explicit image base override (e.g. `TMDB_IMAGE_BASE_URL`). When set,
    *  upstream misses use ONLY this base URL. */
   explicitImageBaseUrl?: string;
@@ -201,6 +203,7 @@ const ABANDONED_TMP_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
 
 export class LocalTmdbImageCache {
   private readonly rootAbs: string;
+  private readonly signal: AbortSignal | undefined;
   private readonly explicitImageBaseUrl: string | null;
   private readonly proxyBaseOrigin: string;
   private readonly maxBytes: number;
@@ -221,6 +224,7 @@ export class LocalTmdbImageCache {
 
   constructor(options: LocalTmdbImageCacheOptions) {
     this.rootAbs = path.resolve(options.rootDir);
+    this.signal = options.signal;
     this.explicitImageBaseUrl = options.explicitImageBaseUrl?.trim().replace(/\/+$/, "") || null;
     this.proxyBaseOrigin = (options.proxyBaseOrigin?.trim() || DEFAULT_TMDB_PROXY_IMAGE_ORIGIN).replace(/\/+$/, "");
     this.maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_IMAGE_CACHE_MAX_BYTES);
@@ -252,9 +256,11 @@ export class LocalTmdbImageCache {
 
   private async fetchFromUrl(url: string, timeoutMs: number): Promise<UpstreamFetchAttempt> {
     try {
+      this.signal?.throwIfAborted();
+      const timeout = AbortSignal.timeout(timeoutMs);
       const response = await this.fetchFn(url, {
         method: "GET",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout,
       });
       if (response.status === 404) {
         await response.body?.cancel().catch(() => undefined);
@@ -273,6 +279,7 @@ export class LocalTmdbImageCache {
         }
       }
       const bytes = await readBoundedResponseBytes(response, MAX_CACHED_IMAGE_BYTES);
+      this.signal?.throwIfAborted();
       if (!bytes) {
         // Distinguish oversized valid image vs unreachable host so one huge backdrop never
         // disables direct fetches for all other artwork.
@@ -371,11 +378,14 @@ export class LocalTmdbImageCache {
 
   private async headFromUrl(url: string, timeoutMs: number): Promise<UpstreamHeadAttempt> {
     try {
+      this.signal?.throwIfAborted();
+      const timeout = AbortSignal.timeout(timeoutMs);
       const response = await this.fetchFn(url, {
         method: "HEAD",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout,
       });
       await response.body?.cancel().catch(() => undefined);
+      this.signal?.throwIfAborted();
       if (response.status === 404) return { kind: "not_found" };
       if (!response.ok) return { kind: "failed" };
       const ct = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
@@ -400,12 +410,14 @@ export class LocalTmdbImageCache {
   /** Metadata-only probe for HTTP HEAD requests: serves from local disk metadata if cached,
    *  or coalesces a lightweight upstream HEAD without downloading or caching full image bytes. */
   async headMeta(size: string, fileName: string): Promise<LocalTmdbImageHeadResult> {
+    if (this.signal?.aborted) return { kind: "upstream_error" };
     if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(fileName)) {
       return { kind: "invalid" };
     }
     const nowMs = this.now();
     const filePath = this.resolveSafePath(size, fileName);
     const diskHit = await this.headFromDisk(filePath);
+    if (this.signal?.aborted) return { kind: "upstream_error" };
     if (diskHit) return diskHit;
 
     const key = `${size}/${fileName}`;
@@ -477,13 +489,28 @@ export class LocalTmdbImageCache {
     return job;
   }
 
+  private async finishUpstreamSuccess(
+    filePath: string,
+    res: { data: Buffer; contentType: "image/jpeg" | "image/png" | "image/webp" },
+    source: "direct" | "proxy" | "explicit",
+  ): Promise<LocalTmdbImageResult> {
+    if (this.signal?.aborted) return { kind: "upstream_error" };
+    await this.persistToDisk(filePath, res.data);
+    if (this.signal?.aborted) return { kind: "upstream_error" };
+    return { kind: "ok", data: res.data, contentType: res.contentType, source };
+  }
+
   private async persistToDisk(filePath: string, data: Buffer): Promise<void> {
+    if (this.signal?.aborted) return;
     const dir = path.dirname(filePath);
     const attemptWrite = async (): Promise<void> => {
       const tmpPath = `${filePath}.tmp-${randomBytes(6).toString("hex")}`;
       try {
+        this.signal?.throwIfAborted();
         await mkdir(dir, { recursive: true });
+        this.signal?.throwIfAborted();
         await writeFile(tmpPath, data);
+        this.signal?.throwIfAborted();
         await rename(tmpPath, filePath);
       } catch (err) {
         await unlink(/*turbopackIgnore: true*/ tmpPath).catch(() => undefined);
@@ -586,6 +613,7 @@ export class LocalTmdbImageCache {
   }
 
   async getOrFetch(size: string, fileName: string): Promise<LocalTmdbImageResult> {
+    if (this.signal?.aborted) return { kind: "upstream_error" };
     if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(fileName)) {
       return { kind: "invalid" };
     }
@@ -594,6 +622,7 @@ export class LocalTmdbImageCache {
 
     // 1. Local disk fast path (0 external network requests, ~2ms)
     const diskHit = await this.readFromDisk(filePath, nowMs);
+    if (this.signal?.aborted) return { kind: "upstream_error" };
     if (diskHit) {
       return diskHit;
     }
@@ -620,8 +649,7 @@ export class LocalTmdbImageCache {
           const explicitUrl = `${this.explicitImageBaseUrl}/${size}/${fileName}`;
           const res = await this.fetchFromUrl(explicitUrl, this.proxyTimeoutMs);
           if (res.kind === "ok") {
-            await this.persistToDisk(filePath, res.data);
-            return { kind: "ok", data: res.data, contentType: res.contentType, source: "explicit" };
+            return await this.finishUpstreamSuccess(filePath, res, "explicit");
           }
           if (res.kind === "not_found") {
             this.recordNotFound(key, this.now());
@@ -641,8 +669,7 @@ export class LocalTmdbImageCache {
           const directRes = await this.fetchFromUrl(directUrl, this.directTimeoutMs);
           if (directRes.kind === "ok") {
             this.directCooldownUntilMs = 0;
-            await this.persistToDisk(filePath, directRes.data);
-            return { kind: "ok", data: directRes.data, contentType: directRes.contentType, source: "direct" };
+            return await this.finishUpstreamSuccess(filePath, directRes, "direct");
           }
           if (directRes.kind === "not_found") {
             directConfirmedNotFound = true;
@@ -661,8 +688,7 @@ export class LocalTmdbImageCache {
         const proxyUrl = `${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`;
         const proxyRes = await this.fetchFromUrl(proxyUrl, this.proxyTimeoutMs);
         if (proxyRes.kind === "ok") {
-          await this.persistToDisk(filePath, proxyRes.data);
-          return { kind: "ok", data: proxyRes.data, contentType: proxyRes.contentType, source: "proxy" };
+          return await this.finishUpstreamSuccess(filePath, proxyRes, "proxy");
         }
         if (proxyRes.kind === "not_found") {
           // Only treat as authoritative 404 when corroborated by both channels (or when direct

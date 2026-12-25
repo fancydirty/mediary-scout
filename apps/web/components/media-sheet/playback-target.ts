@@ -1,8 +1,5 @@
 import type { KeyboardEvent } from "react";
-import {
-  PLAYBACK_TICKS_PER_SECOND,
-  isMeaningfulResumePosition,
-} from "@media-track/workflow/playback-thresholds";
+import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
 import type { EpisodePlaybackInfo, MediaSheetResponse } from "../../app/api/media/[tmdbId]/route";
 import type {
   EpisodeDriveBadge,
@@ -185,9 +182,8 @@ export function resolvePrimaryPlaybackTarget(
     const id = view.embyItemId;
     const token = id ? payload.playbackTokens[id] : undefined;
     const prog = payload.progressByEpisode["1:1"];
-    const posSec = prog ? Math.floor(prog.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
-    const durSec = prog ? prog.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
-    const canResume = Boolean(prog && !prog.played && isMeaningfulResumePosition(posSec, durSec));
+    const posSec = resumeSeconds(prog);
+    const canResume = posSec > 0;
     if (id && token) {
       return {
         status: "playable",
@@ -334,9 +330,7 @@ export function resolveNextConsecutivePlayableEpisode(
   const tok = playbackTokens[ep.embyItemId];
   if (!tok) return null;
   const nxtProg = progressByEpisode[`${nxt.seasonNumber}:${nxt.episodeNumber}`];
-  const nxtPos = nxtProg ? Math.floor(nxtProg.positionTicks / PLAYBACK_TICKS_PER_SECOND) : 0;
-  const nxtDur = nxtProg ? nxtProg.durationTicks / PLAYBACK_TICKS_PER_SECOND : 0;
-  const nxtStart = nxtProg && !nxtProg.played && isMeaningfulResumePosition(nxtPos, nxtDur) ? nxtPos : 0;
+  const nxtStart = resumeSeconds(nxtProg);
   return {
     seasonNumber: nxt.seasonNumber,
     episodeNumber: nxt.episodeNumber,

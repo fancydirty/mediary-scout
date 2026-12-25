@@ -443,14 +443,30 @@ export async function getTitleHubView(
     // tv AND anime are season-shaped detail pages; only movies are excluded.
     (state) => state.title.tmdbId === tmdbId && state.title.type !== "movie",
   );
-  const target = options?.playbackOnly && trackedStates.length > 0 ? null : await seriesTargetFor(tmdbId);
+  const dbTitle = trackedStates[0]?.title;
+  // The credits response also contains the public season list. Reuse it on
+  // a cold desktop process without changing discovery's existing six-hour TTL.
+  let target: Pick<PreparedSeriesTarget, "title" | "seasons"> | null = null;
+  if (!options?.playbackOnly) {
+    const cached = dbTitle && process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb"
+      ? await repository.getTmdbEnrichment?.({ tmdbKind: "tv", tmdbId, seasonNumber: 0 }).catch(() => null)
+      : null;
+    const summaries = cached?.titleData?.seasonSummaries;
+    const local = dbTitle && summaries?.length ? { title: dbTitle, seasons: summaries } : null;
+    const isFreshLocalTarget = Boolean(
+      local &&
+      cached &&
+      dbTitle?.posterPath &&
+      Date.now() - Date.parse(cached.fetchedAt) < SERIES_TARGET_TTL_MS,
+    );
+    target = isFreshLocalTarget ? local : await seriesTargetFor(tmdbId) ?? local;
+  }
   if (trackedStates.length === 0 && target === null) {
     return null;
   }
 
   const inventory = await detailSourceInventory(repository, scope.accountId, trackedStates, allowProxyStreams);
 
-  const dbTitle = trackedStates[0]?.title;
   const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
   const progressRows: PlaybackProgress[] = repository.listPlaybackProgress
     ? await repository.listPlaybackProgress(scope.accountId, { tmdbId, mediaType: resolvedMediaType })
@@ -642,6 +658,7 @@ export async function getDetailView(
   }
 
   const untrackedMovie = async (): Promise<DetailView | null> => {
+    if (options?.playbackOnly) return null;
     const movieTarget = await movieTargetFromTmdbId(tmdbId);
     if (!movieTarget) {
       return null;

@@ -6,8 +6,10 @@ import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[t
 import { CinemaWebPlayer, type CinemaWebPlayerProps } from "./cinema-web-player";
 import type { MediaSheetTarget } from "./cinema-overlay-context";
 import { ACTIVITY_CHANGE_EVENT } from "../lib/activity-observation";
+import { PLAYBACK_CUTOFF_EVENT } from "../lib/playback-updates";
 import { MediaDetailSheet } from "./media-detail-sheet";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
+import { Credits } from "./media-sheet/title-artwork";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
 
@@ -88,7 +90,9 @@ vi.mock("react", async (importOriginal) => ({
   },
 }));
 
-const overlay = { mediaTarget: null as MediaSheetTarget | null, refreshActivity: vi.fn(), closeMediaSheet: vi.fn(),
+const overlay = { mediaTarget: null as MediaSheetTarget | null, viewScope: undefined as string | undefined,
+  viewGeneration: undefined as number | undefined,
+  refreshActivity: vi.fn(), closeMediaSheet: vi.fn(),
   dismissMediaSheetForNavigation: vi.fn(), showToast: vi.fn() };
 const router = { refresh: vi.fn(), push: vi.fn() };
 const fetchMock = vi.fn<typeof fetch>();
@@ -142,6 +146,7 @@ async function open(payload: MediaSheetResponse, target?: Partial<MediaSheetTarg
 function videoProps(node: ReactNode) {
   return find<{
     src: string; autoPlay: boolean; ref: RefObject<HTMLVideoElement>; onLoadedMetadata: (event: { currentTarget: HTMLVideoElement }) => void;
+    onPlaying: () => void; onTimeUpdate: () => void; onPause: () => void; onSeeked: () => void;
     onEnded: () => void; onError: (event: { currentTarget: HTMLVideoElement }) => void;
   }>(node, ({ props }) => !!props.onLoadedMetadata)!.props;
 }
@@ -150,6 +155,8 @@ function trackUrl(node: ReactNode) {
 }
 
 beforeEach(() => {
+  overlay.viewScope = undefined;
+  overlay.viewGeneration = undefined;
   vi.resetAllMocks();
   vi.useFakeTimers();
   vi.stubGlobal("fetch", fetchMock);
@@ -167,6 +174,122 @@ afterEach(() => {
 });
 
 describe("Theater playback and acquisitions", () => {
+  it("fills late stills without reopening, then reuses only artwork while new playback permissions are pending", async () => {
+    const payload = makePayload("tv");
+    if (payload.view.kind !== "tv") throw Error();
+    payload.credits = [{ id: 71, type: "Actor", name: "Actor", profilePath: "/actor.jpg", role: "A" }];
+    payload.enrichmentPending = true;
+    const credits = (tree: ReactNode) => find<ComponentProps<typeof Credits>>(tree, ({ type }) => type === Credits)?.props.people;
+    const guide = (tree: ReactNode) => find<ComponentProps<typeof EpisodeGuide>>(tree, ({ type }) => type === EpisodeGuide);
+    const first = await open(payload);
+    expect(credits(first)).toEqual(payload.credits);
+    payload.view.seasons[0]!.episodes[0]!.stillPath = "/late.jpg";
+    payload.enrichmentPending = false;
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(guide(renderSheet())?.props.currentSeason.episodes[0]?.stillPath).toBe("/late.jpg");
+    const requests = fetchMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(fetchMock).toHaveBeenCalledTimes(requests);
+
+    overlay.mediaTarget = null;
+    renderSheet();
+    overlay.mediaTarget = { tmdbId: 42, mediaType: "tv" };
+    let release!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve; }));
+    renderSheet();
+    const warm = renderSheet();
+    expect(credits(warm)).toEqual(payload.credits);
+    expect(guide(warm)).toBeUndefined();
+    expect(playerElement(warm)).toBeUndefined();
+    expect(find<ComponentProps<"a">>(warm, ({ props }) => !!props.href?.includes("api_key"))).toBeUndefined();
+    const partial = makePayload("tv");
+    partial.playbackTokens = {};
+    partial.enrichmentPending = true;
+    release(Response.json(partial));
+    await vi.advanceTimersByTimeAsync(0);
+    const next = renderSheet();
+    expect(credits(next)).toEqual(payload.credits);
+    expect(guide(next)?.props.currentSeason.episodes[0]?.stillPath).toBe("/late.jpg");
+    expect(guide(next)?.props.playbackTokens).toEqual({});
+  });
+
+  it.each(["title", "scope", "locked"] as const)("invalidates both artwork and outstanding reads on a change of %s", async change => {
+    overlay.viewScope = "A";
+    const payload = makePayload("movie");
+    payload.credits = [{ id: 12, type: "Actor", name: "Old Actor", profilePath: null, role: "" }];
+    payload.enrichmentPending = true;
+    const cast = (tree: ReactNode) => find<ComponentProps<typeof Credits>>(tree, ({ type }) => type === Credits)?.props.people;
+    expect(cast(await open(payload))).toEqual(payload.credits);
+    let release!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve; }));
+    await vi.advanceTimersByTimeAsync(1100);
+    const last = fetchMock.mock.calls.at(-1)![1]!;
+    expect(new Headers(last.headers).get("x-mediary-view")).toBe("A");
+    if (change === "locked") {
+      release(new Response(null, { status: 403 }));
+    } else {
+      const next = makePayload("movie");
+      next.view.tmdbId = change === "title" ? 43 : 42;
+      if (change === "scope") overlay.viewScope = "B";
+      else overlay.mediaTarget = { tmdbId: 43, mediaType: "movie" };
+      fetchMock.mockResolvedValueOnce(Response.json(next));
+      expect(cast(renderSheet())).toBeUndefined();
+      expect(last.signal?.aborted).toBe(true);
+      release(Response.json(payload));
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cast(renderSheet())).not.toEqual(payload.credits);
+  });
+  it("shows a local start at the first playing clock and promotes only the matching POST receipt, even on close", async () => {
+    click(await open(makePayload("movie")), "立即播放");
+    const onPlayback = vi.fn();
+    const props = { ...playerElement(renderSheet()).props, onPlayback };
+    const video = {
+      currentTime: 0, duration: 7200, textTracks: [],
+      pause: vi.fn(), removeAttribute: vi.fn(), load: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const tree = player.render(() => CinemaWebPlayer(props), rendered => { videoProps(rendered).ref.current = video; });
+    const handlers = videoProps(tree);
+    handlers.onLoadedMetadata({ currentTarget: video });
+    handlers.onTimeUpdate();
+    handlers.onPlaying();
+    expect(onPlayback).not.toHaveBeenCalled();
+    const posted: Array<Record<string, unknown>> = [];
+    fetchMock.mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      posted.push(body);
+      return Response.json({ ...body, ok: true, played: false, playCount: 0, progressPercent: 1, remainingMinutes: 120,
+        positionTicks: body.positionSeconds * 10_000_000, durationTicks: 72000000000,
+        lastPlayedAt: new Date().toISOString(), ...(body.positionSeconds < 30 ? { ignored: "below_floor" } : {}) });
+    });
+    video.currentTime = 0.15;
+    handlers.onTimeUpdate();
+    expect(onPlayback).toHaveBeenCalledWith(expect.objectContaining({ kind: "clock", positionSeconds: 0.15 }));
+    handlers.onPause();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onPlayback).toHaveBeenCalledTimes(1);
+    video.currentTime = 30;
+    handlers.onTimeUpdate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onPlayback).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: "saved", event: "timeupdate", receipt: expect.objectContaining({ positionTicks: 300000000 }),
+    }));
+    video.currentTime = 90;
+    if (!props.ref || typeof props.ref === "function") throw Error("missing player handle");
+    props.ref.current!.flushProgress();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onPlayback).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "saved", event: "close" }));
+    expect(new Set(posted.map(row => row.clientSessionId)).size).toBe(1);
+    expect(posted[0]?.clientSessionId).toBeTruthy();
+    expect(posted.every((row, i) => i === 0 || Number(row.clientTimestampMs) > Number(posted[i - 1]!.clientTimestampMs))).toBe(true);
+  });
+
+  it("reopens the exact local-start episode with fresh tokens even when it is not the premiere", async () => {
+    await open(makePayload("tv"), { autoPlay: true, localStart: true, seasonNumber: 1, episodeNumber: 2 });
+    expect(playerElement(renderSheet()).props).toMatchObject({
+      itemId: "ep_tv_42_1_2", startSeconds: 0, url: expect.stringContaining("api_key=tok2"),
+    });
+  });
   it("starts from the main play button and dismisses the video before the underlying details", async () => {
     const details = await open(makePayload("movie"));
     expect(playerElement(details)).toBeUndefined();
@@ -482,5 +605,103 @@ describe("Theater playback and acquisitions", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(overlay.refreshActivity).toHaveBeenCalledOnce();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("autoplays a movie local-start continue-watching card without a seasonNumber", async () => {
+    await open(makePayload("movie"), { autoPlay: true, localStart: true, episodeNumber: 1 });
+    expect(playerElement(renderSheet()).props).toMatchObject({
+      itemId: "mov_42", startSeconds: 0, url: expect.stringContaining("api_key=tok"),
+    });
+    expect(overlay.showToast).not.toHaveBeenCalled();
+  });
+
+  it("preserves season zero when opening a TV title with specials", async () => {
+    const payload = makePayload("tv");
+    if (payload.view.kind !== "tv") throw Error();
+    payload.view.seasons.unshift({
+      ...payload.view.seasons[0]!,
+      seasonNumber: 0,
+      trackedSeasonId: "tmdb_tv_42_s0",
+      episodes: [{ ...payload.view.seasons[0]!.episodes[0]!, episodeCode: "S00E01", embyItemId: "ep_tv_42_0_1" }],
+    });
+    const details = await open(payload, { seasonNumber: 0 });
+    expect(find<ComponentProps<typeof EpisodeGuide>>(details, ({ type }) => type === EpisodeGuide)?.props.currentSeason.seasonNumber).toBe(0);
+  });
+
+  it("defers mpv ended refreshes while the initial sheet load is still in flight", async () => {
+    let mpvListener!: (ev: { type: string; tmdbId?: number }) => void;
+    Object.assign(window, {
+      mediaryDesktop: {
+        isDesktop: true,
+        isMpvAvailable: async () => ({ available: true }),
+        playWithMpv: vi.fn(async () => ({ ok: true })),
+        onMpvEvent: (cb: (ev: { type: string; tmdbId?: number }) => void) => { mpvListener = cb; return () => {}; },
+      },
+    });
+    let resolveInitial!: (res: Response) => void;
+    overlay.mediaTarget = { tmdbId: 42, mediaType: "tv", autoPlay: true, fromTimeline: true, seasonNumber: 1, episodeNumber: 2 };
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { resolveInitial = resolve; }));
+    renderSheet();
+    const initialSignal = fetchMock.mock.calls[0]?.[1]?.signal;
+    mpvListener({ type: "ended", tmdbId: 42 });
+    expect(initialSignal?.aborted).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const payload = { ...makePayload("tv"), virtualEmbyEnabled: false, desktopPlayback: true };
+    fetchMock.mockResolvedValueOnce(Response.json(payload));
+    resolveInitial(Response.json(payload));
+    await vi.advanceTimersByTimeAsync(0);
+    renderSheet();
+    await vi.advanceTimersByTimeAsync(0);
+    const desktopPlay = (window as unknown as { mediaryDesktop: { playWithMpv: ReturnType<typeof vi.fn> } }).mediaryDesktop.playWithMpv;
+    expect(desktopPlay).toHaveBeenCalledWith(expect.objectContaining({ embyItemId: "ep_tv_42_1_2" }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("scopes playback cutoff denials from a keepalive progress POST to the originating view generation", async () => {
+    const win = Object.assign(new EventTarget(), {
+      location: { origin: "http://localhost" }, setInterval, clearInterval,
+      localStorage: { getItem: () => null, setItem: vi.fn() },
+    });
+    vi.stubGlobal("window", win);
+    const onCutoff = vi.fn();
+    win.addEventListener(PLAYBACK_CUTOFF_EVENT, onCutoff);
+
+    overlay.viewScope = "A";
+    overlay.viewGeneration = 1;
+    click(await open(makePayload("movie")), "立即播放");
+    const props = { ...playerElement(renderSheet()).props, viewScope: "A", viewGeneration: 1 };
+    const video = {
+      currentTime: 0, duration: 7200, textTracks: [],
+      pause: vi.fn(), removeAttribute: vi.fn(), load: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const tree = player.render(() => CinemaWebPlayer(props), rendered => { videoProps(rendered).ref.current = video; });
+    const handlers = videoProps(tree);
+    handlers.onLoadedMetadata({ currentTarget: video });
+    handlers.onPlaying();
+
+    let rejectWith403!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { rejectWith403 = resolve; }));
+    video.currentTime = 45;
+    handlers.onTimeUpdate();
+
+    // Switch to view B before the old view A keepalive POST resolves with 403.
+    overlay.viewScope = "B";
+    overlay.viewGeneration = 2;
+    const propsB = { ...props, viewScope: "B", viewGeneration: 2 };
+    renderPlayer(propsB);
+    rejectWith403(new Response(null, { status: 403 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onCutoff).not.toHaveBeenCalled();
+
+    // A cutoff event scoped to view A must also be ignored by an active sheet in view B.
+    click(await open(makePayload("movie")), "立即播放");
+    expect(playerElement(renderSheet())).toBeDefined();
+    win.dispatchEvent(new CustomEvent(PLAYBACK_CUTOFF_EVENT, { detail: { viewScope: "A", viewGeneration: 1 } }));
+    expect(playerElement(renderSheet())).toBeDefined();
+
+    // A cutoff event matching view B still clears view B.
+    win.dispatchEvent(new CustomEvent(PLAYBACK_CUTOFF_EVENT, { detail: { viewScope: "B", viewGeneration: 2 } }));
+    expect(playerElement(renderSheet())).toBeUndefined();
   });
 });

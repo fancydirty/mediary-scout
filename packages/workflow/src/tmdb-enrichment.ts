@@ -166,11 +166,17 @@ function withScheduleChanges(next: TmdbSeasonEnrichment, old: TmdbSeasonEnrichme
 }
 
 export class TmdbEnrichmentCoordinator {
+  constructor(private readonly ownerSignal?: AbortSignal) {}
+
   private readonly inFlight = new Map<string, Promise<TmdbEnrichmentRecord | null>>();
   private readonly cooldownUntil = new Map<string, number>();
   private rateLimitedUntil = 0;
 
   rateLimited(nowMs = Date.now()): boolean { return nowMs < this.rateLimitedUntil; }
+
+  hasInFlight(target: TmdbEnrichmentTarget): boolean {
+    return this.inFlight.has(tmdbEnrichmentCacheKey(target));
+  }
 
   isInCooldown(target: TmdbEnrichmentTarget, nowMs: number = Date.now()): boolean {
     const key = tmdbEnrichmentCacheKey(target);
@@ -207,7 +213,7 @@ export class TmdbEnrichmentCoordinator {
     signal?: AbortSignal;
   }): Promise<TmdbEnrichmentRecord | null> {
     const { repository, target } = input;
-    if (!repository.getTmdbEnrichment || !repository.upsertTmdbEnrichment) {
+    if (this.ownerSignal?.aborted || !repository.getTmdbEnrichment || !repository.upsertTmdbEnrichment) {
       return null;
     }
     const nowMs = input.nowMs ?? Date.now();
@@ -224,6 +230,7 @@ export class TmdbEnrichmentCoordinator {
     }
 
     const existing = await repository.getTmdbEnrichment(normalized).catch(() => null);
+    if (this.ownerSignal?.aborted) return null;
     // A pre-index cache hit may still have a long TTL but no numeric genre evidence.
     if (input.signal?.aborted || this.rateLimited(nowMs) || (existing && (input.requireGenreIds
       ? normalizeGenreIds(existing.titleData?.genreIds) !== undefined
@@ -261,10 +268,16 @@ export class TmdbEnrichmentCoordinator {
 
     // Keep the shared single-flight fetch decoupled from caller-local abort signals so a
     // backfill timeout never cancels or cools down a concurrent interactive request.
-    const requestOptions = input.stopOnRateLimit ? { stopOnRateLimit: true } : undefined;
+    // A caller may stop waiting without interrupting other readers. Unmounting
+    // the partition, however, cancels the shared job and forbids publication.
+    const requestOptions = this.ownerSignal || input.stopOnRateLimit ? {
+      ...(this.ownerSignal ? { signal: this.ownerSignal } : {}),
+      ...(input.stopOnRateLimit ? { stopOnRateLimit: true } : {}),
+    } : undefined;
     const job = (async (): Promise<TmdbEnrichmentRecord | null> => {
       try {
         const provider = await input.getProvider();
+        if (this.ownerSignal?.aborted) return null;
         if (!provider || this.rateLimited(input.nowMs)) return existing;
         const fetchedAt = new Date(input.nowMs ?? Date.now()).toISOString();
         let record: TmdbEnrichmentRecord;
@@ -303,6 +316,7 @@ export class TmdbEnrichmentCoordinator {
             fetchedAt,
           };
         }
+        if (this.ownerSignal?.aborted) return null;
         if (record.titleData) {
           const genreIds = normalizeGenreIds(record.titleData.genreIds) ?? normalizeGenreIds(existing?.titleData?.genreIds);
           if (genreIds) record.titleData = { ...record.titleData, genreIds };
@@ -312,9 +326,11 @@ export class TmdbEnrichmentCoordinator {
           }
         }
         await repository.upsertTmdbEnrichment!(record);
+        if (this.ownerSignal?.aborted) return null;
         this.cooldownUntil.delete(key);
         return record;
       } catch (err) {
+        if (this.ownerSignal?.aborted) return null;
         if (err instanceof Error && err.name === "AbortError") {
           return existing;
         }
@@ -342,21 +358,23 @@ export class TmdbEnrichmentCoordinator {
 
   /** Warm a small set of targets within a tight wall-clock budget (for interactive Emby opens).
    *  Never throws; if TMDB exceeds `timeoutMs`, returns immediately while letting in-flight
-   *  fetches finish populating the DB cache for subsequent requests. */
+   *  fetches finish populating the DB cache for subsequent requests.
+   *  Resolves to `true` when at least one requested target still has active in-flight work. */
   async ensureTargetsWithinBudget(input: {
     repository: WorkflowRepository;
     getProvider: () => Promise<TmdbEnrichmentProviderLike | null>;
     targets: readonly TmdbEnrichmentTarget[];
     timeoutMs?: number;
     nowMs?: number;
-  }): Promise<void> {
-    if (input.targets.length === 0) return;
+  }): Promise<boolean> {
+    if (input.targets.length === 0) return false;
     const deduped = new Map<string, TmdbEnrichmentTarget>();
     for (const target of input.targets) {
       deduped.set(tmdbEnrichmentCacheKey(target), target);
     }
+    const targetList = [...deduped.values()];
     const work = Promise.allSettled(
-      [...deduped.values()].map((target) =>
+      targetList.map((target) =>
         this.ensureOne({
           repository: input.repository,
           getProvider: input.getProvider,
@@ -369,7 +387,7 @@ export class TmdbEnrichmentCoordinator {
     const budgetMs = input.timeoutMs ?? DEFAULT_ON_DEMAND_ENRICHMENT_TIMEOUT_MS;
     if (budgetMs <= 0) {
       await work;
-      return;
+      return targetList.some((target) => this.hasInFlight(target));
     }
 
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -383,6 +401,7 @@ export class TmdbEnrichmentCoordinator {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+    return targetList.some((target) => this.hasInFlight(target));
   }
 }
 

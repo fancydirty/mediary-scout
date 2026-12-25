@@ -230,11 +230,15 @@ export class Projection {
         add("copy", copyKey(ref, code), payload, copy);
       }
     }
-    for (const row of this.tables.playback_progress.values()) add("progress", progressKey(row), {
-      tmdbId: row.tmdb_id, mediaType: row.media_type, seasonNumber: row.season_number, episodeNumber: row.episode_number,
-      positionTicks: text(row.position_ticks), durationTicks: text(row.duration_ticks), played: Boolean(row.played),
-      playCount: row.play_count, lastPlayedAt: row.last_played_at, resetAt: row.reset_at ?? null,
-    }, row);
+    for (const row of this.tables.playback_progress.values()) {
+      // Emby runtime-only startup hints have no viewing timestamp.
+      if (!row.last_played_at && !row.played && text(row.position_ticks) === "0") continue;
+      add("progress", progressKey(row), {
+        tmdbId: row.tmdb_id, mediaType: row.media_type, seasonNumber: row.season_number, episodeNumber: row.episode_number,
+        positionTicks: text(row.position_ticks), durationTicks: text(row.duration_ticks), played: Boolean(row.played),
+        playCount: row.play_count, lastPlayedAt: row.last_played_at, resetAt: row.reset_at ?? null,
+      }, row);
+    }
     for (const row of this.tables.local_subtitles.values()) add("subtitle", subtitleKey(row), {
       ...omit(row, "account_id", "id", "storage_key"), is_forced: Boolean(row.is_forced), is_hearing_impaired: Boolean(row.is_hearing_impaired), size_bytes: Number(row.size_bytes),
     }, row);

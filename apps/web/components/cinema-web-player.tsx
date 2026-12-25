@@ -14,6 +14,8 @@ import {
 } from "@videojs/react";
 import { Video, VideoPlayer } from "@videojs/react/video";
 import {
+  computeResumeFloorSeconds,
+  hasReachedWatchedThreshold,
   PLAYBACK_RESUME_MIN_SECONDS,
   shouldResetResumeOnStartup,
 } from "@media-track/workflow/playback-thresholds";
@@ -38,6 +40,8 @@ import {
   X,
 } from "lucide-react";
 import type ASS from "assjs";
+import type { PlaybackReceipt } from "@media-track/workflow";
+import { isPlaybackCutoffForView, PLAYBACK_CUTOFF_EVENT, type PlaybackUpdate } from "../lib/playback-updates";
 import type { MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { PRIVATE_PLAYBACK_HINT } from "../lib/emby-endpoints";
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
@@ -68,16 +72,6 @@ const popoverEvents = {
   onTouchMove: stopPlayerEvent,
 };
 
-export interface CinemaWebPlayerSyncInfo {
-  seasonNumber: number;
-  episodeNumber: number;
-  positionSeconds: number;
-  durationSeconds: number;
-  played?: boolean | undefined;
-  progressPercent?: number;
-  remainingMinutes?: number;
-}
-
 export interface CinemaWebPlayerNextEpisode {
   label: string;
   title: string;
@@ -95,7 +89,7 @@ export interface MediaSourceOption {
 
 export interface CinemaWebPlayerHandle {
   selectSource: (mediaSourceId: string) => boolean;
-  flushProgress: (notifyUi?: boolean) => void;
+  flushProgress: () => void;
 }
 
 export interface CinemaWebPlayerProps {
@@ -117,7 +111,9 @@ export interface CinemaWebPlayerProps {
   isDemo: boolean;
   nextEpisode?: CinemaWebPlayerNextEpisode | null | undefined;
   onClose: () => void;
-  onProgressSynced?: (info: CinemaWebPlayerSyncInfo) => void;
+  viewScope?: string | undefined;
+  viewGeneration?: number | undefined;
+  onPlayback?: ((update: PlaybackUpdate) => void) | undefined;
   onToast?: (msg: string) => void;
 }
 
@@ -185,7 +181,9 @@ export function CinemaWebPlayer({
   isDemo,
   nextEpisode,
   onClose,
-  onProgressSynced,
+  onPlayback,
+  viewScope,
+  viewGeneration,
   onToast,
 }: CinemaWebPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -227,7 +225,14 @@ export function CinemaWebPlayer({
   const pendingRecoverySeekRef = useRef<number | null>(null);
   const pendingSourceSwitchRef = useRef<{ itemId: string; mediaSourceId: string; wasPlaying: boolean } | null>(null);
   const lastKnownGoodPosRef = useRef<number>(startSeconds);
-  const lastSyncAtRef = useRef<number>(Date.now());
+  const lastSyncAtRef = useRef<number>(0);
+  const lastSentPositionRef = useRef(0);
+  const sessionRef = useRef("");
+  const playedClockRef = useRef(false);
+  const startedRef = useRef(false);
+  const revokedRef = useRef(false);
+  const activeViewRef = useRef({ viewScope, viewGeneration });
+  activeViewRef.current = { viewScope, viewGeneration };
   const lastFlushedKeyRef = useRef<string>("");
   const autoRetryCountRef = useRef<number>(0);
   const activePlayTicksRef = useRef<number>(0);
@@ -376,7 +381,13 @@ export function CinemaWebPlayer({
       pendingSourceSwitchRef.current = null;
       lastKnownGoodPosRef.current = startSeconds;
     }
-    lastSyncAtRef.current = Date.now();
+    if (!isSourceSwitch) {
+      sessionRef.current = crypto.getRandomValues(new Uint32Array(4)).join("-");
+      lastSyncAtRef.current = 0;
+      lastSentPositionRef.current = 0;
+      playedClockRef.current = false;
+      startedRef.current = false;
+    }
     lastFlushedKeyRef.current = "";
     autoRetryCountRef.current = 0;
     activePlayTicksRef.current = 0;
@@ -437,126 +448,85 @@ export function CinemaWebPlayer({
     return true;
   };
 
-  const emitLocalProgressSync = useCallback(
-    (positionSeconds: number, durationSeconds: number, explicitPlayed?: boolean) => {
-      onProgressSynced?.({
-        seasonNumber,
-        episodeNumber,
-        positionSeconds,
-        durationSeconds,
-        ...(explicitPlayed !== undefined ? { played: explicitPlayed } : {}),
-      });
-    },
-    [episodeNumber, onProgressSynced, seasonNumber],
-  );
-
   const sendProgress = useCallback(
-    (
-      event: "timeupdate" | "pause" | "seek" | "ended" | "close",
-      options?: { keepalive?: boolean; explicitPlayed?: boolean; force?: boolean; notifyUi?: boolean },
-    ) => {
-      if (isDemo) return;
+    (event: "timeupdate" | "pause" | "seek" | "ended" | "close") => {
       const v = videoRef.current;
-      if (!v) return;
-      if (!readyToSyncRef.current && event !== "ended") return;
-
+      if (isDemo || revokedRef.current || !v || !readyToSyncRef.current || v.seeking) return;
       const positionSeconds = Number.isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
       const durationSeconds = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      const clientSessionId = sessionRef.current;
+      if (!clientSessionId) return;
+      const item = { tmdbId, mediaType, seasonNumber, episodeNumber, clientSessionId };
+      if (!playedClockRef.current) {
+        if (!startedRef.current || positionSeconds <= 0) return;
+        playedClockRef.current = true;
+        onPlayback?.({ kind: "clock", clock: item, positionSeconds, durationSeconds });
+      }
       if (durationSeconds <= 0 && event !== "ended") return;
-
-      const now = Date.now();
-      if (event === "timeupdate" && !options?.force && now - lastSyncAtRef.current < 10_000) {
-        return;
-      }
-
-      // Deduplicate rapid close/visibilitychange/unmount flushes within 1.5s at same timestamp
-      const dedupKey = `${Math.floor(positionSeconds)}:${event === "ended" ? "end" : "pos"}`;
-      if (options?.keepalive && dedupKey === lastFlushedKeyRef.current && now - lastSyncAtRef.current < 1_500) {
-        return;
-      }
+      const now = Math.max(Date.now(), lastSyncAtRef.current + 1);
+      const previous = lastSentPositionRef.current;
+      const crossed = [PLAYBACK_RESUME_MIN_SECONDS, computeResumeFloorSeconds(durationSeconds)]
+        .some(at => previous < at && positionSeconds >= at) ||
+        (!hasReachedWatchedThreshold(previous, durationSeconds) && hasReachedWatchedThreshold(positionSeconds, durationSeconds));
+      if (event === "timeupdate" && !crossed && now - lastSyncAtRef.current < 10_000) return;
+      const keepalive = event === "close" || event === "ended";
+      const dedupKey = `${event}:${Math.floor(positionSeconds)}`;
+      if (keepalive && dedupKey === lastFlushedKeyRef.current && now - lastSyncAtRef.current < 1_500) return;
+      lastFlushedKeyRef.current = keepalive ? dedupKey : "";
       lastSyncAtRef.current = now;
-      if (options?.keepalive) {
-        lastFlushedKeyRef.current = dedupKey;
-      }
+      lastSentPositionRef.current = positionSeconds;
 
-      const payload = JSON.stringify({
-        tmdbId,
-        mediaType,
-        seasonNumber,
-        episodeNumber,
-        positionSeconds,
-        durationSeconds,
-        event,
-        clientTimestampMs: now,
-        ...(options?.explicitPlayed !== undefined ? { played: options.explicitPlayed } : {}),
-      });
-
-      if (options?.keepalive) {
-        if (options.notifyUi) {
-          emitLocalProgressSync(positionSeconds, durationSeconds, options.explicitPlayed);
-        }
-        const sendFallbackBeacon = () => {
-          if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
-            navigator.sendBeacon("/api/playback/progress", new Blob([payload], { type: "application/json" }));
-          }
-        };
-        try {
-          void fetch("/api/playback/progress", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: payload,
-            keepalive: true,
-          })
-            .then((res) => {
-              if (!res.ok) sendFallbackBeacon();
-            })
-            .catch(() => {
-              sendFallbackBeacon();
-            });
-        } catch {
-          sendFallbackBeacon();
-        }
-        return;
-      }
-
+      const requestViewScope = viewScope;
+      const requestViewGeneration = viewGeneration;
+      const body = JSON.stringify({ ...item, positionSeconds, durationSeconds, event, clientTimestampMs: now, viewScope: requestViewScope });
+      // Keepalive requests still have a real response while the shell is mounted.
+      // Never promote a raw video clock or an ignored POST to a saved checkpoint.
       void fetch("/api/playback/progress", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: payload,
-      })
-        .then(async (res) => {
-          if (!res.ok) return;
-          const json = (await res.json().catch(() => ({}))) as {
-            played?: boolean;
-            progressPercent?: number;
-            remainingMinutes?: number;
-          };
-          onProgressSynced?.({
-            seasonNumber,
-            episodeNumber,
-            positionSeconds,
-            durationSeconds,
-            played: Boolean(json.played ?? options?.explicitPlayed),
-            ...(typeof json.progressPercent === "number" ? { progressPercent: json.progressPercent } : {}),
-            ...(typeof json.remainingMinutes === "number" ? { remainingMinutes: json.remainingMinutes } : {}),
-          });
-        })
-        .catch(() => undefined);
+        method: "POST", headers: { "content-type": "application/json" }, body, keepalive,
+      }).then(async response => {
+        if (revokedRef.current) return;
+        const activeView = activeViewRef.current;
+        const sameView = activeView.viewScope === requestViewScope &&
+          activeView.viewGeneration === requestViewGeneration;
+        if (!response.ok) {
+          if (sameView && [401, 402, 403].includes(response.status)) {
+            window.dispatchEvent(new CustomEvent(PLAYBACK_CUTOFF_EVENT, {
+              detail: {
+                viewScope: requestViewScope,
+                ...(requestViewGeneration !== undefined ? { viewGeneration: requestViewGeneration } : {}),
+              },
+            }));
+          }
+          return;
+        }
+        const saved = await response.json().catch(() => null) as (PlaybackReceipt & { ok: boolean; ignored?: string }) | null;
+        if (saved?.ok !== true || saved.ignored || revokedRef.current || saved.clientSessionId !== clientSessionId ||
+            saved.clientTimestampMs !== now || saved.tmdbId !== tmdbId || saved.mediaType !== mediaType ||
+            saved.seasonNumber !== seasonNumber || saved.episodeNumber !== episodeNumber ||
+            typeof saved.played !== "boolean" || !Number.isFinite(Date.parse(saved.lastPlayedAt)) ||
+            ![saved.positionTicks, saved.durationTicks, saved.playCount, saved.progressPercent, saved.remainingMinutes]
+              .every(n => Number.isSafeInteger(n) && n >= 0)) return;
+        onPlayback?.({ kind: "saved", receipt: saved, event });
+      }).catch(() => {
+        if (keepalive && !revokedRef.current && typeof navigator !== "undefined") {
+          navigator.sendBeacon?.("/api/playback/progress", new Blob([body], { type: "application/json" }));
+        }
+      });
     },
-    [emitLocalProgressSync, episodeNumber, isDemo, mediaType, onProgressSynced, seasonNumber, tmdbId],
+    [episodeNumber, isDemo, mediaType, onPlayback, seasonNumber, tmdbId, viewGeneration, viewScope],
   );
 
   useImperativeHandle(ref, () => ({
     selectSource: selectPlaybackSource,
-    flushProgress: (notifyUi = false) => {
-      if (!videoRef.current?.ended) sendProgress("close", { keepalive: true, force: true, notifyUi });
+    flushProgress: () => {
+      if (!videoRef.current?.ended) sendProgress("close");
     },
   }));
 
-  const flushLatestProgress = useEffectEvent(() => sendProgress("close", { keepalive: true, force: true }));
+  const flushLatestProgress = useEffectEvent(() => sendProgress("close"));
   // Navigation in the sheet flushes the previous item before changing src. Global event
   // listeners read the current item instead of flushing stale closures on episode changes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onPageHide = (e: PageTransitionEvent) => {
       if (!e.persisted) {
         flushLatestProgress();
@@ -785,7 +755,9 @@ export function CinemaWebPlayer({
 
   // Cancel retries, auto-advance countdowns and in-flight reloads immediately on Desktop playback cutoff.
   useEffect(() => {
-    const cancelPlayback = () => {
+    const cancelPlayback = (event?: Event) => {
+      if (!isPlaybackCutoffForView(event, viewScope, viewGeneration)) return;
+      revokedRef.current = true;
       clearTransientTimers();
       setAutoAdvanceCountdown(null);
       setReload(null);
@@ -801,13 +773,13 @@ export function CinemaWebPlayer({
       }
     };
     const bridge = (window as unknown as { mediaryDesktop?: { onPlaybackCutoff?: (cb: () => void) => () => void } }).mediaryDesktop;
-    const unsubscribe = bridge?.onPlaybackCutoff?.(cancelPlayback);
-    window.addEventListener("mediary:playback-cutoff", cancelPlayback);
+    const unsubscribe = bridge?.onPlaybackCutoff?.(() => cancelPlayback());
+    window.addEventListener(PLAYBACK_CUTOFF_EVENT, cancelPlayback);
     return () => {
       unsubscribe?.();
-      window.removeEventListener("mediary:playback-cutoff", cancelPlayback);
+      window.removeEventListener(PLAYBACK_CUTOFF_EVENT, cancelPlayback);
     };
-  }, [clearTransientTimers]);
+  }, [clearTransientTimers, viewGeneration, viewScope]);
 
   // Auto-advance 5s countdown on episode end (Filmly `autoSwitchInterval = 5.0s`)
   // Uses `nextEpisodeRef` so parent re-renders NEVER reset the 1-second timer!
@@ -851,7 +823,7 @@ export function CinemaWebPlayer({
       if (mode !== "copy" && videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
-      sendProgress("pause", { force: true });
+      sendProgress("pause");
       void copyPlaybackAddress(url, onToast, mode === "copy" ? undefined : mode);
       setHandoffOpen(false);
     },
@@ -1046,6 +1018,8 @@ export function CinemaWebPlayer({
               setAutoAdvanceCountdown(null);
             }}
             onPlaying={() => {
+              startedRef.current = true;
+              sendProgress("timeupdate");
               autoRetryCountRef.current = 0;
               setAutoAdvanceCountdown(null);
             }}
@@ -1068,7 +1042,7 @@ export function CinemaWebPlayer({
               if (Number.isFinite(v.currentTime)) {
                 lastKnownGoodPosRef.current = Math.max(0, Math.floor(v.currentTime));
               }
-              sendProgress("seek", { force: true });
+              sendProgress("seek");
             }}
             onTimeUpdate={() => {
               const v = videoRef.current;
@@ -1079,11 +1053,11 @@ export function CinemaWebPlayer({
             }}
             onPause={() => {
               setControlsVisible(true);
-              sendProgress("pause", { force: true });
+              sendProgress("pause");
             }}
             onEnded={() => {
               setControlsVisible(true);
-              sendProgress("ended", { explicitPlayed: true, force: true });
+              sendProgress("ended");
               if (nextEpisodeRef.current && readWebPlaybackPreferences().autoplayNext) {
                 setAutoAdvanceCountdown(AUTO_ADVANCE_SECONDS);
               }

@@ -28,7 +28,8 @@ export function Synopsis({ text }: { text: string }) {
   );
 }
 
-export function Credits({ people = [], original }: {
+export function Credits({ people = [], original, viewScope }: {
+  viewScope?: string | undefined;
   people?: TmdbEnrichedPerson[] | undefined;
   original?: string | undefined;
 }) {
@@ -43,7 +44,7 @@ export function Credits({ people = [], original }: {
           <h3>演员</h3>
           <ul className="m2-rail-track" aria-label="演员表" tabIndex={0}>
             {actors.map((actor, index) => {
-              const photo = tmdbImageUrl(actor.profilePath);
+              const photo = tmdbImageUrl(actor.profilePath, "w342", viewScope);
               return (
                 <li key={actor.id + ":" + index}>
                   <div>

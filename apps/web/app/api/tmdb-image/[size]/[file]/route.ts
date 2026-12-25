@@ -15,6 +15,7 @@ async function handle(
   request: NextRequest,
   context: { params: Promise<{ size: string; file: string }> },
 ): Promise<Response> {
+  await connection();
   const { size, file } = await context.params;
   if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(file)) {
     return new Response("Not Found", {
@@ -35,18 +36,22 @@ async function handle(
     });
   }
 
-  await connection();
   const repo = getWorkflowRepository();
   const denied = await mediaDenial(repo);
   if (denied) return denied;
   const managed = managedFor(repo);
   const signal = managed?.signal;
-  const cacheControl = managed ? "private, no-store" : "public, max-age=31536000, immutable";
+  const scope = managed?.mediaScope;
+  const requested = request.nextUrl.searchParams.get("v");
+  const changed = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  if (requested !== null && requested !== scope) return changed();
+  const cacheControl = managed?.attached ? "private, no-store" : "public, max-age=31536000, immutable";
   const cache = getLocalTmdbImageCache();
   const isHead = request.method.toUpperCase() === "HEAD";
   if (isHead) {
     const head = await cache.headMeta(size, file);
-    if (signal?.aborted) return new Response(null, { status: 403 });
+    const lost = await mediaDenial(repo);
+    if (lost || signal?.aborted || managed?.mediaScope !== scope) return lost ?? changed();
     if (head.kind === "invalid" || head.kind === "not_found") {
       return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
     }
@@ -67,7 +72,8 @@ async function handle(
   }
 
   const result = await cache.getOrFetch(size, file);
-  if (signal?.aborted) return new Response(null, { status: 403 });
+  const lost = await mediaDenial(repo);
+  if (lost || signal?.aborted || managed?.mediaScope !== scope) return lost ?? changed();
   if (result.kind === "invalid" || result.kind === "not_found") {
     return new Response("Not Found", {
       status: 404,

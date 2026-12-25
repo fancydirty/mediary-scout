@@ -33,21 +33,7 @@ export interface DesktopMpvPlayInput {
   episodeNumber?: number;
 }
 
-export interface DesktopMpvEvent {
-  type: "started" | "progress" | "ended" | "error";
-  title?: string;
-  embyItemId?: string;
-  tmdbId?: number;
-  mediaType?: "movie" | "tv" | "anime";
-  seasonNumber?: number;
-  episodeNumber?: number;
-  positionSeconds?: number;
-  durationSeconds?: number;
-  played?: boolean;
-  paused?: boolean;
-  reason?: string;
-  message?: string;
-}
+export type DesktopMpvEvent = import("./mpv-player.js").MpvUiEvent;
 
 // Each boot has a new loopback port and therefore a new localStorage origin.
 // Restore the theme before the page's first paint, but respect in-window reloads.

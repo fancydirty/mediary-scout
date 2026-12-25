@@ -15,10 +15,11 @@ export type WebTmdbImageSize = "w342" | "w500" | "w1280";
 export function tmdbImageUrl(
   imagePath: string | null | undefined,
   size: WebTmdbImageSize = "w342",
+  viewScope?: string,
 ): string | null {
   if (!imagePath) return null;
   const trimmed = imagePath.trim();
   const fileName = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
   if (!SAFE_IMAGE_FILE_RE.test(fileName)) return null;
-  return `/api/tmdb-image/${size}/${fileName}`;
+  return `/api/tmdb-image/${size}/${fileName}` + (viewScope ? `?v=${encodeURIComponent(viewScope)}` : "");
 }

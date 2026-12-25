@@ -16,11 +16,8 @@ import {
   Star,
   X,
 } from "lucide-react";
-import {
-  PLAYBACK_TICKS_PER_SECOND,
-  hasReachedWatchedThreshold,
-  isMeaningfulResumePosition,
-} from "@media-track/workflow/playback-thresholds";
+import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
+import { isPlaybackCutoffForView, PLAYBACK_CUTOFF_EVENT, withSavedProgress } from "../lib/playback-updates";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import {
   requestSeasonAction,
@@ -33,13 +30,15 @@ import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/activity-observation";
+import { CATALOG_CHANGE_EVENT } from "../lib/activity-poll";
 import { useCinemaOverlay, type MediaSheetTarget } from "./cinema-overlay-context";
-import type { CinemaWebPlayerHandle, CinemaWebPlayerSyncInfo, MediaSourceOption } from "./cinema-web-player";
+import type { CinemaWebPlayerHandle, MediaSourceOption } from "./cinema-web-player";
 import { CueFace } from "./mediary-brand";
 import { SourceSetupLink } from "./source-setup-link";
 import type { SourceSetup } from "../lib/cue/source-setup";
 import type { SideChatTopic } from "./feed/feed-side-chat";
 import { Synopsis, Credits } from "./media-sheet/title-artwork";
+import { artworkSnapshot, currentArtwork, fillMissingArtwork, type ArtworkSnapshot } from "./media-sheet/artwork-snapshot";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import {
   episodeNumFromCode,
@@ -58,6 +57,8 @@ const CinemaWebPlayer = dynamic(
   () => import("./cinema-web-player").then((m) => m.CinemaWebPlayer),
   { ssr: false, loading: () => <div className="grid aspect-video w-full place-items-center bg-black" role="status"><Loader2 className="animate-spin" /><span className="sr-only">准备播放…</span></div> },
 );
+
+const ENRICHMENT_RECHECK_MS = [350, 900, 1800, 3500, 6000, 10000] as const;
 
 type PlayerMode = "mpv" | "web" | "copy";
 
@@ -111,7 +112,8 @@ export function MediaDetailSheet({
   initialPayload?: MediaSheetResponse | null;
 }) {
   const router = useRouter();
-  const { mediaTarget, closeMediaSheet, dismissMediaSheetForNavigation, refreshActivity, showToast } = useCinemaOverlay();
+  const { mediaTarget, closeMediaSheet, dismissMediaSheetForNavigation, refreshActivity, showToast,
+    recentPlayback, publishPlayback, viewScope, viewGeneration } = useCinemaOverlay();
   const [chat, setChat] = useState<SideChatTopic | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const guideRef = useRef<HTMLElement>(null);
@@ -125,7 +127,13 @@ export function MediaDetailSheet({
     trigger.focus({ preventScroll: true });
   }, [chat]);
   const [loading, setLoading] = useState(Boolean(mediaTarget && !initialPayload));
-  const [payload, setPayload] = useState<MediaSheetResponse | null>(initialPayload);
+  const [response, setPayload] = useState<MediaSheetResponse | null>(initialPayload);
+  const artwork = useRef<ArtworkSnapshot | null>(null);
+  const preview = currentArtwork(artwork.current, mediaTarget, viewScope);
+  const requestKey = useMemo(() => ({ mediaTarget, viewScope, storageId }), [mediaTarget, viewScope, storageId]);
+  const responseKey = useRef(requestKey);
+  const payload = useMemo(() => responseKey.current === requestKey ? withSavedProgress(response, recentPlayback) : null,
+    [response, recentPlayback, requestKey]);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [activeSeason, setActiveSeason] = useState<number>(() =>
     initialPayload ? pickInitialSeasonNumber(initialPayload) : 1,
@@ -151,45 +159,89 @@ export function MediaDetailSheet({
   const [desktopSubtitlesOpen, setDesktopSubtitlesOpen] = useState(false);
   const [preferredSubSelection, setPreferredSubSelection] = useState<{ id: string; seq: number } | null>(null);
 
-  const playedDuringSessionRef = useRef(false);
   const reloadAbortRef = useRef<AbortController | null>(null);
+  const initialLoadInFlightRef = useRef(false);
   const activityChangedDuringLoad = useRef(false);
   const playbackIndexPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoIndexedKeyRef = useRef<string | null>(null);
   const openSessionSeqRef = useRef(0);
   const pendingAutoPlayTargetRef = useRef<MediaSheetTarget | null>(null);
 
-  const reloadMediaSheet = useCallback(() => {
+  const loadMediaSheet = useCallback((initial: boolean) => {
     if (!mediaTarget) return;
     reloadAbortRef.current?.abort();
     const ctrl = new AbortController();
     reloadAbortRef.current = ctrl;
-    const expectedTmdbId = mediaTarget.tmdbId;
+    if (initial) initialLoadInFlightRef.current = true;
     const qs = new URLSearchParams();
     if (mediaTarget.mediaType) qs.set("t", mediaTarget.mediaType);
     if (storageId) qs.set("w", storageId);
-    void fetch(`/api/media/${expectedTmdbId}?${qs.toString()}`, {
-      cache: "no-store",
-      signal: ctrl.signal,
-    })
-      .then((res) => (res.ok ? (res.json() as Promise<MediaSheetResponse>) : null))
-      .then((json) => {
-        if (!ctrl.signal.aborted && json?.view && matchesTarget(mediaTarget, json.view)) {
-          setPayload(json);
+    const playbackOnly = initial && mediaTarget.autoPlay;
+    if (playbackOnly) qs.set("intent", "play");
+    const url = `/api/media/${mediaTarget.tmdbId}?${qs.toString()}`;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    ctrl.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    const read = async (attempt: number) => {
+      if (ctrl.signal.aborted) return;
+      try {
+        const res = await fetch(url, { cache: "no-store", signal: ctrl.signal,
+          ...(viewScope ? { headers: { "X-Mediary-View": viewScope } } : {}) });
+        if (ctrl.signal.aborted) return;
+        if ([401, 402, 403, 404].includes(res.status)) {
+          artwork.current = null;
+          pendingAutoPlayTargetRef.current = null;
+          setWebPlayItem(null);
+          setPayload(null);
+          setErrorText("暂时读取不到这部影片的详细信息");
+          return;
         }
-      })
-      .catch(() => undefined);
-  }, [mediaTarget, storageId]);
-
-  useEffect(() => {
-    return () => {
-      reloadAbortRef.current?.abort();
-      if (playbackIndexPollTimerRef.current) {
-        clearTimeout(playbackIndexPollTimerRef.current);
-        playbackIndexPollTimerRef.current = null;
+        if (!res.ok) throw new Error("暂时读取不到这部影片的详细信息");
+        const data = await res.json() as MediaSheetResponse;
+        if (ctrl.signal.aborted) return;
+        if (!data.view || !matchesTarget(mediaTarget, data.view)) throw new Error("无法核实这部作品，请重试。");
+        const prior = currentArtwork(artwork.current, mediaTarget, viewScope);
+        const next = data.enrichmentPending || playbackOnly ? fillMissingArtwork(data, prior) : data;
+        artwork.current = artworkSnapshot(next, viewScope);
+        responseKey.current = requestKey;
+        setPayload(next);
+        setErrorText(null);
+        if (initial && attempt === 0) {
+          // Only the fresh, authenticated initial request can arm autoplay.
+          pendingAutoPlayTargetRef.current = playbackOnly ? mediaTarget : null;
+          const selected = mediaTarget.seasonNumber;
+          setActiveSeason(selected !== null && selected !== undefined && next.view.kind === "tv" && next.view.seasons.some(s => s.seasonNumber === selected)
+            ? selected : pickInitialSeasonNumber(next));
+        }
+        if (!next.enrichmentPending || playbackOnly) return;
+      } catch (error) {
+        if (ctrl.signal.aborted) return;
+        if (initial && !attempt) setErrorText(error instanceof Error ? error.message : "加载失败");
+        if (!attempt) return;
+      } finally {
+        if (!ctrl.signal.aborted && !attempt) {
+          if (initial) initialLoadInFlightRef.current = false;
+          setLoading(false);
+        }
       }
+      const delay = ENRICHMENT_RECHECK_MS[attempt];
+      if (delay !== undefined) timer = setTimeout(() => { void read(attempt + 1); }, delay);
     };
-  }, [mediaTarget]);
+    void read(0);
+  }, [mediaTarget, requestKey, storageId, viewScope]);
+
+  const reloadMediaSheet = useCallback(() => loadMediaSheet(false), [loadMediaSheet]);
+
+  useLayoutEffect(() => {
+    const clear = (event: Event) => {
+      if (!isPlaybackCutoffForView(event, viewScope, viewGeneration)) return;
+      artwork.current = null;
+      reloadAbortRef.current?.abort();
+      setPayload(null);
+      setWebPlayItem(null);
+    };
+    window.addEventListener(PLAYBACK_CUTOFF_EVENT, clear);
+    return () => window.removeEventListener(PLAYBACK_CUTOFF_EVENT, clear);
+  }, [viewGeneration, viewScope]);
 
   useEffect(() => {
     const bridge = getDesktopBridge();
@@ -206,19 +258,20 @@ export function MediaDetailSheet({
         setOpeningNative(false);
         if (auto) closeMediaSheet();
       } else if (ev.type === "ended") {
-        playedDuringSessionRef.current = true;
-        if (mediaTarget) {
-          reloadMediaSheet();
-        } else {
-          router.refresh();
+        if (mediaTarget && ev.reason !== "sync_locked" && (!ev.tmdbId || ev.tmdbId === mediaTarget.tmdbId)) {
+          if (initialLoadInFlightRef.current) activityChangedDuringLoad.current = true;
+          else reloadMediaSheet();
         }
         refreshActivity();
       }
     });
-  }, [closeMediaSheet, mediaTarget, refreshActivity, reloadMediaSheet, router, showToast]);
+  }, [closeMediaSheet, mediaTarget, refreshActivity, reloadMediaSheet, showToast]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     openSessionSeqRef.current += 1;
+    if (artwork.current?.scope !== viewScope || (mediaTarget && !currentArtwork(artwork.current, mediaTarget, viewScope))) {
+      artwork.current = null;
+    }
     activityChangedDuringLoad.current = false;
     pendingAutoPlayTargetRef.current = null;
     pendingNative.current = null;
@@ -230,6 +283,7 @@ export function MediaDetailSheet({
     setSetup(undefined);
     setBusyAction(null);
     if (!mediaTarget) {
+      initialLoadInFlightRef.current = false;
       setPayload(null);
       setPlayMenuOpen(false);
       setWebPlayItem(null);
@@ -238,7 +292,6 @@ export function MediaDetailSheet({
       autoIndexedKeyRef.current = null;
       return;
     }
-    let alive = true;
     setLoading(true);
     setErrorText(null);
     setPayload(null);
@@ -252,40 +305,15 @@ export function MediaDetailSheet({
     setDesktopSubtitlesOpen(false);
     setPreferredSubSelection(null);
 
-    const qs = new URLSearchParams();
-    if (mediaTarget.mediaType) qs.set("t", mediaTarget.mediaType);
-    if (storageId) qs.set("w", storageId);
-
-    if (mediaTarget.autoPlay) qs.set("intent", "play");
-    const controller = new AbortController();
-    fetch(`/api/media/${mediaTarget.tmdbId}?${qs.toString()}`, { cache: "no-store", signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) throw new Error("暂时读取不到这部影片的详细信息");
-        return (await res.json()) as MediaSheetResponse;
-      })
-      .then((json) => {
-        if (!alive) return;
-        if (!json.view || !matchesTarget(mediaTarget, json.view)) throw new Error("无法核实这部作品，请重试。");
-        // A second open can render with the previous response for this same title.
-        // Only this request can arm autoplay, after the current files have been checked.
-        pendingAutoPlayTargetRef.current = mediaTarget.autoPlay ? mediaTarget : null;
-        setPayload(json);
-        const selectedSeason = mediaTarget.seasonNumber;
-        setActiveSeason(selectedSeason && json.view.kind === "tv" && json.view.seasons.some(s => s.seasonNumber === selectedSeason)
-          ? selectedSeason : pickInitialSeasonNumber(json));
-      })
-      .catch((err) => {
-        if (alive) setErrorText(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-
+    loadMediaSheet(true);
     return () => {
-      alive = false;
-      controller.abort();
+      reloadAbortRef.current?.abort();
+      if (playbackIndexPollTimerRef.current) {
+        clearTimeout(playbackIndexPollTimerRef.current);
+        playbackIndexPollTimerRef.current = null;
+      }
     };
-  }, [mediaTarget, storageId]);
+  }, [mediaTarget, loadMediaSheet, viewScope]);
 
   const view = payload?.view ?? null;
   const mediaType: "movie" | "tv" | "anime" = view
@@ -297,21 +325,28 @@ export function MediaDetailSheet({
   useEffect(() => {
     if (!mediaTarget) return;
     const kind = mediaTarget.mediaType ?? view?.kind;
+    const refresh = () => {
+      if (loading || !view) activityChangedDuringLoad.current = true;
+      else reloadMediaSheet();
+    };
     const onChange = (event: Event) => {
       const { changedKeys, unidentified } = (event as CustomEvent<ActivityChange>).detail;
       const relevant = kind ? changedKeys.includes(activityKey(kind, mediaTarget.tmdbId))
         : changedKeys.some(key => key === activityKey("tv", mediaTarget.tmdbId) || key === activityKey("movie", mediaTarget.tmdbId));
       if (!relevant && !(unidentified && view?.acquiring)) return;
       // Never let the initial response overwrite a newer snapshot or re-arm autoplay.
-      if (loading || !view) activityChangedDuringLoad.current = true;
-      else reloadMediaSheet();
+      refresh();
     };
     window.addEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+    window.addEventListener(CATALOG_CHANGE_EVENT, refresh);
     if (!loading && view && activityChangedDuringLoad.current) {
       activityChangedDuringLoad.current = false;
       reloadMediaSheet();
     }
-    return () => window.removeEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+    return () => {
+      window.removeEventListener(ACTIVITY_CHANGE_EVENT, onChange);
+      window.removeEventListener(CATALOG_CHANGE_EVENT, refresh);
+    };
   }, [mediaTarget, view, loading, reloadMediaSheet]);
 
   const currentSessionKey = view ? `${openSessionSeqRef.current}:${mediaType}:${view.tmdbId}` : null;
@@ -324,6 +359,7 @@ export function MediaDetailSheet({
       clearTimeout(playbackIndexPollTimerRef.current);
       playbackIndexPollTimerRef.current = null;
     }
+    const session = openSessionSeqRef.current;
     const targetTmdbId = view.tmdbId;
     const targetMediaType = view.kind === "movie" ? "movie" : (view.mediaType ?? "tv");
     setIsIndexingPlayback(true);
@@ -333,6 +369,7 @@ export function MediaDetailSheet({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mediaType: targetMediaType }),
       });
+      if (session !== openSessionSeqRef.current) return;
       if (!res.ok) {
         setIsIndexingPlayback(false);
         setIndexSettledSessionKey(sessionKey);
@@ -346,6 +383,7 @@ export function MediaDetailSheet({
             status?: string;
           };
         } | null;
+        if (session !== openSessionSeqRef.current) return;
         if (status?.snapshot?.status === "completed" || status?.snapshot?.status === "failed") {
           playbackIndexPollTimerRef.current = null;
           setIsIndexingPlayback(false);
@@ -366,6 +404,7 @@ export function MediaDetailSheet({
         void poll();
       }, 1000);
     } catch {
+      if (session !== openSessionSeqRef.current) return;
       setIsIndexingPlayback(false);
       setIndexSettledSessionKey(sessionKey);
     }
@@ -387,70 +426,26 @@ export function MediaDetailSheet({
       ? view.state !== "untracked"
       : view.aggregate !== "untracked" || view.seasons.some((s) => s.tracked)
     : false;
-  const backdropUrl = view ? tmdbImageUrl(view.backdropPath ?? view.posterPath, view.backdropPath ? "w1280" : "w500") : null;
+  const art = view ?? preview;
+  const backdropUrl = art ? tmdbImageUrl(art.backdropPath ?? art.posterPath, art.backdropPath ? "w1280" : "w500", viewScope) : null;
 
   const effectiveSubtitles = useMemo<MediaSheetSubtitle[]>(
     () => payload?.subtitles ?? [],
     [payload],
   );
 
+  const localEpisode = mediaTarget?.localStart && view?.kind === "tv" &&
+    !Object.values(payload?.progressByEpisode ?? {}).some(row => row.played || row.positionTicks > 0);
+  const exactEpisode = mediaTarget?.fromTimeline || localEpisode;
   const timelineEpisode = mediaTarget?.fromTimeline && view?.kind === "tv"
     ? mediaTarget.seasonNumber === activeSeason ? mediaTarget.episodeNumber ?? null : null
     : undefined;
   const primaryTarget = useMemo(
     () => resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled, seasonNumber: activeSeason,
-      ...(mediaTarget?.fromTimeline ? { timelineEpisode: mediaTarget.episodeNumber ?? null, timelineSeason: mediaTarget.seasonNumber } : {}) }),
-    [activeSeason, indexAttemptSettled, isIndexingPlayback, payload, mediaTarget],
+      ...(exactEpisode && mediaTarget ? { timelineEpisode: mediaTarget.episodeNumber ?? null, timelineSeason: mediaTarget.seasonNumber } : {}) }),
+    [activeSeason, exactEpisode, indexAttemptSettled, isIndexingPlayback, payload, mediaTarget],
   );
   const primaryPlay = primaryTarget?.status === "playable" ? primaryTarget : null;
-
-  const handleWebProgressSynced = useCallback((info: CinemaWebPlayerSyncInfo) => {
-    playedDuringSessionRef.current = true;
-    setPayload((prev) => {
-      if (!prev) return prev;
-      const key = `${info.seasonNumber}:${info.episodeNumber}`;
-      const existing = prev.progressByEpisode[key];
-      const durationTicks =
-        info.durationSeconds > 0
-          ? Math.round(info.durationSeconds * PLAYBACK_TICKS_PER_SECOND)
-          : (existing?.durationTicks ?? 0);
-      const durSec = durationTicks / PLAYBACK_TICKS_PER_SECOND;
-      const effectivePlayed = Boolean(
-        info.played || existing?.played || hasReachedWatchedThreshold(info.positionSeconds, durSec),
-      );
-      const positionTicks = effectivePlayed ? 0 : Math.round(info.positionSeconds * PLAYBACK_TICKS_PER_SECOND);
-      const posSec = positionTicks / PLAYBACK_TICKS_PER_SECOND;
-      const hasResume = !effectivePlayed && isMeaningfulResumePosition(posSec, durSec);
-      const progressPercent =
-        info.progressPercent ??
-        (effectivePlayed
-          ? 100
-          : hasResume && durationTicks > 0
-            ? Math.min(99, Math.max(1, Math.round((positionTicks / durationTicks) * 100)))
-            : 0);
-      const remainingMinutes =
-        info.remainingMinutes ??
-        (effectivePlayed || !hasResume || durationTicks <= positionTicks
-          ? 0
-          : Math.max(1, Math.ceil((durationTicks - positionTicks) / PLAYBACK_TICKS_PER_SECOND / 60)));
-      return {
-        ...prev,
-        progressByEpisode: {
-          ...prev.progressByEpisode,
-          [key]: {
-            seasonNumber: info.seasonNumber,
-            episodeNumber: info.episodeNumber,
-            played: effectivePlayed,
-            positionTicks,
-            durationTicks,
-            progressPercent,
-            remainingMinutes,
-            lastPlayedAt: new Date().toISOString(),
-          },
-        },
-      };
-    });
-  }, []);
 
   const movieBadges = view?.kind === "movie" ? view.driveBadges : undefined;
   const movieSources = useMemo(() => playableMediaSources(movieBadges), [movieBadges]);
@@ -633,12 +628,12 @@ export function MediaDetailSheet({
     if (!mediaTarget?.autoPlay || loading || !payload || !view || !matchesTarget(mediaTarget, view)) return;
     if (pendingAutoPlayTargetRef.current !== mediaTarget || primaryTarget?.status === "preparing") return;
     pendingAutoPlayTargetRef.current = null;
-    if (mediaTarget.fromTimeline && view.kind === "tv") {
+    if (exactEpisode && view.kind === "tv") {
       if (primaryPlay?.seasonNumber !== mediaTarget.seasonNumber || primaryPlay?.episodeNumber !== mediaTarget.episodeNumber) {
         reloadMediaSheet();
         return;
       }
-    } else if (mediaTarget.episodeNumber != null) {
+    } else if (view.kind === "tv" && mediaTarget.episodeNumber !== null && mediaTarget.episodeNumber !== undefined) {
       const fresh = resolvePrimaryPlaybackTarget(payload, { isIndexingPlayback, indexAttemptSettled });
       if (!primaryPlay || fresh?.status !== "playable" || fresh.episodeNumber !== mediaTarget.episodeNumber ||
           fresh.seasonNumber !== mediaTarget.seasonNumber || primaryPlay.embyItemId !== fresh.embyItemId) {
@@ -663,7 +658,7 @@ export function MediaDetailSheet({
         auto: true,
       },
     );
-  }, [desktop, indexAttemptSettled, isIndexingPlayback, launchPlayer, loading, mediaTarget, payload, primaryPlay, primaryTarget, reloadMediaSheet, showToast, view]);
+  }, [desktop, exactEpisode, indexAttemptSettled, isIndexingPlayback, launchPlayer, loading, mediaTarget, payload, primaryPlay, primaryTarget, reloadMediaSheet, showToast, view]);
 
   const handleAcquisitionResult = (result: Awaited<ReturnType<typeof requestTrackingAction>>, session: number) => {
     const { status } = result;
@@ -739,18 +734,13 @@ export function MediaDetailSheet({
   );
 
   const handleCloseSheet = useCallback(() => {
-    const shouldRefresh = playedDuringSessionRef.current;
-    playedDuringSessionRef.current = false;
     webPlayerRef.current?.flushProgress();
     setWebPlayItem(null);
     closeMediaSheet();
-    if (shouldRefresh) {
-      router.refresh();
-    }
-  }, [closeMediaSheet, router]);
+  }, [closeMediaSheet]);
 
   const closeWebPlayer = () => {
-    webPlayerRef.current?.flushProgress(true);
+    webPlayerRef.current?.flushProgress();
     if (playerOrigin.current?.auto) handleCloseSheet();
     else setWebPlayItem(null);
   };
@@ -815,7 +805,7 @@ export function MediaDetailSheet({
             ? movieProg.remainingMinutes > 0
               ? `已看 ${movieProg.progressPercent}% · 还剩 ${formatRemainingMinutes(movieProg.remainingMinutes)}`
               : `已看 ${movieProg.progressPercent}%`
-            : view.progressLabel
+            : null
         : view.progressLabel;
 
       const statusText = view.acquiring
@@ -987,7 +977,9 @@ export function MediaDetailSheet({
           isDemo={Boolean(payload?.isDemo)}
           nextEpisode={nextEp}
           onClose={closeWebPlayer}
-          onProgressSynced={handleWebProgressSynced}
+          onPlayback={publishPlayback}
+          viewScope={viewScope}
+          viewGeneration={viewGeneration}
           onToast={showToast}
         />
       </div>
@@ -1016,7 +1008,24 @@ export function MediaDetailSheet({
       >
         <DialogTitle className="sr-only">{view?.title ?? "影片详情"}</DialogTitle>
 
-        {loading || (!view && !errorText) ? (
+        {!view && preview && !errorText && !mediaTarget?.autoPlay ? (
+          <div className="m2-theater-scroll m2-title-scroll min-w-0 flex-1 overflow-y-auto" aria-busy="true">
+            <div className="m2-close-anchor">
+              <button type="button" className="m2-title-close" onClick={handleCloseSheet} aria-label="关闭详情"><X size={21} /></button>
+            </div>
+            <div className="m2-title-panel">
+              <div className="m2-title-art" data-art={backdropUrl ? (preview.backdropPath ? "still" : "poster") : "none"}>
+                {backdropUrl && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={backdropUrl} alt="" fetchPriority="high" />
+                )}
+                <h2>{preview.title}</h2>
+              </div>
+              {preview.overview && <Synopsis text={preview.overview} />}
+              <Credits people={preview.credits} viewScope={viewScope} original={preview.originalTitle !== preview.title ? preview.originalTitle : undefined} />
+            </div>
+          </div>
+        ) : loading || (!view && !errorText) ? (
           <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm text-[var(--m2-ink-2)]">
             <Loader2 size={18} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
             {mediaTarget?.autoPlay ? "正在准备播放…" : "正在加载…"}
@@ -1252,6 +1261,7 @@ export function MediaDetailSheet({
               {view.kind === "tv" && currentSeasonObj ? (
                 <EpisodeGuide
                   ref={guideRef}
+                  viewScope={viewScope}
                   showTitle={view.title}
                   preferredStorageId={preferredStorageId}
                   episodeSourceOverrides={episodeSourceOverrides}
@@ -1292,7 +1302,7 @@ export function MediaDetailSheet({
                 />
               ) : null}
 
-              <Credits people={payload?.credits} original={view.originalTitle !== view.title ? view.originalTitle : undefined} />
+              <Credits viewScope={viewScope} people={payload?.credits} original={view.originalTitle !== view.title ? view.originalTitle : undefined} />
               {isTracked ? (
                 <>
                   <UntrackFooter

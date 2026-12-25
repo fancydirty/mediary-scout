@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACTIVITY_CHANGE_EVENT, type ActivitySnapshot } from "./activity-observation";
-import { ACTIVITY_REFRESH_EVENT, startActivityPoll } from "./activity-poll";
+import { ACTIVITY_REFRESH_EVENT, CATALOG_CHANGE_EVENT, startActivityPoll } from "./activity-poll";
 
 const idle = { active: [], recentCompleted: [] };
 const run = { runId: "parent", type: "movie", tmdbId: 42, status: "running" };
@@ -35,6 +35,21 @@ afterEach(() => {
 });
 
 describe("visible activity polling", () => {
+  it("notifies the existing library and sheet once after an external playback change without creating another poll", async () => {
+    const changed = vi.fn();
+    window.addEventListener(CATALOG_CHANGE_EVENT, changed);
+    let catalogRevision = 0;
+    fetchActivity.mockImplementation(async () => Response.json({ ...idle, catalogRevision }));
+    stop = startActivityPoll(undefined, s => snapshots.push(s), true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changed).not.toHaveBeenCalled();
+    visibility(true);
+    catalogRevision += 3;
+    visibility(false);
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(fetchActivity).toHaveBeenCalledTimes(3);
+  });
   it("reconciles immediately on return, never polls while hidden, and emits once for a child receipt", async () => {
     const changes = vi.fn();
     window.addEventListener(ACTIVITY_CHANGE_EVENT, changes);
@@ -88,5 +103,47 @@ describe("visible activity polling", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(snapshots).toHaveLength(1);
     expect(snapshots[0]?.active).toEqual([]);
+  });
+
+  it("compares the first poll against initialCatalogRevision when provided", async () => {
+    const changed = vi.fn();
+    window.addEventListener(CATALOG_CHANGE_EVENT, changed);
+    fetchActivity.mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 2 }))
+      .mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 2 }));
+    stop = startActivityPoll(undefined, s => snapshots.push(s), true, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changed).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it("reconciles once when establishing the baseline after starting hidden or failing the initial poll", async () => {
+    const changed = vi.fn();
+    window.addEventListener(CATALOG_CHANGE_EVENT, changed);
+    page.hidden = true;
+    fetchActivity.mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 5 }))
+      .mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 5 }));
+    stop = startActivityPoll(undefined, s => snapshots.push(s), true);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(fetchActivity).not.toHaveBeenCalled();
+    visibility(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changed).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(changed).toHaveBeenCalledOnce();
+    stop();
+
+    changed.mockClear();
+    fetchActivity.mockReset();
+    fetchActivity.mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 9 }))
+      .mockResolvedValueOnce(Response.json({ ...idle, catalogRevision: 9 }));
+    stop = startActivityPoll(undefined, s => snapshots.push(s), true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(changed).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(changed).toHaveBeenCalledOnce();
   });
 });

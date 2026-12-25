@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { encodeEmbyMediaSourceId } from "@media-track/workflow";
+import { managedSession } from "../../../../lib/sync/v2-access";
 import type {
   ConnectedStorage,
   EpisodeCopy,
@@ -21,6 +22,7 @@ let mockTrackedStates: TrackedSeasonState[] = [];
 let mockStorages: ConnectedStorage[] = [];
 let mockEpisodeCopies: EpisodeCopy[] = [];
 let mockEnrichments: TmdbEnrichmentRecord[] = [];
+let mediaOwner: { signal: AbortSignal; mediaScope: string; start: () => Promise<void>; decision: () => Promise<unknown> } | undefined;
 let mockDetailResult: Record<string, unknown> | null = null;
 const mockAccountSettings = new Map<string, string>();
 const getDetailViewMock = vi.fn(async (..._args: unknown[]) => mockDetailResult);
@@ -57,6 +59,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   ensureVirtualEmbyTmdbEnrichment: (targets: readonly TmdbEnrichmentTarget[]) =>
     ensureTmdbEnrichmentMock(targets),
   getWorkflowRepository: () => ({
+    ...(mediaOwner ? { [managedSession]: mediaOwner } : {}),
     getSetting: async (key: string) =>
       key === "virtual_emby_enabled" && mockVirtualEmbyEnabled ? "1" : "0",
     getAccountSetting: async (acct: string, key: string) =>
@@ -96,6 +99,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     mockStorages = [];
     mockEpisodeCopies = [];
     mockEnrichments = [];
+    mediaOwner = undefined;
     mockAccountSettings.clear();
     ensureTmdbEnrichmentMock.mockReset();
     ensureTmdbEnrichmentMock.mockImplementation(async () => undefined);
@@ -774,6 +778,54 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     });
   });
 
+  it("returns already-persisted credits before a slow season and reports when the late stills can be read", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    try {
+      const actor = { id: 123, name: "演员", role: "角色", profilePath: "/actor.jpg", type: "Actor" as const };
+      mockDetailResult = { kind: "tv", tmdbId: 42, title: "Show", acquiring: false,
+        seasons: [{ seasonNumber: 1, tracked: true, latestAiredEpisode: 1, episodes: [{ episodeCode: "S01E01", obtained: true }] }] };
+      ensureTmdbEnrichmentMock.mockImplementation(async () => {
+        mockEnrichments.push({ tmdbKind: "tv", tmdbId: 42, seasonNumber: 0, fetchedAt: new Date().toISOString(),
+          titleData: { genres: [], people: [actor], studios: [] } });
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        mockEnrichments.push({ tmdbKind: "tv", tmdbId: 42, seasonNumber: 1, fetchedAt: new Date().toISOString(),
+          seasonData: { seasonNumber: 1, name: "S1", overview: "", airDate: null, posterPath: null, episodes: [{
+            episodeNumber: 1, name: "Pilot", stillPath: "/late.jpg", airDate: null, overview: "", runtimeMinutes: 24, voteAverage: null,
+          }] } });
+      });
+      const read = () => GET(new NextRequest("http://localhost/api/media/42?t=tv"), { params: Promise.resolve({ tmdbId: "42" }) });
+      const first = read();
+      await vi.advanceTimersByTimeAsync(2210);
+      expect(await (await first).json()).toMatchObject({ credits: [actor], enrichmentPending: true,
+        view: { seasons: [{ episodes: [{ stillPath: null }] }] } });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await (await read()).json()).toMatchObject({ credits: [actor], enrichmentPending: false,
+        view: { seasons: [{ episodes: [{ stillPath: "/late.jpg" }] }] } });
+      expect(ensureTmdbEnrichmentMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rejects a stale view at entry and a revoked view before releasing any detail bytes", async () => {
+    const controller = new AbortController();
+    let revoked = false;
+    mediaOwner = { mediaScope: "now", signal: controller.signal, start: async () => {},
+      decision: async () => ({ access: revoked ? { view: "locked", cause: "expired" } : { view: "solo" } }) };
+    const read = (scope: string) => GET(new NextRequest("http://localhost/api/media/157336?t=movie", {
+      headers: { "X-Mediary-View": scope },
+    }), { params: Promise.resolve({ tmdbId: "157336" }) });
+    expect((await read("previous")).status).toBe(403);
+    expect(getDetailViewMock).not.toHaveBeenCalled();
+    getDetailViewMock.mockImplementationOnce(async () => { revoked = true; return mockDetailResult; });
+    const denied = await read("now");
+    expect(denied.status).toBe(402);
+    expect(denied.headers.get("cache-control")).toContain("no-store");
+    expect(await denied.text()).not.toContain("星际穿越");
+  });
+
   it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async () => {
     const prevProvider = process.env.MEDIA_TRACK_SEARCH_PROVIDER;
     process.env.MEDIA_TRACK_SEARCH_PROVIDER = "tmdb";
@@ -1089,6 +1141,41 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       } else {
         process.env.MEDIA_TRACK_SEARCH_PROVIDER = prevProvider;
       }
+    }
+  });
+
+  it("clears enrichmentPending when warmer reports no active work for stale records", async () => {
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    try {
+      mockDetailResult = {
+        kind: "tv",
+        tmdbId: 777,
+        title: "No Provider Show",
+        acquiring: false,
+        seasons: [{ seasonNumber: 1, tracked: true, latestAiredEpisode: 1, episodes: [{ episodeCode: "S01E01", obtained: true }] }],
+      };
+      ensureTmdbEnrichmentMock.mockImplementationOnce(async () => false as unknown as undefined);
+      const coldRes = await GET(new NextRequest("http://localhost/api/media/777?t=tv"), {
+        params: Promise.resolve({ tmdbId: "777" }),
+      });
+      expect(await coldRes.json()).toMatchObject({ enrichmentPending: false });
+
+      mockEnrichments = [
+        {
+          tmdbKind: "tv",
+          tmdbId: 777,
+          seasonNumber: 0,
+          fetchedAt: new Date().toISOString(),
+          titleData: { genres: [], people: [], studios: [], status: "Ended" },
+        },
+      ];
+      ensureTmdbEnrichmentMock.mockImplementationOnce(async () => false as unknown as undefined);
+      const warmRes = await GET(new NextRequest("http://localhost/api/media/777?t=tv"), {
+        params: Promise.resolve({ tmdbId: "777" }),
+      });
+      expect(await warmRes.json()).toMatchObject({ enrichmentPending: false });
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });

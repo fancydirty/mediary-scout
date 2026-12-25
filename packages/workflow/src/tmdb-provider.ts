@@ -711,23 +711,11 @@ export interface PreparedSeriesTarget {
   keyword: string;
 }
 
-/**
- * Title-level prepare step for "获取全剧": one TMDB details call yields every
- * season's shape and the latest-aired cursor. Specials (season 0) are
- * excluded; seasons after the cursor's season have zero aired episodes.
- */
-export async function prepareSeriesTarget(input: {
-  tmdbId: number;
-  qualityPreference: string;
-  metadataProvider: TmdbMetadataProvider;
-}): Promise<PreparedSeriesTarget> {
-  const details = await input.metadataProvider.getTvDetails(input.tmdbId);
-  const titleId = `tmdb_tv_${details.id}`;
-  const title = normalizeTitle(details.name);
+function seriesSeasons(details: TmdbTvDetails): PreparedSeriesTarget["seasons"] {
   const lastAiredSeason = details.last_episode_to_air?.season_number ?? 0;
   const lastAiredEpisode = details.last_episode_to_air?.episode_number ?? 0;
 
-  const seasons = (details.seasons ?? [])
+  return (details.seasons ?? [])
     .map((season) => ({
       seasonNumber: season.season_number ?? 0,
       totalEpisodes: season.episode_count ?? 0,
@@ -744,6 +732,22 @@ export async function prepareSeriesTarget(input: {
             ? lastAiredEpisode
             : 0,
     }));
+}
+
+/**
+ * Title-level prepare step for "获取全剧": one TMDB details call yields every
+ * season's shape and the latest-aired cursor. Specials (season 0) are
+ * excluded; seasons after the cursor's season have zero aired episodes.
+ */
+export async function prepareSeriesTarget(input: {
+  tmdbId: number;
+  qualityPreference: string;
+  metadataProvider: TmdbMetadataProvider;
+}): Promise<PreparedSeriesTarget> {
+  const details = await input.metadataProvider.getTvDetails(input.tmdbId);
+  const titleId = `tmdb_tv_${details.id}`;
+  const title = normalizeTitle(details.name);
+  const seasons = seriesSeasons(details);
   if (seasons.length === 0) {
     throw new Error(`TMDB tv/${input.tmdbId} exposes no seasons with episodes`);
   }
@@ -1333,6 +1337,10 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv", tmdbId: numb
   const studios =
     networks.length > 0 ? networks : uniqueNonEmptyNames(value["production_companies"], 5);
   const people = parseEnrichedPeople(value, kind);
+  const seasonSummaries = kind === "tv" && Array.isArray(value.seasons)
+    ? seriesSeasons(parseTvDetails(value)).filter(s => Number.isSafeInteger(s.seasonNumber) &&
+      Number.isSafeInteger(s.totalEpisodes) && Number.isSafeInteger(s.latestAiredEpisode) && s.latestAiredEpisode >= 0)
+    : [];
   const backdropPath = sanitizeTmdbImagePath(value["backdrop_path"]);
   const last = value["last_episode_to_air"];
   let lastEpisodeToAir: TmdbTitleEnrichment["lastEpisodeToAir"];
@@ -1347,6 +1355,7 @@ function parseTitleEnrichment(value: unknown, kind: "movie" | "tv", tmdbId: numb
   }
 
   return {
+    ...(seasonSummaries.length ? { seasonSummaries } : {}),
     ...(lastEpisodeToAir ? { lastEpisodeToAir } : {}),
     ...(overview !== undefined ? { overview } : {}),
     ...(backdropPath ? { backdropPath } : {}),

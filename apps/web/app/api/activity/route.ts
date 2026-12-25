@@ -3,6 +3,7 @@ import { shellSummary } from "../../../lib/sync/shell-summary";
 import { CinemaError, managedFor } from "../../../lib/sync/v2-access";
 import { mergeViewerActivity, readViewerActivity } from "../../../lib/sync/viewer-activity";
 import { getActivityView } from "../../../lib/activity-view";
+import { getVirtualEmbyCatalogCache } from "../../../lib/virtual-emby-proxy";
 import { ensureDemoSeeded, getWorkflowRepository, resolveGlobalWorkspace } from "../../../lib/workflow-runtime";
 
 /**
@@ -18,7 +19,7 @@ export async function GET(request: NextRequest) {
   const base = await resolveGlobalWorkspace(undefined);
   try {
     const cinemaDevices = await shellSummary(repository, base.accountId);
-    const reply = (view: { active: unknown[]; recentCompleted: unknown[] }) => NextResponse.json({ ...view, cinemaDevices },
+    const reply = (view: { active: unknown[]; recentCompleted: unknown[]; catalogRevision?: number }) => NextResponse.json({ ...view, cinemaDevices },
       { headers: { "Cache-Control": "private, no-store" } });
     if (cinemaDevices?.access.view === "locked") return reply({ active: [], recentCompleted: [] });
     if ((await managedFor(repository)?.decision())?.access.view === "locked") {
@@ -30,7 +31,8 @@ export async function GET(request: NextRequest) {
       getActivityView({ repository, accountId, connectedStorageId }),
       readViewerActivity(repository, accountId, connectedStorageId),
     ]);
-    return reply(mergeViewerActivity(local, viewer));
+    const catalogRevision = getVirtualEmbyCatalogCache().currentVersion(accountId);
+    return reply({ ...mergeViewerActivity(local, viewer), catalogRevision });
   } catch (error) {
     if (error instanceof CinemaError) {
       return NextResponse.json(
