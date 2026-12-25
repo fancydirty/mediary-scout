@@ -1,0 +1,739 @@
+import { chmod, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { createElement } from "react";
+import { generateText } from "ai";
+import type { LanguageModelV3, LanguageModelV3CallOptions } from "@ai-sdk/provider";
+import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm } from "@media-track/workflow/sync";
+import { renderToStaticMarkup } from "react-dom/server";
+import fc from "fast-check";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_ACCOUNT_ID, FREE_LLM_PRESET, InMemoryWorkflowRepository, clearModelCatalogCache,
+  createSqliteWorkflowRepository, createAgentModel, type WorkflowRepository,
+} from "@media-track/workflow";
+import { setLlmEndpointTestHooksForTests } from "./llm-endpoint-guard";
+import {
+  LLM_PROVIDER_PRESETS, type LlmConnectionDraft, type ModelCenterChange, type ModelRef,
+} from "./llm-providers";
+import {
+  getConnection, issueProbeProof, modelCenterView, protocolFor, readModelCenter, resolveConnectionDraft, updateModelCenter,
+} from "./llm-model-center";
+import { CENTER_SETTING, LEGACY_BACKUP, SECRET_PREFIX, conflict, readCredential, unavailable } from "./llm-vault";
+import { getAccountScopedSettings, getLlmConfig, resolveAgentModelConfig } from "./workflow-runtime";
+import { buildMobileLlm, loadPrimaryMobileSettings } from "./sync/mobile-snapshots";
+import { writeLlmConfig } from "./llm-legacy";
+import { LlmConfigForm } from "../components/llm-config-form";
+
+vi.mock("server-only", () => ({}));
+vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+const account = DEFAULT_ACCOUNT_ID;
+const base = "https://relay.mediary.test/tenant-A/v1";
+const other = "https://relay.mediary.test/tenant-B/v1";
+const keyA = "fixture-key-for-tenant-A";
+const keyB = "fixture-key-for-tenant-B";
+const model = "vendor/test-tool-model";
+const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+let root: string;
+let repo: WorkflowRepository & { close?: () => void | Promise<void> };
+const load = () => readModelCenter(repo, account);
+const change = (c: ModelCenterChange) => updateModelCenter(repo, account, c);
+const settings = () => getAccountScopedSettings(account, repo);
+const seed = async (baseURL = base, apiKey = keyA, modelId = model) => {
+  await repo.setAccountSettingsBatch!(account, [
+    { key: "llm_base_url", value: baseURL }, { key: "llm_model_id", value: modelId },
+    { key: "llm_api_key", value: apiKey }, { key: "llm_kilo_key_binding", value: "" },
+  ]);
+};
+
+beforeEach(async () => {
+  root = await mkdtemp(join(process.cwd(), "node_modules", ".model-center-"));
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", root);
+  vi.stubEnv("MEDIA_TRACK_DESKTOP", "0");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+  vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+  for (const key of ["AGENT_MODEL_API_KEY", "AGENT_MODEL_ID", "AGENT_MODEL_BASE_URL", "XIAOMI_MIMO_BASE_URL", "XIAOMI_MIMO_API_KEY", "XIAOMI_MIMO_MODEL_ID"]) vi.stubEnv(key, "");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+  clearModelCatalogCache();
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  repo = new InMemoryWorkflowRepository();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  setLlmEndpointTestHooksForTests(null);
+  await repo.close?.();
+  await rm(root, { recursive: true, force: true });
+});
+
+async function verified(draft: LlmConnectionDraft, modelId = model) {
+  const resolved = await resolveConnectionDraft(repo, account, draft);
+  const proof = await issueProbeProof(repo, account, draft, resolved, modelId, { ok: true, latencyMs: 9, at: Date.now() });
+  return { modelId, enabled: true, source: "manual" as const, proof };
+}
+
+async function add(baseURL: string, apiKey: string, displayName: string, shareWithMobile = false, modelId = model) {
+  const draft: LlmConnectionDraft = {
+    expectedRevision: (await load()).state.revision, baseURL, protocol: protocolFor(baseURL),
+    credential: apiKey ? "replace" : "clear", apiKey,
+  };
+  const view = await change({ ...draft, op: "save", presetId: "custom", displayName, shareWithMobile,
+    models: [await verified(draft, modelId)] });
+  return { connectionId: view.connections.at(-1)!.connectionId, modelId };
+}
+
+async function select(ref: ModelRef | null) {
+  const { state } = await load();
+  return change({ op: "route", expectedRevision: state.revision, routing: { ...state.routing, defaultRef: ref } });
+}
+
+describe("credential and connection isolation", () => {
+  it("executes all 15 presets × keep / replace / clear / noApiKey without cross-connection key reuse", async () => {
+    const seen = new Set<string>();
+    for (const preset of LLM_PROVIDER_PRESETS) {
+      const baseURL = preset.baseURL || base;
+      const modelId = preset.defaultModel || model;
+      const keylessKilo = !!preset.noApiKey;
+      const saved: LlmConnectionDraft = {
+        expectedRevision: (await load()).state.revision, baseURL, protocol: protocolFor(baseURL),
+        credential: "replace", apiKey: keyA, keylessKilo,
+      };
+      const details = { op: "save" as const, presetId: preset.id, displayName: preset.label, shareWithMobile: false };
+      const view = await change({ ...details, ...saved, models: [await verified(saved, modelId)] });
+      const connectionId = view.connections.at(-1)!.connectionId;
+      for (const mode of ["keep", "replace", "noApiKey", "clear"] as const) {
+        const draft: LlmConnectionDraft = { ...saved, connectionId, expectedRevision: (await load()).state.revision,
+          apiKey: keyB, credential: mode === "noApiKey" ? "replace" : mode, keylessKilo: keylessKilo || mode === "noApiKey" };
+        const result = await resolveConnectionDraft(repo, account, draft);
+        const expected = draft.keylessKilo || mode === "clear" ? "" : mode === "keep" ? keyA : keyB;
+        expect(result.apiKey, preset.id + "/" + mode).toBe(expected);
+        if (draft.keylessKilo) expect(result.baseURL).toBe(FREE_LLM_PRESET.baseURL);
+        if (mode === "noApiKey" && !keylessKilo) {
+          // The anonymous tab can never overwrite the original provider.
+          await expect(change({ ...details, ...draft, models: [] })).rejects.toThrow("预设");
+          expect(await readCredential(repo, account, result.previous!)).toBe(keyB);
+        } else {
+          const choice = mode === "replace" ? await verified(draft, modelId)
+            : { modelId, enabled: mode !== "clear" || keylessKilo, source: "preset" as const };
+          await change({ ...details, ...draft, models: [choice] });
+          const c = getConnection((await load()).state, connectionId);
+          expect(c.presetId).toBe(preset.id);
+          expect(await readCredential(repo, account, c)).toBe(expected);
+          expect(c.hasApiKey).toBe(!!expected);
+        }
+        seen.add(preset.id + "/" + mode);
+      }
+    }
+    expect(seen.size).toBe(LLM_PROVIDER_PRESETS.length * 4);
+  }, 15000);
+
+  it("migrates once under concurrent readers and persists only bound ciphertext on a real SQLite profile", async () => {
+    const path = join(root, "isolated.sqlite");
+    repo = createSqliteWorkflowRepository({ path });
+    await seed();
+    const views = await Promise.all(Array.from({ length: 6 }, () => load()));
+    expect(new Set(views.map(v => v.raw)).size).toBe(1);
+    const { state } = views[0]!;
+    const c = state.connections[0]!;
+    expect(state.revision).toBe(1);
+    expect(state.routing.defaultRef).toEqual({ connectionId: c.connectionId, modelId: model });
+    expect(await repo.getAccountSetting(account, "llm_api_key")).toBe("");
+    for (const name of [CENTER_SETTING, LEGACY_BACKUP, SECRET_PREFIX + c.secretRef]) {
+      const value = await repo.getAccountSetting(account, name);
+      expect(value).toBeTruthy();
+      expect(value).not.toContain(keyA);
+    }
+    for (const name of ["baseURL", "connectionId", "protocol", "credentialRev"] as const) {
+      await expect(readCredential(repo, account, { ...c, [name]: name === "credentialRev" ? 2 : "changed" })).rejects.toThrow(unavailable);
+    }
+    await expect(readCredential(repo, "other-account", c)).rejects.toThrow(unavailable);
+    const folder = join(root, ".model-center-keys");
+    const files = await readdir(folder);
+    expect(files).toHaveLength(1);
+    expect((await stat(folder)).mode & 0o777).toBe(0o700);
+    expect((await stat(join(folder, files[0]!))).mode & 0o777).toBe(0o600);
+    await repo.close?.();
+    repo = createSqliteWorkflowRepository({ path });
+    expect(await getLlmConfig(settings())).toMatchObject({ baseURL: base, apiKey: keyA, modelId: model });
+    expect((await load()).state.connections).toHaveLength(1);
+  });
+
+  it("fails closed without protected storage, preserving the original slot", async () => {
+    await seed();
+    const dir = join(root, ".model-center-keys");
+    await mkdir(dir);
+    await chmod(dir, 0o755);
+    await expect(load()).rejects.toThrow(unavailable);
+    expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+    expect(await repo.getAccountSetting(account, "llm_api_key")).toBe(keyA);
+  });
+
+  it("keeps both tenant keys and connection IDs over arbitrary switches, including Kilo", async () => {
+    await seed();
+    const a = (await load()).state.routing.defaultRef!;
+    const b = await add(other, keyB, "租户 B");
+    const third = await add(base, "third-connection-key", "同服务另一账户");
+    expect(new Set([a, b, third].map(r => r.connectionId)).size).toBe(3);
+    expect((await load()).state.routing.defaultRef).toEqual(a);
+    await fc.assert(fc.asyncProperty(fc.constantFrom(a, b, third, null), async ref => {
+      if (!ref) await change({ op: "free", expectedRevision: (await load()).state.revision });
+      else await select(ref);
+      const resolved = await resolveAgentModelConfig(settings());
+      expect(resolved.apiKey).toBe(ref === a ? keyA : ref === b ? keyB : ref === third ? "third-connection-key" : undefined);
+      if (!ref) expect(resolved).toMatchObject(FREE_LLM_PRESET);
+      const { state } = await load();
+      expect(await readCredential(repo, account, getConnection(state, a.connectionId))).toBe(keyA);
+      expect(await readCredential(repo, account, getConnection(state, b.connectionId))).toBe(keyB);
+    }), { numRuns: 35 });
+    const { state } = await load();
+    const view = modelCenterView(state);
+    const markup = renderToStaticMarkup(createElement(LlmConfigForm, {
+      baseURL: base, modelId: model, apiKeySet: true, apiKeyMask: "••••", initialView: view,
+    }));
+    expect(markup).toContain("租户 B");
+    expect(JSON.stringify([view, markup])).not.toMatch(/fixture-key-for-tenant|third-connection-key|secretRef|sealedSecret/);
+  });
+
+  it("rejects a kept credential or replayed probe across path, port, protocol, key and model changes", async () => {
+    await seed();
+    const { state } = await load();
+    const draft: LlmConnectionDraft = { baseURL: base, protocol: "openai-compatible", credential: "keep",
+      connectionId: state.connections[0]!.connectionId, expectedRevision: state.revision };
+    const item = await verified(draft);
+    for (const patch of [{ baseURL: other }, { baseURL: base.replace("https:", "http:") },
+      { baseURL: base.replace(".test/", ".test:8443/") }, { baseURL: "https://unrelated.test/v1" }, { protocol: "anthropic" as const }]) {
+      await expect(resolveConnectionDraft(repo, account, { ...draft, ...patch })).rejects.toThrow("地址或协议");
+      expect((await resolveConnectionDraft(repo, account, { ...draft, ...patch, credential: "clear" })).apiKey).toBe("");
+      await expect(change({ ...draft, ...patch, op: "save", displayName: "测试", presetId: "custom", models: [item],
+        shareWithMobile: false, credential: "replace", apiKey: keyB })).rejects.toThrow("失效");
+    }
+    await expect(change({ ...draft, op: "save", displayName: "测试", presetId: "custom", models: [{ ...item, modelId: "other" }],
+      shareWithMobile: false })).rejects.toThrow("失效");
+    await expect(change({ op: "delete", expectedRevision: 1, connectionId: draft.connectionId! })).rejects.toThrow("请先切换");
+  });
+});
+
+describe("profile CAS and usage routing", () => {
+  it("publishes one winner under contention, clears the losing ciphertext, and never mixes profile and mounted data", async () => {
+    await seed();
+    const { state } = await load();
+    const c = state.connections[0]!;
+    const update = async (apiKey: string) => {
+      const draft: LlmConnectionDraft = { expectedRevision: state.revision, connectionId: c.connectionId,
+        baseURL: c.baseURL, protocol: c.protocol, credential: "replace", apiKey };
+      const item = await verified(draft);
+      return { ...draft, op: "save" as const, presetId: c.presetId, displayName: c.displayName,
+        shareWithMobile: false, models: [item] };
+    };
+    const commands = await Promise.all([update("first-replacement"), update("second-replacement")]);
+    const set = repo.compareAndSetAccountSettingsBatch!.bind(repo);
+    const staged = vi.spyOn(repo, "compareAndSetAccountSetting");
+    let count = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(repo, "compareAndSetAccountSettingsBatch").mockImplementation(async (...args) => {
+      expect(args[1]).toBe(CENTER_SETTING);
+      expect(args[3].every(e => e.key.startsWith("llm_"))).toBe(true);
+      expect(JSON.stringify(args[3])).not.toContain("replacement");
+      if (++count === 2) release();
+      await gate;
+      return set(...args);
+    });
+    const results = await Promise.allSettled(commands.map(change));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.find(r => r.status === "rejected")?.reason.message).toBe(conflict);
+    const winner = commands[results.findIndex(r => r.status === "fulfilled")]!;
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe(winner.apiKey);
+    const stagedRows = staged.mock.calls.filter(([, key, prior]) => key.startsWith(SECRET_PREFIX) && prior === null);
+    expect(stagedRows).toHaveLength(2);
+    const survivors = await Promise.all(stagedRows.map(([, key]) => repo.getAccountSetting(account, key)));
+    expect(survivors.filter(Boolean)).toHaveLength(1);
+    expect(await repo.getAccountSetting(account, SECRET_PREFIX + c.secretRef)).toBe("");
+    await expect(change({ op: "free", expectedRevision: state.revision })).rejects.toThrow(conflict);
+  });
+
+  it("preserves migrated credentials through both legacy writers and rejects stale Agent API revisions", async () => {
+    await seed();
+    const current = await resolveAgentModelConfig(settings());
+    const a = (await load()).state.routing.defaultRef!;
+    await writeLlmConfig(repo, account, { baseURL: other, modelId: model, apiKey: keyB }, "agent");
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe(keyB);
+    await expect(writeLlmConfig(repo, account, { expectedRevision: 1, modelId: "late" }, "agent")).rejects.toThrow(conflict);
+    await writeLlmConfig(repo, account, {}, "free");
+    expect(await resolveAgentModelConfig(settings())).toMatchObject(FREE_LLM_PRESET);
+    expect((await load()).state.connections).toHaveLength(3);
+    await select(a);
+    expect((await getLlmConfig(settings())).apiKey).toBe(keyA);
+    expect(await repo.getAccountSetting(account, "llm_api_key")).toBe("");
+    expect(current.apiKey).toBe(keyA);
+  });
+
+  it("resolves immutable per-task routes, preserves dormant drafts, and blocks removal of routed models", async () => {
+    await seed();
+    const a = (await load()).state.routing.defaultRef!;
+    const b = await add(other, keyB, "Cue");
+    const fast = await add(base, "fast-api-key", "摘要");
+    const standby = await add(other, "fallback-key", "备用");
+    const routing = { defaultRef: a, enabled: true, overrides: { cue: b, acquire: a, fast }, fallbackRef: standby };
+    const view = await change({ op: "route", expectedRevision: 4, routing });
+    const task = await resolveAgentModelConfig(settings(), "cue");
+    expect(task).toMatchObject({ apiKey: keyB, fallback: { apiKey: "fallback-key" } });
+    expect(Object.isFrozen(task)).toBe(true);
+    expect(Object.isFrozen(task.fallback)).toBe(true);
+    expect((await resolveAgentModelConfig(settings(), "acquire")).apiKey).toBe(keyA);
+    expect((await resolveAgentModelConfig(settings(), "fast")).apiKey).toBe("fast-api-key");
+    await expect(change({ op: "delete", expectedRevision: view.revision, connectionId: b.connectionId })).rejects.toThrow("请先切换");
+    await expect(change({ op: "route", expectedRevision: view.revision, routing: {
+      ...routing, defaultRef: { ...a, modelId: "unregistered" },
+    } })).rejects.toThrow("保持启用");
+    const off = await change({ op: "route", expectedRevision: view.revision, routing: { ...routing, enabled: false } });
+    for (const role of ["default", "cue", "acquire", "fast"] as const) {
+      const next = await resolveAgentModelConfig(settings(), role);
+      expect(next.apiKey).toBe(keyA);
+      expect(next.fallback).toBeUndefined();
+    }
+    expect(off.routing.overrides).toEqual(routing.overrides);
+    expect(task.apiKey).toBe(keyB);
+    await change({ op: "route", expectedRevision: off.revision, routing: { ...off.routing, enabled: true } });
+    expect((await resolveAgentModelConfig(settings(), "cue")).apiKey).toBe(keyB);
+  });
+
+  it("never enables an unprobed model, and a retained or failed proof cannot survive a key rotation", async () => {
+    const ref = await add(base, keyA, "A");
+    const command = { op: "save" as const, connectionId: ref.connectionId, expectedRevision: 1, presetId: "custom",
+      baseURL: base, protocol: "openai-compatible" as const, credential: "replace" as const, apiKey: keyB,
+      displayName: "A", shareWithMobile: false, models: [{ modelId: model, source: "manual" as const, enabled: true }] };
+    await expect(change(command)).rejects.toThrow("先实测");
+    const cleared = await change({ ...command, credential: "clear", models: [{ ...command.models[0]!, enabled: false }] });
+    expect(cleared.connections[0]).toMatchObject({ hasApiKey: false, credentialRev: 2, apiKeyMask: null });
+    expect(cleared.connections[0]!.models[0]!.probe).toBeUndefined();
+    const after = await change({ op: "delete", expectedRevision: cleared.revision, connectionId: ref.connectionId });
+    expect(after.connections).toHaveLength(0);
+    await expect(change({ ...command, expectedRevision: after.revision })).rejects.toThrow("找不到");
+  });
+});
+
+const okResponse = () => Response.json({ id: "fixture", model: "success",
+  choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+  usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+const call: LanguageModelV3CallOptions = { prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }] };
+const routeModel = (fetch: typeof globalThis.fetch) => createAgentModel({
+  baseURL: base, apiKey: keyA, modelId: model,
+  fallback: { baseURL: other, apiKey: keyB, modelId: "standby", protocol: "openai-compatible", scope: "public" },
+  ssrfPolicy: { lookupImpl: publicDns }, fetch,
+}) as LanguageModelV3;
+
+describe("one fallback before task output", () => {
+  it.each([429, 502, 503, 504])("switches once for HTTP %s or a 200 envelope, using only the backup's key", async status => {
+    for (const envelope of [true, false]) {
+      const auth: (string | null)[] = [];
+      const model = routeModel(async (url, init) => {
+        auth.push(new Headers(init?.headers).get("authorization"));
+        if (String(url).startsWith(base)) return Response.json({ error: { message: "busy", code: status } },
+          { status: envelope ? 200 : status });
+        expect(String(url)).toBe(other + "/chat/completions");
+        expect(JSON.parse(String(init?.body)).model).toBe("standby");
+        return okResponse();
+      });
+      expect((await generateText({ model, prompt: "ping", maxRetries: 0 })).text).toBe("ok");
+      await model.doGenerate(call);
+      expect(auth).toEqual(["Bearer " + keyA, "Bearer " + keyB, "Bearer " + keyB]);
+    }
+  });
+
+  it.each([400, 401, 403, 408, 500, "policy_denied"])("does not switch after %s", async code => {
+    const fetch = vi.fn(async () => Response.json({ error: { message: "blocked", code } },
+      { status: typeof code === "string" ? 200 : code }));
+    await expect(routeModel(fetch).doGenerate(call)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not switch on later tool steps, after a partial stream, or on backup failure", async () => {
+    const busy = () => Response.json({ error: { code: 429, message: "busy" } }, { status: 429 });
+    const first = vi.fn(async () => busy());
+    await expect(routeModel(first).doGenerate({ prompt: [...call.prompt, { role: "tool", content: [] }] })).rejects.toThrow();
+    expect(first).toHaveBeenCalledTimes(1);
+    const both = vi.fn(async () => busy());
+    await expect(routeModel(both).doGenerate(call)).rejects.toThrow();
+    expect(both).toHaveBeenCalledTimes(2);
+    const events = [{ choices: [{ index: 0, delta: { role: "assistant", content: "visible" } }] },
+      { error: { code: 429, message: "busy" } }];
+    const fetch = vi.fn(async () => new Response(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } }));
+    const result = await routeModel(fetch).doStream(call);
+    const parts: string[] = [];
+    await result.stream.pipeTo(new WritableStream({ write: part => { parts.push(part.type); } }));
+    expect(parts).toContain("text-delta");
+    expect(parts).toContain("error");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses private to public routes including re-resolved LAN addresses", async () => {
+    for (const local of ["http://127.0.0.1:11434/v1", "https://intranet.mediary.test/v1"]) {
+      const a = await add(local, "", local);
+      const b = await add(other, keyB, "backup for " + local);
+      setLlmEndpointTestHooksForTests({ lookupImpl: async name => name.startsWith("intranet")
+        ? [{ address: "192.168.0.2", family: 4 }] : publicDns() });
+      await change({ op: "route", expectedRevision: (await load()).state.revision,
+        routing: { enabled: true, defaultRef: a, overrides: {}, fallbackRef: b } });
+      expect((await resolveAgentModelConfig(settings(), "cue")).fallback).toBeUndefined();
+    }
+  });
+});
+
+describe("authorized Cue mobile snapshot", () => {
+  it("publishes exactly one credential and replaces it on revocation, including a DNS-time race", async () => {
+    const a = await add("https://api.example.com/a", keyA, "默认", true);
+    const b = await add("https://api.example.com/b", keyB, "Cue", true);
+    const standby = await add("https://api.example.com/fallback", "backup-only-key", "备用", true);
+    const acquire = await add("https://api.example.com/patrol", "patrol-only-key", "找片", true);
+    const disabled = await add("https://api.example.com/private", "not-authorized", "未共享");
+    const routing = { defaultRef: a, overrides: { cue: b, acquire }, fallbackRef: standby, enabled: true };
+    await change({ op: "route", expectedRevision: 5, routing });
+    const values = await loadPrimaryMobileSettings(repo, account, null);
+    const exported = values.get(MOBILE_SYNCED_LLM_SETTING_KEY)!;
+    expect(parseMobileSyncedLlm(exported)).toMatchObject({ mode: "synced_primary", baseUrl: "https://api.example.com/b", apiKey: keyB });
+    expect(exported).not.toMatch(/fixture-key-for-tenant-A|backup-only|patrol-only|not-authorized|connectionId|secretRef/);
+    expect(exported.split(keyB)).toHaveLength(2);
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => {
+      await change({ op: "route", expectedRevision: 6, routing: { ...routing, overrides: { cue: disabled } } });
+      return publicDns();
+    } });
+    const revoked = await buildMobileLlm(repo, account);
+    expect(revoked).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(revoked.apiKey).toBeUndefined();
+    // The steady-state refusal must also hold with stable public DNS and
+    // no concurrent revision change.
+    setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+  });
+
+  it.each([
+    ["http://127.0.0.1:11434/v1", keyA, "private_primary_endpoint"],
+    ["https://api.anthropic.com/v1", keyA, "incompatible_protocol"],
+    ["https://relay.example.com/v1", "k".repeat(4097), "incompatible_credential"],
+  ])("publishes a safe v1 fallback for %s", async (url, key, reason) => {
+    await select(await add(url, key, "主机", true));
+    const result = await buildMobileLlm(repo, account);
+    expect(parseMobileSyncedLlm(result)).toMatchObject({ mode: "kilo_free", fallbackReason: reason });
+    expect(JSON.stringify(result)).not.toContain(key);
+    expect(JSON.stringify(result)).not.toContain(url);
+  });
+
+  it("rejects mixed public/private DNS, environment secrets and unpaired residual keys", async () => {
+    vi.stubEnv("AGENT_MODEL_BASE_URL", "https://api.example.com/env");
+    vi.stubEnv("AGENT_MODEL_ID", model);
+    vi.stubEnv("AGENT_MODEL_API_KEY", "environment-only");
+    expect((await resolveAgentModelConfig(settings())).source).toBe("env");
+    expect((await buildMobileLlm(repo, account)).apiKey).toBeUndefined();
+    expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+    await repo.setAccountSetting(account, "llm_api_key", "unpaired");
+    expect((await load()).state.needsConfirmation).toBe(true);
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe("environment-only");
+    await select(await add("https://relay.example.com/v1", "k".repeat(4096), "边界", true));
+    expect((await buildMobileLlm(repo, account)).apiKey).toHaveLength(4096);
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [...await publicDns(), { address: "10.1.1.1", family: 4 }] });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+  });
+});
+
+it("round-trips only the authorized Cue route over the encrypted v2 mailbox and revokes it on the next cycle", async () => {
+  const { managedFixture } = await import("./sync/test-worker");
+  const { EnvelopeReplicaAdapter, runSyncCycle, openSyncRecord } = await import("@media-track/workflow/sync");
+  const { createMemoryReplicaStore } = await import("../../../packages/workflow/src/mobile-testing/index.js");
+  const site = await managedFixture();
+  try {
+    const host = site.device("nas");
+    repo = host.repo;
+    await host.start();
+    const general = await add("https://api.example.com/general", keyA, "通用", false);
+    const cue = await add("https://api.example.com/assistant", keyB, "手机", true);
+    const backup = await add("https://api.example.com/b", "standby-not-on-phone", "回退", true);
+    const routing = { defaultRef: general, enabled: true, overrides: { cue }, fallbackRef: backup };
+    await change({ op: "route", expectedRevision: 3, routing });
+    expect(await host.local.getAccountSetting(account, CENTER_SETTING)).toBeTruthy();
+    expect(await (await host.s.currentRepository()).getAccountSetting(account, CENTER_SETTING)).toBeNull();
+    const phone = await site.f.app("mobile");
+    const grant = await phone.client.redeem((await host.s.action({ op: "quick" })).quick!.ticket);
+    const client = phone.client.data(grant);
+    const deviceId = client.managedDevice;
+    const adapter = new EnvelopeReplicaAdapter({ store: createMemoryReplicaStore(), deviceId });
+    async function pull() {
+      await host.s.action({ op: "sync" });
+      const result = await runSyncCycle({ client, keys: grant.keys, deviceId, adapter });
+      expect(result.pushed).toBe(0);
+      return parseMobileSyncedLlm((await adapter.getLocalRecord("setting", MOBILE_SYNCED_LLM_SETTING_KEY))?.envelope.payload);
+    }
+    expect(await pull()).toMatchObject({ mode: "synced_primary", apiKey: keyB, model });
+    const wire = [...site.f.box.records.values()];
+    expect(wire.some(row => row.ct.includes(keyB))).toBe(false);
+    const plain = JSON.stringify(await Promise.all(wire.map(row => openSyncRecord(grant.keys, row))));
+    for (const secret of [keyA, "standby-not-on-phone", SECRET_PREFIX, CENTER_SETTING]) expect(plain).not.toContain(secret);
+    const connection = getConnection((await load()).state, cue.connectionId);
+    await change({ op: "save", expectedRevision: 4, connectionId: connection.connectionId,
+      displayName: connection.displayName, presetId: connection.presetId, baseURL: connection.baseURL, protocol: connection.protocol,
+      credential: "keep", models: [{ modelId: model, enabled: true, source: "manual" }], shareWithMobile: false });
+    const next = await pull();
+    expect(next).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(next.apiKey).toBeUndefined();
+    expect(await readCredential(repo, account, connection)).toBe(keyB);
+    repo = new InMemoryWorkflowRepository();
+  } finally { await site.close(); }
+}, 20000);
+
+it("uses the structured SSE error before text, suppresses raw events, and never forwards caller auth to standby", async () => {
+  const seen: (string | null)[] = [];
+  const gateway = routeModel(async (url, init) => {
+    seen.push(new Headers(init?.headers).get("authorization"));
+    const event = String(url).startsWith(base)
+      ? { error: { message: "busy", code: 429 } }
+      : { choices: [{ index: 0, delta: { role: "assistant", content: "fallback response" } }] };
+    return new Response("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const { stream } = await gateway.doStream({ ...call, headers: { authorization: "Bearer original-header" } });
+  const events: string[] = [];
+  await stream.pipeTo(new WritableStream({ write(part) { events.push(part.type); } }));
+  expect(events).toContain("text-delta");
+  expect(events).not.toContain("raw");
+  expect(seen).toEqual(["Bearer original-header", "Bearer " + keyB]);
+});
+
+it("cannot switch a still-pending first request after a concurrent invocation has already returned", async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const urls: string[] = [];
+  const gateway = routeModel(async input => {
+    urls.push(String(input));
+    if (urls.length > 1) return okResponse();
+    await waiting;
+    return Response.json({ error: { code: 503, message: "busy" } }, { status: 503 });
+  });
+  const slow = gateway.doGenerate(call);
+  await gateway.doGenerate(call);
+  release();
+  await expect(slow).rejects.toThrow();
+  expect(urls).toEqual([base + "/chat/completions", base + "/chat/completions"]);
+});
+
+it("denies previously saved keys on insecure storage, including through the old form and Agent API", async () => {
+  repo = createSqliteWorkflowRepository({ path: join(root, "no-protection.sqlite") });
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+  for (const mode of ["form", "agent"] as const) {
+    await expect(writeLlmConfig(repo, account, { baseURL: base, modelId: model, apiKey: keyA }, mode)).rejects.toThrow(unavailable);
+  }
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+  expect(await repo.getAccountSetting(account, "llm_api_key")).toBeNull();
+  await seed();
+  await expect(writeLlmConfig(repo, account, {}, "free")).rejects.toThrow(unavailable);
+  expect(await repo.getAccountSetting(account, "llm_api_key")).toBe(keyA);
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+});
+
+const testAdmin = process.env.MEDIA_TRACK_TEST_POSTGRES_ADMIN_URL;
+it.skipIf(!testAdmin)("migrates and rotates an encrypted Postgres profile atomically across independent connections", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const { default: pg } = await import("pg");
+  const { createPostgresWorkflowRepositorySync } = await import("@media-track/workflow");
+  const name = "model_center_" + randomUUID().replaceAll("-", "");
+  const admin = new pg.Client({ connectionString: testAdmin! });
+  const location = new URL(testAdmin!);
+  location.pathname = "/" + name;
+  await admin.connect();
+  let created = false;
+  try {
+    await admin.query("CREATE DATABASE " + name);
+    created = true;
+    const a = createPostgresWorkflowRepositorySync({ connectionString: location.toString() });
+    const b = createPostgresWorkflowRepositorySync({ connectionString: location.toString() });
+    try {
+      repo = a;
+      await seed();
+      const migrated = await Promise.all([a, b].map(store => readModelCenter(store, account)));
+      expect(migrated[0]!.raw).toBe(migrated[1]!.raw);
+      const changes = await Promise.allSettled([a, b].map((store, index) => writeLlmConfig(store, account, {
+        expectedRevision: 1, apiKey: "rotated-credential-" + index,
+      }, "agent")));
+      expect(changes.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      const expected = "rotated-credential-" + changes.findIndex(r => r.status === "fulfilled");
+      expect((await getLlmConfig(getAccountScopedSettings(account, b))).apiKey).toBe(expected);
+      expect(await b.getAccountSetting(account, LEGACY_BACKUP)).toBe("");
+      expect(await b.getAccountSetting(account, "llm_api_key")).toBe("");
+      const { state } = await load();
+      expect(state.revision).toBe(2);
+      expect(state.connections[0]!.connectionId).toBe(migrated[0]!.state.connections[0]!.connectionId);
+    } finally {
+      repo = new InMemoryWorkflowRepository();
+      await Promise.all([a.close(), b.close()]);
+    }
+  } finally {
+    try { if (created) await admin.query("DROP DATABASE " + name); }
+    finally { await admin.end(); }
+  }
+}, 20000);
+
+it("observes a revocation while the other mobile snapshots are still being built", async () => {
+  const a = await add("https://api.example.com/shared", keyA, "手机", true);
+  const b = await add("https://api.example.com/local", keyB, "本机");
+  await select(a);
+  const read = repo.getAccountSetting.bind(repo);
+  let reads = 0;
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(repo, "getAccountSetting").mockImplementation(async (...args) => {
+    const result = await read(...args);
+    if (args[1] === CENTER_SETTING && ++reads === 2) release();
+    return result;
+  });
+  vi.spyOn(repo, "listNotifications").mockImplementationOnce(async () => {
+    await Promise.race([ready, new Promise<void>(resolve => setTimeout(resolve, 40))]);
+    await select(b);
+    return [];
+  });
+  const payload = (await loadPrimaryMobileSettings(repo, account, null)).get(MOBILE_SYNCED_LLM_SETTING_KEY);
+  expect(parseMobileSyncedLlm(payload)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+  expect(payload).not.toContain(keyA);
+});
+
+describe("Stage 5a polish regressions", () => {
+  it("degrades an unreadable standby credential without breaking a healthy primary", async () => {
+    const primary = await add(base, keyA, "主连接");
+    const standby = await add(other, keyB, "备用连接");
+    const view = await change({
+      op: "route", expectedRevision: (await load()).state.revision,
+      routing: { defaultRef: primary, enabled: true, overrides: {}, fallbackRef: standby },
+    });
+    const backupConn = getConnection((await load()).state, standby.connectionId);
+    await repo.setAccountSetting(account, SECRET_PREFIX + backupConn.secretRef, "");
+    const resolved = await resolveAgentModelConfig(settings(), "default");
+    expect(resolved).toMatchObject({ baseURL: base, apiKey: keyA, modelId: model });
+    expect(resolved.fallback).toBeUndefined();
+    const primaryConn = getConnection((await load()).state, primary.connectionId);
+    await repo.setAccountSetting(account, SECRET_PREFIX + primaryConn.secretRef, "");
+    await expect(resolveAgentModelConfig(settings(), "default")).rejects.toThrow(unavailable);
+    expect(view.revision).toBe(3);
+  });
+
+  it("preserves explicit anthropic protocol on model-only legacy updates for custom relays", async () => {
+    const relay = "https://custom-relay.example.com/v1";
+    const { randomUUID } = await import("node:crypto");
+    const { withModelKey, credentialPurpose } = await import("./llm-vault");
+    const { seal } = await import("./sync/v2-protection");
+    const connectionId = randomUUID();
+    const secretRef = randomUUID();
+    const conn = {
+      connectionId, presetId: "custom", displayName: "自定义 Anthropic", baseURL: relay,
+      protocol: "anthropic" as const, hasApiKey: true, apiKeyMask: "••••nt-A",
+      credentialRev: 1, secretRef, shareWithMobile: false, updatedAt: Date.now(), legacy: true,
+      models: [{ modelId: "claude-a", enabled: true, source: "legacy" as const }],
+    };
+    const sealed = await withModelKey(repo, account, true, (key, purpose) =>
+      seal(key, purpose(credentialPurpose(conn, secretRef)), keyA));
+    await repo.setAccountSetting(account, SECRET_PREFIX + secretRef, sealed);
+    await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
+      v: 1, revision: 1, connections: [conn],
+      routing: { defaultRef: { connectionId, modelId: "claude-a" }, enabled: false, overrides: {}, fallbackRef: null },
+    }));
+    await writeLlmConfig(repo, account, { modelId: "claude-b" }, "agent");
+    const after = (await load()).state;
+    expect(after.connections).toHaveLength(1);
+    expect(after.connections[0]!.protocol).toBe("anthropic");
+    expect(await readCredential(repo, account, after.connections[0]!)).toBe(keyA);
+    expect(after.routing.defaultRef).toEqual({ connectionId, modelId: "claude-b" });
+  });
+
+  it("no-ops on empty agent LLM patches without advancing revision, and runs production writeLlmConfig with keystore", async () => {
+    repo = createSqliteWorkflowRepository({ path: join(root, "legacy-prod.sqlite") });
+    await seed();
+    const before = (await load()).state.revision;
+    expect(await writeLlmConfig(repo, account, {}, "agent")).toEqual({ updated: [] });
+    expect((await load()).state.revision).toBe(before);
+    await writeLlmConfig(repo, account, { modelId: "second-model" }, "agent");
+    const after = (await load()).state;
+    expect(after.revision).toBe(before + 1);
+    expect(after.routing.defaultRef?.modelId).toBe("second-model");
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe(keyA);
+  });
+
+  it("loads the vault key once when verifying multiple probe proofs in one save", async () => {
+    const draft: LlmConnectionDraft = {
+      expectedRevision: (await load()).state.revision, baseURL: base, protocol: "openai-compatible",
+      credential: "replace", apiKey: keyA,
+    };
+    const resolved = await resolveConnectionDraft(repo, account, draft);
+    const ids = Array.from({ length: 12 }, (_, idx) => `vendor/model-${idx}`);
+    const models = await Promise.all(ids.map(async modelId => ({
+      modelId, enabled: true, source: "manual" as const,
+      proof: await issueProbeProof(repo, account, draft, resolved, modelId, { ok: true, latencyMs: 5, at: Date.now() }),
+    })));
+    const get = vi.spyOn(repo, "getAccountSetting");
+    await change({ ...draft, op: "save", presetId: "custom", displayName: "批量实测", shareWithMobile: false, models });
+    const vaultKeyReads = get.mock.calls.filter(([, key]) => key === "llm_vault_key_v1").length;
+    // One load for batch proof verification + one load for staging the new credential.
+    expect(vaultKeyReads).toBe(2);
+  });
+
+  it("clears needsConfirmation after a valid save while backing up incomplete legacy data", async () => {
+    await repo.setAccountSetting(account, "llm_api_key", "unpaired-legacy-secret");
+    expect((await load()).state.needsConfirmation).toBe(true);
+    await add(base, keyA, "已修正连接");
+    expect((await load()).state.needsConfirmation).toBeUndefined();
+    const backup = await repo.getAccountSetting(account, LEGACY_BACKUP);
+    expect(backup).toBeTruthy();
+    expect(backup).not.toContain("unpaired-legacy-secret");
+  });
+
+  it("reuses an existing matching keyless Kilo connection on repeated legacy saves", async () => {
+    await writeLlmConfig(repo, account, { keylessKilo: true, modelId: FREE_LLM_PRESET.modelId }, "form");
+    const first = (await load()).state.connections;
+    expect(first).toHaveLength(1);
+    await writeLlmConfig(repo, account, { keylessKilo: true, modelId: FREE_LLM_PRESET.modelId }, "form");
+    await writeLlmConfig(repo, account, { keylessKilo: true, modelId: FREE_LLM_PRESET.modelId }, "agent");
+    expect((await load()).state.connections).toHaveLength(1);
+    expect((await load()).state.connections[0]!.connectionId).toBe(first[0]!.connectionId);
+  });
+
+  it("defaults migrated legacy public OpenAI-compatible connections to shareWithMobile and revokes on opt-out", async () => {
+    const publicBase = "https://api.example.com/v1";
+    await seed(publicBase, keyA, model);
+    const migrated = (await load()).state.connections[0]!;
+    expect(migrated.legacy).toBe(true);
+    expect(migrated.shareWithMobile).toBe(true);
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "synced_primary", baseUrl: publicBase, apiKey: keyA });
+    await change({
+      op: "save", expectedRevision: (await load()).state.revision, connectionId: migrated.connectionId,
+      presetId: migrated.presetId, displayName: migrated.displayName, baseURL: migrated.baseURL,
+      protocol: migrated.protocol, credential: "keep", shareWithMobile: false,
+      models: migrated.models.map(({ modelId, enabled, source }) => ({ modelId, enabled, source })),
+    });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+  });
+
+  it("rejects legacy 3-key DB slot publication if center settings change during DNS lookup", async () => {
+    const publicBase = "https://api.example.com/v1";
+    await seed(publicBase, keyA, model);
+    vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+    const rawSettings = getAccountScopedSettings(account, repo);
+    const resolved = await resolveAgentModelConfig(rawSettings, "cue", process.env, false);
+    expect(resolved).toMatchObject({ source: "db", shareWithMobile: true, baseURL: publicBase, apiKey: keyA });
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => {
+      await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
+        v: 1, revision: 1, connections: [],
+        routing: { enabled: false, overrides: {}, defaultRef: null, fallbackRef: null },
+      }));
+      return publicDns();
+    } });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+  });
+
+  it("preserves explanatory displayLabel for fallbackReason=unconfigured", () => {
+    const parsed = parseMobileSyncedLlm({
+      v: 1, mode: "kilo_free", baseUrl: FREE_LLM_PRESET.baseURL, model: FREE_LLM_PRESET.modelId,
+      displayLabel: "Kilo 免费池（主机模型暂不可用）", fallbackReason: "unconfigured",
+    });
+    expect(parsed).toMatchObject({
+      mode: "kilo_free", fallbackReason: "unconfigured", displayLabel: "Kilo 免费池（主机模型暂不可用）",
+    });
+  });
+});

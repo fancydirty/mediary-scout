@@ -149,7 +149,7 @@ export async function resolveCueModelLabel(accountId: string, demo = isDemoMode(
   if (demo) return "演示模式";
   if (!accountId || accountId === "acct_unauthenticated") return "未配置模型";
   const settings = getAccountScopedSettings(accountId);
-  const resolved = await resolveAgentModelConfig(settings);
+  const resolved = await resolveAgentModelConfig(settings, "cue");
   if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) {
     return `内置免费体验（${resolved.modelId ?? FREE_LLM_PRESET.modelId}）`;
   }

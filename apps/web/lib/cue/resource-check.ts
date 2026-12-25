@@ -176,7 +176,7 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
     return { status: "unconfigured", count: 0, sourceSetup };
   }
   let model = input.model;
-  const reviewer = async () => model ??= createAgentModel({ ...await resolveAgentModelConfig(settings), providerName: "mediary-cue" });
+  const reviewer = async () => model ??= createAgentModel({ ...await resolveAgentModelConfig(settings, "fast"), providerName: "mediary-cue" });
   const batchLimit = 3;
   let batches = batchLimit;
   let complete = true;

@@ -801,13 +801,11 @@ async function performMuseAction(
   const normalizedType: MediaType = mediaType;
   let subtitleModel: LanguageModel | null = null;
   try {
-    const llmCfg = await resolveAgentModelConfig(scopedSettings);
+    const llmCfg = await resolveAgentModelConfig(scopedSettings, "fast");
     if (!llmConfigError(llmCfg)) {
       const isOwner = true;
       subtitleModel = createAgentModel({
-        ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-        ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-        ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+        ...llmCfg,
         providerName: "mediary-muse-subtitle",
         ssrfPolicy: llmCfg.ssrfPolicy ?? {
           blockPrivateAndLoopback: !isOwner,

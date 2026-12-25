@@ -10,6 +10,7 @@ import { MOBILE_ACTIVE_RUNS_SETTING_KEY, parseMobileActiveRuns, authorCueMemory,
   msgLogicalKey, PRESENCE_ONLINE_WINDOW_MS, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { managedFixture } from "./test-worker";
+import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
 import { managedAction } from "./v2-actions";
 import { RepositorySyncAdapter } from "./repository-adapter";
 import { WRITE_TTL } from "./v2-host";
@@ -71,9 +72,11 @@ beforeEach(() => {
   vi.stubEnv("MEDIA_TRACK_PLATFORM_KIND", "");
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-06-01T00:02:00Z"));
+  setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }] });
 });
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
+  setLlmEndpointTestHooksForTests(null);
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();

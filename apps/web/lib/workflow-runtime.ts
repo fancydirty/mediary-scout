@@ -6,6 +6,10 @@ import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
+import { sameLlmEndpoint, type ModelRole } from "./llm-providers";
+import { resolveCenterRoute, type ResolvedAgentModel } from "./llm-routing";
+import { LLM_API_KEY_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY,
+  LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding, protocolFor } from "./llm-model-center";
 import { cache } from "react";
 import {
   checkLoginAllowed,
@@ -204,11 +208,6 @@ let repository: WorkflowRepository | null = null;
 let demoSeedPromise: Promise<void> | null = null;
 let fakeResourceProvider: ResourceProvider | null = null;
 let fakeStorageExecutor: StorageExecutor | null = null;
-// Per-signature model cache (keyed by adapter|baseURL|modelId|apiKey) so multiple
-// accounts with different LLM configs each keep their own built model — a single
-// slot would thrash between accounts in multi-user mode.
-const agentModelCache = new Map<string, ReturnType<typeof createAgentModelFromEnv>>();
-
 /** The Postgres connection string for durable dev/prod state. SQLite has been
  *  retired — dev runs on OrbStack Postgres. */
 export function postgresConnectionString(): string {
@@ -507,6 +506,7 @@ export async function currentBrowser(h: Headers) {
 export interface ScopedSettingsReader {
   accountId?: string;
   getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
+  getModelRoute?: (role: ModelRole, includeFallback: boolean) => ReturnType<typeof resolveCenterRoute>;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting?(key: string): Promise<string | null>;
   getGlobalSetting?(key: string): Promise<string | null>;
@@ -517,10 +517,12 @@ export function getAccountScopedSettings(
   /** Injectable for callers that already hold the repository (a server action
    *  that also writes through it, a test with a swapped repo). Defaults to the
    *  process-wide one, so every existing call site is unchanged. */
-  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting" | "getSyncStateRecord">,
+  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting" | "getSyncStateRecord"> &
+    Partial<Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch" | "compareAndSetAccountSetting">>,
 ): {
   accountId: string;
   getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
+  getModelRoute?: (role: ModelRole, includeFallback: boolean) => ReturnType<typeof resolveCenterRoute>;
   getSetting(key: string): Promise<string | null>;
   getOwnSetting(key: string): Promise<string | null>;
   getGlobalSetting(key: string): Promise<string | null>;
@@ -545,6 +547,10 @@ export function getAccountScopedSettings(
   return {
     accountId,
     getCinemaModel: () => readCinemaModel(accountId, repository),
+    ...(repository.compareAndSetAccountSetting ? {
+      getModelRoute: (role: ModelRole, includeFallback: boolean) =>
+        resolveCenterRoute(repository as WorkflowRepository, accountId, role, includeFallback),
+    } : {}),
     async getSetting(key: string): Promise<string | null> {
       const own = await repository.getAccountSetting(accountId, key);
       if (own !== null && own !== "") {
@@ -1316,6 +1322,7 @@ export function buildAccountContextResolver(
       preferredLanguage,
       qualityPreference,
       selectionPreference: globalSelectionPreference,
+      titleResearch,
     } = await getAgentModel(scoped);
     const target = resolveRunTarget?.(accountId, connectedStorageId);
     const titleNote = await readTitleIntentNoteForRun(accountId, target);
@@ -1330,9 +1337,6 @@ export function buildAccountContextResolver(
     const [subtitleConfig, tmdbAccesses] = await Promise.all([getAccountSubtitleConfig(scoped), getTmdbAccesses(scoped)]);
     const { assrtToken } = subtitleConfig;
     const metadataProvider = createTmdbMetadataProvider(tmdbAccesses);
-    // Web reference (alternate titles, fan-season ↔ episode mapping) follows THIS
-    // account's LLM endpoint — DeepSeek's search when that is what they configured.
-    const titleResearch = await resolveTitleResearchOptions(scoped);
     // Per-account: undefined unless THIS account set a key, enabled the prefilter
     // and the save-time probe passed. Undefined → the orchestrator keeps the bare
     // provider, so an unconfigured account costs exactly zero Jev calls.
@@ -1863,21 +1867,10 @@ export async function getQualityPreference(
   return value === "high" || value === "medium" ? value : undefined;
 }
 
-// AI 模型 (LLM) 三件套 — OpenAI-compatible. Stored in the user's OWN app_settings
-// (self-host, BYO-key: the operator never sees these). DB overrides .env.
-export const LLM_BASE_URL_SETTING_KEY = "llm_base_url";
-export const LLM_API_KEY_SETTING_KEY = "llm_api_key";
-export const LLM_MODEL_ID_SETTING_KEY = "llm_model_id";
-// Older restore flows changed the URL without changing the key. Require proof that
-// the actual credential was saved for Kilo, not just that the current URL is Kilo.
-export const LLM_KILO_KEY_BINDING_SETTING_KEY = "llm_kilo_key_binding";
-
-export function kiloKeyBinding(apiKey: string): string {
-  return createHash("sha256").update(sanitizeLlmApiKey(apiKey)).digest("hex");
-}
+export { LLM_BASE_URL_SETTING_KEY, LLM_API_KEY_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY, LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding };
 
 /** Probe and save accept a fresh key or reuse a credential already paired with
- * the same origin. Keyless mode takes precedence over both, including drafts. */
+ * the exact same endpoint. Keyless mode takes precedence over both, including drafts. */
 export function resolveLlmRequestApiKey(input: {
   baseURL: string;
   apiKey?: string;
@@ -1888,12 +1881,12 @@ export function resolveLlmRequestApiKey(input: {
 }): string {
   if (input.clearApiKey || input.keylessKilo || !input.baseURL) return "";
   return sanitizeLlmApiKey(input.apiKey ?? "") ||
-    (sameLlmOrigin(input.baseURL, input.savedBaseURL) ? sanitizeLlmApiKey(input.savedApiKey ?? "") : "");
+    (sameLlmEndpoint(input.baseURL, input.savedBaseURL) ? sanitizeLlmApiKey(input.savedApiKey ?? "") : "");
 }
 
 export async function resolveLlmProbeApiKey(
   repository: ScopedSettingsReader,
-  resolved: { baseURL?: string; apiKey?: string },
+  resolved: { baseURL?: string; apiKey?: string; protocol?: "anthropic" | "openai-compatible" },
   baseURL: string,
   draft: { baseURL?: string; apiKey?: string; clearApiKey?: boolean; keylessKilo?: boolean },
 ): Promise<string> {
@@ -1906,7 +1899,8 @@ export async function resolveLlmProbeApiKey(
   let saved = resolved;
   if (draft.baseURL?.trim()) {
     const ownBaseURL = (await repository.getOwnSetting?.(LLM_BASE_URL_SETTING_KEY))?.trim();
-    if (!sameLlmOrigin(baseURL, ownBaseURL)) return "";
+    if (!sameLlmEndpoint(baseURL, ownBaseURL)) return "";
+    if (resolved.protocol && resolved.protocol !== protocolFor(baseURL)) return "";
     const db = await getLlmConfig(repository);
     saved = {
       ...(db.baseURL ? { baseURL: db.baseURL } : {}),
@@ -1929,6 +1923,12 @@ export async function resolveLlmProbeApiKey(
 export async function getLlmConfig(
   repository: ScopedSettingsReader,
 ): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
+  const route = await repository.getModelRoute?.("default", false);
+  if (route) return { baseURL: route.baseURL, apiKey: route.apiKey, modelId: route.modelId };
+  return readLegacyLlmConfig(repository);
+}
+
+async function readLegacyLlmConfig(repository: ScopedSettingsReader) {
   const readFrom = async (
     fn: (key: string) => Promise<string | null>,
     key: string,
@@ -1978,7 +1978,9 @@ export async function getLlmConfig(
 export async function getAgentModelForSearch(
   repository: ScopedSettingsReader,
 ): Promise<LanguageModel | null> {
-  const resolved = await resolveAgentModelConfig(repository);
+  // Never resolve a standby fallback for typed search: a paid primary hitting
+  // 429 must not burn the shared Kilo free pool.
+  const resolved = await resolveAgentModelConfig(repository, "acquire", process.env, false);
   // "free-preset" = the account configured nothing of its own. The shipped free
   // pool is a shared, rate-limited courtesy for acquisitions; a typed
   // description must not spend it (and after the「换回免费模型」button the
@@ -2009,7 +2011,10 @@ export async function getAgentModelForSearch(
 export async function resolveTitleResearchOptions(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<{ web: { llmBaseURL?: string; llmApiKey?: string } }> {
-  const resolved = await resolveAgentModelConfig(repository);
+  return titleResearchOptions(await resolveAgentModelConfig(repository, "acquire", process.env, false));
+}
+
+function titleResearchOptions(resolved: ResolvedAgentModel) {
   return {
     web: {
       ...(resolved.baseURL === undefined ? {} : { llmBaseURL: resolved.baseURL }),
@@ -4851,17 +4856,22 @@ async function getWorkerStorageParents(
  *  用它判定免费档（"free-preset"）与「来自环境变量」的呈现，不用再跑一次 predicate。 */
 export async function resolveAgentModelConfig(
   repository: ScopedSettingsReader,
+  roleOrEnv: ModelRole | NodeJS.ProcessEnv = "default",
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ apiKey?: string; baseURL?: string; modelId?: string; source: "db" | "env" | "free-preset" | "synced";
-  ssrfPolicy?: { requireHttps: true; blockPrivateAndLoopback: true } }> {
+  includeFallback = true,
+): Promise<Readonly<ResolvedAgentModel>> {
+  const role = typeof roleOrEnv === "string" ? roleOrEnv : "default";
+  if (typeof roleOrEnv !== "string") env = roleOrEnv;
   const cinema = await repository.getCinemaModel?.();
   const shared = cinema?.shared;
   const inherited = shared?.mode === "synced_primary" ? {
     baseURL: shared.baseUrl, modelId: shared.model, ...(shared.apiKey ? { apiKey: shared.apiKey } : {}),
-    source: "synced" as const, ssrfPolicy: { requireHttps: true, blockPrivateAndLoopback: true } as const,
+    source: "synced" as const, ssrfPolicy: Object.freeze({ requireHttps: true, blockPrivateAndLoopback: true }),
   } : null;
-  if (cinema && !cinema.host) return inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" };
-  const llm = await getLlmConfig(repository);
+  if (cinema && !cinema.host) return Object.freeze(inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" as const });
+  const route = await repository.getModelRoute?.(role, includeFallback);
+  if (route) return route;
+  const llm = await readLegacyLlmConfig(repository);
   // env 内部的 modern→legacy 兜底 blank-aware（Copilot r2 B）：出厂 .env.example
   // 带三个空串 AGENT_MODEL_* 键，与有值的 XIAOMI_MIMO_* 并存时空串不能遮蔽
   // legacy 值 —— 否则下面的免费预设回落会把用户的 legacy 服务静默换成 Kilo。
@@ -4879,13 +4889,13 @@ export async function resolveAgentModelConfig(
 
   // Ownership-tier isolation: an account-owned `llm_base_url` NEVER borrows the operator's
   // env key (`AGENT_MODEL_API_KEY` / `XIAOMI_MIMO_API_KEY`); even a global/unscoped DB
-  // `llm_base_url` only borrows env key when sharing the exact same origin as `envBaseURL`.
+  // `llm_base_url` only borrows an env key at the same normalized service path as `envBaseURL`.
   const ownBaseURL = repository.getOwnSetting
     ? (await repository.getOwnSetting(LLM_BASE_URL_SETTING_KEY))?.trim() || undefined
     : undefined;
   const canBorrowEnvKey =
     !ownBaseURL &&
-    (!llm.baseURL || Boolean(envBaseURL && sameLlmOrigin(llm.baseURL, envBaseURL)));
+    (!llm.baseURL || Boolean(envBaseURL && sameLlmEndpoint(llm.baseURL, envBaseURL)));
 
   const baseURL = llm.baseURL ?? envBaseURL;
   const rawModelId = llm.modelId ?? envModelId;
@@ -4899,16 +4909,19 @@ export async function resolveAgentModelConfig(
   // 出厂回落：只看 baseURL 与 modelId（都比 env 层的「三键全空」宽一档，理由见上）。
   if (isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
     // 不带 apiKey：FREE_LLM_PRESET 本就只有 baseURL/modelId，残留 key 就地丢弃（②）。
-    return inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" };
+    return Object.freeze(inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" as const });
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  return {
+  const shareWithMobile = source === "db" && llm.baseURL !== undefined &&
+    (llm.apiKey !== undefined || apiKey === undefined);
+  return Object.freeze({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
-  };
+    ...(source === "db" ? { shareWithMobile } : {}),
+  });
 }
 
 /** Acquire-time LLM pre-check (issue #52)，随出厂免费预设收窄：对**生效配置**
@@ -4934,12 +4947,13 @@ export async function acquireLlmPreflightError(
   if (env.MEDIA_TRACK_AGENT_ADAPTER !== "vercel-ai") {
     return null;
   }
-  const resolved = await resolveAgentModelConfig(settings, env);
+  const resolved = await resolveAgentModelConfig(settings, "acquire", env, false);
   return llmConfigError(resolved);
 }
 
 async function getAgentModel(repository: ScopedSettingsReader): Promise<{
   model: ReturnType<typeof createAgentModelFromEnv>;
+  titleResearch: ReturnType<typeof titleResearchOptions>;
   /** The config that built `model` (baseURL/modelId only — NEVER the apiKey: the
    *  worker only needs it to run isFreeLlmPreset for the free-tier failure copy).
    *  The stub (fake adapter) path carries the resolved values all the same. */
@@ -4964,8 +4978,8 @@ async function getAgentModel(repository: ScopedSettingsReader): Promise<{
   // Resolve the live model config the SAME way the test action does (shared
   // resolver) — DB-first, then .env, then the shipped free preset
   // (baseURL+modelId 双空回落，key 不参与判定).
-  const resolved = await resolveAgentModelConfig(repository, env);
-  const { apiKey, baseURL, modelId } = resolved;
+  const resolved = await resolveAgentModelConfig(repository, "acquire", env);
+  const { baseURL, modelId } = resolved;
   // Fail-fast pre-check (issue #49): on the live (vercel-ai) path, if baseURL or
   // modelId is missing the run would die on its first model call. With the free
   // preset fallback this only trips on HALF-configured setups (e.g. a baseURL
@@ -4981,30 +4995,17 @@ async function getAgentModel(repository: ScopedSettingsReader): Promise<{
     }
   }
   const isOwner = resolved.source !== "synced";
-  // Cache per resolved config + SSRF privilege signature (so a Settings edit takes effect
-  // without a restart AND owner vs non-owner policies never cross-contaminate).
-  const signature = `${adapter}|${isOwner ? "owner" : "member"}|${baseURL ?? ""}|${modelId ?? ""}|${apiKey ?? ""}`;
-  let model = agentModelCache.get(signature);
-  if (!model) {
-    model =
-      adapter === "vercel-ai"
-        ? createAgentModel({
-            ...resolved,
-            ssrfPolicy: {
-              blockPrivateAndLoopback: !isOwner,
-              requireHttps: !isOwner,
-            },
-          })
-        : createStubAcquisitionModel();
-    agentModelCache.set(signature, model);
-  }
+  // A task's first output and fallback budget cannot be cached across runs.
+  const model = adapter === "vercel-ai" ? createAgentModel({
+    ...resolved, ssrfPolicy: { blockPrivateAndLoopback: !isOwner, requireHttps: !isOwner },
+  }) : createStubAcquisitionModel();
   // Deliberately WITHOUT apiKey (see return type): the worker's llmConfig is a
   // display/copy hint (isFreeLlmPreset), not a credential carrier.
   const llmConfig = {
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
   };
-  return { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference };
+  return { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference, titleResearch: titleResearchOptions(resolved) };
 }
 
 function fakeTransferOutcomes() {

@@ -1,75 +1,23 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
-  evaluateModelCapability,
+  evaluateModelCapability, isModelGateBlocked,
   fetchDistilledModelCatalog,
   probeModelToolCapability,
 } from "@media-track/workflow";
-import { FREE_LLM_PRESET, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
-import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
-import { isDemoMode } from "../../../../lib/demo-mode";
-import {
-  getLlmPinnedFetchForTests,
-  resolveAndValidateLlmEndpoint,
-} from "../../../../lib/llm-endpoint-guard";
+import { normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
+import { getLlmPinnedFetchForTests } from "../../../../lib/llm-endpoint-guard";
 import { getKeylessKiloModelError } from "../../../../lib/llm-providers";
-import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
-import {
-  getAccountScopedSettings,
-  getCurrentAccountId,
-  getWorkflowRepository,
-  resolveAgentModelConfig,
-  resolveLlmProbeApiKey,
-} from "../../../../lib/workflow-runtime";
+import { withModelKey } from "../../../../lib/llm-vault";
+import { issueProbeProof } from "../../../../lib/llm-model-center";
+import { llmRequestError, prepareLlmRequest } from "../../../../lib/llm-request";
 
 export async function POST(request: NextRequest) {
   await connection();
-  if (!isSameOriginMutation(request)) {
-    return NextResponse.json({ error: "跨站请求已被拦截" }, { status: 403 });
-  }
-  const contentType = request.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
-    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
-  }
-  if (isDemoMode()) {
-    return NextResponse.json({ error: "演示站只读" }, { status: 403 });
-  }
-  const accountId = await getCurrentAccountId();
-  if (!accountId || accountId === "acct_unauthenticated") {
-    return NextResponse.json({ error: "请先登录" }, { status: 401 });
-  }
-  if (!await canManageCinema(accountId, getWorkflowRepository())) return NextResponse.json({ error: CINEMA_MANAGED_MESSAGE }, { status: 403 });
-
-  const body = (await request.json().catch(() => ({}))) as {
-    baseURL?: string;
-    modelId?: string;
-    apiKey?: string;
-    clearApiKey?: boolean;
-    keylessKilo?: boolean;
-  };
-
-  const settings = getAccountScopedSettings(accountId);
-  const resolved = await resolveAgentModelConfig(settings);
-  const keylessKilo = body.keylessKilo === true;
-  const draftBaseURL = body.baseURL?.trim();
-  const rawBaseURL = keylessKilo ? FREE_LLM_PRESET.baseURL : (draftBaseURL ?? resolved.baseURL);
-  const isDraft = keylessKilo || draftBaseURL !== undefined || body.modelId !== undefined;
-  const requestedModelId = isDraft ? body.modelId?.trim() : resolved.modelId;
-
-  if (!rawBaseURL || !requestedModelId) {
-    return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
-  }
-
-  const isOwner = true;
-  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
-    blockPrivateAndLoopback: !isOwner,
-    requireHttps: !isOwner,
-  });
-  if (!urlCheck.ok) {
-    return NextResponse.json({ error: urlCheck.error }, { status: 400 });
-  }
-
-  const modelId = normalizeKiloModelId(urlCheck.url, requestedModelId);
-  const apiKey = await resolveLlmProbeApiKey(settings, resolved, urlCheck.url, { ...body, keylessKilo });
+  const prepared = await prepareLlmRequest(request);
+  if (prepared instanceof Response) return prepared;
+  const { checked: urlCheck, apiKey, protocol, isDraft } = prepared;
+  if (!prepared.modelId) return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
+  const modelId = normalizeKiloModelId(urlCheck.url, prepared.modelId);
   const kiloError = getKeylessKiloModelError(urlCheck.url, modelId, apiKey);
   if (kiloError && isDraft) {
     return NextResponse.json({ error: kiloError }, { status: 400 });
@@ -77,18 +25,34 @@ export async function POST(request: NextRequest) {
 
   const catalog = await fetchDistilledModelCatalog();
   const verdict = evaluateModelCapability({ baseURL: urlCheck.url, modelId, catalog });
+  if (prepared.evidence) {
+    if (isModelGateBlocked(verdict)) return NextResponse.json({ error: verdict.summary, verdict }, { status: 400 });
+    // Do not spend quota if the receipt cannot be protected on this host.
+    try { await withModelKey(prepared.repo, prepared.accountId, true, () => undefined); }
+    catch (error) { return llmRequestError(error); }
+  }
   const testFetch = getLlmPinnedFetchForTests();
   const probe = await probeModelToolCapability({
     baseURL: urlCheck.url,
     modelId,
-    apiKey,
+    apiKey, protocol,
     pinnedAddress: urlCheck.pinned,
     ...(testFetch ? { fetchImpl: testFetch } : {}),
     timeoutMs: 30_000,
   });
 
-  return NextResponse.json({
-    verdict,
-    probe,
-  });
+  let proof: string | undefined;
+  if (prepared.evidence) {
+    const { draft, resolved } = prepared.evidence;
+    const meta = "model" in verdict ? verdict.model : undefined;
+    try {
+      proof = await issueProbeProof(prepared.repo, prepared.accountId, draft, resolved, modelId, {
+        ok: probe.ok, at: Date.now(), latencyMs: probe.latencyMs,
+        ...(probe.reason ? { error: probe.reason } : {}),
+        ...(meta?.context ? { context: meta.context } : {}),
+        ...(meta?.vision !== undefined ? { vision: meta.vision } : {}),
+      });
+    } catch (error) { return llmRequestError(error); }
+  }
+  return NextResponse.json({ verdict, probe, ...(proof ? { proof } : {}) }, { headers: { "Cache-Control": "no-store" } });
 }

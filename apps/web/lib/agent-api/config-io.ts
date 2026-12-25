@@ -13,9 +13,6 @@ import {
   getPreferredLanguage,
   getDailySweepTimes,
   getProwlarrConfig,
-  LLM_BASE_URL_SETTING_KEY,
-  LLM_API_KEY_SETTING_KEY,
-  LLM_MODEL_ID_SETTING_KEY,
   QUALITY_PREFERENCE_SETTING_KEY,
   SELECTION_PREFERENCE_SETTING_KEY,
   PREFERRED_LANGUAGE_SETTING_KEY,
@@ -25,6 +22,10 @@ import {
   TMDB_API_KEY_SETTING_KEY,
 } from "../workflow-runtime";
 
+import { writeLlmConfig, type LegacyLlmWrite } from "../llm-legacy";
+import { modelCenterView, readModelCenter, updateModelCenter } from "../llm-model-center";
+import type { ModelCenterChange, ModelCenterView } from "../llm-providers";
+import { ModelCenterError, conflict, hasModelKeyStore } from "../llm-vault";
 import { listConnectorsForUi, type StoredConnectorItem } from "../connector-registry";
 import { canManageCinema, getCinemaAccess, CINEMA_MANAGED_MESSAGE } from "../sync/access";
 
@@ -36,6 +37,7 @@ type PushChannelKey = (typeof PUSH_CHANNEL_KEYS)[number];
 
 export interface AgentConfigView {
   llm: { baseURL: string | null; modelId: string | null; apiKey: string | null };
+  modelCenter?: ModelCenterView;
   qualityPreference: string | undefined;
   selectionPreference: string | undefined;
   preferredLanguage: string | undefined;
@@ -89,7 +91,10 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     }
   }
 
+  const center = !followsHost && await canManageCinema(accountId, repository)
+    ? modelCenterView((await readModelCenter(repository, accountId, hasModelKeyStore())).state) : undefined;
   return {
+    ...(center ? { modelCenter: center } : {}),
     llm: {
       baseURL: llm.baseURL ?? null,
       modelId: llm.modelId ?? null,
@@ -114,7 +119,8 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
 }
 
 export interface AgentConfigWriteInput {
-  llm?: { baseURL?: string; modelId?: string; apiKey?: string };
+  llm?: LegacyLlmWrite;
+  modelCenter?: ModelCenterChange;
   qualityPreference?: string;
   selectionPreference?: string;
   preferredLanguage?: string;
@@ -126,7 +132,7 @@ export interface AgentConfigWriteInput {
 
 export type AgentConfigWriteResult =
   | { ok: true; updated: string[] }
-  | { ok: false; field: string; message: string; status?: 403 };
+  | { ok: false; field: string; message: string; status?: 403 | 409 };
 
 const QUALITY_VALUES = ["high", "medium"];
 
@@ -162,7 +168,7 @@ export async function writeAgentConfig(
     ),
   ];
   for (const [value, field] of secretFields) {
-    if (value !== undefined && isMaskedPlaceholder(value)) {
+    if (value !== undefined && (typeof value !== "string" || isMaskedPlaceholder(value))) {
       return {
         ok: false,
         field,
@@ -189,18 +195,15 @@ export async function writeAgentConfig(
     nextSweepTimes = [time, ...otherTimes].sort();
   }
 
-  if (input.qualityPreference !== undefined) {
-    if (!QUALITY_VALUES.includes(input.qualityPreference)) {
-      return {
-        ok: false,
-        field: "qualityPreference",
-        message: `无效画质偏好，可选：${QUALITY_VALUES.join(" / ")}`,
-      };
-    }
-    await setAccount(QUALITY_PREFERENCE_SETTING_KEY, input.qualityPreference);
-    updated.push("qualityPreference");
+  if (input.qualityPreference !== undefined && !QUALITY_VALUES.includes(input.qualityPreference)) {
+    return {
+      ok: false,
+      field: "qualityPreference",
+      message: `无效画质偏好，可选：${QUALITY_VALUES.join(" / ")}`,
+    };
   }
 
+  let normalizedSelectionPreference: string | undefined;
   if (input.selectionPreference !== undefined) {
     const normalized = normalizeSelectionPreference(input.selectionPreference);
     if (normalized.length > SELECTION_PREFERENCE_MAX_LENGTH) {
@@ -210,7 +213,34 @@ export async function writeAgentConfig(
         message: `选源要求最多 ${SELECTION_PREFERENCE_MAX_LENGTH} 字`,
       };
     }
-    await setAccount(SELECTION_PREFERENCE_SETTING_KEY, normalized);
+    normalizedSelectionPreference = normalized;
+  }
+
+  if (input.llm !== undefined || input.modelCenter !== undefined) {
+    if (input.llm !== undefined && input.modelCenter !== undefined) {
+      return { ok: false, field: "llm", message: "请一次只提交一种模型配置。" };
+    }
+    try {
+      if (input.modelCenter !== undefined) {
+        await updateModelCenter(repository, accountId, input.modelCenter);
+        updated.push("modelCenter");
+      } else if (input.llm !== undefined) {
+        const result = await writeLlmConfig(repository, accountId, input.llm, "agent");
+        updated.push(...result.updated);
+      }
+    } catch (error) {
+      if (!(error instanceof ModelCenterError)) throw error;
+      return { ok: false, field: error.field, message: error.message, ...(error.message === conflict ? { status: 409 as const } : {}) };
+    }
+  }
+
+  if (input.qualityPreference !== undefined) {
+    await setAccount(QUALITY_PREFERENCE_SETTING_KEY, input.qualityPreference);
+    updated.push("qualityPreference");
+  }
+
+  if (normalizedSelectionPreference !== undefined) {
+    await setAccount(SELECTION_PREFERENCE_SETTING_KEY, normalizedSelectionPreference);
     updated.push("selectionPreference");
   }
 
@@ -222,141 +252,6 @@ export async function writeAgentConfig(
   if (nextSweepTimes) {
     await repository.setSetting(DAILY_SWEEP_TIMES_SETTING_KEY, JSON.stringify(nextSweepTimes));
     updated.push("dailySweepTime");
-  }
-
-  if (input.llm) {
-    const {
-      BUILTIN_FALLBACK_CATALOG,
-      FREE_LLM_PRESET,
-      evaluateModelCapability,
-      fetchDistilledModelCatalog,
-      isFreeLlmPreset,
-      isModelGateBlocked,
-      normalizeLlmBaseUrl,
-      sanitizeLlmApiKey,
-    } = await import("@media-track/workflow");
-    const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../llm-endpoint-guard");
-    const isOwner = true;
-
-    const [prevRawBaseUrl, prevRawModelId] = await Promise.all([
-      repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY),
-      repository.getAccountSetting(accountId, LLM_MODEL_ID_SETTING_KEY),
-    ]);
-    const previousBaseURL = normalizeLlmBaseUrl(prevRawBaseUrl ?? "");
-    const previousModelId = (prevRawModelId ?? "").trim();
-
-    let nextBaseURL: string | undefined;
-    if (input.llm.baseURL !== undefined) {
-      const normalized = normalizeLlmBaseUrl(input.llm.baseURL);
-      if (normalized) {
-        const checked = await resolveAndValidateLlmEndpoint(normalized, {
-          blockPrivateAndLoopback: !isOwner,
-          requireHttps: !isOwner,
-        });
-        if (!checked.ok && checked.reason !== "dns_failed") {
-          return { ok: false, field: "llm.baseURL", message: checked.error };
-        }
-        nextBaseURL = checked.ok ? checked.url : normalized;
-      } else {
-        nextBaseURL = "";
-      }
-    }
-
-    const nextModelId = input.llm.modelId !== undefined ? input.llm.modelId.trim() : undefined;
-    const effectiveBaseURL = nextBaseURL !== undefined ? nextBaseURL : previousBaseURL;
-    const effectiveModelId = nextModelId !== undefined ? nextModelId : previousModelId;
-
-    const shouldCheckModelGate = Boolean(
-      (nextModelId !== undefined && nextModelId) ||
-        (nextBaseURL !== undefined && nextBaseURL && effectiveModelId),
-    );
-    if (shouldCheckModelGate) {
-      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
-        () => BUILTIN_FALLBACK_CATALOG,
-      );
-      const verdict = evaluateModelCapability({
-        baseURL: effectiveBaseURL,
-        modelId: effectiveModelId,
-        catalog,
-      });
-      if (verdict.status !== "free_fallback" && isModelGateBlocked(verdict)) {
-        return {
-          ok: false,
-          field: "llm.modelId",
-          message: `该模型未通过能力门禁，无法保存：${verdict.summary}`,
-        };
-      }
-    }
-
-    const previousWasFreeOrigin = Boolean(
-      previousBaseURL && sameLlmOrigin(previousBaseURL, FREE_LLM_PRESET.baseURL),
-    );
-    const targetIsFreeOrigin = Boolean(
-      effectiveBaseURL && sameLlmOrigin(effectiveBaseURL, FREE_LLM_PRESET.baseURL),
-    );
-    const clearedBaseUrl = Boolean(nextBaseURL !== undefined && !nextBaseURL && previousBaseURL);
-    const originChanged = Boolean(
-      clearedBaseUrl ||
-        (nextBaseURL !== undefined &&
-          nextBaseURL &&
-          (!previousBaseURL ||
-            previousWasFreeOrigin ||
-            targetIsFreeOrigin ||
-            !sameLlmOrigin(nextBaseURL, previousBaseURL))) ||
-        (nextModelId !== undefined &&
-          previousWasFreeOrigin &&
-          !isFreeLlmPreset({ baseURL: effectiveBaseURL, modelId: effectiveModelId })),
-    );
-
-    const llmUpdates: Array<{ key: string; value: string; field: string }> = [];
-    if (nextBaseURL !== undefined) {
-      llmUpdates.push({ key: LLM_BASE_URL_SETTING_KEY, value: nextBaseURL, field: "llm.baseURL" });
-    }
-    if (nextModelId !== undefined) {
-      llmUpdates.push({ key: LLM_MODEL_ID_SETTING_KEY, value: nextModelId, field: "llm.modelId" });
-    }
-    if (input.llm.apiKey !== undefined) {
-      llmUpdates.push({
-        key: LLM_API_KEY_SETTING_KEY,
-        value: sanitizeLlmApiKey(input.llm.apiKey),
-        field: "llm.apiKey",
-      });
-    } else if (originChanged) {
-      // Switching to a DIFFERENT host/provider without supplying a new key MUST clear the old
-      // provider's saved API key atomically so it is NEVER leaked to the new endpoint origin!
-      llmUpdates.push({ key: LLM_API_KEY_SETTING_KEY, value: "", field: "llm.apiKey" });
-    }
-
-    if (llmUpdates.length > 0) {
-      if (repository.setAccountSettingsBatch) {
-        await repository.setAccountSettingsBatch(
-          accountId,
-          llmUpdates.map(({ key, value }) => ({ key, value })),
-        );
-      } else {
-        // Sequential fallback: clear any old API key BEFORE writing a new baseURL so a
-        // mid-write failure or concurrent read can NEVER pair a new endpoint origin with
-        // an old provider's key (even when writing a new non-empty apiKey).
-        const isApiKeyClear = (item: { key: string; value: string }) =>
-          item.key === LLM_API_KEY_SETTING_KEY && item.value === "";
-        const hasNewApiKey = llmUpdates.some(
-          (item) => item.key === LLM_API_KEY_SETTING_KEY && item.value !== "",
-        );
-        if (originChanged && hasNewApiKey) {
-          await setAccount(LLM_API_KEY_SETTING_KEY, "");
-        }
-        const sequentialOrder = [
-          ...llmUpdates.filter(isApiKeyClear),
-          ...llmUpdates.filter((item) => !isApiKeyClear(item)),
-        ];
-        for (const item of sequentialOrder) {
-          await setAccount(item.key, item.value);
-        }
-      }
-      for (const item of llmUpdates) {
-        updated.push(item.field);
-      }
-    }
   }
 
   if (input.prowlarr && (input.prowlarr.baseURL !== undefined || input.prowlarr.apiKey !== undefined)) {

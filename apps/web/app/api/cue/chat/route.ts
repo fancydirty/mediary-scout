@@ -940,7 +940,7 @@ export async function POST(request: NextRequest) {
   cancelBackgroundEditionForLiveTurn(accountId);
 
   const settings = getAccountScopedSettings(accountId);
-  const llmCfg = await resolveAgentModelConfig(settings);
+  const llmCfg = await resolveAgentModelConfig(settings, "cue");
   const cfgErr = llmConfigError(llmCfg);
 
   // Intercept "/" slash commands BEFORE `streamText` so slash commands NEVER leak to the LLM!
@@ -1011,14 +1011,14 @@ export async function POST(request: NextRequest) {
         forceCompact:
           parsedSlash.kind === "known" && parsedSlash.command === "compact"
             ? async () => {
-                const compactModel = cfgErr
+                const fastCfg = await resolveAgentModelConfig(settings, "fast");
+                const fastErr = llmConfigError(fastCfg);
+                const compactModel = fastErr
                   ? null
                   : createAgentModel({
-                      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-                      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-                      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+                      ...fastCfg,
                       providerName: "mediary-cue",
-                      ssrfPolicy: llmCfg.ssrfPolicy ?? {
+                      ssrfPolicy: fastCfg.ssrfPolicy ?? {
                         blockPrivateAndLoopback: false,
                         requireHttps: false,
                       },
@@ -1650,9 +1650,7 @@ export async function POST(request: NextRequest) {
     const isOwner = true;
 
     const model = createAgentModel({
-      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+      ...llmCfg,
       providerName: "mediary-cue",
       ssrfPolicy: llmCfg.ssrfPolicy ?? {
         blockPrivateAndLoopback: !isOwner,
@@ -1875,12 +1873,25 @@ export async function POST(request: NextRequest) {
               return;
             }
           }
-          void maybeCompactCueThread({
-            repo,
-            accountId,
-            model,
-            latestPromptTokens: observedInputTokens,
-          }).catch(() => undefined);
+          void (async () => {
+            const fastCfg = await resolveAgentModelConfig(settings, "fast");
+            const compactModel = llmConfigError(fastCfg)
+              ? model
+              : createAgentModel({
+                  ...fastCfg,
+                  providerName: "mediary-cue",
+                  ssrfPolicy: fastCfg.ssrfPolicy ?? {
+                    blockPrivateAndLoopback: !isOwner,
+                    requireHttps: !isOwner,
+                  },
+                });
+            await maybeCompactCueThread({
+              repo,
+              accountId,
+              model: compactModel,
+              latestPromptTokens: observedInputTokens,
+            });
+          })().catch(() => undefined);
         } finally {
           for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
         }

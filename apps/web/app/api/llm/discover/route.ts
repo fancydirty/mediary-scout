@@ -1,30 +1,21 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   fetchDistilledModelCatalogFull,
-  isAnthropicBaseUrl,
   lookupModelInCatalog,
   type ModelCatalogItem,
 } from "@media-track/workflow";
 import {
+  CLAUDE_CODE_WIRE_USER_AGENT,
+  CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
   isKiloFreeModelId,
   isKiloPresetGateway,
+  isKimiCodingBaseUrl,
   isLegacyKiloFreeModelId,
 } from "@media-track/workflow/model-gate-shared";
-import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
-import { isDemoMode } from "../../../../lib/demo-mode";
-import {
-  fetchPinnedLlmEndpoint,
-  resolveAndValidateLlmEndpoint,
-} from "../../../../lib/llm-endpoint-guard";
-import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
-import {
-  getAccountScopedSettings,
-  getCurrentAccountId,
-  getWorkflowRepository,
-  resolveAgentModelConfig,
-  resolveLlmProbeApiKey,
-} from "../../../../lib/workflow-runtime";
+import { containsApiKey } from "../../../../lib/llm-providers";
+import { fetchPinnedLlmEndpoint } from "../../../../lib/llm-endpoint-guard";
+import { prepareLlmRequest } from "../../../../lib/llm-request";
 
 export interface DiscoveredModelOption {
   id: string;
@@ -51,51 +42,24 @@ function isZeroPrice(price: unknown): boolean {
  */
 export async function POST(request: NextRequest) {
   await connection();
-  if (!isSameOriginMutation(request)) {
-    return NextResponse.json({ error: "跨站请求已被拦截" }, { status: 403 });
-  }
-  const contentType = request.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
-    return NextResponse.json({ error: "请求必须使用 JSON 格式" }, { status: 415 });
-  }
-  if (isDemoMode()) {
-    return NextResponse.json({ error: "演示站只读" }, { status: 403 });
-  }
-  const accountId = await getCurrentAccountId();
-  if (!accountId || accountId === "acct_unauthenticated") {
-    return NextResponse.json({ error: "请先登录" }, { status: 401 });
-  }
-  if (!await canManageCinema(accountId, getWorkflowRepository())) return NextResponse.json({ error: CINEMA_MANAGED_MESSAGE }, { status: 403 });
-
-  const body = (await request.json().catch(() => ({}))) as {
-    baseURL?: string;
-    apiKey?: string;
-    clearApiKey?: boolean;
-    keylessKilo?: boolean;
-  };
-
-  const settings = getAccountScopedSettings(accountId);
-  const resolved = await resolveAgentModelConfig(settings);
-  const keylessKilo = body.keylessKilo === true;
-  const rawBaseURL = keylessKilo ? FREE_LLM_PRESET.baseURL : body.baseURL?.trim() || resolved.baseURL || "";
-  const isOwner = true;
-  const urlCheck = await resolveAndValidateLlmEndpoint(rawBaseURL, {
-    blockPrivateAndLoopback: !isOwner,
-    requireHttps: !isOwner,
-  });
-  if (!urlCheck.ok) {
-    return NextResponse.json({ error: urlCheck.error }, { status: 400 });
-  }
-
-  const apiKey = await resolveLlmProbeApiKey(settings, resolved, urlCheck.url, { ...body, keylessKilo });
+  const prepared = await prepareLlmRequest(request);
+  if (prepared instanceof Response) return prepared;
+  const { checked: urlCheck, apiKey, keylessKilo, protocol } = prepared;
   const isKiloGateway = isKiloPresetGateway(urlCheck.url, { allowModelsPath: true });
   const kiloFreeOnly = isKiloGateway && !apiKey;
-  const isAnthropic = isAnthropicBaseUrl(urlCheck.url);
+  const isAnthropic = protocol === "anthropic";
   const modelsEndpoint = urlCheck.url.endsWith("/models") ? urlCheck.url : `${urlCheck.url}/models`;
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": CLAUDE_CODE_WIRE_USER_AGENT,
+  };
   if (isAnthropic) {
     headers["anthropic-version"] = "2023-06-01";
-    if (apiKey) headers["x-api-key"] = apiKey;
+    headers["x-app"] = CLAUDE_CODE_WIRE_X_APP;
+    if (apiKey) {
+      headers["x-api-key"] = apiKey;
+      if (isKimiCodingBaseUrl(urlCheck.url)) headers.Authorization = `Bearer ${apiKey}`;
+    }
   } else if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
     headers["api-key"] = apiKey;
@@ -133,7 +97,10 @@ export async function POST(request: NextRequest) {
     const seen = new Set<string>();
     const discovered: DiscoveredModelOption[] = [];
     for (const item of rawItems) {
-      const id = (item.id ?? item.name ?? "").trim();
+      const rawId = item?.id ?? item?.name;
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (id.length > 256 || /[\x00-\x1f\x7f]/.test(id) || containsApiKey(id, apiKey)) continue;
       if (!id || seen.has(id) || (isKiloGateway && isLegacyKiloFreeModelId(id))) continue;
       if (kiloFreeOnly && !isKiloFreeModelId(id)) {
         // Zero prices alone do not make an ID eligible on the keyless tab.
@@ -141,9 +108,10 @@ export async function POST(request: NextRequest) {
       }
       seen.add(id);
       const catalogMeta = lookupModelInCatalog(id, fullCatalog.models);
+      const name = catalogMeta?.name || item.display_name || item.name || id;
       discovered.push({
         id,
-        name: catalogMeta?.name || item.display_name || item.name || id,
+        name: typeof name === "string" && !containsApiKey(name, apiKey) ? name.slice(0, 256) : id,
         catalogMeta,
       });
       if (!kiloFreeOnly && discovered.length >= 200) break;
@@ -174,7 +142,7 @@ export async function POST(request: NextRequest) {
       {
         error: isTimeout
           ? "拉取模型列表超时（>6 秒），请检查网络或代理"
-          : `无法连接 ${modelsEndpoint}：${err instanceof Error ? err.message : String(err)}`,
+          : "无法拉取模型列表，请检查接口地址和网络。",
       },
       { status: 502 },
     );

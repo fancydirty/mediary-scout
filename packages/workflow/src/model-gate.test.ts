@@ -575,7 +575,7 @@ describe("probeModelToolCapability", () => {
     expect(capturedUrl).toBe("https://api.deepseek.com/v1/chat/completions");
     expect(capturedHeaders.Authorization).toBe("Bearer sk-test-12345678");
     expect(capturedHeaders["api-key"]).toBe("sk-test-12345678");
-    expect(capturedHeaders["User-Agent"]).toBe("Mediary/2.0 ai-sdk/provider-utils");
+    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
     expect(capturedBody.tool_choice).toBe("auto");
     expect(capturedBody.max_tokens).toBe(8192);
   });
@@ -774,9 +774,49 @@ describe("probeModelToolCapability", () => {
     expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
     expect(capturedHeaders["x-api-key"]).toBe("sk-ant-test-9999");
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
-    expect(capturedHeaders["User-Agent"]).toBe("Mediary/2.0 ai-sdk/provider-utils");
+    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
+    expect(capturedHeaders["x-app"]).toBe("cli");
     expect(capturedHeaders.Authorization).toBeUndefined();
     expect(capturedBody.tool_choice).toEqual({ type: "auto" });
+  });
+
+  it("normalizes bare https://api.kimi.com/coding to /coding/v1 and routes through native Anthropic Messages with Claude Code wire headers", async () => {
+    const { isAnthropicBaseUrl, isKimiCodingBaseUrl, normalizeLlmBaseUrl } = await import("./model-gate-shared.js");
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding")).toBe("https://api.kimi.com/coding/v1");
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/")).toBe("https://api.kimi.com/coding/v1");
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/v1/messages")).toBe("https://api.kimi.com/coding/v1");
+    expect(isKimiCodingBaseUrl("https://api.kimi.com/coding")).toBe(true);
+    expect(isAnthropicBaseUrl("https://api.kimi.com/coding")).toBe(true);
+    expect(isKimiCodingBaseUrl("https://api.moonshot.cn/v1")).toBe(false);
+
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    const mockFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: unknown }> };
+      if (parsed.messages.length === 3) {
+        return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "Probe succeeded." }] });
+      }
+      const prompt = String(parsed.messages[0]?.content ?? "");
+      const nonce = /nonce="([^"]+)"/.exec(prompt)?.[1];
+      return Response.json({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "toolu_kimi", name: "ping_mediary_probe", input: { nonce, ok: true } }],
+      });
+    };
+
+    const res = await probeModelToolCapability({
+      baseURL: "https://api.kimi.com/coding",
+      modelId: "k3.2-flash",
+      apiKey: "sk-kimi-test-1234",
+      fetchImpl: mockFetch,
+    });
+    expect(res.ok).toBe(true);
+    expect(capturedUrl).toBe("https://api.kimi.com/coding/v1/messages");
+    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
+    expect(capturedHeaders["x-app"]).toBe("cli");
+    expect(capturedHeaders["x-api-key"]).toBe("sk-kimi-test-1234");
   });
 
   describe.each(["openai-compatible", "anthropic"] as const)("%s follow-up", (protocol) => {

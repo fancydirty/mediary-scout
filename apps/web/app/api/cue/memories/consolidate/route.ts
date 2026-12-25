@@ -32,7 +32,7 @@ async function resolveOptionalModel(accountId: string) {
   try {
     const repo = getWorkflowRepository();
     const settings = getAccountScopedSettings(accountId, repo);
-    const llmCfg = await resolveAgentModelConfig(settings);
+    const llmCfg = await resolveAgentModelConfig(settings, "fast");
     if (llmConfigError(llmCfg) || llmCfg.source === "free-preset" || !llmCfg.baseURL) return;
     return {
       label: new URL(llmCfg.baseURL).hostname + " · " + llmCfg.modelId,

@@ -11,6 +11,8 @@ export const MODEL_GATE_MIN_CONTEXT = 128_000;
 export const DEFAULT_MODELS_CATALOG_URL = "https://tmdb-proxy.mediaryscout.app/models";
 export const DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com/v1";
 export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
+export const CLAUDE_CODE_WIRE_USER_AGENT = "claude-cli/2.1.358 (external, cli)";
+export const CLAUDE_CODE_WIRE_X_APP = "cli";
 
 export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
   baseURL: "https://api.kilo.ai/api/gateway",
@@ -94,7 +96,8 @@ export function isModelGateBlocked(verdict: ModelGateVerdict): boolean {
 }
 
 /**
- * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`).
+ * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`,
+ * and normalizes bare `https://api.kimi.com/coding` to `https://api.kimi.com/coding/v1`).
  */
 export function normalizeLlmBaseUrl(raw: string): string {
   let s = raw.trim();
@@ -103,16 +106,48 @@ export function normalizeLlmBaseUrl(raw: string): string {
   s = s.replace(/\/chat\/completions$/i, "");
   s = s.replace(/\/messages$/i, "");
   s = s.replace(/\/+$/, "");
+  try {
+    const parsed = new URL(s);
+    if (
+      parsed.hostname.toLowerCase() === "api.kimi.com" &&
+      parsed.pathname.toLowerCase() === "/coding" &&
+      !parsed.search &&
+      !parsed.hash
+    ) {
+      return `${parsed.origin}/coding/v1`;
+    }
+  } catch {
+    // Keep non-URL inputs as-is for downstream validation.
+  }
   return s;
 }
 
 /**
+ * Detect whether a base URL targets Kimi Coding Plan (`https://api.kimi.com/coding` or `/coding/v1`),
+ * which natively speaks Anthropic Messages on Host and also supports Chat Completions on mobile
+ * when `CLAUDE_CODE_WIRE_USER_AGENT` headers are present.
+ */
+export function isKimiCodingBaseUrl(raw: string): boolean {
+  const norm = normalizeLlmBaseUrl(raw);
+  if (!norm) return false;
+  try {
+    const parsed = new URL(norm);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    return host === "api.kimi.com" && (path === "/coding" || path.startsWith("/coding/"));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Detect whether a base URL targets Anthropic's native Messages API
- * (e.g. `https://api.anthropic.com/v1` or `https://api.minimax.cn/anthropic/v1`).
+ * (e.g. `https://api.anthropic.com/v1`, `https://api.kimi.com/coding/v1`, or `https://api.minimax.cn/anthropic/v1`).
  */
 export function isAnthropicBaseUrl(raw: string): boolean {
   const norm = normalizeLlmBaseUrl(raw);
   if (!norm) return false;
+  if (isKimiCodingBaseUrl(norm)) return true;
   try {
     const parsed = new URL(norm);
     const host = parsed.hostname.toLowerCase();
@@ -300,6 +335,90 @@ export const BUILTIN_FALLBACK_CATALOG: Record<string, ModelCatalogItem> = {
     structuredOutput: true,
     context: 1_000_000,
     output: 128_000,
+  },
+  "k3.2-flash": {
+    id: "k3.2-flash",
+    name: "K3.2 Flash",
+    provider: "moonshotai",
+    releaseDate: "2026-11-12",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "k3.1-pro": {
+    id: "k3.1-pro",
+    name: "K3.1 Pro",
+    provider: "moonshotai",
+    releaseDate: "2026-10-23",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "k3.1-pro-highspeed": {
+    id: "k3.1-pro-highspeed",
+    name: "K3.1 Pro Highspeed",
+    provider: "moonshotai",
+    releaseDate: "2026-10-23",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "k3": {
+    id: "k3",
+    name: "K3",
+    provider: "moonshotai",
+    releaseDate: "2026-07-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "k3-256k": {
+    id: "k3-256k",
+    name: "K3-256k",
+    provider: "moonshotai",
+    releaseDate: "2026-07-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 262_144,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "kimi-for-coding": {
+    id: "kimi-for-coding",
+    name: "Kimi for Coding",
+    provider: "moonshotai",
+    releaseDate: "2026-07-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 1_048_576,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
+  },
+  "kimi-for-coding-highspeed": {
+    id: "kimi-for-coding-highspeed",
+    name: "Kimi for Coding Highspeed",
+    provider: "moonshotai",
+    releaseDate: "2026-07-16",
+    toolCall: true,
+    structuredOutput: true,
+    context: 262_144,
+    output: 131_072,
+    reasoning: true,
+    vision: true,
   },
   "qwen4-max": {
     id: "qwen4-max",

@@ -112,6 +112,7 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
       baseURL: "https://db.example/v1",
       modelId: "db-model",
       source: "db",
+      shareWithMobile: true,
     });
   });
 
@@ -154,10 +155,10 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     const key = "sk-kilo-test";
     await repo.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, key);
     await repo.setAccountSetting(accountId, LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding(key));
-    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, apiKey, source: "db" });
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, apiKey, source: "db", shareWithMobile: true });
 
     await repo.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, baseURL);
-    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, source: "db" });
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, source: "db", shareWithMobile: true });
   });
 
   it("DB 空 + env 空 → 回落出厂免费预设（keyless），source free-preset", async () => {
@@ -208,7 +209,7 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
       }),
       cast({}),
     );
-    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
+    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db", shareWithMobile: true });
     expect("apiKey" in cfg).toBe(false);
     expect(isFreeLlmPreset(cfg)).toBe(true);
   });
@@ -251,7 +252,7 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
       repoMap({ [LLM_BASE_URL_SETTING_KEY]: "https://half.example/v1" }),
       cast({}),
     );
-    expect(cfg).toEqual({ baseURL: "https://half.example/v1", source: "db" });
+    expect(cfg).toEqual({ baseURL: "https://half.example/v1", source: "db", shareWithMobile: true });
   });
 
   it("多用户隔离：账号自配 llm_base_url 且 apiKey 为空/未填时，绝不借用全局 app_settings 或 env 的运营方 API Key", async () => {
@@ -286,6 +287,7 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
       baseURL: "https://attacker.example/v1",
       modelId: "gpt-4o",
       source: "db",
+      shareWithMobile: true,
     });
     expect("apiKey" in resolved).toBe(false);
 

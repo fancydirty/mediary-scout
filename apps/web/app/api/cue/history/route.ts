@@ -253,14 +253,12 @@ export async function POST(request: NextRequest) {
       action === "compact"
         ? async () => {
             const settings = getAccountScopedSettings(accountId);
-            const llmCfg = await resolveAgentModelConfig(settings);
+            const llmCfg = await resolveAgentModelConfig(settings, "fast");
             const cfgErr = llmConfigError(llmCfg);
             const model = cfgErr
               ? null
               : createAgentModel({
-                  ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-                  ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-                  ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+                  ...llmCfg,
                   providerName: "mediary-cue",
                   ssrfPolicy: llmCfg.ssrfPolicy ?? {
                     blockPrivateAndLoopback: false,

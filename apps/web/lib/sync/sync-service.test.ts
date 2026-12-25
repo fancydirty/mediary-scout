@@ -7,6 +7,7 @@ import {
 } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
 import { managedFixture, type ManagedFixture } from "./test-worker";
+import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
 import { managedAction } from "./v2-actions";
 import { MOUNT_KEY } from "./v2";
 import { deviceSummary } from "./device-summary";
@@ -20,6 +21,7 @@ vi.mock("./v2-runtime", async original => ({ ...await original<typeof import("./
 
 afterEach(async () => {
   await test?.close();
+  setLlmEndpointTestHooksForTests(null);
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -44,6 +46,8 @@ async function setup() {
     await after?.(new URL(String(url)));
     return result;
   });
+  const guard = await import("../llm-endpoint-guard");
+  guard.setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }] });
   const service = await import("./index");
   const runtime = await import("../workflow-runtime");
   return { service, runtime, home, repo: active, test,

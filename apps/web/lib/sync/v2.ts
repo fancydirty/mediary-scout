@@ -69,8 +69,8 @@ const unavailable = () => new CinemaError("recheck", 403);
 const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" || phase === "purge_pending" || phase === "removed";
 const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
 const PROGRESS_SYNC_COALESCE_MS = 100;
-const SYNC_DEFAULT_TIMEOUT_MS = 4_000;
-const SYNC_DATA_TIMEOUT_MS = 15_000;
+const SYNC_DEFAULT_TIMEOUT_MS = 8_000;
+const SYNC_DATA_TIMEOUT_MS = 25_000;
 const SYNC_BLOB_TIMEOUT_MS = 60_000;
 
 function syncRequestTimeoutMs(target: RequestInfo | URL): number {
@@ -82,7 +82,17 @@ function syncRequestTimeoutMs(target: RequestInfo | URL): number {
     return SYNC_DEFAULT_TIMEOUT_MS;
   }
   if (pathname.startsWith("/v2/blobs/") || pathname.startsWith("/v2/subtitle-inbox/")) return SYNC_BLOB_TIMEOUT_MS;
-  if (pathname === "/v2/changes" || pathname === "/v2/push" || pathname === "/v2/pull" || pathname.startsWith("/v2/cinema/")) {
+  if (
+    pathname === "/v2/changes" ||
+    pathname === "/v2/records:batch" ||
+    pathname.startsWith("/v2/records/") ||
+    pathname === "/v2/requests" ||
+    pathname === "/v2/push" ||
+    pathname === "/v2/pull" ||
+    pathname.startsWith("/v2/cinema/") ||
+    pathname.startsWith("/v2/host/") ||
+    pathname.startsWith("/v2/devices/")
+  ) {
     return SYNC_DATA_TIMEOUT_MS;
   }
   return SYNC_DEFAULT_TIMEOUT_MS;

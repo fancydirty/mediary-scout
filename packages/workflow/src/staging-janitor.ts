@@ -2,8 +2,7 @@ import type { WorkflowKind } from "./domain.js";
 import type { StorageExecutor } from "./ports.js";
 import { isActiveWorkflowStatus, type TrackedSeasonState, type WorkflowRepository } from "./repository.js";
 import {
-  legacyMediaLibraryFolderName,
-  mediaLibraryFolderName,
+  matchesMediaLibraryFolderName,
   tmdbIdFromMediaLibraryFolderName,
 } from "./media-library-folder.js";
 import { drivePacer, realtimeDriveClock, type DriveClock } from "./drive-pacer.js";
@@ -127,11 +126,11 @@ function seasonsForShow(
     const nameHits = [...byTitle.entries()]
       .filter(([, seasons]) => {
         const title = seasons[0]!.title;
-        const names = [
-          mediaLibraryFolderName({ title: title.title, year: title.year, tmdbId: title.tmdbId }),
-          legacyMediaLibraryFolderName({ title: title.title, year: title.year }),
-        ];
-        return names.includes(show.name);
+        return matchesMediaLibraryFolderName(show.name, {
+          title: title.title,
+          year: title.year,
+          tmdbId: title.tmdbId,
+        });
       })
       .map(([id]) => id);
     if (nameHits.length === 1) titleId = nameHits[0];

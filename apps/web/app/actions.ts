@@ -1,5 +1,6 @@
 "use server";
 
+import type { ModelCenterChange, ModelCenterView } from "../lib/llm-providers";
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../lib/playback-mode";
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
@@ -858,133 +859,45 @@ export async function saveSelectionPreferenceAction(
   }
 }
 
+export async function updateModelCenterAction(input: ModelCenterChange): Promise<
+  { success: true; center: ModelCenterView } | { success: false; message: string; conflict?: boolean }
+> {
+  assertNotDemo();
+  const { ModelCenterError, conflict } = await import("../lib/llm-vault");
+  try {
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repo = getWorkflowRepository();
+    if (!await canManageCinema(accountId, repo)) return cinemaManagedFailure;
+    const { updateModelCenter } = await import("../lib/llm-model-center");
+    const center = await updateModelCenter(repo, accountId, input);
+    return { success: true, center };
+  } catch (error) {
+    return { success: false, message: error instanceof ModelCenterError ? error.message : "模型配置保存失败，请稍后重试。",
+      conflict: error instanceof ModelCenterError && error.message === conflict };
+  }
+}
+
 export async function saveLlmConfigAction(input: {
   baseURL: string;
   modelId: string;
   apiKey: string;
+  expectedRevision?: number;
   clearApiKey?: boolean;
   keylessKilo?: boolean;
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
+  const { ModelCenterError } = await import("../lib/llm-vault");
   try {
-    const {
-      BUILTIN_FALLBACK_CATALOG,
-      FREE_LLM_PRESET,
-      evaluateModelCapability,
-      fetchDistilledModelCatalog,
-      isModelGateBlocked,
-      normalizeLlmBaseUrl,
-      sanitizeLlmApiKey,
-    } = await import("@media-track/workflow");
-    const { normalizeKiloModelId } = await import("@media-track/workflow/model-gate-shared");
-    const { getKeylessKiloModelError } = await import("../lib/llm-providers");
-    const { resolveAndValidateLlmEndpoint, sameLlmOrigin } = await import("../lib/llm-endpoint-guard");
-    const {
-      getAccountScopedSettings,
-      getLlmConfig,
-      getWorkflowRepository,
-      kiloKeyBinding,
-      requireAuthenticatedAccountId,
-      resolveLlmRequestApiKey,
-      LLM_BASE_URL_SETTING_KEY,
-      LLM_MODEL_ID_SETTING_KEY,
-      LLM_API_KEY_SETTING_KEY,
-      LLM_KILO_KEY_BINDING_SETTING_KEY,
-    } = await import("../lib/workflow-runtime");
-    const repository = getWorkflowRepository();
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
-    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
-    const isOwner = true;
-    const baseURL = input.keylessKilo ? FREE_LLM_PRESET.baseURL : normalizeLlmBaseUrl(input.baseURL);
-
-    if (baseURL) {
-      const checked = await resolveAndValidateLlmEndpoint(baseURL, {
-        blockPrivateAndLoopback: !isOwner,
-        requireHttps: !isOwner,
-      });
-      if (!checked.ok && checked.reason !== "dns_failed") {
-        return { success: false, message: checked.error };
-      }
-    }
-
-    const cleanModelId = baseURL ? normalizeKiloModelId(baseURL, input.modelId) : "";
-    const previousBaseURL = normalizeLlmBaseUrl(
-      (await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY)) ?? "",
-    );
-    const originChanged = !sameLlmOrigin(baseURL, previousBaseURL);
-    const targetsKiloOrigin = sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
-    const submittedKey = sanitizeLlmApiKey(input.apiKey);
-    const savedConfig = !originChanged && !submittedKey && !input.keylessKilo && !input.clearApiKey
-      ? await getLlmConfig(getAccountScopedSettings(accountId, repository))
-      : undefined;
-    const effectiveApiKey = resolveLlmRequestApiKey({
-      ...input,
-      baseURL,
-      ...(savedConfig?.apiKey ? { savedApiKey: savedConfig.apiKey } : {}),
-      ...(savedConfig?.baseURL ? { savedBaseURL: savedConfig.baseURL } : {}),
-    });
-    const kiloError = getKeylessKiloModelError(baseURL, cleanModelId, effectiveApiKey);
-    if (kiloError) return { success: false, message: kiloError };
-
-    let verdict: ReturnType<typeof evaluateModelCapability> | null = null;
-    if (baseURL && cleanModelId) {
-      const catalog = await fetchDistilledModelCatalog({ timeoutMs: 2_500 }).catch(
-        () => BUILTIN_FALLBACK_CATALOG,
-      );
-      verdict = evaluateModelCapability({
-        baseURL,
-        modelId: cleanModelId,
-        catalog,
-      });
-      // Evaluate BEFORE persisting: refuse to write explicitly incapable models (no tool_call / <128K context),
-      // while allowing the built-in free fallback preset and warning-only outdated/deprecated models.
-      if (verdict.status !== "free_fallback" && isModelGateBlocked(verdict)) {
-        return {
-          success: false,
-          message: `该模型未通过能力门禁，无法保存：${verdict.summary}`,
-        };
-      }
-    }
-
-    const updates: Array<{ key: string; value: string }> = [
-      { key: LLM_BASE_URL_SETTING_KEY, value: baseURL },
-      { key: LLM_MODEL_ID_SETTING_KEY, value: cleanModelId },
-    ];
-    // Write the resolved key with its URL, even on blank-keep. Otherwise a save
-    // racing this one could leave its credential attached to our endpoint.
-    updates.push(
-      { key: LLM_API_KEY_SETTING_KEY, value: effectiveApiKey },
-      { key: LLM_KILO_KEY_BINDING_SETTING_KEY, value: targetsKiloOrigin && effectiveApiKey ? kiloKeyBinding(effectiveApiKey) : "" },
-    );
-
-    if (repository.setAccountSettingsBatch) {
-      await repository.setAccountSettingsBatch(accountId, updates);
-    } else {
-      const isApiKeyClear = (item: { key: string; value: string }) =>
-        item.key === LLM_API_KEY_SETTING_KEY && item.value === "";
-      const hasNewApiKey = updates.some(
-        (item) => item.key === LLM_API_KEY_SETTING_KEY && item.value !== "",
-      );
-      if (originChanged && hasNewApiKey) {
-        // Clear old provider's key BEFORE writing the new baseURL so a concurrent read
-        // or mid-write failure can never expose the old key to the new domain.
-        await repository.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, "");
-      }
-      const sequentialOrder = [
-        ...updates.filter(isApiKeyClear),
-        ...updates.filter((item) => !isApiKeyClear(item)),
-      ];
-      for (const item of sequentialOrder) {
-        await repository.setAccountSetting(accountId, item.key, item.value);
-      }
-    }
-
-    if (verdict && verdict.decision === "warn") {
-      return { success: true, message: `已保存（能力提示：${verdict.summary}）` };
-    }
-    return { success: true };
+    const repo = getWorkflowRepository();
+    if (!await canManageCinema(accountId, repo)) return cinemaManagedFailure;
+    const { writeLlmConfig } = await import("../lib/llm-legacy");
+    const result = await writeLlmConfig(repo, accountId, input, "form");
+    return { success: true, ...("message" in result && result.message ? { message: result.message } : {}) };
   } catch (error) {
-    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+    return { success: false, message: error instanceof ModelCenterError ? error.message : "保存失败，请稍后重试。" };
   }
 }
 
@@ -1016,62 +929,19 @@ export async function queueSpaceFillAction(input: {
   return { ok: res.ok, status: res.status, message: res.message };
 }
 
-/** 一键换回出厂免费模型：把 FREE_LLM_PRESET 写进本账号 settings（与
- *  saveLlmConfigAction 同一落点），让生效配置立即回到出厂免费档。已存的
- *  API Key 不动 —— 免费池无 key 直连用不到它，用户以后再换成自己的服务时
- *  key 还在（与 saveLlmConfigAction 的 blank-keep 语义一致）。 */
-export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> {
+/** Old clients also switch a pointer. No credentials are re-bound to Kilo. */
+export async function restoreFreeLlmAction(expectedRevision?: number): Promise<PushSettingsActionResult> {
   assertNotDemo();
-  // 覆盖前记旧值，用于失败时的补偿回滚：两次 setSetting（baseURL、modelId）之间
-  // 若第二次失败，baseURL 已是 Kilo、modelId 仍旧值 —— 持续生效的混合配置，用户
-  // 不重试就不会自愈。选补偿回滚而非 repository 事务：现有 repository 只有逐 key
-  // setSetting，为这相邻两次写加批量事务 API 超出本 PR 范围；两次写之间失败概率
-  // 极低，回滚已把后果从「持续混合配置」降为「无变化」。undefined = 连旧值都没
-  // 读到（import/账号解析就失败，第一写从未发生）→ 没有可回滚的状态，别乱写库。
-  let previousBaseUrl: string | null | undefined;
-  let resolvedAccountId: string | undefined;
   try {
-    const { FREE_LLM_PRESET, normalizeLlmBaseUrl } = await import("@media-track/workflow");
-    const {
-      getWorkflowRepository,
-      requireAuthenticatedAccountId,
-      LLM_BASE_URL_SETTING_KEY,
-      LLM_MODEL_ID_SETTING_KEY,
-    } = await import("../lib/workflow-runtime");
-    const repository = getWorkflowRepository();
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
-    if (!(await canManageCinema(accountId, repository))) return cinemaManagedFailure;
-    resolvedAccountId = accountId;
-    previousBaseUrl = await repository.getAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY);
-    // baseURL 走与 saveLlmConfigAction 相同的 normalize，保证写库值与
-    // resolveAgentModelConfig 回落形态逐字一致（isFreeLlmPreset 按此比较）。
-    await repository.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, normalizeLlmBaseUrl(FREE_LLM_PRESET.baseURL));
-    await repository.setAccountSetting(accountId, LLM_MODEL_ID_SETTING_KEY, FREE_LLM_PRESET.modelId);
+    const repo = getWorkflowRepository();
+    if (!await canManageCinema(accountId, repo)) return cinemaManagedFailure;
+    const { writeLlmConfig } = await import("../lib/llm-legacy");
+    await writeLlmConfig(repo, accountId, expectedRevision === undefined ? {} : { expectedRevision }, "free");
     return { success: true };
-  } catch (error) {
-    // 第一写之后失败 → best-effort 把 baseURL 写回旧值。旧值为 null（从未配置）
-    // 时写空串：getLlmConfig 把空串归一为 undefined，与 null 等价（saveLlmConfigAction
-    // 的「整行清空」同一语义）。回滚自身失败只进日志，绝不掩盖/替换原始错误。
-    if (previousBaseUrl !== undefined && resolvedAccountId) {
-      try {
-        const { getWorkflowRepository, LLM_BASE_URL_SETTING_KEY } = await import(
-          "../lib/workflow-runtime"
-        );
-        await getWorkflowRepository().setAccountSetting(
-          resolvedAccountId,
-          LLM_BASE_URL_SETTING_KEY,
-          previousBaseUrl ?? "",
-        );
-      } catch (rollbackError) {
-        console.error(
-          `[restore-free-llm-action] rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
-        );
-      }
-    }
-    // 内部细节（DB 报错、堆栈、路径）不回传浏览器 —— 与 web 端 runAction 的
-    // 泛化错误边界同一思路（那边也是刻意丢掉异常只给固定文案）。原始错误进
-    // 服务端日志供排查。
-    console.error(`[restore-free-llm-action] failed: ${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    console.error("[restore-free-llm-action] failed");
     return { success: false, message: "换回失败，请稍后重试" };
   }
 }

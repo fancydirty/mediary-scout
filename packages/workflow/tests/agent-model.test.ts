@@ -630,5 +630,115 @@ describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible 
     expect(ok.text).toBe("ok");
     expect(fetchCalls).toBe(1);
   });
+
+  it.each([true, false])(
+    "falls back on metadata-then-429 SSE stream when includeRawChunks=%s",
+    async (includeRawChunks) => {
+      const seenUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.startsWith("https://primary.example/v1")) {
+          const events = [
+            { id: "meta-1", choices: [{ index: 0, delta: { role: "assistant" } }] },
+            { error: { code: 429, message: "rate limited" } },
+          ];
+          return new Response(
+            events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n",
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "from-standby" } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      const m = createAgentModel({
+        baseURL: "https://primary.example/v1",
+        apiKey: "key-a",
+        modelId: "primary-model",
+        fallback: {
+          baseURL: "https://standby.example/v1",
+          apiKey: "key-b",
+          modelId: "standby-model",
+          protocol: "openai-compatible",
+          scope: "public",
+        },
+        fetchImpl: mockFetch,
+        ssrfPolicy: { lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }] },
+      }) as import("@ai-sdk/provider").LanguageModelV3;
+      const { stream } = await m.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        includeRawChunks,
+      });
+      const types: string[] = [];
+      let text = "";
+      await stream.pipeTo(new WritableStream({
+        write(part) {
+          types.push(part.type);
+          if (part.type === "text-delta") text += part.delta;
+        },
+      }));
+      expect(seenUrls).toEqual([
+        "https://primary.example/v1/chat/completions",
+        "https://standby.example/v1/chat/completions",
+      ]);
+      expect(text).toBe("from-standby");
+      expect(types.includes("raw")).toBe(includeRawChunks);
+    },
+  );
+
+  it("injects exact Claude Code wire headers across OpenAI-compatible and Kimi Coding Plan Anthropic requests", async () => {
+    const seen: Array<{ url: string; ua: string | null; xApp: string | null }> = [];
+    const openaiModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      apiKey: "sk-openai",
+      modelId: "deepseek-flash",
+      fetchImpl: async (url, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app") });
+        return Response.json({
+          id: "1",
+          model: "deepseek-flash",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+      },
+    }) as import("@ai-sdk/provider").LanguageModelV3;
+    await openaiModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+
+    const kimiModel = createAgentModel({
+      baseURL: "https://api.kimi.com/coding",
+      apiKey: "sk-kimi",
+      modelId: "k3.2-flash",
+      fetchImpl: async (url, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app") });
+        return Response.json({
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model: "k3.2-flash",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "ok" }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        });
+      },
+    }) as import("@ai-sdk/provider").LanguageModelV3;
+    await kimiModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+
+    expect(seen).toEqual([
+      {
+        url: "https://api.deepseek.com/v1/chat/completions",
+        ua: "claude-cli/2.1.358 (external, cli)",
+        xApp: null,
+      },
+      {
+        url: "https://api.kimi.com/coding/v1/messages",
+        ua: "claude-cli/2.1.358 (external, cli)",
+        xApp: "cli",
+      },
+    ]);
+  });
 });
 

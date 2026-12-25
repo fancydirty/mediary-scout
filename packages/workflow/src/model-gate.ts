@@ -20,6 +20,8 @@ import * as zlib from "node:zlib";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
+  CLAUDE_CODE_WIRE_USER_AGENT,
+  CLAUDE_CODE_WIRE_X_APP,
   DEEPSEEK_OFFICIAL_BASE_URL,
   DEEPSEEK_OFFICIAL_MODEL_ID,
   DEFAULT_MODELS_CATALOG_URL,
@@ -27,6 +29,7 @@ import {
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isAnthropicBaseUrl,
+  isKimiCodingBaseUrl,
   isModelGateBlocked,
   lookupModelInCatalog,
   normalizeLlmBaseUrl,
@@ -38,6 +41,8 @@ import {
 
 export {
   BUILTIN_FALLBACK_CATALOG,
+  CLAUDE_CODE_WIRE_USER_AGENT,
+  CLAUDE_CODE_WIRE_X_APP,
   DEEPSEEK_OFFICIAL_BASE_URL,
   DEEPSEEK_OFFICIAL_MODEL_ID,
   DEFAULT_MODELS_CATALOG_URL,
@@ -45,6 +50,7 @@ export {
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
   isAnthropicBaseUrl,
+  isKimiCodingBaseUrl,
   isModelGateBlocked,
   lookupModelInCatalog,
   type ModelCatalogItem,
@@ -254,6 +260,20 @@ export function validateEndpointUrlStatic(
   return { ok: true, url: norm, parsed, bareHost, literalIp: null };
 }
 
+function classifyDnsScope(
+  bareHost: string,
+  addresses: ReadonlyArray<{ address: string; family: number }>,
+): "private" | "public" | "unknown" {
+  // A mixed answer or proxy Fake-IP is not evidence for cross-endpoint
+  // fallback or mobile publication, even when allowed for direct local use.
+  if (addresses.some((a) => !isIP(a.address) || isTransparentProxyFakeIp(a.address))) return "unknown";
+  if (addresses.every((a) => isPrivateOrReservedIp(a.address))) return "private";
+  if (addresses.every((a) => !isPrivateOrReservedIp(a.address)) && !isBlockedPrivateHostname(bareHost)) {
+    return "public";
+  }
+  return "unknown";
+}
+
 /**
  * Resolve and validate an LLM/channel endpoint hostname via DNS before any server-side request,
  * returning a pinned IP address so TCP/TLS connects strictly to the validated IP (defeating DNS rebinding).
@@ -266,7 +286,7 @@ export async function resolveAndValidateEndpointUrl(
     lookupImpl?: LlmDnsLookup;
   },
 ): Promise<
-  | { ok: true; url: string; parsed: URL; pinned: PinnedEndpointAddress }
+  | { ok: true; url: string; parsed: URL; pinned: PinnedEndpointAddress; scope: "private" | "public" | "unknown" }
   | { ok: false; error: string; reason: "invalid_url" | "blocked_host" | "dns_failed" }
 > {
   const staticCheck = validateEndpointUrlStatic(rawUrl, options);
@@ -275,7 +295,7 @@ export async function resolveAndValidateEndpointUrl(
   }
   const { url: norm, parsed, bareHost, literalIp } = staticCheck;
   if (literalIp) {
-    return { ok: true, url: norm, parsed, pinned: literalIp };
+    return { ok: true, url: norm, parsed, pinned: literalIp, scope: isPrivateOrReservedIp(bareHost) ? "private" : "public" };
   }
 
   let addresses: Array<{ address: string; family: number }>;
@@ -314,13 +334,14 @@ export async function resolveAndValidateEndpointUrl(
     }
   }
 
+  const scope = classifyDnsScope(bareHost, addresses);
   const first = addresses[0]!;
   const family: 4 | 6 = first.family === 6 || isIP(first.address) === 6 ? 6 : 4;
   return {
     ok: true,
     url: norm,
     parsed,
-    pinned: { address: first.address, family },
+    pinned: { address: first.address, family }, scope,
   };
 }
 
@@ -719,6 +740,7 @@ async function serializeEndpointBodyAndHeaders(
 }
 
 export interface GuardedEndpointFetchOptions {
+  expectedScope?: "private" | "public";
   requireHttps?: boolean;
   blockPrivateAndLoopback?: boolean;
   lookupImpl?: LlmDnsLookup;
@@ -746,6 +768,9 @@ export function createGuardedEndpointFetch(options?: GuardedEndpointFetchOptions
       throw new TypeError(check.error);
     }
 
+    if (options?.expectedScope && check.scope !== options.expectedScope) {
+      throw new TypeError("模型服务的网络范围发生变化，请重新检查连接。");
+    }
     const delegateFetch =
       options?.fetchImpl ?? (hasOutboundHttpProxyEnv() ? globalThis.fetch : null);
     if (delegateFetch) {
@@ -1018,7 +1043,7 @@ function diagnoseHttpError(status: number, errText: string, apiKey?: string): st
   return `接口返回 HTTP ${status}${compact ? `：${compact}` : ""}`;
 }
 
-const PROBE_USER_AGENT = "Mediary/2.0 ai-sdk/provider-utils";
+const PROBE_USER_AGENT = CLAUDE_CODE_WIRE_USER_AGENT;
 const PROBE_RETRY_DELAYS_MS = [1_200, 2_800] as const;
 const PROBE_MAX_RETRY_DELAY_MS = 5_000;
 
@@ -1144,6 +1169,7 @@ async function probeAnthropicMessages(params: ProbeBudget & {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": PROBE_USER_AGENT,
+    "x-app": CLAUDE_CODE_WIRE_X_APP,
     "anthropic-version": "2023-06-01",
   };
   if (params.apiKey?.trim()) {

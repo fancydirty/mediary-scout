@@ -1,5 +1,30 @@
 import type { StorageExecutor } from "./ports.js";
 
+const CLOUD_FOLDER_CHAR_MAP: Record<string, string> = {
+  "/": "／",
+  "\\": "＼",
+  "*": "＊",
+  "?": "？",
+  ":": "：",
+  "\"": "＂",
+  "<": "＜",
+  ">": "＞",
+  "|": "｜",
+};
+
+/**
+ * Replace cloud-drive / Windows illegal directory characters (`/ \ * ? : " < > |` and control chars)
+ * with visually equivalent fullwidth glyphs so Quark/UC (`code=14012 bad file name`), 123, Tianyi,
+ * and SMB mounts accept titles like `雷霆特攻队*`, `Re:从零`, or `Fate/stay night`.
+ */
+export function sanitizeCloudFolderTitle(raw: string): string {
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[/\\*?:"><|]/g, (ch) => CLOUD_FOLDER_CHAR_MAP[ch] ?? " ")
+    .trim();
+  return cleaned || "未命名作品";
+}
+
 function folderYear(year: number | string | null | undefined): string {
   if (year === null || year === undefined || year === "" || year === 0 || year === "0") {
     return "—";
@@ -13,7 +38,7 @@ export function mediaLibraryFolderName(input: {
   year: number | string | null | undefined;
   tmdbId: number;
 }): string {
-  return `${input.title} (${folderYear(input.year)}) {tmdb-${input.tmdbId}}`;
+  return `${sanitizeCloudFolderTitle(input.title)} (${folderYear(input.year)}) {tmdb-${input.tmdbId}}`;
 }
 
 /** The `{tmdb-N}` suffix of a new-style folder, or null for a legacy name. */
@@ -29,13 +54,27 @@ export function legacyMediaLibraryFolderName(input: {
   title: string;
   year: number | string | null | undefined;
 }): string {
-  return `${input.title} (${folderYear(input.year)})`;
+  return `${sanitizeCloudFolderTitle(input.title)} (${folderYear(input.year)})`;
+}
+
+/** Match helper covering both sanitized names and pre-sanitization legacy pan folders (e.g. on 115). */
+export function matchesMediaLibraryFolderName(
+  folderName: string,
+  input: { title: string; year: number | string | null | undefined; tmdbId: number },
+): boolean {
+  const trimmed = folderName.trim();
+  if (tmdbIdFromMediaLibraryFolderName(trimmed) === input.tmdbId) return true;
+  const year = folderYear(input.year);
+  return (
+    trimmed === legacyMediaLibraryFolderName(input) ||
+    trimmed === `${input.title.trim()} (${year})`
+  );
 }
 
 /**
  * Find-or-create the title root under a category parent.
- * Prefer the new `{tmdb-N}` name; if only the legacy `Title (Year)` exists, reuse it
- * (do not auto-rename this round).
+ * Prefer the new `{tmdb-N}` name (or any existing folder carrying `{tmdb-N}`); if only the legacy
+ * `Title (Year)` (sanitized or pre-sanitization) exists, reuse it without duplicating.
  */
 export async function findExistingMediaLibraryDirectory(input: {
   executor: Pick<StorageExecutor, "listChildDirectories">;
@@ -50,11 +89,14 @@ export async function findExistingMediaLibraryDirectory(input: {
     tmdbId: input.tmdbId,
   });
   const legacy = legacyMediaLibraryFolderName({ title: input.title, year: input.year });
+  const rawLegacy = `${input.title.trim()} (${folderYear(input.year)})`;
 
   const children = await input.executor.listChildDirectories(input.parentId);
   const hitPreferred = children.find((child) => child.name === preferred);
   if (hitPreferred) return hitPreferred.id;
-  const hitLegacy = children.find((child) => child.name === legacy);
+  const hitByTmdbId = children.find((child) => tmdbIdFromMediaLibraryFolderName(child.name) === input.tmdbId);
+  if (hitByTmdbId) return hitByTmdbId.id;
+  const hitLegacy = children.find((child) => child.name === legacy || child.name === rawLegacy);
   if (hitLegacy) return hitLegacy.id;
   return null;
 }

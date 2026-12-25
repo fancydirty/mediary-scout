@@ -630,12 +630,10 @@ async function executeCueChannelTurnInner(params: {
               let compactModel: LanguageModel | null = opts.model ?? null;
               if (!compactModel) {
                 const settings = getAccountScopedSettings(accountId);
-                const llmCfg = await resolveAgentModelConfig(settings);
+                const llmCfg = await resolveAgentModelConfig(settings, "fast");
                 if (!llmConfigError(llmCfg)) {
                   compactModel = createAgentModel({
-                    ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-                    ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-                    ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+                    ...llmCfg,
                     ssrfPolicy: llmCfg.ssrfPolicy ?? {
                       blockPrivateAndLoopback: false,
                       requireHttps: false,
@@ -835,14 +833,12 @@ async function executeCueChannelTurnInner(params: {
   const historyMessages = buildRecentConversationMessages(windowRows);
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
-  const llmCfg = await resolveAgentModelConfig(settings);
+  const llmCfg = await resolveAgentModelConfig(settings, "cue");
   const isOwner = true;
   const model =
     opts.model ??
     createAgentModel({
-      ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-      ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-      ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+      ...llmCfg,
       ssrfPolicy: llmCfg.ssrfPolicy ?? {
         blockPrivateAndLoopback: !isOwner,
         requireHttps: !isOwner,

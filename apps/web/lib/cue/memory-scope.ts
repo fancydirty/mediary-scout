@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { WorkflowRepository } from "@media-track/workflow";
+import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import { managedFor } from "../sync/v2-access";
 import type { WorkspaceRepo } from "./cue-workspace";
 
@@ -22,9 +22,29 @@ export function cueMemoryScope(repo: WorkspaceRepo, id: string) {
 export async function canEditCueMemory(repo: WorkspaceRepo, id: string) {
   // The sync projection itself reads the workspace factory at module load.
   const { canManageCinema } = await import("../sync/access");
-  // A raw replication repository may have only a cursor, not a mounted
-  // membership. It can read its documents but cannot authorize a mutation.
-  return canManageCinema(id, repo as WorkflowRepository).catch(() => false);
+  try {
+    return await canManageCinema(id, repo as WorkflowRepository);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "unreadable_config") {
+      try {
+        const raw = await repo.getAccountSetting(id, SYNC_LOCAL_CONFIG_KEY);
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          parsed.enabled === undefined &&
+          !parsed.evictionNotice &&
+          typeof parsed.cursor === "number"
+        ) {
+          return process.env.MEDIA_TRACK_PLATFORM_KIND !== "mobile";
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
 }
 
 // Active requests retain a cancellation signal, not a copy of the user's

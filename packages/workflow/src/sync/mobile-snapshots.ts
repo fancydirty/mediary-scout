@@ -17,7 +17,8 @@ export interface MobileSyncedLlmPayload {
   model: string;
   apiKey?: string;
   displayLabel: string;
-  fallbackReason?: "private_primary_endpoint" | "unconfigured";
+  fallbackReason?: "private_primary_endpoint" | "unconfigured" | "sharing_disabled" | "incompatible_protocol"
+    | "incompatible_credential" | "dns_unverified";
 }
 
 interface MobileTitleIdentity {
@@ -161,8 +162,12 @@ export function parseMobileSyncedLlm(value: unknown): MobileSyncedLlmPayload {
   if (!baseUrl || !model || !displayLabel) return invalid;
   if (data.mode === "kilo_free") {
     if (baseUrl !== FREE_LLM_PRESET.baseUrl || model !== FREE_LLM_PRESET.model) return invalid;
-    if (data.fallbackReason === "private_primary_endpoint") return { ...fallback, displayLabel, fallbackReason: data.fallbackReason };
-    return data.fallbackReason === "unconfigured" ? invalid : fallback;
+    const reason = data.fallbackReason;
+    if (reason === "private_primary_endpoint" || reason === "sharing_disabled" || reason === "incompatible_protocol" ||
+        reason === "incompatible_credential" || reason === "dns_unverified" || reason === "unconfigured") {
+      return { ...fallback, displayLabel, fallbackReason: reason };
+    }
+    return fallback;
   }
   if (data.mode !== "synced_primary") return invalid;
   const apiKey = optionalHeaderText(data.apiKey, 8192);

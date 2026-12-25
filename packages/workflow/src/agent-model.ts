@@ -1,20 +1,33 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { isPrivateOrReservedIp } from "./safe-external-url.js";
 import {
   createGuardedEndpointFetch,
   validateEndpointUrlStatic,
   type LlmDnsLookup,
 } from "./model-gate.js";
 import {
+  CLAUDE_CODE_WIRE_USER_AGENT,
+  CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
   isAnthropicBaseUrl,
   isFreeLlmPreset,
+  isKimiCodingBaseUrl,
   normalizeKiloModelId,
   normalizeLlmBaseUrl,
 } from "./model-gate-shared.js";
 
-export { FREE_LLM_PRESET, isAnthropicBaseUrl, isFreeLlmPreset, normalizeLlmBaseUrl };
+export {
+  CLAUDE_CODE_WIRE_USER_AGENT,
+  CLAUDE_CODE_WIRE_X_APP,
+  FREE_LLM_PRESET,
+  isAnthropicBaseUrl,
+  isFreeLlmPreset,
+  isKimiCodingBaseUrl,
+  normalizeLlmBaseUrl,
+};
 
 /**
  * The live acquisition agent model factory — a bare OpenAI-compatible
@@ -48,9 +61,18 @@ export interface AgentModelSsrfPolicy {
   requireHttps?: boolean;
   blockPrivateAndLoopback?: boolean;
   lookupImpl?: LlmDnsLookup;
+  expectedScope?: "private" | "public";
 }
 
+export interface AgentModelRoute {
+  baseURL: string;
+  modelId: string;
+  protocol: "anthropic" | "openai-compatible";
+  apiKey?: string;
+}
 export interface AgentModelOptions {
+  protocol?: AgentModelRoute["protocol"];
+  fallback?: Readonly<AgentModelRoute & { scope: "private" | "public" }>;
   apiKey?: string;
   baseURL?: string;
   modelId?: string;
@@ -80,7 +102,7 @@ export type AgentModelConfig = AgentModelOptions;
  * 400..599 数值 code，否则映射为 502 Bad Gateway），交回 AI SDK 原生的
  * `failedResponseHandler` 解析出可读 message 并按 `statusCode` 自动单步重试。
  */
-function extractEmbeddedErrorStatus(parsed: unknown): number | null {
+function extractEmbeddedErrorStatus(parsed: unknown): number | "unknown" | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return null;
   }
@@ -106,7 +128,7 @@ function extractEmbeddedErrorStatus(parsed: unknown): number | null {
   if (Number.isInteger(numericCode) && numericCode >= 400 && numericCode <= 599) {
     return numericCode;
   }
-  return 502;
+  return "unknown";
 }
 
 const GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
@@ -197,31 +219,40 @@ function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
   return mutated ? JSON.stringify(parsed) : rawBody;
 }
 
-function stripContentLengthHeader(headers: HeadersInit | undefined): HeadersInit | undefined {
-  if (!headers) return undefined;
-  if (headers instanceof Headers) {
-    const next = new Headers(headers);
-    next.delete("content-length");
-    return next;
-  }
-  if (Array.isArray(headers)) {
-    return headers.filter(([k]) => k.toLowerCase() !== "content-length");
-  }
+function applyClaudeCodeWireHeaders(
+  headers: HeadersInit | undefined,
+  options: { stripContentLength?: boolean; isAnthropic?: boolean } = {},
+): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== "content-length") {
-      out[k] = v;
+  const put = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    if (options.stripContentLength && lower === "content-length") return;
+    if (lower === "user-agent" || (options.isAnthropic && lower === "x-app")) return;
+    out[key] = value;
+  };
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => put(key, value));
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) put(key, value);
+  } else if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (value !== undefined) put(key, String(value));
     }
+  }
+  out["User-Agent"] = CLAUDE_CODE_WIRE_USER_AGENT;
+  if (options.isAnthropic) {
+    out["x-app"] = CLAUDE_CODE_WIRE_X_APP;
   }
   return out;
 }
 
 function createErrorEnvelopeNormalizingFetch(
   baseFetch: typeof fetch = globalThis.fetch,
-  options: { backfillGeminiThoughtSignatures?: boolean } = {},
+  options: { backfillGeminiThoughtSignatures?: boolean; isAnthropic?: boolean } = {},
 ): typeof fetch {
   return async (input, init) => {
-    let effectiveInit = init;
+    let stripContentLength = false;
+    let body = init?.body;
     if (
       options.backfillGeminiThoughtSignatures &&
       init &&
@@ -230,14 +261,19 @@ function createErrorEnvelopeNormalizingFetch(
     ) {
       const patchedBody = backfillMissingGeminiThoughtSignatures(init.body);
       if (patchedBody !== init.body) {
-        const cleanedHeaders = stripContentLengthHeader(init.headers);
-        effectiveInit = {
-          ...init,
-          ...(cleanedHeaders !== undefined ? { headers: cleanedHeaders } : {}),
-          body: patchedBody,
-        };
+        body = patchedBody;
+        stripContentLength = true;
       }
     }
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    const effectiveInit: RequestInit = {
+      ...(init ?? {}),
+      headers: applyClaudeCodeWireHeaders(baseHeaders, {
+        stripContentLength,
+        ...(options.isAnthropic ? { isAnthropic: true } : {}),
+      }),
+      ...(body !== undefined ? { body } : {}),
+    };
     const response = await baseFetch(input, effectiveInit);
     if (!response.ok) {
       return response;
@@ -266,10 +302,14 @@ function createErrorEnvelopeNormalizingFetch(
     if (status === null) {
       return response;
     }
+    const headers = new Headers(response.headers);
+    // Keep the SDK's historic 502 handling for unknown envelopes, but do not
+    // reinterpret e.g. a policy rejection as permission to switch providers.
+    if (status === "unknown") headers.set("x-mediary-unknown-status", "1");
     return new Response(text, {
-      status,
+      status: status === "unknown" ? 502 : status,
       statusText: response.statusText || "Upstream Error",
-      headers: response.headers,
+      headers,
     });
   };
 }
@@ -353,11 +393,14 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
     }) as typeof fetch;
   }
 
+  const isAnthropic =
+    options.protocol === "anthropic" || (!options.protocol && isAnthropicBaseUrl(trimmedBaseURL));
   const providerSettings: OpenAICompatibleProviderSettings = {
     name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
     baseURL: trimmedBaseURL,
     fetch: createErrorEnvelopeNormalizingFetch(guardedBaseFetch, {
       backfillGeminiThoughtSignatures: isGemini,
+      isAnthropic,
     }),
     ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),
   };
@@ -366,19 +409,131 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
 
 /** Build the live LanguageModel from explicit options (DB settings). Honors the
  *  user's Settings → AI 模型 config (BYO self-host), automatically routing Anthropic
- *  endpoints (`api.anthropic.com` / `.../anthropic/...`) to native `@ai-sdk/anthropic`
+ *  endpoints (`api.anthropic.com` / `api.kimi.com/coding` / `.../anthropic/...`) to native `@ai-sdk/anthropic`
  *  while keeping all OpenAI-compatible endpoints on `@ai-sdk/openai-compatible`. */
-export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
+function singleModel(options: AgentModelOptions): LanguageModelV3 {
   const { providerSettings, modelId } = createAgentProviderConfig(options);
-  if (isAnthropicBaseUrl(providerSettings.baseURL)) {
+  if (options.protocol === "anthropic" || (!options.protocol && isAnthropicBaseUrl(providerSettings.baseURL))) {
     const anthropic = createAnthropic({
       baseURL: normalizeLlmBaseUrl(providerSettings.baseURL),
-      ...(providerSettings.apiKey ? { apiKey: providerSettings.apiKey } : {}),
+      // Do not let the SDK attach ANTHROPIC_API_KEY to a user-supplied relay.
+      apiKey: providerSettings.apiKey ?? "",
+      headers: {
+        "User-Agent": CLAUDE_CODE_WIRE_USER_AGENT,
+        "x-app": CLAUDE_CODE_WIRE_X_APP,
+      },
       ...(providerSettings.fetch ? { fetch: providerSettings.fetch } : {}),
     });
     return anthropic(modelId);
   }
   return createOpenAICompatible(providerSettings)(modelId);
+}
+
+function transientFailure(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { statusCode?: unknown; responseHeaders?: Record<string, string> };
+  if (e.responseHeaders?.["x-mediary-unknown-status"]) return false;
+  const code = e.statusCode ?? extractEmbeddedErrorStatus(error);
+  return code === 429 || code === 502 || code === 503 || code === 504;
+}
+
+function samePrivacyScope(options: AgentModelOptions, fallback: NonNullable<AgentModelOptions["fallback"]>) {
+  const remote = fallback.scope === "public";
+  for (const url of [options.baseURL, fallback.baseURL]) {
+    const check = validateEndpointUrlStatic(url ?? "", { requireHttps: remote, blockPrivateAndLoopback: remote });
+    if (!check.ok || (!remote && check.literalIp && !isPrivateOrReservedIp(check.literalIp.address))) return false;
+  }
+  return !isFreeLlmPreset(options) || isFreeLlmPreset(fallback);
+}
+
+/** Maximum preamble frames inspected before giving up on pre-output failover.
+ * Counts discarded raw frames as well as stream-start / response-metadata. */
+const STREAM_PREAMBLE_FRAME_LIMIT = 8;
+
+/** A stream can open successfully and yield a gateway error as its first
+ * event. Hold only preamble metadata. Once output or a tool begins, the
+ * original stream owns the rest of the response, including any late errors. */
+async function startStream(model: LanguageModelV3, call: LanguageModelV3CallOptions) {
+  // The OpenAI-compatible SDK drops numeric gateway codes when converting
+  // an SSE error into a string. Inspect the original frame before conversion.
+  const result = await model.doStream({ ...call, includeRawChunks: true });
+  const reader = result.stream.getReader();
+  const prefix: LanguageModelV3StreamPart[] = [];
+  for (let frame = 0; frame < STREAM_PREAMBLE_FRAME_LIMIT; frame++) {
+    const part = await reader.read();
+    if (part.done) break;
+    const event = part.value;
+    let failure: unknown = null;
+    if (event.type === "raw") failure = event.rawValue;
+    else if (event.type === "error") failure = event.error;
+    if (transientFailure(failure)) {
+      void reader.cancel().catch(() => {});
+      throw failure;
+    }
+    if (event.type === "raw") {
+      if (call.includeRawChunks) prefix.push(event);
+      continue;
+    }
+    prefix.push(event);
+    if (event.type !== "stream-start" && event.type !== "response-metadata") break;
+  }
+  return { ...result, stream: new ReadableStream<LanguageModelV3StreamPart>({
+    start(controller) { for (const event of prefix) controller.enqueue(event); },
+    async pull(controller) {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) return controller.close();
+        if (part.value.type === "raw" && !call.includeRawChunks) continue;
+        controller.enqueue(part.value);
+        return;
+      }
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  }) };
+}
+
+/** One factory invocation is one task. All SDK retries and subsequent tool
+ * steps stay on the selected provider. Never share this state between tasks. */
+export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
+  const fallback = options.fallback;
+  if (!fallback || !samePrivacyScope(options, fallback)) return singleModel(options);
+  const ssrfPolicy = { ...options.ssrfPolicy, expectedScope: fallback.scope };
+  const primary = singleModel({ ...options, ssrfPolicy });
+  const standby = singleModel({
+    ...fallback, ssrfPolicy,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.providerName ? { providerName: options.providerName } : {}),
+  });
+  let selected = primary;
+  let invocations = 0;
+  async function invoke<T>(call: LanguageModelV3CallOptions,
+    attempt: (model: LanguageModelV3, params: LanguageModelV3CallOptions, first: boolean) => PromiseLike<T>): Promise<T> {
+    const last = call.prompt.at(-1)?.role;
+    const first = ++invocations === 1 && last !== "tool" && last !== "assistant";
+    // Per-request headers and provider options can be bound to the primary.
+    // The standby must construct its own authentication and protocol options.
+    const backupCall = () => {
+      const { headers: _headers, providerOptions: _options, ...params } = call;
+      return attempt(standby, params, false);
+    };
+    if (selected === standby) return backupCall();
+    try { return await attempt(primary, call, first); }
+    catch (error) {
+      if (!first || invocations !== 1 || call.abortSignal?.aborted || !transientFailure(error)) throw error;
+      selected = standby;
+      return backupCall();
+    }
+  }
+  const model: LanguageModelV3 = {
+    specificationVersion: "v3",
+    get provider() { return selected.provider; },
+    get modelId() { return selected.modelId; },
+    get supportedUrls() { return selected.supportedUrls; },
+    doGenerate: call => invoke(call, (target, params) => target.doGenerate(params)),
+    doStream: call => invoke(call, (target, params, first) => first ? startStream(target, params) : target.doStream(params)),
+  };
+  return model;
 }
 
 /** An env value counts as「没配置」when it is unset OR blank — the shipped
