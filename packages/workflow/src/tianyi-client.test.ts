@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { DriveFileNotFoundError } from "./ports.js";
 import type { TianyiFetch, TianyiHttpInit } from "./tianyi-client.js";
 import {
   parseTianyiJson,
@@ -514,5 +515,109 @@ describe("TianyiClient directory write ops", () => {
     await expect(
       c.moveFiles({ entries: [{ id: "1", isFolder: false }], targetFolderId: "-11" }),
     ).rejects.toThrow(/TIANYI_MOVE_FAILED/);
+  });
+});
+
+describe("TianyiClient getDownloadUrl & probeInventoryFile file-absence classification", () => {
+  const BLACKLIST_FILE_ID = "524523266676301530";
+  const BLACKLIST_MESSAGE =
+    "checkInfoSecu4FileDownload() - userFileId=524523266676301530, md5=DE48BF1F65A30DDB60291BFD75E7C431, fileSize=76315188624, inBlack=true, in black list.";
+
+  function makeDownloadClient(body: unknown) {
+    const fetchImpl = fetchStub((url) => {
+      expect(url).toContain("/getFileDownloadUrl.action");
+      return { status: 200, body };
+    });
+    return new TianyiClient({
+      sessionKey: "SK",
+      sessionSecret: "SECRET",
+      accessToken: "AT",
+      refreshToken: "RT",
+      fetchImpl,
+    });
+  }
+
+  it("treats live InfoSecurityErrorCode with inBlack=true / in black list as DriveFileNotFoundError and probe missing", async () => {
+    const client = makeDownloadClient({
+      res_code: "InfoSecurityErrorCode",
+      res_message: BLACKLIST_MESSAGE,
+    });
+
+    await expect(client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof DriveFileNotFoundError &&
+        error.provider === "tianyi" &&
+        error.fileId === BLACKLIST_FILE_ID,
+    );
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("missing");
+  });
+
+  it("also recognizes InfoSecurityError (without Code suffix) when in black list is present", async () => {
+    const client = makeDownloadClient({
+      res_code: "InfoSecurityError",
+      res_message: "checkInfoSecu4FileDownload() - file is in black list.",
+    });
+
+    await expect(client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.toBeInstanceOf(
+      DriveFileNotFoundError,
+    );
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("missing");
+  });
+
+  it("does NOT misclassify generic InfoSecurityErrorCode without blacklist markers as DriveFileNotFoundError", async () => {
+    const client = makeDownloadClient({
+      res_code: "InfoSecurityErrorCode",
+      res_message: "checkInfoSecu4FileDownload() - temporary risk check error",
+    });
+
+    const err = await client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DriveFileNotFoundError);
+    expect((err as Error).name).toBe("TianyiApiError");
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
+  });
+
+  it.each([
+    {
+      res_code: "FileNotFound",
+      res_message: "getFileDownloadUrl() - userFileId=524523266676301530, file not found",
+    },
+    {
+      res_code: "FileNotExist",
+      res_message: "getFileDownloadUrl() - userFileId=524523266676301530 does not exist",
+    },
+    {
+      res_code: "FileNotFound",
+      res_message: "getFileDownloadUrl() - direct download failed, userFileId=524523266676301530, file not found",
+    },
+  ])("classifies $res_code with Java diagnostic prefix as DriveFileNotFoundError", async (body) => {
+    const client = makeDownloadClient(body);
+
+    await expect(client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof DriveFileNotFoundError &&
+        error.provider === "tianyi" &&
+        error.fileId === BLACKLIST_FILE_ID,
+    );
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("missing");
+  });
+
+  it.each([
+    "getFileDownloadUrl() - share not found",
+    "getFileDownloadUrl() - folder missing",
+    "getFileDownloadUrl() - shareId=123 not exist",
+    "getFileDownloadUrl() - folderId=456 missing",
+    "getFileDownloadUrl() - dirId=789 not found",
+    "no such dir",
+    "目录不存在",
+    "分享已失效",
+  ])("does NOT misclassify FileNotFound with non-file scope message (%s)", async (res_message) => {
+    const client = makeDownloadClient({ res_code: "FileNotFound", res_message });
+
+    const err = await client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DriveFileNotFoundError);
+    expect((err as Error).name).toBe("TianyiApiError");
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
   });
 });

@@ -142,6 +142,12 @@ function snapshotTimestampForSchema(name: string, schema: string): number | null
   return /^\d+$/.test(raw) ? Number(raw) : null;
 }
 
+async function syncDirectory(dir: string) {
+  if (process.platform === "win32") return;
+  const directory = await open(dir, "r");
+  try { await directory.sync(); } finally { await directory.close(); }
+}
+
 async function writeSnapshot(client: PoolClient, schema: string, createdAt: string) {
   assertValidSchema(schema);
   const dir = join(process.env.MEDIA_TRACK_DATA_DIR || "/app/data", "backups");
@@ -155,8 +161,7 @@ async function writeSnapshot(client: PoolClient, schema: string, createdAt: stri
     await pipeline(snapshot(client, schema, createdAt, tables), createGzip(),
       createWriteStream(temp, { flags: "wx", mode: 0o600, flush: true }));
     await rename(temp, join(dir, file));
-    const directory = await open(dir, "r");
-    try { await directory.sync(); } finally { await directory.close(); }
+    await syncDirectory(dir);
   } finally {
     await rm(temp, { force: true });
   }

@@ -776,7 +776,10 @@ class TianyiApiError extends Error {
 function isTianyiFileNotFoundError(error: unknown): error is TianyiApiError {
   if (!(error instanceof TianyiApiError)) return false;
   if (/^(?:404|429|ShareNotFound|FolderNotFound|UserNotFound|FileTooLarge|InvalidArgument|BadRequest|NoPermission|AccessDenied)$/i.test(error.resCode)) return false;
-  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && /^(?:FileNotFound|FileNotExist)$/i.test(error.resCode));
+  if (confirmsFileAbsence(error.apiMessage)) return true;
+  if (/^(?:FileNotFound|FileNotExist)$/i.test(error.resCode) && !/\b(?:share|folder|dir(?:ectory)?)(?:_?id)?\b|分享|目录|文件夹/i.test(error.apiMessage)) return true;
+  if (/^InfoSecurityError(?:Code)?$/i.test(error.resCode) && /\binBlack=true\b|\bin\s+black\s+list\b/i.test(error.apiMessage)) return true;
+  return false;
 }
 
 // ── module helpers ──────────────────────────────────────────────────────────

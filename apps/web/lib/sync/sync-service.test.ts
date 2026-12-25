@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEpisodeStates, DEFAULT_ACCOUNT_ID as accountId, SYNC_LOCAL_CONFIG_KEY as configKey,
   type WorkflowRepository, type NotificationEvent, type WorkflowRun } from "@media-track/workflow";
@@ -6,7 +9,7 @@ import {
   MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileActiveRuns, parseMobileFeedDigest, parseMobileSyncedLlm, runSyncCycle,
 } from "@media-track/workflow/sync";
 import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobile-testing/index.js";
-import { managedFixture, type ManagedFixture } from "./test-worker";
+import { managedFixture, windowsTestProtectedFiles, type ManagedFixture } from "./test-worker";
 import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
 import { managedAction } from "./v2-actions";
 import { MOUNT_KEY } from "./v2";
@@ -666,6 +669,72 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(next.accountState).toBe(state);
     if (state === "evicted") {
       expect(staleSyncSuccess("done", deviceSummary(next))).toBe(true);
+    }
+  });
+});
+
+describe("windowsTestProtectedFiles contract", () => {
+  it("enforces create / get / destroy / duplicate create / invalid id invariants", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "mediary-win-keys-"));
+    const root = join(baseDir, "keys");
+    const keys = windowsTestProtectedFiles(root);
+    const id = "0123456789abcdef0123456789abcdef";
+
+    try {
+      // Idempotent destroy before root directory even exists
+      const emptyBefore = await keys("destroy", id);
+      expect(Buffer.isBuffer(emptyBefore)).toBe(true);
+      expect(emptyBefore.length).toBe(0);
+
+      // Invalid IDs rejected across all operations
+      for (const badId of ["", "too-short", "0123456789ABCDEF0123456789ABCDEF", "../0123456789abcdef0123456789abcd", id + "0"]) {
+        for (const op of ["create", "get", "destroy"] as const) {
+          await expect(keys(op, badId)).rejects.toThrow("Protected Sync storage is unavailable");
+        }
+      }
+
+      // create writes 32-byte key exclusively and get returns exact match
+      const created = await keys("create", id);
+      expect(Buffer.isBuffer(created)).toBe(true);
+      expect(created.length).toBe(32);
+      expect(readFileSync(join(root, id))).toEqual(created);
+      await expect(keys("get", id)).resolves.toEqual(created);
+
+      // Duplicate create fails with EEXIST and preserves original key
+      await expect(keys("create", id)).rejects.toMatchObject({ code: "EEXIST" });
+      await expect(keys("get", id)).resolves.toEqual(created);
+
+      // destroy deletes the key file and returns empty Buffer; second destroy is idempotent
+      const destroyed = await keys("destroy", id);
+      expect(Buffer.isBuffer(destroyed)).toBe(true);
+      expect(destroyed.length).toBe(0);
+      await expect(keys("get", id)).rejects.toMatchObject({ code: "ENOENT" });
+      const destroyedAgain = await keys("destroy", id);
+      expect(Buffer.isBuffer(destroyedAgain)).toBe(true);
+      expect(destroyedAgain.length).toBe(0);
+
+      // Corrupted non-32-byte file is rejected on get
+      const corruptId = "fedcba9876543210fedcba9876543210";
+      writeFileSync(join(root, corruptId), Buffer.alloc(16));
+      await expect(keys("get", corruptId)).rejects.toThrow("Protected Sync storage is unavailable");
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses windowsTestProtectedFiles in managedFixture when process.platform is win32", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const fixture = await managedFixture();
+      try {
+        const dev = fixture.device();
+        const started = await dev.start();
+        expect(started.access.view).toBe("cinema");
+      } finally {
+        await fixture.close();
+      }
+    } finally {
+      platformSpy.mockRestore();
     }
   });
 });

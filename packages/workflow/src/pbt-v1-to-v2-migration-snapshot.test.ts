@@ -194,6 +194,61 @@ describe("pre-v2 snapshot boundary", () => {
     await writeFile(foreign, gzipSync(foreignText));
     await expect(restore("--file", foreign, "--dry-run")).rejects.toThrow(/非 Mediary 表/);
   });
+
+  it("skips directory fsync on win32 to avoid NTFS EPERM while keeping strict directory fsync on non-win32", async () => {
+    const folder = join(dir, "backups");
+    let dirOpenCalls = 0;
+    vi.resetModules();
+    vi.doMock("node:fs/promises", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs/promises")>();
+      return {
+        ...actual,
+        open: async (path: Parameters<typeof actual.open>[0], flags?: Parameters<typeof actual.open>[1], mode?: Parameters<typeof actual.open>[2]) => {
+          if (String(path) === folder && flags === "r") {
+            dirOpenCalls += 1;
+            const handle = await actual.open(path, flags, mode);
+            return new Proxy(handle, {
+              get(target, prop, receiver) {
+                if (prop === "sync") {
+                  return async () => {
+                    const err = new Error("EPERM: operation not permitted, fsync") as NodeJS.ErrnoException;
+                    err.code = "EPERM";
+                    throw err;
+                  };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            });
+          }
+          return actual.open(path, flags, mode);
+        },
+      };
+    });
+
+    const platformSpy = vi.spyOn(process, "platform", "get");
+    try {
+      const { initializeWorkflowPostgresSchema: initWithMock } = await import("./postgres.js");
+
+      platformSpy.mockReturnValue("win32");
+      const win = legacyPool([["w1", '{"ok":true}']]);
+      await initWithMock(win.pool);
+      expect(dirOpenCalls).toBe(0);
+      expect(win.commands.at(-1)).toBe("COMMIT");
+      expect(await readdir(folder)).toEqual([expect.stringMatching(/^pre-v2-public-.+\.snapshot\.json\.gz$/)]);
+      await restore("--latest", "--dry-run");
+
+      platformSpy.mockReturnValue("linux");
+      const posix = legacyPool([["p1", '{"ok":true}']]);
+      await expect(initWithMock(posix.pool)).rejects.toThrow(/快照/);
+      expect(dirOpenCalls).toBe(1);
+      expect(posix.commands.at(-1)).toBe("ROLLBACK");
+    } finally {
+      platformSpy.mockRestore();
+      vi.doUnmock("node:fs/promises");
+      vi.resetModules();
+    }
+  });
 });
 
 // Opt into destructive testing only in a private, uniquely named test schema.
