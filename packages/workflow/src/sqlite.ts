@@ -106,6 +106,7 @@ import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
   SYNC_LOCAL_PRESENCE_SQL,
+  SYNC_PROJECTION_TABLES, syncProjectionColumns, type SyncProjectionTable, type SyncProjectionRow,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
@@ -471,9 +472,46 @@ export function createSqliteWorkflowRepository(options: { path: string }): Sqlit
   return new SqliteWorkflowRepository(new DatabaseCtor(options.path));
 }
 
+// better-sqlite3 treats ?NNN as named placeholders.
+function bindSync(values: unknown[]) {
+  const bindings: Record<number, unknown> = {};
+  for (let i = 0; i < values.length; i++) bindings[i + 1] = values[i];
+  return bindings;
+}
+
+function orderProjection(table: SyncProjectionTable, rows: SyncProjectionRow[]) {
+  const keys = SYNC_PROJECTION_TABLES[table][0].split(" ");
+  return rows.sort((a, b) => {
+    for (const key of keys) {
+      const x = a[key], y = b[key];
+      if (x === y) continue;
+      if (typeof x === "number" && typeof y === "number") return x - y;
+      // SQLite's default BINARY collation orders UTF-8, not UTF-16.
+      const left = String(x), right = String(y);
+      if (!/[\uD800-\uDFFF]/.test(left) && !/[\uD800-\uDFFF]/.test(right)) return left < right ? -1 : 1;
+      return Buffer.compare(Buffer.from(left), Buffer.from(right));
+    }
+    return 0;
+  });
+}
+
 export class SqliteWorkflowRepository implements WorkflowRepository {
+  private readonly syncStatements = new Map<string, Database.Statement>();
+  private readonly snapshots = new WeakMap<SyncProjection, { accountId: string; version: number; writes: number }>();
+
+  private syncStatement(sql: string) {
+    let statement = this.syncStatements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      if (this.syncStatements.size >= 128) this.syncStatements.delete(this.syncStatements.keys().next().value!);
+      this.syncStatements.set(sql, statement);
+    }
+    return statement;
+  }
+
   constructor(private readonly db: Database.Database) {
     this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SQLITE_SCHEMA);
     this.ensureMigrations();
@@ -528,6 +566,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   close(): void {
+    this.syncStatements.clear();
     this.db.close();
   }
 
@@ -1563,16 +1602,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
-    return (this.db.prepare(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = ? AND logical_key = ?`)
+    return (this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = ? AND logical_key = ?`)
       .get(key.accountId, key.coll, key.logicalKey) as SyncStateRow | undefined) ?? null;
   }
 
   async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
-    return this.db.prepare(`${SYNC_STATE_SELECT} WHERE account_id = ? ORDER BY coll, logical_key`).all(accountId) as SyncStateRow[];
+    return this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? ORDER BY coll, logical_key`).all(accountId) as SyncStateRow[];
   }
 
   async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
-    return this.db.prepare(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = 'lease' AND logical_key GLOB 'acquire:*'`)
+    return this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = 'lease' AND logical_key GLOB 'acquire:*'`)
       .all(accountId) as SyncStateRow[];
   }
 
@@ -1584,22 +1623,22 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
     const args = [input.remoteRev, input.pushedHash, input.accountId, input.coll, input.logicalKey];
     const guarded = input.expectedConfig !== undefined;
-    return this.db.prepare("UPDATE sync_state SET remote_rev = ?1, pushed_hash = ?2 WHERE account_id = ?3 AND coll = ?4 AND logical_key = ?5" +
+    return this.syncStatement("UPDATE sync_state SET remote_rev = ?1, pushed_hash = ?2 WHERE account_id = ?3 AND coll = ?4 AND logical_key = ?5" +
       (guarded ? " AND local_hash = ?2 AND EXISTS (SELECT 1 FROM account_settings WHERE account_id = ?3 AND key = ?6 AND value = ?7)" : ""))
-      .run(Object.fromEntries([...args, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])].map((v, i) => [i + 1, v]))).changes === 1;
+      .run(bindSync([...args, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])])).changes === 1;
   }
 
   async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
     return this.db.transaction(() => {
       if (guard) {
-        const current = this.db.prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+        const current = this.syncStatement("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
           .get(accountId, SYNC_LOCAL_CONFIG_KEY) as { value: string } | undefined;
         if ((current?.value ?? null) !== guard.expectedConfig) return false;
       }
-      const upsert = this.db.prepare(
+      const upsert = this.syncStatement(
         "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
       );
-      this.db.prepare("DELETE FROM sync_state WHERE account_id = ?").run(accountId);
+      this.syncStatement("DELETE FROM sync_state WHERE account_id = ?").run(accountId);
       if (replacementConfig !== undefined) upsert.run(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
       for (const { key, value } of guard?.settings ?? []) upsert.run(accountId, key, value);
       return true;
@@ -1607,42 +1646,113 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   private readSyncProjectionRows(accountId: string): SyncProjection {
-    return Object.fromEntries(syncProjectionTables.map(table => [table,
-      this.db.prepare(readSyncProjectionSql(table, "?1")).all({ 1: accountId }),
-    ])) as SyncProjection;
+    return Object.fromEntries(syncProjectionTables.map(table => [table, this.readProjectionTable(table, accountId)])) as SyncProjection;
+  }
+
+  private readProjectionTable(table: SyncProjectionTable, accountId: string) {
+    return this.syncStatement(readSyncProjectionSql(table, "?1")).all({ 1: accountId }) as SyncProjectionRow[];
+  }
+
+  private generation(accountId: string) {
+    const version = this.syncStatement("PRAGMA data_version").pluck().get() as number;
+    const writes = this.syncStatement("SELECT total_changes()").pluck().get() as number;
+    return { accountId, version, writes };
+  }
+
+  // Bind the stamp to this connection, account and immutable snapshot only.
+  // A clone, another connection or an enclosing transaction cannot reuse it.
+  private stamp(rows: SyncProjection, generation: ReturnType<SqliteWorkflowRepository["generation"]>) {
+    for (const table of syncProjectionTables) if (!Object.isFrozen(rows[table])) {
+      for (const row of rows[table]) Object.freeze(row);
+      Object.freeze(rows[table]);
+    }
+    this.snapshots.set(Object.freeze(rows), generation);
+    return rows;
   }
 
   async readSyncProjection(accountId: string): Promise<SyncProjection> {
-    return this.db.transaction(() => this.readSyncProjectionRows(accountId))();
+    if (this.db.inTransaction) return this.readSyncProjectionRows(accountId);
+    return this.db.transaction(() => {
+      const generation = this.generation(accountId);
+      return this.stamp(this.readSyncProjectionRows(accountId), generation);
+    })();
   }
 
   async readSyncLocalPresence(accountId: string) {
-    const row = this.db.prepare(SYNC_LOCAL_PRESENCE_SQL).get({ 1: accountId }) as { localLibrary: number; localDrives: number };
+    const row = this.syncStatement(SYNC_LOCAL_PRESENCE_SQL).get({ 1: accountId }) as { localLibrary: number; localDrives: number };
     return { localLibrary: !!row.localLibrary, localDrives: !!row.localDrives };
   }
 
   private runSyncProjectionStatement(sql: string, values: unknown[]): number {
-    // better-sqlite3 treats ?NNN as named placeholders.
-    return this.db.prepare(sql).run(Object.fromEntries(values.map((v, i) => [i + 1, v]))).changes;
+    return this.syncStatement(sql).run(bindSync(values)).changes;
   }
 
   async commitSyncProjection(batch: SyncProjectionCommit): Promise<SyncProjection | null> {
+    const nested = this.db.inTransaction;
     const raced = new Error("Sync projection changed during reconciliation");
     try {
       return this.db.transaction(() => {
-        if (batch.guard && !this.db.prepare("SELECT 1 FROM account_settings WHERE account_id=? AND key=? AND value=?")
+        if (batch.guard && !this.syncStatement("SELECT 1 FROM account_settings WHERE account_id=? AND key=? AND value=?")
           .get(batch.accountId, batch.guard.key, batch.guard.value)) throw raced;
-        if (JSON.stringify(this.readSyncProjectionRows(batch.accountId)) !== JSON.stringify(batch.expected)) throw raced;
+        const stamp = this.snapshots.get(batch.expected);
+        const start = this.generation(batch.accountId);
+        const fast = !nested && stamp?.accountId === batch.accountId && stamp.version === start.version && stamp.writes === start.writes;
+        if (!fast && JSON.stringify(this.readSyncProjectionRows(batch.accountId)) !== JSON.stringify(batch.expected)) throw raced;
+        const refresh = new Set<SyncProjectionTable>();
+        const inserts = new Map<SyncProjectionTable, SyncProjectionRow[]>();
+        let incremental = fast;
         for (const state of batch.states) {
           const { sql, values } = syncStateWriteStatement(state, true);
           if (this.runSyncProjectionStatement(sql, values) !== 1) throw raced;
         }
-        for (const change of batch.changes) for (const statement of syncProjectionStatements(change, true)) {
-          if (statement.guardEmpty) {
-            if (this.db.prepare(statement.sql).get(Object.fromEntries(statement.values.map((v, i) => [i + 1, v])))) throw raced;
-          } else this.runSyncProjectionStatement(statement.sql, statement.values);
+        for (const change of batch.changes) {
+          const { table, before, after } = change;
+          // Season removal also withdraws messages and may delete shared titles.
+          // A new season can reveal pre-existing, formerly out-of-scope files.
+          if (table === "tracked_seasons") {
+            if (before || !after) incremental = false;
+            else {
+              refresh.add("media_titles");
+              if (this.syncStatement("SELECT 1 FROM episode_states WHERE tracked_season_id=? AND connected_storage_id=? " +
+                "UNION ALL SELECT 1 FROM episode_copies WHERE tracked_season_id=? AND storage_id=? LIMIT 1")
+                .get(after.id, after.connected_storage_id, after.id, after.connected_storage_id)) incremental = false;
+            }
+          }
+          // Keep the canonical SQL filters for shared titles, settings and
+          // updates/deletes. For inserts SQLite RETURNING supplies exact column
+          // affinity, NULLs, integer booleans and lossless 64-bit text casts.
+          if (before || table === "media_titles" || table === "account_settings" || table === "dead_links") refresh.add(table);
+          for (const { sql, values, guardEmpty } of syncProjectionStatements(change, true)) {
+            if (guardEmpty) {
+              if (this.syncStatement(sql).get(bindSync(values))) throw raced;
+            } else if (incremental && !refresh.has(table)) {
+              const row = this.syncStatement(sql + " RETURNING " + syncProjectionColumns(table, "")).get(bindSync(values)) as SyncProjectionRow;
+              if (!inserts.has(table)) inserts.set(table, []);
+              inserts.get(table)!.push(row);
+            } else this.runSyncProjectionStatement(sql, values);
+          }
         }
-        return batch.changes.length ? this.readSyncProjectionRows(batch.accountId) : batch.expected;
+        const end = this.generation(batch.accountId);
+        // Triggers or cascades can affect tables outside the explicit diff.
+        if (end.writes - start.writes !== batch.states.length + batch.changes.length) incremental = false;
+        if (!incremental) {
+          const rows = this.readSyncProjectionRows(batch.accountId);
+          return nested ? rows : this.stamp(rows, end);
+        }
+        const next = { ...batch.expected };
+        for (const table of refresh) next[table] = this.readProjectionTable(table, batch.accountId);
+        for (const table of syncProjectionTables) {
+          const rows = inserts.get(table);
+          if (!rows) continue;
+          if (refresh.has(table)) continue;
+          const episode = table === "episode_copies" || table === "episode_states";
+          const scope = table === "episode_copies" ? "storage_id" : "connected_storage_id";
+          const seasons = episode && new Set(next.tracked_seasons.map(s => JSON.stringify([s.id, s.connected_storage_id])));
+          const visible = rows.filter(r => seasons
+            ? seasons.has(JSON.stringify([r.tracked_season_id, r[scope]])) : r.account_id === batch.accountId);
+          next[table] = orderProjection(table, [...next[table], ...visible]);
+        }
+        return this.stamp(next, end);
       }).immediate();
     } catch (error) {
       if (error === raced) return null;

@@ -43,7 +43,15 @@ function nearSyncQuota(states: ReadonlyMap<string, SyncStateRow>): boolean {
   }
   return false;
 }
-const decode = (row: SyncStateRow) => JSON.parse(row.envelopeJson) as SyncEnvelope;
+const decoded = new WeakMap<SyncStateRow, SyncEnvelope>();
+function decode(row: SyncStateRow): SyncEnvelope {
+  let value = decoded.get(row);
+  if (!value) {
+    value = JSON.parse(row.envelopeJson) as SyncEnvelope;
+    decoded.set(row, value);
+  }
+  return value;
+}
 const updatedAt = (hlc: string) => new Date(Number(hlc.slice(0, 15))).toISOString();
 const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, season: 2, connector: 3, connector_secret: 4, setting: 6 };
 const UNPROJECTED = null;
@@ -84,10 +92,12 @@ export async function commitRuntimeRecord(input: {
 
 /** The SQL backends implement the same guarded transaction over the live tables,
  * full envelopes, and the page cursor. Subtitle bytes are written before that
- * transaction and only made visible to readers once their DB rows commit. */
+ * transaction except on viewers, which hydrate verified files on first read. */
 export class RepositorySyncAdapter implements SyncStorageAdapter {
   private projection!: Projection;
   private states = new Map<string, SyncStateRow>();
+  private readonly waiting = new Map<string, Set<string>>();
+  private readonly personalIds = new Set<string>();
   private checkpoint!: SyncCheckpoint;
   private readonly rootDir: string;
   private origins: ReturnType<typeof referencesOf> = [];
@@ -105,8 +115,11 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   async loadCheckpoint(): Promise<SyncCheckpoint> {
     const [rows, states] = await Promise.all([this.repo.readSyncProjection!(this.accountId), this.repo.listSyncStateRecords!(this.accountId)]);
     this.projection = new Projection(this.accountId, rows);
-    if (this.options?.managed) this.origins = referencesOf(states);
+    if (this.options?.managed) this.origins = referencesOf(states).filter(r => r.coll === "drive" || personal(r.coll, r.key));
     this.states = new Map(states.flatMap(row => isSyncCollection(row.coll) ? [[entity(row.coll, row.logicalKey), row]] : []));
+    this.waiting.clear();
+    this.personalIds.clear();
+    for (const [id, row] of this.states) this.indexState(id, row);
     const config = this.config();
     let hlc = isHlc(config.hlc) ? config.hlc : null;
     for (const row of this.states.values()) {
@@ -300,15 +313,21 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const envelope = prior ? mergeSyncEnvelope(coll, prior, next) : next;
       view.set(id, { envelope, baseline });
     };
-    for (const [id, r] of this.states) if (!incoming.has(id) && personal(r.coll, r.logicalKey)) add(r.coll, decode(r), r.projectionHash);
+    for (const id of this.personalIds) if (!incoming.has(id)) {
+      const r = this.states.get(id)!;
+      add(r.coll, decode(r), r.projectionHash);
+    }
     for (const r of batch?.records ?? []) add(r.coll, r.envelope);
     return view;
   }
 
   private state(coll: SyncCollection, envelope: SyncEnvelope, projectionHash: string | null,
     prior: SyncStateRow | undefined, remoteRev: number, pushedHash: string | null): SyncStateWrite {
-    return { accountId: this.accountId, coll, logicalKey: envelope.logicalKey, remoteRev, localHash: envelopeHash(envelope),
-      pushedHash, envelopeJson: canonicalJsonStringify(envelope), updatedAt: updatedAt(envelope.hlc), projectionHash, expectedLocalHash: prior?.localHash ?? null };
+    const envelopeJson = canonicalJsonStringify(envelope);
+    const row = { accountId: this.accountId, coll, logicalKey: envelope.logicalKey, remoteRev, localHash: wireHash(envelopeJson),
+      pushedHash, envelopeJson, updatedAt: updatedAt(envelope.hlc), projectionHash, expectedLocalHash: prior?.localHash ?? null };
+    decoded.set(row, envelope);
+    return row;
   }
 
   async getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null> {
@@ -361,19 +380,53 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     if (row) Object.assign(row, { remoteRev: receipt.remoteRev, pushedHash: receipt.pushedHash });
   }
 
+  private storedTitle(id: string) {
+    const row = this.states.get(id);
+    return row?.coll === "title" && !decode(row).deleted;
+  }
+
+  private waitFor(parent: string, id: string) {
+    let children = this.waiting.get(parent);
+    if (!children) this.waiting.set(parent, children = new Set());
+    children.add(id);
+  }
+
+  private indexState(id: string, row: SyncStateRow) {
+    if (this.options?.managed && personal(row.coll, row.logicalKey)) this.personalIds.add(id);
+    if (row.projectionHash !== UNPROJECTED || !isSyncCollection(row.coll) || !deferredCollections.has(row.coll) ||
+        primaryMobileRecord(row.coll, row.logicalKey) || decode(row).deleted) return;
+    const parent = this.projection.missingParent(row.coll, decode(row), key => this.storedTitle(key));
+    // A title without seasons is materialized lazily by Projection.apply("season").
+    if (parent || row.coll !== "title" && row.coll !== "setting") this.waitFor(parent ?? "", id);
+  }
+
   async applyRemoteBatch(batch: SyncApplyBatch): Promise<void> {
     const incoming = new Map(batch.records.map(record => [entity(record.coll, record.envelope.logicalKey), record]));
     for (const record of incoming.values()) if (record.expectedLocalHash !==
       (this.mergeCandidate(record.coll, record.envelope.logicalKey)?.localHash ?? null)) throw new SyncLocalRaceError();
     const current = this.projection.collect();
-    const pending = new Map([...this.states].flatMap(([id, row]) => {
-      if (!isSyncCollection(row.coll) || row.projectionHash !== UNPROJECTED || incoming.has(id)) return [];
-      const envelope = decode(row);
-      // Rows received before a parent (e.g. a drive or title) remain durable and
-      // are retried after that parent arrives on a subsequent Worker page.
-      return envelope.deleted || !deferredCollections.has(row.coll) || primaryMobileRecord(row.coll, row.logicalKey)
-        ? [] : [[id, { coll: row.coll, envelope }] as const];
-    }));
+    const pending = new Map<string, { coll: SyncCollection; envelope: SyncEnvelope }>();
+    // Wake only children of this page's parents. Set iteration visits newly
+    // added seasons too, so their copies and episodes land in this same CAS.
+    const parents = new Set(["", ...incoming.keys()]);
+    const available = (id: string) => parents.has(id) || this.storedTitle(id);
+    for (const parent of parents) {
+      const children = this.waiting.get(parent);
+      if (!children) continue;
+      this.waiting.delete(parent);
+      for (const id of children) {
+        const row = this.states.get(id);
+        if (incoming.has(id) || !row || row.projectionHash !== UNPROJECTED || !isSyncCollection(row.coll)) continue;
+        const envelope = decode(row);
+        if (envelope.deleted) continue;
+        const missing = this.projection.missingParent(row.coll, envelope, available);
+        if (missing) this.waitFor(missing, id);
+        else {
+          pending.set(id, { coll: row.coll, envelope });
+          parents.add(id);
+        }
+      }
+    }
     const work = [...new Map([...pending, ...incoming]).entries()].sort(([, a], [, b]) => (rank[a.coll] ?? 5) - (rank[b.coll] ?? 5));
     const workspace: Parameters<typeof applyWorkspaceProjection>[1][number][] = [];
     let leaseUpdate: { observedLease: { holderDeviceId: string | null; expiresAtMs: number | null }; leaseGrant?: null; leaseValidUntilLocalMs?: null } | undefined;
@@ -422,10 +475,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     for (const [id, { coll, envelope }] of work) if (coll === "setting" && !(this.options?.managed && personal(coll, envelope.logicalKey))) {
       this.projection.apply(coll, envelope, current.get(id));
     }
-    const household = this.household(batch);
+    const household = batch.records.some(r => personal(r.coll, r.envelope.logicalKey)) ? this.household(batch) : null;
     for (const { coll, envelope } of incoming.values()) if (this.options?.managed && personal(coll, envelope.logicalKey)) {
       const id = entity(coll, householdKey(envelope.logicalKey));
-      this.projection.apply(coll, household.get(id)!.envelope, current.get(id));
+      this.projection.apply(coll, household!.get(id)!.envelope, current.get(id));
     }
     const projected = this.projection.collect();
     const writes: SyncStateWrite[] = [];
@@ -458,11 +511,16 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     // A parent tombstone, connector change, or the derived topic index can also
     // change materialized data for an entity that was not on this page. Update
     // its projection baseline without inventing a local author or erasing evidence.
-    for (const [id, row] of this.states) {
+    const affected = new Set([...current.keys(), ...projected.keys(), ...this.personalIds]);
+    for (const id of affected) {
       if (incoming.has(id)) continue;
+      const row = this.states.get(id);
+      if (!row) continue;
       const visible = this.options?.managed && isSyncCollection(row.coll) ? entity(row.coll, householdKey(row.logicalKey)) : id;
       const old = current.get(visible), next = projected.get(visible);
       if (!old && !next) continue;
+      if (old?.row && old.row === next?.row && row.projectionHash !== null &&
+          (row.coll === "copy" || row.coll === "title" || row.coll === "season" || row.coll === "subtitle")) continue;
       const baseline = next ? payloadHash(next.payload) : UNPROJECTED;
       if (row.projectionHash === baseline) continue;
       // An unrelated pull must not acknowledge a quota-deferred local title edit.
@@ -472,7 +530,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     // New conflict files have no sync_state record yet. Author them on the next
     // cycle so an identical replay will not produce duplicate copies.
     const candidates = new Map(batch.blobs.map(blob => [blob.sha256, blob.bytes]));
-    const changes = this.projection.changes();
+    const changes = this.projection.changes(["local_subtitles"]);
     const staged: string[] = [];
     try {
       for (const change of changes) if (change.table === "local_subtitles" && change.after) {
@@ -489,6 +547,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         }
       }
       await this.commit(writes, batch.checkpoint, leaseUpdate);
+      for (const id of pending.keys()) {
+        const row = this.states.get(id)!;
+        if (row.projectionHash === UNPROJECTED) this.indexState(id, row);
+      }
     } catch (error) {
       await Promise.all(staged.map(key => this.unlinkSubtitle(key)));
       throw error;
@@ -509,9 +571,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       throw new SyncLocalRaceError();
     }
     for (const row of states) this.states.set(entity(row.coll as SyncCollection, row.logicalKey), row);
-    if (refs.length) this.origins.push(...referencesOf(refs));
+    if (refs.length) this.origins.push(...referencesOf(refs).filter(r => r.coll === "drive"));
     this.checkpoint = checkpoint;
     this.projection = new Projection(this.accountId, next);
+    for (const row of states) this.indexState(entity(row.coll as SyncCollection, row.logicalKey), row);
   }
 
   async isBlobReferenced(sha256: string): Promise<boolean> {
@@ -523,12 +586,14 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     return false;
   }
 
+  async deferBlob(_sha256: string): Promise<boolean> { return this.options?.managed?.role === "viewer"; }
+
   async hasBlob(sha256: string): Promise<boolean> { return !!await this.readBlob(sha256); }
 
   async readBlob(sha256: string): Promise<Uint8Array | null> {
     for (const row of this.projection.before.local_subtitles) if (row.sha256 === sha256) {
       const bytes = await readLocalSubtitleFile({ rootDir: this.rootDir, storageKey: String(row.storage_key) });
-      if (bytes && wireHashBytes(bytes) === sha256) return bytes;
+      if (bytes && bytes.length === Number(row.size_bytes) && wireHashBytes(bytes) === sha256) return bytes;
     }
     return null;
   }
@@ -537,7 +602,11 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const row = change.after!;
     const storageKey = String(row.storage_key), sha256 = String(row.sha256);
     const local = await readLocalSubtitleFile({ rootDir: this.rootDir, storageKey });
-    if (local && wireHashBytes(local) === sha256) return;
+    if (local && wireHashBytes(local) === sha256) {
+      if (local.length !== Number(row.size_bytes)) throw new Error("Invalid synced subtitle size");
+      return;
+    }
+    if (!candidates.has(sha256) && await this.deferBlob(sha256)) return;
     const bytes = candidates.get(sha256) ?? await this.readBlob(sha256);
     if (!bytes || bytes.byteLength !== Number(row.size_bytes)) throw new Error("Missing or invalid synced subtitle bytes");
     await writeSyncedLocalSubtitleFile({ rootDir: this.rootDir, storageKey, sha256, bytes });

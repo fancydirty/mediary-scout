@@ -28,6 +28,7 @@ export interface DeviceSource {
   draining?: boolean;
   needsEmail?: boolean;
   preparingActive?: boolean;
+  syncProgress?: { pulled: number; hasMore: boolean };
   preparingError?: string;
   devices?: { slot: string; role: Role; kind: string; self: boolean; lastSeenAt: number; ownerVerified?: boolean }[];
 }
@@ -69,6 +70,10 @@ export function deviceSummary(source: DeviceSource) {
     passEnd: source.passEnd, purgeAt: source.purgeAt ?? null, accountState: source.accountState,
     deletionPending: !!source.deletionPending, legacy: !!source.legacy, hasCinema: !!source.hasCinema, hasLocalLibrary: !!source.hasLocalLibrary,
     hasLocalDrives: !!source.hasLocalDrives, needsEmail: !!source.needsEmail, draining: !!source.draining,
+    ...(source.syncProgress && Number.isSafeInteger(source.syncProgress.pulled) && source.syncProgress.pulled >= 0 &&
+      typeof source.syncProgress.hasMore === "boolean" && {
+        syncProgress: { pulled: source.syncProgress.pulled, hasMore: source.syncProgress.hasMore },
+      }),
     ...(source.preparingActive ? { preparingActive: true } : {}),
     ...(source.preparingError ? { preparingError: source.preparingError } : {}),
     holder, mayBill: surface !== "mobile" && holder && source.mayBill,

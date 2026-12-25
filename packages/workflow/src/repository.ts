@@ -394,9 +394,14 @@ export const SYNC_LOCAL_PRESENCE_SQL = `SELECT
     OR EXISTS (SELECT 1 FROM playback_progress WHERE account_id = $1)) AS "localLibrary",
   EXISTS (SELECT 1 FROM connected_storages WHERE account_id = $1) AS "localDrives"`;
 
-export function readSyncProjectionSql(table: SyncProjectionTable, param: string): string {
+export function syncProjectionColumns(table: SyncProjectionTable, prefix: string): string {
   const columns = SYNC_PROJECTION_TABLES[table].join(" ").split(" ");
-  const select = columns.map(c => ["position_ticks", "duration_ticks", "size_bytes"].includes(c) ? `CAST(t.${c} AS TEXT) AS ${c}` : `t.${c}`).join(", ");
+  return columns.map(c => ["position_ticks", "duration_ticks", "size_bytes"].includes(c)
+    ? `CAST(${prefix}${c} AS TEXT) AS ${c}` : prefix + c).join(", ");
+}
+
+export function readSyncProjectionSql(table: SyncProjectionTable, param: string): string {
+  const select = syncProjectionColumns(table, "t.");
   const seasonScope = `s.account_id = ${param}`;
   const where = table === "media_titles" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = t.id AND ${seasonScope})`
     : table === "episode_states" || table === "episode_copies" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.id = t.tracked_season_id AND s.connected_storage_id = t.${table === "episode_states" ? "connected_storage_id" : "storage_id"} AND ${seasonScope})`

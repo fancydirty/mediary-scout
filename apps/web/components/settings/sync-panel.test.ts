@@ -7,7 +7,7 @@ import { deviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { CinemaAccountProvider, submitSyncRequest, syncError } from "./sync-client";
 import * as syncClient from "./sync-client";
-import { consentSignature, DriveChoices, leaveLabel, resolveUnjoinedHostAction, staleSyncSuccess, SyncDialogs } from "./sync-dialogs";
+import { joinProgressLabel, consentSignature, DriveChoices, leaveLabel, resolveUnjoinedHostAction, staleSyncSuccess, SyncDialogs } from "./sync-dialogs";
 import { normalizeTvCode, needsTvReplacement, TvSeats } from "./sync-tv";
 import { buildRoster } from "../../lib/sync/roster";
 import { managedAction } from "../../lib/sync/v2-actions";
@@ -81,6 +81,17 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("v2 account and device controls", () => {
+  it("reports only committed page counts during join, without exposing the cursor", () => {
+    const unjoined = { ...solo, phase: "account", hasCinema: true, passEnd: active.passEnd, mayBill: true };
+    expect(renderConsent(unjoined)).not.toContain("m2-sync-progress");
+    expect(renderConsent(unjoined, "join-viewer")).toContain("正在验证席位并连接影院…");
+    const syncProgress = { pulled: 4500, hasMore: true, cursor: 9000 };
+    const status = deviceSummary({ ...unjoined, syncProgress });
+    expect(status.syncProgress).toEqual({ pulled: 4500, hasMore: true });
+    expect(joinProgressLabel(status.syncProgress)).toBe("正在同步加密片库 · 已接收 4,500 条记录…");
+    expect(joinProgressLabel({ pulled: 4597, hasMore: false })).toBe("正在挂载片库 · 已接收 4,597 条记录…");
+    expect(deviceSummary({ ...unjoined, syncProgress: { ...syncProgress, pulled: -1 } }).syncProgress).toBeUndefined();
+  });
   it("offers local and email (without desktop webcam scan) on first desktop launch", () => {
     const html = render(solo, createElement(CinemaWelcome, { desktop: true }));
     expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(2);

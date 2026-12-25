@@ -1,10 +1,10 @@
 import { hostname } from "node:os";
 import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
-import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
+import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
-  type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
-  base64UrlToBytes, deriveCinemaKeys, resolveSyncOrigin, runSyncCycle, sha256Hex,
+  type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
+  base64UrlToBytes, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
@@ -25,6 +25,7 @@ import { buildRoster } from "./roster";
 import { cancelOrder, viewOrders, routeOrder, type AcquisitionOrder, type LocalAcquisitionResult } from "./acquisition-router";
 
 export const MOUNT_KEY = "sync:v2:mount";
+type SubtitleFile = Pick<LocalSubtitle, "storageKey" | "sha256" | "sizeBytes">;
 type Phase = "standalone" | "account" | "preview" | "preparing" | "mounted" | "purge_pending" | "removed";
 type Member = CinemaIdentity & { role: DeviceGrant["role"]; ready: boolean; ownerSlot: string | null;
   vaultId: string; evidence: Evidence; secrets: string; ownerVerified?: boolean };
@@ -150,6 +151,10 @@ export class ManagedCinema {
   private bucket = new AbortController();
   private activeWrites = 0;
   private destructiveInFlight = false;
+  private syncProgress: ManagedSummary["syncProgress"];
+  private readonly subtitleDownloads = new Map<string, Promise<Uint8Array>>();
+  private readonly subtitlePathWrites = new Map<string, Promise<void>>();
+  private readonly subtitleWrites = new Set<Promise<void>>();
   private counts: { pulled: number; pushed: number; remainingConflicts: number; skippedOversized: number } | undefined;
   get lastCycle() { return this.counts; }
   private lastView = "";
@@ -387,6 +392,8 @@ export class ManagedCinema {
   }
   private invalidate() {
     this.bucket.abort();
+    this.subtitleDownloads.clear();
+    this.subtitlePathWrites.clear();
     this.bucket = new AbortController();
     this.options.invalidate?.();
   }
@@ -503,6 +510,7 @@ export class ManagedCinema {
       mayDispatch: decision.mayDispatch, mayRunCinemaJobs: decision.mayRunCinemaJobs,
       needsEmail: !holder && (!!auth?.account || !!m?.ownerVerified),
       hasCinema: !!m || !!auth?.account?.cinema, hasLocalLibrary: !!auth?.localLibrary, hasLocalDrives: !!auth?.localDrives,
+      ...(this.syncProgress && { syncProgress: this.syncProgress }),
       draining: !!auth?.draining, deletionPending: this.deletionPending,
       ...(this.disk.phase === "preparing" && this.preparingActive ? { preparingActive: true } : {}),
       ...(this.disk.phase === "preparing" && !this.preparingActive && this.preparingFailure ? { preparingError: this.preparingFailure } : {}),
@@ -742,9 +750,82 @@ export class ManagedCinema {
     await this.save();
   }
 
+  async ensureLocalSubtitleFile(file: SubtitleFile): Promise<Uint8Array | null> {
+    if (!this.activeDirectory || !permits(this.inspect().decision)) return null;
+    try {
+      return await this.materializeSubtitle(file);
+    } catch (err) {
+      if ((err instanceof SyncHttpError && err.status === 404) || err instanceof SyncCryptoError) return null;
+      throw err;
+    }
+  }
+
+  private async materializeSubtitle({ storageKey, sha256, sizeBytes }: SubtitleFile,
+    host?: Awaited<ReturnType<ManagedCinema["context"]>>) {
+    const { partitionId, signal, directory } = this;
+    const expectedScope = this.viewScope();
+    const current = () => !signal.aborted && !this.stopped && this.partitionId === partitionId &&
+      (host ? this.preparingHost && this.db?.repo === host.repo : !!this.activeDirectory && permits(this.inspect().decision));
+    if (!directory || !current()) return null;
+    const rootDir = resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: directory });
+    const local = await readLocalSubtitleFile({ rootDir, storageKey });
+    if (local && await sha256Hex(local) === sha256) return local.length === sizeBytes && current() ? local : null;
+    if (!current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
+    // Identical content may belong to several different per-title paths.
+    const key = partitionId + ":" + sha256;
+    let download = this.subtitleDownloads.get(key);
+    if (!download) {
+      download = (async () => {
+        const ctx = host ?? await this.context();
+        if (!current()) throw unavailable();
+        try {
+          return await downloadSyncBlob({ client: ctx.client, keys: ctx.grant.keys, sha256 });
+        } catch (err) {
+          if (!host && !signal.aborted && !this.stopped && this.partitionId === partitionId &&
+              (revoked(err) || expired(err) || (err instanceof SyncHttpError && err.code === "needs_host"))) {
+            await this.exclusive(() => this.failure(err, expectedScope)).catch(() => {});
+          }
+          throw err;
+        }
+      })();
+      this.subtitleDownloads.set(key, download);
+    }
+    try {
+      const bytes = await download;
+      if (bytes.byteLength !== sizeBytes || !current() || (!host && this.inspect().decision.access.view !== "cinema")) return null;
+      const writeKey = `${partitionId}:${storageKey}:${sha256}`;
+      let write = this.subtitlePathWrites.get(writeKey);
+      if (!write) {
+        const task = writeSyncedLocalSubtitleFile({ rootDir, storageKey, sha256, bytes });
+        this.subtitleWrites.add(task);
+        write = task.finally(() => {
+          this.subtitleWrites.delete(task);
+          if (this.subtitlePathWrites.get(writeKey) === write) this.subtitlePathWrites.delete(writeKey);
+        });
+        this.subtitlePathWrites.set(writeKey, write);
+      }
+      await write;
+      return current() ? bytes : null;
+    } finally {
+      if (this.subtitleDownloads.get(key) === download) this.subtitleDownloads.delete(key);
+    }
+  }
+
   private async replica(pullOnly = false) {
+    try { return await this.runReplica(pullOnly); }
+    finally {
+      this.syncProgress = undefined;
+      this.bumpRevision();
+    }
+  }
+
+  private async runReplica(pullOnly: boolean) {
     const { grant, client, repo, accountId } = await this.context();
     const result = await runSyncCycle({ keys: grant.keys, client, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
+      onProgress: ({ pulled, hasMore }) => {
+        this.syncProgress = { pulled, hasMore };
+        this.bumpRevision();
+      },
       adapter: new RepositorySyncAdapter(repo, accountId, grant.slot, {
         rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: this.directory! }), vaultId: grant.vaultId, configGeneration: grant.hostEpoch,
         ...(grant.role === "host" && !pullOnly && (this.disk.phase === "mounted" || grant.hostEpoch === 1) ? {
@@ -788,6 +869,16 @@ export class ManagedCinema {
   private async activateHost() {
     const result = await this.replica();
     const ctx = await this.context();
+    // The viewer cursor can already be past every subtitle record. Hydrate
+    // those files before advertising readiness or accepting any host work.
+    const subtitles = await ctx.repo.listAllLocalSubtitles!(this.profile);
+    for (let i = 0; i < subtitles.length; i += 4) {
+      const group = await Promise.allSettled(subtitles.slice(i, i + 4).map(file => this.materializeSubtitle(file, ctx)));
+      for (const item of group) {
+        if (item.status === "rejected") throw item.reason;
+        if (!item.value) throw new CinemaError("missing_subtitle");
+      }
+    }
     if (ctx.grant.hostEpoch > 1) {
       const { ticket } = await readHostTicket(ctx.repo, this.profile);
       if (Array.isArray(ticket?.times) && ticket.hostEpoch < ctx.grant.hostEpoch) {
@@ -1033,6 +1124,8 @@ export class ManagedCinema {
     this.options.afterDestroyKey?.();
     // Includes the SQLite WAL/SHM, thumbnails, subtitle chunks and any
     // unacknowledged edits. Never call deleteRecord/deleteBlob on this path.
+    // A rename already in progress must settle before removing its directory.
+    await Promise.allSettled(this.subtitleWrites);
     if (partition) await erasePartition(this.options, partition);
     await this.save({ phase: removed ? "removed" : "standalone", ...(remoteReleasePending ? { remoteReleasePending } : {}) });
   }

@@ -54,6 +54,39 @@ function Summary({ title, children, body }: { title: string; children: ReactNode
   return <><DialogTitle>{title}</DialogTitle><DialogDescription>{body}</DialogDescription>{children}</>;
 }
 
+export function joinProgressLabel(progress?: DeviceSummary["syncProgress"]) {
+  if (!progress?.pulled) return "正在验证席位并连接影院…";
+  const stage = progress.hasMore ? "正在同步加密片库" : "正在挂载片库";
+  return `${stage} · 已接收 ${progress.pulled.toLocaleString("zh-CN")} 条记录…`;
+}
+
+function JoinProgress() {
+  const [progress, setProgress] = useState<DeviceSummary["syncProgress"]>();
+  useEffect(() => {
+    // A join owns the account action lock. Read only the status projection
+    // here, without replacing the provider's current account or dialog.
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const res = await fetch("/api/sync/status", { cache: "no-store", credentials: "same-origin", signal });
+        const data = res.ok && await res.json();
+        const next = data?.status?.syncProgress;
+        if (!signal.aborted && data.ok && Number.isSafeInteger(next?.pulled) && next.pulled >= 0 && typeof next.hasMore === "boolean") {
+          setProgress(next);
+        }
+      } catch { /* A missed status sample does not fail the join. */ }
+      if (!signal.aborted) timer = setTimeout(() => { void poll(); }, 350);
+    }
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, []);
+  return <div className="m2-sync-progress tabular-nums" role="status" aria-atomic="true">
+    {joinProgressLabel(progress)}<span aria-hidden="true" />
+  </div>;
+}
+
 function Receipt() {
   const { run, busy, close, refresh, error, account } = useCinemaAccount();
   const [result, setResult] = useState(account?.deletion);
@@ -127,6 +160,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     start === "account" || start === "roster" || start === "checkout";
   const active = useRef(true);
   const disabled = !!busy;
+  const progress = ["join-viewer", "preview", "join", "redeem"].includes(busy) && <JoinProgress key={busy} />;
   const stale = staleSyncSuccess(step, s);
   useEffect(() => { if (stale) close(); }, [stale, close]);
 
@@ -390,12 +424,12 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
     case "quick": return <QuickLoginCode />;
     case "receipt": return <Receipt />;
-    case "scan": return <QuickLoginScanner busy={disabled} onEmail={() => open("email")} onTicket={ticket => {
+    case "scan": return <><QuickLoginScanner busy={disabled} onEmail={() => open("email")} onTicket={ticket => {
       void run({ op: "redeem", ticket }).then(data => {
         if (!data || !active.current) return;
         home(data);
       });
-    }} />;
+    }} />{progress}</>;
     case "retain": return <Summary title="先保留这台设备的片库" body="检测到旧开发版同步配置。片库和网盘仍在本机，旧云端副本无法通过邮箱恢复。确认后将停用旧连接，之后可用邮箱重新加入或新建影院。">
       <Button className="w-full" disabled={disabled} onClick={async () => {
         if (await run({ op: "retain-local", confirm: true })) { refresh(); change("email"); }
@@ -429,6 +463,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         else if (busy === "join-viewer") viewerLabel = "正在加入影院…";
         return <Summary title="加入这座影院"
           body="已找到这座影院。这台电脑将作为观影设备，直接同步影院的片库、观看进度、共享网盘和 Cue 偏好。本机原有的单机数据会隔离保留，不会上传，退出影院后仍可恢复。">
+          {progress}
           <Button className="w-full" disabled={disabled || !account} onClick={() => {
             if (!account) return;
             if (paid) void join(account); else change("checkout");
@@ -448,6 +483,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
           onChange={e => setConsentedSignature(e.currentTarget.checked ? currentConsent : null)} />{creating
             ? "我已确认以上网盘范围，同意把" + machine + "设为影院主机" : "我已核对每个网盘，同意按以上范围同步"}</label>
+        {progress}
         <Button disabled={!consent || !account || disabled} className="w-full" onClick={() => {
           if (account && paid) void join(account); else if (mayBill) change("checkout");
         }}>{actionLabel}</Button>
@@ -461,6 +497,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         if (result) home(result);
       };
       return <Summary title="保留这台电脑的片库" body={<>本机 {preview.local} 部，影院 {preview.remote} 部，其中 {preview.overlap} 部相同。退出影院后可以恢复原库。</>}>
+        {progress}
         {s.holder && <button className="m2-cinema-choice" disabled={disabled} onClick={() => void finish("merge")}>
           <span>合并片库<span className="m2-pref-note">合并后共 {preview.merged} 部。保留双方片源，冲突时优先使用影院进度。</span></span><ChevronRight size={18} /></button>}
         <button className="m2-cinema-choice" disabled={disabled} onClick={() => void finish("cloud-only")}>
@@ -510,6 +547,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       </Summary>;
     }
     case "waiting": {
+      if (progress) return <Summary title="加入这座影院" body="通行证已生效。">{progress}</Summary>;
       const wiping = account?.accountState === "wiping";
       const pending = wiping || account?.accountState === "preparing";
       if (!mayBill || previousEnd === null || pending) return <Summary title={wiping ? "正在清理云端副本" : "等主机准备好"}

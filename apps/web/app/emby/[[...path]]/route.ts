@@ -386,12 +386,12 @@ async function dispatch(
         }
       }
       case "local-subtitle": {
+        const cinema = managedFor(repository);
         try {
-          const data = await readLocalSubtitleFile({
-            ...subtitleRoot(repository),
-            storageKey: result.subtitle.storageKey,
-          });
-          if (signal.aborted) return abortedResponse();
+          const data = cinema?.activeDirectory
+            ? await cinema.ensureLocalSubtitleFile(result.subtitle)
+            : await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: result.subtitle.storageKey });
+          if (signal.aborted || (cinema?.attached && !cinema.activeDirectory)) return abortedResponse();
           if (!data) {
             return new Response("External subtitle file not found on local storage", {
               status: 404,
@@ -413,9 +413,9 @@ async function dispatch(
             headers,
           });
         } catch {
-          if (signal.aborted) return abortedResponse();
+          if (signal.aborted || (cinema && !cinema.activeDirectory)) return abortedResponse();
           return new Response("Local subtitle unavailable", {
-            status: 500,
+            status: 503,
             headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
           });
         }

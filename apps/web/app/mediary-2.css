@@ -1705,6 +1705,13 @@ details[open] > .m2-quiet-disclosure > svg { transform: rotate(90deg); }
 .m2-plan-opt strong { margin-left: auto; font-size: 22px; font-weight: 620; letter-spacing: -.03em; }
 .m2-plan-opt em { font-style: normal; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--m2-accent-soft); color: var(--m2-accent-text); }
 .m2-sync-fineprint { font-size: 12.5px; color: var(--m2-ink-3); line-height: 1.65; margin-top: 12px; }
+.m2-sync-progress { display: grid; gap: 10px; margin: 12px 0 20px; color: var(--m2-ink-2); font-size: 13px; line-height: 1.5; }
+.m2-sync-progress > span { overflow: hidden; height: 3px; border-radius: 3px; background: var(--m2-progress-track); }
+.m2-sync-progress > span::after { content: ""; display: block; height: 100%; border-radius: inherit; background: var(--m2-accent); }
+@keyframes m2-sync-flow { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (prefers-reduced-motion: no-preference) {
+  .m2-sync-progress > span::after { width: 34%; animation: m2-sync-flow 1.8s ease-in-out infinite; }
+}
 .m2-sync-waits { margin: 4px 0 18px; display: grid; gap: 10px; }
 .m2-sync-waits li { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--m2-ink-3); }
 .m2-sync-waits li::before { content: ""; flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--m2-rule-strong); }

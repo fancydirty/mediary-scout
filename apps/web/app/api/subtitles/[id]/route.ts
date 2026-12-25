@@ -247,8 +247,22 @@ export async function GET(
 
   // Read & validate backing file BEFORE honoring If-None-Match (304) so missing/removed
   // or oversized subtitle files always return 404 instead of stale 304 responses.
-  const bytes = await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey });
-  if (signal?.aborted) {
+  const cinema = managedFor(repository);
+  let bytes: Uint8Array | Buffer | null;
+  try {
+    bytes = cinema?.activeDirectory
+      ? await cinema.ensureLocalSubtitleFile(record)
+      : await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: record.storageKey });
+  } catch {
+    if (signal?.aborted || (cinema && !cinema.activeDirectory)) {
+      return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+    }
+    return NextResponse.json(
+      { error: "字幕暂时不可用，请稍后重试" },
+      { status: 503, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  if (signal?.aborted || (cinema?.attached && !cinema.activeDirectory)) {
     return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
   }
   if (!bytes) {

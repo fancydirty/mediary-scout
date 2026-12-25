@@ -79,6 +79,10 @@ const subtitleKey = (r: SyncProjectionRow) => subtitleLogicalKey(r.media_type as
 const titleKeyOf = (t: MediaTitle) => titleLogicalKey(toMediaNamespace(t.type), t.tmdbId);
 const episodeBucket = (id: unknown, storage: unknown) => JSON.stringify([id, storage]);
 
+// SQL rows are replaced rather than edited. Keep parsed copy payloads across
+// both snapshots of a page and across SQLite pages sharing unchanged rows.
+const copyPayloads = new WeakMap<SyncProjectionRow, object>();
+
 export class Projection {
   readonly tables: Record<SyncProjectionTable, Map<string, SyncProjectionRow>>;
   readonly settings: Map<string, string>;
@@ -152,6 +156,43 @@ export class Projection {
   private remove(table: SyncProjectionTable, row: SyncProjectionRow | undefined) { if (row) this.tables[table].delete(pk(table, row)); }
   private seasonBucket(row: SyncProjectionRow) { return episodeBucket(row.id, row.connected_storage_id); }
 
+  // A title can be durable before it is visible: the first season creates
+  // its SQL row from the stored envelope. A drive tombstone also owns an alias.
+  missingParent(coll: SyncCollection, envelope: SyncEnvelope, available: (id: string) => boolean): string | undefined {
+    const key = envelope.logicalKey, payload = objectValue(envelope.payload);
+    const drive = (value: unknown) => {
+      const id = entity("drive", text(value));
+      return this.localStorage(text(value)) || available(id) ? undefined : id;
+    };
+    switch (coll) {
+      case "season": {
+        const title = entity("title", text(payload.titleKey));
+        return drive(payload.driveKey) ?? (this.titles.has(text(payload.titleKey)) || available(title) ? undefined : title);
+      }
+      case "episode":
+      case "copy": {
+        const parent = coll === "copy" ? key.slice(0, key.lastIndexOf(":")) : key;
+        const id = entity("season", parent);
+        return this.seasons.has(parent) || available(id) ? undefined : id;
+      }
+      case "memory": return keyedDrive.test(text(payload.provider)) ? drive(payload.provider) : undefined;
+      case "msg":
+      case "source": return payload.drive ? drive(payload.drive) : undefined;
+      case "setting":
+        if (key === "drive_order") for (const value of array(json(payload.value))) {
+          const missing = drive(value);
+          if (missing) return missing;
+        }
+        break;
+      case "connector_secret": {
+        const id = entity("connector", key);
+        if (!available(id) && !this.registry().items.some(item => item.id === key && item.hasToken && item.origin === payload.origin)) return id;
+        break;
+      }
+    }
+    return undefined;
+  }
+
   collect(): Map<string, Projected> {
     const result = new Map<string, Projected>();
     const add = (coll: SyncCollection, key: string, payload: unknown, row?: SyncProjectionRow) => {
@@ -177,11 +218,16 @@ export class Projection {
       const [ns, tmdbId] = ref.titleKey.split(":");
       add("episode", episodeLogicalKey(ns as "movie" | "tv", tmdbId!, ref.seasonNumber, ref.driveKey), { episodes });
       for (const [code, copy] of this.copyRows.get(bucket) ?? []) {
-        add("copy", copyKey(ref, code), {
-          fileIds: decodeIds(copy.file_ids), sizeBytes: copy.size_bytes == null ? null : text(copy.size_bytes), quality: copy.quality,
-          runId: copy.run_id, recordedAt: copy.recorded_at, fileStatus: copy.file_status, verifiedAt: copy.verified_at,
-          subtitleFiles: json(copy.subtitle_files), bindingSource: copy.binding_source,
-        }, copy);
+        let payload = copyPayloads.get(copy);
+        if (!payload) {
+          payload = {
+            fileIds: decodeIds(copy.file_ids), sizeBytes: copy.size_bytes == null ? null : text(copy.size_bytes), quality: copy.quality,
+            runId: copy.run_id, recordedAt: copy.recorded_at, fileStatus: copy.file_status, verifiedAt: copy.verified_at,
+            subtitleFiles: json(copy.subtitle_files), bindingSource: copy.binding_source,
+          };
+          copyPayloads.set(copy, payload);
+        }
+        add("copy", copyKey(ref, code), payload, copy);
       }
     }
     for (const row of this.tables.playback_progress.values()) add("progress", progressKey(row), {
@@ -479,16 +525,18 @@ export class Projection {
     return row;
   }
 
-  changes(): SyncProjectionCommit["changes"] {
-    this.tables.account_settings.clear();
-    for (const [key, value] of this.settings) this.put("account_settings", { account_id: this.accountId, key, value });
+  changes(tables: readonly SyncProjectionTable[] = syncProjectionTables): SyncProjectionCommit["changes"] {
+    if (tables.includes("account_settings")) {
+      this.tables.account_settings.clear();
+      for (const [key, value] of this.settings) this.put("account_settings", { account_id: this.accountId, key, value });
+    }
     const adds: Array<SyncProjectionCommit["changes"][number]> = [], removes: typeof adds = [];
-    for (const table of syncProjectionTables) {
+    for (const table of tables) {
       const before = new Map(this.before[table].map(row => [pk(table, row), row]));
       for (const [key, after] of this.tables[table]) {
         const prior = before.get(key);
         before.delete(key);
-        if (JSON.stringify(prior) !== JSON.stringify(after)) adds.push({ table, ...(prior ? { before: prior } : {}), after });
+        if (prior !== after && JSON.stringify(prior) !== JSON.stringify(after)) adds.push({ table, ...(prior ? { before: prior } : {}), after });
       }
       for (const old of before.values()) removes.push({ table, before: old });
     }
