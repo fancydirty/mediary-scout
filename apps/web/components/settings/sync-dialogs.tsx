@@ -2,6 +2,7 @@
 
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight, Mail, MonitorSmartphone, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { classifyDevicePresence, PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import type { AccountView, DriveChoice } from "../../lib/sync/v2-actions";
@@ -587,11 +588,23 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         现在用同一个邮箱登录手机或另一台电脑，就能接着看。</>}>
       <Button className="w-full" onClick={() => account ? home(account) : close()}>开始使用</Button>
     </Summary>;
-    case "roster": return <Summary title="影院设备" body="先移除一台不再使用的设备，随后重新检查。">
-      {account && <SyncRoster status={account} />}
-      <Button variant="secondary" className="mt-4 w-full" disabled={disabled} onClick={() => open("consent")}>继续连接影院</Button>
-      {s.holder && <button className="m2-sync-safe" onClick={() => open("replace")}>替换失联的主机</button>}
-    </Summary>;
+    case "roster": {
+      const devices = account?.devices ?? [];
+      const count = devices.length || s.used;
+      const full = count >= s.limit;
+      const rosterFresh = !!account?.online && account.observedAt != null &&
+        account.serverNow >= account.observedAt - 60_000 &&
+        account.serverNow - account.observedAt <= PRESENCE_ONLINE_WINDOW_MS;
+      const hostOnline = rosterFresh && devices.some(d => d.role === "host" &&
+        classifyDevicePresence(d.lastSeenAt, account.serverNow) === "online");
+      return <Summary title="影院设备" body={full
+        ? "影院已有 5 台设备。先移除一台不再使用的设备，随后重新检查。"
+        : `当前已连接 ${count} / ${s.limit} 台设备，还可以加入 ${s.limit - count} 台。`}>
+        {account && <SyncRoster status={account} />}
+        <Button variant="secondary" className="mt-4 w-full" disabled={disabled} onClick={() => open("consent")}>继续连接影院</Button>
+        {s.holder && !hostOnline && <button className="m2-sync-safe" onClick={() => open("replace")}>替换失联的主机</button>}
+      </Summary>;
+    }
     case "account": return <Summary title="账号与同步" body={s.holder ? account?.email ?? "邮箱登录" : "快捷登录 · 观影设备"}>
       {s.holder && <button className="m2-sync-danger" onClick={() => open("delete")}>注销账号</button>}
       <button className="m2-sync-safe" onClick={() => open("leave")}>退出登录</button>

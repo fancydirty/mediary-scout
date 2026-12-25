@@ -32,6 +32,9 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     MEDIA_TRACK_WORKFLOW_ADAPTER: "connector",
     MEDIA_TRACK_STORAGE_ADAPTER: "115",
     MEDIA_TRACK_AGENT_ADAPTER: "vercel-ai",
+    // Personal desktop machines frequently route public domains through Surge / Clash / Mihomo
+    // Fake-IP (198.18.0.0/15); safe-external-url still blocks all private/LAN literals & local names.
+    MEDIARY_ALLOW_PROXY_FAKE_IP: "1",
     ...base,
     // Desktop-ESSENTIAL keys — always win over baseEnv (a stray env must never
     // redirect the DB path or the chosen port, or break the spawned-as-Node contract).

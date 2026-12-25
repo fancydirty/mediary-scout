@@ -16,8 +16,9 @@ export function SyncRoster({ status }: { status: AccountView }) {
   const refreshedForScope = useRef<string | null>(null);
   const base = deviceSummary(status);
   const live = summary && summary.scope === status.scope && summary.revision >= status.revision ? summary : null;
-  const serverNow = live?.serverNow ?? status.serverNow;
-  const fresh = live ? live.fresh : base.fresh;
+  const prejoinRoster = !live?.enabled && (status.devices?.length ?? 0) > 0;
+  const serverNow = prejoinRoster ? status.serverNow : (live?.serverNow ?? status.serverNow);
+  const fresh = prejoinRoster ? base.fresh : (live ? live.fresh : base.fresh);
   const expired = live ? live.expired : base.expired;
   const draining = live ? live.draining : base.draining;
   const s = live ?? base;

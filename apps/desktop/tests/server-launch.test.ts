@@ -37,6 +37,12 @@ describe("buildServerEnv", () => {
     expect(env.PANSOU_BASE_URL).toBeUndefined();
     expect(env.MEDIA_TRACK_STORAGE_ADAPTER).toBe("115");
     expect(env.MEDIA_TRACK_AGENT_ADAPTER).toBe("vercel-ai"); // required when storage=115 (validateRuntimeConfig)
+    expect(env.MEDIARY_ALLOW_PROXY_FAKE_IP).toBe("1");
+  });
+
+  it("lets the launching env override MEDIARY_ALLOW_PROXY_FAKE_IP when explicitly disabled", () => {
+    const env = buildServerEnv({ port: 1, sqlitePath: "/x.db", baseEnv: { MEDIARY_ALLOW_PROXY_FAKE_IP: "0" } });
+    expect(env.MEDIARY_ALLOW_PROXY_FAKE_IP).toBe("0");
   });
 
   it("lets the launching env override an adapter default, but never the desktop-essential keys", () => {
