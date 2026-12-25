@@ -44,6 +44,8 @@ export async function queueTrackingInitialization(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  /** True when caller explicitly pinned this acquisition to `connectedStorageId` (disables cross-drive `drives[]` spillover). */
+  pinnedStorage?: boolean;
   createWorkflowRunId?: () => string;
   now?: () => string;
   staleActiveRunTimeoutMs?: number;
@@ -79,7 +81,10 @@ export async function queueTrackingInitialization(input: {
         {
           type: "tracking_request_queued",
           message: `Queued tracking initialization workflow ${workflowRunId}`,
-          data: { keyword: input.keyword },
+          data: {
+            keyword: input.keyword,
+            ...(input.pinnedStorage && input.connectedStorageId ? { pinnedStorageId: input.connectedStorageId } : {}),
+          },
         },
       ],
     },
@@ -183,6 +188,8 @@ export async function queueSeriesInitialization(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  /** True when caller explicitly pinned this acquisition to `connectedStorageId` (disables cross-drive `drives[]` spillover). */
+  pinnedStorage?: boolean;
   createWorkflowRunId?: () => string;
   now?: () => string;
   staleActiveRunTimeoutMs?: number;
@@ -227,7 +234,11 @@ export async function queueSeriesInitialization(input: {
         {
           type: "series_init_queued",
           message: `Queued series initialization workflow ${workflowRunId}`,
-          data: { keyword: input.keyword, seasons: input.seasons },
+          data: {
+            keyword: input.keyword,
+            seasons: input.seasons,
+            ...(input.pinnedStorage && input.connectedStorageId ? { pinnedStorageId: input.connectedStorageId } : {}),
+          },
         },
       ],
     },
@@ -274,6 +285,8 @@ export async function queueMovieAcquisition(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  /** True when caller explicitly pinned this acquisition to `connectedStorageId` (disables cross-drive `drives[]` spillover). */
+  pinnedStorage?: boolean;
   createWorkflowRunId?: () => string;
   now?: () => string;
   staleActiveRunTimeoutMs?: number;
@@ -304,7 +317,10 @@ export async function queueMovieAcquisition(input: {
         {
           type: "movie_init_queued",
           message: `Queued movie acquisition workflow ${workflowRunId}`,
-          data: { keyword: input.keyword },
+          data: {
+            keyword: input.keyword,
+            ...(input.pinnedStorage && input.connectedStorageId ? { pinnedStorageId: input.connectedStorageId } : {}),
+          },
         },
       ],
     },
@@ -349,6 +365,8 @@ export async function reserveMovie(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  /** True when caller explicitly pinned this acquisition to `connectedStorageId` (disables cross-drive `drives[]` spillover). */
+  pinnedStorage?: boolean;
   createWorkflowRunId?: () => string;
   now?: () => string;
 }): Promise<MovieReservationResult> {

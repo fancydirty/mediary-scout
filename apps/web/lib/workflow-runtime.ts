@@ -1119,6 +1119,7 @@ export async function queueCandidateTrackingLocal(candidateId: string, connected
   accountId: string): Promise<LocalTrackingRequestResult> {
   const llmError = await acquireLlmPreflightError(accountId);
   if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
+  const pinnedStorage = Boolean(connectedStorageId && connectedStorageId.trim());
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
   if (discoveryBlock) return discoveryBlock;
@@ -1134,6 +1135,7 @@ export async function queueCandidateTrackingLocal(candidateId: string, connected
       repository: getWorkflowRepository(),
       accountId,
       connectedStorageId: workspace.id,
+      ...(pinnedStorage ? { pinnedStorage: true } : {}),
     });
     return {
       status: request.status === "queued" ? "queued" : request.status,
@@ -1157,6 +1159,7 @@ export async function queueCandidateTrackingLocal(candidateId: string, connected
     repository: getWorkflowRepository(),
     accountId,
     connectedStorageId: workspace.id,
+    ...(pinnedStorage ? { pinnedStorage: true } : {}),
   });
   const status = request.status === "completed" ? "queued" : request.status;
 
@@ -1266,7 +1269,15 @@ async function readTitleIntentNoteForRun(
   }
 }
 
-interface WorkerTarget { mediaType: MediaType; tmdbId: number; webTitles?: string[] }
+interface WorkerTarget { mediaType: MediaType; tmdbId: number; webTitles?: string[]; pinnedStorageId?: string }
+
+export function extractPinnedStorageId(run: Pick<WorkflowRun, "auditEvents">): string | undefined {
+  for (const ev of run.auditEvents) {
+    const pinned = ev.data?.pinnedStorageId;
+    if (typeof pinned === "string" && pinned.trim()) return pinned.trim();
+  }
+  return undefined;
+}
 
 /** Patrol replacements and crashed movie patrols also reach the queue.
  * Require affirmative evidence that the user ordered or retried this run. */
@@ -1333,7 +1344,10 @@ export function buildAccountContextResolver(
       console.log(`[memory] agent_memory_enabled read failed (defaulting on): ${error instanceof Error ? error.message : String(error)}`);
       return true;
     });
-    const drives = await resolveAccountActiveDrives(accountId);
+    const allDrives = await resolveAccountActiveDrives(accountId);
+    const drives = target?.pinnedStorageId
+      ? allDrives.filter((d) => d.storageId === target.pinnedStorageId)
+      : allDrives;
     const activeProviders =
       drives.length > 0 ? drives.map((d) => d.provider) : [driveProvider];
     return {
@@ -1561,8 +1575,13 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
                 return null;
               }
               const { title, originalTitle, aliases } = claimed.title;
-              claimedTarget = { mediaType: claimed.title.type, tmdbId: claimed.title.tmdbId,
-                ...(isUserDiscoveryRun(claimed.workflowRun) ? { webTitles: [title, originalTitle, ...(aliases ?? [])].filter(Boolean) } : {}) };
+              const pinnedStorageId = extractPinnedStorageId(claimed.workflowRun);
+              claimedTarget = {
+                mediaType: claimed.title.type,
+                tmdbId: claimed.title.tmdbId,
+                ...(isUserDiscoveryRun(claimed.workflowRun) ? { webTitles: [title, originalTitle, ...(aliases ?? [])].filter(Boolean) } : {}),
+                ...(pinnedStorageId ? { pinnedStorageId } : {}),
+              };
               onClaim(claimed.accountId);
             }
             return claimed;
@@ -2840,6 +2859,7 @@ export async function queueCandidateSeriesLocal(candidateId: string, connectedSt
   if (!parsed) return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   const llmError = await acquireLlmPreflightError(accountId);
   if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
+  const pinnedStorage = Boolean(connectedStorageId && connectedStorageId.trim());
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
   const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
   if (discoveryBlock) return discoveryBlock;
@@ -2856,6 +2876,7 @@ export async function queueCandidateSeriesLocal(candidateId: string, connectedSt
       repository: getWorkflowRepository(),
       accountId,
       connectedStorageId: workspace.id,
+      ...(pinnedStorage ? { pinnedStorage: true } : {}),
     });
     return {
       status: request.status === "queued" ? "queued" : request.status,
@@ -2888,6 +2909,7 @@ export async function queueCandidateSeriesLocal(candidateId: string, connectedSt
     repository: getWorkflowRepository(),
     accountId,
     connectedStorageId: workspace.id,
+    ...(pinnedStorage ? { pinnedStorage: true } : {}),
   });
   return {
     status: request.status === "queued" ? "queued" : request.status,
