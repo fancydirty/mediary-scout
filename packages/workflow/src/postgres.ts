@@ -1716,7 +1716,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       for (const row of res.rows) {
         if (
           row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
-          isPrunableMuseToolCallSetting(row.value, nowMs)
+          isPrunableMuseToolCallSetting(row.value, nowMs, row.key)
         ) {
           ctids.push(row.row_ctid);
           xmins.push(row.row_xmin);

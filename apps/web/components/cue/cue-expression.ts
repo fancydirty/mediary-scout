@@ -12,6 +12,7 @@ export function replyExpression(parts: readonly unknown[], busy: boolean, latest
     if (p.state === "approval-requested" || name === "askUserChoice" && p.state === "input-available") return "waiting";
     if (p.state === "input-streaming" || p.state === "input-available") working = true;
     const result = p.output as { blocked?: boolean; ok?: boolean; choices?: unknown[]; status?: string } | undefined;
+    if (result?.status === "duplicate_intent") continue;
     if (p.state === "output-error" || result?.blocked || (result?.ok === false && result.status !== "unchanged")) reaction = "puzzled";
     else if (p.state === "output-available" && (name === "presentMediaChoices" && result?.choices?.length ||
       name === "rememberPreference" && result?.ok || name === "checkEpisodeResources" && result?.status === "found")) reaction = "happy";

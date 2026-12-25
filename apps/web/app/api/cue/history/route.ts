@@ -1,6 +1,7 @@
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { MUSE_THREAD_EPOCH_SETTING_KEY, createAgentModel, llmConfigError } from "@media-track/workflow";
+import { expiredCueApproval } from "../../../../lib/cue/approval-intent";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
@@ -396,6 +397,10 @@ export async function DELETE(request: NextRequest) {
 
   // Full thread clear (defaults to preserving durable taste memories unless keepMemories=false)
   const keepMemories = sp.get("keepMemories") !== "false";
+  if (!keepMemories) {
+    const { canEditCueMemory, CUE_READ_ONLY } = await import("../../../../lib/cue/memory-scope");
+    if (!await canEditCueMemory(repo, accountId)) return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403 });
+  }
   if (!repo.clearMuseMessages) {
     return NextResponse.json({ error: "当前存储不支持清空对话" }, { status: 501 });
   }
@@ -416,7 +421,8 @@ export async function DELETE(request: NextRequest) {
   if (last?.role === "assistant" && (!boundary || compareCueMessageCursors(last, boundary) > 0)) {
     let parts: unknown;
     try { parts = JSON.parse(last.partsJson); } catch { /* unreadable legacy replies have no interactive card */ }
-    if (Array.isArray(parts) && parts.some(part => part?.state === "approval-requested" && part.approval?.id)) {
+    if (Array.isArray(parts) && parts.some(part => part?.state === "approval-requested" && typeof part.approval?.id === "string" &&
+        !expiredCueApproval(part.approval.id))) {
       return NextResponse.json({ error: "影伴里还有待确认的请求。请先确认或取消，再清空聊天。" }, { status: 409 });
     }
   }

@@ -18,8 +18,6 @@ import {
   ArrowUp,
   Brain,
   Check,
-  ChevronDown,
-  ChevronUp,
   Film,
   History,
   LayoutGrid,
@@ -31,10 +29,10 @@ import {
   Trash2,
   Undo2,
   X,
-  XCircle,
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
 import { CueChoiceCard } from "./cue-picks";
+import { CueWhisper } from "./cue-whisper";
 import type { SourceSetup } from "../../lib/cue/source-setup";
 import { SourceSetupLink } from "../source-setup-link";
 import { CueFace } from "../mediary-brand";
@@ -52,6 +50,8 @@ import type {
 } from "../../lib/cue/cue-tools";
 import {
   CUE_APPROVAL_TOOL_NAMES,
+  cueActionTarget,
+  TOOL_NAME_TO_ACTION,
   type CueApprovalToolName,
   type CueChoiceCardItem,
   type CueChoiceCardPayload,
@@ -63,7 +63,7 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
-import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, lookupLine, summarizeCueToolResult, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
+import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
 import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
@@ -92,12 +92,12 @@ import { CueMessageAttachments } from "./cue-message-attachments";
 const FEED_COLLECTIONS_API = "/api/feed/collections";
 
 const TOOL_LABELS: Record<string, { running: string; done: string }> = {
-  queryLibrary: { running: "正在查看你的片库与观看记录…", done: "查看片库与观看记录" },
-  searchTmdb: { running: "正在核对全网影视资料…", done: "核对全网影视资料" },
-  searchPastConversations: { running: "正在回想更早的对话记录…", done: "检索过往对话记录" },
-  webSearchMedia: { running: "正在联网核实片名与线索…", done: "联网核实片名与线索" },
-  readWebPage: { running: "正在读取网页正文细节…", done: "读取网页正文细节" },
-  inspectDrivesAndQueue: { running: "正在巡检网盘与后台队列…", done: "巡检网盘与后台队列" },
+  queryLibrary: { running: "正在看你的片库…", done: "片库与观看记录" },
+  searchTmdb: { running: "正在核对影视资料…", done: "影视资料" },
+  searchPastConversations: { running: "正在回想之前聊过的片子…", done: "本机对话" },
+  webSearchMedia: { running: "正在检索公开线索…", done: "公开报道与片目" },
+  readWebPage: { running: "正在对照原文…", done: "网页原文" },
+  inspectDrivesAndQueue: { running: "正在看影院里的进展…", done: "网盘与队列" },
   proposeCollection: { running: "正在为你编排专属片单…", done: "起草专属片单提案" },
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
@@ -211,16 +211,6 @@ interface LocalSlashNotice {
   id: string;
   title: string;
   text: string;
-}
-
-function summarizeToolResult(name: string, output: unknown): string | null {
-  if (!output || typeof output !== "object") return null;
-  const out = output as Record<string, unknown>;
-  if (name === "readWebPage" && typeof out.content === "string" && out.content.length > 0 &&
-      typeof out.title === "string" && out.title.trim()) {
-    return `已读取「${out.title.trim().slice(0, 20)}」`;
-  }
-  return summarizeCueToolResult(name, output);
 }
 
 function setIfStructurallyChanged<T>(setter: (next: T | ((previous: T) => T)) => void, next: T): void {
@@ -1544,12 +1534,7 @@ export function CueMessageBubble({
     );
   }
 
-  const toolSteps: Array<{
-    id: string;
-    label: string;
-    detail: string | null;
-    status: "running" | "done" | "error";
-  }> = [];
+  const toolSteps: CueClue[] = [];
   const choiceCards: Array<{ id: string; payload: CueChoiceCardPayload }> = [];
   const userChoiceCards: Array<{
     toolCallId: string;
@@ -1599,18 +1584,56 @@ export function CueMessageBubble({
   };
   const appendApprovalCard = (card: PendingApprovalCardItem) => {
     approvalCards.push(card);
-    const previous = orderedBlocks[orderedBlocks.length - 1];
-    if (previous?.kind === "approval") previous.items.push(card);
-    else orderedBlocks.push({ kind: "approval", items: [card] });
+    if (approvalCards.length === 1) orderedBlocks.push({ kind: "approval", items: approvalCards });
   };
 
+  const receipts = new Set<string>();
+  const stepActionReceipts = new Set<number>();
+  const succeededIntentKeys = new Set<string>();
+  const pendingTargets = new Set<string>();
+  let scanStep = 0;
+  for (let i = 0; i < message.parts.length; i += 1) {
+    const part = message.parts[i]!;
+    if (part.type === "step-start") {
+      scanStep += 1;
+      continue;
+    }
+    if (!part || typeof part !== "object" || !("toolCallId" in part)) continue;
+    const p = part as {
+      type: string;
+      toolCallId?: string;
+      toolName?: string;
+      state?: string;
+      output?: unknown;
+      input?: unknown;
+      approval?: { id: string; approved?: boolean };
+    };
+    const name = p.toolName ?? p.type.replace(/^tool-/, "");
+    if (!CUE_APPROVAL_TOOL_NAMES.has(name)) continue;
+    const out = p.output as { duplicate?: boolean; intentKey?: string; status?: string; ok?: boolean } | undefined;
+    if (Boolean(p.approval) || (p.state === "output-available" && out?.ok === true)) {
+      stepActionReceipts.add(scanStep);
+    }
+    const inp = p.input as PendingApprovalCardItem["input"] | undefined;
+    const target = inp?.tmdbId ? cueActionTarget(TOOL_NAME_TO_ACTION[name as CueApprovalToolName], inp, storageId) : (p.toolCallId ?? `${name}-${i}`);
+    if ((p.state === "approval-requested" || p.state === "approval-responded") && inp) {
+      pendingTargets.add(target);
+    }
+    if (!p.approval && p.state === "output-available" && !out?.duplicate && out?.status !== "duplicate_intent" && out?.ok === true) {
+      succeededIntentKeys.add(out.intentKey ?? target);
+    }
+  }
+  const hasAction = stepActionReceipts.size > 0;
+  let currentStep = 0;
   for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
     const part = message.parts[partIndex]!;
     if (part.type === "step-start") {
+      currentStep += 1;
       orderedBlocks.push({ kind: "stepBoundary" });
       continue;
     }
     if (part.type === "text" && part.text.trim()) {
+      if (stepActionReceipts.has(currentStep)) continue;
       textBlocks.push(part.text);
       orderedBlocks.push({ kind: "text", index: textBlocks.length - 1 });
       continue;
@@ -1628,6 +1651,22 @@ export function CueMessageBubble({
       };
       const name = p.toolName ?? p.type.replace(/^tool-/, "");
       const callId = p.toolCallId ?? `${name}-${partIndex}`;
+      const result = p.output as { duplicate?: boolean; intentKey?: string; status?: string; message?: string; ok?: boolean } | undefined;
+      if (result?.duplicate || result?.status === "duplicate_intent") continue;
+      if (!p.approval && CUE_APPROVAL_TOOL_NAMES.has(name) && (p.state === "output-available" || p.state === "output-error")) {
+        const input = p.input as PendingApprovalCardItem["input"] | undefined;
+        const target = input?.tmdbId ? cueActionTarget(TOOL_NAME_TO_ACTION[name as CueApprovalToolName], input, storageId) : callId;
+        const key = result?.intentKey ?? target;
+        const isSuccess = p.state === "output-available" && result?.ok === true;
+        if (!isSuccess && (succeededIntentKeys.has(key) || pendingTargets.has(target))) continue;
+        if (receipts.has(key)) continue;
+        receipts.add(key);
+        if (p.state === "output-error" || result?.status === CUE_UNVERIFIED_MEDIA) {
+          appendToolStep({ id: callId, status: "error", detail: null,
+            label: result?.status === CUE_UNVERIFIED_MEDIA ? "还没核实到这部作品" : "暂时无法核实执行结果" });
+          continue;
+        }
+      }
 
       if (p.state === "output-available" && ["inspectDrivesAndQueue", "checkEpisodeResources", "checkMovieResources",
         "acquireMovie", "acquireSeries", "replaceSource"].includes(name)) {
@@ -1652,8 +1691,7 @@ export function CueMessageBubble({
         }
         continue;
       }
-      if (!p.approval && ["acquireMovie", "acquireSeries", "replaceSource"].includes(name) && p.state === "output-available") {
-        const result = p.output as { ok?: boolean; status?: string; message?: string } | undefined;
+      if (!p.approval && CUE_APPROVAL_TOOL_NAMES.has(name) && p.state === "output-available") {
         if (result?.message && result.status !== CUE_UNVERIFIED_MEDIA) {
           orderedBlocks.push({
             kind: "receipt", line: result.message,
@@ -1747,12 +1785,12 @@ export function CueMessageBubble({
           appendToolStep({
             id: callId,
             label: "起草片单提案未生效",
-            detail: rawOut.reason ?? "被安全策略拦截",
+            detail: "外部资料不能代你创建片单。",
             status: "error",
           });
           continue;
         }
-        const cand = (p.output ?? p.input) as Partial<CueCollectionProposalPayload> | undefined;
+        const cand = p.output as Partial<CueCollectionProposalPayload> | undefined;
         if (cand && cand.title && Array.isArray(cand.items) && cand.items.length > 0) {
           collectionProposals.push({
             id: callId,
@@ -1815,7 +1853,7 @@ export function CueMessageBubble({
           appendToolStep({
             id: callId,
             label: "更新影伴档案未生效",
-            detail: reason && /\p{Script=Han}/u.test(reason) ? reason : (errorByCode[reason ?? ""] ?? "这次修改未写入档案。"),
+            detail: errorByCode[reason ?? ""] ?? "这次没有修改你的设置。",
             status: "error",
           });
         }
@@ -1911,31 +1949,34 @@ export function CueMessageBubble({
         continue;
       }
 
-      const softReadFailed =
-        name === "viewCueFile" &&
-        p.state === "output-available" &&
-        (p.output as { ok?: boolean } | undefined)?.ok === false;
+      const softReadFailed = p.state === "output-available" &&
+        ((name === "viewCueFile" && result?.ok === false) ||
+          (name === "webSearchMedia" && result?.status?.startsWith("upstream_")) ||
+          (name === "readWebPage" && !(p.output as { content?: string } | null)?.content));
       const stepStatus: "running" | "done" | "error" =
         p.state === "output-error" || softReadFailed
           ? "error"
           : p.state === "output-available"
             ? "done"
             : "running";
-      const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "完成一步核对" };
+      const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "相关资料" };
       appendToolStep({
         id: callId,
         label: stepStatus === "running" ? labels.running : labels.done,
         detail:
           stepStatus === "error"
-            ? (softReadFailed ? "未找到影伴档案" : (p.errorText ?? "调用失败"))
+            ? (name === "viewCueFile" ? "未找到影伴档案" : "暂时没能核实")
             : stepStatus === "done"
-              ? summarizeToolResult(name, p.output)
+              ? cueClueDetail(name, p.output)
               : null,
         status: stepStatus,
       });
     }
   }
 
+  const preferences = message.metadata?.cueRecall;
+  if (preferences?.length && !toolSteps.length) orderedBlocks.unshift({ kind: "toolSteps", steps: [] });
+  const firstClue = orderedBlocks.findIndex(b => b.kind === "toolSteps");
   if (!isStreamingThis && !orderedBlocks.some((b) => b.kind !== "stepBoundary")) {
     return null;
   }
@@ -1963,7 +2004,8 @@ export function CueMessageBubble({
           case "receipt":
             return <CueReceipt key={`receipt-${blockIndex}`} {...block} storageId={storageId} />;
           case "toolSteps":
-            return <AgentStepsDisclosure key={`steps-${blockIndex}`} steps={block.steps} />;
+            return <CueWhisper key={`steps-${blockIndex}`} steps={block.steps} streaming={isStreamingThis && !approvalCards.length}
+              preferences={blockIndex === firstClue ? preferences : undefined} />;
           case "userChoice": {
             const card = userChoiceCards[block.index]!;
             return (
@@ -2067,7 +2109,7 @@ export function CueMessageBubble({
       {/* Touch-friendly subtle message footer actions */}
       {!isStreamingThis ? (
         <div className="flex items-center gap-1.5 pl-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
-          {isLatestAssistant ? (
+          {isLatestAssistant && !hasAction ? (
             <button
               type="button"
               onClick={onRegenerate}
@@ -2239,67 +2281,6 @@ function CollectionProposalCard({
           </Button>
         )}
       </div>
-    </div>
-  );
-}
-
-function AgentStepsDisclosure({
-  steps,
-}: {
-  steps: Array<{ id: string; label: string; detail: string | null; status: "running" | "done" | "error" }>;
-}) {
-  const [open, setOpen] = useState(false);
-  const runningStep = steps.find((s) => s.status === "running");
-  const hasError = steps.some((s) => s.status === "error");
-  const doneCount = steps.filter((s) => s.status === "done").length;
-
-  const summaryLabel = runningStep
-    ? runningStep.label
-    : hasError
-      ? `已核对 ${doneCount}/${steps.length} 步（部分步骤未完成）`
-      : `已完成 ${steps.length} 步核对`;
-
-  return (
-    <div className="max-w-[460px] rounded-[16px] bg-[var(--m2-paper-1)]/75 px-3.5 py-2">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full cursor-pointer items-center justify-between gap-3 text-xs font-medium text-[var(--m2-ink-2)]"
-      >
-        <span className="inline-flex items-center gap-2">
-          {runningStep ? (
-            <Loader2 size={13} className="animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
-          ) : hasError ? (
-            <XCircle size={13} className="text-[var(--m2-danger)]" aria-hidden="true" />
-          ) : (
-            <Check size={13} className="text-[var(--m2-ok)]" aria-hidden="true" />
-          )}
-          {summaryLabel}
-        </span>
-        {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-      </button>
-      {open ? (
-        <ul className="mt-2.5 flex list-none flex-col gap-2 border-t border-[var(--m2-rule-subtle)] p-0 pt-2.5">
-          {steps.map((step) => (
-            <li key={step.id} className="flex items-center justify-between gap-2 text-xs text-[var(--m2-ink-2)]">
-              <span className="inline-flex items-center gap-2">
-                {step.status === "running" ? (
-                  <Loader2 size={12} className="shrink-0 animate-spin text-[var(--m2-accent-text)]" aria-hidden="true" />
-                ) : step.status === "error" ? (
-                  <XCircle size={12} className="shrink-0 text-[var(--m2-danger)]" aria-hidden="true" />
-                ) : (
-                  <Check size={12} className="shrink-0 text-[var(--m2-ok)]" aria-hidden="true" />
-                )}
-                <span>{step.label}</span>
-              </span>
-              {step.detail ? (
-                <span className="shrink-0 text-[11px] text-[var(--m2-ink-3)]">{step.detail}</span>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
     </div>
   );
 }

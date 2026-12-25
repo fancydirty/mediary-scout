@@ -514,4 +514,51 @@ describe("Muse rolling summary compaction (tokenx + monotonic cursor + turn alig
     // Archived Segment 1 text MUST NOT leak into Segment 2's rolling summary
     expect(forced.thread?.summary).not.toContain("旧话题机甲动画");
   });
+
+  it("pages past >400 pre-forget-boundary rows after the cursor instead of stalling compaction", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_forget_page";
+    // Seed 1 initial cursor message, 420 pre-boundary messages, then 30 post-boundary messages.
+    const base = Date.UTC(2026, 11, 1, 0, 0);
+    for (let i = 0; i <= 450; i += 1) {
+      await repo.appendMuseMessage({
+        id: `m_${String(i).padStart(4, "0")}`,
+        accountId,
+        role: i % 2 === 0 ? "user" : "assistant",
+        partsJson: JSON.stringify([
+          { type: "text", text: i <= 420 ? `旧消息 ${i} 已被遗忘` : `边界后消息 ${i} 想看诺兰科幻` },
+        ]),
+        channel: "web",
+        createdAt: new Date(base + i * 60_000).toISOString(),
+      });
+    }
+    const cursorIso = new Date(base).toISOString();
+    await repo.upsertMuseThread({
+      accountId,
+      summary: "旧摘要应被遗忘",
+      compactedThroughId: "m_0000",
+      compactedThroughCreatedAt: cursorIso,
+      compactedCount: 1,
+      lastPromptTokens: 100,
+      updatedAt: cursorIso,
+    });
+    const forgottenThrough = new Date(base + 420 * 60_000).toISOString();
+    await repo.setAccountSetting(
+      accountId,
+      "cue:ws:index",
+      JSON.stringify([{ path: "MEMORY.md", forgottenThrough }]),
+    );
+
+    const updated = await maybeCompactMuseThread({
+      repo,
+      accountId,
+      model: null,
+      nowIso: new Date(base + 500 * 60_000).toISOString(),
+    });
+    expect(updated).not.toBeNull();
+    expect(updated?.compactedThroughCreatedAt && updated.compactedThroughCreatedAt > forgottenThrough).toBe(true);
+    expect(updated?.summary).toContain("边界后消息");
+    expect(updated?.summary).not.toContain("已被遗忘");
+    expect(updated?.summary).not.toContain("旧摘要应被遗忘");
+  });
 });

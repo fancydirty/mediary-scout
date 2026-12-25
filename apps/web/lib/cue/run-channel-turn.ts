@@ -52,7 +52,9 @@ import {
   saveRecentChoicesForUser,
   stagePendingConfirmation,
 } from "./channel-store";
-import { loadCueWorkspace, loadCueWorkspacePrefix } from "./cue-workspace";
+import { cuePreferenceRevision, loadCueWorkspace } from "./cue-workspace";
+import { cueMemoryScope } from "./memory-scope";
+import { cueRecallContext } from "./recall-context";
 import {
   extractPlainTextFromPartsJson,
   forceCompactCueThread,
@@ -60,6 +62,7 @@ import {
 } from "./compaction";
 import { executeCueAction } from "./execute-action";
 import { buildCueSystemPrompt, createCueAgentGuard, createCueTools } from "./cue-tools";
+import { guardCueModel } from "./step-safety";
 import { loadCueSyncTelemetrySection } from "./sync-telemetry";
 import { CUE_MAX_STEPS, CUE_VERIFIED_MEDIA_PART, cueMediaFromStoredParts, parseCueMediaList } from "./turn-guard";
 import { resolveCueModelLabel } from "./history-loader";
@@ -805,7 +808,7 @@ async function executeCueChannelTurnInner(params: {
   const settings = getAccountScopedSettings(accountId);
   const [workspaceFiles, operationalLessons, rawThreadState, segmentBoundary, expectedThreadEpoch] =
     await Promise.all([
-      loadCueWorkspacePrefix(repo, accountId),
+      loadCueWorkspace(repo, accountId),
       repo.listAgentMemories
         ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
         : Promise.resolve([]),
@@ -813,6 +816,7 @@ async function executeCueChannelTurnInner(params: {
       readCueSegmentBoundary(repo, accountId),
       repo.getAccountSetting(accountId, "muse:thread_epoch"),
     ]);
+  const forgottenThrough = workspaceFiles.find(f => f.path === "MEMORY.md")?.forgottenThrough;
   const { effectiveThreadState: threadState, effectiveAfter } = resolveActiveSegmentThreadState(
     rawThreadState,
     segmentBoundary,
@@ -827,7 +831,7 @@ async function executeCueChannelTurnInner(params: {
   }
 
   // Keep up to 32 uncompacted messages (> 24 compaction trigger) so turns 17..23 are never lost before compaction fires.
-  const windowRows = recentRows.filter((m) => m.id !== effectiveUserMessageId).slice(-32);
+  const windowRows = recentRows.filter((m) => m.id !== effectiveUserMessageId && (!forgottenThrough || m.createdAt > forgottenThrough)).slice(-32);
   const historyMessages = buildRecentConversationMessages(windowRows);
   historyMessages.push({ role: "user", content: effectiveUserPrompt });
 
@@ -849,6 +853,7 @@ async function executeCueChannelTurnInner(params: {
     : buildReasoningProviderOptions(llmCfg, "high");
 
   let stagedConfirmation: ChannelPendingConfirmationPayload | undefined;
+  const skippedConfirmations: string[] = [];
   let presentedChoices: ChannelMediaChoice[] | undefined;
 
   const turnGuard = createCueAgentGuard(repo, accountId, windowRows.flatMap((row) => {
@@ -865,6 +870,7 @@ async function executeCueChannelTurnInner(params: {
       previous: windowRows.filter(row => row.role === "user" && row.channel === input.channel)
         .slice(-2).map(row => extractPlainTextFromPartsJson(row.partsJson)),
       indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken, expectedThreadEpoch,
+      preferenceRevision: cuePreferenceRevision(workspaceFiles), scope: cueMemoryScope(repo, accountId),
     },
     turnGuard,
     repo,
@@ -874,6 +880,24 @@ async function executeCueChannelTurnInner(params: {
     llmCfg: { baseURL: llmCfg.baseURL, apiKey: llmCfg.apiKey },
     excludeMessageIds: [...windowRows.map((m) => m.id), effectiveUserMessageId],
     onInterceptMutatingAction: async (actionInput) => {
+      if (stagedConfirmation) {
+        const sameTarget =
+          stagedConfirmation.tmdbId === actionInput.tmdbId &&
+          stagedConfirmation.action === actionInput.action &&
+          stagedConfirmation.seasonNumber === actionInput.seasonNumber &&
+          stagedConfirmation.episodeNumber === actionInput.episodeNumber;
+        if (!sameTarget) {
+          skippedConfirmations.push(actionInput.title);
+          return {
+            confirmId: stagedConfirmation.confirmId,
+            message: `当前文字渠道已有待确认操作《${stagedConfirmation.title}》，已暂缓《${actionInput.title}》，请等当前项确认后再单独发起。`,
+          };
+        }
+        return {
+          confirmId: stagedConfirmation.confirmId,
+          message: `《${stagedConfirmation.title}》已有待确认审批项，等待用户确认后执行。`,
+        };
+      }
       const payload = await stagePendingConfirmation({
         repo,
         accountId,
@@ -912,21 +936,22 @@ async function executeCueChannelTurnInner(params: {
   const systemSections = [`${buildCueSystemPrompt({
     workspaceFiles,
     operationalLessons,
-    threadState,
+    threadState: forgottenThrough && (threadState?.compactedThroughCreatedAt ?? "") <= forgottenThrough ? null : threadState,
     supportsInteractiveChoice: false,
   })}${channelAddendum}`];
   const syncTelemetry = await loadCueSyncTelemetrySection(accountId);
   if (syncTelemetry) systemSections.push(syncTelemetry);
-  const systemPrompt = systemSections.join("\n\n");
+  const recall = await cueRecallContext({ repo, accountId, files: workspaceFiles, query: effectiveCleanText,
+    system: systemSections.join("\n\n"), messages: historyMessages, tools, now: Date.now() });
 
   const result = await awaitWithAbort(
     generateText({
-      model,
-      system: systemPrompt,
+      model: guardCueModel(model, turnGuard, recall),
+      system: recall.system,
       messages: historyMessages,
       tools,
       abortSignal: turnSignal,
-      stopWhen: stepCountIs(CUE_MAX_STEPS),
+      stopWhen: [stepCountIs(CUE_MAX_STEPS), () => recall.signal.aborted],
       prepareStep: turnGuard.prepareStep,
       ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
     }),
@@ -957,13 +982,20 @@ async function executeCueChannelTurnInner(params: {
     });
   }
 
-  const replyText =
+  const baseReplyText =
     result.text.trim() ||
     (stagedConfirmation
       ? `我已为《${stagedConfirmation.title}》准备好操作方案，等你确认后就立刻执行。`
       : presentedChoices
         ? "我为你挑了几部候选影片，选一部告诉我吧："
         : "处理好了，有需要随时叫我。");
+  const unmentionedSkipped = [...new Set(skippedConfirmations)].filter(
+    (title) => !baseReplyText.includes(title),
+  );
+  const replyText =
+    unmentionedSkipped.length > 0
+      ? `${baseReplyText}\n\n（当前渠道一次仅展示一项确认，${unmentionedSkipped.map((t) => `《${t}》`).join("、")}请等当前项处理后再发起。）`
+      : baseReplyText;
 
   const extraParts: Array<Record<string, unknown>> = [];
   const webTainted = turnGuard.tainted;

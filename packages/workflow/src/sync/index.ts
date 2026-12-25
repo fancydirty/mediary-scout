@@ -31,6 +31,7 @@ export * from "./mobile-helpers.js";
 export * from "./cue.js";
 export * from "./cue-memory-text.js";
 export * from "./cue-memory.js";
+export * from "./cue-recall.js";
 export * from "./cue-companion.js";
 export * from "./progress.js";
 export * from "./routing.js";

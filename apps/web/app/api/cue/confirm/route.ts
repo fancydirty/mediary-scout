@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MUSE_THREAD_EPOCH_SETTING_KEY } from "@media-track/workflow";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
@@ -10,10 +11,13 @@ import {
   type MuseActionType,
 } from "../../../../lib/cue/execute-action";
 import { CUE_APPROVAL_TOOL_NAMES as MUSE_APPROVAL_TOOL_NAMES } from "../../../../lib/cue/cue-tools";
+import { cueClaimId, cueIntentKey, validCueApproval } from "../../../../lib/cue/approval-intent";
+import { managedFor, mediaSignal } from "../../../../lib/sync/v2-access";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
   getActiveWorkspaceScope,
   getCurrentAccountId,
+  getSessionSecret,
   getWorkflowRepository,
 } from "../../../../lib/workflow-runtime";
 
@@ -189,21 +193,32 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "审批单记录异常，无法执行" }, { status: 400 });
     }
 
+    let claimId = toolCallId;
+    const approvalId = storedPart.approval?.id;
+    const bound = approvalId?.startsWith("cue1.");
+    const epoch = await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY);
+    const executionSignal = mediaSignal(repo, request.signal);
+    if (bound && approvalId) {
+      const recent = await repo.listMuseMessages?.(accountId, { limit: 2 });
+      const user = recent?.at(-2);
+      const turn = { scope: await getActiveWorkspaceScope(), partition: managedFor(repo)?.mediaScope ?? "standalone",
+        epoch, side: false, userTurnId: user?.id ?? "" };
+      const key = cueIntentKey(turn, mappedAction, storedPart.input);
+      if (user?.role !== "user" || recent?.at(-1)?.id !== matchedMsg.id ||
+          !validCueApproval(approvalId, await getSessionSecret(), key, toolCallId, storedPart.input)) {
+        return NextResponse.json({ error: "这张确认卡已过期或不属于当前对话，请重新发起。" }, { status: 409 });
+      }
+      claimId = cueClaimId(key);
+    }
     const rawActionInput: Record<string, unknown> = {
       ...storedPart.input,
       action: mappedAction,
+      ...(mappedAction === "acquire_movie" && { mediaType: "movie" }),
     };
-    if (overrides?.reason?.trim()) {
+    if ((!bound || mappedAction === "replace_source") && overrides?.reason?.trim()) {
       rawActionInput.reason = overrides.reason.trim().slice(0, 240);
     }
-    if (overrides?.storageId !== undefined) {
-      const trimmedDrive = overrides.storageId.trim().slice(0, 120);
-      if (trimmedDrive) {
-        rawActionInput.storageId = trimmedDrive;
-      } else {
-        delete rawActionInput.storageId;
-      }
-    }
+    if (!bound && overrides?.storageId?.trim() === "") delete rawActionInput.storageId;
 
     const validatedAction = MuseActionInputSchema.safeParse(rawActionInput);
     if (!validatedAction.success) {
@@ -212,7 +227,7 @@ export async function POST(request: NextRequest) {
     const actionInput: MuseActionInput = validatedAction.data;
 
     // Cross-worker atomic CAS claim in shared storage BEFORE executing.
-    const durableClaimKey = `muse:approval_claim:${toolCallId}`;
+    const durableClaimKey = `muse:approval_claim:${claimId}`;
     const nowMs = Date.now();
     const claimToken = `claiming:${randomUUID()}:${nowMs}`;
     const currentClaim = await repo.getAccountSetting(accountId, durableClaimKey);
@@ -322,32 +337,142 @@ export async function POST(request: NextRequest) {
 
     let result: MuseActionExecutionResult;
     let executionSucceeded = false;
+    let markedResponded = false;
     let partPersisted = false;
     let persistenceWarning: string | null = null;
+
+    const patchApprovalPart = async (
+      transform: (basePart: StoredToolPart) => StoredToolPart | "already_done" | null,
+    ): Promise<boolean> => {
+      try {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const latestMsg = await repo.getMuseMessageById!(accountId, matchedMsg.id);
+          if (!latestMsg) {
+            persistenceWarning = "message_not_found";
+            return false;
+          }
+          let latestParts: unknown[];
+          try {
+            const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
+            if (!Array.isArray(parsedLatest)) {
+              persistenceWarning = "invalid_parts_json";
+              return false;
+            }
+            latestParts = parsedLatest;
+          } catch {
+            persistenceWarning = "invalid_parts_json";
+            return false;
+          }
+          const patchIdx = latestParts.findIndex((rawPart) => {
+            if (!rawPart || typeof rawPart !== "object") return false;
+            return (rawPart as StoredToolPart).toolCallId === toolCallId;
+          });
+          if (patchIdx < 0) {
+            persistenceWarning = "tool_part_not_found";
+            return false;
+          }
+          const basePart = latestParts[patchIdx] as StoredToolPart;
+          const updated = transform(basePart);
+          if (updated === "already_done") return true;
+          if (!updated) return false;
+          const nextParts = [...latestParts];
+          nextParts[patchIdx] = updated;
+          const casWon = await repo.compareAndUpdateMuseMessageParts!(
+            accountId,
+            latestMsg.id,
+            latestMsg.partsJson,
+            JSON.stringify(nextParts),
+          );
+          if (casWon) return true;
+        }
+        if (!persistenceWarning) persistenceWarning = "cas_contention";
+        return false;
+      } catch (persistErr) {
+        persistenceWarning = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        return false;
+      }
+    };
+
+    const restoreApprovalRequested = async () => {
+      if (!markedResponded || !bound || !approvalId) return;
+      await patchApprovalPart((basePart) => {
+        if (
+          basePart.state !== "approval-responded" ||
+          basePart.approval?.id !== approvalId ||
+          basePart.approval?.approved !== true
+        ) {
+          return null;
+        }
+        return {
+          ...basePart,
+          state: "approval-requested",
+          ...(storedPart.approval ? { approval: storedPart.approval } : {}),
+        };
+      });
+    };
+
+    const persistUncertainReceipt = async (message: string) => {
+      if (!markedResponded || !bound || !approvalId) return;
+      await patchApprovalPart((basePart) => {
+        if (basePart.state === "output-available") return "already_done";
+        if (
+          basePart.state !== "approval-responded" ||
+          basePart.approval?.id !== approvalId
+        ) {
+          return null;
+        }
+        return {
+          ...basePart,
+          state: "output-available",
+          approval: {
+            id: basePart.approval?.id ?? toolCallId,
+            approved: true,
+          },
+          output: {
+            ok: false,
+            status: "aborted_in_flight",
+            message,
+          },
+        };
+      });
+    };
+
     try {
       const scope = await getActiveWorkspaceScope(actionInput.storageId);
-      if (leaseLost || executionAbort.signal.aborted) {
+      if (leaseLost || executionAbort.signal.aborted || executionSignal.aborted) {
         await releaseClaimOnly();
         return NextResponse.json(
           { ok: false, error: "审批租约已中断，操作未执行，请刷新页面后重试。" },
           { status: 503 },
         );
       }
+      if (bound) {
+        const responding = [...matchedParts];
+        responding[matchedPartIdx] = { ...storedPart, state: "approval-responded", approval: { id: approvalId, approved: true } };
+        if (await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) !== epoch ||
+            !await repo.compareAndUpdateMuseMessageParts(accountId, matchedMsg.id, matchedMsg.partsJson, JSON.stringify(responding))) {
+          await releaseClaimOnly();
+          return NextResponse.json({ error: "这次确认已有变化，请刷新查看。" }, { status: 409 });
+        }
+        markedResponded = true;
+      }
 
       result = await executeMuseAction({
         input: actionInput,
         accountId,
         scope,
-        toolCallId,
-        signal: executionAbort.signal,
+        toolCallId: claimId,
+        signal: AbortSignal.any([executionSignal, executionAbort.signal]),
       });
 
       if (!result.ok) {
         if (result.status === "aborted_in_flight") {
           // Side effect was already in flight when aborted — lock claim so retries cannot duplicate it!
           await lockClaimUncertain();
+          await persistUncertainReceipt(result.message);
         } else {
           await releaseClaimOnly();
+          await restoreApprovalRequested();
         }
       } else {
         executionSucceeded = true;
@@ -384,66 +509,18 @@ export async function POST(request: NextRequest) {
         }
 
         // Exact primary-key read + repository CAS update (NO newest-N window cap!).
-        try {
-          for (let attempt = 0; attempt < 6; attempt++) {
-            const latestMsg = await repo.getMuseMessageById(accountId, matchedMsg.id);
-            if (!latestMsg) {
-              persistenceWarning = "message_not_found";
-              break;
-            }
-            let latestParts: unknown[];
-            try {
-              const parsedLatest = JSON.parse(latestMsg.partsJson) as unknown;
-              if (!Array.isArray(parsedLatest)) {
-                persistenceWarning = "invalid_parts_json";
-                break;
-              }
-              latestParts = parsedLatest;
-            } catch {
-              persistenceWarning = "invalid_parts_json";
-              break;
-            }
-            const patchIdx = latestParts.findIndex((rawPart) => {
-              if (!rawPart || typeof rawPart !== "object") return false;
-              return (rawPart as StoredToolPart).toolCallId === toolCallId;
-            });
-            if (patchIdx < 0) {
-              persistenceWarning = "tool_part_not_found";
-              break;
-            }
-            const basePart = latestParts[patchIdx] as StoredToolPart;
-            if (basePart.state === "output-available") {
-              partPersisted = true;
-              break;
-            }
-            const nextParts = [...latestParts];
-            nextParts[patchIdx] = {
-              ...basePart,
-              state: "output-available",
-              approval: {
-                id: basePart.approval?.id ?? toolCallId,
-                approved: true,
-              },
-              output: settledRecord.result,
-            };
-            const nextPartsJson = JSON.stringify(nextParts);
-            const casWon = await repo.compareAndUpdateMuseMessageParts(
-              accountId,
-              latestMsg.id,
-              latestMsg.partsJson,
-              nextPartsJson,
-            );
-            if (casWon) {
-              partPersisted = true;
-              break;
-            }
-          }
-          if (!partPersisted && !persistenceWarning) {
-            persistenceWarning = "cas_contention";
-          }
-        } catch (persistErr) {
-          persistenceWarning = persistErr instanceof Error ? persistErr.message : String(persistErr);
-        }
+        partPersisted = await patchApprovalPart((basePart) => {
+          if (basePart.state === "output-available") return "already_done";
+          return {
+            ...basePart,
+            state: "output-available",
+            approval: {
+              id: basePart.approval?.id ?? toolCallId,
+              approved: true,
+            },
+            output: settledRecord.result,
+          };
+        });
         if (!partPersisted) {
           console.warn(
             "[muse/confirm] Action succeeded & durable claim settled, but message part was NOT persisted:",
@@ -456,8 +533,10 @@ export async function POST(request: NextRequest) {
       if (!executionSucceeded) {
         if (executionAbort.signal.aborted) {
           await lockClaimUncertain();
+          await persistUncertainReceipt("操作在执行途中中断，结果暂不确定。已锁定防止重复派单，请刷新查看片库与队列。");
         } else {
           await releaseClaimOnly();
+          await restoreApprovalRequested();
         }
       }
       return NextResponse.json(

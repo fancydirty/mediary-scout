@@ -1,3 +1,4 @@
+import { canEditCueMemory, CUE_READ_ONLY } from "../../../../lib/cue/memory-scope";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { DEFAULT_ACCOUNT_ID } from "@media-track/workflow";
@@ -39,7 +40,9 @@ async function account(request?: NextRequest) {
   // Do not resolve cookies (which can initialize a signing secret) on public demo GETs.
   if (isDemoMode()) return DEFAULT_ACCOUNT_ID;
   const id = await getCurrentAccountId();
-  return !isDemoMode() && (!id || id === "acct_unauthenticated") ? json({ error: "请先登录" }, 401) : id;
+  if (!id || id === "acct_unauthenticated") return json({ error: "请先登录" }, 401);
+  if (request && !await canEditCueMemory(getWorkflowRepository(), id)) return json({ error: CUE_READ_ONLY }, 403);
+  return id;
 }
 function reply(r: Awaited<ReturnType<typeof editWorkspaceFromUser>>) {
   return r.ok

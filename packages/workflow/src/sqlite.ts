@@ -1875,7 +1875,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       for (const row of rows) {
         if (
           row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
-          isPrunableMuseToolCallSetting(row.value, nowMs)
+          isPrunableMuseToolCallSetting(row.value, nowMs, row.key)
         ) {
           candidates.push(row);
           if (candidates.length >= MAX_DELETES) break;

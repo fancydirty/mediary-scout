@@ -4,6 +4,20 @@ function messageValue(message: MuseUIMessage): string {
   return JSON.stringify({ role: message.role, parts: message.parts, metadata: message.metadata });
 }
 
+/** The SDK posts decisions together only after the last card is answered.
+ * A poll can arrive in between. Keep just those local answers whose exact
+ * server-issued card is still pending. Reissued and settled cards always win. */
+function mergeOpenDeck(local: MuseUIMessage, server: MuseUIMessage): MuseUIMessage {
+  if (local.role !== "assistant" || !local.parts.some(part =>
+    "state" in part && part.state === "approval-responded")) return server;
+  return { ...server, parts: server.parts.map(part => {
+    if (!("state" in part) || part.state !== "approval-requested") return part;
+    const answer = local.parts.find(old => "state" in old && old.state === "approval-responded" &&
+      old.type === part.type && old.toolCallId === part.toolCallId && old.approval.id === part.approval.id);
+    return answer ?? part;
+  }) };
+}
+
 /** Merge canonical history updates without changing array identity on an idle no-op poll. */
 export function mergeMuseHistoryMessages(
   previous: MuseUIMessage[],
@@ -12,8 +26,9 @@ export function mergeMuseHistoryMessages(
   const byId = new Map(previous.map((message) => [message.id, message]));
   let changed = false;
 
-  for (const message of incoming) {
-    const existing = byId.get(message.id);
+  for (const row of incoming) {
+    const existing = byId.get(row.id);
+    const message = existing && existing === previous.at(-1) && row === incoming.at(-1) ? mergeOpenDeck(existing, row) : row;
     if (!existing || messageValue(existing) !== messageValue(message)) {
       byId.set(message.id, message);
       changed = true;

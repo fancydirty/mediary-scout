@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { cueTopicMetadata, type WorkspaceConflict, type WorkspacePayload } from "@media-track/workflow/sync";
+import { cuePreferences, cueTopicMetadata, type WorkspaceConflict, type WorkspacePayload } from "@media-track/workflow/sync";
 import { defaultWorkspace, readTokenFor, type CueWorkspaceFileRecord } from "../cue/cue-workspace";
+import { CUE_SLEEP_UNDO } from "../cue/memory-scope";
 import { MAX_TOPIC_MEMORY_CHARS, readRulesSection, reconcileTopicIndex, syncRuntimeSettingsFromMemoryMd } from "../cue/workspace-memory";
 
 const INDEX = "cue:ws:index";
@@ -31,14 +32,25 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
 }[], conflicts: readonly WorkspaceConflict[]) {
   if (!changes.length && !conflicts.length) return;
   const files = readWorkspaceProjection(settings);
-  const priorRules = readRulesSection(files.get("MEMORY.md")?.content ?? "");
+  const priorRoot = files.get("MEMORY.md")?.content ?? "";
+  const priorRules = readRulesSection(priorRoot);
+  let retired = false;
   for (const { path, payload, updatedAt } of changes) {
     if (!workspacePath(path) || (payload && (payload.path !== path || contentHash(payload.content) !== payload.contentHash))) {
       throw new Error("Invalid synced workspace file");
     }
+    const previous = files.get(path);
+    if (previous && slugOf(path) && previous.content !== payload?.content) retired = true;
     if (payload) {
       write(path, payload.content, updatedAt);
-      if (slugOf(path) && typeof payload.locked === "boolean") files.get(path)!.meta.locked = payload.locked;
+      if (slugOf(path) && typeof payload.locked === "boolean") {
+        const meta = files.get(path)!.meta;
+        if (meta.locked !== payload.locked) {
+          delete meta.editStamp;
+          meta.updatedAt = updatedAt;
+          meta.locked = payload.locked;
+        }
+      }
     }
     else files.delete(path);
   }
@@ -70,6 +82,13 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
     }
     const content = reconcileTopicIndex(memory.content, topics);
     if (content !== memory.content) write("MEMORY.md", content, memory.meta.updatedAt);
+    const facts = (text: string) => cuePreferences([{ path: "MEMORY.md", content: text, revision: "" }])
+      .map(p => p.kind + ":" + p.text);
+    const retained = new Set(facts(content));
+    if (retired || facts(priorRoot).some(p => !retained.has(p))) {
+      files.get("MEMORY.md")!.meta.forgottenThrough = new Date().toISOString();
+      settings.delete(CUE_SLEEP_UNDO);
+    }
     // A self-echo or a change in taste must not publish default acquisition settings.
     if (changes.some(change => change.path === "MEMORY.md") && readRulesSection(content) !== priorRules) {
       for (const [key, value] of Object.entries(syncRuntimeSettingsFromMemoryMd(content))) settings.set(key, value);
@@ -89,7 +108,13 @@ export function applyWorkspaceProjection(settings: Map<string, string>, changes:
       kind: root ? "root" : "memory", builtin: !!root, resettable: !!root, deletable: !root,
       maxChars: root?.maxChars ?? MAX_TOPIC_MEMORY_CHARS, locked: false, updatedAt, readToken: "" };
     const meta = { ...base, ...prior, updatedAt, readToken: readTokenFor(content) };
-    if (prior?.readToken !== meta.readToken) delete meta.editStamp;
+    if (prior?.readToken !== meta.readToken) {
+      delete meta.editStamp;
+      delete meta.recallVotes;
+    } else {
+      // A sync echo is not a new endorsement, edit, or undo invalidation.
+      meta.updatedAt = prior.updatedAt;
+    }
     files.set(path, { content, meta });
   }
 }

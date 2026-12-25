@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
 import type { CueUIMessage, CueWorkspaceFileRecord } from "../../lib/cue/shared";
-import { findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
+import { cueWhisperLine, findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
 
 const sendMessage = vi.fn();
 const captureMountEffect = vi.fn<(effect: () => void) => void>();
@@ -268,10 +268,10 @@ describe("CueMessageBubble & CueChatClient", () => {
       step, toolPart("acquireMovie", "write1", { ok: false, status: "unverified_media" }),
     ] } as CueUIMessage;
     const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: { ...emptyCueHistory, messages: [message] } }));
-    expect(html).not.toContain("已完成 1 步核对");
-    expect(html.indexOf("已完成 3 步核对")).toBeGreaterThan(-1);
-    expect(html.indexOf("已完成 3 步核对")).toBeLessThan(html.indexOf("再核对一次。"));
-    expect(html.indexOf("已完成 2 步核对")).toBeGreaterThan(html.indexOf("再核对一次。"));
+    expect(html).not.toMatch(/步核对|重复调用/);
+    expect(html.indexOf("3 条线索")).toBeGreaterThan(-1);
+    expect(html.indexOf("3 条线索")).toBeLessThan(html.indexOf("再核对一次。"));
+    expect(html.indexOf("还没核实到这部作品")).toBeGreaterThan(html.indexOf("再核对一次。"));
   });
 
   it.each(["text", "approval", "choice", "userChoice", "profileEvent", "memoryEvent"])("keeps a %s block as a tool grouping separator", (kind) => {
@@ -329,7 +329,45 @@ describe("CueMessageBubble & CueChatClient", () => {
     }] } as CueUIMessage;
     const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: { ...emptyCueHistory, messages: [message] } }));
     expect(html).not.toContain("approval-card");
-    expect(html).toContain("已完成 1 步核对");
+    expect(html).toContain("还没核实到这部作品");
+  });
+
+  it("whispers only after a slow read or a second milestone, with live text and actual recall", () => {
+    const first = { type: "tool-searchTmdb", toolCallId: "tmdb", state: "input-available", input: {} };
+    const second = { ...first, toolCallId: "web", type: "tool-webSearchMedia" };
+    const render = (parts: unknown[], streaming = true, preferences = false) =>
+      renderToStaticMarkup(createElement(CueMessageBubble, {
+        ...bubbleProps({ role: "assistant", id: "milestones", parts: parts as CueUIMessage["parts"],
+          ...(preferences && { metadata: { cueRecall: [{ kind: "spoiler" as const, text: "先问看到哪集" }] } }) }),
+        isStreamingThis: streaming,
+      }));
+    expect(render([first])).not.toContain("正在核对");
+    const done = { ...first, state: "output-available", output: { results: Array(5).fill({}) } };
+    const live = render([done, second]);
+    expect(live).toContain("核对到 5 部候选 · 正在检索公开线索");
+    expect(live).toContain('aria-live="polite"');
+    expect(live).toContain("motion-safe:animate-pulse");
+    expect(live).not.toMatch(/searchTmdb|webSearchMedia|防剧透|已顾及偏好/);
+    const end = render([done, { ...second, state: "output-available", output: { hits: [] } }], false, true);
+    expect(end).toContain("2 条线索 · 防剧透");
+    expect(end).toContain('aria-expanded="false"');
+    expect(end).not.toContain("先问看到哪集");
+  });
+
+  it("shows one rejection per intent, never swallows separate works or episodes, and gives priority to the pending card", () => {
+    const fail = (id: string, tmdbId: number, episodeNumber: number) => ({
+      type: "tool-acquireSeries", toolCallId: id, state: "output-available",
+      input: { title: "心诉", tmdbId, mediaType: "tv", seasonNumber: 1, episodeNumber, reason: id },
+      output: { ok: false, status: "not_requested", message: "没有核实到本次交办" },
+    });
+    const render = (parts: unknown[]) => renderToStaticMarkup(createElement(CueMessageBubble,
+      bubbleProps({ id: "reply", role: "assistant", parts: parts as CueUIMessage["parts"] })));
+    const a = fail("x", 1, 2), b = fail("y", 1, 2);
+    expect(render([a, b, fail("z", 1, 3), fail("w", 2, 2)]).match(/没有核实到本次交办/g)).toHaveLength(3);
+    const pending = render([{ type: "text", text: "这就加入" }, a, { ...b, state: "approval-requested",
+      approval: { id: "original" }, output: undefined }, { ...b, output: { ok: false, status: "duplicate_intent" } }]);
+    expect(pending).not.toMatch(/这就加入|没有核实到本次交办/);
+    expect(pending.match(/approval-card/g)).toHaveLength(1);
   });
 
   it("renders askUserChoice & proposeCollection cards cleanly without redundant UI-3 copy or /spaces links", () => {
@@ -402,8 +440,8 @@ describe("CueMessageBubble & CueChatClient", () => {
     );
 
     expect(html.indexOf("选择要看的电影")).toBeGreaterThanOrEqual(0);
-    expect(html.indexOf("选择要看的电影")).toBeLessThan(html.indexOf("已按你的确认继续处理。"));
-    expect(html.indexOf("已按你的确认继续处理。")).toBeLessThan(html.indexOf("专属片单提案"));
+    expect(html).not.toContain("已按你的确认继续处理。");
+    expect(html.indexOf("选择要看的电影")).toBeLessThan(html.indexOf("专属片单提案"));
     expect(html.indexOf("专属片单提案")).toBeLessThan(html.indexOf("approval-card"));
 
     // UI-3: radiogroup + radio semantics, zero redundant "选 1 / 直接点选 / 生成确认卡" copy
@@ -558,5 +596,65 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(unexpandedHtml).toContain('data-testid="cue-expand-archived-segment"');
     expect(unexpandedHtml).toContain("查看上一轮对话记录");
 
+  });
+
+  it("keeps earlier step prose on mixed question/action turns while suppressing prose inside the action step", () => {
+    const message = {
+      id: "mixed",
+      role: "assistant",
+      parts: [
+        { type: "step-start" },
+        { type: "text", text: "《星际穿越》已在片库，可直接播放。" },
+        { type: "step-start" },
+        { type: "text", text: "这就帮你加入《沙丘2》。" },
+        {
+          type: "tool-acquireMovie",
+          toolCallId: "m1",
+          state: "approval-requested",
+          approval: { id: "a1" },
+          input: { title: "沙丘2", tmdbId: 693134, mediaType: "movie", reason: "自动获取 4K 中字" },
+        },
+      ],
+    } as unknown as CueUIMessage;
+    const html = renderToStaticMarkup(createElement(CueMessageBubble, bubbleProps(message)));
+    expect(html).toContain("《星际穿越》已在片库，可直接播放。");
+    expect(html).not.toContain("这就帮你加入《沙丘2》。");
+  });
+
+  it("prefers succeeded receipts over earlier failures and does not let a pending card suppress a confirmed success", () => {
+    const render = (parts: unknown[]) => renderToStaticMarkup(createElement(CueMessageBubble,
+      bubbleProps({ id: "retry-ok", role: "assistant", parts: parts as CueUIMessage["parts"] })));
+    const failed = {
+      type: "tool-acquireMovie",
+      toolCallId: "f1",
+      state: "output-available",
+      input: { title: "沙丘2", tmdbId: 693134, mediaType: "movie", reason: "4K" },
+      output: { ok: false, status: "not_requested", message: "暂时未执行" },
+    };
+    const queued = {
+      type: "tool-acquireMovie",
+      toolCallId: "q1",
+      state: "output-available",
+      input: { title: "沙丘2", tmdbId: 693134, mediaType: "movie", reason: "4K" },
+      output: { ok: true, status: "queued", message: "《沙丘2》已排队获取。" },
+    };
+    const html = render([failed, queued]);
+    expect(html).not.toContain("暂时未执行");
+    expect(html).toContain("《沙丘2》已排队获取。");
+    expect(html).toContain("查看动态");
+
+    const pendingWithSuccess = render([
+      queued,
+      { ...failed, toolCallId: "p1", state: "approval-requested", approval: { id: "ap1" }, output: undefined },
+    ]);
+    expect(pendingWithSuccess).toContain("《沙丘2》已排队获取。");
+    expect(pendingWithSuccess).toContain("查看动态");
+  });
+
+  it("surfaces failure details in cueWhisperLine when no lookup step succeeded", () => {
+    expect(cueWhisperLine([{ id: "1", label: "影视资料", detail: "暂时没能核实", status: "error" }], false))
+      .toBe("影视资料 · 暂时没能核实");
+    expect(cueWhisperLine([{ id: "2", label: "影视资料", detail: null, status: "error" }], false))
+      .toBe("影视资料 · 查询失败");
   });
 });

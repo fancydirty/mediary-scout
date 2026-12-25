@@ -109,6 +109,28 @@ function durableToolCallKey(compositeToolCallKey: string): string {
   return `${MUSE_TOOL_CALL_SETTING_PREFIX}${compositeToolCallKey}`;
 }
 
+/** A client-carried side panel can resend an old signed card. A denial must
+ * consume the same durable claim as approval, without running any side effect. */
+export async function denyCueAction(accountId: string, callId: string, action: MuseActionType, tmdbId: number) {
+  const key = durableToolCallKey(buildMuseActionToolCallKey(callId, action, tmdbId));
+  const denied: DurableMuseToolCallRecord = {
+    state: "done", token: randomUUID(), expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+    result: { ok: false, status: "denied", httpStatus: 409, message: "已取消本次操作。" },
+  };
+  const repo = getWorkflowRepository();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const raw = await repo.getAccountSetting(accountId, key);
+    if (raw !== null) {
+      const current = parseDurableMuseToolCallSetting(raw);
+      if (current?.state === "done" && current.result.status === "denied") return true;
+      if (current?.state !== "released") return false;
+    }
+    if (await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(denied))) return true;
+  }
+  const current = parseDurableMuseToolCallSetting(await repo.getAccountSetting(accountId, key) ?? "");
+  return current?.state === "done" && current.result.status === "denied";
+}
+
 export function clearMuseActionIdempotencyCacheForTests(): void {
   completedByKey.clear();
   inFlightByKey.clear();
@@ -159,8 +181,19 @@ async function claimDurableToolCall(
         if (existing.state === "aborted_uncertain") {
           return { kind: "aborted_uncertain", result: existing.result };
         }
-        if (existing.state === "in_progress" && existing.expiresAt > now) {
-          return { kind: "in_progress" };
+        if (existing.state === "in_progress") {
+          if (existing.expiresAt > now) return { kind: "in_progress" };
+          if (toolCallId.startsWith("cue-intent:")) {
+            const uncertain = abortedInFlightResult();
+            const wonUncertain = await repo.compareAndSetAccountSetting(
+              accountId,
+              key,
+              raw,
+              JSON.stringify({ state: "aborted_uncertain", result: uncertain } satisfies DurableMuseToolCallRecord),
+            );
+            if (wonUncertain) return { kind: "aborted_uncertain", result: uncertain };
+            continue;
+          }
         }
         if (existing.state === "done" && existing.expiresAt > now) {
           return { kind: "done", result: existing.result };
@@ -169,7 +202,7 @@ async function claimDurableToolCall(
       const next: DurableMuseToolCallRecord = {
         state: "in_progress",
         token,
-        expiresAt: now + IN_PROGRESS_LEASE_MS,
+        expiresAt: now + (toolCallId.startsWith("cue-intent:") ? IDEMPOTENCY_TTL_MS : IN_PROGRESS_LEASE_MS),
       };
       const won = await repo.compareAndSetAccountSetting(accountId, key, raw, JSON.stringify(next));
       if (won) return { kind: "claimed", token };
@@ -262,7 +295,14 @@ export async function executeMuseAction(params: {
   toolCallId?: string | undefined;
   signal?: AbortSignal | undefined;
 }): Promise<MuseActionExecutionResult> {
-  const { input, accountId, scope, toolCallId, signal } = params;
+  const { accountId, scope, toolCallId, signal } = params;
+  // The series queue always covers *all* seasons. An approved single-episode
+  // fill must use the same scoped path as a verified direct request.
+  const input = params.input.action === "acquire_series" && params.input.episodeNumber !== undefined
+    ? { ...params.input, action: "replace_source" as const, fillMissing: true } : params.input;
+  if (input.fillMissing && (!input.seasonNumber || !input.episodeNumber || input.mediaType === "movie")) {
+    return { ok: false, status: "invalid_episode", httpStatus: 400, message: "请指定要补的季和集。" };
+  }
   if (input.action === "fetch_subtitles" && !hasSubtitleEpisodeSeason(input)) {
     return { ok: false, status: "invalid_subtitle_scope", httpStatus: 400, message: SUBTITLE_EPISODE_SEASON_REQUIRED };
   }
@@ -271,7 +311,7 @@ export async function executeMuseAction(params: {
       ok: false,
       status: "lease_lost",
       httpStatus: 503,
-      message: "审批租约已中断，操作未执行，请刷新页面后确认状态。",
+      message: "确认已中断，未执行。请刷新查看最新状态。",
     };
   }
   const rawToolCallId = toolCallId?.trim() || null;
@@ -304,7 +344,7 @@ export async function executeMuseAction(params: {
         ok: false,
         status: "already_in_progress",
         httpStatus: 409,
-        message: "该操作正在执行中，请勿重复提交。",
+        message: "这次请求正在处理中，不用重复提交。",
       };
     }
     if (claim.kind === "conflict") {
@@ -377,7 +417,7 @@ export async function executeMuseAction(params: {
     return result;
   } catch (err) {
     if (claimToken && cleanToolCallId) {
-      if (sideEffectStarted && leaseAbort.signal.aborted) {
+      if (sideEffectStarted && (leaseAbort.signal.aborted || cleanToolCallId?.startsWith("cue-intent:"))) {
         await settleDurableToolCall(
           accountId,
           cleanToolCallId,
@@ -385,6 +425,7 @@ export async function executeMuseAction(params: {
           { kind: "aborted_uncertain", result: abortedInFlightResult() },
           Date.now(),
         );
+        return abortedInFlightResult();
       } else {
         await settleDurableToolCall(accountId, cleanToolCallId, claimToken, { kind: "release" }, Date.now());
       }
@@ -404,7 +445,7 @@ function leaseLostResult(): MuseActionExecutionResult {
     ok: false,
     status: "lease_lost",
     httpStatus: 503,
-    message: "审批租约已中断，操作已安全中止，请刷新页面确认状态。",
+    message: "确认已中断，操作已停止。请刷新查看最新状态。",
   };
 }
 
@@ -413,7 +454,7 @@ function abortedInFlightResult(): DurableMuseToolCallUncertainResult {
     ok: false,
     status: "aborted_in_flight",
     httpStatus: 503,
-    message: "操作在执行途中因租约或超时中断且结果不确定，为防重复执行已锁定本审批单，请刷新页面核对片库或队列。",
+    message: "还不能确认这次操作的结果。已暂停重试，避免重复派单，请在动态或片库中查看。",
   };
 }
 
@@ -465,8 +506,8 @@ async function performMuseAction(
   }
 
   if (action === "acquire_movie" || action === "acquire_series" || action === "replace_source") {
-    if (await isMediarySyncQuarantined(accountId)) return { ok: false, status: "unsupported", httpStatus: 409, message: QUARANTINED_ACQUISITION_MESSAGE };
-    if (action !== "replace_source" && !await isMediarySyncEnabled(accountId)) {
+    if (await isMediarySyncQuarantined(accountId, repo)) return { ok: false, status: "unsupported", httpStatus: 409, message: QUARANTINED_ACQUISITION_MESSAGE };
+    if (action !== "replace_source" && !await isMediarySyncEnabled(accountId, repo)) {
       const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
       const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
       if (blocked) return { ok: false, status: "failed", httpStatus: 409, message: blocked.message,
@@ -563,7 +604,7 @@ async function performMuseAction(
         (m.status === "pending" || m.status === "processing") && m.episodeTags.includes(episodeTags[0]!));
       if (pending) return { ok: true, status: "already_running", httpStatus: 200, message: `${label}已有请求在处理，没重复派单。` };
     }
-    if (!await isMediarySyncEnabled(accountId)) {
+    if (!await isMediarySyncEnabled(accountId, repo)) {
       const eligibility = await buildReplacementDiscoveryGuard(repo)(work);
       if (!eligibility.allowed) return { ok: false, status: "failed", httpStatus: 409, message: eligibility.message,
         ...await setupForRefusal(repo, accountId, work.drive, eligibility.code) };

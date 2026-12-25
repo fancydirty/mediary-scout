@@ -4,12 +4,19 @@ import {
   type CueMemoryChange, type CueMemoryDocument, type CueSubject,
 } from "@media-track/workflow/sync";
 import { cuePreferenceRevision, editWorkspaceFromUser, loadCueWorkspace, manageCueFile, type WorkspaceRepo } from "./cue-workspace";
+import { canEditCueMemory, CUE_READ_ONLY, cueMemoryScope } from "./memory-scope";
+import { CUE_RECALL_PART, refreshCueRecall } from "./recall-context";
+import type { CueUIMessage } from "./shared";
 
 export async function readCuePreferences(repo: WorkspaceRepo, accountId: string) {
   const files = await loadCueWorkspace(repo, accountId);
   const documents: CueMemoryDocument[] = files.filter(file => file.path !== "SOUL.md")
     .map(({ path, content, readToken, locked, title, subtitle }) => ({ path, content, revision: readToken, locked, title, subtitle }));
-  return { documents, preferences: cuePreferences(documents), revision: cuePreferenceRevision(files) };
+  const preferences = cuePreferences(documents).map(item => {
+    const version = files.find(f => f.path === (item.id.startsWith("index:") ? "MEMORY.md" : item.id))?.editStamp;
+    return { ...item, ...(version && { version }) };
+  });
+  return { documents, preferences, revision: cuePreferenceRevision(files) };
 }
 
 /** A stale receipt is no longer an instruction to undo, or a source of forgotten text. */
@@ -24,8 +31,10 @@ export async function refreshCueReceipts(repo: WorkspaceRepo, accountId: string,
       }
     }
   }
-  if (!outputs.length) return;
+  const hasRecall = messages.some(m => m.parts.some(p => (p as { type?: string } | null)?.type === CUE_RECALL_PART));
+  if (!outputs.length && !hasRecall) return;
   const files = await loadCueWorkspace(repo, accountId).catch(() => []);
+  if (hasRecall) refreshCueRecall(messages as readonly CueUIMessage[], files, cueMemoryScope(repo, accountId));
   for (const output of outputs) {
     const receipt = output.receipt as { id?: string; revision?: string; version?: string };
     const path = typeof receipt.id === "string" && receipt.id.startsWith("index:") ? "MEMORY.md" : receipt.id;
@@ -74,6 +83,8 @@ export interface CuePreferenceTurn {
   model: () => LanguageModel;
   signal: AbortSignal;
   indexRevision?: string | undefined;
+  preferenceRevision?: string | undefined;
+  scope?: string | undefined;
   expectedThreadEpoch?: string | null | undefined;
 }
 
@@ -83,8 +94,10 @@ export function preferenceWriter(repo: WorkspaceRepo, accountId: string, turn: C
   const refuse = (message: string) => ({ ok: false as const, blocked: true, message });
   const attempt = async () => {
     if (!turn?.current.trim() || tainted() || turn.signal.aborted) return refuse("本轮没有可核实的偏好修改。");
+    if (!await canEditCueMemory(repo, accountId)) return refuse(CUE_READ_ONLY);
     const { documents, preferences, revision } = await readCuePreferences(repo, accountId);
-    if (turn.indexRevision !== documents.find(doc => doc.path === "MEMORY.md")?.revision) {
+    if (turn.indexRevision !== documents.find(doc => doc.path === "MEMORY.md")?.revision ||
+        (turn.preferenceRevision && turn.preferenceRevision !== revision) || (turn.scope && turn.scope !== cueMemoryScope(repo, accountId))) {
       return refuse("偏好已有变化，请重新确认。");
     }
     const signal = AbortSignal.any([turn.signal, AbortSignal.timeout(20_000)]);
@@ -93,9 +106,12 @@ export function preferenceWriter(repo: WorkspaceRepo, accountId: string, turn: C
       model: turn.model(), system: CUE_MEMORY_SYSTEM, maxRetries: 0, abortSignal: signal,
       prompt: cueMemoryPrompt(turn.current, turn.previous, preferences, subjects),
     });
+    if (turn.scope && turn.scope !== cueMemoryScope(repo, accountId)) return refuse("影院已有变化，请重新确认。");
     const change = cueMemoryDecision(result.text, preferences, subjects);
     if (!change) {
-      if (JSON.parse(result.text)?.action === "ignore") {
+      const action = JSON.parse(result.text)?.action;
+      if (action === "clarify") return refuse("这是只限这一次，还是以后都要更改原来的偏好？");
+      if (action === "ignore") {
         return { ok: false as const, status: "unchanged", message: "这次没有修改长期偏好。" };
       }
       return refuse("没有核实到可修改的偏好，请到记忆与隐私查看。");

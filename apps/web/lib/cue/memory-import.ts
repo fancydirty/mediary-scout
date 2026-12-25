@@ -67,7 +67,7 @@ export function deterministicExtractImportedMemories(
   rawText: string,
 ): Array<{ key: string; content: string }> {
   const out: Array<{ key: string; content: string }> = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, { index: number; explicit: boolean; prefix: "taste" | "avoid" | "language" | "device" }>();
   let currentPrefix: "taste" | "avoid" | "language" | "device" | null = null;
   let nonDeviceCount = 0;
 
@@ -98,16 +98,30 @@ export function deterministicExtractImportedMemories(
         continue;
       }
     }
-    const clean = trimmed.replace(LIST_BULLET_PREFIX_RE, "").trim().slice(0, 200);
-    if (clean.length < 2 || clean.startsWith("#") || EPHEMERAL_MOOD_RE.test(clean)) continue;
-    const prefix = currentPrefix ?? inferMemoryPrefix(clean);
+    const clean = trimmed.replace(LIST_BULLET_PREFIX_RE, "").trim();
+    if (clean.length < 2 || clean.length > 200 || clean.startsWith("#") || EPHEMERAL_MOOD_RE.test(clean)) continue;
+    // Legacy labels are display hints only. A hard constraint must come
+    // from an explicitly labelled section or the isolated semantic decision.
+    const hint = inferMemoryPrefix(clean);
+    const isExplicit = currentPrefix !== null;
+    const prefix = currentPrefix ?? (hint === "avoid" ? "taste" : hint);
     const fp = normalizeMemoryFingerprint(clean);
-    if (!fp || seen.has(fp)) continue;
-    seen.add(fp);
+    if (!fp) continue;
     const hash = createHash("sha256").update(clean, "utf8").digest("hex").slice(0, 8);
+    const prior = seen.get(fp);
+    if (prior) {
+      if (!prior.explicit && isExplicit) {
+        out[prior.index] = { key: `${prefix}:imp_${hash}`, content: clean };
+        if (prior.prefix !== "device" && prefix === "device") nonDeviceCount -= 1;
+        else if (prior.prefix === "device" && prefix !== "device") nonDeviceCount += 1;
+        seen.set(fp, { index: prior.index, explicit: true, prefix });
+      }
+      continue;
+    }
+    if (nonDeviceCount >= 20 && prefix !== "device") continue;
+    seen.set(fp, { index: out.length, explicit: isExplicit, prefix });
     out.push({ key: `${prefix}:imp_${hash}`, content: clean });
     if (prefix !== "device") nonDeviceCount += 1;
-    if (nonDeviceCount >= 20) break;
   }
 
   return out;
@@ -142,13 +156,15 @@ export async function extractImportedMemories(input: {
         for (const item of parsed.memories) {
           if (!item || typeof item !== "object") continue;
           const rec = item as { key?: unknown; content?: unknown };
-          const content = typeof rec.content === "string" ? rec.content.trim().slice(0, 200) : "";
-          if (content.length < 2) continue;
+          const content = typeof rec.content === "string" ? rec.content.trim() : "";
+          if (content.length < 2 || content.length > 200) continue;
           const rawKeyStr = typeof rec.key === "string" ? rec.key.trim() : "";
           const explicitPrefix = /^(taste|avoid|language|device):/i.exec(rawKeyStr);
+          const inferred = inferMemoryPrefix(content);
+          const fallbackPrefix = inferred === "avoid" ? "taste" : inferred;
           const key = sanitizeMemoryKey(
             rawKeyStr,
-            explicitPrefix ? explicitPrefix[1]!.toLowerCase() : inferMemoryPrefix(content),
+            explicitPrefix ? explicitPrefix[1]!.toLowerCase() : fallbackPrefix,
             content,
           );
           if (seen.has(key)) continue;

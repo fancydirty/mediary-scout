@@ -9,6 +9,7 @@ import { portableDriveKey } from "../sync/drive-policy";
 import { checkCueMovieResources, checkCueResources } from "./resource-check";
 import { lookupSetup } from "./source-setup";
 import { cueMediaKey, presentedCueMedia, type VerifiedCueMedia, type createCueTurnGuard } from "./turn-guard";
+import { cueClaimId, cueIntentKey, type CueIntentScope } from "./approval-intent";
 
 export interface DirectCueTurn {
   id: string;
@@ -26,9 +27,10 @@ const refused = (message: string, status = "not_requested") => ({ ok: false, sta
 const recentLookup = (items: VerifiedCueMedia[]) => [...items].reverse().find(item => item.lookup)?.lookup;
 
 export function directCueActions(
-  turn: DirectCueTurn, guard: ReturnType<typeof createCueTurnGuard>, repo: WorkflowRepository, scope: WorkflowScope,
+  turn: DirectCueTurn, guard: ReturnType<typeof createCueTurnGuard>, repo: WorkflowRepository, workspace: WorkflowScope,
+  binding: CueIntentScope = { scope: workspace, partition: "", epoch: null, side: false, userTurnId: turn.id },
 ) {
-  const { accountId } = scope;
+  const { accountId } = workspace;
   const lastLookup = recentLookup(turn.previousEvidence);
   let intent: Promise<CueIntent> | undefined;
   let dispatched = false;
@@ -46,7 +48,8 @@ export function directCueActions(
     return parseCueIntent(result.text, context);
   };
 
-  return async (input: CueActionInput, media: VerifiedCueMedia) => {
+  return async (input: CueActionInput, media: VerifiedCueMedia, verifiedDrive?: string) => {
+    const scope = verifiedDrive ? { accountId, connectedStorageId: verifiedDrive } : workspace;
     if (!named(media) || !turn.current || guard.tainted || turn.signal.aborted) {
       return refused("没有核实到本次交办，未执行。请在对话里说清要处理的作品。");
     }
@@ -146,7 +149,8 @@ export function directCueActions(
     };
     // Keep a stable, account-scoped request ID across stream retries and
     // provider-generated call IDs, including the same ID reused on another title.
-    return executeCueAction({ accountId, scope, input: actionInput, signal: turn.signal,
-      toolCallId: `cue:${turn.id}:${key}:${episode?.seasonNumber ?? ""}:${episode?.episodeNumber ?? ""}` });
+    const intentKey = cueIntentKey(binding, input.action, { ...input, ...episode });
+    return executeCueAction({ accountId, scope, input: actionInput,
+      signal: AbortSignal.any([turn.signal, guard.directSignal]), toolCallId: cueClaimId(intentKey) });
   };
 }

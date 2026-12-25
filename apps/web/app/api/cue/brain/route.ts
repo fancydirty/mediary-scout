@@ -1,3 +1,4 @@
+import { canEditCueMemory, CUE_READ_ONLY } from "../../../../lib/cue/memory-scope";
 import { loadCueWorkspace, legacyMemoryRecords } from "../../../../lib/cue/cue-workspace";
 import { curationNotes } from "../../../../lib/cue/workspace-memory";
 import { connection, NextResponse, type NextRequest } from "next/server";
@@ -63,6 +64,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: `档案内容无效（最多 ${maxAllowed} 字）` }, { status: 400 });
   }
   const repo = getWorkflowRepository();
+  if (!await canEditCueMemory(repo, accountId)) return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403 });
   try {
     const doc = await saveCueBrainDoc(repo, accountId, parsed.data.docId, parsed.data.content);
     return NextResponse.json({ ok: true, doc, ...(doc.id === "proactive" ? { notes: curationNotes(doc.content) } : {}) }, { headers: { "Cache-Control": "no-store" } });
@@ -92,6 +94,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "缺少有效的档案标识" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
+  if (!await canEditCueMemory(repo, accountId)) return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403 });
   try {
     const doc = await resetCueBrainDoc(repo, accountId, docId);
     return NextResponse.json({ ok: true, doc, ...(doc.id === "proactive" ? { notes: curationNotes(doc.content) } : {}) }, { headers: { "Cache-Control": "no-store" } });

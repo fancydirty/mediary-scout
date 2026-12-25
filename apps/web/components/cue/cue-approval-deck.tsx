@@ -32,6 +32,7 @@ export interface PendingApprovalCardItem {
     candidateId?: string | undefined;
     reason: string;
     seasonNumber?: number | undefined;
+    episodeNumber?: number | undefined;
     storageId?: string | undefined;
     attachmentIds?: string[] | undefined;
     episodeCode?: string | undefined;
@@ -43,7 +44,7 @@ export interface PendingApprovalCardItem {
 
 const TOOL_BADGES: Record<CueApprovalToolName, { badge: string; cta: string; editableReason: boolean; canPickDrive: boolean }> = {
   acquireMovie: { badge: "加入获取队列", cta: "确认获取电影", editableReason: false, canPickDrive: false },
-  acquireSeries: { badge: "全剧自动追更", cta: "确认获取全剧", editableReason: false, canPickDrive: false },
+  acquireSeries: { badge: "全剧追更", cta: "确认追更", editableReason: false, canPickDrive: false },
   replaceSource: { badge: "换更高清版本", cta: "确认立即换源", editableReason: true, canPickDrive: false },
   fetchSubtitles: { badge: "自动配中文字幕", cta: "确认导入字幕", editableReason: false, canPickDrive: false },
   mountUploadedSubtitle: { badge: "挂载上传的字幕", cta: "确认挂载字幕", editableReason: false, canPickDrive: false },
@@ -54,10 +55,21 @@ export interface ApprovalDecisionOverrides {
   storageId?: string | undefined;
 }
 
+function actionDetails(item: PendingApprovalCardItem) {
+  const { seasonNumber: season, episodeNumber: episode } = item.input;
+  const part = episode && season !== undefined ? `第 ${season} 季第 ${episode} 集` : "";
+  if (item.toolName === "acquireSeries" && episode) {
+    return { ...TOOL_BADGES.acquireSeries, badge: "单集补缺", cta: "确认补这一集", detail: part || "需要核实季号" };
+  }
+  return { ...TOOL_BADGES[item.toolName], detail: part || (item.toolName === "acquireSeries" ? "全剧 · 包含所有季" : "") };
+}
+
 export function CueApprovalDeck({
   items,
   isHistoricalMessage,
   isActiveStream = false,
+  drives,
+  defaultStorageId,
   disabled,
   onApprove,
   onReject,
@@ -133,7 +145,7 @@ export function CueApprovalDeck({
       }
 
       if (kind === "reject") {
-        onReject(item, "用户选择暂不执行该操作");
+        onReject(item, item.toolName === "acquireSeries" && !item.input.episodeNumber ? "这次先不追。" : "已取消，没有执行。");
         return;
       }
       const editedReason = editingReasonById[item.approvalId]?.trim();
@@ -165,10 +177,10 @@ export function CueApprovalDeck({
   }, [pendingItems.length]);
 
   return (
-    <div className="flex max-w-[580px] flex-col gap-3">
+    <div className="flex max-w-[490px] flex-col gap-3">
       {/* Settled / Historical cards rendered cleanly as read-only outcome records */}
       {settledItems.map((item) => {
-        const meta = TOOL_BADGES[item.toolName];
+        const meta = actionDetails(item);
         const poster = tmdbImageUrl(item.input.posterPath ?? null, "w342");
         const isSkipped = item.state === "approval-requested" && isHistoricalMessage;
         const isDenied = item.state === "output-denied" || item.approval?.approved === false;
@@ -194,7 +206,7 @@ export function CueApprovalDeck({
                     ? "上次执行未完成（对话已继续）"
                     : "上次执行未完成，可点击右侧重试执行"
                   : isError
-                    ? item.output?.message || item.errorText || "执行未成功"
+                    ? item.output?.message || "暂时无法核实执行结果"
                     : item.output?.message || "已确认执行";
 
         return (
@@ -222,7 +234,7 @@ export function CueApprovalDeck({
                       {item.input.title}
                     </span>
                     <span className="shrink-0 rounded-full bg-[var(--m2-paper-2)] px-2 py-0.5 text-[10px] text-[var(--m2-ink-3)]">
-                      {meta.badge}
+                      {item.input.episodeNumber ? meta.detail : meta.badge}
                     </span>
                   </div>
                   <div
@@ -247,7 +259,7 @@ export function CueApprovalDeck({
                     ) : (
                       <XCircle size={12} className="shrink-0" aria-hidden="true" />
                     )}
-                    <span className="min-w-0 flex-1 truncate">{statusText}</span>
+                    <span role="status" className="min-w-0 flex-1 leading-relaxed [overflow-wrap:anywhere]">{statusText}</span>
                   </div>
                 </div>
               </div>
@@ -269,7 +281,10 @@ export function CueApprovalDeck({
 
       {/* Active Batched Sentinel Approval Deck */}
       {currentPending ? (() => {
-        const meta = TOOL_BADGES[currentPending.toolName];
+        const meta = actionDetails(currentPending);
+        const rawStorageId = currentPending.input.storageId?.trim();
+        const targetStorageId = rawStorageId || defaultStorageId?.trim() || "";
+        const destination = targetStorageId ? drives.find(d => d.id === targetStorageId)?.label : undefined;
         const poster = tmdbImageUrl(currentPending.input.posterPath ?? null, "w342");
         const reasonValue = editingReasonById[currentPending.approvalId] ?? currentPending.input.reason;
         const isEditingReason = Boolean(editingOpenById[currentPending.approvalId]);
@@ -281,10 +296,10 @@ export function CueApprovalDeck({
             aria-label="影伴操作确认卡片"
           >
             {/* Deck header */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--m2-rule-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-4 sm:px-5">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--m2-ink)]">
                 <ShieldCheck size={14} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
-                请确认执行
+                等你确认
               </span>
               <div className="flex items-center gap-2">
                 {pendingItems.length > 1 ? (
@@ -313,13 +328,13 @@ export function CueApprovalDeck({
                   </div>
                 ) : null}
                 <span className="rounded-full bg-[var(--m2-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
-                  {meta.badge}
+                  {currentPending.toolName === "acquireSeries" && !currentPending.input.episodeNumber ? "自动追更" : meta.badge}
                 </span>
               </div>
             </div>
 
             {/* Body */}
-            <div className="grid grid-cols-[54px_minmax(0,1fr)] items-start gap-3.5 px-4 py-4 sm:gap-4 sm:px-5">
+            <div className="grid grid-cols-[54px_minmax(0,1fr)] items-center gap-3.5 px-4 py-4 sm:gap-4 sm:px-5">
               {poster ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
@@ -334,7 +349,7 @@ export function CueApprovalDeck({
               )}
 
               <div className="min-w-0">
-                <div className="truncate text-[15px] font-semibold text-[var(--m2-ink)]">
+                <div className="text-[16px] font-semibold text-[var(--m2-ink)] [overflow-wrap:anywhere]">
                   {currentPending.input.title}
                   {currentPending.input.year ? (
                     <span className="m2-tabular ml-2 text-xs font-normal text-[var(--m2-ink-3)]">
@@ -342,6 +357,11 @@ export function CueApprovalDeck({
                     </span>
                   ) : null}
                 </div>
+                {(meta.detail || destination) && (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">
+                    {[meta.detail, destination].filter(Boolean).join(" · ")}
+                  </p>
+                )}
                 {currentPending.toolName === "mountUploadedSubtitle" ? (
                   <div className="mt-1 text-xs font-medium text-[var(--m2-accent-text)]">
                     将挂载 {currentPending.input.attachmentIds?.length ?? 1} 个字幕文件
@@ -371,9 +391,9 @@ export function CueApprovalDeck({
                       className="w-full resize-none rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper)] px-3 py-2 text-xs text-[var(--m2-ink)] focus:border-[var(--m2-rule-strong)] focus:outline-none"
                     />
                   </div>
-                ) : (
+                ) : meta.editableReason || reasonValue.trim().length > 0 ? (
                   <div className="mt-1 flex items-start justify-between gap-2">
-                    <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">{reasonValue}</p>
+                    <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)] [overflow-wrap:anywhere]">{reasonValue}</p>
                     {meta.editableReason ? (
                       <button
                         type="button"
@@ -390,14 +410,13 @@ export function CueApprovalDeck({
                       </button>
                     ) : null}
                   </div>
-                )}
+                ) : null}
 
               </div>
             </div>
 
             {/* Footer actions — balanced thumb-friendly pills on 390px mobile */}
-            <div className="flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-              <span className="text-xs text-[var(--m2-ink-3)]">未经你确认不会改动网盘与队列</span>
+            <div className="flex flex-col gap-2.5 px-4 pb-4 sm:flex-row sm:items-center sm:justify-end sm:px-5">
               <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
                 <Button
                   variant="secondary"
@@ -409,7 +428,7 @@ export function CueApprovalDeck({
                   }}
                   onClick={() => handleDecision("reject", currentPending)}
                 >
-                  暂不执行
+                  {currentPending.toolName === "acquireSeries" && !currentPending.input.episodeNumber ? "先不追" : "暂不执行"}
                 </Button>
                 <Button
                   variant="primary"

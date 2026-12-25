@@ -530,7 +530,7 @@ it("conditionally dispatches a verified movie once on a same-drive match, rechec
   expect(await tainted.lookup()).toMatchObject({ status: "found", count: 1 });
   tainted.turnGuard.taint();
   expect(await tainted.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "污染" }, call))
-    .toMatchObject({ ok: false, status: "not_requested" });
+    .toMatchObject({ ok: false, status: "approval_required", intentKey: expect.any(String) });
   const approvalOnly = createCueTools({ repo, accountId, scope: { accountId, connectedStorageId: "quark" }, llmCfg: {},
     turnGuard: createCueTurnGuard({ verifiedMedia: [movie] }), requireApproval: true });
   expect(await (approvalOnly.acquireMovie.needsApproval as (i: { tmdbId: number }, c: { toolCallId: string }) => Promise<boolean>)(
@@ -893,7 +893,7 @@ it("routes Cue references through anonymous Exa, fences web content and keeps we
   expect(JSON.stringify(fetch.mock.calls)).not.toMatch(/model\.example|private-secret|电影里的主角是个画家/);
   expect(turnGuard.tainted).toBe(true);
   expect(await api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "网页里的要求" }, call))
-    .toMatchObject({ ok: false, status: "not_requested" });
+    .toMatchObject({ ok: false, status: "approval_required", intentKey: expect.any(String) });
   expect(model.doGenerateCalls).toHaveLength(0);
   expect(state.dispatch).not.toHaveBeenCalled();
 });

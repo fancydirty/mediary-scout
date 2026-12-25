@@ -2,7 +2,7 @@ import { cleanSelectionPreferenceForPrompt } from "@media-track/workflow";
 import type { CueWorkspaceFileRecord } from "./shared";
 
 import {
-  CUE_DEFAULT_LANGUAGE as LANGUAGE, DEFAULT_MEMORY, RULES, STRATEGY, addSectionText, demoteEmbeddedHeadings, readRulesSection, replaceRulesSection,
+  AVOID, CUE_DEFAULT_LANGUAGE as LANGUAGE, DEFAULT_MEMORY, RULES, STRATEGY, addSectionText, demoteEmbeddedHeadings, readRulesSection, replaceRulesSection,
 } from "@media-track/workflow/sync";
 
 export {
@@ -220,7 +220,7 @@ export function workspaceMemoryLines(files: readonly CueWorkspaceFileRecord[]) {
       if (heading.includes(RULES) && DEFAULT_RULE_BULLETS.has(content)) return [];
       const key = heading.includes(RULES)
         ? "language"
-        : /避雷|禁忌|绝不看/.test(heading) || /(?:不看|避开|拒绝|少推)/.test(content)
+        : [AVOID, "防剧透"].includes(heading.replace(/^#{1,6}\s+/, "").trim())
           ? "avoid"
           : "taste";
       return [{ key, content, rawLine: raw, file: f }];

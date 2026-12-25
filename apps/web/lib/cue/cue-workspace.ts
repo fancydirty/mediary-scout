@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { WorkflowRepository } from "@media-track/workflow";
 import { z } from "zod";
 import { isDemoMode } from "../demo-mode";
+import { containsCueJson, cuePreferences, cueRecallPassages } from "@media-track/workflow/sync";
+import { canEditCueMemory, CUE_INDEX as INDEX, CUE_SLEEP_UNDO, cueMemoryScope, invalidateCueMemory } from "./memory-scope";
 import type { CueWorkspaceFileRecord } from "./shared";
 import { MUSE_BRAIN_DOC_SPECS } from "./workspace-templates";
 import {
@@ -38,12 +40,11 @@ import {
 export type { CueWorkspaceFileRecord } from "./shared";
 export { syncRuntimeSettingsFromMemoryMd } from "./workspace-memory";
 export type WorkspaceRepo = Pick<WorkflowRepository, "getAccountSetting" | "setAccountSetting"> &
-  Partial<Pick<WorkflowRepository, "listUserMemories" | "getSetting" | "compareAndSetAccountSettingsBatch">>;
+  Partial<Pick<WorkflowRepository, "listUserMemories" | "getSetting" | "compareAndSetAccountSettingsBatch" | "compareAndSetAccountSetting">>;
 type File = CueWorkspaceFileRecord;
 type Meta = Omit<File, "content">;
 type LegacyRawMeta = Omit<Meta, "kind"> & { kind: "root" | "memory" | "skill" };
 
-const INDEX = "cue:ws:index";
 const MIGRATED = "cue:ws:v2_migrated";
 const PATH = /^memories\/([a-z0-9][a-z0-9-]{1,47})\.md$/;
 const BARE = /^[a-z0-9][a-z0-9-]{1,47}(?:\.md)?$/;
@@ -171,7 +172,9 @@ function unpack(raw: string | null): { content: string; locked: boolean; updated
 }
 
 function withContent(file: File, content: string, updatedAt: string | null) {
-  return { ...file, content, updatedAt, readToken: readTokenFor(content) };
+  const next = { ...file, content, updatedAt, readToken: readTokenFor(content) };
+  if (next.readToken !== file.readToken) delete next.recallVotes;
+  return next;
 }
 
 const unauthenticated = (id: string) => !id || id === "acct_unauthenticated";
@@ -433,13 +436,17 @@ async function commit(
   const index = JSON.stringify(files.sort(byPath));
   const batch = Object.entries({ ...entries, [INDEX]: index }).map(([key, value]) => ({ key, value }));
   if (!repo.compareAndSetAccountSettingsBatch) throw new Error("工作区需要支持原子写入的仓库");
-  return repo.compareAndSetAccountSettingsBatch(id, INDEX, before, batch);
+  const saved = await repo.compareAndSetAccountSettingsBatch(id, INDEX, before, batch);
+  if (saved && index !== before) invalidateCueMemory(repo, id);
+  return saved;
 }
 
 async function state(repo: WorkspaceRepo, id: string) {
   const demo = isDemoMode();
-  const readonly = demo || unauthenticated(id);
-  const marker = readonly ? null : await repo.getAccountSetting(id, MIGRATED);
+  const guest = demo || unauthenticated(id);
+  const readonly = guest || !await canEditCueMemory(repo, id);
+  const scope = cueMemoryScope(repo, id);
+  const marker = guest ? null : await repo.getAccountSetting(id, MIGRATED);
   const before = marker ? await repo.getAccountSetting(id, INDEX) : null;
   if (marker && !before) throw new Error("工作区索引缺失");
   const initial = before ? [] : await importLegacy(repo, id, demo);
@@ -618,6 +625,7 @@ async function state(repo: WorkspaceRepo, id: string) {
     meta,
     entries,
     readonly,
+    scope,
     needsNormalizationCommit: needsMemoryNormalization || Object.keys(entries).length > 0,
     async materialize(f: Meta): Promise<File> {
       const cached = inMemoryBodies.get(f.path);
@@ -677,15 +685,52 @@ export const loadCueWorkspace = (repo: WorkspaceRepo, id: string) => readWorkspa
 export const loadCueWorkspaceMemories = (repo: WorkspaceRepo, id: string) =>
   readWorkspace(repo, id, (f) => f.path === "MEMORY.md" || f.kind === "memory");
 
+/** Non-writing snapshot of the normalized workspace metadata for read-only verification. */
+export const loadCueWorkspaceMetadataSnapshot = (repo: WorkspaceRepo, id: string) => serial(id, async () => {
+  const snapshot = await state(repo, id);
+  return snapshot.meta.map(f => ({ ...f, content: "" }));
+});
+
+/** Dry-run inspection must not even trigger a legacy persona migration. */
+export const loadCueSleepSnapshot = (repo: WorkspaceRepo, id: string) => serial(id, async () => {
+  const snapshot = await state(repo, id);
+  return Promise.all(snapshot.meta.filter(f => f.path !== "SOUL.md").map(snapshot.materialize));
+});
+
 export function cuePreferenceRevision(files: readonly Meta[]) {
   return readTokenFor(JSON.stringify(files.filter(file => file.path !== "SOUL.md")
-    .map(({ path, readToken, locked }) => [path, readToken, locked]).sort()));
+    .map(({ path, readToken, locked, editStamp, updatedAt, forgottenThrough }) =>
+      [path, readToken, locked, editStamp, updatedAt, forgottenThrough]).sort()));
+}
+
+export const cueFeedbackTarget = (scope: string, file: Meta) =>
+  readTokenFor(JSON.stringify([scope, file.path, file.readToken, file.editStamp, file.updatedAt]));
+
+/** Feedback affects only the local rank, never the document, its lock, or
+ * the classification of a preference. Retrying a vote cannot boost it twice. */
+export async function rateCueRecall(repo: WorkspaceRepo, accountId: string, vote: { target: string; id: string; useful: boolean }) {
+  return serial(accountId, async () => {
+    const s = await state(repo, accountId);
+    if (s.readonly || !s.before || s.needsNormalizationCommit) return false;
+    const item = s.meta.find(f => f.kind === "memory" && !f.locked && cueFeedbackTarget(s.scope, f) === vote.target);
+    if (!item) return false;
+    const file = await s.materialize(item);
+    const passages = cueRecallPassages({ ...file, revision: item.readToken });
+    if (!passages.length || passages.some(p => p.kind !== "taste")) return false;
+    const prior = item.recallVotes ?? [];
+    if (prior.some(v => v.id === vote.id && v.useful === vote.useful)) return true;
+    item.recallVotes = [...prior.filter(v => v.id !== vote.id && v.revision === item.readToken).slice(-15),
+      { id: vote.id, useful: vote.useful, at: Date.now(), revision: item.readToken }];
+    return s.scope === cueMemoryScope(repo, accountId) && !!await repo.compareAndSetAccountSettingsBatch?.(
+      accountId, INDEX, s.before, [{ key: INDEX, value: JSON.stringify(s.meta) }]);
+  });
 }
 
 export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string, expectedRevision?: string) {
   return serial(id, async () => {
     if (isDemoMode() || unauthenticated(id)) throw new Error("工作区只读");
     const s = await state(repo, id);
+    if (s.readonly) throw new Error("工作区只读");
     if (expectedRevision !== undefined && expectedRevision !== cuePreferenceRevision(s.meta)) {
       throw new Error("工作区版本已变化，请重试");
     }
@@ -700,12 +745,15 @@ export async function clearWorkspaceMemories(repo: WorkspaceRepo, id: string, ex
     );
     const entries: Entries = {
       ...s.entries,
+      [CUE_SLEEP_UNDO]: "",
       ...syncRuntimeSettingsFromMemoryMd(root.content),
       [storageKey(root)]: root.content,
     };
     for (const f of s.meta.filter((f) => f.kind === "memory")) entries[storageKey(f)] = "";
     const keep = s.meta.filter((f) => f.path !== root.path && f.kind !== "memory");
-    if (!(await commit(repo, id, s.before, entries, [...keep, metadata(root)])))
+    if (s.scope !== cueMemoryScope(repo, id) ||
+        !(await commit(repo, id, s.before, entries, [...keep, { ...metadata(root), editStamp: randomUUID(),
+          forgottenThrough: new Date().toISOString() }])))
       throw new Error("工作区版本已变化，请重试");
     clearAutoIndexRedirectsForAccount(id);
   });
@@ -723,7 +771,10 @@ export async function viewCueFile(repo: WorkspaceRepo, id: string, path: string)
   const matches = (f: Meta) => f.path === hint || (bare && f.slug === hint.replace(/\.md$/, ""));
   const files = await readWorkspace(repo, id, matches);
   const found = files.filter(matches);
-  if (found.length === 1) return { ok: true as const, ...found[0]! };
+  if (found.length === 1) {
+    const { recallVotes: _localFeedback, ...file } = found[0]!;
+    return { ok: true as const, ...file };
+  }
   return {
     ok: false as const,
     reason: validPath(hint) || (bare && !found.length) ? "not_found" : "invalid_path",
@@ -770,6 +821,7 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
     if (!validPath(path)) return failure("invalid_path");
     if (path === "SOUL.md" && !(ctx.user || ctx.allowSoul)) return failure("forbidden_doc");
     const s = await state(repo, id);
+    if (s.readonly) return failure("read_only");
     if (ctx.expectedPreferenceRevision && ctx.expectedPreferenceRevision !== cuePreferenceRevision(s.meta)) return failure("stale_token");
     const existing = s.meta.find((f) => f.path === path);
     const old = existing && (await s.materialize(existing));
@@ -821,7 +873,11 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       }
       content = sanitizeProfileMarkdown((content ?? "").replace(/\r\n?/g, "\n"));
       if (!content) return failure("too_short");
-      if (content.length > base.maxChars) return failure("too_long");
+      if (containsCueJson(content)) return failure("invalid_markdown");
+      let limit = MAX_TOPIC_MEMORY_CHARS;
+      if (path === "SOUL.md") limit = MAX_SOUL_CHARS;
+      else if (path === "MEMORY.md") limit = MAX_MEMORY_INDEX_CHARS;
+      if (content.length > Math.min(limit, base.maxChars)) return failure("too_long");
       if (
         base.kind === "root" &&
         op === "write" &&
@@ -854,10 +910,18 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
 
     if (path === "MEMORY.md") {
       next = withContent(next, reconcileTopicIndex(next.content, topicMetas), next.updatedAt);
-      if (next.content.length > next.maxChars) return failure("too_long");
+      if (next.content.length > MAX_MEMORY_INDEX_CHARS) return failure("too_long");
       if (!validAcquisitionFields(next.content)) return failure("invalid_selection_preference");
     }
-    const entries = { ...s.entries, [storageKey(next)]: op === "delete" ? "" : next.content };
+    const entries: Entries = { ...s.entries, [storageKey(next)]: op === "delete" ? "" : next.content };
+    if (path !== "SOUL.md") entries[CUE_SLEEP_UNDO] = "";
+    // Discard earlier derived history on erasure or correction, including
+    // legacy index entries. Keep raw local chat independently browsable.
+    let forget = op === "delete" || (base.kind === "memory" && !!old && old.content !== next.content);
+    if (old && old.content !== next.content && path === "MEMORY.md") {
+      const retained = new Set(cuePreferences([{ ...next, revision: next.readToken }]).map(p => p.kind + ":" + p.text));
+      forget = cuePreferences([{ ...old, revision: old.readToken }]).some(p => !retained.has(p.kind + ":" + p.text));
+    }
     if (path === "MEMORY.md") Object.assign(entries, syncRuntimeSettingsFromMemoryMd(next.content));
     const after = s.meta.filter((f) => f.path !== path);
     if (op !== "delete") after.push(metadata(next));
@@ -870,14 +934,17 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       const i = after.findIndex((f) => f.path === "MEMORY.md");
       const root = await s.materialize(after[i]!);
       const content = reconcileTopicIndex(root.content, topicMetas, op === "delete" ? path : undefined);
-      if (content.length > root.maxChars) return failure("index_full");
+      if (content.length > MAX_MEMORY_INDEX_CHARS) return failure("index_full");
       const updatedRoot = withContent(root, content, ctx.nowIso ?? new Date().toISOString());
       if (root.readToken !== updatedRoot.readToken) {
         autoIndexTokenPair = [root.readToken, updatedRoot.readToken];
       }
-      after[i] = metadata(updatedRoot);
+      after[i] = { ...metadata(updatedRoot), editStamp: randomUUID() };
       Object.assign(entries, syncRuntimeSettingsFromMemoryMd(content), { [storageKey(root)]: content });
     }
+    const indexMeta = after.find(f => f.path === "MEMORY.md")!;
+    if (forget) indexMeta.forgottenThrough = new Date().toISOString();
+    else if (old?.forgottenThrough) indexMeta.forgottenThrough = old.forgottenThrough;
     if (
       ctx.expectedThreadEpoch !== undefined &&
       (await repo.getAccountSetting(id, "muse:thread_epoch")) !== ctx.expectedThreadEpoch
@@ -885,9 +952,9 @@ async function mutate(repo: WorkspaceRepo, id: string, input: Action, ctx: Conte
       return failure("thread_changed");
     const finalBlock = check();
     if (finalBlock) return failure(finalBlock);
-    if (!(await commit(repo, id, s.before, entries, after))) return failure("stale_token");
+    if (s.scope !== cueMemoryScope(repo, id) || !(await commit(repo, id, s.before, entries, after))) return failure("stale_token");
 
-    if (path === "MEMORY.md") {
+    if (path === "MEMORY.md" || forget) {
       clearAutoIndexRedirectsForAccount(id);
     } else if (autoIndexTokenPair) {
       autoIndexTokenRedirects.set(`${id}:${autoIndexTokenPair[0]}`, autoIndexTokenPair[1]);
@@ -929,8 +996,8 @@ export const manageCueFile = (
   input: Input,
   ctx: Omit<Context, "user"> = {},
 ) => mutate(repo, id, input, ctx);
-export const editWorkspaceFromUser = (repo: WorkspaceRepo, id: string, input: Action, nowIso?: string) =>
-  mutate(repo, id, input, { user: true, nowIso });
+export const editWorkspaceFromUser = (repo: WorkspaceRepo, id: string, input: Action, nowIso?: string, expectedVersion?: string) =>
+  mutate(repo, id, input, { user: true, nowIso, expectedVersion });
 export const updateWorkspacePreferences = (
   repo: WorkspaceRepo,
   id: string,
@@ -949,10 +1016,13 @@ export async function mergeWorkspaceNotes(
   id: string,
   notes: Array<{ key: string; content: string }>,
   expectedThreadEpoch?: string | null,
+  expectedRevision?: string,
 ) {
   return serial(id, async () => {
     if (unauthenticated(id) || isDemoMode()) return failure("read_only");
     const s = await state(repo, id);
+    if (s.readonly) return failure("read_only");
+    if (expectedRevision !== undefined && expectedRevision !== cuePreferenceRevision(s.meta)) return failure("stale_token");
     const rootMeta = s.meta.find((f) => f.path === "MEMORY.md");
     if (!rootMeta) return failure("not_found");
     const root = await s.materialize(rootMeta);
@@ -981,9 +1051,9 @@ export async function mergeWorkspaceNotes(
         n.content
           .replace(/[\r\n]+/g, " ")
           .replace(/^\s*[-*•·]\s*/, ""),
-      ).slice(0, 240);
+      );
       if (
-        !singleLine ||
+        !singleLine || singleLine.length > 240 || containsCueJson(singleLine) ||
         /^(?:字幕与语言偏好|默认画质偏好|画质与选源策略|自定义选源规则|免打扰与安静时段)[：:]/.test(
           singleLine,
         )
@@ -1047,7 +1117,7 @@ export async function mergeWorkspaceNotes(
     if (targetTasteFile) afterMeta.push(metadata(targetTasteFile));
     const topicMetas = afterMeta.filter((f) => f.kind === "memory");
     nextRootMd = sanitizeProfileMarkdown(reconcileTopicIndex(nextRootMd, topicMetas));
-    if (nextRootMd.length > root.maxChars) return failure("too_long");
+    if (nextRootMd.length > MAX_MEMORY_INDEX_CHARS) return failure("too_long");
     if (!validAcquisitionFields(nextRootMd)) return failure("invalid_selection_preference");
     if (detectProfileInjectionPatterns(nextRootMd) || detectDefeatistSkillCapture(nextRootMd)) {
       return failure(detectProfileInjectionPatterns(nextRootMd) ? "injection_blocked" : "do_not_capture");
@@ -1074,12 +1144,13 @@ export async function mergeWorkspaceNotes(
 
     const entries: Entries = {
       ...s.entries,
+      ...(insertedCount ? { [CUE_SLEEP_UNDO]: "" } : {}),
       ...syncRuntimeSettingsFromMemoryMd(updatedRoot.content),
       [storageKey(updatedRoot)]: updatedRoot.content,
     };
     if (targetTasteFile) entries[storageKey(targetTasteFile)] = targetTasteFile.content;
 
-    if (!(await commit(repo, id, s.before, entries, afterMeta, true))) return failure("stale_token");
+    if (s.scope !== cueMemoryScope(repo, id) || !(await commit(repo, id, s.before, entries, afterMeta, true))) return failure("stale_token");
     clearAutoIndexRedirectsForAccount(id);
     const primary = targetTasteFile ?? updatedRoot;
     return {
@@ -1096,5 +1167,51 @@ export async function mergeWorkspaceNotes(
       previousVersions: s.meta.map(({ path, readToken }) => ({ path, readToken })),
       writtenVersions: afterMeta.map(({ path, readToken }) => ({ path, readToken })),
     };
+  });
+}
+
+/** Sleep edits and their one local undo image share the same index CAS.
+ * All document mutations update this index, including same-content lock edits. */
+export async function commitCueSleepBatch(repo: WorkspaceRepo, id: string, input: {
+  scope: string; revision: string; files: readonly File[]; undo: string;
+}) {
+  return serial(id, async () => {
+    const s = await state(repo, id);
+    if (s.readonly || !s.before || s.needsNormalizationCommit || s.scope !== input.scope ||
+        cuePreferenceRevision(s.meta) !== input.revision) return false;
+    const current = await Promise.all(s.meta.filter(f => f.path !== "SOUL.md").map(s.materialize));
+    const next = new Map(input.files.map(f => [f.path, f]));
+    const root = next.get("MEMORY.md");
+    const previous = current.find(f => f.path === "MEMORY.md");
+    if (!root || !previous || previous.locked || next.size !== input.files.length || next.size > MAX_TOPIC_FILES + 1 ||
+        stripTopicIndexSection(previous.content) !== stripTopicIndexSection(root.content)) return false;
+    const entries: Entries = { [CUE_SLEEP_UNDO]: input.undo };
+    for (const old of current) {
+      const file = next.get(old.path);
+      if (old.locked || old.path.startsWith("memories/watch-")) {
+        if (!file || file.content !== old.content || file.locked !== old.locked || file.editStamp !== old.editStamp) return false;
+      }
+      if (!file) entries[storageKey(old)] = "";
+    }
+    for (const file of next.values()) {
+      const isRoot = file.path === "MEMORY.md";
+      if ((isRoot ? file.kind !== "root" || file.slug !== "memory" : file.kind !== "memory" || PATH.exec(file.path)?.[1] !== file.slug) ||
+          file.readToken !== readTokenFor(file.content) ||
+          file.content.length > (isRoot ? MAX_MEMORY_INDEX_CHARS : MAX_TOPIC_MEMORY_CHARS)) return false;
+      if (current.find(f => f.path === file.path)?.content !== file.content) entries[storageKey(file)] = file.content;
+    }
+    const nextMeta = input.files.map(file => {
+      const existing = current.find(f => f.path === file.path);
+      // Preserve votes recorded after the sleep snapshot was loaded when the file body is untouched.
+      if (existing && existing.readToken === file.readToken) {
+        const { recallVotes: _staleVotes, ...rest } = file;
+        return metadata(existing.recallVotes ? { ...rest, recallVotes: existing.recallVotes } : rest);
+      }
+      return metadata(file);
+    });
+    if (s.scope !== cueMemoryScope(repo, id) || !await commit(repo, id, s.before, entries,
+      [...s.meta.filter(f => f.path === "SOUL.md"), ...nextMeta], true)) return false;
+    clearAutoIndexRedirectsForAccount(id);
+    return true;
   });
 }

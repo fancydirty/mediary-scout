@@ -1210,11 +1210,15 @@ export function parseDurableMuseToolCallSetting(raw: string): DurableMuseToolCal
  * Uses the exact same validator as the claim path so malformed records (e.g. expired `done`
  * missing `result`, expired `in_progress` missing `token`, invalid `httpStatus`) are NEVER pruned.
  */
-export function isPrunableMuseToolCallSetting(raw: string, nowMs: number): boolean {
+export function isPrunableMuseToolCallSetting(raw: string, nowMs: number, key?: string): boolean {
   const parsed = parseDurableMuseToolCallSetting(raw);
   if (!parsed) return false;
   if (parsed.state === "released") return true;
-  if (parsed.state === "done" || parsed.state === "in_progress") {
+  if (parsed.state === "in_progress") {
+    if (key?.startsWith(`${MUSE_TOOL_CALL_SETTING_PREFIX}cue-intent:`)) return false;
+    return parsed.expiresAt <= nowMs;
+  }
+  if (parsed.state === "done") {
     return parsed.expiresAt <= nowMs;
   }
   return false;
@@ -1365,7 +1369,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     let removed = 0;
     for (const [key, value] of [...bucket.entries()]) {
       if (removed >= MAX_DELETES) break;
-      if (key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) && isPrunableMuseToolCallSetting(value, nowMs)) {
+      if (key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) && isPrunableMuseToolCallSetting(value, nowMs, key)) {
         bucket.delete(key);
         removed += 1;
       }

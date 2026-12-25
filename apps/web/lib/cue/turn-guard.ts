@@ -114,7 +114,8 @@ function readKey(name: ReadTool, input: Record<string, unknown>): string {
 }
 
 export function cueMediaFromMutationInput(name: string, input: unknown): VerifiedCueMedia | undefined {
-  if (name !== "acquireMovie" && name !== "acquireSeries" && name !== "replaceSource" && name !== "fetchSubtitles") return;
+  if (name !== "acquireMovie" && name !== "acquireSeries" && name !== "replaceSource" &&
+      name !== "fetchSubtitles" && name !== "mountUploadedSubtitle") return;
   const parsed = VerifiedCueMediaSchema.safeParse(name === "acquireMovie" && input && typeof input === "object"
     ? { ...input, mediaType: "movie" } : input);
   return parsed.success ? parsed.data : undefined;
@@ -152,6 +153,8 @@ export function createCueTurnGuard(options?: {
   let tracked: Promise<Map<string, VerifiedCueMedia>> | undefined;
   let duplicateCalls = 0;
   let tainted = false;
+  let needsConfirmation = false;
+  const directAbort = new AbortController();
   function rememberFreshLookup(proof: FreshCueLookupProof) {
     lastFreshLookup = { ...proof };
   }
@@ -183,7 +186,10 @@ export function createCueTurnGuard(options?: {
     rememberFreshLookup,
     getLastFreshLookup: () => lastFreshLookup,
     get tainted() { return tainted; },
-    taint() { tainted = true; },
+    taint() { tainted = true; directAbort.abort(); },
+    get directSignal() { return directAbort.signal; },
+    requireConfirmation() { needsConfirmation = true; },
+    get needsConfirmation() { return needsConfirmation; },
     getFreshMedia: () => [...freshMedia.values()],
     getVerifiedMedia: () => [...verified.values()],
     rememberApprovalMedia(media: VerifiedCueMedia) {

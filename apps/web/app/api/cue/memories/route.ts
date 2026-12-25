@@ -1,3 +1,4 @@
+import { canEditCueMemory, CUE_READ_ONLY } from "../../../../lib/cue/memory-scope";
 import { loadCueWorkspaceMemories, legacyMemoryRecords, editWorkspaceFromUser, clearWorkspaceMemories, mergeWorkspaceNotes } from "../../../../lib/cue/cue-workspace";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
@@ -46,6 +47,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "偏好记忆内容无效（需 2–200 字）" }, { status: 400 });
   }
   const repo = getWorkflowRepository();
+  if (!await canEditCueMemory(repo, accountId)) return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403 });
   const { key } = parsed.data;
   const content = parsed.data.content.replace(/[\r\n]+/g, " ").trim();
   if (key.startsWith("device:")) return NextResponse.json({ error: "不记录设备档案" }, { status: 400 });
@@ -71,6 +73,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
   const repo = getWorkflowRepository();
+  if (!await canEditCueMemory(repo, accountId)) return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403 });
   const resetAll = request.nextUrl.searchParams.get("all") === "true";
   if (resetAll) {
     await clearWorkspaceMemories(repo, accountId);

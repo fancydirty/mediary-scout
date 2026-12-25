@@ -10,6 +10,21 @@ const msg = (id: string, createdAt: string, text: string, channel: "web" | "tele
 }) as MuseUIMessage;
 
 describe("mergeMuseHistoryMessages", () => {
+  it("does not lose a choice made in an unfinished deck when the 3.5s history poll arrives", () => {
+    const pending = (id: string) => ({ type: "tool-acquireSeries", toolCallId: id,
+      state: "approval-requested", approval: { id: "appr_" + id }, input: { tmdbId: id === "first" ? 501 : 502 } });
+    const card = pending("first"), sibling = pending("second");
+    const message = (first: object) => ({ id: "answer", role: "assistant", parts: [first, sibling] } as MuseUIMessage);
+    for (const approved of [false, true]) {
+      const answered = { ...card, state: "approval-responded", approval: { ...card.approval, approved } };
+      const local = [message(answered)];
+      expect(mergeMuseHistoryMessages(local, [message(card)])).toBe(local);
+      const replaced = { ...card, approval: { id: "reissued" } };
+      expect(mergeMuseHistoryMessages(local, [message(replaced)])).toEqual([message(replaced)]);
+      const settled = { ...card, state: "output-available", output: { status: "queued" } };
+      expect(mergeMuseHistoryMessages(local, [message(settled)])).toEqual([message(settled)]);
+    }
+  });
   it("appends unseen channel messages chronologically and replaces canonical updates", () => {
     const original = [msg("web-user", "2026-12-01T10:00:00.000Z", "web")];
     const merged = mergeMuseHistoryMessages(original, [

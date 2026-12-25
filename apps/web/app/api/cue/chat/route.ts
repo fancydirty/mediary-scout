@@ -2,6 +2,7 @@ import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
+  asSchema,
   consumeStream,
   convertToModelMessages,
   createIdGenerator,
@@ -13,6 +14,7 @@ import {
   stepCountIs,
   streamText,
   type StreamTextTransform,
+  type TypedToolCall,
   type UIMessage,
 } from "ai";
 import {
@@ -23,6 +25,10 @@ import {
 } from "@media-track/workflow";
 import { z } from "zod";
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { managedFor, mediaSignal } from "../../../../lib/sync/v2-access";
+import { guardCueModel } from "../../../../lib/cue/step-safety";
+import { cueClaimId, cueIntentKey, issueCueApproval, settleCueApprovals, validCueApproval, type CueIntentScope } from "../../../../lib/cue/approval-intent";
+import { denyCueAction } from "../../../../lib/cue/execute-action";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
 import {
@@ -32,7 +38,9 @@ import {
   resolveIncomingAttachmentParts,
 } from "../../../../lib/cue/attachments-context";
 import { cancelBackgroundEditionForLiveTurn } from "../../../../lib/feed/edition";
-import { loadCueWorkspace, loadCueWorkspacePrefix } from "../../../../lib/cue/cue-workspace";
+import { cuePreferenceRevision, loadCueWorkspace } from "../../../../lib/cue/cue-workspace";
+import { cueMemoryScope } from "../../../../lib/cue/memory-scope";
+import { cueRecallContext } from "../../../../lib/cue/recall-context";
 import {
   CUE_COMPACT_TRIGGER_MESSAGES,
   CUE_RECENT_WINDOW_MESSAGES,
@@ -43,10 +51,13 @@ import { buildCueFocusedMediaSnapshot } from "../../../../lib/cue/focused-media"
 import {
   AskUserChoiceOutputSchema,
   CUE_APPROVAL_TOOL_NAMES,
+  TOOL_NAME_TO_ACTION,
+  type CueApprovalToolName,
   CueMessageMetadataSchema,
   buildCueSystemPrompt,
   createCueAgentGuard,
   createCueTools,
+  hasCueActionReceipt,
   sanitizePendingToolsForModel,
   type AskUserChoiceOutput,
   type CueChoiceCardItem,
@@ -181,7 +192,7 @@ function sideMediaSignature(key: string, accountId: string, payload: string) {
 }
 
 function sideTurnProof(key: string, accountId: string, user: CueUIMessage) {
-  return createHmac("sha256", key).update(JSON.stringify(["cue-side-turn-v1", accountId, user.id, extractUserPlainText(user)])).digest("base64url");
+  return createHmac("sha256", key).update(JSON.stringify(["cue-side-turn-v2", accountId, user.id, user.parts])).digest("base64url");
 }
 
 function readSideMediaReceipt(key: string, accountId: string, metadata: unknown): VerifiedCueMedia[] {
@@ -438,6 +449,9 @@ function buildDemoReplyStream(
 function applyVerifiedApprovalDecisions(
   canonicalMessages: CueUIMessage[],
   decisions: readonly ApprovalDecisionPayload[],
+  turn: CueIntentScope,
+  secret: string,
+  approved: Map<string, string>,
   expectedMessageId?: string | undefined,
 ): { updated: CueUIMessage[]; matchedCount: number } {
   if (decisions.length === 0 || canonicalMessages.length === 0) {
@@ -455,11 +469,14 @@ function applyVerifiedApprovalDecisions(
 
   let matchedCount = 0;
   const nextParts = trailing.parts.map((part) => {
+    if (!part || typeof part !== "object") return part;
     const p = part as {
       type?: string;
       toolName?: string;
+      toolCallId?: string;
       state?: string;
       input?: Record<string, unknown>;
+      originalReason?: string;
       approval?: { id?: string; approved?: boolean; reason?: string };
     };
     const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
@@ -467,15 +484,24 @@ function applyVerifiedApprovalDecisions(
     if (!p.approval?.id) return part;
 
     const decision = decisionById.get(p.approval.id);
-    if (!decision) return part;
+    if (!decision || !p.input || !p.toolCallId) return part;
+    const action = TOOL_NAME_TO_ACTION[name as CueApprovalToolName];
+    const key = cueIntentKey(turn, action, p.input);
+    const bound = p.approval.id.startsWith("cue1.");
+    // Legacy cards are trusted only in server-owned history. A side panel
+    // cannot invent or move a decision to another title, device or user turn.
+    const signed = !turn.side && p.state === "approval-responded" && p.originalReason !== undefined
+      ? { ...p.input, reason: p.originalReason } : p.input;
+    if (bound ? !validCueApproval(p.approval.id, secret, key, p.toolCallId, signed) : turn.side) return part;
 
-    if (p.state === "approval-responded") {
+    if (p.state === "approval-responded" && !turn.side) {
       if (p.approval.approved === decision.approved) {
         matchedCount += 1;
+        if (decision.approved) approved.set(p.toolCallId, key);
       }
       return part;
     }
-    if (p.state !== "approval-requested") {
+    if (p.state !== "approval-requested" && !(turn.side && p.state === "approval-responded")) {
       return part;
     }
 
@@ -484,22 +510,17 @@ function applyVerifiedApprovalDecisions(
     let nextInput = p.input;
     if (decision.approved && decision.overrides && nextInput && typeof nextInput === "object") {
       const patched = { ...nextInput };
-      if (typeof decision.overrides.reason === "string" && decision.overrides.reason.trim()) {
+      if ((!bound || name === "replaceSource") && typeof decision.overrides.reason === "string" && decision.overrides.reason.trim()) {
         patched.reason = decision.overrides.reason.trim().slice(0, 240);
       }
-      if (typeof decision.overrides.storageId === "string") {
-        const trimmedDrive = decision.overrides.storageId.trim().slice(0, 120);
-        if (trimmedDrive) {
-          patched.storageId = trimmedDrive;
-        } else {
-          delete patched.storageId;
-        }
-      }
+      if (!bound && decision.overrides.storageId?.trim() === "") delete patched.storageId;
       nextInput = patched;
     }
+    if (decision.approved) approved.set(p.toolCallId, cueIntentKey(turn, action, nextInput));
 
     return {
       ...part,
+      ...(bound && p.input.reason !== nextInput.reason && { originalReason: p.input.reason }),
       ...(nextInput ? { input: nextInput } : {}),
       state: "approval-responded",
       approval: {
@@ -510,7 +531,9 @@ function applyVerifiedApprovalDecisions(
     };
   }) as CueUIMessage["parts"];
 
-  if (matchedCount === 0) {
+  if (matchedCount !== decisions.length || matchedCount !== decisionById.size ||
+      nextParts.some(part => part && typeof part === "object" && "state" in part && part.state === "approval-requested")) {
+    approved.clear();
     return { updated: canonicalMessages, matchedCount: 0 };
   }
 
@@ -1051,7 +1074,7 @@ export async function POST(request: NextRequest) {
     segmentBoundary,
     threadEpochAtStart,
   ] = await Promise.all([
-    loadCueWorkspacePrefix(repo, accountId),
+    loadCueWorkspace(repo, accountId),
     repo.listAgentMemories
       ? repo.listAgentMemories({ accountId, scope: "global" }).catch(() => [])
       : Promise.resolve([]),
@@ -1061,6 +1084,7 @@ export async function POST(request: NextRequest) {
       ? repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY)
       : Promise.resolve(null),
   ]);
+  const forgottenThrough = workspaceFiles.find(f => f.path === "MEMORY.md")?.forgottenThrough;
   const { effectiveThreadState: threadState, effectiveAfter } = isSideThread
     ? { effectiveThreadState: null, effectiveAfter: null }
     : resolveActiveSegmentThreadState(rawThreadState, segmentBoundary);
@@ -1098,7 +1122,16 @@ export async function POST(request: NextRequest) {
   const focused = explicitMode !== "regenerate" && !wantsApprovalContinuation && !wantsToolOutputContinuation
     ? body.mediaContext : undefined;
   let focusedSnapshot: Awaited<ReturnType<typeof buildCueFocusedMediaSnapshot>> | undefined;
-  const sideMediaKey = isSideThread ? await getSessionSecret() : undefined;
+  const approvalSecret = await getSessionSecret();
+  const sideMediaKey = isSideThread ? createHmac("sha256", approvalSecret)
+    .update(JSON.stringify(["cue-side", cueMemoryScope(repo, accountId), forgottenThrough])).digest("base64url") : undefined;
+  const partition = managedFor(repo)?.mediaScope ?? "standalone";
+  const turnSignal = mediaSignal(repo, request.signal);
+  const currentIntentScope = (): CueIntentScope => ({
+    scope, partition, epoch: threadEpochAtStart, side: isSideThread,
+    userTurnId: [...canonicalMessages].reverse().find(m => m.role === "user")?.id ?? canonicalMessages.at(-1)?.id ?? "",
+  });
+  const approvedActions = new Map<string, string>();
   const sideMediaByMessage = new Map<string, VerifiedCueMedia[]>();
   const verifiedSideUsers = new Set<CueUIMessage>();
 
@@ -1159,6 +1192,9 @@ export async function POST(request: NextRequest) {
     }
 
     if (explicitMode === "regenerate") {
+      if (hasCueActionReceipt(canonicalMessages.at(-1))) {
+        return NextResponse.json({ error: "这次交办已有确认或回执。如需更改，请发送新消息。" }, { status: 409 });
+      }
       if (canonicalMessages[canonicalMessages.length - 1]?.role === "assistant") {
         canonicalMessages = canonicalMessages.slice(0, -1);
       }
@@ -1166,6 +1202,10 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "当前没有可重新生成的对话内容" }, { status: 400 });
       }
     } else if (wantsApprovalContinuation || wantsToolOutputContinuation) {
+      const sideUser = canonicalMessages.at(-2);
+      if (wantsApprovalContinuation && (!sideUser || !verifiedSideUsers.has(sideUser))) {
+        return NextResponse.json({ error: "这张确认卡已不属于本轮对话。" }, { status: 409 });
+      }
       const targetMessageId =
         body.messageId ?? (clientLast?.role === "assistant" ? clientLast.id : undefined);
       let totalMatched = 0;
@@ -1173,6 +1213,7 @@ export async function POST(request: NextRequest) {
         const approvalRes = applyVerifiedApprovalDecisions(
           canonicalMessages,
           incomingDecisions,
+          currentIntentScope(), approvalSecret, approvedActions,
           targetMessageId,
         );
         if (approvalRes.matchedCount > 0) {
@@ -1193,7 +1234,7 @@ export async function POST(request: NextRequest) {
           totalMatched += outputRes.matchedCount;
         }
       }
-      if (totalMatched === 0) {
+      if (totalMatched === 0 || (wantsApprovalContinuation && !isApprovalContinuation)) {
         return NextResponse.json(
           { error: "未找到对应的待确认操作或互动选项。" },
           { status: 409 },
@@ -1230,6 +1271,9 @@ export async function POST(request: NextRequest) {
 
     if (explicitMode === "regenerate") {
       const last = canonicalMessages[canonicalMessages.length - 1];
+      if (hasCueActionReceipt(last)) {
+        return NextResponse.json({ error: "这次交办已有确认或回执。如需更改，请发送新消息。" }, { status: 409 });
+      }
       if (body.messageId && last?.id !== body.messageId) {
         return NextResponse.json(
           { error: "对话已更新，请刷新后再重新生成。" },
@@ -1265,6 +1309,7 @@ export async function POST(request: NextRequest) {
         const approvalRes = applyVerifiedApprovalDecisions(
           canonicalMessages,
           incomingDecisions,
+          currentIntentScope(), approvalSecret, approvedActions,
           targetMessageId,
         );
         if (approvalRes.matchedCount > 0) {
@@ -1287,7 +1332,7 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      if (totalMatched === 0) {
+      if (totalMatched === 0 || (wantsApprovalContinuation && !isApprovalContinuation)) {
         for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
         claimedApprovalKeys = [];
         return NextResponse.json(
@@ -1302,21 +1347,23 @@ export async function POST(request: NextRequest) {
 
       // Immediately persist the user's approval/choice decisions so refreshing mid-stream never loses them!
       const settledAssistant = canonicalMessages[canonicalMessages.length - 1]!;
-      if (repo.appendMuseMessage) {
+      if (repo.compareAndUpdateMuseMessageParts) {
         try {
-          await repo.appendMuseMessage({
-            id: settledAssistant.id,
-            accountId,
-            role: "assistant",
-            partsJson: JSON.stringify(settledAssistant.parts ?? []),
-            channel: settledAssistant.metadata?.channel ?? "web",
-            createdAt: settledAssistant.metadata?.createdAt ?? new Date().toISOString(),
-          });
+          const previous = dbRecords.at(-1);
+          if (!previous || previous.id !== settledAssistant.id ||
+              !await repo.compareAndUpdateMuseMessageParts(accountId, previous.id,
+                previous.partsJson, JSON.stringify(settledAssistant.parts))) {
+            for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+            return NextResponse.json({ error: "这次确认已有变化，请刷新查看最新结果。" }, { status: 409 });
+          }
         } catch (err) {
           for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
           claimedApprovalKeys = [];
           throw err;
         }
+      } else {
+        for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+        return NextResponse.json({ error: "当前存储不支持安全确认。" }, { status: 503 });
       }
     } else {
       // New user turn (either incremental `body.message` or trailing `user` message in `body.messages`)
@@ -1353,6 +1400,11 @@ export async function POST(request: NextRequest) {
       }
       const nowIso = new Date().toISOString();
       const msgId = resolveSafeUserMessageId(incomingUser.id, accountId, canonicalMessages);
+      const prior = canonicalMessages.findIndex(m => m.id === msgId);
+      if (prior >= 0 && canonicalMessages.slice(prior + 1).some(m => m.parts.some(part =>
+          part.type.startsWith("tool-") && CUE_APPROVAL_TOOL_NAMES.has(part.type.slice(5))))) {
+        return NextResponse.json({ error: "这次请求已有回执，请刷新查看。" }, { status: 409 });
+      }
       const userUiMsg: CueUIMessage = {
         id: msgId,
         role: "user",
@@ -1370,9 +1422,8 @@ export async function POST(request: NextRequest) {
           createdAt: nowIso,
         });
       }
-      const existingIdx = canonicalMessages.findIndex((m) => m.id === msgId);
-      if (existingIdx >= 0) {
-        canonicalMessages[existingIdx] = userUiMsg;
+      if (prior >= 0) {
+        canonicalMessages[prior] = userUiMsg;
       } else {
         canonicalMessages.push(userUiMsg);
       }
@@ -1403,6 +1454,23 @@ export async function POST(request: NextRequest) {
     if (firstUserIdx > 0) {
       workingSlice = workingSlice.slice(firstUserIdx);
     }
+    if (forgottenThrough && !isApprovalContinuation) {
+      // Keep local chat intact for the reader. It cannot be a back door for
+      // a discarded preference via earlier tool results, summaries or retries.
+      const keepNewSubmission = !!lastUser && latest?.role === "user" && explicitMode !== "regenerate" && !isToolOutputContinuation;
+      if (isSideThread) {
+        workingSlice = workingSlice.filter((m, i, all) => (keepNewSubmission && m === lastUser) ||
+          (m.role === "user" ? verifiedSideUsers.has(m) : !!i && verifiedSideUsers.has(all[i - 1]!)));
+      } else {
+        workingSlice = workingSlice.filter(m => (m.metadata?.createdAt ?? "") > forgottenThrough ||
+          (keepNewSubmission && m === lastUser));
+      }
+      if (!workingSlice.some(m => m.role === "user")) {
+        for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+        claimedApprovalKeys = [];
+        return NextResponse.json({ error: "偏好已有变化，请重新发送本轮消息。" }, { status: 409 });
+      }
+    }
 
     if (isSideThread && focused) {
       focusedSnapshot = await buildCueFocusedMediaSnapshot(repo, accountId, focused,
@@ -1422,7 +1490,8 @@ export async function POST(request: NextRequest) {
       direct: newUserTurn,
       workspaceFiles,
       operationalLessons,
-      threadState: isSideThread ? null : threadState,
+      threadState: isSideThread || (forgottenThrough && (threadState?.compactedThroughCreatedAt ?? "") <= forgottenThrough)
+        ? null : threadState,
       ...(isSideThread && body.seedContext ? { seedContext: body.seedContext } : {}),
     });
     const systemSections = [baseSystemPrompt];
@@ -1440,7 +1509,6 @@ export async function POST(request: NextRequest) {
     const { loadCueSyncTelemetrySection } = await import("../../../../lib/cue/sync-telemetry");
     const syncTelemetry = await loadCueSyncTelemetrySection(accountId);
     if (syncTelemetry) systemSections.push(syncTelemetry);
-    const systemPrompt = systemSections.join("\n\n");
 
     const activeTurnWebTainted = hasExternalWebContentInActiveTurn(canonicalMessages);
     const activeTurnHasUntrustedMedia = hasUntrustedMediaInActiveTurn(canonicalMessages) || Boolean(lastUser?.parts.some((part) =>
@@ -1453,8 +1521,9 @@ export async function POST(request: NextRequest) {
       current: extractUserPlainText(lastUser),
       previous: workingSlice.slice(0, -1).filter(m => m.role === "user" && (!isSideThread || verifiedSideUsers.has(m)))
         .slice(-3).map(extractUserPlainText),
-      model: () => model, signal: request.signal,
+      model: () => model, signal: turnSignal,
     } : undefined;
+    const intentScope = currentIntentScope();
     const tools = createCueTools({
       ...(submitted ? {
         direct: {
@@ -1463,6 +1532,7 @@ export async function POST(request: NextRequest) {
         },
         preferenceTurn: {
           ...submitted, indexRevision: workspaceFiles.find(f => f.path === "MEMORY.md")?.readToken,
+          preferenceRevision: cuePreferenceRevision(workspaceFiles), scope: cueMemoryScope(repo, accountId),
           subjects: () => (focusedMedia ? [focusedMedia] : [...turnGuard.getFreshMedia(), ...presented])
             .flatMap(item => item.title ? [{ title: item.title, tmdbId: item.tmdbId, mediaType: item.mediaType,
               year: item.year, seasonNumber: item.seasonNumber }] : []).slice(0, 20),
@@ -1470,6 +1540,7 @@ export async function POST(request: NextRequest) {
         },
       } : {}),
       turnGuard,
+      intentScope, approvedActions, signal: turnSignal,
       repo,
       accountId,
       scope,
@@ -1482,6 +1553,71 @@ export async function POST(request: NextRequest) {
         ? { availableSubtitleAttachmentIds }
         : {}),
     });
+
+    // The receipt is the answer. No second completion may invent progress,
+    // ask again after denial, or inherit another card's authority.
+    if (isApprovalContinuation && resumedAssistant) {
+      const stream = createUIMessageStream<CueUIMessage>({
+        originalMessages: workingSlice,
+        async execute({ writer }) {
+          writer.write({ type: "start" });
+          for (const part of resumedAssistant.parts) {
+            if (!part || typeof part !== "object" || !("state" in part) || part.state !== "approval-responded" ||
+                !incomingDecisions.some(d => d.id === part.approval?.id)) continue;
+            const name = part.type === "dynamic-tool" ? part.toolName : part.type.slice(5);
+            const { toolCallId } = part;
+            if (!CUE_APPROVAL_TOOL_NAMES.has(name)) continue;
+            try {
+              if (!part.approval.approved) {
+                if (isSideThread) {
+                  const target = part.input as CueConfirmCardInput;
+                  const action = TOOL_NAME_TO_ACTION[name as CueApprovalToolName];
+                  const claim = cueClaimId(cueIntentKey(intentScope, action, target));
+                  const operation = action === "acquire_series" && target.episodeNumber ? "replace_source" : action;
+                  if (!await denyCueAction(accountId, claim, operation, target.tmdbId)) {
+                    writer.write({ type: "tool-output-error", toolCallId, errorText: "操作已处理，请查看原回执。" });
+                    continue;
+                  }
+                }
+                writer.write({ type: "tool-output-denied", toolCallId });
+                continue;
+              }
+              let tool: { inputSchema: unknown; execute?: ((input: never, options: { toolCallId: string; messages: []; abortSignal: AbortSignal }) => unknown) | undefined } | undefined;
+              if (name === "mountUploadedSubtitle") {
+                if ("mountUploadedSubtitle" in tools) {
+                  tool = tools.mountUploadedSubtitle;
+                }
+              } else {
+                tool = tools[name as Exclude<CueApprovalToolName, "mountUploadedSubtitle">];
+              }
+              const checked = tool && await asSchema<unknown>(tool.inputSchema as Parameters<typeof asSchema<unknown>>[0]).validate?.(part.input);
+              if (!tool?.execute || !checked?.success || !approvedActions.has(toolCallId) || turnSignal.aborted ||
+                  (!isSideThread && (await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) !== threadEpochAtStart ||
+                    (await repo.listMuseMessages?.(accountId, { limit: 1 }))?.at(-1)?.id !== resumedAssistant.id))) {
+                writer.write({ type: "tool-output-error", toolCallId, errorText: "本次确认已失效，请重新发起。" });
+                continue;
+              }
+              const output = await tool.execute(checked.value as never, { toolCallId, messages: [], abortSignal: turnSignal });
+              writer.write({ type: "tool-output-available", toolCallId, output });
+            } catch {
+              writer.write({ type: "tool-output-error", toolCallId, errorText: "暂时无法核实执行结果，请刷新查看。" });
+            }
+          }
+          writer.write({ type: "finish" });
+        },
+        onError: () => "暂时无法核实执行结果，请刷新查看。",
+        async onFinish({ responseMessage }) {
+          try {
+            if (!isSideThread && await repo.getAccountSetting(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) === threadEpochAtStart) {
+              await settleCueApprovals(repo, accountId, resumedAssistant, responseMessage);
+            }
+          } finally {
+            for (const k of claimedApprovalKeys) inFlightApprovalClaims.delete(k);
+          }
+        },
+      });
+      return createUIMessageStreamResponse({ stream, consumeSseStream: consumeStream });
+    }
 
     // Per-message fault-tolerant validation: one malformed or legacy row never disables
     // validation for the rest of the thread or bricks the conversation.
@@ -1545,9 +1681,7 @@ export async function POST(request: NextRequest) {
       await markCueVisionUnsupported(repo, accountId, modelKey);
     }
 
-    const sanitizedForModel = sanitizePendingToolsForModel(attachmentCtx.messages, {
-      preserveLastAssistant: isApprovalContinuation || isToolOutputContinuation,
-    });
+    const sanitizedForModel = sanitizePendingToolsForModel(attachmentCtx.messages);
 
     const modelInput: CueUIMessage[] = untrustedFocusedContext && lastUser
       ? sanitizedForModel.map((m) => m.id === lastUser.id && m.role === "user"
@@ -1598,23 +1732,39 @@ export async function POST(request: NextRequest) {
         : rawModelMessages;
 
     const reasoningProviderOptions = buildReasoningProviderOptions(llmCfg, "high");
+    const recall = await cueRecallContext({ repo, accountId, files: workspaceFiles,
+      query: extractUserPlainText(lastUser), entities: [focusedMedia?.title, focusedMedia?.originalTitle].filter((t): t is string => !!t),
+      system: systemSections.join("\n\n"), messages: prunedModelMessages, tools, now: Date.now() });
     // The SDK streams the tool input separately from the approval request. Canonicalize
-    // that input before it reaches the card, without changing the approval ID or lifecycle.
+    // that input before signing the one card the user actually sees.
+    const actions = new Map<string, TypedToolCall<typeof tools>>();
     const canonicalizeApprovalInput: StreamTextTransform<typeof tools> = () => new TransformStream({
       async transform(part, controller) {
-        if (part.type === "tool-call" && !part.invalid) {
+        if (part.type === "tool-call" && !part.invalid && CUE_APPROVAL_TOOL_NAMES.has(part.toolName)) {
           const input = cueMediaFromMutationInput(part.toolName, part.input);
           if (input?.title) {
             const verified = await turnGuard.verifyMedia(input);
             if (verified) {
-              controller.enqueue({
+              part = {
                 ...part,
                 input: canonicalCueMutationInput({
                   ...(part.input as object), tmdbId: input.tmdbId, title: input.title, year: input.year ?? undefined,
                 }, verified),
-              } as typeof part);
-              return;
+              } as typeof part;
             }
+          }
+          actions.set(part.toolCallId, part);
+        }
+        if (part.type === "tool-approval-request" || (part.type === "tool-result" &&
+            (part.output as { status?: string } | null)?.status === "approval_required")) {
+          const call = actions.get(part.type === "tool-approval-request" ? part.toolCall.toolCallId : part.toolCallId);
+          if (call) {
+            const action = TOOL_NAME_TO_ACTION[call.toolName as CueApprovalToolName];
+            const input = call.input as CueConfirmCardInput;
+            const key = cueIntentKey(intentScope, action, input);
+            controller.enqueue({ type: "tool-approval-request", toolCall: call,
+              approvalId: issueCueApproval(approvalSecret, key, call.toolCallId, input) });
+            return;
           }
         }
         controller.enqueue(part);
@@ -1622,17 +1772,18 @@ export async function POST(request: NextRequest) {
     });
 
     const result = streamText({
-      model,
+      model: guardCueModel(model, turnGuard, recall),
       maxRetries: 4,
-      system: systemPrompt,
+      system: recall.system,
       messages: prunedModelMessages,
-      abortSignal: request.signal,
+      abortSignal: turnSignal,
       tools,
       // An accepted order already has its final, user-visible receipt.
       // Another generation could repeat it or claim a file has arrived.
-      stopWhen: [stepCountIs(CUE_MAX_STEPS), ({ steps }) => newUserTurn && !!steps.at(-1)?.toolResults.some(result =>
-        ["acquireMovie", "acquireSeries", "replaceSource"].includes(result.toolName) &&
-        (result.output as { ok?: boolean } | null)?.ok === true)],
+      stopWhen: [stepCountIs(CUE_MAX_STEPS), ({ steps }) => !!steps.at(-1)?.toolResults.some(result =>
+        (CUE_APPROVAL_TOOL_NAMES.has(result.toolName) && (result.output as { status?: string } | null)?.status !== "unverified_media") ||
+        (["rememberPreference", "manageCueFile", "updateAcquisitionPreferences"].includes(result.toolName) &&
+          (result.output as { ok?: boolean } | null)?.ok === true))],
 
       prepareStep: turnGuard.prepareStep,
       ...(reasoningProviderOptions ? { providerOptions: reasoningProviderOptions } : {}),
@@ -1649,6 +1800,7 @@ export async function POST(request: NextRequest) {
 
     return result.toUIMessageStreamResponse({
       originalMessages: workingSlice,
+      sendReasoning: false,
       generateMessageId: generateAssistantMessageId,
       consumeSseStream: consumeStream,
       messageMetadata: ({ part }) => {
@@ -1673,6 +1825,7 @@ export async function POST(request: NextRequest) {
             createdAt: startedAtIso,
             channel: "web" as const,
             ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(!recall.signal.aborted && recall.metadata.length && { cueRecall: recall.metadata }),
             ...(sideMediaKey && lastUser ? { cueTurnProof: sideTurnProof(sideMediaKey, accountId, lastUser) } : {}),
             ...(sideMediaKey && payload ? {
               cueMediaReceipt: `${payload}.${sideMediaSignature(sideMediaKey, accountId, payload).toString("base64url")}`,
@@ -1700,9 +1853,9 @@ export async function POST(request: NextRequest) {
             const approvedMedia = turnGuard.getApprovalMedia();
             // Keep the original evidence with a pending card even when the next working
             // window no longer includes the earlier lookup or focused user message.
-            const parts = approvedMedia.length > 0
-              ? [...responseMessage.parts, { type: CUE_VERIFIED_MEDIA_PART, data: approvedMedia }]
-              : responseMessage.parts;
+            const parts = [...responseMessage.parts,
+              ...(approvedMedia.length ? [{ type: CUE_VERIFIED_MEDIA_PART, data: approvedMedia }] : []),
+              ...(!recall.signal.aborted && recall.metadata.length ? [recall.part] : [])];
             await repo.appendMuseMessage({
               id: msgId,
               accountId,

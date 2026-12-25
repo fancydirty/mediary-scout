@@ -59,3 +59,40 @@ export function summarizeCueToolResult(name: string, output: unknown): string | 
   if (out.status === CUE_UNVERIFIED_MEDIA) return "未找到已核实的影片，未发起确认";
   return null;
 }
+
+export type CueClue = {
+  id: string; label: string; detail: string | null; status: "running" | "done" | "error";
+};
+
+export function cueWhisperLine(steps: readonly CueClue[], streaming: boolean) {
+  const current = steps.find(s => s.status === "running");
+  const previous = [...steps].reverse().find(s => s.status === "done" && s.detail);
+  if (streaming && current) return [previous?.detail, current.label].filter(Boolean).join(" · ");
+  if (streaming && previous) return previous.detail!;
+  const count = steps.filter(s => s.status === "done").length;
+  if (count === 0) {
+    const failed = steps.find(s => s.status === "error");
+    if (failed) {
+      if (failed.detail) return `${failed.label} · ${failed.detail}`;
+      return /未|没|失败|异常/.test(failed.label) ? failed.label : `${failed.label} · 查询失败`;
+    }
+    return "线索尚未核实";
+  }
+  return count + " 条线索" + (steps.length > count ? " · 部分未核实" : "");
+}
+
+/** Only report evidence from the typed result. Never echo a page title,
+ * exception, URL path, model thought or tool implementation name. */
+export function cueClueDetail(name: string, output: unknown) {
+  const out = output as { results?: unknown[]; matches?: unknown[]; hits?: unknown[]; status?: string } | null;
+  if (name === "searchTmdb" && Array.isArray(out?.results)) {
+    return out.results.length ? `核对到 ${out.results.length} 部候选` : "没找到匹配的片目";
+  }
+  if (name === "queryLibrary" && Array.isArray(out?.matches)) {
+    return out.matches.length ? `片库中有 ${out.matches.length} 部匹配` : "片库中没有匹配";
+  }
+  if (name === "webSearchMedia" && Array.isArray(out?.hits)) {
+    return out.hits.length ? `找到 ${out.hits.length} 条公开线索` : "没有新的公开线索";
+  }
+  return summarizeCueToolResult(name, output);
+}

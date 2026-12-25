@@ -1,3 +1,4 @@
+import { canEditCueMemory, CUE_READ_ONLY } from "../../../../lib/cue/memory-scope";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
@@ -131,6 +132,9 @@ export async function PUT(request: NextRequest) {
     throw error;
   }
 
+  if (!await canEditCueMemory(getWorkflowRepository(), accountId)) {
+    return NextResponse.json({ error: CUE_READ_ONLY }, { status: 403, headers: NO_STORE });
+  }
   const raw = await request.json().catch(() => null);
   const parsed = SavePreferencesSchema.safeParse(raw);
   if (!parsed.success) {

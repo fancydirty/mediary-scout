@@ -12,6 +12,7 @@ import {
 } from "@media-track/workflow";
 import { refreshCueHistoryChoices } from "./pick-availability";
 import { refreshCueReceipts } from "./preferences";
+import { expiredCueApproval } from "./approval-intent";
 import { refreshCueSetupLink } from "./source-setup";
 import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
@@ -107,6 +108,12 @@ export function recordToCueUIMessage(rec: MuseMessageRecord): CueUIMessage {
     }
   } catch {
     parts = [{ type: "text", text: rec.partsJson }];
+  }
+  for (const part of parts) {
+    if (part && typeof part === "object" && "state" in part && part.state === "approval-requested" && typeof part.approval?.id === "string" &&
+        expiredCueApproval(part.approval.id)) {
+      Object.assign(part, { state: "output-denied", approval: { ...part.approval, approved: false, reason: "确认已过期，未执行。" } });
+    }
   }
   return {
     id: rec.id,

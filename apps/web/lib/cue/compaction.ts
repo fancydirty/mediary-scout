@@ -18,6 +18,7 @@ import { generateText, type LanguageModel } from "ai";
 import { estimateTokenCount } from "tokenx";
 import type { MuseMessageRecord, MuseThreadRecord, WorkflowRepository } from "@media-track/workflow";
 import type { WorkspaceRepo } from "./cue-workspace";
+import { readCueForgetBoundary, cueMemorySignal } from "./memory-scope";
 import {
   CUE_SEGMENT_BOUNDARY_SETTING_KEY,
   parseCueSegmentBoundary,
@@ -414,7 +415,8 @@ async function runCompactMuseThreadCore(
     };
   }
 
-  const [epochBefore, segmentBoundaryRaw, existing] = await Promise.all([
+  const lease = cueMemorySignal(input.repo, input.accountId);
+  const [epochBefore, segmentBoundaryRaw, existing, forgottenThrough] = await Promise.all([
     input.repo.getAccountSetting
       ? input.repo.getAccountSetting(input.accountId, "muse:thread_epoch")
       : Promise.resolve(null),
@@ -422,6 +424,7 @@ async function runCompactMuseThreadCore(
       ? input.repo.getAccountSetting(input.accountId, CUE_SEGMENT_BOUNDARY_SETTING_KEY)
       : Promise.resolve(null),
     input.repo.getMuseThread(input.accountId),
+    readCueForgetBoundary(input.repo, input.accountId),
   ]);
 
   const segmentBoundary = parseCueSegmentBoundary(segmentBoundaryRaw);
@@ -432,22 +435,43 @@ async function runCompactMuseThreadCore(
 
   // Monotonic cursor query: fetch ONLY messages strictly after the active segment / last compacted cursor.
   // Eliminates the old `limit: 200` + `findIndex` cursor loss bug AND isolates `/new` rollovers.
-  let uncompacted: MuseMessageRecord[];
+  // When a forget boundary is active, page past pre-boundary rows so compaction cannot stall on an empty page.
+  const PAGE = 400;
+  let uncompacted: MuseMessageRecord[] = [];
   if (effectiveAfter) {
-    uncompacted = await input.repo.listMuseMessages(input.accountId, {
-      after: effectiveAfter,
-      limit: 400,
-    });
+    let cursor = effectiveAfter;
+    while (uncompacted.length < PAGE) {
+      const page = await input.repo.listMuseMessages(input.accountId, {
+        after: cursor,
+        limit: PAGE,
+      });
+      if (page.length === 0) break;
+      const last = page[page.length - 1]!;
+      if (forgottenThrough) {
+        for (const row of page) {
+          if (row.createdAt > forgottenThrough) {
+            uncompacted.push(row);
+            if (uncompacted.length >= PAGE) break;
+          }
+        }
+      } else {
+        uncompacted = page;
+        break;
+      }
+      if (page.length < PAGE) break;
+      if (last.createdAt === cursor.createdAt && last.id === cursor.id) break;
+      cursor = { createdAt: last.createdAt, id: last.id };
+    }
   } else {
-    const recent = await input.repo.listMuseMessages(input.accountId, { limit: 400 });
+    const recent = await input.repo.listMuseMessages(input.accountId, { limit: PAGE });
     if (effectiveThreadState?.compactedThroughId) {
       const idx = recent.findIndex((m) => m.id === effectiveThreadState.compactedThroughId);
       uncompacted = idx >= 0 ? recent.slice(idx + 1) : recent;
     } else {
       uncompacted = recent;
     }
+    if (forgottenThrough) uncompacted = uncompacted.filter(row => row.createdAt > forgottenThrough);
   }
-
   let cutoffIdx: number;
   if (options.force) {
     if (uncompacted.length <= MUSE_MIN_RECENT_MESSAGES) {
@@ -529,14 +553,15 @@ async function runCompactMuseThreadCore(
     .join("\n");
 
   const nowIso = input.nowIso ?? new Date().toISOString();
-  const priorSummary = effectiveThreadState?.summary ?? "";
+  const priorSummary = forgottenThrough && (effectiveThreadState?.compactedThroughCreatedAt ?? "") <= forgottenThrough
+    ? "" : effectiveThreadState?.summary ?? "";
   let nextSummary = "";
 
   if (input.model && transcript) {
     try {
       const res = await generateText({
         model: input.model,
-        abortSignal: AbortSignal.timeout(45_000),
+        abortSignal: AbortSignal.any([lease, AbortSignal.timeout(45_000)]),
         system: [
           "你是巡影（Mediary）单主对话的记忆整理与压缩器。",
           "只返回一个严格 JSON 对象（不要额外解释）：",
@@ -579,7 +604,8 @@ async function runCompactMuseThreadCore(
   // Abort compaction write if the user cleared or rolled over the thread while summarization was running!
   if (input.repo.getAccountSetting) {
     const epochNow = await input.repo.getAccountSetting(input.accountId, "muse:thread_epoch");
-    if (epochNow !== epochBefore) {
+    if (lease.aborted || epochNow !== epochBefore ||
+        await readCueForgetBoundary(input.repo, input.accountId) !== forgottenThrough) {
       return {
         compacted: false,
         foldedCount: 0,
