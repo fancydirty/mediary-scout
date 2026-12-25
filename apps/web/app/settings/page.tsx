@@ -14,11 +14,15 @@ import {
   Bell,
   ChevronRight,
   ExternalLink,
+  Plus,
   ShieldCheck,
   TriangleAlert,
   Tv,
+  X,
 } from "lucide-react";
 import { CinemaShell } from "../../components/cinema-shell";
+import { Button } from "../../components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "../../components/ui/dialog";
 import { CompanionChannelsSection } from "../../components/settings/companion-channels-section";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
@@ -68,7 +72,6 @@ import { PatrolNowButton } from "../../components/patrol-now-button";
 import { CuePrivacySettings } from "../../components/settings/cue-privacy";
 import { PlaybackPreferences } from "../../components/settings/playback-preferences";
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../../lib/playback-mode";
-import { ThemeSwitcher } from "../../components/theme-switcher";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
@@ -143,11 +146,10 @@ export default function SettingsPage({
   const content = (
     <div className="m2-container pt-10 pb-16">
       <div className="m2-settings-shell">
-        <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
+        <header className="mb-7">
           <h1 className="m2-display text-[clamp(26px,3vw,34px)] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
             设置
           </h1>
-          <ThemeSwitcher />
         </header>
 
         <SettingsModeContent>
@@ -161,19 +163,15 @@ export default function SettingsPage({
                   <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
                   <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection searchParams={searchParams} /></Suspense>
                   <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
-                  <details className="m2-setting-fold">
-                    <summary>高级设置<ChevronRight size={17} aria-hidden /></summary>
-                    <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
-                  </details>
+                  <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
                 </>}
                 playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
                 sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
                 services={<>
                   <Suspense fallback={<SectionSkeleton />}><LlmConfigSection /></Suspense>
-                  <details id="companion-channels" className="m2-setting-fold">
-                    <summary>微信与 Telegram<ChevronRight size={17} aria-hidden /></summary>
+                  <ServiceBlock id="companion-channels" name="微信与 Telegram" summary="" collapsible>
                     <CompanionChannelsSection />
-                  </details>
+                  </ServiceBlock>
                 </>}
                 cue={<CuePrivacySettings />}
                 patrol={<>
@@ -336,90 +334,86 @@ async function LlmConfigSection() {
   const memoryStats = await memoryStatsForUi(getWorkflowRepository(), accountId, memoryNow);
 
   return (
-    <section className="m2-form-col">
-        <ServiceBlock id="llm" name="主模型" collapsible
-          pills={llmPills({
-            baseURL: effectiveLlm.baseURL ?? "",
-            modelId: effectiveLlm.modelId ?? "",
-            fromEnv: llmFromEnv,
-            fromFreePreset,
-          })}
-          summary={effectiveLlm.source === "synced" ? "沿用原主机的模型。保存后将改用本机设置。" : "用于影伴对话、找片和追更。"}
-          details={<p>使用公网模型时，模型配置和密钥会加密同步给影院内的设备。内网模型只在主机使用。</p>}
-        >
-          <LlmConfigForm
-            key={`${formBaseURL}|${formModelId}|${formApiKeyMask}`}
-            baseURL={formBaseURL}
-            modelId={formModelId}
-            apiKeySet={formApiKeySet}
-            apiKeyMask={formApiKeyMask}
-            hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
-          />
-        </ServiceBlock>
-        <details className="m2-setting-fold">
-          <summary>找片高级设置<ChevronRight size={17} aria-hidden /></summary>
-          <ServiceBlock
-          name="Jev 候选预筛"
-          collapsible
-          pills={jevPills({
-            apiKeySet: Boolean(jev.apiKey),
-            healthy: jev.health === "ok",
-            active: isJevPrefilterActive(jev),
-            model: jevModel,
-            fromEnv: jevFromEnv,
-          })}
-          summary="找片时先过滤无关结果。使用你配置的服务，可能产生费用。"
-          details={
-            <>
-              <p className="m-0">
-                搜索结果进入主模型挑选之前，先由 Jev（TypeSafe 决策模型）判断每条候选是否指向目标作品——确定无关的直接剔除，拿不准的标记「相关度存疑」交给主模型复核。
-              </p>
-              <p className="m-0">
-                Jev API Key 两种来源都可以（模型 jev-latest）：{" "}
-                <a href="https://openrouter.ai/typesafe/jev-latest" target="_blank" rel="noopener noreferrer">
-                  OpenRouter <ExternalLink size={12} aria-hidden />
-                </a>{" "}
-                或{" "}
-                <a href="https://console.typesafe.ai/keys" target="_blank" rel="noopener noreferrer">
-                  TypeSafe 官方 <ExternalLink size={12} aria-hidden />
-                </a>
-                。用官方 Key 时把 Base URL 填为 https://api.typesafe.ai/v1/systemone；留空则沿用实例配置的地址（框内灰字，都未配置时为 OpenRouter 的 decisions 端点）。
-              </p>
-            </>
-          }
-        >
-          <JevPrefilterForm
-            baseUrl={jevBaseUrlOverride}
-            inheritedBaseUrl={jevInheritedBaseUrl}
-            apiKeySet={Boolean(jev.apiKey)}
-            enabled={jev.enabled}
-            healthy={jev.health === "ok"}
-          />
-        </ServiceBlock>
-        <ServiceBlock
-          name="找片经验记忆"
-          collapsible
-          defaultOpen={false}
-          pills={
-            memoryEnabled
-              ? [
-                  { label: "开启", tone: "on" },
-                  { label: `${memoryStats.titleEntries} 条作品笔记`, tone: "neutral" },
-                ]
-              : [{ label: "已关闭", tone: "off" }]
-          }
-          summary="找片时参考过去的转存结果。与影伴记住的观影偏好分开保存。"
-        >
-          <AgentMemoryStats stats={memoryStats} enabled={memoryEnabled} now={memoryNow.toISOString()} />
-          <AgentMemoryNotes
-            address={{ scope: "global" }}
-            items={globalMemories.map((m) => toMemoryItem(m, memoryDriveLabel))}
-            summaryLabel="查看通用经验（{n} 条）"
-            now={memoryNow.toISOString()}
-          />
-        </ServiceBlock>
-      </details>
-    </section>
+    <>
+      <ServiceBlock id="llm" name="主模型"
+        pills={llmPills({
+          baseURL: effectiveLlm.baseURL ?? "",
+          modelId: effectiveLlm.modelId ?? "",
+          fromEnv: llmFromEnv,
+          fromFreePreset,
+        })}
+        summary={effectiveLlm.source === "synced" ? "沿用原主机的模型。保存后将改用本机设置。" : "用于影伴对话、找片和追更。"}
+        details={<p>使用公网模型时，模型配置和密钥会加密同步给影院内的设备。内网模型只在主机使用。</p>}
+      >
+        <LlmConfigForm
+          key={`${formBaseURL}|${formModelId}|${formApiKeyMask}`}
+          baseURL={formBaseURL}
+          modelId={formModelId}
+          apiKeySet={formApiKeySet}
+          apiKeyMask={formApiKeyMask}
+          hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="Jev 候选预筛"
+        collapsible
+        pills={jevPills({
+          apiKeySet: Boolean(jev.apiKey),
+          healthy: jev.health === "ok",
+          active: isJevPrefilterActive(jev),
+          model: jevModel,
+          fromEnv: jevFromEnv,
+        })}
+        summary="找片时先过滤无关结果。使用你配置的服务，可能产生费用。"
+        details={
+          <>
+            <p className="m-0">
+              搜索结果进入主模型挑选之前，先由 Jev（TypeSafe 决策模型）判断每条候选是否指向目标作品——确定无关的直接剔除，拿不准的标记「相关度存疑」交给主模型复核。
+            </p>
+            <p className="m-0">
+              Jev API Key 两种来源都可以（模型 jev-latest）：{" "}
+              <a href="https://openrouter.ai/typesafe/jev-latest" target="_blank" rel="noopener noreferrer">
+                OpenRouter <ExternalLink size={12} aria-hidden />
+              </a>{" "}
+              或{" "}
+              <a href="https://console.typesafe.ai/keys" target="_blank" rel="noopener noreferrer">
+                TypeSafe 官方 <ExternalLink size={12} aria-hidden />
+              </a>
+              。用官方 Key 时把 Base URL 填为 https://api.typesafe.ai/v1/systemone；留空则沿用实例配置的地址（框内灰字，都未配置时为 OpenRouter 的 decisions 端点）。
+            </p>
+          </>
+        }
+      >
+        <JevPrefilterForm
+          baseUrl={jevBaseUrlOverride}
+          inheritedBaseUrl={jevInheritedBaseUrl}
+          apiKeySet={Boolean(jev.apiKey)}
+          enabled={jev.enabled}
+          healthy={jev.health === "ok"}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="找片经验记忆"
+        collapsible
+        pills={
+          memoryEnabled
+            ? [
+                { label: "开启", tone: "on" },
+                { label: `${memoryStats.titleEntries} 条作品笔记`, tone: "neutral" },
+              ]
+            : [{ label: "已关闭", tone: "off" }]
+        }
+        summary="找片时参考过去的转存结果。与影伴记住的观影偏好分开保存。"
+      >
+        <AgentMemoryStats stats={memoryStats} enabled={memoryEnabled} now={memoryNow.toISOString()} />
+        <AgentMemoryNotes
+          address={{ scope: "global" }}
+          items={globalMemories.map((m) => toMemoryItem(m, memoryDriveLabel))}
+          summaryLabel="通用经验（{n} 条）"
+          now={memoryNow.toISOString()}
+        />
+      </ServiceBlock>
+    </>
   );
 }
 
@@ -431,25 +425,23 @@ async function TmdbApiKeySection() {
   const envKeySet = Boolean(process.env.TMDB_READ_TOKEN?.trim());
 
   return (
-    <section className="m2-form-col pb-5">
-      <ServiceBlock name="TMDB 影视资料" pills={tmdbPills({ userKeySet: apiKeySet, envKeySet })}
-        summary="默认使用内置服务获取海报与排期，也可以填入自己的 Token。"
-        details={
-              <p className="m-0">
-                了解 TMDB{" "}
-                <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">
-                  官网 <ExternalLink size={12} aria-hidden />
-                </a>
-                {" · 申请自己的 API Read Token "}
-                <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">
-                  获取方法 <ExternalLink size={12} aria-hidden />
-                </a>
-              </p>
-        }
-      >
-        <TmdbApiKeyForm apiKeySet={apiKeySet} />
-      </ServiceBlock>
-    </section>
+    <ServiceBlock name="TMDB 影视资料" collapsible pills={tmdbPills({ userKeySet: apiKeySet, envKeySet })}
+      summary="默认使用内置服务获取海报与排期，也可以填入自己的 Token。"
+      details={
+        <p className="m-0">
+          了解 TMDB{" "}
+          <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">
+            官网 <ExternalLink size={12} aria-hidden />
+          </a>
+          {" · 申请自己的 API Read Token "}
+          <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">
+            获取方法 <ExternalLink size={12} aria-hidden />
+          </a>
+        </p>
+      }
+    >
+      <TmdbApiKeyForm apiKeySet={apiKeySet} />
+    </ServiceBlock>
   );
 }
 
@@ -493,7 +485,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
 
   return (
-    <section className="m2-card m2-form-col scroll-mt-24" id="sources">
+    <section className="m2-card m2-form-col m2-service-group" id="sources">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="m2-card-title">片源</h2>
         {!repair && !missing.length && states.some(d => d.state === "ready") && (
@@ -507,7 +499,7 @@ async function ResourceProviderSection({ searchParams }: { searchParams: Promise
           id="source-list"
           name="资源来源"
           collapsible
-          defaultOpen={repair || missing.length > 0}
+          defaultOpen={repair || (missing.length > 0 && (connectors.length > 0 || hasIndex))}
           pills={connectorOverviewPills(connectors)}
           summary={connectors.length ? "" : "接入已有服务，或导入来源定义。"}
         >
@@ -562,21 +554,21 @@ async function SubtitleSourceSection() {
   const subdlKeySet = Boolean(subdlApiKey);
 
   return (
-    <details id="subtitle-sources" className="m2-setting-fold">
-      <summary>
-        <span>字幕来源</span>
-        <span className="ml-auto text-sm text-ink-2">{[...subtitleConnectorNames, tokenSet && "assrt.net", subdlKeySet && "SubDL"].filter(Boolean).join("、") || "未设置"}</span>
-        <ChevronRight size={17} aria-hidden />
-      </summary>
-      <div>
+    <section id="subtitle-sources" className="m2-card m2-form-col m2-service-group">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="m2-card-title">字幕来源</h2>
+        <span className="text-sm text-ink-2">{[...subtitleConnectorNames, tokenSet && "assrt.net", subdlKeySet && "SubDL"].filter(Boolean).join("、") || "未设置"}</span>
+      </div>
+      <div className="m2-service-list">
         {subtitleConnectorNames.length > 0 ? (
           <ServiceBlock
             name="连接器字幕"
-            collapsible={false}
+            collapsible
             pills={connectorSubtitlePills(subtitleConnectorNames)}
-            summary={`${subtitleConnectorNames.join("、")} 声明支持文本字幕。可在片源设置中检测搜索和正文读取。`}
-            children={null}
-          />
+            summary={`${subtitleConnectorNames.join("、")} 声明支持文本字幕。`}
+          >
+            <p className="m2-pref-note">可在<a className="text-accent-text underline" href="#source-list">片源设置</a>中检测搜索和正文读取。</p>
+          </ServiceBlock>
         ) : null}
 
         <ServiceBlock
@@ -629,7 +621,7 @@ async function SubtitleSourceSection() {
           <SubdlApiKeyForm apiKeySet={subdlKeySet} />
         </ServiceBlock>
       </div>
-    </details>
+    </section>
   );
 }
 
@@ -804,10 +796,22 @@ async function DriveSection() {
       )}
 
       {drives.length > 0 ? (
-        <details className="m2-setting-fold">
-          <summary>添加或重新登录网盘<ChevronRight size={17} aria-hidden /></summary>
-          <AddDriveBrandTabs defaultBrand={null} />
-        </details>
+        <Dialog>
+          <DialogTrigger asChild>
+            <Button variant="secondary" className="mt-4">
+              <Plus size={16} aria-hidden />添加或重新登录网盘
+            </Button>
+          </DialogTrigger>
+          <DialogContent aria-describedby={undefined} className="m2-theater-scroll w-[min(856px,calc(100vw-24px))] overflow-y-auto overscroll-contain p-5 sm:p-6">
+            <div className="mb-5 flex items-center justify-between gap-3">
+              <DialogTitle className="m2-card-title">添加或重新登录网盘</DialogTitle>
+              <DialogClose asChild>
+                <Button variant="ghost" size="icon" aria-label="关闭网盘面板"><X size={18} aria-hidden /></Button>
+              </DialogClose>
+            </div>
+            <AddDriveBrandTabs defaultBrand={null} />
+          </DialogContent>
+        </Dialog>
       ) : <AddDriveBrandTabs defaultBrand={null} />}
     </section>
   );
@@ -821,7 +825,6 @@ async function DailySweepSection() {
   const lastSweepAt = await repository.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
   const { hhmm } = beijingDateTime();
 
-  const nextSlot = times.find((slot) => slot > hhmm) ?? times[0]!;
   return (
     <section className="m2-card m2-form-col">
       <div className="mb-5">
@@ -830,14 +833,11 @@ async function DailySweepSection() {
         </h2>
         <p className="m2-card-note">定时检查新集，补齐片库中缺少的集数。</p>
       </div>
-      <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} />
+      <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} initialTime={hhmm} />
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
-        <PatrolNowButton initialLastSweepAt={lastSweepAt} nextSlot={nextSlot} />
+        <PatrolNowButton initialLastSweepAt={lastSweepAt} times={times} initialTime={hhmm} />
       </div>
-      <details className="m2-setting-fold mt-5">
-        <summary>高级设置<ChevronRight size={17} aria-hidden /></summary>
-        <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
-      </details>
+      <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
     </section>
   );
 }
@@ -856,34 +856,16 @@ async function PushNotificationSection() {
   const hasAnyPushConfigured = Object.values(configured).some(Boolean);
 
   return (
-    <section className="m2-card m2-form-col">
-      <details open={hasAnyPushConfigured} className="group">
-        <summary className="flex cursor-pointer list-none items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
-          <div className="min-w-0 flex-1">
-            <h2 className="m2-card-title">
-              <Bell size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-              <span>获取通知</span>
-            </h2>
-            <p className="m2-card-note">
-              通过 Bark、Server酱、企业微信或 Webhook 接收进展。
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 pt-0.5">
-            <span className={hasAnyPushConfigured ? "m2-badge m2-badge-ok" : "m2-badge"}>
-              {hasAnyPushConfigured ? "已配置" : "按需开启"}
-            </span>
-            <ChevronRight
-              size={15}
-              aria-hidden
-              className="shrink-0 text-[var(--m2-ink-3)] transition-transform duration-150 group-open:rotate-90"
-            />
-          </div>
-        </summary>
-        <div className="mt-5 border-t border-[var(--m2-rule-subtle)] pt-5">
-          <PushNotificationForm configured={configured} />
-        </div>
-      </details>
-    </section>
+    <ServiceBlock
+      name="获取通知"
+      icon={<Bell size={17} aria-hidden />}
+      summary="通过 Bark、Server酱、企业微信或 Webhook 接收进展。"
+      pills={[hasAnyPushConfigured ? { label: "已配置", tone: "on" } : { label: "按需开启", tone: "neutral" }]}
+      collapsible
+      defaultOpen={hasAnyPushConfigured}
+    >
+      <PushNotificationForm configured={configured} />
+    </ServiceBlock>
   );
 }
 
@@ -932,7 +914,7 @@ async function RemoteAccessSection() {
   if (!manager) return null;
   const [passwordSet, h] = await Promise.all([hasLoginPassword(), headers()]);
   const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
-  return <section id="remote-access" className="m2-access">
+  return <section id="remote-access" className="m2-card m2-form-col m2-access">
     <h2 className="m2-card-title">远程访问</h2>
     {tailnetResult.error
       ? <p role="alert" className="m2-pref-note">暂时读不到 Tailscale 私网配置，请检查主机数据目录。</p>
@@ -940,9 +922,9 @@ async function RemoteAccessSection() {
     {opentunnelResult.error
       ? <p role="alert" className="m2-pref-note">暂时读不到 OpenTunnel 公网配置，请检查主机数据目录。</p>
       : opentunnelResult.state && <RemoteAccessPanel kind="opentunnel" initial={opentunnelResult.state} current={entry === "opentunnel"} passwordSet={passwordSet} />}
-    <details className="m2-access-fold">
-      <summary>使用自建反代<ChevronRight size={16} /></summary>
-      <p className="m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
+    <details className="m2-service-disclosure">
+      <summary>使用自建反代<ChevronRight size={16} aria-hidden /></summary>
+      <p className="m2-service-body m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
     </details>
   </section>;
 }

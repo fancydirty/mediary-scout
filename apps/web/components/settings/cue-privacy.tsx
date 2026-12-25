@@ -163,7 +163,7 @@ export function CuePrivacySettings() {
   }
 
   return (
-    <section className="m2-form-col pt-1" aria-label="记忆与隐私">
+    <section className="m2-card m2-form-col" aria-label="记忆与隐私">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="flex items-center gap-3 text-xl font-semibold"><CueFace size={36} />Cue 记得你</h2>
         {!snapshot.readOnly && <Button variant="secondary" size="sm" disabled={busy} onClick={() => choose({ op: "save" })}>
@@ -193,7 +193,7 @@ export function CuePrivacySettings() {
           ))}
         </ul>
       ) : (
-        <p className="mt-7 rounded-2xl bg-[var(--m2-paper-1)] p-5 text-sm leading-6 text-[var(--m2-ink-2)]">
+        <p className="mt-5 rounded-2xl bg-[var(--m2-paper-2)] p-4 text-sm leading-6 text-[var(--m2-ink-2)]">
           {snapshot.readOnly ? "家庭影院还没有长期偏好。" : "还没有长期偏好。可以直接对 Cue 说「以后多推荐点公路电影」。"}
         </p>
       ))}
@@ -202,7 +202,7 @@ export function CuePrivacySettings() {
         {error} <button type="button" className="underline" onClick={refresh}>刷新</button>
       </div>}
       {!snapshot.demo && (
-        <div className="mt-8 divide-y divide-[var(--m2-rule-subtle)] border-t border-[var(--m2-rule)]">
+        <div className="mt-5 divide-y divide-[var(--m2-rule-subtle)] border-t border-[var(--m2-rule)] [&>div:last-child]:pb-0">
           {!snapshot.readOnly && (snapshot.undoId || snapshot.preferences.length > 0) && (
             <div className="flex flex-wrap items-center justify-between gap-3 py-5">
               <div className="min-w-[180px] flex-1">

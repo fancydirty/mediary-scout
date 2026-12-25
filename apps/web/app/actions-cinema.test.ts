@@ -148,8 +148,24 @@ describe("cinema-managed actions", () => {
     expect(fixtures.connectUcCookie).toHaveBeenCalledExactlyOnceWith("fixture");
   });
 
-  it("keeps personal preferences and local hint dismissal available", async () => {
+  it("keeps the shared Cue quality preference read-only on viewing devices", async () => {
+    const write = vi.spyOn(repo, "compareAndSetAccountSettingsBatch");
+    await expect(actions.saveQualityPreferenceAction("medium")).resolves.toMatchObject({
+      success: false, message: expect.stringContaining("read_only"),
+    });
+    expect(fixtures.canManageCinema).toHaveBeenCalledWith(fixtures.accountId, repo);
+    expect(write).not.toHaveBeenCalled();
+    expect(repo.setAccountSetting).not.toHaveBeenCalled();
+    expect(await repo.getAccountSetting(fixtures.accountId, "quality_preference")).toBeNull();
+  });
+
+  it("lets the host change the shared Cue quality preference", async () => {
+    fixtures.canManageCinema.mockResolvedValue(true);
     await expect(actions.saveQualityPreferenceAction("medium")).resolves.toMatchObject({ success: true });
+    expect(await repo.getAccountSetting(fixtures.accountId, "quality_preference")).toBe("medium");
+  });
+
+  it("keeps local hint dismissal available to viewers", async () => {
     await expect(actions.dismissLegacyDiscoveryUpgradeHintAction()).resolves.toEqual({ ok: true });
     expect(fixtures.canManageCinema).not.toHaveBeenCalled();
   });

@@ -1,10 +1,11 @@
 import { connection } from "next/server";
-import { ChevronRight, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import {
   MEDIA_SERVER_SETTING_KEYS,
   parseMediaServerDelaySeconds,
   readMediaServerConfig,
 } from "@media-track/workflow";
+import { ServiceBlock } from "../service-block";
 import { MediaServerRefreshForm } from "../media-server-refresh-form";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import { getAccountScopedSettings, getCurrentAccountId } from "../../lib/workflow-runtime";
@@ -39,44 +40,26 @@ export async function MediaServerRefreshSection({ configuredOnly = false }: { co
   if (configuredOnly && !hasAnyMediaServerConfigured && !embyUrl && !jellyfinUrl && !plexUrl && !webhookUrl) return null;
 
   return (
-    <section className="m2-card m2-form-col">
-      <details open={hasAnyMediaServerConfigured} className="group">
-        <summary className="flex cursor-pointer list-none items-start justify-between gap-3 [&::-webkit-details-marker]:hidden">
-          <div className="min-w-0 flex-1">
-            <h2 className="m2-card-title">
-              <RefreshCw size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-              <span>进阶：同步外部 Emby / Jellyfin / Plex / Webhook</span>
-            </h2>
-            <p className="m2-card-note">
-              新视频落盘后自动通知你已有的媒体服务器刷新入库，无需手动扫库
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 pt-0.5">
-            <span className={hasAnyMediaServerConfigured ? "m2-badge m2-badge-ok" : "m2-badge"}>
-              {hasAnyMediaServerConfigured ? "已配置" : "按需开启"}
-            </span>
-            <ChevronRight
-              size={15}
-              aria-hidden
-              className="shrink-0 text-[var(--m2-ink-3)] transition-transform duration-150 group-open:rotate-90"
-            />
-          </div>
-        </summary>
-        <div className="mt-5 border-t border-[var(--m2-rule-subtle)] pt-5">
-          <MediaServerRefreshForm
-            initial={{
-              embyUrl: embyUrl ?? "",
-              embyKeySet: Boolean(embyKey?.trim()),
-              jellyfinUrl: jellyfinUrl ?? "",
-              jellyfinKeySet: Boolean(jellyfinKey?.trim()),
-              plexUrl: plexUrl ?? "",
-              plexTokenSet: Boolean(plexToken?.trim()),
-              webhookSet: Boolean(webhookUrl?.trim()),
-              delaySeconds: parseMediaServerDelaySeconds(delayRaw),
-            }}
-          />
-        </div>
-      </details>
-    </section>
+    <ServiceBlock
+      name="进阶：同步外部 Emby / Jellyfin / Plex / Webhook"
+      icon={<RefreshCw size={17} aria-hidden />}
+      summary="新视频落盘后自动通知你已有的媒体服务器刷新入库，无需手动扫库。"
+      pills={[hasAnyMediaServerConfigured ? { label: "已配置", tone: "on" } : { label: "按需开启", tone: "neutral" }]}
+      collapsible
+      defaultOpen={hasAnyMediaServerConfigured}
+    >
+      <MediaServerRefreshForm
+        initial={{
+          embyUrl: embyUrl ?? "",
+          embyKeySet: Boolean(embyKey?.trim()),
+          jellyfinUrl: jellyfinUrl ?? "",
+          jellyfinKeySet: Boolean(jellyfinKey?.trim()),
+          plexUrl: plexUrl ?? "",
+          plexTokenSet: Boolean(plexToken?.trim()),
+          webhookSet: Boolean(webhookUrl?.trim()),
+          delaySeconds: parseMediaServerDelaySeconds(delayRaw),
+        }}
+      />
+    </ServiceBlock>
   );
 }

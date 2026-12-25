@@ -19,7 +19,7 @@ const INSTALL_HINT = {
   page: "在发布页下载对应系统的安装包。数据和设置都会保留。",
 } as const;
 
-/* Hallmark · component: update-tab · genre: modern-minimal · theme: project (apps/web/DESIGN.md, Spotify)
+/* Hallmark · component: update-tab · genre: modern-minimal · theme: Emerald Cinema (apps/web/DESIGN.md)
  * states: up-to-date · update-available · desktop-download · updating · waiting · rolled-back · no-updater · offline feed · auto-update row
  * 方向 A：状态卡在上 · 更新日志在下。 */
 export async function UpdateSection() {

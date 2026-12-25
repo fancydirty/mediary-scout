@@ -1,4 +1,6 @@
 import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { DEFAULT_DAILY_SWEEP_TIME, HHMM_RE } from "./daily-sweep";
+export { DEFAULT_DAILY_SWEEP_TIME };
 import { deviceKey } from "./remote-identity";
 import { verifiedTailnet } from "./tailnet-media";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -2526,10 +2528,8 @@ export async function resolveJevJudge(
 }
 
 export const DAILY_SWEEP_TIME_SETTING_KEY = "daily_sweep_time";
-/** Default daily 巡检 time (Beijing) when the user hasn't configured one. */
-export const DEFAULT_DAILY_SWEEP_TIME = "06:00";
 
-/** The configured daily-sweep time as "HH:MM" (Beijing), or the 06:00 default
+/** The configured daily-sweep time as "HH:MM" (Beijing), or the default
  *  when unset/malformed. Legacy single-value key — kept as the migration
  *  fallback for getDailySweepTimes. */
 export async function getDailySweepTime(
@@ -2542,8 +2542,6 @@ export async function getDailySweepTime(
 
 export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
 export const MAX_DAILY_SWEEP_TIMES = 6;
-
-const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
 export const DEFAULT_PATROL_CONCURRENCY = 1;

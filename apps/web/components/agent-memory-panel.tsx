@@ -136,19 +136,23 @@ function NotesForOneWork({
     setRemoved(null);
   };
 
+  // General notes already sit inside the settings disclosure. A work's notes stand alone.
+  const standalone = address.scope === "title";
+  const Panel = standalone ? "details" : "section";
+  const Heading = standalone ? "summary" : "h4";
   return (
-    <details className="group mt-3.5 overflow-hidden rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-xs font-medium text-[var(--m2-ink-2)] transition-colors hover:text-[var(--m2-ink)] [&::-webkit-details-marker]:hidden">
+    <Panel className="group mt-3.5 overflow-hidden rounded-2xl bg-[var(--m2-paper-2)]">
+      <Heading className={`flex list-none items-center gap-2 px-4 py-3 text-xs font-medium text-ink-2 ${standalone ? "cursor-pointer transition-colors hover:text-ink [&::-webkit-details-marker]:hidden" : ""}`}>
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--m2-accent)]" aria-hidden />
         <span className="min-w-0 flex-1">
           {summaryLabel.replace("{n}", String(items.length))} · 最近 {relativeDayLabel(latest, now)}
         </span>
-        <ChevronRight
+        {standalone && <ChevronRight
           size={14}
           aria-hidden
           className="shrink-0 text-[var(--m2-ink-3)] transition-transform duration-150 group-open:rotate-90"
-        />
-      </summary>
+        />}
+      </Heading>
       <div className="border-t border-[var(--m2-rule-subtle)]">
         <ul className="m-0 divide-y divide-[var(--m2-rule-subtle)] list-none p-0">
           {visible.map((item) => (
@@ -221,7 +225,7 @@ function NotesForOneWork({
           </p>
         ) : null}
       </div>
-    </details>
+    </Panel>
   );
 }
 

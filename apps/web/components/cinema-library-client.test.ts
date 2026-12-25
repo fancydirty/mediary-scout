@@ -26,9 +26,6 @@ vi.mock("./dual-search-modal", () => ({
 vi.mock("./media-detail-sheet", () => ({
   MediaDetailSheet: () => null,
 }));
-vi.mock("./theme-switcher", () => ({
-  ThemeSwitcher: () => createElement("span", null, "主题切换"),
-}));
 
 vi.mock("./cinema-overlay-context", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./cinema-overlay-context")>();

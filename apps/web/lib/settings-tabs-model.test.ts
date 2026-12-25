@@ -34,6 +34,16 @@ describe("resolveSettingsTab", () => {
     expect(resolveSettingsTab(null, { update: true }, "#access-password")).toBe("update");
     expect(resolveSettingsTab(null, {}, "#access-password")).toBe("drives");
   });
+
+  it.each([
+    ["#llm", "cue"], ["#companion-channels", "cue"], ["#virtual-emby", "playback"],
+    ["#sources", "drives"], ["#source-list", "drives"], ["#subtitle-sources", "drives"],
+    ["#drive-sto_1", "drives"], ["#remote-access", "update"],
+  ])("resolves %s with a bare URL, legacy services or a stale tab", (hash, tab) => {
+    for (const param of [null, "services", "patrol"]) {
+      expect(resolveSettingsTab(param, { update: true }, hash)).toBe(tab);
+    }
+  });
 });
 
 describe("settingsTabQuery", () => {

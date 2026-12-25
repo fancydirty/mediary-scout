@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { Bell, Cloud, MonitorPlay, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { CueFace } from "./mediary-brand";
 import { usePathname, useSearchParams } from "next/navigation";
@@ -23,6 +23,29 @@ const tabIcons = {
 /** 「内容为空即隐藏」的受观察 tab？（narrowing 供 ref map / 可见性查表用） */
 function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
   return (OBSERVED_SETTINGS_TABS as readonly SettingsTabId[]).includes(tab);
+}
+
+function decodeHashId(hash: string): string {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function revealSettingsHash(panel: HTMLElement, hash: string): boolean {
+  const id = decodeHashId(hash);
+  if (!id) return false;
+  const target = panel.ownerDocument.getElementById(id);
+  if (!target || !panel.contains(target)) return false;
+  let current: HTMLElement | null = target;
+  while (current && current !== panel) {
+    if (current instanceof HTMLDetailsElement) current.open = true;
+    current = current.parentElement;
+  }
+  target.scrollIntoView({ block: "start" });
+  return true;
 }
 
 /**
@@ -48,6 +71,7 @@ export function SettingsTabs(props: {
   const observedRefs = useRef(new Map<ObservedSettingsTabId, HTMLDivElement | null>());
   const [observedVisible, setObservedVisible] = useState<SettingsTabVisibility>({});
   const [hash, setHash] = useState<string | undefined>(undefined);
+  const [revealCount, setRevealCount] = useState(0);
 
   useEffect(() => {
     // Hash 只能挂载后读 + 订阅变化：SSR 渲染不知道 hash，若用 lazy initializer
@@ -91,22 +115,13 @@ export function SettingsTabs(props: {
     if (!hash) return;
     const panel = document.getElementById(`settings-panel-${active}`);
     if (!panel) return;
-    const reveal = () => {
-      const target = document.getElementById(hash.slice(1));
-      if (!target || !panel.contains(target)) return false;
-      let current: HTMLElement | null = target;
-      while (current && current !== panel) {
-        if (current instanceof HTMLDetailsElement) current.open = true;
-        current = current.parentElement;
-      }
-      target.scrollIntoView({ block: "start" });
-      return true;
-    };
-    if (reveal()) return;
-    const observer = new MutationObserver(() => { if (reveal()) observer.disconnect(); });
+    if (revealSettingsHash(panel, hash)) return;
+    const observer = new MutationObserver(() => {
+      if (revealSettingsHash(panel, hash)) observer.disconnect();
+    });
     observer.observe(panel, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [active, hash]);
+  }, [active, hash, revealCount]);
 
   // Horizontally center the active tab in the mobile rail without hijacking vertical page scroll
   useEffect(() => {
@@ -176,6 +191,35 @@ export function SettingsTabs(props: {
     document.getElementById(`settings-tab-${next.id}`)?.focus();
   };
 
+  const onContentClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!anchor || anchor.hasAttribute("download")) return;
+    const targetAttr = anchor.getAttribute("target");
+    if (targetAttr && targetAttr !== "_self") return;
+    const href = anchor.getAttribute("href");
+    if (!href || !href.startsWith("#") || href.length < 2) return;
+    const panel = document.getElementById(`settings-panel-${active}`);
+    const revealed = panel ? revealSettingsHash(panel, href) : false;
+    // Same-fragment clicks do not emit hashchange; reopen collapsed disclosures immediately.
+    if (revealed && window.location.hash === href) {
+      event.preventDefault();
+      setHash((prev) => (prev === href ? prev : href));
+      return;
+    }
+    setHash(href);
+    if (!revealed) setRevealCount((count) => count + 1);
+  };
+
   return (
     <div className="m2-settings-grid">
       <div
@@ -205,7 +249,7 @@ export function SettingsTabs(props: {
           );
         })}
       </div>
-      <div className="m2-settings-content min-w-0">
+      <div className="m2-settings-content min-w-0" onClick={onContentClick}>
         {panels.map((panel) => (
           <div
             key={panel.id}

@@ -1,4 +1,3 @@
-// apps/web/components/service-block.tsx
 import type { ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ServicePill, ServicePillTone } from "../lib/service-status";
@@ -13,6 +12,7 @@ const PILL_TONE_CLASS: Record<ServicePillTone, string> = {
 export function ServiceBlock({
   id,
   name,
+  icon,
   pills = [],
   headerAction,
   summary,
@@ -23,64 +23,64 @@ export function ServiceBlock({
 }: {
   id?: string;
   name: string;
+  icon?: ReactNode;
   pills?: ServicePill[];
-  /** 头部行尾的操作位（如「换回免费模型」按钮），不传则不占位。client 组件可放心传入。 */
   headerAction?: ReactNode;
   summary: string;
-  /** 原来散在表单里的长说明 + 外链，默认收起。不传则不渲染折叠区。 */
+  /** 折叠服务展开时直接展示说明。常驻面板可单独展开说明。 */
   details?: ReactNode;
-  /** 是否把配置表单收入渐进披露 `<details>`，默认 false（保持既有直接展开行为）。 */
   collapsible?: boolean;
-  /** `collapsible={true}` 时是否默认展开（例如已配置或状态异常时自动展开）。 */
   defaultOpen?: boolean;
   children: ReactNode;
 }) {
-  const detailsBoxClass =
-    "space-y-2 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-3 text-xs leading-relaxed text-[var(--m2-ink-2)] [&_a]:inline-flex [&_a]:items-center [&_a]:gap-1 [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_a]:underline-offset-4 [&_a:hover]:opacity-90 [&_b]:font-medium [&_b]:text-[var(--m2-ink)]";
-
   const badges = pills.map(pill => (
     <span key={`${pill.tone}:${pill.label}`} data-service-pill={pill.tone}
       className={`${PILL_TONE_CLASS[pill.tone]} max-w-[min(55vw,240px)] truncate`} title={pill.label}>
       {pill.label}
     </span>
   ));
-  const help = details && (
-    <details className="group/help mt-3">
-      <summary aria-label={`${name} 说明`} className="m2-quiet-disclosure">
-        <ChevronRight size={14} aria-hidden />说明
-      </summary>
-      <div data-slot="service-details" className={`mt-2 ${detailsBoxClass}`}>{details}</div>
-    </details>
+  const action = headerAction && (
+    <div className="ml-auto shrink-0" data-slot="service-header-action">{headerAction}</div>
   );
-  if (collapsible && !headerAction && (children || details)) {
+  const help = details && <div data-slot="service-details" className="m2-service-help">{details}</div>;
+
+  if (collapsible) {
     return (
-      <details className="m2-setting-fold" id={id} open={defaultOpen} data-slot="service-collapsible">
+      <details className="m2-service-disclosure" id={id} open={defaultOpen} data-slot="service-collapsible">
         <summary>
-          <span className="min-w-0 flex-1">
-            <span className="font-medium">{name}</span>
+          <span data-slot="service-head">
+            <span className="m2-service-name">{icon}{name}</span>
+            {!!pills.length && <span className="m2-service-pills">{badges}</span>}
             {summary && <span className="m2-pref-note">{summary}</span>}
           </span>
-          <span className="flex min-w-0 flex-wrap justify-end gap-1.5">{badges}</span>
           <ChevronRight size={17} aria-hidden />
         </summary>
-        <div className="pb-5">
+        <div className="m2-service-body">
+          {action}
           {children}
-          {details && <div data-slot="service-details" className="m2-pref-note mt-4 space-y-2 [&_a]:text-accent-text [&_a]:underline">{details}</div>}
+          {help}
         </div>
       </details>
     );
   }
 
   return (
-    <section id={id} className="m2-setting-block">
+    <section id={id} className="m2-card m2-form-col">
       <div className="flex flex-wrap items-center gap-2" data-slot="service-head">
-        <h3 className="m-0 text-[15px] font-semibold">{name}</h3>
+        <h3 className="m2-card-title">{icon}{name}</h3>
         {badges}
-        {headerAction && <div className="ml-auto shrink-0" data-slot="service-header-action">{headerAction}</div>}
+        {action}
       </div>
-      {summary && <p className="m2-pref-note">{summary}</p>}
-      {children && <div className="mt-4">{children}</div>}
-      {help}
+      {summary && <p className="m2-card-note">{summary}</p>}
+      {children && <div className="mt-5">{children}</div>}
+      {help && (
+        <details className="mt-3">
+          <summary aria-label={`${name} 说明`} className="m2-quiet-disclosure">
+            <ChevronRight size={14} aria-hidden />说明
+          </summary>
+          {help}
+        </details>
+      )}
     </section>
   );
 }

@@ -20,17 +20,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    // suppressHydrationWarning: browser extensions (e.g. 沉浸式翻译) and our
-    // saved theme script set attributes on <html> before React hydrates.
+    // Translation extensions can set attributes on <html> and <body> before hydration.
     <html lang="zh-CN" suppressHydrationWarning>
-      <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html:
-              "try{const t=localStorage.getItem('mediary-theme');if(t==='obsidian'||t==='spotify'){document.documentElement.setAttribute('data-theme',t);}}catch{}",
-          }}
-        />
-      </head>
       <body className="flex min-h-[100dvh] flex-col" suppressHydrationWarning>
         {isDemoMode() ? (
           <div className="m2-demo-banner">

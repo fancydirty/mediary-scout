@@ -29,6 +29,7 @@
     "eslint": "^10.5.0",
     "eslint-scope": "9.1.2",
     "fast-check": "^4.11.0",
+    "parse5": "^8.1.1",
     "playwright": "^1.60.0",
     "tsdown": "0.20.3",
     "typescript": "^5.9.0",

@@ -1,173 +1,182 @@
 "use client";
 
 import { useEffect, useRef, useState, useTransition } from "react";
-import { useRouter } from "../lib/use-router";
-import { LoaderCircle, Plus, X } from "lucide-react";
+import { Check, LoaderCircle, Moon, MoonStar, Plus, Sun, Sunrise, Sunset, X } from "lucide-react";
 import { saveDailySweepTimesAction } from "../app/actions";
+import { HHMM_RE, normalizeDailySweepTimes } from "../lib/daily-sweep";
 import { runAction } from "../lib/run-action";
+import { useNextSweep } from "../lib/use-next-sweep";
+import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
-const SWEEP_HOURS = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
-const SWEEP_MINUTES = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0"));
+const digits = (n: number) => String(n).padStart(2, "0");
+const HOURS = Array.from({ length: 24 }, (_, i) => digits(i));
+const MINUTES = Array.from({ length: 60 }, (_, i) => digits(i));
+const PRESETS = [
+  { name: "清晨追更", times: ["06:00"] },
+  { name: "早晚各一次", times: ["06:00", "21:00"] },
+  { name: "早中晚三次", times: ["06:00", "12:30", "21:00"] },
+];
 
-/**
- * 巡检时间点 chips（1~6 个，北京时间）。即改即存：添加/删除立即持久化整个列表，
- * 失败回滚。上限/去重/格式由服务端 action 再校验一遍。
- */
-export function DailySweepForm({ initial, max }: { initial: string[]; max: number }) {
+function sortedTimes(values: string[]) {
+  return [...new Set(values)].sort();
+}
+
+/** 24:00 is the far edge, never a schedulable time. */
+export function sweepPosition(time: string) {
+  const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+  return minutes / 1440 * 100;
+}
+
+export function DailySweepForm({ initial, max, initialTime = "00:00" }: {
+  initial: string[];
+  max: number;
+  initialTime?: string;
+}) {
   const router = useRouter();
-  const [times, setTimes] = useState(initial);
+  const limit = Math.max(1, max);
+  const normalizedInitial = normalizeDailySweepTimes(initial, limit);
+  const initialKey = normalizedInitial.join();
+  const [timesState, setTimes] = useState(normalizedInitial);
+  const [syncedKey, setSyncedKey] = useState(initialKey);
   const [draftHour, setDraftHour] = useState("12");
   const [draftMinute, setDraftMinute] = useState("00");
   const [isPending, startTransition] = useTransition();
-  const [note, setNote] = useState<string | null>(null);
-  const noteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [note, setNote] = useState<{ message: string; error: boolean } | null>(null);
+  const noteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const slotList = useRef<HTMLUListElement>(null);
+  const needsSync = !isPending && syncedKey !== initialKey;
+  const times = needsSync ? normalizedInitial : timesState;
+  if (needsSync) {
+    setSyncedKey(initialKey);
+    setTimes(normalizedInitial);
+  }
+  const nextSlot = useNextSweep(times, initialTime);
+  const draft = `${draftHour}:${draftMinute}`;
+  const full = times.length >= limit;
 
-  const showTransientNote = (text: string, ms = 3000) => {
-    if (noteTimerRef.current) {
-      clearTimeout(noteTimerRef.current);
-    }
-    setNote(text);
-    noteTimerRef.current = setTimeout(() => {
-      noteTimerRef.current = null;
-      setNote(null);
-    }, ms);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (noteTimerRef.current) {
-        clearTimeout(noteTimerRef.current);
-      }
-    };
+  useEffect(() => () => {
+    if (noteTimer.current) clearTimeout(noteTimer.current);
   }, []);
 
-  const persist = (next: string[], previous: string[]) => {
+  const notify = (message: string, error = false) => {
+    if (noteTimer.current) clearTimeout(noteTimer.current);
+    setNote({ message, error });
+    noteTimer.current = setTimeout(() => setNote(null), 3000);
+  };
+
+  const apply = (values: string[], focusList = false) => {
+    if (isPending || values.some(t => !HHMM_RE.test(t))) return;
+    const next = sortedTimes(values);
+    if (!next.length || next.length > limit || next.join() === times.join()) return;
+    const previous = times;
+    const rollback = (message: string) => {
+      setTimes(previous);
+      notify(message, true);
+    };
+    // A removal or the last available addition can unmount the invoking control.
+    if (focusList) slotList.current?.focus();
+    setNote(null);
+    setTimes(next);
     startTransition(async () => {
-      // 必须 catch(见 runAction 注释)。B2 漏网的调用点,此处补上。
-      const r = await runAction(
-        () => saveDailySweepTimesAction(next),
-        (msg) => {
-          // 组件注释承诺「失败回滚」:异常时也要 setTimes(previous),
-          // 否则 UI 显示未持久化的最新值(Copilot round 3)。
-          setTimes(previous);
-          showTransientNote(`❌ ${msg}`, 3000);
-        },
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      if (!res.success) {
-        setTimes(previous);
-        showTransientNote(`❌ ${res.message}`, 3000);
-      } else {
-        showTransientNote("✅ 已保存", 3000);
-        // 「下次巡检 HH:MM」是服务端渲染的兄弟区块——刷新才能跟上新时间点。
-        router.refresh();
+      const result = await runAction(() => saveDailySweepTimesAction(next), rollback);
+      if (!result.ok) return;
+      if (!result.value.success) {
+        rollback(result.value.message || "保存失败，已恢复原来的时间。");
+        return;
       }
+      notify("已保存");
+      // The sibling manual patrol panel receives the persisted schedule from the server.
+      router.refresh();
     });
   };
 
-  const apply = (next: string[]) => {
-    if (next.length === times.length && next.every((t, i) => t === times[i])) return;
-    const previous = times;
-    setTimes(next);
-    persist(next, previous);
-  };
-
-  const add = (value: string) => {
-    // <input type="time"> 可被清空成 ""——客户端先做同款格式校验，别让空 chip
-    // 污染本地状态（服务端 action 会拒，但拒之前 UI 已经闪了）。
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return;
-    const next = [...new Set([...times, value])].sort();
-    if (next.length === times.length || next.length > max) return;
-    apply(next);
-  };
-
-  const remove = (value: string) => {
-    if (times.length <= 1) return;
-    apply(times.filter((t) => t !== value));
-  };
-
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        {times.map((time) => (
-          <span
-            key={time}
-            className="m2-tabular inline-flex items-center gap-1.5 rounded-full border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] py-1.5 pr-2 pl-3 text-[13px] font-medium text-[var(--m2-ink)]"
-          >
-            {time}
-            {times.length > 1 ? (
-              <button
-                type="button"
-                className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)] disabled:opacity-50"
-                aria-label={`删除 ${time}`}
-                disabled={isPending}
-                onClick={() => remove(time)}
-              >
-                <X size={12} aria-hidden />
-              </button>
-            ) : null}
-          </span>
-        ))}
-        {times.length < max ? (
-          <span className="inline-flex items-center gap-1.5">
-            <select
-              className="m2-select m2-tabular !w-[74px]"
-              value={draftHour}
-              onChange={(event) => setDraftHour(event.target.value)}
-              aria-label="新增巡检小时（24小时制）"
+    <div className="m2-sweep m2-tabular">
+      <div className="m2-sweep-sky" role="group" aria-label="北京时间巡检时间线">
+        <div className="m2-sweep-rail">
+          <div className="m2-sweep-phases" aria-hidden>
+            <MoonStar size={16} /><Sunrise size={19} /><Sun size={20} /><Sunset size={19} /><Moon size={16} />
+          </div>
+          <div className="m2-sweep-track" aria-hidden>
+            {[...HOURS, "24"].map((hour, i) => (
+              <span key={hour} className="m2-sweep-tick">
+                {i % 6 === 0 && <span>{hour}:00</span>}
+              </span>
+            ))}
+            {times.map(time => (
+              <span key={time} data-time={time} data-next={time === nextSlot}
+                className="m2-sweep-mark" style={{ left: `${sweepPosition(time)}%` }} />
+            ))}
+          </div>
+          {!full && (
+            <input type="range" min={0} max={23} step={1} value={Number(draftHour)}
+              aria-label="预选巡检整点" aria-valuetext={`${draftHour}:00`} title="选择整点，再点「添加时间」"
               disabled={isPending}
-            >
-              {SWEEP_HOURS.map((hour) => (
-                <option key={hour} value={hour}>
-                  {hour}
-                </option>
-              ))}
-            </select>
-            <span className="m2-tabular text-sm font-medium text-[var(--m2-ink-3)]" aria-hidden>
-              :
-            </span>
-            <select
-              className="m2-select m2-tabular !w-[74px]"
-              value={draftMinute}
-              onChange={(event) => setDraftMinute(event.target.value)}
-              aria-label="新增巡检分钟"
-              disabled={isPending}
-            >
-              {SWEEP_MINUTES.map((minute) => (
-                <option key={minute} value={minute}>
-                  {minute}
-                </option>
-              ))}
-            </select>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className="ml-0.5"
-              disabled={isPending}
-              onClick={() => add(`${draftHour}:${draftMinute}`)}
-            >
-              {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Plus size={14} aria-hidden />}
-              添加时间
-            </Button>
-          </span>
-        ) : null}
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={isPending}
-          onClick={() => apply(["06:00", "21:00"])}
-        >
-          预设：早晚各一次
-        </Button>
+              onPointerDown={() => setDraftMinute("00")}
+              onChange={event => {
+                setDraftHour(digits(Number(event.currentTarget.value)));
+                setDraftMinute("00");
+              }} />
+          )}
+        </div>
       </div>
-      <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-        按北京时间，最多 {max} 个时间点。启动时，负责巡检的设备会把今天错过的巡检合并补跑一次。
-      </p>
-      {note ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{note}</p> : null}
+
+      <div className="m2-sweep-editor">
+        <ul ref={slotList} tabIndex={-1} className="m2-sweep-slots" aria-label="已设巡检时间" aria-live="polite">
+          {times.map(time => (
+            <li key={time} data-next={time === nextSlot}>
+              {time === nextSlot && <span>下次</span>}
+              <time dateTime={time}>{time}</time>
+              {times.length > 1 && (
+                <button type="button" aria-label={`删除 ${time}`} disabled={isPending}
+                  onClick={event => apply(times.filter(t => t !== time), event.detail === 0)}>
+                  <X size={14} aria-hidden />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+        {!full && (
+          <div className="m2-sweep-add">
+            <select className="m2-select" value={draftHour} disabled={isPending}
+              aria-label="新增巡检小时（24小时制）" onChange={event => setDraftHour(event.currentTarget.value)}>
+              {HOURS.map(hour => <option key={hour}>{hour}</option>)}
+            </select>
+            <span aria-hidden>:</span>
+            <select className="m2-select" value={draftMinute} disabled={isPending}
+              aria-label="新增巡检分钟" onChange={event => setDraftMinute(event.currentTarget.value)}>
+              {MINUTES.map(minute => <option key={minute}>{minute}</option>)}
+            </select>
+            <Button variant="secondary" size="sm" disabled={isPending || times.includes(draft)}
+              onClick={event => apply([...times, draft], event.detail === 0)}>
+              <Plus size={15} aria-hidden />添加时间
+            </Button>
+          </div>
+        )}
+      </div>
+
+      <div className="m2-sweep-presets" role="group" aria-label="巡检快捷方案">
+        {PRESETS.filter(preset => preset.times.length <= limit).map(preset => {
+          const active = times.join() === preset.times.join();
+          return (
+            <Button key={preset.name} variant="ghost" size="sm" aria-pressed={active}
+              aria-disabled={isPending} onClick={() => apply(preset.times)}>
+              <span>{active && <Check size={14} aria-hidden />}{preset.name}</span>
+              <span>{preset.times.join(" / ")}</span>
+            </Button>
+          );
+        })}
+      </div>
+
+      <div className="m2-sweep-feedback">
+        <span>按北京时间，最多 {limit} 个时间点。启动时会合并补跑当天错过的巡检。</span>
+        <span role="status">
+          {isPending && <><LoaderCircle size={13} aria-hidden className="motion-safe:animate-spin" />保存中</>}
+          {!isPending && note && !note.error && <><Check size={14} aria-hidden />{note.message}</>}
+        </span>
+        {note?.error && <span role="alert">{note.message}</span>}
+      </div>
     </div>
   );
 }

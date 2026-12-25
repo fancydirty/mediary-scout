@@ -24,9 +24,6 @@ vi.mock("../dual-search-modal", () => ({
 vi.mock("../media-detail-sheet", () => ({
   MediaDetailSheet: () => null,
 }));
-vi.mock("../theme-switcher", () => ({
-  ThemeSwitcher: () => createElement("span", null, "主题切换"),
-}));
 const side = vi.hoisted(() => ({ messages: [] as { id: string; role: "assistant" }[] }));
 vi.mock("../cue/cue-chat-client", () => ({
   CueMessageBubble: ({ canConfigureSources }: { canConfigureSources?: boolean }) =>

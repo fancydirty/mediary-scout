@@ -251,6 +251,10 @@ describe("v2 account and device controls", () => {
     const states = ["dispatched", "waiting_for_device", "running", "done", "failed", "cancelled"] as const;
     const html = render({ ...active, orders: states.map((state, i) => ({ state, key: "key" + i, title: "作品" + i,
       op: i === 1 ? "replace" : "track", since: now, requestedByLabel: null, executorLabel: null })) });
+    expect(html).toContain("网盘共享设置");
+    expect(html).toContain("跨设备获取队列");
+    expect(html.match(/<\/?details\b/g)).toEqual(["<details", "</details", "<details", "</details"]);
+    expect(html.match(/data-slot="service-collapsible"/g)).toHaveLength(2);
     for (const label of ["已交给主机", "等待主机上线", "正在处理", "已完成", "未成功", "已取消", "换源"]) expect(html).toContain(label);
     expect(html.match(/aria-label="取消「[^」]+」的请求"/g)).toEqual(['aria-label="取消「作品0」的请求"', 'aria-label="取消「作品1」的请求"']);
   });

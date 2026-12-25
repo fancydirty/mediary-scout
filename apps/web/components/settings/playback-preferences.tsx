@@ -65,7 +65,7 @@ export function PlaybackPreferences({ desktop, autoplayNext = true }: { desktop:
   }
 
   return (
-    <section className="m2-form-col" aria-busy={pending || (!prefs && !error)}>
+    <section className="m2-card m2-form-col" aria-busy={pending || (!prefs && !error)}>
       <h2 className="m2-card-title">{desktop ? "在这台电脑上播放" : "在此浏览器播放"}</h2>
       {!prefs && !error && <div className="mt-5 h-48 animate-pulse rounded-xl bg-paper-1 motion-reduce:animate-none" />}
       {prefs && <>

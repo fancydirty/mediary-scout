@@ -136,7 +136,7 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
     finally { setPending(false); }
   }
   const copy = popup ? passwordDialogCopy(popup, passwordSet) : null;
-  return <section id="access-password" data-testid="access-password-card" className="m2-access">
+  return <section id="access-password" data-testid="access-password-card" className="m2-card m2-form-col m2-access">
     <h2 className="m2-card-title">访问锁</h2>
     {current && <div className="m2-current-browser">
       <div className="m2-access-row">
@@ -152,13 +152,15 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
       {unknown ? <Button size="sm" variant="secondary" onClick={() => router.refresh()}>重试</Button> :
         <Button variant={passwordSet ? "secondary" : "primary"} size="sm" onClick={() => setPopup("password")}>{passwordSet ? "重设密码" : "设置密码"}</Button>}
     </div>
-    {devices === null ? <p role="alert">无法读取已解锁的浏览器，请刷新重试。</p> : devices.length > 0 && <details className="m2-access-fold">
-      <summary>{current ? "其他已解锁的浏览器" : "已解锁的浏览器"} · {devices.length}<ChevronRight size={16} /></summary>
-      {devices.map(device => <div className="m2-access-row" key={device.key}>
-        <Laptop /><div><h3>{device.label}</h3><p>{label(device.entry)} · {device.origin}</p>
-          <p>有效至 <time dateTime={device.expiresAt}>{device.expiresAt.slice(0, 16).replace("T", " ")} UTC</time></p></div>
-        <Button variant="ghost" size="sm" onClick={() => setPopup(device)}>撤销访问</Button>
-      </div>)}
+    {devices === null ? <p role="alert">无法读取已解锁的浏览器，请刷新重试。</p> : devices.length > 0 && <details className="m2-service-disclosure">
+      <summary>{current ? "其他已解锁的浏览器" : "已解锁的浏览器"} · {devices.length}<ChevronRight size={16} aria-hidden /></summary>
+      <div className="m2-service-body">
+        {devices.map(device => <div className="m2-access-row" key={device.key}>
+          <Laptop /><div><h3>{device.label}</h3><p>{label(device.entry)} · {device.origin}</p>
+            <p>有效至 <time dateTime={device.expiresAt}>{device.expiresAt.slice(0, 16).replace("T", " ")} UTC</time></p></div>
+          <Button variant="ghost" size="sm" onClick={() => setPopup(device)}>撤销访问</Button>
+        </div>)}
+      </div>
     </details>}
     {passwordSet && (remoteEnabled ? <p className="m2-pref-note mt-3">清除密码前请先关闭 OpenTunnel。</p> :
       <Button variant="ghost" size="sm" className="mt-2 px-0" onClick={() => setPopup("clear")}>清除访问密码<ChevronRight size={14} /></Button>)}

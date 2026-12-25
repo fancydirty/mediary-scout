@@ -1,10 +1,8 @@
 # Mediary 2.0 Design System (巡影 × 影伴 Cue)
 
-## 1. Visual Philosophy & Themes
-- **Cinema-first darkness**: The UI recedes into ultra-low-chroma obsidian (`oklch(11.8% 0.005 152)`) so movie photography and poster art are the hero color source.
-- **Locked Dual Theme**:
-  - Default (`[data-theme="spotify"]`): Cool obsidian surfaces tinted at `H=152` with a singular Spotify Emerald accent (`oklch(72.5% 0.172 150)`) strictly bounded to ≤3% of the viewport (primary Play buttons, progress bars, toggles, and active activity indicators).
-  - Alternate (`[data-theme="obsidian"]`): Warm obsidian (`H=68`) with warm sand accent (`oklch(82% 0.092 76)`) and crisp ivory Play CTA, toggled from the single unified footer alongside voluntary author coffee support.
+## 1. Emerald Cinema · 翡翠暗绿
+- **One theme across web and desktop.** The `:root` tokens define a cool, low-chroma black canvas (`H=152`). Dialogs and sheets lift the same palette. Movie photography and poster art provide most of the color.
+- **Emerald** (`oklch(72.5% 0.172 150)`) highlights primary actions, progress, active controls and the next scheduled patrol. Keep the accent within 3% of the viewport.
 - **No stickers on posters**: Posters stay pure photography (`aspect-ratio: 2 / 3`), rounded cleanly with quiet titles and metadata below.
 - **Consumer-first language**: Primary navigation, hero, search, detail sheets, `/feed`, and `/cue` never leak internal jargon (`302`, `Remux`, `WEB-DL`, `PanSou`, `libmpv`, `Emby API`).
 
@@ -24,4 +22,4 @@
 - **Unified Settings (`/settings`)**: Left-rail desktop tabs (`m2-settings-grid` / `m2-settings-rail`) harmonizing all forms onto single-layer surfaces and semantic `--m2-*` CSS variables.
 
 ## 4. Token Source of Truth
-All color, surface, scrim, motion, and typography tokens are defined in [mediary-2.css](file:///Users/dirtyfancy/projects/media-track/apps/web/app/mediary-2.css) and mapped via `@theme inline` for Tailwind CSS v4.
+All color, surface, scrim, motion, and typography tokens are defined in [mediary-2.css](./app/mediary-2.css) and mapped via `@theme inline` for Tailwind CSS v4.

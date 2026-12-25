@@ -688,21 +688,6 @@ async function startServer(): Promise<string> {
 }
 
 function createWindow(url: string): void {
-  const themeFile = path.join(app.getPath("userData"), "theme");
-  let theme = "spotify";
-  try {
-    if (readFileSync(themeFile, "utf8").trim() === "obsidian") theme = "obsidian";
-  } catch {
-    // A first launch has no theme preference.
-  }
-  ipcMain.on("mediary:theme", (event, next: unknown) => {
-    if (event.sender !== mainWindow?.webContents || (next !== "spotify" && next !== "obsidian")) return;
-    try {
-      writeFileSync(themeFile, next, { mode: 0o600 });
-    } catch {
-      console.warn("[desktop] 无法保存本机配色");
-    }
-  });
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
@@ -719,7 +704,6 @@ function createWindow(url: string): void {
     show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
-      additionalArguments: [`--mediary-theme=${theme}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

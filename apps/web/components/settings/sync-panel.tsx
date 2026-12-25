@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { ChevronRight, MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
+import { MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
 import { deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
+import { ServiceBlock } from "../service-block";
 import { SyncShowcase } from "./sync-showcase";
 import { SyncRoster } from "./sync-roster";
 import { DriveChoices, leaveLabel } from "./sync-dialogs";
@@ -29,8 +30,7 @@ function pendingSyncNote(s: DeviceSummary): string {
 function DriveSharing({ status }: { status: AccountView }) {
   const { busy, run } = useCinemaAccount();
   const [draft, setDraft] = useState<{ id: string; mode: SyncDriveCredentialMode }>();
-  return <details className="m2-setting-fold">
-    <summary>网盘共享设置<ChevronRight size={16} /></summary>
+  return <ServiceBlock name="网盘共享设置" summary="" collapsible>
     <DriveChoices drives={status.drives} modes={draft ? { [draft.id]: draft.mode } : {}} disabled={!!busy}
       choose={(id, mode) => setDraft(mode === status.drives.find(d => d.storageId === id)?.mode ? undefined : { id, mode })} />
     {draft && <>
@@ -44,7 +44,7 @@ function DriveSharing({ status }: { status: AccountView }) {
         }}>确认切换</Button>
       </div>
     </>}
-  </details>;
+  </ServiceBlock>;
 }
 
 export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
@@ -172,12 +172,12 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
           </div>}
       </>}
       {s.holder && status.drives.length > 0 && <DriveSharing status={status} />}
-      {s.holder && !!status.orders?.length && <details className="m2-setting-fold"><summary>跨设备获取队列<ChevronRight size={16} /></summary>
+      {s.holder && !!status.orders?.length && <ServiceBlock name="跨设备获取队列" summary="" collapsible>
         {status.orders.map(order => <div key={order.key} className="m2-pref-row"><div>{order.title} · {order.op === "replace" ? "换源" : "获取"}
           <p className="m2-pref-note">{orders[order.state]} {order.message}</p></div>
           {host && (order.state === "dispatched" || order.state === "waiting_for_device") && <Button variant="ghost" size="sm"
             aria-label={`取消「${order.title}」的请求`} disabled={disabled} onClick={() => void run({ op: "cancel-order", key: order.key })}>取消</Button>}
-        </div>)}</details>}
+        </div>)}</ServiceBlock>}
     </>}
     {!solo && !s.legacy && <div className="m2-sync-settings-account">
       <div className="m2-pref-row">

@@ -32,8 +32,13 @@ export function resolveSettingsTab(
   let requested: string | null | undefined;
   if (hash === "#remote-access" || hash === "#tailnet" || (!param && hash === "#access-password")) {
     requested = "update";
-  } else if (param === "services") {
-    requested = hash === "#llm" || hash === "#companion-channels" ? "cue" : "drives";
+  } else if (hash === "#llm" || hash === "#companion-channels") {
+    requested = "cue";
+  } else if (hash === "#virtual-emby") {
+    requested = "playback";
+  } else if (param === "services" || hash === "#sources" || hash === "#source-list" ||
+    hash === "#subtitle-sources" || hash?.startsWith("#drive-")) {
+    requested = "drives";
   } else {
     requested = param;
   }

@@ -36,21 +36,6 @@ export interface DesktopMpvPlayInput {
 
 export type DesktopMpvEvent = import("./mpv-player.js").MpvUiEvent;
 
-// Each boot has a new loopback port and therefore a new localStorage origin.
-// Restore the theme before the page's first paint, but respect in-window reloads.
-try {
-  if (!window.sessionStorage.getItem("mediary-theme-ready")) {
-    window.localStorage.setItem("mediary-theme", process.argv.includes("--mediary-theme=obsidian") ? "obsidian" : "spotify");
-    window.sessionStorage.setItem("mediary-theme-ready", "1");
-  }
-} catch {
-  // The page still works if persistent browser storage is unavailable.
-}
-window.addEventListener("mediary-theme-change", event => {
-  const theme: unknown = (event as CustomEvent).detail;
-  if (theme === "spotify" || theme === "obsidian") ipcRenderer.send("mediary:theme", theme);
-});
-
 if (process.platform === "darwin") {
   window.addEventListener("DOMContentLoaded", () => {
     document.documentElement.dataset.mediaryTitlebar = "mac";

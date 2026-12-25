@@ -2,6 +2,7 @@ import { InMemoryWorkflowRepository } from "@media-track/workflow";
 import { Suspense, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getCinemaRole } from "../../lib/sync/access";
 import SettingsPage from "./page";
 
 const ACCOUNT_ID = "acct_settings_test";
@@ -162,12 +163,13 @@ describe("SettingsPage sync slot", () => {
     expect(renderToStaticMarkup(slot.props.fallback)).toContain("data-settings-placeholder");
   });
 
-  it.each(["standby", "viewer"] as const)("does not ship administrative sections to a %s", async role => {
+  it.each(["standby", "viewer"] as const)("keeps a legacy %s quarantined until migration", async role => {
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();
     await state.repo.setAccountSetting(ACCOUNT_ID, "sync:v1:local_config", JSON.stringify({
       enabled: true, deviceId: "b", role: "follower", cinema: { hostId: "a", standbyIds: role === "standby" ? ["b"] : [] },
     }));
+    expect(await getCinemaRole(ACCOUNT_ID, state.repo)).toBe("quarantined");
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const page = SettingsPage({ searchParams: Promise.resolve({}) });
     const boundary = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
@@ -175,6 +177,8 @@ describe("SettingsPage sync slot", () => {
     const rendered = await (boundary.type as (p: unknown) => Promise<ReactElement>)(boundary.props);
     const tabs = findSettingsElement(rendered, el => el.type === SettingsTabs)!;
     expect(tabs.props).toMatchObject({ drives: null, patrol: null, viewer: true });
+    expect(tabs.props).not.toHaveProperty("services");
+    expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CompanionChannelsSection")).toBeUndefined();
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "LlmConfigSection")).toBeUndefined();
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CuePrivacySettings")).toBeDefined();
   });
@@ -239,6 +243,8 @@ describe("SettingsPage main model form", () => {
     const tree = await (section.type as (props: unknown) => Promise<unknown>)(section.props);
     const block = findSettingsElement(tree, (el) => el.props.name === "主模型");
     expect(block).toBeDefined();
+    expect(block?.props.id).toBe("llm");
+    expect(block?.props.collapsible).not.toBe(true);
     expect(block?.props.headerAction).toBeUndefined();
     return findSettingsElement(block, (el) => el.type === LlmConfigForm);
   }

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { LoaderCircle, Radar } from "lucide-react";
 import type { ManualPatrolResponse } from "../lib/manual-patrol";
+import { useNextSweep } from "../lib/use-next-sweep";
 import { dispatchActivityRefresh } from "./cinema-overlay-context";
 import { Button } from "./ui/button";
 
@@ -11,7 +12,12 @@ const beijingSweepTime = new Intl.DateTimeFormat("zh-CN", {
 });
 
 /** 手动触发一次全量巡检（force：不占用定时计划）。 */
-export function PatrolNowButton({ initialLastSweepAt, nextSlot }: { initialLastSweepAt: string | null; nextSlot: string }) {
+export function PatrolNowButton({ initialLastSweepAt, times, initialTime }: {
+  initialLastSweepAt: string | null;
+  times: string[];
+  initialTime: string;
+}) {
+  const nextSlot = useNextSweep(times, initialTime);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [lastSweepAt, setLastSweepAt] = useState(initialLastSweepAt);

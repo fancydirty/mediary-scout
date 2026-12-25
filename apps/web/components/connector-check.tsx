@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useTransition, type FormEvent } from "react";
-import { ChevronRight } from "lucide-react";
 import type { ConnectorChannel, DiscoveryObservation } from "@media-track/workflow";
 import { verifyConnectorAction, verifyProwlarrAction } from "../app/actions";
 import type { StoredConnectorItem } from "../lib/connector-registry";
@@ -90,9 +89,13 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
         <Button type="submit" disabled={pending}>{pending ? "检测中…" : submitText}</Button>
       </div>
       <p className="m2-pref-note">{note}</p>
-      {showContext !== null && <details className="group/help mt-2" open={!!advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
-        <summary className="m2-quiet-disclosure"><ChevronRight size={15} aria-hidden />按作品编号或季集检测</summary>
-        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+      {showContext !== null && <div className="mt-3">
+        <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-ink-2">
+          <input type="checkbox" className="size-4 accent-accent" checked={!!advanced}
+            onChange={event => setAdvanced(event.currentTarget.checked)} />
+          按作品编号或季集检测
+        </label>
+        <div hidden={!advanced} className="mt-3 grid-cols-2 gap-3 sm:grid-cols-3 [&:not([hidden])]:grid">
           <label className="min-w-0"><span className="m2-field-label">作品类型</span>
             <select className="m2-select" name="mediaType" disabled={!advanced}>
               <option value="">不指定</option><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画</option>
@@ -107,7 +110,7 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
             </label>
           ))}
         </div>
-      </details>}
+      </div>}
     </>
   );
 }

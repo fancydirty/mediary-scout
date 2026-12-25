@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronRight, Copy, RefreshCw } from "lucide-react";
+import { Check, Copy, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { copyText } from "../../lib/copy-text";
 import { sourceSetupPrompt } from "../../lib/source-setup-prompt";
@@ -51,7 +51,6 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
 }) {
   const router = useRouter();
   const [grant, setGrant] = useState<Grant>();
-  const [manual, setManual] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [show, setShow] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -157,7 +156,7 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
   return (
     <>
       {offer && (
-        <div className="flex min-w-0 items-start gap-3 pb-5 pt-1 sm:gap-4">
+        <div className="flex min-w-0 items-start gap-3 sm:gap-4">
           <span className="hidden shrink-0 pt-1 sm:inline-flex"><CueFace size={35} /></span>
           <div className="min-w-0 flex-1">
             <h3 className="text-base font-semibold">{title}</h3>
@@ -210,12 +209,11 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
           </div>
         </div>
       )}
-      {offer && !configured ? (
-        <details className="m2-setting-fold" open={manual} onToggle={event => setManual(event.currentTarget.open)}>
-          <summary>自己配置<ChevronRight size={17} aria-hidden /></summary>
-          <div className="pb-4">{children}</div>
-        </details>
-      ) : children}
+      {/* Each service owns its disclosure so #source-list is always directly reachable. */}
+      <div className="m2-service-list">
+        {offer && !configured && <h3 className="text-sm font-medium text-ink-2">自己配置</h3>}
+        {children}
+      </div>
     </>
   );
 }
