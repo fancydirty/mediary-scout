@@ -96,8 +96,14 @@ describe("pre-v2 snapshot boundary", () => {
     const folder = join(dir, "backups");
     const files = await readdir(folder);
     expect(files).toEqual([expect.stringMatching(/^pre-v2-public-.+\.snapshot\.json\.gz$/)]);
-    expect((await stat(folder)).mode & 0o777).toBe(0o700);
-    expect((await stat(join(folder, files[0]!))).mode & 0o777).toBe(0o600);
+    const folderStat = await stat(folder);
+    const snapshotStat = await stat(join(folder, files[0]!));
+    expect(folderStat.isDirectory()).toBe(true);
+    expect(snapshotStat.isFile()).toBe(true);
+    if (process.platform !== "win32") {
+      expect(folderStat.mode & 0o777).toBe(0o700);
+      expect(snapshotStat.mode & 0o777).toBe(0o600);
+    }
     await restore("--latest", "--dry-run");
     await expect(restore("--latest", "--schema", 'public"; DROP SCHEMA public; --', "--dry-run")).rejects.toThrow();
   });
