@@ -1,6 +1,6 @@
 import { managedFor, mediaDenial, mediaSignal } from "../../../../../lib/sync/v2-access";
 import { connection, type NextRequest } from "next/server";
-import { resolveScopedPlayback } from "@media-track/workflow";
+import { decodeEmbyMediaSourceId, encodeEmbyMediaSourceId, isDriveFileNotFoundError, resolveScopedPlayback } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import { resolveIsDesktop } from "../../../../../lib/playback-mode";
 import { MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../../../lib/playback-response";
@@ -20,6 +20,12 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
 
   const { itemId } = await context.params;
   const query = request.nextUrl.searchParams;
+  const mediaSourceId = query.get("MediaSourceId") ?? undefined;
+  const strict = query.get("strictSource") === "1";
+  const target = strict && mediaSourceId && mediaSourceId.length <= 1027 ? decodeEmbyMediaSourceId(mediaSourceId) : null;
+  if (strict && (!target?.storageId || !target.fileId || encodeEmbyMediaSourceId(target.storageId, target.fileId) !== mediaSourceId)) {
+    return new Response(null, { status: 400, headers: noStore });
+  }
   const ticket = query.get("ticket");
   if (!ticket) return new Response(null, { status: 401, headers: noStore });
   const repository = getWorkflowRepository();
@@ -30,13 +36,26 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
   const cache = getDownloadLinkCache();
   const excludeCopyKeys = new Set<string>();
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt++) {
+    // Ordinary streams can fail over. An explicit OSC edition must match the
+    // video, subtitles and badge even if another copy is perfectly healthy.
+    let targetFailure = 404;
+    const metadata: Record<string, string> = {};
     const result = await resolveScopedPlayback({
-      ticket, itemId, mediaSourceId: query.get("MediaSourceId") ?? undefined,
+      ticket, itemId, mediaSourceId,
       userAgent: request.headers.get("user-agent") ?? undefined, excludeCopyKeys,
     }, {
       repository, catalogCache: getVirtualEmbyCatalogCache(), allowProxyStreams: true,
       resolveDownloadLink: async input => {
-        const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository });
+        if (target && (input.storage.id !== target.storageId || input.fileId !== target.fileId)) {
+          // Not a missing-file verdict. Never invalidate an unrequested copy.
+          throw new Error("Different playback edition");
+        }
+        const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository }).catch(error => {
+          targetFailure = isDriveFileNotFoundError(error) ? 404 : 502;
+          throw error;
+        });
+        if (target && request.method === "HEAD" && link.durationSeconds && link.durationSeconds > 0 &&
+            Number.isFinite(link.durationSeconds)) metadata["Content-Duration"] = String(link.durationSeconds);
         // A viewer's mpv stays on the revocable loopback stream even on
         // providers that normally hand off with a 302.
         return service?.role === "viewer" || service?.role === "standby" ? { ...link, supportsRedirect: false } : link;
@@ -44,11 +63,23 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
     });
     const refused = await mediaDenial(repository);
     if (refused || signal.aborted) return refused ?? new Response(null, { status: 403, headers: noStore });
-    if (result.kind === "json") return new Response(null, { status: result.status, headers: noStore });
-    if (result.kind === "redirect") {
-      return new Response(null, { status: 302, headers: { ...noStore, Location: result.location } });
+    if (result.kind === "json") {
+      const status = target && result.status === 502 ? targetFailure : result.status;
+      return new Response(null, { status, headers: noStore });
     }
-    const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys);
+    if (result.kind === "redirect") {
+      return new Response(null, { status: 302, headers: { ...noStore, ...metadata, Location: result.location } });
+    }
+    const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, metadata);
+    if (target && (!response || (response.status >= 400 && response.status !== 416))) {
+      await response?.body?.cancel().catch(() => {});
+      // A provider's CDN can also return 403. Do not turn its transient
+      // failure into a revocation of the viewer's entire playback session.
+      const revoked = await mediaDenial(repository);
+      if (revoked) return revoked;
+      if (signal.aborted) return new Response(null, { status: 403, headers: noStore });
+      return new Response(null, { status: response === null ? 404 : 502, headers: noStore });
+    }
     if (response) return response;
   }
   return new Response(null, { status: 404, headers: noStore });

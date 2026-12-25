@@ -53,6 +53,7 @@ import {
   type LatestRelease,
 } from "./update-check.js";
 import {
+  FileAudioPreferenceStore,
   MpvPlayerManager,
   postMpvProgress,
   getMpvInstallHint,
@@ -66,6 +67,7 @@ import {
   type MpvUiEvent,
 } from "./mpv-player.js";
 import { sanitizeSubtitleRefs } from "./mpv-subtitles.js";
+import { cinemaCatalog, resolveCinemaTrack } from "./cinema-catalog.js";
 
 let serverProc: ChildProcess | null = null;
 let serverBaseUrl: string | null = null;
@@ -76,8 +78,10 @@ let isQuitting = false;
 let serverBooted = false;
 const mpvManager = new MpvPlayerManager();
 let playback: ReturnType<typeof attachPlaybackAuthority> | undefined;
+let audioPreferenceStore: FileAudioPreferenceStore | undefined;
 let clearQueue: (() => void) | undefined;
 const playerResources = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..", ".player");
+const cinemaDir = path.join(app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..", "resources"), "cinema");
 // A newer published release, once a check has found one (tray item + notification).
 let offeredUpdate: LatestRelease | null = null;
 let lastUpdateCheckAt: number | null = null;
@@ -510,7 +514,15 @@ function registerMpvIpcHandlers(): void {
       ...(episodeNumber !== undefined ? { episodeNumber } : {}),
     };
 
-    const sanitizedQueue = sanitizeQueueTracks(input.queue);
+    const base = serverBaseUrl;
+    const userAgent = `MediaryDesktop/${app.getVersion()}`;
+    const catalog = cinemaCatalog(input.cinema, launchRequest, base);
+    const sanitizedQueue = catalog ? [] : sanitizeQueueTracks(input.queue);
+    if (catalog) {
+      const initial = new URL(launchRequest.url);
+      initial.searchParams.set("strictSource", "1");
+      launchRequest.url = initial.href;
+    }
     clearQueue?.();
     clearQueue = () => { sanitizedQueue.length = 0; };
     let queueCursor = 0;
@@ -519,8 +531,26 @@ function registerMpvIpcHandlers(): void {
       authorize: authorized,
       binaryPath: binary,
       resourcesPath: playerResources,
-      userAgent: `MediaryDesktop/${app.getVersion()}`,
+      cinemaDir,
+      userAgent,
+      ...(catalog && base ? { catalog, artwork: {
+        base, root: subtitleTempRoot(),
+        decode: bytes => nativeImage.createFromBuffer(bytes).resize({ width: 256, height: 144, quality: "good" }).toBitmap(),
+      } } : {}),
+      resolveCinemaTrack: async (target, cancel) => {
+        const current = () => !isQuitting && !cancel.aborted && authorized() && activeSessionSeq === sessionSeq;
+        if (!catalog || !isLoopbackBaseUrl(base) || !current() || !await authority.authorize() || !current()) return null;
+        const signal = AbortSignal.any([cancel, permit, AbortSignal.timeout(12_000)]);
+        const track = await resolveCinemaTrack(catalog, target, {
+          base, userAgent, signal, fetch,
+          denied: () => { if (current()) authority.cutoff.invalidate(); },
+        });
+        if (!track || signal.aborted || !current()) return null;
+        const subs = prefetchSubtitlesForMpv(track.subtitles, playbackPreferences.subtitles);
+        return { track: { ...track, localSubtitles: subs.files }, onCleanup: subs.cleanup };
+      },
       playbackPreferences,
+      ...(audioPreferenceStore ? { audioPreferences: audioPreferenceStore } : {}),
       onCleanup: prefetched.cleanup,
       resolveNextTrack: async () => {
         if (isQuitting || !authorized() || sessionSeq !== activeSessionSeq || queueCursor >= sanitizedQueue.length ||
@@ -598,7 +628,16 @@ async function startServer(): Promise<string> {
     },
     stdio: ["inherit", "inherit", "inherit", "ipc"],
   });
-  attachProtectedKeys(serverProc, safeStorage, path.join(app.getPath("userData"), ".sync-keys"));
+  audioPreferenceStore = new FileAudioPreferenceStore(
+    app.getPath("userData"),
+    () => playback?.cutoff.partition ?? "solo",
+  );
+  attachProtectedKeys(
+    serverProc,
+    safeStorage,
+    path.join(app.getPath("userData"), ".sync-keys"),
+    (partitionId) => audioPreferenceStore?.destroyPartition(partitionId),
+  );
   playback = attachPlaybackAuthority(serverProc, cutoffPlayback);
   serverProc.on("exit", (code) => {
     const wasBooted = serverBooted;
@@ -667,8 +706,8 @@ function createWindow(url: string): void {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
-    minWidth: 720,
-    minHeight: 520,
+    minWidth: 960,
+    minHeight: 600,
     backgroundColor: "#0a0d0c",
     ...(process.platform === "darwin" ? {
       titleBarStyle: "hiddenInset",

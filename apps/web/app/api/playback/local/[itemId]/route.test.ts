@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { InMemoryWorkflowRepository, setVirtualEmbyEnabled } from "@media-track/workflow";
+import {
+  createVirtualEmbyPlaybackToken, DEFAULT_ACCOUNT_ID, DriveFileNotFoundError,
+  encodeEmbyMediaSourceId, ensureVirtualEmbyToken, InMemoryWorkflowRepository, setVirtualEmbyEnabled,
+} from "@media-track/workflow";
+import * as proxy from "../../../../../lib/virtual-emby-proxy";
 import { GET, HEAD } from "./route";
 import { GET as serverGet } from "../../../../emby/[[...path]]/route";
 
@@ -46,5 +50,94 @@ describe("desktop player and Docker media server are distinct surfaces", () => {
     expect((await GET(request({ host, "cf-ray": "fixture" }), input)).status).toBe(404);
     expect(await repo.getSetting("virtual_emby_server_id")).toBeNull();
     expect(await repo.getSetting("virtual_emby_enabled")).toBe(enabled ? "1" : "0");
+  });
+});
+
+describe("explicit desktop editions", () => {
+  const accountId = DEFAULT_ACCOUNT_ID;
+  const source = encodeEmbyMediaSourceId("second", "file2");
+  let ticket: string;
+  const open = (id = source, strict = true, token = ticket) => GET(new NextRequest(
+    `http://${host}/api/playback/local/mov_123?ticket=${token}&MediaSourceId=${id}${strict ? "&strictSource=1" : ""}`,
+    { headers: { host } },
+  ), input);
+  beforeEach(async () => {
+    vi.stubEnv("MEDIA_TRACK_DESKTOP", "1");
+    repo = new InMemoryWorkflowRepository();
+    const createdAt = "2026-12-25T00:00:00Z";
+    await repo.createAccount({ id: accountId, username: "owner", groupId: null, isOwner: true, passwordHash: "", createdAt });
+    for (const id of ["first", "second"]) {
+      await repo.upsertConnectedStorage({ id, providerUid: id, accountId, provider: "pan115", label: id, payload: {}, createdAt });
+    }
+    await repo.saveWorkflowRunSnapshot({
+      accountId, connectedStorageId: "first",
+      title: { id: "title", tmdbId: 123, type: "movie", title: "Test", originalTitle: "Test", year: 2026, aliases: [] },
+      season: { id: "season", mediaTitleId: "title", seasonNumber: 1, status: "completed", qualityPreference: "4K",
+        storageDirectoryId: "dir", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "manual" },
+      workflowRun: { id: "run", kind: "movie_init", status: "succeeded", trackedSeasonId: "season",
+        startedAt: createdAt, finishedAt: createdAt, auditEvents: [] },
+      episodes: [], resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+    await repo.upsertEpisodeCopies(["first", "second"].map((storageId, i) => ({
+      trackedSeasonId: "season", episodeCode: "S01E01", storageId, fileIds: ["file" + (i + 1)],
+      sizeBytes: 1000, quality: "4K", runId: "run", recordedAt: createdAt,
+    })));
+    ticket = createVirtualEmbyPlaybackToken({ accountId, itemId: "mov_123", masterToken: await ensureVirtualEmbyToken(repo, accountId) });
+    vi.spyOn(proxy, "resolveCachedDriveDownloadLink").mockImplementation(async ({ fileId }) =>
+      ({ url: "https://example.org/" + fileId, headers: {}, supportsRedirect: true }));
+    vi.spyOn(repo, "markEpisodeCopyFileMissing");
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+  it("rejects invalid IDs, stale tickets and copies outside this item before resolving any URL", async () => {
+    for (const [id, status] of [["", 400], ["bad", 400], [source + "!", 400], [encodeEmbyMediaSourceId("second", "file1"), 404]] as const) {
+      const res = await open(id);
+      expect(res.status).toBe(status);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+    }
+    expect((await open(source, true, "pt_invalid")).status).toBe(401);
+    expect(proxy.resolveCachedDriveDownloadLink).not.toHaveBeenCalled();
+    expect(repo.markEpisodeCopyFileMissing).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("preserves the selected copy's error and never tombstones siblings (missing=%s)", async missing => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValueOnce(
+      missing ? new DriveFileNotFoundError("pan115", "file2") : new Error("upstream"),
+    );
+    expect((await open()).status).toBe(missing ? 404 : 502);
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(1);
+    expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledTimes(missing ? 1 : 0);
+    if (missing) expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledWith(expect.objectContaining({ storageId: "second", fileId: "file2" }));
+  });
+
+  it("does not follow proxy failover after an explicitly chosen stream disappears", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false });
+    vi.spyOn(proxy, "streamProxiedDownload").mockRejectedValueOnce(new DriveFileNotFoundError("pan115", "file2"));
+    expect((await open()).status).toBe(404);
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(1);
+    expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows the selected file and preserves ordinary playback failover", async () => {
+    expect((await open()).headers.get("Location")).toBe("https://example.org/file2");
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValueOnce(new Error("upstream"));
+    expect((await open(source, false)).headers.get("Location")).toBe("https://example.org/file1");
+  });
+
+  it("reports only the provider's measured file duration on a pinned HEAD", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockResolvedValue({
+      url: "https://example.org/file2", headers: {}, supportsRedirect: true, durationSeconds: 3123,
+    });
+    const url = `http://${host}/api/playback/local/mov_123?ticket=${ticket}&MediaSourceId=${source}`;
+    const head = (suffix: string) => HEAD(new NextRequest(url + suffix, { method: "HEAD", headers: { host } }), input);
+    expect((await head("&strictSource=1")).headers.get("content-duration")).toBe("3123");
+    expect((await head("")).headers.has("content-duration")).toBe(false);
+  });
+
+  it("does not report a provider 403 as a revoked viewer permit", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false });
+    vi.spyOn(proxy, "streamProxiedDownload").mockResolvedValueOnce(new Response(null, { status: 403 }));
+    expect((await open()).status).toBe(502);
+    expect(repo.markEpisodeCopyFileMissing).not.toHaveBeenCalled();
   });
 });

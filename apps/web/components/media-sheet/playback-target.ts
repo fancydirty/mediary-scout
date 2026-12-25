@@ -149,10 +149,17 @@ export function handleSourceMenuNavigation(event: KeyboardEvent<HTMLDivElement>)
   buttons[next]?.focus();
 }
 
+export function normalizePlayableSource(badge: EpisodeDriveBadge): MediaSourceOption | null {
+  const { playable, mediaSourceId, storageId, label, brandLabel, quality, sizeBytes } = badge;
+  if (!playable || !mediaSourceId) return null;
+  return { mediaSourceId, storageId, label, brandLabel: brandLabel || label, quality, sizeBytes };
+}
+
 export function playableMediaSources(badges?: readonly EpisodeDriveBadge[]): MediaSourceOption[] {
-  return (badges ?? []).flatMap(({ playable, mediaSourceId, storageId, label, brandLabel, quality, sizeBytes }) =>
-    playable && mediaSourceId ? [{ mediaSourceId, storageId, label, brandLabel: brandLabel || label, quality, sizeBytes }] : [],
-  );
+  return (badges ?? []).flatMap((badge) => {
+    const source = normalizePlayableSource(badge);
+    return source ? [source] : [];
+  });
 }
 
 export function pickPlaybackSource(

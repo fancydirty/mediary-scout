@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { getDesktopBridge } from "../lib/desktop-player";
+import { desktopCinema, getDesktopBridge } from "../lib/desktop-player";
 import { useRouter } from "next/navigation";
 import * as Popover from "@radix-ui/react-popover";
 import {
@@ -533,8 +533,32 @@ export function MediaDetailSheet({
           progEntry && progEntry.durationTicks > 0
             ? Math.round(progEntry.durationTicks / PLAYBACK_TICKS_PER_SECOND)
             : undefined;
+        const rawCinema = payload && desktop ? desktopCinema(payload, episodeSourceOverrides, queuePreferredStorage) : undefined;
+        const expectedCinemaItemId = resolvedMediaType === "movie"
+          ? `mov_${view.tmdbId}`
+          : `ep_${resolvedMediaType === "anime" ? "an" : "tv"}_${view.tmdbId}_${seasonNumber}_${episodeNumber}`;
+        const hasCinemaLaunch = Boolean(
+          rawCinema &&
+          source &&
+          /^ms_[A-Za-z0-9_-]{1,1024}$/.test(source.mediaSourceId) &&
+          embyItemId === expectedCinemaItemId &&
+          rawCinema.episodes.some(
+            (ep) =>
+              ep.itemId === embyItemId &&
+              ep.seasonNumber === seasonNumber &&
+              ep.episodeNumber === episodeNumber &&
+              ep.editions.some(
+                (ed) =>
+                  ed.mediaSourceId === source.mediaSourceId &&
+                  typeof ed.storageId === "string" &&
+                  ed.storageId.length > 0 &&
+                  ed.storageId.length <= 256,
+              ),
+          ),
+        );
+        const cinema = hasCinemaLaunch ? rawCinema : undefined;
         const queue =
-          view.kind === "tv" && payload && payload.autoplayNext !== false
+          !hasCinemaLaunch && view.kind === "tv" && payload && payload.autoplayNext !== false
             ? resolveConsecutivePlayableQueueAfter(
                 view,
                 payload.playbackTokens,
@@ -573,6 +597,7 @@ export function MediaDetailSheet({
             startSeconds,
             ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
             subtitles: desktopSubtitles(matchedSubs, preferredSubSelection?.id),
+            ...(cinema ? { cinema } : {}),
             ...(queue.length > 0 ? { queue } : {}),
             embyItemId,
             tmdbId: view.tmdbId,

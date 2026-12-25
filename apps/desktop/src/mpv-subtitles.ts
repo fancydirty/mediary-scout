@@ -18,6 +18,7 @@ export interface MpvStructuredSubtitleRef extends Metadata {
 }
 
 export interface MpvLocalSubtitleFile extends Metadata {
+  id?: string;
   localPath: string;
   /** Main process only. A missing track must never hold up playback. */
   ready?: Promise<boolean>;

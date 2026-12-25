@@ -24,6 +24,7 @@ export class PlaybackCutoff {
     private readonly bootClockResolutionMs: number = process.platform === "win32" ? 1000 : 0) {}
 
   get signal() { return this.controller.signal; }
+  get partition() { return this.frame?.partition; }
   get viewer() {
     return this.frame?.view === "cinema" && this.frame.role !== "host";
   }

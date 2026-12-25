@@ -303,7 +303,7 @@ describe("Theater playback and acquisitions", () => {
   });
 
   it("opens the desktop player directly from the primary action and the rail, with a private stream per episode", async () => {
-    const playWithMpv = vi.fn(async () => ({ ok: true }));
+    const playWithMpv = vi.fn(async (_input: Record<string, unknown>) => ({ ok: true }));
     Object.assign(window, { mediaryDesktop: { isDesktop: true, isMpvAvailable: async () => ({available:true}), playWithMpv } });
     const payload = { ...makePayload("tv"), virtualEmbyEnabled: false, desktopPlayback: true };
     const details = await open(payload);
@@ -319,6 +319,27 @@ describe("Theater playback and acquisitions", () => {
     await open(payload, {autoPlay: true, seasonNumber: 1, episodeNumber: 1});
     await vi.advanceTimersByTimeAsync(0);
     expect(playWithMpv).toHaveBeenCalledTimes(2);
+
+    // Real `ms_...` mediaSourceIds hand off full `cinema` catalog without pre-minting a static fallback queue
+    playWithMpv.mockClear();
+    const cinemaBadges = ["a", "b"].map((id) => ({
+      storageId: id, fileId: id, mediaSourceId: `ms_${id}`, label: id, playable: true, quality: "4K", sizeBytes: 100,
+    }));
+    const cinemaPayload = makePayload("tv");
+    if (cinemaPayload.view.kind !== "tv") throw Error();
+    for (const ep of cinemaPayload.view.seasons[0]!.episodes) ep.driveBadges = cinemaBadges;
+    const cinemaDetails = await open({ ...cinemaPayload, virtualEmbyEnabled: false, desktopPlayback: true });
+    click(cinemaDetails, "播放 · 第 1 季第 1 集");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playWithMpv).toHaveBeenCalledWith(expect.objectContaining({
+      url: "http://localhost/api/playback/local/ep_tv_42_1_1?ticket=tok1&MediaSourceId=ms_a",
+      cinema: expect.objectContaining({
+        episodes: expect.arrayContaining([
+          expect.objectContaining({ itemId: "ep_tv_42_1_1", nextItemId: "ep_tv_42_1_2" }),
+        ]),
+      }),
+    }));
+    expect(playWithMpv.mock.calls[0]?.[0]).not.toHaveProperty("queue");
   });
 
   it("reserves unreleased movies and does not submit again while waiting for release", async () => {

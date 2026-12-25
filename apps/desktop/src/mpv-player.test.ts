@@ -1,10 +1,13 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createServer as createHttpServer } from "node:http";
+import { cinemaCatalog, resolveCinemaTrack } from "./cinema-catalog.js";
+import { CinemaOsc } from "./mpv-osc.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MpvIpcClient,
@@ -999,5 +1002,942 @@ describe("MpvIpcClient & MpvPlayerManager real local Unix socket integration", (
       releaseSlow();
       await manager.stop();
     }
+  });
+});
+
+const desktopRoot = path.resolve(__dirname, "..");
+const cinemaDir = path.join(desktopRoot, "resources", "cinema");
+const playerResources = path.join(desktopRoot, ".player");
+const bundled = path.join(playerResources, "bin", process.platform === "win32" ? "mpv.exe" : "mpv.app/Contents/MacOS/mpv");
+const supportedPlatform = (process.platform === "darwin" && process.arch === "arm64" &&
+  Number.parseInt(os.release()) >= 24) || (process.platform === "win32" && process.arch === "x64");
+
+it("rejects stale, cross-session and replayed choices and restores mpv controls when Lua is absent", async () => {
+  const ipc = new MpvIpcClient();
+  const receive = new Set<(message: { event: string; args: string[] }) => void>();
+  vi.spyOn(ipc, "onEvent").mockImplementation(fn => { receive.add(fn); return () => { receive.delete(fn); }; });
+  const send = vi.spyOn(ipc, "sendCommand").mockResolvedValue(null);
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const dead = new CinemaOsc(ipc, 1);
+    await dead.start(new AbortController().signal, 20);
+    expect(dead.enabled).toBe(false);
+    expect(send).toHaveBeenCalledWith(["set_property", "osc", true], expect.any(Number));
+    expect(send).toHaveBeenCalledWith(["script-message-to", "osc", "osc-show"], expect.any(Number));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("handshake"));
+    const osc = new CinemaOsc(ipc, 2);
+    const started = osc.start(new AbortController().signal, 200);
+    for (const fn of receive) fn({ event: "client-message", args: ["mediary.osc.ready",
+      JSON.stringify({ v: 1, capabilities: ["ass-events", "input", "switch"], script: "reported_name_2" })] });
+    await started;
+    expect(osc.enabled).toBe(true);
+    await osc.snapshot({ selection: { title: "Test", finished: false, movie: false, episode: "e1", edition: "v1", next: "e2" },
+      tracks: [], episodes: [], editions: [] });
+    const cmd = send.mock.calls.at(-1)![0];
+    expect(cmd.slice(0,3)).toEqual(["script-message-to","reported_name_2","mediary.snapshot"]);
+    const { v, sessionId, generation, trackRev } = JSON.parse(cmd[3] as string);
+    const intent = (changes: object = {}) => osc.intent({ event: "client-message", args: ["mediary.osc.intent",
+      JSON.stringify({ v, sessionId, generation, trackRev, requestId: 1, kind: "edition", choiceId: "v2", ...changes })] });
+    expect(intent({ sessionId: "b".repeat(32) })).toBeUndefined();
+    expect(intent({ generation: 1 })).toBeUndefined();
+    expect(intent({ trackRev: 2 })).toBeUndefined();
+    expect(intent()?.choiceId).toBe("v2");
+    expect(intent()).toBeUndefined();
+    osc.advance();
+    expect(intent({ requestId: 2 })).toBeUndefined();
+  } finally { log.mockRestore(); }
+});
+
+// No network, accounts, ffmpeg or external fixture files. YUV4MPEG2 is a
+// seekable video with a deterministic clock, independently decoded by mpv.
+function testVideo(seconds: number) {
+  const header = Buffer.from("YUV4MPEG2 W16 H16 F5:1 Ip A1:1 C420jpeg\n");
+  const frame = Buffer.concat([Buffer.from("FRAME\n"), Buffer.alloc(16*16*3/2, 128)]);
+  return Buffer.concat([header, ...Array.from({ length: seconds * 5 }, () => frame)]);
+}
+
+describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)", () => {
+  const videos = [testVideo(125), testVideo(144)];
+  const drives = ["115","夸克","123","UC","天翼","光鸭"];
+  function setupMedia() {
+    const requests: string[] = [];
+    const editions = drives.map((brandLabel, i) => ({
+      brandLabel, storageId: "cs_" + i, mediaSourceId: "ms_" + i, quality: "1080p", sizeBytes: 1234567,
+    }));
+    const episodes = [1,2,3].map(n => ({
+      itemId: "ep_tv_42_1_" + n, title: "第 " + n + " 集", seasonNumber: 1, episodeNumber: n,
+      editions, startSeconds: n === 2 ? 32 : 0, nextItemId: "ep_tv_42_1_" + (n+1), runtimeMinutes: 20, still: null,
+    }));
+    const held = { id: "", release: () => {} };
+    let badFile = "", denied = "", longer = "", unknown = "";
+    const server = createHttpServer(async (req, res) => {
+      const url = new URL(req.url!, "http://127.0.0.1");
+      const id = url.searchParams.get("MediaSourceId") ?? "";
+      const item = url.pathname.split("/").at(-1);
+      requests.push(req.method + " " + item + " " + id);
+      if (url.pathname === "/api/media/42") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          view: { kind: "tv", tmdbId: 42, seasons: [{ seasonNumber: 1, episodes: episodes.map(ep => ({
+            embyItemId: ep.itemId, obtained: true, driveBadges: editions.map(ed => ({...ed, playable: true})),
+          })) }] },
+          playbackTokens: Object.fromEntries(episodes.map(ep => [ep.itemId, "pt_local.sig"])), desktopPlayback: true, subtitles: [],
+        }));
+        return;
+      }
+      if (held.id === id) await new Promise<void>(r => { held.release = r; });
+      if (res.destroyed) return;
+      if (id === denied) { res.writeHead(502).end(); return; }
+      const bytes = id === badFile ? Buffer.from("invalid") : videos[id === longer ? 1 : 0]!;
+      if (id !== unknown) res.setHeader("Content-Duration", id === longer ? 144 : 125);
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Type", "video/x-yuv4mpeg");
+      const range = /^bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
+      const start = Number(range?.[1] ?? 0);
+      const end = Math.min(bytes.length-1, Number(range?.[2] || bytes.length-1));
+      if (start > end) { res.writeHead(416).end(); return; }
+      if (range) res.setHeader("Content-Range", "bytes " + start + "-" + end + "/" + bytes.length);
+      res.setHeader("Content-Length",end-start+1);
+      res.writeHead(range ? 206 : 200).end(req.method === "HEAD" ? undefined : bytes.subarray(start,end+1));
+    });
+    return { server, episodes, held, requests,
+      bad: (source: string) => { badFile = source; }, refuse: (source: string) => { denied = source; },
+      changeDuration: (source: string) => { longer = source; }, noDuration: (source: string) => { unknown = source; } };
+  }
+  async function player(scriptDir = cinemaDir, autoplayNext = true, windowed = false) {
+    const version = execFileSync(bundled,["--no-config","--load-scripts=no","--version"],{encoding:"utf8"});
+    expect(version).toMatch(/mpv v?0\.42\.0/);
+    const media = setupMedia();
+    await new Promise<void>(resolve => { media.server.listen(0,"127.0.0.1",resolve); });
+    const base = "http://127.0.0.1:" + (media.server.address() as net.AddressInfo).port + "/";
+    const manager = new MpvPlayerManager(), monitor = new MpvIpcClient();
+    let child!: ChildProcess, socket = "", args: string[] = [];
+    const writes: MpvProgressEvent[] = [], ui: MpvUiEvent[] = [], intents: string[] = [];
+    const ipc = vi.spyOn(MpvIpcClient.prototype, "sendCommand");
+    const cleanup = vi.fn(), resolvedCleanup = vi.fn();
+    const input = {
+      title: "测试{\\fs500}剧集\\N\u202e", mediaType: "tv" as const, tmdbId: 42, seasonNumber: 1, episodeNumber: 1,
+      embyItemId:"ep_tv_42_1_1",url:base+"api/playback/local/ep_tv_42_1_1?ticket=pt_local.sig&MediaSourceId=ms_0&strictSource=1",
+      startSeconds: 38,
+    };
+    const catalog = cinemaCatalog({ title: input.title, autoplayNext, episodes: media.episodes }, input, base)!;
+    const close = async () => {
+      media.held.release();
+      monitor.close();
+      await manager.stop({ cutoff: true });
+      media.server.closeAllConnections();
+      await new Promise<void>(done => media.server.close(() => done()));
+      ipc.mockRestore();
+    };
+    const send = (...cmd: unknown[]) => monitor.sendCommand(cmd);
+    const prop = (key: string) => send("get_property", key);
+    const key = (v: string) => send("keypress",v);
+    const published = (type: string) => ipc.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd[2] === type)
+      .map(cmd => JSON.parse(cmd[3] as string));
+    const until = async (f: () => boolean | Promise<boolean>) => {
+      await vi.waitFor(async () => expect(await f()).toBe(true), { timeout: 4500, interval: 25 });
+    };
+    const choose = async (menu: string, steps: number) => {
+      await key(menu);
+      for (let i=0; i<Math.abs(steps); i++) await key(steps<0 ? "UP" : "DOWN");
+      await key("ENTER");
+    };
+    try {
+      const launched = await manager.launch(input, {
+        binaryPath: bundled, resourcesPath: playerResources, cinemaDir: scriptDir, catalog,
+        oscTimeoutMs: scriptDir === cinemaDir ? 1600 : 180,
+        spawnImpl: ((bin: string, flags: string[], options: import("node:child_process").SpawnOptions) => {
+          args = flags;
+          socket = flags.find(a => a.startsWith("--input-ipc-server="))!.slice("--input-ipc-server=".length);
+          child = spawn(bin,[...flags,"--ao=null","--pause",...(windowed ? [] : ["--vo=null","--force-window=no"])],options);
+          return child;
+        }) as typeof spawn,
+        resolveCinemaTrack: async (target, signal) => {
+          const track = await resolveCinemaTrack(catalog,target,{base,signal,userAgent:"MediaryDesktop/2.0",
+            fetch, denied: () => { void manager.stop({ cutoff: true }); }});
+          return track && { track, onCleanup: resolvedCleanup };
+        },
+        onEvent: event => { ui.push(event); }, onProgress: sample => { writes.push(sample); }, onCleanup: cleanup,
+      });
+      expect(launched).toMatchObject({ ok: true });
+      await monitor.connect(socket);
+      monitor.onEvent(m => {
+        if (m.event==="client-message" && m.args?.[0]==="mediary.osc.intent") intents.push(m.args[1]!);
+      });
+      await until(() => ui.some(ev => ev.type === "started"));
+      await until(async () => await prop("seeking") === false);
+      return { ...media, manager, child, writes, ui, ipc, cleanup, resolvedCleanup, close, prop, key, send, choose,
+        published, intents, until, args, socket };
+    } catch (e) { await close(); throw e; }
+  }
+
+  it("handshakes, uses all six short references in one real window and preserves fractional seconds, pause, speed and writer", async () => {
+    const p = await player();
+    try {
+      expect(p.args).toEqual(expect.arrayContaining(["--no-config","--load-scripts=no","--osc=no",
+        "--autofit-smaller=960x540","--script=" + path.join(cinemaDir,"mediary-osc.lua")]));
+      expect(p.args.join(" ")).not.toMatch(/pt_local|http:|测试/);
+      expect(await p.prop("osc")).toBe(false);
+      const first = p.published("mediary.snapshot")[0];
+      expect(first).toMatchObject({ trackRev: 1, selection: { episode: "e1", edition: "v1", title: "测试｛＼fs500｝剧集＼N" } });
+      expect(JSON.stringify(first)).not.toMatch(/pt_local|ms_|cs_|http:|ep_tv/);
+      await p.key("]");
+      await p.until(async () => await p.prop("speed") === 1.25);
+      await p.send("seek",42.6,"absolute+exact");
+      await p.until(async () => (await p.prop("time-pos") as number) >= 42.5 && await p.prop("seeking") === false);
+      await p.until(() => p.writes.some(w => w.event === "seek" && Math.abs(w.positionSeconds - 42.6) < .2));
+      const initialPid = p.child.pid;
+      for (let i=1; i<=5; i++) {
+        await p.choose("v",1);
+        await p.until(() => p.published("mediary.result").some(r => r.trackRev===i+1 && r.state==="applied"));
+        const msg = JSON.parse(p.intents.at(-1)!);
+        expect(msg).toMatchObject({ kind:"edition", choiceId:"v"+(i+1),trackRev:i });
+        expect(p.published("mediary.snapshot").at(-1)?.selection.edition).toEqual("v"+(i+1));
+        expect((await p.prop("path") as string)).toContain("MediaSourceId=ms_"+i);
+        expect(await p.prop("pause")).toBe(true);
+        expect(await p.prop("speed")).toBe(1.25);
+        expect(await p.prop("time-pos")).toBeCloseTo(42.6,0);
+        expect(p.child.pid).toBe(initialPid);
+      }
+      expect(p.ui.some(ev => ev.type==="ended" || ev.type==="error")).toBe(false);
+      expect(p.writes.some(ev => ev.event==="ended" || ev.track?.episodeNumber!==1)).toBe(false);
+      expect(new Set(p.writes.map(w=>w.clientSessionId)).size).toBe(1);
+      expect(p.ipc.mock.calls.filter(([cmd]) => cmd[0]==="loadfile")).toHaveLength(6);
+      expect(p.requests.some(r => r.includes("ep_tv_42_1_2"))).toBe(false);
+      await p.choose("e",1);
+      await p.until(() => p.published("mediary.result").some(r => r.trackRev===7 && r.state==="applied"));
+      expect(await p.prop("time-pos")).toBeCloseTo(32,0);
+      await p.until(() => p.writes.some(ev => ev.track?.episodeNumber===2 && ev.positionSeconds>=32));
+      expect(p.writes.filter(ev=>ev.event==="close").map(ev=>ev.track?.episodeNumber)).toEqual([1]);
+      expect(p.writes.at(-1)?.clientSessionId).not.toBe(p.writes[0]?.clientSessionId);
+      await p.send("seek",124,"absolute+exact");
+      await p.key("SPACE");
+      await p.until(() => p.ui.some(ev => ev.type==="started" && ev.episodeNumber===3));
+      expect(p.ui.filter(ev => ev.type==="ended").map(ev => [ev.reason,ev.episodeNumber])).toEqual([["eof_next",2]]);
+      expect(p.writes.filter(ev=>ev.event==="ended").map(ev=>ev.track?.episodeNumber)).toEqual([2]);
+      expect(p.requests.some(r => r.includes("ep_tv_42_1_3 ms_5"))).toBe(true);
+    } finally { await p.close(); }
+  }, 25000);
+
+  it("keeps the old file until a cut is confirmed and supports cancel, same-second and from-start", async () => {
+    const p = await player();
+    try {
+      p.changeDuration("ms_1");
+      await p.choose("v",1);
+      await p.until(() => p.published("mediary.result").at(-1)?.state === "needs_choice");
+      expect(p.published("mediary.result").at(-1)).toMatchObject({ duration: 144, code: "duration", position: 38 });
+      expect(p.requests.some(r=>r.startsWith("GET ep_") && r.endsWith("ms_1"))).toBe(false);
+      await p.key("ESC");
+      await p.until(() => p.published("mediary.result").at(-1)?.code === "cancelled");
+      expect(await p.prop("path")).toContain("MediaSourceId=ms_0");
+      await p.choose("v",1);
+      await p.until(() => p.published("mediary.result").at(-1)?.state === "needs_choice");
+      await p.key("DOWN"); await p.key("ENTER");
+      await p.until(() => p.published("mediary.result").at(-1)?.state === "applied");
+      expect(await p.prop("time-pos")).toBeCloseTo(38,0);
+      expect(await p.prop("duration")).toBe(144);
+      p.noDuration("ms_2");
+      await p.choose("v",1);
+      await p.until(() => p.published("mediary.result").at(-1)?.code === "unknown");
+      await p.key("DOWN"); await p.key("DOWN"); await p.key("ENTER");
+      await p.until(() => p.published("mediary.result").at(-1)?.state === "applied");
+      expect(await p.prop("time-pos")).toBeCloseTo(0,0);
+      expect(p.ui.some(e => e.type==="ended" || e.type==="error")).toBe(false);
+      expect(p.writes.some(e => e.event==="ended")).toBe(false);
+    } finally { await p.close(); }
+  }, 20000);
+
+  it("retains the original stream on link failure and reopens the original on a decoder failure", async () => {
+    const p = await player();
+    try {
+      p.refuse("ms_1");
+      await p.choose("v",1);
+      await p.until(() => p.published("mediary.result").at(-1)?.state==="failed");
+      expect(p.published("mediary.result").at(-1)?.code).toBe("unavailable");
+      expect(p.ipc.mock.calls.filter(([cmd])=>cmd[0]==="loadfile")).toHaveLength(1);
+      expect(await p.prop("path")).toContain("MediaSourceId=ms_0");
+      expect(p.cleanup).not.toHaveBeenCalled();
+      p.bad("ms_2");
+      await p.key("DOWN"); await p.key("ENTER");
+      await p.until(() => p.published("mediary.result").at(-1)?.code==="restored");
+      expect(p.ipc.mock.calls.filter(([cmd])=>cmd[0]==="loadfile")).toHaveLength(3);
+      expect(p.published("mediary.snapshot").at(-1)).toMatchObject({ trackRev:2,selection:{edition:"v1"} });
+      expect(await p.prop("path")).toContain("MediaSourceId=ms_0");
+      expect(await p.prop("time-pos")).toBeCloseTo(38,0);
+      expect(await p.prop("pause")).toBe(true);
+      expect(p.ui.some(e=>e.type==="ended" || e.type==="error")).toBe(false);
+      expect(p.writes.some(e=>e.event==="ended")).toBe(false);
+      expect(p.resolvedCleanup).toHaveBeenCalledTimes(1);
+    } finally { await p.close(); }
+  }, 16000);
+
+  it("supersedes a pending link and rejects late choices for the old revision", async () => {
+    const p = await player();
+    try {
+      p.held.id="ms_1";
+      await p.choose("v",1);
+      await p.until(() => p.requests.includes("HEAD ep_tv_42_1_1 ms_1"));
+      await p.key("DOWN"); await p.key("ENTER");
+      await p.until(() => p.published("mediary.result").at(-1)?.state==="applied");
+      p.held.release();
+      const previous=JSON.parse(p.intents[0]!);
+      await p.send("script-message","mediary.osc.intent",JSON.stringify({...previous,requestId:100}));
+      await p.send("script-message","mediary.osc.intent",JSON.stringify({...previous,trackRev:2,requestId:2}));
+      await p.send("script-message","mediary.osc.intent",JSON.stringify({...previous,trackRev:2,kind:"loadfile",requestId:101}));
+      await p.key("m");
+      await p.until(async () => await p.prop("mute") === true);
+      expect(p.requests.filter(r=>r.includes("ms_1"))).toEqual(["HEAD ep_tv_42_1_1 ms_1"]);
+      expect(await p.prop("path")).toContain("MediaSourceId=ms_2");
+      expect(p.ipc.mock.calls.filter(([cmd])=>cmd[0]==="loadfile")).toHaveLength(2);
+    } finally { await p.close(); }
+  }, 16000);
+
+  it.each(["resolution", "rollback"])("kills the actual process during pending %s on cutoff", async phase => {
+    const p = await player();
+    try {
+      if (phase === "rollback") p.bad("ms_1");
+      p.held.id=phase === "rollback" ? "ms_0" : "ms_1";
+      await p.choose("v",1);
+      await p.until(() => p.requests.includes("HEAD ep_tv_42_1_1 " + p.held.id));
+      const stopping = p.manager.stop({cutoff:true});
+      expect(p.child.killed).toBe(true);
+      await stopping;
+      if (process.platform !== "win32") expect(p.child.signalCode).toBe("SIGKILL");
+      expect(() => process.kill(p.child.pid!,0)).toThrow();
+      p.held.release();
+      expect(p.cleanup).toHaveBeenCalledOnce();
+      expect(p.ipc.mock.calls.filter(([cmd]) => cmd[0]==="loadfile")).toHaveLength(phase === "rollback" ? 2 : 1);
+      expect(p.writes.every(w=>!w.ended)).toBe(true);
+      expect(p.ui.some(e=>e.type==="ended")).toBe(false);
+    } finally { await p.close(); }
+  }, 12000);
+
+  it("restores a live built-in OSC before loadfile on a missing Lua script", async () => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const p = await player(path.join(cinemaDir,"absent"));
+    try {
+      expect(await p.prop("osc")).toBe(true);
+      await expect(p.send("script-message-to","osc","osc-show")).resolves.toBeNull();
+      const commands=p.ipc.mock.calls.map(([cmd])=>cmd);
+      const fallback=commands.findIndex(c=>c[0]==="set_property" && c[1]==="osc" && c[2]===true);
+      expect(fallback).toBeGreaterThan(-1);
+      expect(fallback).toBeLessThan(commands.findIndex(c=>c[0]==="loadfile"));
+      expect(log.mock.calls.flat().join(" ")).not.toMatch(/pt_local|http:|ms_0|测试/);
+      expect(p.published("mediary.snapshot")).toHaveLength(0);
+    } finally { await p.close(); log.mockRestore(); }
+  }, 12000);
+
+  it("keeps manual episodes and replay available with autoplay off, without duplicating the EOF receipt", async () => {
+    const p = await player(cinemaDir, false);
+    try {
+      await p.choose("E", 1);
+      await p.until(() => p.ui.some(ev => ev.type === "started" && ev.episodeNumber === 2));
+      await p.send("seek",124,"absolute+exact");
+      await p.key("SPACE");
+      await p.until(() => p.published("mediary.snapshot").at(-1)?.selection.finished);
+      expect(p.writes.filter(w => w.event === "ended").map(w => w.track?.episodeNumber)).toEqual([2]);
+      expect(p.requests.some(r => r.includes("ep_tv_42_1_3"))).toBe(false);
+      expect(p.child.exitCode).toBeNull();
+      await p.key("SPACE");
+      await p.until(() => p.ui.filter(ev => ev.type === "started" && ev.episodeNumber === 2).length === 2);
+      expect(await p.prop("time-pos")).toBeLessThan(3);
+      expect(await p.prop("pause")).toBe(false);
+      expect(p.ui.filter(ev => ev.type === "ended")).toHaveLength(1);
+    } finally { await p.close(); }
+  }, 16000);
+
+  it.runIf(process.env.MEDIARY_MPV_WINDOW_TEST === "1")("enforces the native window floor, captures slider drags and releases the subtitle lane", async () => {
+    const p = await player(cinemaDir, true, true);
+    try {
+      await p.send("set_property","geometry","680x384");
+      await new Promise(r => setTimeout(r, 350));
+      const { w, h } = await p.prop("osd-dimensions") as { w: number; h: number };
+      expect(w).toBeGreaterThanOrEqual(960);
+      expect(h).toBeGreaterThanOrEqual(540);
+      expect(await p.prop("sub-pos")).toBeLessThan(90);
+      const scale = Math.min(w / 1188, h / 622);
+      const y = Math.round(h - 90 * scale);
+      const move = async (ratio: number) => {
+        await p.send("mouse", Math.round(w * ratio), y);
+        await new Promise(r => setTimeout(r, 80));
+      };
+      const seeks = () => p.writes.filter(write => write.event === "seek");
+      const before = seeks().length;
+      await move(.33);
+      await p.until(async () => await p.prop("window-dragging") === false);
+      await p.send("keydown","MBTN_LEFT");
+      await move(.51);
+      await move(.72);
+      expect(seeks()).toHaveLength(before);
+      expect(await p.prop("time-pos")).toBeCloseTo(38,0);
+      await p.send("keyup","MBTN_LEFT");
+      await p.until(() => seeks().length === before + 1);
+      expect(seeks().at(-1)!.positionSeconds).toBeGreaterThan(90);
+      expect(seeks().at(-1)!.positionSeconds).toBeLessThan(101);
+      await p.send("mouse",Math.round(w/2),Math.round(h/2));
+      await p.until(async () => await p.prop("window-dragging") === true);
+      await p.key("SPACE");
+      await p.until(async () => await p.prop("sub-pos") === 100);
+      expect(await p.prop("osc")).toBe(false);
+      await p.key("SPACE");
+      await p.until(async () => Number(await p.prop("sub-pos")) < 90);
+      expect(seeks()).toHaveLength(before + 1);
+      const display = { w: await p.prop("display-width"), h: await p.prop("display-height") };
+      await p.key("f");
+      await p.until(async () => {
+        const d = await p.prop("osd-dimensions") as { w: number; h: number };
+        return await p.prop("fullscreen") === true && d.w === display.w && d.h === display.h;
+      });
+      await p.key("ESC");
+      await p.until(async () => {
+        const d = await p.prop("osd-dimensions") as { w: number; h: number };
+        return await p.prop("fullscreen") === false && d.w === w && d.h === h;
+      });
+    } finally { await p.close(); }
+  }, 20000);
+
+  it("closes confirm dialog cleanly on Next, keeps active switch across busy rejection, and indexes 4096 episodes", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-test-"));
+    try {
+      const luaScript = path.join(cinemaDir, "mediary-osc.lua");
+      const harness = path.join(tmpDir, "harness.lua");
+      const resultsFile = path.join(tmpDir, "results.txt");
+      const harnessCode = `
+local script_msgs = {}
+local props = {
+  platform = "darwin",
+  ["osd-dimensions"] = { w = 1248, h = 702 },
+  duration = 1200,
+  ["time-pos"] = 38,
+  speed = 1,
+  volume = 100,
+  mute = false,
+  fullscreen = false,
+  seeking = false,
+  pause = true,
+  sid = "no",
+  aid = 1,
+  ["sub-delay"] = 0,
+  focused = true,
+  osc = false,
+}
+local observers = {}
+local prop_observers = {}
+local key_bindings = {}
+local intents = {}
+local timers = {}
+local overlays = {}
+local mx, my = 0, 0
+local fallback_called = false
+local now = 10
+
+local mp = {
+  get_script_name = function() return "mediary_osc" end,
+  create_osd_overlay = function()
+    local ov = { res_x = 0, res_y = 0, data = "", z = 0 }
+    function ov:update() self.updated = (self.updated or 0) + 1 end
+    function ov:remove() self.removed = true end
+    overlays[#overlays + 1] = ov
+    return ov
+  end,
+  get_property = function(k) return props[k] end,
+  get_property_number = function(k, def) return type(props[k]) == "number" and props[k] or def end,
+  get_property_bool = function(k, def) return type(props[k]) == "boolean" and props[k] or def end,
+  set_property = function(k, v) props[k] = v end,
+  set_property_number = function(k, v) props[k] = v end,
+  set_property_bool = function(k, v)
+    props[k] = v
+    if k == "osc" and v == true then fallback_called = true end
+  end,
+  observe_property = function(name, typ, fn)
+    if type(name) == "function" then return end
+    prop_observers[name] = prop_observers[name] or {}
+    prop_observers[name][#prop_observers[name] + 1] = fn
+  end,
+  unobserve_property = function() end,
+  register_event = function() end,
+  register_script_message = function(name, fn) script_msgs[name] = fn end,
+  commandv = function(cmd, name, json)
+    if cmd == "script-message" and name == "mediary.osc.intent" then
+      intents[#intents + 1] = json
+    end
+  end,
+  add_forced_key_binding = function(key, name, fn, opts)
+    key_bindings[key] = fn
+  end,
+  remove_key_binding = function() end,
+  add_timeout = function(sec, fn)
+    local t = { fn = fn, killed = false }
+    function t:kill() self.killed = true end
+    timers[#timers + 1] = t
+    return t
+  end,
+  add_periodic_timer = function()
+    local t = {}
+    function t:kill() end
+    return t
+  end,
+  get_time = function() now = now + 0.1; return now end,
+  get_mouse_pos = function() return mx, my end,
+  msg = { warn = function(m) fallback_called = true end },
+}
+local function flush_timers()
+  local list = timers
+  timers = {}
+  for _, t in ipairs(list) do
+    if not t.killed then t.fn() end
+  end
+end
+
+local utils = require("mp.utils")
+local assdraw = require("mp.assdraw")
+local real_command = require("mp").command
+package.loaded["mp"] = mp
+package.loaded["mp.utils"] = utils
+package.loaded["mp.assdraw"] = assdraw
+
+_G.exit = function() fallback_called = true end
+dofile(${JSON.stringify(luaScript)})
+
+local sid = string.rep("a", 32)
+local episodes = {}
+for i = 1, 4096 do
+  episodes[i] = { choiceId = "e" .. i, season = math.ceil(i / 512), episode = ((i - 1) % 512) + 1, title = "Ep " .. i, minutes = 24, at = 0, hasStill = false }
+end
+local snap = {
+  v = 1, sessionId = sid, generation = 1, trackRev = 1,
+  selection = { title = "Big Show", movie = false, episode = "e1", edition = "v1", next = "e2", finished = false },
+  episodes = episodes,
+  editions = {
+    { choiceId = "v1", brand = "115 网盘", label = "115 网盘", quality = "4K", size = "2.0 GB" },
+    { choiceId = "v2", brand = "夸克网盘", label = "夸克网盘", quality = "4K", size = "2.1 GB" },
+  },
+  tracks = {},
+}
+script_msgs["mediary.snapshot"](utils.format_json(snap))
+for _, fn in ipairs(prop_observers["osd-dimensions"] or {}) do fn("osd-dimensions", { w = 1248, h = 702 }) end
+for _, fn in ipairs(prop_observers["duration"] or {}) do fn("duration", 1200) end
+for _, fn in ipairs(prop_observers["pause"] or {}) do fn("pause", true) end
+flush_timers()
+
+-- Finding 3: open cut confirmation dialog, then click Next button at (211, H - 46)
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local first_intent = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({
+  v = 1, sessionId = sid, generation = 1, trackRev = 1,
+  requestId = first_intent.requestId, state = "needs_choice", code = "duration", position = 38, duration = 1400,
+}))
+flush_timers()
+local scale = math.min(1248 / 1188, 702 / 622)
+local H = math.floor(702 / scale + 0.5)
+mx, my = 211 * scale, (H - 46) * scale
+key_bindings["MOUSE_MOVE"]()
+key_bindings["MBTN_LEFT"]({ event = "press" })
+flush_timers()
+local next_intent = utils.parse_json(intents[#intents])
+
+-- Finding 14: while next_intent is loading, fire a second switch and reject it as busy.
+-- Then send restored for next_intent and verify notice appears.
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local busy_intent = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({
+  v = 1, sessionId = sid, generation = 1, trackRev = 1,
+  requestId = busy_intent.requestId, state = "failed", code = "busy",
+}))
+flush_timers()
+local snap2 = {
+  v = 1, sessionId = sid, generation = 1, trackRev = 2,
+  selection = snap.selection, episodes = episodes, editions = snap.editions, tracks = {},
+}
+script_msgs["mediary.snapshot"](utils.format_json(snap2))
+script_msgs["mediary.result"](utils.format_json({
+  v = 1, sessionId = sid, generation = 1, trackRev = 2,
+  requestId = next_intent.requestId, state = "failed", code = "restored",
+}))
+flush_timers()
+local saw_restored = overlays[1].data:find("已恢复原版", 1, true) ~= nil
+
+-- Finding 9: open 4096-episode menu and verify redraw completes cleanly and stays bounded
+key_bindings["e"]()
+flush_timers()
+local before_count = #overlays[1].data
+local out = io.open(${JSON.stringify(resultsFile)}, "w")
+out:write(utils.format_json({
+  fallback = fallback_called,
+  nextKind = next_intent.kind,
+  nextChoice = next_intent.choiceId,
+  sawRestored = saw_restored,
+  hudBytes = before_count,
+  osc = props.osc,
+}))
+out:close()
+real_command("quit")
+`;
+      writeFileSync(harness, harnessCode, "utf8");
+      execFileSync(bundled, ["--no-config", "--load-scripts=no", "--vo=null", "--ao=null", "--mute=yes", "--idle=yes", `--script=${harness}`], {
+        timeout: 8000,
+      });
+      const out = JSON.parse(readFileSync(resultsFile, "utf8")) as {
+        fallback: boolean; nextKind: string; nextChoice: string; sawRestored: boolean; hudBytes: number; osc: boolean;
+      };
+      expect(out.fallback).toBe(false);
+      expect(out.osc).toBe(false);
+      expect(out.nextKind).toBe("episode");
+      expect(out.nextChoice).toBe("e2");
+      expect(out.sawRestored).toBe(true);
+      expect(out.hudBytes).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 15000);
+});
+
+describe("Stage 3 desktop regression checks", () => {
+  class MiniFakeChild extends EventEmitter {
+    pid = 99999;
+    exitCode: number | null = null;
+    signalCode: NodeJS.Signals | null = null;
+    stderr = new PassThrough();
+    killed = false;
+    kill(sig?: NodeJS.Signals) {
+      this.killed = true;
+      this.signalCode = sig ?? "SIGTERM";
+      this.exitCode = 0;
+      this.emit("exit", 0);
+      return true;
+    }
+  }
+
+  it("preserves episode A's close checkpoint across a fast A -> B -> A switch", async () => {
+    const localPaths: string[] = [];
+    const localServers: net.Server[] = [];
+    const manager = new MpvPlayerManager();
+    const sentProgress: Array<{ ep: number; event: string; pos: number }> = [];
+    const resolveCalls: Array<{ ep: number; at: number }> = [];
+    let releaseFirstWrite!: () => void;
+    let firstWriteBlocked = true;
+    const firstWriteGate = new Promise<void>(r => { releaseFirstWrite = r; });
+
+    let nextEntry = 10;
+    let currentPos = 120;
+    const base = "http://127.0.0.1:3333/";
+    const ep = (n: number) => ({
+      itemId: "ep_tv_55_1_" + n, seasonNumber: 1, episodeNumber: n, title: "E" + n, runtimeMinutes: 24,
+      still: null, startSeconds: 0, editions: [{ mediaSourceId: "ms_" + n, storageId: "A", brandLabel: "115", quality: "4K", sizeBytes: 100 }],
+    });
+    const launch = {
+      url: base + "api/playback/local/ep_tv_55_1_1?ticket=pt_a.b&MediaSourceId=ms_1",
+      title: "Show S1E1", embyItemId: "ep_tv_55_1_1", tmdbId: 55, mediaType: "tv" as const, seasonNumber: 1, episodeNumber: 1, startSeconds: 30,
+    };
+    const catalog = cinemaCatalog({ title: "Show", autoplayNext: false, episodes: [ep(1), ep(2)] }, launch, base)!;
+    const saved = new Map<number, number>([[1, 30], [2, 0]]);
+    const child = new MiniFakeChild();
+    let activeConn: net.Socket | null = null;
+    const snapshots: Array<{ sessionId: string; generation: number; trackRev: number; selection: { episode: string } }> = [];
+    const results: Array<{ requestId: number; state: string; code?: string }> = [];
+    const sock2 = path.join(os.tmpdir(), "mpv-aba2-" + process.pid + ".sock");
+    localPaths.push(sock2);
+    try {
+      const server2 = net.createServer(conn => {
+      activeConn = conn;
+      let buf = "";
+      conn.on("data", d => {
+        buf += d.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+          buf = buf.slice(nl + 1);
+          if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.snapshot") {
+            snapshots.push(JSON.parse(String(msg.command[3])));
+          }
+          if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.result") {
+            results.push(JSON.parse(String(msg.command[3])));
+          }
+          if (msg.command[0] === "script-message" && msg.command[1] === "mediary.hello") {
+            conn.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.ready",
+              JSON.stringify({ v: 1, script: "osc_test", capabilities: ["ass-events", "input", "switch"] })] }) + "\n");
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+          } else if (msg.command[0] === "loadfile") {
+            const opts = (msg.command[4] ?? msg.command[3]) as { start?: string } | undefined;
+            if (opts?.start !== undefined) currentPos = Number(opts.start);
+            const id = nextEntry++;
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: { playlist_entry_id: id }, error: "success" }) + "\n");
+            setTimeout(() => {
+              if (!conn.destroyed) {
+                conn.write(JSON.stringify({ event: "start-file", playlist_entry_id: id }) + "\n");
+                conn.write(JSON.stringify({ event: "file-loaded" }) + "\n");
+                conn.write(JSON.stringify({ event: "playback-restart" }) + "\n");
+              }
+            }, 5);
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "time-pos") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: currentPos, error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "duration") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: 1400, error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "track-list") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: [], error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "pause") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: false, error: "success" }) + "\n");
+          } else {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+    });
+    localServers.push(server2);
+    server2.listen(sock2);
+    const spawnImpl = ((_bin: string, args: readonly string[]) => {
+      const targetSock = args.find(a => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+      localPaths.push(targetSock);
+      const proxy = net.createServer(c => {
+        const up = net.connect(sock2);
+        c.pipe(up).pipe(c);
+      });
+      localServers.push(proxy);
+      proxy.listen(targetSock);
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const started: string[] = [];
+    const launched = await manager.launch(launch, {
+      binaryPath: bundled,
+      resourcesPath: playerResources,
+      cinemaDir,
+      catalog,
+      spawnImpl,
+      onEvent: (ev) => {
+        if (ev.type === "started" && ev.embyItemId) started.push(ev.embyItemId);
+      },
+      onProgress: async (ev) => {
+        const epNum = ev.track?.episodeNumber ?? 0;
+        if (firstWriteBlocked && epNum === 1 && ev.event === "timeupdate") {
+          firstWriteBlocked = false;
+          await firstWriteGate;
+        }
+        sentProgress.push({ ep: epNum, event: ev.event, pos: ev.positionSeconds });
+        if (ev.event === "close" || ev.event === "timeupdate") saved.set(epNum, ev.positionSeconds);
+      },
+      resolveCinemaTrack: async (target) => {
+        const epNum = target.episode.episodeNumber;
+        const at = saved.get(epNum) ?? 0;
+        resolveCalls.push({ ep: epNum, at });
+        return {
+          track: {
+            url: `${base}api/playback/local/${target.episode.itemId}?ticket=pt_a.b&MediaSourceId=${target.edition.mediaSourceId}&strictSource=1`,
+            title: `Show S1E${epNum}`,
+            embyItemId: target.episode.itemId,
+            tmdbId: 55,
+            mediaType: "tv",
+            seasonNumber: 1,
+            episodeNumber: epNum,
+            startSeconds: at,
+          },
+        };
+      },
+    });
+    expect(launched.ok).toBe(true);
+    await vi.waitFor(() => expect(started).toContain("ep_tv_55_1_1"));
+    await vi.waitFor(() => expect(snapshots.length).toBeGreaterThanOrEqual(1));
+    currentPos = 120;
+    activeConn!.write(JSON.stringify({ event: "property-change", name: "duration", data: 1400 }) + "\n");
+    activeConn!.write(JSON.stringify({ event: "property-change", name: "time-pos", data: 120 }) + "\n");
+    await vi.waitFor(() => expect(firstWriteBlocked).toBe(false));
+
+    const s1 = snapshots.at(-1)!;
+    activeConn!.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.intent", JSON.stringify({
+      v: 1, sessionId: s1.sessionId, generation: s1.generation, trackRev: s1.trackRev, requestId: 1, kind: "episode", choiceId: "e2",
+    })] }) + "\n");
+    await vi.waitFor(() => expect(snapshots.at(-1)?.trackRev).toBe(2));
+
+    const s2 = snapshots.at(-1)!;
+    activeConn!.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.intent", JSON.stringify({
+      v: 1, sessionId: s2.sessionId, generation: s2.generation, trackRev: s2.trackRev, requestId: 2, kind: "episode", choiceId: "e1",
+    })] }) + "\n");
+    await new Promise(r => setTimeout(r, 30));
+    expect(resolveCalls.some(c => c.ep === 1)).toBe(false);
+
+    releaseFirstWrite();
+    await vi.waitFor(() => expect(results.some(r => r.requestId === 2 && r.state === "applied")).toBe(true));
+    expect(sentProgress.some(p => p.ep === 1 && p.event === "close" && p.pos === 120)).toBe(true);
+    expect(resolveCalls.find(c => c.ep === 1)?.at).toBe(120);
+    await manager.stop({ cutoff: true });
+    } finally {
+      for (const s of localServers) s.close();
+      for (const p of localPaths) { try { rmSync(p, { force: true }); } catch {} }
+    }
+  }, 15000);
+
+  it("restores a manually selected subtitle across a hot edition switch when preference is off", async () => {
+    const localPaths: string[] = [];
+    const localServers: net.Server[] = [];
+    const manager = new MpvPlayerManager();
+    const subCommands: unknown[][] = [];
+    const loadCommands: unknown[][] = [];
+    let activeConn: net.Socket | null = null;
+    const snapshots: Array<{ sessionId: string; generation: number; trackRev: number }> = [];
+    const results: Array<{ requestId: number; state: string }> = [];
+    const sock = path.join(os.tmpdir(), "mpv-suboff-" + process.pid + ".sock");
+    localPaths.push(sock);
+    let nextEntry = 1;
+    let currentSid: number | false = false;
+    const tracks = [
+      { type: "sub", id: 2, lang: "chi", title: "简中", codec: "ass", selected: false, external: false, forced: false, "hearing-impaired": false },
+    ];
+    const child = new MiniFakeChild();
+    try {
+    const server = net.createServer(conn => {
+      activeConn = conn;
+      let buf = "";
+      conn.on("data", d => {
+        buf += d.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+          buf = buf.slice(nl + 1);
+          if (msg.command[0] === "set_property" && msg.command[1] === "sid") {
+            subCommands.push(msg.command);
+            currentSid = msg.command[2] === "no" ? false : Number(msg.command[2]);
+          }
+          if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.snapshot") {
+            snapshots.push(JSON.parse(String(msg.command[3])));
+          }
+          if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.result") {
+            results.push(JSON.parse(String(msg.command[3])));
+          }
+          if (msg.command[0] === "script-message" && msg.command[1] === "mediary.hello") {
+            conn.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.ready",
+              JSON.stringify({ v: 1, script: "osc_test", capabilities: ["ass-events", "input", "switch"] })] }) + "\n");
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+          } else if (msg.command[0] === "loadfile") {
+            loadCommands.push(msg.command);
+            const opts = (msg.command[4] ?? msg.command[3]) as { sid?: string } | undefined;
+            currentSid = opts?.sid === "no" ? false : false;
+            const id = nextEntry++;
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: { playlist_entry_id: id }, error: "success" }) + "\n");
+            setTimeout(() => {
+              if (!conn.destroyed) {
+                conn.write(JSON.stringify({ event: "start-file", playlist_entry_id: id }) + "\n");
+                conn.write(JSON.stringify({ event: "file-loaded" }) + "\n");
+                conn.write(JSON.stringify({ event: "playback-restart" }) + "\n");
+              }
+            }, 5);
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "options/sid") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: currentSid === false ? false : "auto", error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "track-list") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: tracks, error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "time-pos") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: 10, error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "duration") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: 1400, error: "success" }) + "\n");
+          } else if (msg.command[0] === "get_property" && msg.command[1] === "pause") {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: true, error: "success" }) + "\n");
+          } else {
+            conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+    });
+    localServers.push(server);
+    server.listen(sock);
+    const spawnImpl = ((_bin: string, args: readonly string[]) => {
+      const targetSock = args.find(a => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+      localPaths.push(targetSock);
+      const proxy = net.createServer(c => {
+        const up = net.connect(sock);
+        c.pipe(up).pipe(c);
+      });
+      localServers.push(proxy);
+      proxy.listen(targetSock);
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const base = "http://127.0.0.1:3333/";
+    const launch = {
+      url: base + "api/playback/local/mov_1?ticket=pt_a.b&MediaSourceId=ms_0",
+      title: "Movie", embyItemId: "mov_1", tmdbId: 1, mediaType: "movie" as const, seasonNumber: 1, episodeNumber: 1, startSeconds: 10,
+    };
+    const catalog = cinemaCatalog({
+      title: "Movie", autoplayNext: false,
+      episodes: [{
+        itemId: "mov_1", seasonNumber: 1, episodeNumber: 1, title: "Movie", runtimeMinutes: 90, still: null, startSeconds: 0,
+        editions: [
+          { mediaSourceId: "ms_0", storageId: "A", brandLabel: "115", quality: "4K", sizeBytes: 100 },
+          { mediaSourceId: "ms_1", storageId: "B", brandLabel: "夸克", quality: "4K", sizeBytes: 100 },
+        ],
+      }],
+    }, launch, base)!;
+
+    const started: string[] = [];
+    await manager.launch(launch, {
+      binaryPath: bundled,
+      resourcesPath: playerResources,
+      cinemaDir,
+      catalog,
+      playbackPreferences: { speed: 1, subtitles: "off", subtitleSize: "md" },
+      spawnImpl,
+      onEvent: (ev) => {
+        if (ev.type === "started" && ev.embyItemId) started.push(ev.embyItemId);
+      },
+      resolveCinemaTrack: async (target) => ({
+        track: {
+          url: `${base}api/playback/local/mov_1?ticket=pt_a.b&MediaSourceId=${target.edition.mediaSourceId}&strictSource=1`,
+          title: "Movie", embyItemId: "mov_1", tmdbId: 1, mediaType: "movie", seasonNumber: 1, episodeNumber: 1,
+          knownDurationSeconds: 1400,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(started).toContain("mov_1"));
+    await vi.waitFor(() => expect(snapshots.length).toBeGreaterThanOrEqual(1));
+    activeConn!.write(JSON.stringify({ event: "property-change", name: "duration", data: 1400 }) + "\n");
+    activeConn!.write(JSON.stringify({ event: "property-change", name: "time-pos", data: 10 }) + "\n");
+    // User manually picks embedded subtitle id=2 while preference is "off".
+    activeConn!.write(JSON.stringify({ event: "property-change", name: "track-list", data: [{ ...tracks[0], selected: true }] }) + "\n");
+    await new Promise(r => setTimeout(r, 20));
+    const s1 = snapshots.at(-1)!;
+    activeConn!.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.intent", JSON.stringify({
+      v: 1, sessionId: s1.sessionId, generation: s1.generation, trackRev: s1.trackRev, requestId: 1, kind: "edition", choiceId: "v2",
+    })] }) + "\n");
+    await vi.waitFor(() => expect(results.some(r => r.requestId === 1 && r.state === "applied")).toBe(true));
+    await vi.waitFor(() => expect(subCommands).toContainEqual(["set_property", "sid", 2]));
+    const secondLoad = loadCommands.at(-1) as unknown[];
+    expect((secondLoad[4] as { sid: string }).sid).toBe("no");
+    await manager.stop({ cutoff: true });
+    } finally {
+      for (const s of localServers) s.close();
+      for (const p of localPaths) { try { rmSync(p, { force: true }); } catch {} }
+    }
+  }, 15000);
+
+  it("uses consistent bundled mpv path rules across platforms", () => {
+    const winRes = resolveMpvBinary({
+      platform: "win32",
+      env: {},
+      resourcesPath: "C:\\app\\resources",
+      isExecutable: (p) => p.endsWith("bin\\mpv.exe") || p.endsWith("bin/mpv.exe"),
+    });
+    expect(winRes).toBe(path.join("C:\\app\\resources", "bin", "mpv.exe"));
+
+    const mac24 = resolveMpvBinary({
+      platform: "darwin",
+      darwinMajor: 24,
+      env: {},
+      resourcesPath: "/App/Contents/Resources",
+      isExecutable: (p) => p.startsWith("/App/Contents/Resources") && p.endsWith("mpv.app/Contents/MacOS/mpv"),
+    });
+    expect(mac24).toBe(path.join("/App/Contents/Resources", "bin", "mpv.app", "Contents", "MacOS", "mpv"));
+
+    const mac23 = resolveMpvBinary({
+      platform: "darwin",
+      darwinMajor: 23,
+      env: {},
+      resourcesPath: "/App/Contents/Resources",
+      isExecutable: (p) => p.startsWith("/App/Contents/Resources") && p.endsWith("mpv.app/Contents/MacOS/mpv"),
+    });
+    expect(mac23).toBeNull();
   });
 });

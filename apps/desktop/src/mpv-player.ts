@@ -8,7 +8,7 @@
  *    named pipe, sets properties over IPC, and calls `["loadfile", url, "replace"]`.
  *  - After `file-loaded`, switches `idle=yes` over IPC so real `mpv` stays alive through
  *    transient `end-file (reason: "error")` to execute up to 3x in-window URL-refresh reloads,
- *    and explicitly sends IPC `quit` on EOF or unrecoverable error so windows never hang!
+ *    with in-window replay for Cinema, or IPC `quit` on legacy EOF or an unrecoverable error.
  *  - Dedicated zero-dep `MpvIpcClient` with sequential exponential-backoff connect (1 socket
  *    at a time, zero microtask error-handler window), UTF-8 resilient partial-chunk `\n` framing,
  *    `request_id` correlation, and single-fire `onClose`.
@@ -32,6 +32,19 @@ import {
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import {
+  choosePreferredAudioTrack,
+  extractAudioPreference,
+  FileAudioPreferenceStore,
+  normalizeAudioLanguage,
+  type AudioPreferenceStore,
+} from "./audio-preferences.js";
+import { CinemaOsc, cinemaArgs, cinemaSnapshot, externalMpvOptions, guardDesktopGeometry } from "./mpv-osc.js";
+import { cinemaLabel, type CinemaCatalog, type CinemaResolver, type ResolvedCinemaTrack } from "./cinema-catalog.js";
+import { loadfileSignature } from "./cinema-load.js";
+import { CinemaSession } from "./cinema-session.js";
+import type { CinemaArt } from "./cinema-stills.js";
+import type { CinemaInput } from "./cinema-types.js";
 import type { DevicePreferences } from "./device-preferences.js";
 import type { PlaybackReceipt } from "@media-track/workflow";
 import {
@@ -43,7 +56,15 @@ import {
   type MpvStructuredSubtitleRef,
 } from "./mpv-subtitles.js";
 
-export { orderMpvSubtitles, type MpvLocalSubtitleFile, type MpvStructuredSubtitleRef };
+export {
+  choosePreferredAudioTrack,
+  FileAudioPreferenceStore,
+  normalizeAudioLanguage,
+  orderMpvSubtitles,
+  type AudioPreferenceStore,
+  type MpvLocalSubtitleFile,
+  type MpvStructuredSubtitleRef,
+};
 
 export interface MpvQueueTrack {
   url: string;
@@ -63,6 +84,7 @@ export interface MpvQueueTrack {
 export interface MpvLaunchRequest {
   url: string;
   title: string;
+  cinema?: CinemaInput;
   startSeconds?: number;
   knownDurationSeconds?: number;
   headers?: Record<string, string>;
@@ -172,6 +194,8 @@ export interface MpvResolutionDeps {
 
 export interface MpvIpcMessage {
   event?: string;
+  args?: string[];
+  playlist_entry_id?: number;
   name?: string;
   id?: number;
   data?: unknown;
@@ -221,6 +245,21 @@ export function getMpvInstallHint(platform: NodeJS.Platform = process.platform):
   return "Linux：使用系统包管理器安装 mpv（如 sudo apt install mpv），安装后再次点击播放。";
 }
 
+function bundledMpvPath(
+  resourcesPath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+  darwinMajor?: number,
+): string | undefined {
+  if (!resourcesPath) return undefined;
+  if (platform === "win32") {
+    return path.join(resourcesPath, "bin", "mpv.exe");
+  }
+  if (platform === "darwin" && (darwinMajor ?? Number.parseInt(os.release(), 10)) >= 24) {
+    return path.join(resourcesPath, "bin", "mpv.app", "Contents", "MacOS", "mpv");
+  }
+  return undefined;
+}
+
 /**
  * Locate bundled or system `mpv` binary deterministically across macOS / Windows / Linux.
  * NEVER returns `iina-cli` (IINA uses its own URL scheme and rejects raw mpv IPC flags).
@@ -240,10 +279,10 @@ export function resolveMpvBinary(deps: MpvResolutionDeps = {}): string | null {
 
   if (deps.resourcesPath) {
     // mpv's official arm64 build for macOS 15+ needs its adjacent dylibs.
-    if (platform === "darwin" && (deps.darwinMajor ?? Number.parseInt(os.release(), 10)) >= 24) {
-      candidates.push(path.join(deps.resourcesPath, "bin", "mpv.app", "Contents", "MacOS", "mpv"));
-    }
-    candidates.push(path.join(deps.resourcesPath, "bin", exeName));
+    const bundled = bundledMpvPath(deps.resourcesPath, platform, deps.darwinMajor);
+    if (bundled) candidates.push(bundled);
+    const flatBundled = path.join(deps.resourcesPath, "bin", exeName);
+    if (flatBundled !== bundled) candidates.push(flatBundled);
   }
 
   if (platform === "darwin") {
@@ -485,6 +524,8 @@ export function formatIpcHttpHeaderFields(headers?: Record<string, string>): str
  */
 export function buildMpvArgs(input: {
   ipcPath: string;
+  cinemaDir?: string;
+  supported?: Set<string>;
   userAgent?: string;
   playbackPreferences?: MpvPlaybackPreferences;
 }): string[] {
@@ -494,6 +535,7 @@ export function buildMpvArgs(input: {
   return [
     "--no-config",
     "--load-scripts=no",
+    ...(input.cinemaDir ? cinemaArgs(input.cinemaDir, input.supported) : []),
     "--resume-playback=no",
     "--title=${media-title} · Mediary",
     "--idle=once",
@@ -568,6 +610,7 @@ export function applyMpvIpcMessage(state: MpvSessionState, msg: MpvIpcMessage): 
     // error. Only the final end-file reason can confirm EOF and advance.
     if (reason === "eof") {
       state.eofReached = true;
+      state.seeking = false;
       return "eof";
     }
     if (reason === "error") {
@@ -798,6 +841,7 @@ export class MpvIpcClient {
     let msg: MpvIpcMessage;
     try {
       msg = JSON.parse(line) as MpvIpcMessage;
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
     } catch {
       return;
     }
@@ -880,9 +924,15 @@ export interface MpvLaunchOptions {
   authorize?: () => boolean;
   binaryPath?: string;
   resourcesPath?: string;
+  cinemaDir?: string;
+  catalog?: CinemaCatalog;
+  artwork?: CinemaArt;
+  resolveCinemaTrack?: CinemaResolver;
+  oscTimeoutMs?: number;
   customBinaryPath?: string;
   userAgent?: string;
   playbackPreferences?: MpvPlaybackPreferences;
+  audioPreferences?: AudioPreferenceStore;
   connectTimeoutMs?: number;
   maxUrlRefreshRetries?: number;
   /** Override escalation timeouts for fast deterministic tests. */
@@ -897,7 +947,7 @@ export interface MpvLaunchOptions {
   /** Optional hook to resolve a fresh URL on transient `end-file` error retries. */
   resolveFreshUrl?: (currentUrl: string, attempt: number) => Promise<string> | string;
   /** Optional hook invoked after EOF final-progress flush to hot-load the next episode inside the same mpv window. */
-  resolveNextTrack?: () => Promise<{ track: MpvQueueTrack; onCleanup?: () => void } | null>;
+  resolveNextTrack?: () => Promise<ResolvedCinemaTrack | null>;
 }
 
 interface ActiveSession {
@@ -950,12 +1000,36 @@ export class MpvPlayerManager {
   private launchGeneration = 0;
   private readonly itemProgressQueues = new Map<string, Promise<void>>();
   private readonly itemProgressGenerations = new Map<string, number>();
+  private readonly itemPendingCheckpoints = new Map<string, {
+    positionSeconds: number; durationSeconds: number; played: boolean; gen: number;
+  }>();
 
   private claimItemGeneration(session: ActiveSession, track: MpvTrackIdentity): void {
     const itemKey = progressItemKey(track);
     const nextGen = (this.itemProgressGenerations.get(itemKey) ?? 0) + 1;
     this.itemProgressGenerations.set(itemKey, nextGen);
     session.itemGenerations.set(itemKey, nextGen);
+  }
+
+  private async waitForItemProgress(track: MpvTrackIdentity, signal: AbortSignal, timeoutMs = 2_500): Promise<boolean> {
+    const pending = this.itemProgressQueues.get(progressItemKey(track));
+    if (!pending) return true;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    await Promise.race([
+      pending.then(() => { settled = true; }, () => { settled = true; }),
+      new Promise<void>((resolve) => {
+        onAbort = resolve;
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    });
+    return settled;
   }
 
   private queueProgress(session: ActiveSession, event: MpvProgressEvent["event"]): Promise<void> {
@@ -970,6 +1044,12 @@ export class MpvPlayerManager {
     const itemGen = session.itemGenerations.get(itemKey) ?? this.itemProgressGenerations.get(itemKey) ?? 0;
     const prevItem = this.itemProgressQueues.get(itemKey) ?? Promise.resolve();
     const prevSession = session.progressQueue;
+    this.itemPendingCheckpoints.set(itemKey, {
+      positionSeconds: payload.positionSeconds,
+      durationSeconds: payload.durationSeconds,
+      played: payload.played,
+      gen: itemGen,
+    });
     // Serialize sends per item across sessions so an in-flight old close can never
     // overtake a replacement session's newer checkpoint, and drop queued stale writes.
     const run = async () => {
@@ -988,6 +1068,9 @@ export class MpvPlayerManager {
     void task.finally(() => {
       if (this.itemProgressQueues.get(itemKey) === task) {
         this.itemProgressQueues.delete(itemKey);
+        if (this.itemPendingCheckpoints.get(itemKey)?.gen === itemGen) {
+          this.itemPendingCheckpoints.delete(itemKey);
+        }
       }
     });
     return task;
@@ -1186,7 +1269,7 @@ export class MpvPlayerManager {
       options.onCleanup?.();
       return { ok: false, error: "需要联网确认通行证" };
     }
-    const binary =
+    let binary =
       options.binaryPath ??
       resolveMpvBinary({
         ...(options.resourcesPath ? { resourcesPath: options.resourcesPath } : {}),
@@ -1231,6 +1314,26 @@ export class MpvPlayerManager {
       return { ok: false, error: "已切换至新的播放任务" };
     }
 
+    const bundled = bundledMpvPath(options.resourcesPath);
+    let supported: Set<string> | undefined;
+    if (options.cinemaDir && binary !== bundled && !options.spawnImpl) {
+      supported = await externalMpvOptions(binary).catch(() => new Set<string>());
+      if (myGen !== this.launchGeneration || !authorized()) {
+        options.onCleanup?.();
+        return { ok: false, error: "已切换至新的播放任务或播放权限已过期" };
+      }
+      if (!supported.has("--osc")) {
+        // With Lua compiled out there may be no built-in OSC either. Do
+        // not give this binary media or launch an uncontrollable window.
+        if (!bundled || !defaultIsExecutable(bundled)) {
+          options.onCleanup?.();
+          return { ok: false, error: "外部 mpv 未提供原生控制器，请检查播放器版本。" };
+        }
+        binary = bundled;
+        supported = new Set(["--osc", "--autofit", "--autofit-smaller", "--keepaspect-window",
+          "--auto-window-resize", "--hidpi-window-scale", "--drag-and-drop"]);
+      }
+    }
     const sessionId = this.nextSessionId++;
     let ipcPath: string;
     let createdSocketDir: string | undefined;
@@ -1247,6 +1350,8 @@ export class MpvPlayerManager {
     }
     const args = buildMpvArgs({
       ipcPath,
+      ...(options.cinemaDir ? { cinemaDir: options.cinemaDir } : {}),
+      ...(supported ? { supported } : {}),
       ...(options.userAgent ? { userAgent: options.userAgent } : {}),
       ...(options.playbackPreferences ? { playbackPreferences: options.playbackPreferences } : {}),
     });
@@ -1260,12 +1365,10 @@ export class MpvPlayerManager {
     let stderrRing = "";
     // The macOS Vulkan loader otherwise also discovers system/Homebrew
     // MoltenVK drivers. Loading two Obj-C implementations can abort at launch.
-    const bundledMac = options.resourcesPath &&
-      binary === path.join(options.resourcesPath, "bin", "mpv.app", "Contents", "MacOS", "mpv");
     const driver = path.resolve(path.dirname(binary), "../Resources/vulkan/icd.d/MoltenVK_icd.json");
     const proc = spawnFn(binary, args, {
       stdio: ["ignore", "ignore", "pipe"],
-      ...(bundledMac ? { env: { ...process.env, VK_DRIVER_FILES: driver } } : {}),
+      ...(process.platform === "darwin" && binary === bundled ? { env: { ...process.env, VK_DRIVER_FILES: driver } } : {}),
     });
 
     let activeTrack: MpvQueueTrack = {
@@ -1383,6 +1486,10 @@ export class MpvPlayerManager {
     let subtitleLoad = 0;
     let manualSubtitle: string | null | undefined;
     let watchSubtitle: ((tracks: unknown) => void) | undefined;
+    let audioAttached = false;
+    let audioLoad = 0;
+    let applyingAudio = false;
+    let automaticAid: number | undefined;
     let urlRefreshRetries = 0;
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
@@ -1430,7 +1537,7 @@ export class MpvPlayerManager {
       if (options.onProgress) void this.queueProgress(session, event);
     };
 
-    const attachSubtitlesViaIpc = async () => {
+    const attachSubtitlesViaIpc = async (initialSidOff = subtitlePreference === "off") => {
       if (subtitlesAttached || !ipc.connected || abortController.signal.aborted) return;
       subtitlesAttached = true;
 
@@ -1440,6 +1547,7 @@ export class MpvPlayerManager {
         !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
       const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
       if (!current()) return;
+      if (osc.enabled && Array.isArray(tracks)) cinema.updateTracks(tracks);
       const locals = track.localSubtitles ?? [];
       const choices = orderMpvSubtitles([...embeddedSubtitles(tracks), ...locals], subtitlePreference);
       const identity = (sub: (typeof choices)[number]) => "sid" in sub ? sub.identity : sub.localPath;
@@ -1470,7 +1578,7 @@ export class MpvPlayerManager {
           // off). Check after every download, right before changing selection.
           const mode = await ipc.sendCommand(["get_property", "options/sid"], 2_000).catch(() => null);
           if (!current()) return;
-          decided = mode !== (subtitlePreference === "off" ? false : "auto");
+          decided = mode !== (initialSidOff ? false : "auto");
         }
         if ("sid" in sub) {
           if (!decided) {
@@ -1495,6 +1603,64 @@ export class MpvPlayerManager {
           await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
         }
       }
+    };
+
+    const applyPreferredAudioViaIpc = async () => {
+      if (audioAttached || !ipc.connected || abortController.signal.aborted) return;
+      audioAttached = true;
+
+      const track = activeTrack;
+      const load = ++audioLoad;
+      applyingAudio = true;
+      automaticAid = undefined;
+      const current = () => authorized() && load === audioLoad && track === activeTrack &&
+        !abortController.signal.aborted && ipc.connected && !session.endedEventEmitted;
+      try {
+        const tracks = await ipc.sendCommand(["get_property", "track-list"], 2_000).catch(() => undefined);
+        if (!current() || !Array.isArray(tracks)) return;
+        const saved = options.audioPreferences?.get(session.currentTrack);
+        const chosen = choosePreferredAudioTrack(tracks, saved);
+        if (!chosen) return;
+        let resolvedAid = chosen.selectedAid ?? chosen.aid;
+        if (chosen.aid !== chosen.selectedAid) {
+          const switched = await ipc.sendCommand(["set_property", "aid", chosen.aid], 2_000)
+            .then(() => true, () => false);
+          if (!current()) return;
+          if (switched) {
+            resolvedAid = chosen.aid;
+            if (osc.enabled) {
+              cinema.updateTracks(tracks.map((t) =>
+                t && typeof t === "object" && (t as { type?: unknown }).type === "audio"
+                  ? { ...(t as Record<string, unknown>), selected: (t as { id?: unknown }).id === chosen.aid }
+                  : t,
+              ));
+            }
+          }
+        }
+        automaticAid = resolvedAid;
+      } finally {
+        if (load === audioLoad) applyingAudio = false;
+      }
+    };
+
+    const watchAudio = (updated: unknown) => {
+      if (applyingAudio || automaticAid === undefined || !Array.isArray(updated)) return;
+      const selected = updated.find(
+        (t): t is Record<string, unknown> & { id: number } =>
+          Boolean(
+            t &&
+            typeof t === "object" &&
+            (t as { type?: unknown }).type === "audio" &&
+            (t as { selected?: unknown }).selected === true &&
+            typeof (t as { id?: unknown }).id === "number" &&
+            Number.isSafeInteger((t as { id?: number }).id) &&
+            (t as { id: number }).id > 0,
+          ),
+      );
+      if (!selected || selected.id === automaticAid) return;
+      automaticAid = selected.id;
+      const pref = extractAudioPreference(selected);
+      if (pref) options.audioPreferences?.set(session.currentTrack, pref);
     };
 
     // A track has exactly one terminal outcome. An acknowledged loadfile
@@ -1539,6 +1705,7 @@ export class MpvPlayerManager {
       }
 
       subtitlesAttached = false;
+      audioAttached = false;
       const shouldReset = shouldResetResumeOnStartup(resumePos, state.durationSeconds);
       try {
         await ipc.sendCommand(
@@ -1554,15 +1721,140 @@ export class MpvPlayerManager {
     };
 
     let advancingTrack = false;
+    let entry: number | undefined;
+    let speed: number = options.playbackPreferences?.speed ?? 1;
+    let streamRecovery = false;
+    const live = () => !abortController.signal.aborted && this.session?.id === sessionId && ipc.connected && authorized();
+    const osc = new CinemaOsc(ipc, sessionId);
+
+    // Both explicit choices and real EOF use the same track/progress handoff.
+    // A different cut of the same episode keeps its writer and ordering.
+    const adoptTrack = (resolved: ResolvedCinemaTrack, newEpisode: boolean) => {
+      const prevCleanup = activeTrackCleanup;
+      const previous = activeTrack;
+      activeTrack = resolved.track;
+      activeTrackCleanup = resolved.onCleanup;
+      session.currentTrack = toTrackIdentity(activeTrack);
+      if (newEpisode) {
+        this.claimItemGeneration(session, session.currentTrack);
+        session.clientSessionId = randomBytes(16).toString("hex");
+        manualSubtitle = undefined;
+      } else if (manualSubtitle) {
+        const old = previous.localSubtitles?.find(sub => sub.localPath === manualSubtitle);
+        if (old) manualSubtitle = old.id ? activeTrack.localSubtitles?.find(sub => sub.id === old.id)?.localPath : undefined;
+      }
+      try { prevCleanup?.(); } catch { /* best effort */ }
+      session.clockSeen = false;
+      session.finalFlushPromise = null;
+      session.endedEventEmitted = false;
+      subtitlesAttached = false;
+      watchSubtitle = undefined;
+      audioAttached = false;
+      audioLoad += 1;
+      applyingAudio = false;
+      automaticAid = undefined;
+      urlRefreshRetries = 0;
+      lastEmitAt = 0;
+      lastSentPosition = 0;
+      progressAnchorAtMs = 0;
+      progressAnchorPos = -1;
+      lastObservedPos = -1;
+      seekSawPosition = false;
+      seekHadClock = false;
+      seekStartPosition = null;
+      Object.assign(state, createInitialSessionState(activeTrack.startSeconds));
+    };
+    let hasLoadfileIndex = true;
+    const resolveForCinema: CinemaResolver | undefined = options.resolveCinemaTrack
+      ? async (target, cancel) => {
+          const targetTrack: MpvTrackIdentity = {
+            title: target.episode.title,
+            embyItemId: target.episode.itemId,
+            ...(options.catalog?.tmdbId !== undefined ? { tmdbId: options.catalog.tmdbId } : {}),
+            ...(options.catalog?.mediaType ? { mediaType: options.catalog.mediaType } : {}),
+            seasonNumber: target.episode.seasonNumber,
+            episodeNumber: target.episode.episodeNumber,
+          };
+          const targetKey = progressItemKey(targetTrack);
+          const isSameEpisode = targetKey === progressItemKey(session.currentTrack);
+          let drained = true;
+          if (!isSameEpisode) {
+            drained = await this.waitForItemProgress(targetTrack, cancel);
+            if (cancel.aborted || !live()) return null;
+          }
+          const resolved = await options.resolveCinemaTrack!(target, cancel);
+          if (!resolved || isSameEpisode || drained) return resolved;
+          const pending = this.itemPendingCheckpoints.get(targetKey);
+          if (!pending) return resolved;
+          const fallbackStart = pending.played || shouldResetResumeOnStartup(pending.positionSeconds, pending.durationSeconds)
+            ? 0
+            : pending.positionSeconds;
+          return { ...resolved, track: { ...resolved.track, startSeconds: fallbackStart } };
+        }
+      : undefined;
+    const cinema = new CinemaSession({
+      ipc, osc, catalog: options.catalog, resolve: resolveForCinema, artwork: options.artwork,
+      signal: abortController.signal, state, live, title: () => activeTrack.title,
+      controls: () => ({ speed, off: manualSubtitle === null || subtitlePreference === "off", entry }),
+      defaultSubtitlesOff: () => subtitlePreference === "off",
+      savedAudioPreference: (track) => options.audioPreferences?.get(track),
+      loadfileIndex: () => hasLoadfileIndex,
+      beforeReplace: () => {
+        subtitleLoad++;
+        watchSubtitle = undefined;
+        audioLoad++;
+        applyingAudio = false;
+        automaticAid = undefined;
+      },
+      commit: (resolved, loaded, paused, newEpisode, appliedAid) => {
+        if (newEpisode && session.clockSeen && state.durationSeconds > 0 && !session.finalFlushPromise) {
+          void this.queueProgress(session, "close");
+        }
+        adoptTrack(resolved, newEpisode);
+        audioAttached = true;
+        automaticAid = appliedAid;
+        entry = loaded.entry;
+        Object.assign(state, { fileLoaded: true, paused, positionSeconds: loaded.position, durationSeconds: loaded.duration });
+        session.clockSeen = loaded.position > 0;
+        options.onEvent?.({ type: "started", ...session.currentTrack });
+        void attachSubtitlesViaIpc(loaded.subtitlesOff);
+        emitPeriodic("timeupdate");
+      },
+      fail: failStreamAndQuit,
+    });
 
     ipc.onEvent((msg) => {
-      if (this.session?.id !== sessionId || session.endedEventEmitted || !authorized()) return;
-      if (msg.event === "property-change" && msg.name === "track-list") watchSubtitle?.(msg.data);
+      if (!live()) return;
+      if (msg.event === "client-message") {
+        const intent = osc.intent(msg);
+        if (intent && !advancingTrack && !streamRecovery && (!session.endedEventEmitted || cinema.finished)) {
+          void cinema.choose(intent).catch(() => osc.result(intent.requestId, { state: "failed", code: "unavailable" }));
+        }
+        return;
+      }
+      if (cinema.loading || session.endedEventEmitted) return;
+      if (msg.event === "start-file") entry = msg.playlist_entry_id;
+      if (msg.event === "end-file" && entry !== undefined && msg.playlist_entry_id !== undefined &&
+          entry !== msg.playlist_entry_id) return;
+      if (msg.event === "end-file" && ((advancingTrack && state.fileLoaded) ||
+          (streamRecovery && msg.reason === "stop"))) return;
+      if (msg.event === "property-change" && msg.name === "speed" && typeof msg.data === "number" && msg.data > 0) speed = msg.data;
+      if (msg.event === "property-change" && msg.name === "track-list" && state.fileLoaded) {
+        watchSubtitle?.(msg.data);
+        if (!advancingTrack && !streamRecovery) watchAudio(msg.data);
+        if (osc.enabled) cinema.updateTracks(msg.data);
+      }
       const wasSeeking = state.seeking;
       const prevPosBeforeMsg = state.positionSeconds;
-      const kind = applyMpvIpcMessage(state, msg);
+      // mpv 0.42 can deliver seek → time-pos → seeking=true → playback-restart
+      // → seeking=false, with no further clock while paused. Capture the old
+      // value on the seek event, before the first changed time-pos is lost.
+      const explicitSeek = msg.event === "seek" && state.fileLoaded && session.clockSeen;
+      const kind = applyMpvIpcMessage(state, explicitSeek || (msg.event === "playback-restart" && wasSeeking)
+        ? { event: "property-change", name: "seeking", data: explicitSeek } : msg);
       if (kind === "file_loaded") {
         advancingTrack = false;
+        streamRecovery = false;
         progressAnchorAtMs = 0;
         progressAnchorPos = -1;
         lastObservedPos = -1;
@@ -1572,16 +1864,18 @@ export class MpvPlayerManager {
         // Do NOT reset `urlRefreshRetries = 0` here: a stream that emits `file-loaded` and
         // immediately fails with `end-file (error)` would otherwise retry forever.
         // Switch to `idle=yes` after first load so real mpv stays open on transient `end-file (error)`
-        // and across seamless next-episode transitions! We explicitly send `quit` on final EOF/error.
+        // and across next-episode transitions. Cinema can also replay the final episode.
         void ipc.sendCommand(["set_property", "idle", "yes"], 2_000).catch(() => undefined);
         options.onEvent?.({
           type: "started",
           ...session.currentTrack,
         });
         void attachSubtitlesViaIpc();
+        void applyPreferredAudioViaIpc();
+        cinema.publish();
         return;
       }
-      if (msg.event === "property-change" && msg.name === "seeking" && !wasSeeking && state.seeking) {
+      if (!wasSeeking && state.seeking) {
         seekSawPosition = false;
         seekHadClock = session.clockSeen;
         seekStartPosition = prevPosBeforeMsg;
@@ -1612,18 +1906,28 @@ export class MpvPlayerManager {
       }
       if (kind === "eof") {
         if (advancingTrack || !state.fileLoaded) return;
+        state.seeking = false;
+        seekSawPosition = false;
+        seekHadClock = false;
+        seekStartPosition = null;
         advancingTrack = true;
+        cinema.cancel();
         subtitleLoad += 1;
         void (async () => {
           await this.flushFinalProgress(session, 2_500);
+          const target = cinema.automaticNext();
+          const resolveNext = options.catalog
+            ? async () => target && options.resolveCinemaTrack
+              ? options.resolveCinemaTrack(target, abortController.signal) : null
+            : options.resolveNextTrack;
           if (
-            options.resolveNextTrack &&
+            resolveNext &&
             authorized() &&
             ipc.connected &&
             !abortController.signal.aborted &&
             this.session?.id === sessionId
           ) {
-            const nextResolved = await options.resolveNextTrack().catch(() => null);
+            const nextResolved = await resolveNext().catch(() => null);
             if (
               nextResolved &&
               authorized() &&
@@ -1634,42 +1938,10 @@ export class MpvPlayerManager {
             ) {
               // Notify UI that the finished episode completed (`played: true`) before swapping track
               emitEndedOnce("eof_next", true);
+              cinema.recordEpisodeProgress(session.currentTrack.embyItemId, state.positionSeconds, state.durationSeconds, true);
 
-              const prevCleanup = activeTrackCleanup;
-              activeTrack = nextResolved.track;
-              activeTrackCleanup = nextResolved.onCleanup;
-              session.currentTrack = toTrackIdentity(activeTrack);
-              this.claimItemGeneration(session, session.currentTrack);
-              session.clientSessionId = randomBytes(16).toString("hex");
-              session.clockSeen = false;
-              lastEmitAt = 0;
-              lastSentPosition = 0;
-              seekSawPosition = false;
-              seekHadClock = false;
-              seekStartPosition = null;
-              try {
-                prevCleanup?.();
-              } catch {
-                // ignore previous subtitle temp dir cleanup errors
-              }
-
-              // Reset per-track state for the new episode inside the SAME open mpv window
-              session.finalFlushPromise = null;
-              session.endedEventEmitted = false;
-              subtitlesAttached = false;
-              manualSubtitle = undefined;
-              urlRefreshRetries = 0;
-              progressAnchorAtMs = 0;
-              progressAnchorPos = -1;
-              lastObservedPos = -1;
-              state.fileLoaded = false;
-              state.eofReached = false;
-              state.endFileReason = null;
-              state.positionSeconds = nextResolved.track.startSeconds ?? 0;
-              state.durationSeconds = 0;
-              state.paused = false;
-              state.seeking = false;
-
+              adoptTrack(nextResolved, true);
+              cinema.adopt(target);
               const nextShouldReset = shouldResetResumeOnStartup(
                 nextResolved.track.startSeconds,
                 nextResolved.track.knownDurationSeconds,
@@ -1702,6 +1974,7 @@ export class MpvPlayerManager {
           }
           advancingTrack = false;
           emitEndedOnce("eof", true);
+          if (cinema.finish()) return;
           if (ipc.connected) {
             void ipc.sendCommand(["quit"], 1_000).catch(() => undefined);
           }
@@ -1723,6 +1996,8 @@ export class MpvPlayerManager {
       }
       if (kind === "end_error") {
         if (state.fileLoaded) {
+          streamRecovery = true;
+          cinema.adopt();
           subtitleLoad += 1;
           void attemptStreamRecovery();
         } else {
@@ -1767,6 +2042,23 @@ export class MpvPlayerManager {
         return { ok: false, error: "已切换至新的播放任务" };
       }
 
+      if (options.cinemaDir) {
+        let oscSupported = !supported || supported.has("--script");
+        if (binary !== bundled) {
+          const cmdList = await ipc.sendCommand(["get_property", "command-list"], 1500).catch(() => undefined);
+          const sig = loadfileSignature(cmdList);
+          hasLoadfileIndex = sig.hasIndex;
+          if (!sig.supported) oscSupported = false;
+        }
+        await Promise.all([
+          guardDesktopGeometry(ipc),
+          osc.start(abortController.signal, options.oscTimeoutMs, oscSupported),
+        ]);
+        if (!live()) throw new Error("Playback authorization changed");
+        await osc.snapshot(cinemaSnapshot(options.catalog, options.catalog?.initial, activeTrack.title, [], false));
+        await ipc.sendCommand(["observe_property", 6, "speed"]);
+      }
+
       // Observe key playback properties
       await ipc.sendCommand(["observe_property", 1, "time-pos"]);
       await ipc.sendCommand(["observe_property", 2, "duration"]);
@@ -1778,7 +2070,7 @@ export class MpvPlayerManager {
       await ipc.sendCommand([
         "set_property",
         "force-media-title",
-        sanitizeMpvHeaderValue(request.title || "巡影播放"),
+        cinemaLabel(request.title, 200) || "巡影播放",
       ]);
 
       const shouldReset = shouldResetResumeOnStartup(request.startSeconds, request.knownDurationSeconds);

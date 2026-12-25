@@ -43,11 +43,19 @@ export function protectedKey(storage: SystemStorage, root: string, operation: st
   return value.slice(id.length + 1);
 }
 
-export function attachProtectedKeys(child: ChildProcess, storage: SystemStorage, root: string) {
+export function attachProtectedKeys(
+  child: ChildProcess,
+  storage: SystemStorage,
+  root: string,
+  onDestroy?: (id: string) => void,
+) {
   child.on("message", (msg: { type?: string; operation?: string; id?: string; requestId?: string } | null) => {
     if (msg?.type !== "sync:key" || !child.connected || !msg.requestId) return;
     let key: string | undefined;
-    try { key = protectedKey(storage, root, msg.operation ?? "", msg.id ?? ""); } catch { /* fail closed */ }
+    try {
+      key = protectedKey(storage, root, msg.operation ?? "", msg.id ?? "");
+      if (msg.operation === "destroy" && typeof msg.id === "string") onDestroy?.(msg.id);
+    } catch { /* fail closed */ }
     child.send({ type: "sync:key-result", requestId: msg.requestId, key }, () => {});
   });
 }

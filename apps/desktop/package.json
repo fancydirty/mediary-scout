@@ -5,9 +5,9 @@
   "type": "commonjs",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/verify-cinema.cjs && tsc -p tsconfig.json",
     "start": "electron .",
-    "dist": "node scripts/prepare-mpv.cjs && electron-builder --config electron-builder.yml"
+    "dist": "node scripts/verify-cinema.cjs && node scripts/prepare-mpv.cjs && electron-builder --config electron-builder.yml"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1"

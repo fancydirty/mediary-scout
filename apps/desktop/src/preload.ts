@@ -20,6 +20,7 @@ export interface DesktopMpvQueueItem {
 export interface DesktopMpvPlayInput {
   url: string;
   title: string;
+  cinema?: import("./cinema-types.js").CinemaInput;
   startSeconds?: number;
   knownDurationSeconds?: number;
   headers?: Record<string, string>;

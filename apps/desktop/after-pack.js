@@ -2,6 +2,7 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { assets } = require("./scripts/prepare-mpv.cjs");
+const { verifyCinema } = require("./scripts/verify-cinema.cjs");
 const { flipFuses, FuseVersion, FuseV1Options } = require("@electron/fuses");
 
 exports.default = async function afterPack(context) {
@@ -15,6 +16,7 @@ exports.default = async function afterPack(context) {
     ? path.join(context.appOutDir, productName + ".app", "Contents", "Resources")
     : path.join(context.appOutDir, "resources");
   const target = assets[platform + "-" + process.arch];
+  verifyCinema(path.join(resources, "cinema"));
   // electron-builder strips .gitkeep even under extraResources. Two of those
   // files are part of the macOS signature, so preserve the upstream tree.
   const bin = path.join(resources, "bin");
