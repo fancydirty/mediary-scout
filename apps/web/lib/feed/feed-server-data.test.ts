@@ -1103,4 +1103,51 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       libSpy.mockRestore();
     }
   });
+
+  it("masks standalone 115 providerUid and physical storage id in frozenDrives (R3.11)", async () => {
+    const { settingsDriveId } = await import("../settings-drive");
+    const { maskProviderUid } = await import("../mask-provider-uid");
+    const repo = new InMemoryWorkflowRepository();
+    const uid = "9988776655443322";
+    const rawId = `pan115_${uid}`;
+    await repo.upsertConnectedStorage({
+      id: rawId,
+      accountId: "acct_1",
+      provider: "pan115",
+      providerUid: uid,
+      label: `115 主力 ${uid}`,
+      payload: {},
+      createdAt: new Date().toISOString(),
+    });
+    await repo.setConnectedStorageStatus(rawId, "frozen", "expired", new Date().toISOString());
+    const getRepoSpy = vi.spyOn(workflowRuntimeMod, "getWorkflowRepository").mockReturnValue(repo);
+    const getAccountSpy = vi.spyOn(workflowRuntimeMod, "getCurrentAccountId").mockResolvedValue("acct_1");
+    const libSpy = vi.spyOn(cinemaLibraryMod, "getCinemaLibraryData").mockResolvedValue({
+      continueWatching: [],
+      posterEntries: [],
+      inProgress: [],
+      libraryCount: 0,
+      hasSpaceAttention: false,
+      rawProgressRows: [],
+      rawStorages: await repo.listConnectedStorages("acct_1"),
+      rawNotifications: [],
+      rawTrackedStates: [],
+    });
+
+    try {
+      const pageData = await getFeedPageData();
+      const expectedRef = settingsDriveId(rawId, uid);
+      expect(expectedRef).toMatch(/^ref_/);
+      expect(pageData.frozenDrives).toEqual([
+        { id: expectedRef, label: maskProviderUid(uid) },
+      ]);
+      const serialized = JSON.stringify(pageData);
+      expect(serialized).not.toContain(uid);
+      expect(serialized).not.toContain(rawId);
+    } finally {
+      getRepoSpy.mockRestore();
+      getAccountSpy.mockRestore();
+      libSpy.mockRestore();
+    }
+  });
 });

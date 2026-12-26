@@ -193,6 +193,65 @@ export async function resolveAndValidateLlmEndpoint(
   });
 }
 
+function limitResponseBody(res: Response, maxResponseBytes?: number, signal?: AbortSignal): Response {
+  if (!maxResponseBytes || !res.body) return res;
+  const source = res.body;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let totalBytes = 0;
+  let onAbort: (() => void) | undefined;
+  const cleanup = () => {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+    onAbort = undefined;
+  };
+  const bounded = new ReadableStream<Uint8Array>({
+    start(controller) {
+      reader = source.getReader();
+      if (signal) {
+        onAbort = () => {
+          void reader?.cancel(abortReason(signal)).catch(() => undefined);
+          try { controller.error(abortReason(signal)); } catch { /* already closed */ }
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    },
+    async pull(controller) {
+      if (!reader) return;
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          cleanup();
+          controller.close();
+          return;
+        }
+        totalBytes += next.value.byteLength;
+        if (totalBytes > maxResponseBytes) {
+          cleanup();
+          void reader.cancel().catch(() => undefined);
+          controller.error(new Error("Response body exceeded size limit"));
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (error) {
+        cleanup();
+        try { controller.error(error); } catch { /* already closed */ }
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      await reader?.cancel(reason).catch(() => undefined);
+    },
+  });
+  return new Response(bounded, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
 export async function fetchPinnedLlmEndpoint(
   targetUrl: string,
   pinned: PinnedEndpointAddress,
@@ -202,6 +261,7 @@ export async function fetchPinnedLlmEndpoint(
     body?: string | Uint8Array;
     signal?: AbortSignal;
     maxResponseBytes?: number;
+    stream?: boolean;
   },
 ): Promise<Response> {
   if (testFetchOverride) {
@@ -240,7 +300,7 @@ export async function fetchPinnedLlmEndpoint(
     if (res.status >= 300 && res.status < 400) {
       throw new TypeError("Redirect disallowed (redirect: error)");
     }
-    return res;
+    return limitResponseBody(res, init.maxResponseBytes, init.signal);
   }
   return fetchWithPinnedAddress(targetUrl, pinned, init);
 }
@@ -414,6 +474,8 @@ async function serializeFetchBodyAndHeaders(
  * environment, routes through global `fetch` while still enforcing DNS validation + `redirect: "error"`.
  */
 export function createPinnedEndpointFetch(options: {
+  maxResponseBytes?: number;
+  streamResponse?: boolean;
   allowedOriginUrl?: string;
   requireHttps?: boolean;
   blockPrivateAndLoopback?: boolean;
@@ -435,11 +497,12 @@ export function createPinnedEndpointFetch(options: {
     }
 
     if (hasOutboundHttpProxyEnv() && !getLlmPinnedFetchForTests()) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
       const res = await fetch(input, { ...(init ?? {}), redirect: "error" });
       if (res.status >= 300 && res.status < 400) {
         throw new TypeError("Redirect disallowed (redirect: error)");
       }
-      return res;
+      return limitResponseBody(res, options.maxResponseBytes, signal);
     }
 
     const baseHeaders = normalizeRequestHeaders(
@@ -453,6 +516,8 @@ export function createPinnedEndpointFetch(options: {
     );
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const res = await fetchPinnedLlmEndpoint(targetUrl, check.pinned, {
+      ...(options.streamResponse ? { stream: true } : {}),
+      ...(options.maxResponseBytes ? { maxResponseBytes: options.maxResponseBytes } : {}),
       method,
       headers,
       ...(body !== undefined ? { body } : {}),

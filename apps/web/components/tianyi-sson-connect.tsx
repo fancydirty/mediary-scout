@@ -6,6 +6,8 @@ import { useRouter } from "../lib/use-router";
 import { connectTianyiSsonAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { Button } from "./ui/button";
+import { settingsNoAutofill } from "../lib/settings-inputs";
+import type { LoginTarget } from "./drive-qr";
 
 const CODE_CHIP =
   "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
@@ -14,7 +16,7 @@ const CODE_CHIP =
  * 天翼手动 SSON 连接 —— 扫码登录(TianyiQrConnect)的折叠回退。用户从 cloud.189.cn
  * 的浏览器 cookie 里复制 SSON 的值粘贴进来,服务端用它走 loginBySsoCooike 换全套 session。
  */
-export function TianyiSsonConnect() {
+export function TianyiSsonConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [sson, setSson] = useState("");
   const [isPending, startTransition] = useTransition();
@@ -25,12 +27,12 @@ export function TianyiSsonConnect() {
       // 必须 catch:server action 会 throw(demo 门禁、运行时错误、网络中断),
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
-        () => connectTianyiSsonAction(sson),
-        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
+        () => connectTianyiSsonAction(sson, expected),
+        (msg) => setResult({ ok: false, text: msg }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
+      setResult({ ok: res.ok, text: res.message });
       if (res.ok) {
         setSson("");
         router.refresh();
@@ -58,7 +60,8 @@ export function TianyiSsonConnect() {
         </a>
       </p>
       <textarea
-        className="m2-textarea font-mono text-xs"
+        className="m2-textarea m2-secret-masked font-mono text-xs"
+        {...settingsNoAutofill}
         value={sson}
         onChange={(event) => setSson(event.target.value)}
         placeholder="把 SSON cookie 的值粘到这里"

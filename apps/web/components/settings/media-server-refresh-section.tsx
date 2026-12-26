@@ -1,65 +1,25 @@
 import { connection } from "next/server";
-import { RefreshCw } from "lucide-react";
-import {
-  MEDIA_SERVER_SETTING_KEYS,
-  parseMediaServerDelaySeconds,
-  readMediaServerConfig,
-} from "@media-track/workflow";
-import { ServiceBlock } from "../service-block";
-import { MediaServerRefreshForm } from "../media-server-refresh-form";
+import { MEDIA_SERVER_SETTING_KEYS, readMediaServerConfig } from "@media-track/workflow";
+import { cueMemoryScope } from "../../lib/cue/memory-scope";
+import { isDemoMode } from "../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
-import { getAccountScopedSettings, getCurrentAccountId } from "../../lib/workflow-runtime";
+import { canManageCinema } from "../../lib/sync/access";
+import { getAccountScopedSettings, getCurrentAccountId, getWorkflowRepository } from "../../lib/workflow-runtime";
+import { MediaServerRefreshForm } from "../media-server-refresh-form";
 
-/**
- * External Emby / Jellyfin / Plex / Webhook refresh section under Settings -> 播放.
- * Fail-closed: returns null for unauthenticated remote callers so global settings and
- * MEDIA_TRACK_{EMBY,JELLYFIN,PLEX,MEDIA_WEBHOOK}_* env vars are never leaked.
- */
 export async function MediaServerRefreshSection({ configuredOnly = false }: { configuredOnly?: boolean } = {}) {
   await connection();
-  if (!(await resolveCurrentIsOwner())) return null;
-  const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const [embyUrl, embyKey, jellyfinUrl, jellyfinKey, plexUrl, plexToken, webhookUrl, delayRaw, effective] =
-    await Promise.all([
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyApiKey),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexToken),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.webhookUrl),
-      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.delaySeconds),
-      readMediaServerConfig(repository),
-    ]);
-
-  const hasAnyMediaServerConfigured = Boolean(
-    effective.emby || effective.jellyfin || effective.plex || effective.webhookUrl,
-  );
-
-  // Preserve controls for existing targets so their owner can still disable them.
-  if (configuredOnly && !hasAnyMediaServerConfigured && !embyUrl && !jellyfinUrl && !plexUrl && !webhookUrl) return null;
-
-  return (
-    <ServiceBlock
-      name="进阶：同步外部 Emby / Jellyfin / Plex / Webhook"
-      icon={<RefreshCw size={17} aria-hidden />}
-      summary="新视频落盘后自动通知你已有的媒体服务器刷新入库，无需手动扫库。"
-      pills={[hasAnyMediaServerConfigured ? { label: "已配置", tone: "on" } : { label: "按需开启", tone: "neutral" }]}
-      collapsible
-      defaultOpen={hasAnyMediaServerConfigured}
-    >
-      <MediaServerRefreshForm
-        initial={{
-          embyUrl: embyUrl ?? "",
-          embyKeySet: Boolean(embyKey?.trim()),
-          jellyfinUrl: jellyfinUrl ?? "",
-          jellyfinKeySet: Boolean(jellyfinKey?.trim()),
-          plexUrl: plexUrl ?? "",
-          plexTokenSet: Boolean(plexToken?.trim()),
-          webhookSet: Boolean(webhookUrl?.trim()),
-          delaySeconds: parseMediaServerDelaySeconds(delayRaw),
-        }}
-      />
-    </ServiceBlock>
-  );
+  if (isDemoMode() || !await resolveCurrentIsOwner()) return null;
+  const accountId = await getCurrentAccountId(), repo = getWorkflowRepository();
+  if (!await canManageCinema(accountId, repo)) return null;
+  const settings = getAccountScopedSettings(accountId, repo);
+  const effective = await readMediaServerConfig(settings);
+  const configured = !!(effective.emby || effective.jellyfin || effective.plex || effective.webhookUrl);
+  if (configuredOnly && !configured) {
+    // Incomplete installations still need a way to finish or clear the pair.
+    const saved = await Promise.all(Object.values(MEDIA_SERVER_SETTING_KEYS)
+      .filter(key => key !== MEDIA_SERVER_SETTING_KEYS.delaySeconds).map(key => settings.getSetting(key)));
+    if (!saved.some(value => value?.trim())) return null;
+  }
+  return <MediaServerRefreshForm configured={configured} scope={cueMemoryScope(repo, accountId)} />;
 }

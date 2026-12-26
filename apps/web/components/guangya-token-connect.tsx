@@ -7,6 +7,8 @@ import { connectGuangYaAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { extractGuangYaTokens, parseTokenPaste, sanitizeToken } from "../lib/guangya-token-paste";
 import { Button } from "./ui/button";
+import { settingsNoAutofill } from "../lib/settings-inputs";
+import type { LoginTarget } from "./drive-qr";
 
 const CODE_CHIP =
   "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
@@ -16,7 +18,7 @@ const CODE_CHIP =
  * 用户从光鸭 app/web 抓出这两个 token 粘进来;refresh_token 用于 401 时自动续期,
  * 续期后新 token 会持久化回该盘。
  */
-export function GuangYaTokenConnect() {
+export function GuangYaTokenConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [accessToken, setAccessToken] = useState("");
   const [refreshToken, setRefreshToken] = useState("");
@@ -44,7 +46,7 @@ export function GuangYaTokenConnect() {
     if (r) {
       setAccessToken(r.accessToken);
       setRefreshToken(r.refreshToken);
-      setExtractNote({ ok: true, text: "✅ 已识别 access + refresh" });
+      setExtractNote({ ok: true, text: "已识别 access + refresh" });
     } else {
       setExtractNote({
         ok: false,
@@ -58,12 +60,12 @@ export function GuangYaTokenConnect() {
       // 必须 catch:server action 会 throw(demo 门禁、运行时错误、网络中断),
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
-        () => connectGuangYaAction(accessToken, refreshToken),
-        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
+        () => connectGuangYaAction(accessToken, refreshToken, expected),
+        (msg) => setResult({ ok: false, text: msg }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
+      setResult({ ok: res.ok, text: res.message });
       if (res.ok) {
         setAccessToken("");
         setRefreshToken("");
@@ -93,7 +95,8 @@ export function GuangYaTokenConnect() {
         </a>
       </p>
       <textarea
-        className="m2-textarea font-mono text-xs"
+        className="m2-textarea m2-secret-masked font-mono text-xs"
+        {...settingsNoAutofill}
         value={accessToken}
         onChange={(event) => handleTokenInput(event.target.value, setAccessToken)}
         placeholder="粘贴 access_token（形如 eyJ…），或整块 JSON"
@@ -118,7 +121,8 @@ export function GuangYaTokenConnect() {
         </div>
       ) : null}
       <textarea
-        className="m2-textarea font-mono text-xs"
+        className="m2-textarea m2-secret-masked font-mono text-xs"
+        {...settingsNoAutofill}
         value={refreshToken}
         onChange={(event) => handleTokenInput(event.target.value, setRefreshToken)}
         placeholder="粘贴 refresh_token"

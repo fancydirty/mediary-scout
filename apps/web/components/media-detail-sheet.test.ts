@@ -465,7 +465,7 @@ describe("Theater playback and acquisitions", () => {
     expect(video.playbackRate).toBe(1.5);
   });
 
-  it("uses actual Chinese track metadata, honors manual selection and persists existing subtitle controls", async () => {
+  it("uses actual Chinese track metadata and keeps HUD overrides local to this playback", async () => {
     let raw = '{"subtitles":"zh","preferStyledAss":false,"size":"lg","speed":1.25,"autoplayNext":false}';
     window.localStorage.getItem = (key) => key === "mediary.webPlayer.subPrefs.v1" ? raw : null;
     window.localStorage.setItem = (key, value) => { if (key === "mediary.webPlayer.subPrefs.v1") raw = value; };
@@ -483,7 +483,8 @@ describe("Theater playback and acquisitions", () => {
       type === "button" && Children.toArray(props.children).some(child=>isValidElement<ComponentProps<"span">>(child) && child.props.children==="更多字幕"));
     more!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
     click(renderPlayer(withTracks), "小");
-    expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", preferStyledAss: false, size: "sm", speed: 1.25, autoplayNext: false });
+    expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", preferStyledAss: false, size: "lg", speed: 1.25, autoplayNext: false });
+    expect(find<ComponentProps<"div">>(renderPlayer(withTracks), ({ props }) => props.className?.includes("text-[24px]") === true)).toBeUndefined();
     const turnOff = find<ComponentProps<"button">>(renderPlayer(withTracks), ({ type, props }) =>
       type === "button" && Children.toArray(props.children).some(
         child => isValidElement<ComponentProps<"span">>(child) && child.props.children === "关闭字幕",
@@ -493,11 +494,11 @@ describe("Theater playback and acquisitions", () => {
     expect(trackUrl(renderPlayer(withTracks))).toBeUndefined();
     player.unmount();
     player = hookHarness();
-    expect(trackUrl(renderPlayer(withTracks))).toBeUndefined();
+    expect(trackUrl(renderPlayer(withTracks))).toContain("chinese");
     const manuallySelected = { ...withTracks, preferredSubSelection: { seq: 1, id: fakeChinese.id } };
     renderPlayer(manuallySelected);
     expect(trackUrl(renderPlayer(manuallySelected))).toContain("caption");
-    expect(JSON.parse(raw)).toMatchObject({ subtitles: "zh", disabled: false, size: "sm", speed: 1.25, autoplayNext: false });
+    expect(JSON.parse(raw)).toEqual({ subtitles: "zh", preferStyledAss: false, size: "lg", speed: 1.25, autoplayNext: false });
   });
 
   it.each([true, false])("gates only episode auto-advance when autoplayNext is %s", async (autoplayNext) => {

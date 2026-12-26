@@ -1,4 +1,4 @@
-import type { SyncProjectionRow, SyncStateRow, SyncStateWrite, WorkflowRepository } from "@media-track/workflow";
+import type { SettingRevision, SyncProjectionRow, SyncStateRow, SyncStateWrite, WorkflowRepository } from "@media-track/workflow";
 import { SYNC_PREFERENCE_KEYS } from "@media-track/workflow";
 import {
   advanceHlcLocal, canonicalJsonStringify, hashSyncEnvelope, isHlc, runSyncCycle, SYNC_READ_PAGE_LIMIT,
@@ -63,13 +63,13 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
       const prop = property as keyof WorkflowRepository;
       if (prop === "getSetting" || prop === "setSetting") {
         return async (name: string, ...args: unknown[]) => {
-          if (name === "daily_sweep_times") {
+          if (name === "daily_sweep_times" || name === "daily_sweep_times:revision") {
             await service.start();
             if (service.attached) {
               const active = await service.currentRepository();
-              if (prop === "setSetting") return active.setSetting(name, String(args[0]));
+              if (prop === "setSetting") return active.setSetting(name, String(args[0]), args[1] as SettingRevision | undefined);
               const value = await active.getSetting(name);
-              if (value !== null) return value;
+              if (value !== null || name.endsWith(":revision")) return value;
             }
           }
           return Reflect.apply(fn, target, [name, ...args]);

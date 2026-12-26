@@ -19,5 +19,5 @@ export function useNextSweep(times: string[], initialTime: string) {
     tick();
     return () => window.clearTimeout(timer);
   }, []);
-  return times.find(slot => slot > now) ?? times[0]!;
+  return { now, next: times.find(slot => slot > now) ?? times[0]! };
 }

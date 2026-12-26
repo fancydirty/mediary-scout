@@ -1,13 +1,16 @@
+import * as React from "react";
+import type { DesktopUpdateState } from "../../../desktop/src/update-check";
 import { createElement, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { UpdateView } from "../../lib/update-state";
 import type { UpdaterStatus } from "../../lib/updater-client";
 import { PUBLIC_RELEASE_NOTES_PAGE } from "../../lib/release-version";
-import { resolveDesktopUpdateView } from "../desktop-update";
+import { DesktopUpdatePill, DesktopUpdateProvider, resolveDesktopUpdateView } from "../desktop-update";
 import { nextPollStep } from "./update-actions";
-import { ReleaseBlock, UpdateTab } from "./update-section";
+import { ReleaseBlock, ReleaseNotesContent, UpdateTab } from "./update-section";
 
+vi.mock("react", async load => ({ ...await load<typeof import("react")>() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 
 describe("ReleaseBlock", () => {
@@ -45,7 +48,7 @@ const view = (overrides: Partial<UpdateView>): UpdateView => ({
 });
 const newer = { tag: "v2026.10.02", date: "2026-10-02", commit: "c".repeat(40), notes: [] };
 const DMG = "https://github.com/fancydirty/mediary-scout/releases/download/v2026.10.02/a.dmg";
-const render = (props: { view: UpdateView; desktop: boolean; autoUpdate?: { enabled: boolean; time: string } }) =>
+const render = (props: { view: UpdateView; desktop: boolean; autoUpdate?: { enabled: boolean; time: string; paused?: boolean } }) =>
   renderToStaticMarkup(createElement(UpdateTab, { autoUpdate: { enabled: false, time: "04:00" }, ...props }));
 
 describe("UpdateTab on desktop", () => {
@@ -122,7 +125,13 @@ describe("UpdateTab on desktop", () => {
       isCurrent: i === 0,
       notes: [],
     }));
-    expect(render({ desktop: false, view: view({ releases: manyReleases }) })).toContain(`href="${PUBLIC_RELEASE_NOTES_PAGE}"`);
+    const first = render({ desktop: false, view: view({ releases: manyReleases }) });
+    expect(first).toContain("更新日志");
+    expect(first).not.toContain(manyReleases[6]!.tag);
+    expect(first).not.toMatch(/<details|m2-card|升级预检/);
+    const opened = renderToStaticMarkup(createElement(ReleaseNotesContent, { releases: manyReleases }));
+    expect(opened).toContain(`href="${PUBLIC_RELEASE_NOTES_PAGE}"`);
+    expect(opened).toContain(manyReleases[6]!.tag);
   });
 });
 
@@ -254,7 +263,7 @@ describe("UpdateTab one-click update", () => {
       expect(html).toContain('data-tone="warn"');
       expect(html).toContain("失败说明");
       expect(html).toContain("查看详情");
-      expect(html).toContain("line-from-log");
+      expect(html).not.toContain("line-from-log");
     }
   });
 
@@ -338,12 +347,11 @@ describe("UpdateTab auto-update switch", () => {
 
   it("shows the switch and the hour on Docker when the updater is installed", () => {
     const html = render({ desktop: false, view: withUpdater, autoUpdate: { enabled: true, time: "13:00" } });
-    expect(html).toContain("每天自动更新");
+    expect(html).toContain("每日自动更新");
     expect(html).toContain('role="switch"');
     expect(html).toMatch(/role="switch"[^>]*aria-checked="true"|aria-checked="true"[^>]*role="switch"/);
-    expect(html).toContain('<option value="00:00">00:00</option>');
-    expect(html).toContain('<option value="13:00" selected="">13:00</option>');
-    expect(html).toContain('<option value="23:00">23:00</option>');
+    expect(html).not.toContain("<select");
+    expect(html).toContain("13:00");
     expect(html).toContain("有获取任务在进行时会等它结束");
     expect(html).toContain("连续两次");
   });
@@ -352,24 +360,150 @@ describe("UpdateTab auto-update switch", () => {
     const html = render({ desktop: false, view: withUpdater, autoUpdate: { enabled: false, time: "04:00" } });
     expect(html).toContain('role="switch"');
     expect(html).toMatch(/role="switch"[^>]*aria-checked="false"|aria-checked="false"[^>]*role="switch"/);
-    expect(html).toContain('<option value="04:00" selected="">04:00</option>');
+    expect(html).not.toContain("检查时间");
   });
 
   it("shows it even while an update is running or after a failed one", () => {
     for (const phase of ["building", "failed", "rolled_back", "done"] as const) {
       const html = render({ desktop: false, view: view({ updater: updater({ phase }), updaterInstalled: true }) });
-      expect(html).toContain("每天自动更新");
+      expect(html).toContain("每日自动更新");
     }
   });
 
   it("is not there on desktop, without an updater, or in the old-compose migration state", () => {
-    expect(render({ desktop: true, view: withUpdater })).not.toContain("每天自动更新");
-    expect(render({ desktop: false, view: view({}) })).not.toContain("每天自动更新");
-    expect(render({ desktop: false, view: view({ available: newer, status: "available" }) })).not.toContain("每天自动更新");
+    expect(render({ desktop: true, view: withUpdater })).not.toContain("每日自动更新");
+    expect(render({ desktop: false, view: view({}) })).not.toContain("每日自动更新");
+    expect(render({ desktop: false, view: view({ available: newer, status: "available" }) })).not.toContain("每日自动更新");
   });
 
   it("is there when the updater is installed but did not answer just now", () => {
     const html = render({ desktop: false, view: view({ available: newer, status: "available", updaterInstalled: true }) });
-    expect(html).toContain("每天自动更新");
+    expect(html).toContain("每日自动更新");
   });
+});
+
+it("puts the current build in one release banner before the changelog, without a wizard, sidebar or permanent log", () => {
+  for (const desktop of [true, false]) {
+    const html = render({ desktop, view: view({ updaterInstalled: true, updater: updater({ phase: "idle" }) }) });
+    expect(html).toContain("system-release");
+    expect(html.indexOf("system-release")).toBeLessThan(html.indexOf("更新日志"));
+    expect(html).not.toMatch(/m2-card|<select|<details|升级预检|升级向导|左侧栏/);
+  }
+});
+
+it("never advertises restart without the new verified-update IPC capability", () => {
+  const input = { state: { status: "ready" as const, tag: "v2026.10.02", canRestartToUpdate: true },
+    status: "available" as const, tag: "v2026.10.02", download: null };
+  expect(resolveDesktopUpdateView(input).ready).toBe(false);
+  expect(resolveDesktopUpdateView({ ...input, restartSupported: true }).ready).toBe(true);
+});
+
+it("shows pause and direct recovery for the failing release while blocking the pending-restore state", () => {
+  const paused = render({ desktop: false, view: view({ updaterInstalled: true, updater: updater({ phase: "rolled_back" }), available: newer }),
+    autoUpdate: { enabled: true, time: "04:00", paused: true } });
+  expect(paused).toContain("此版本已暂停自动更新");
+  expect(paused).toContain(UPDATE_BUTTON);
+  expect(paused).toContain("点「立即更新」重试并恢复");
+  const pausedUnavailable = render({ desktop: false, view: view({ updaterInstalled: true, updater: null, available: newer }),
+    autoUpdate: { enabled: true, time: "04:00", paused: true } });
+  expect(pausedUnavailable).toContain("此版本已暂停自动更新");
+  expect(pausedUnavailable).not.toContain("点「立即更新」重试并恢复");
+  const recovering = render({ desktop: false, view: view({ updaterInstalled: true, updater: updater({ pendingRestore: true }), available: newer }) });
+  expect(recovering).not.toContain(UPDATE_BUTTON);
+  expect(recovering).toContain("等待恢复");
+  const recoveringPaused = render({ desktop: false, view: view({ updaterInstalled: true, updater: updater({ pendingRestore: true }), available: newer }),
+    autoUpdate: { enabled: true, time: "04:00", paused: true } });
+  expect(recoveringPaused).not.toContain("点「立即更新」重试并恢复");
+});
+
+it("keeps the manual releases fallback link alongside retry when a desktop update check fails", async () => {
+  const bridge = {
+    isDesktop: true, supportsVerifiedUpdates: true,
+    onDesktopUpdateState: vi.fn(() => () => undefined),
+    getDesktopUpdateState: vi.fn(async () => ({ status: "error" as const, canRestartToUpdate: false })),
+    applyDesktopUpdate: vi.fn(), checkDesktopUpdate: vi.fn(),
+    getDevicePreferences: vi.fn(async () => ({ autoDownloadUpdates: true })),
+    setDevicePreference: vi.fn(),
+  };
+  let cursor = 0;
+  const slots: unknown[] = [];
+  const refs: React.RefObject<unknown>[] = [];
+  let init!: React.EffectCallback;
+  const draw = () => {
+    cursor = 0;
+    return DesktopUpdateProvider({
+      children: createElement(UpdateTab, { desktop: true, view: view({ status: "offline" }), autoUpdate: { enabled: false, time: "04:00" } }),
+    });
+  };
+  vi.stubGlobal("window", { mediaryDesktop: bridge });
+  try {
+    vi.spyOn(React, "useEffect").mockImplementation(effect => { init = effect; });
+    vi.spyOn(React, "useRef").mockImplementation(value => refs[cursor++] ??= { current: value });
+    vi.spyOn(React, "useState").mockImplementation((initial?: unknown) => {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = initial;
+      return [slots[i], (v: unknown) => { slots[i] = v; }];
+    });
+    draw();
+    const cleanup = init();
+    await Promise.resolve();
+    const source = draw();
+    vi.restoreAllMocks();
+    const html = renderToStaticMarkup(source);
+    expect(html).toContain("重新检查");
+    expect(html).toContain("查看发布页");
+    expect(html).toContain("releases/latest");
+    if (typeof cleanup === "function") cleanup();
+  } finally { vi.unstubAllGlobals(); vi.restoreAllMocks(); }
+});
+
+it.each([true, false])("shares a verified update across the shell and settings, ignoring a stale read (IPC %s)", async supported => {
+  let announce!: (value: DesktopUpdateState) => void;
+  let resolveRead!: (value: DesktopUpdateState) => void;
+  const unsubscribe = vi.fn();
+  const bridge = {
+    isDesktop: true, supportsVerifiedUpdates: supported,
+    onDesktopUpdateState: vi.fn((callback: typeof announce) => { announce = callback; return unsubscribe; }),
+    getDesktopUpdateState: vi.fn(() => new Promise<DesktopUpdateState>(done => { resolveRead = done; })),
+    applyDesktopUpdate: vi.fn(), checkDesktopUpdate: vi.fn(),
+    getDevicePreferences: vi.fn(async () => ({ autoDownloadUpdates: true })),
+    setDevicePreference: vi.fn(async (_key: string, autoDownloadUpdates: boolean) => ({ autoDownloadUpdates })),
+  };
+  const children = createElement(React.Fragment, null, createElement(DesktopUpdatePill),
+    createElement(UpdateTab, { desktop: true, view: view({}), autoUpdate: { enabled: false, time: "04:00" } }));
+  let cursor = 0;
+  const slots: unknown[] = [];
+  const refs: React.RefObject<unknown>[] = [];
+  let init!: React.EffectCallback;
+  const draw = () => { cursor = 0; return DesktopUpdateProvider({ children }); };
+  vi.stubGlobal("window", { mediaryDesktop: bridge });
+  try {
+    vi.spyOn(React, "useEffect").mockImplementation(effect => { init = effect; });
+    vi.spyOn(React, "useRef").mockImplementation(value => refs[cursor++] ??= { current: value });
+    vi.spyOn(React, "useState").mockImplementation((initial?: unknown) => {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = initial;
+      return [slots[i], (v: unknown) => { slots[i] = v; }];
+    });
+    draw();
+    const cleanup = init();
+    announce({ status: "ready", tag: newer.tag, canRestartToUpdate: true });
+    resolveRead({ status: "checking", canRestartToUpdate: false });
+    await Promise.resolve();
+    const source = draw();
+    expect(source.props.value.ready).toBe(supported);
+    if (supported) {
+      await source.props.value.save(false);
+      expect(bridge.setDevicePreference).toHaveBeenCalledExactlyOnceWith("autoDownloadUpdates", false);
+      expect(draw().props.value.automatic).toBe(false);
+    }
+    vi.restoreAllMocks();
+    const html = renderToStaticMarkup(source);
+    expect(html.includes("新版本已就绪 · 重启更新")).toBe(supported);
+    expect(html.includes("重启并完成更新")).toBe(supported);
+    expect(html.includes("自动下载已验证的更新")).toBe(supported);
+    expect(bridge.onDesktopUpdateState).toHaveBeenCalledOnce();
+    if (typeof cleanup === "function") cleanup();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  } finally { vi.unstubAllGlobals(); vi.restoreAllMocks(); }
 });

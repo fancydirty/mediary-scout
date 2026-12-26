@@ -6,6 +6,8 @@ import { useRouter } from "../lib/use-router";
 import { connectPan123TokenAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { Button } from "./ui/button";
+import { settingsNoAutofill } from "../lib/settings-inputs";
+import type { LoginTarget } from "./drive-qr";
 
 const CODE_CHIP =
   "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
@@ -15,7 +17,7 @@ const CODE_CHIP =
  * 一个 ~90 天有效的 JWT token(形如 eyJ…),用户从 App 扫码登录网页版后,可在浏览器
  * localStorage 里抓到它粘进来;服务端解 uid + probe 验活后绑定。
  */
-export function Pan123TokenConnect() {
+export function Pan123TokenConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [token, setToken] = useState("");
   const [isPending, startTransition] = useTransition();
@@ -26,12 +28,12 @@ export function Pan123TokenConnect() {
       // 必须 catch:server action 会 throw(demo 门禁、运行时错误、网络中断),
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
-        () => connectPan123TokenAction(token),
-        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
+        () => connectPan123TokenAction(token, expected),
+        (msg) => setResult({ ok: false, text: msg }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
+      setResult({ ok: res.ok, text: res.message });
       if (res.ok) {
         setToken("");
         router.refresh();
@@ -58,7 +60,8 @@ export function Pan123TokenConnect() {
         </a>
       </p>
       <textarea
-        className="m2-textarea font-mono text-xs"
+        className="m2-textarea m2-secret-masked font-mono text-xs"
+        {...settingsNoAutofill}
         value={token}
         onChange={(event) => setToken(event.target.value)}
         placeholder="把 123网盘登录 token 粘到这里（形如 eyJ…）"

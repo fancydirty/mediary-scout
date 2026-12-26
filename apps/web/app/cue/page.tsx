@@ -1,7 +1,8 @@
 import { allowsTailnetMedia } from "../../lib/tailnet-media";
 import { Suspense } from "react";
 import { headers } from "next/headers";
-import { isRemoteRequest } from "../../lib/workflow-runtime";
+import { getCurrentAccountId, getWorkflowRepository, isRemoteRequest } from "../../lib/workflow-runtime";
+import { settingsDriveId } from "../../lib/settings-drive";
 import { connection } from "next/server";
 import { CinemaShell } from "../../components/cinema-shell";
 import { CueChatClient } from "../../components/cue/cue-chat-client";
@@ -33,7 +34,16 @@ async function CueSurface({
 }) {
   await connection();
   const params = searchParams ? await searchParams : undefined;
-  const storageId = params?.w?.trim() || undefined;
+  const requested = params?.w?.trim();
+  const accountId = requested ? await getCurrentAccountId() : undefined;
+  const storages = requested && accountId ? await getWorkflowRepository().listConnectedStorages(accountId) : [];
+  const matched = requested
+    ? storages.find(d => d.id === requested || settingsDriveId(d.id, d.providerUid) === requested)
+    : undefined;
+  const storageId = matched?.id ?? (requested && !requested.startsWith("ref_") ? requested : undefined);
+  const publicStorageRef = matched
+    ? settingsDriveId(matched.id, matched.providerUid)
+    : (requested && !requested.startsWith("ref_") ? requested : undefined);
   const mediaHeaders = await headers();
   const allowProxyStreams = !isRemoteRequest(mediaHeaders) || allowsTailnetMedia(mediaHeaders);
   const [hasSpaceAttention, initialHistory] = await Promise.all([
@@ -44,12 +54,12 @@ async function CueSurface({
   return (
     <CinemaShell
       active="cue"
-      storageId={storageId}
+      storageId={publicStorageRef}
       hasSpaceAttention={hasSpaceAttention}
     >
       <CueChatClient
-        key={storageId ?? "default"}
-        storageId={storageId}
+        key={publicStorageRef ?? "default"}
+        storageId={publicStorageRef}
         initialHistory={initialHistory}
         initialNowIso={initialNowIso}
       />

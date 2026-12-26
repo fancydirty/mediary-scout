@@ -28,6 +28,7 @@ export interface DesktopMpvEvent {
 
 export interface DevicePreferences {
   openAtLogin: boolean;
+  autoDownloadUpdates?: boolean;
   keepRunning: boolean;
   speed: 1 | 1.25 | 1.5 | 2;
   subtitles: WebPlaybackPreferences["subtitles"];

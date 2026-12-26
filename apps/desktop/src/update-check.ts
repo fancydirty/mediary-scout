@@ -32,10 +32,11 @@ export interface DesktopUpdateState {
   tag?: string;
   download?: { file: "dmg" | "exe" | null; url: string };
   percent?: number;
-  reason?: "unsigned" | "location" | "download" | "verification" | "install";
+  reason?: "preference" | "unsigned" | "location" | "download" | "verification" | "install";
 }
 
 export interface DesktopUpdateBridge {
+  supportsVerifiedUpdates: boolean;
   getDesktopUpdateState(): Promise<DesktopUpdateState>;
   checkDesktopUpdate(): Promise<DesktopUpdateState>;
   applyDesktopUpdate(): Promise<DesktopUpdateState>;

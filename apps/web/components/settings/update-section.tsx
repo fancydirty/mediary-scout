@@ -1,27 +1,35 @@
 import { connection } from "next/server";
 import { isDemoMode } from "../../lib/demo-mode";
-import { getAutoUpdateSettings, getWorkflowRepository, resolveIsDesktop } from "../../lib/workflow-runtime";
+import { AUTO_UPDATE_FAIL_STREAK_SETTING_KEY, getAutoUpdateSettings, getCurrentAccountId, getWorkflowRepository, parseAutoUpdateFailStreak, resolveIsDesktop } from "../../lib/workflow-runtime";
 import { ACTIVE_UPDATER_PHASES, type UpdateView } from "../../lib/update-state";
 import { humanizeReleaseNoteText, PUBLIC_RELEASE_NOTES_PAGE } from "../../lib/release-version";
 import { loadUpdateView } from "../../lib/update-view-server";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
-import type { UpdaterPhase } from "../../lib/updater-client";
-import { DesktopUpdateControls } from "../desktop-update";
-import { AutoUpdateSwitch, CheckUpdatesButton, CopyCommandButton, UpdateNowButton } from "./update-actions";
+import type { UpdaterPhase, UpdaterStatus } from "../../lib/updater-client";
+import { isAutoUpdatePaused } from "../../lib/auto-update-schedule";
+import { canManageCinema } from "../../lib/sync/access";
+import { ActiveSettingsContent } from "../settings-tabs";
+import { ReleaseBanner } from "./release-banner";
+import { DesktopDownloadPreference, DesktopUpdateControls } from "../desktop-update";
+import { AutoUpdateSwitch, CheckUpdatesButton, CopyCommandButton, UpdateNowButton, ReleaseNotes, UpdateFailure } from "./update-actions";
 
 const MIGRATE_COMMAND = "./scripts/deploy.sh";
 
 const KIND_LABEL = { add: "新增", improve: "改进", fix: "修复" } as const;
 
-/* Hallmark · component: update-tab · genre: modern-minimal · theme: Emerald Cinema (apps/web/DESIGN.md)
- * states: up-to-date · update-available · desktop-download · updating · waiting · rolled-back · no-updater · offline feed · auto-update row
- * 方向 A：状态卡在上 · 更新日志在下。 */
 export async function UpdateSection() {
   await connection();
-  if (isDemoMode() || !(await resolveCurrentIsOwner())) return null;
+  if (isDemoMode() || !await resolveCurrentIsOwner()) return null;
   const desktop = resolveIsDesktop();
-  const [view, autoUpdate] = await Promise.all([loadUpdateView(), getAutoUpdateSettings(getWorkflowRepository())]);
-  return <UpdateTab view={view} desktop={desktop} autoUpdate={autoUpdate} />;
+  const repo = getWorkflowRepository();
+  const manager = !desktop && await canManageCinema(await getCurrentAccountId(), repo);
+  const [view, auto, streak] = await Promise.all([
+    loadUpdateView({ updaterStatus: manager }),
+    manager ? getAutoUpdateSettings(repo) : { enabled: false, time: "04:00" },
+    manager ? repo.getSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY).then(parseAutoUpdateFailStreak) : null,
+  ]);
+  const paused = isAutoUpdatePaused(streak, view.available?.tag);
+  return <UpdateTab view={view} desktop={desktop} manager={manager} autoUpdate={{ ...auto, paused }} />;
 }
 
 const KIND_BADGE_CLASS = {
@@ -74,118 +82,75 @@ export function formatUpdateFinishedAt(iso: string): string {
   }).format(date);
 }
 
-export function UpdateTab({
-  view,
-  desktop,
-  autoUpdate,
-}: {
+export function ReleaseNotesContent({ releases }: { releases: UpdateView["releases"] }) {
+  return <>
+    {!releases.length && <p className="m2-pref-note">暂时查不到更新日志。</p>}
+    {releases.slice(0, 10).map(release => <ReleaseBlock key={release.tag} release={release} />)}
+    {releases.length > 10 && <a className="textbtn" href={PUBLIC_RELEASE_NOTES_PAGE} target="_blank" rel="noopener noreferrer">全部发布说明</a>}
+  </>;
+}
+
+function updateStatusLabel(opts: {
+  running: boolean;
+  recovery: boolean;
+  available: string | undefined;
+  status: UpdateView["status"];
+}): string {
+  if (opts.running) return "更新中";
+  if (opts.recovery) return "等待恢复";
+  if (opts.available) return "可用更新 · " + opts.available;
+  if (opts.status === "offline") return "暂时查不到新版本";
+  if (opts.status === "unknown") return "无法确认是否最新";
+  return "已是最新";
+}
+
+function renderUpdateBannerAction(opts: {
+  manager: boolean;
+  updater: UpdaterStatus | null;
+  running: boolean;
+  recovery: boolean;
+  available: string | undefined;
+  needsInstall: boolean;
+}) {
+  if (!opts.manager) return null;
+  if (opts.updater && (opts.running || (opts.available && !opts.recovery))) {
+    return <UpdateNowButton
+      key={opts.updater.startedAt ?? opts.available}
+      tag={opts.running ? null : (opts.available ?? null)}
+      initial={opts.updater}
+    />;
+  }
+  if (opts.needsInstall) return <CopyCommandButton command={MIGRATE_COMMAND} />;
+  if (!opts.recovery) return <CheckUpdatesButton />;
+  return null;
+}
+
+export function UpdateTab({ view, desktop, autoUpdate, manager = true }: {
   view: UpdateView;
   desktop: boolean;
-  autoUpdate: { enabled: boolean; time: string };
+  autoUpdate: { enabled: boolean; time: string; paused?: boolean };
+  manager?: boolean;
 }) {
-  const updating = Boolean(view.updater && ACTIVE_UPDATER_PHASES.has(view.updater.phase));
-  const failed = Boolean(view.updater && (view.updater.phase === "rolled_back" || view.updater.phase === "failed"));
-  return (
-    <div id="system-update" className="m2-form-col flex flex-col gap-5">
-      <section className="m2-card">
-        {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={view.available?.tag}
-          download={view.download} /> : <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="text-xs text-[var(--m2-ink-3)]">当前版本</div>
-            <div className="m2-tabular mt-1 text-xl font-semibold tracking-tight text-[var(--m2-ink)]">
-              {view.current.label}
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {view.available ? (
-              <span className="m2-badge m2-badge-ok">有新版本 {view.available.tag}</span>
-            ) : view.status === "offline" ? (
-              <span className="m2-badge">暂时查不到新版本</span>
-            ) : view.status === "unknown" ? (
-              <span className="text-xs text-[var(--m2-ink-3)]">无法确认是否最新</span>
-            ) : (
-              <span className="m2-badge">已是最新</span>
-            )}
-            {!updating && !view.available ? <CheckUpdatesButton /> : null}
-          </div>
-        </div>}
-        {!desktop && view.updater && (updating || (view.available && !view.updater.needsManualRecovery && !view.updater.servingUnknown)) ? (
-          <UpdateNowButton tag={updating ? null : (view.available?.tag ?? null)} initial={view.updater} />
-        ) : null}
-        {!desktop && !updating && view.available && !view.updater && view.updaterInstalled ? (
-          <p className="mt-3 mb-0 text-xs text-[var(--m2-ink-2)]">更新助手暂时没有回应，稍后刷新再试。</p>
-        ) : null}
-        {!desktop && !updating && view.available && !view.updater && !view.updaterInstalled ? (
-          <div className="m2-card-subtle mt-4 flex flex-col items-start gap-2.5">
-            <p className="m-0 text-xs text-[var(--m2-ink-2)]">一键更新需要先完成一次手动升级。在部署目录运行：</p>
-            <pre className="m-0 w-full overflow-x-auto rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] px-3 py-2 font-mono text-xs text-[var(--m2-ink)]">
-              {MIGRATE_COMMAND}
-            </pre>
-            <CopyCommandButton command={MIGRATE_COMMAND} />
-          </div>
-        ) : null}
-        {!desktop && failed && view.updater ? (
-          <div className="mt-4 rounded-2xl border border-[var(--m2-warn)]/40 bg-[var(--m2-warn-soft)] p-3.5">
-            <p data-tone="warn" className="m-0 text-xs font-medium leading-relaxed text-[var(--m2-warn)]">
-              {view.updater.message}
-            </p>
-            <details className="mt-2.5 text-xs text-[var(--m2-ink-2)]">
-              <summary className="cursor-pointer select-none font-medium text-[var(--m2-ink)]">查看详情</summary>
-              <pre className="mt-2 mb-0 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)] p-3 font-mono text-[11px] text-[var(--m2-ink-2)]">
-                {view.updater.logTail}
-              </pre>
-            </details>
-          </div>
-        ) : null}
-        {!desktop && view.updater?.finishedAt ? (
-          <p className="m2-tabular mt-3 mb-0 text-xs text-[var(--m2-ink-3)]">
-            上次更新：{formatUpdateFinishedAt(view.updater.finishedAt)} · {outcomeLabel(view.updater.phase)}
-          </p>
-        ) : null}
-      </section>
-      {!desktop && view.updaterInstalled ? (
-        <section className="m2-card">
-          <AutoUpdateSwitch initial={autoUpdate} />
-          <p className="mt-3 mb-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-            有新版本时，每天这个时间自动更新；有获取任务在进行时会等它结束。更新需要几分钟，期间网页会短暂打不开。同一个版本连续两次没更新成功，就不再自动重试，等你点「立即更新」。
-          </p>
-        </section>
-      ) : null}
-      <section className="m2-card">
-        <h3 className="m2-card-title mb-4">更新日志</h3>
-        {view.releases.length === 0 ? (
-          <p className="m-0 text-xs text-[var(--m2-ink-3)]">暂时查不到更新日志。</p>
-        ) : null}
-        {view.releases.slice(0, 3).map((release) => (
-          <ReleaseBlock key={release.tag} release={release} />
-        ))}
-        {view.releases.length > 3 ? (
-          <details className="mt-3 border-t border-[var(--m2-rule-subtle)] pt-3">
-            <summary className="cursor-pointer select-none text-xs font-medium text-[var(--m2-ink-2)] hover:text-[var(--m2-ink)]">
-              更早的版本
-            </summary>
-            <div className="mt-3">
-              {view.releases.slice(3, 10).map((release) => (
-                <ReleaseBlock key={release.tag} release={release} />
-              ))}
-              {view.releases.length > 10 ? (
-                <p className="mt-3 mb-0 text-xs text-[var(--m2-ink-3)]">
-                  这里只列最近 10 个版本，更早的见{" "}
-                  <a
-                    href={PUBLIC_RELEASE_NOTES_PAGE}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[var(--m2-accent-text)] hover:underline"
-                  >
-                    全部发布说明
-                  </a>
-                  。
-                </p>
-              ) : null}
-            </div>
-          </details>
-        ) : null}
-      </section>
-    </div>
-  );
+  const updater = !desktop && manager ? view.updater : null;
+  const running = !!updater && ACTIVE_UPDATER_PHASES.has(updater.phase);
+  const failed = !!updater && (updater.phase === "rolled_back" || updater.phase === "failed");
+  const recovery = !!(updater?.pendingRestore || updater?.needsManualRecovery || updater?.servingUnknown);
+  const available = view.available?.tag;
+  const needsInstall = !!available && manager && !view.updaterInstalled && !updater;
+  const canManualRetry = Boolean(updater && !running && available && !recovery);
+  const status = updateStatusLabel({ running, recovery, available, status: view.status });
+  return <section id="system-update"><ActiveSettingsContent persist>
+    <div className="setting-heading between"><h2>系统与更新</h2><small>{desktop ? "桌面版" : "自部署版"}</small></div>
+    {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={available} download={view.download} /> : <>
+      <ReleaseBanner version={view.current.label} status={status}>
+        {renderUpdateBannerAction({ manager, updater, running, recovery, available, needsInstall })}
+      </ReleaseBanner>
+      {manager && available && !updater && view.updaterInstalled && <p className="notice warn">更新助手暂时没有回应，稍后刷新再试。</p>}
+      {needsInstall && <p className="m2-pref-note">一键更新需要先完成一次手动升级。在部署目录运行：<code>{MIGRATE_COMMAND}</code></p>}
+      {updater && (failed || recovery) && <UpdateFailure message={updater.message} log={updater.logTail} />}
+      {updater?.finishedAt && <p className="m2-pref-note">上次更新：{formatUpdateFinishedAt(updater.finishedAt)} · {outcomeLabel(updater.phase)}</p>}
+    </>}
+    <ReleaseNotes><ReleaseNotesContent releases={view.releases} /></ReleaseNotes>
+    {desktop ? <DesktopDownloadPreference /> : manager && view.updaterInstalled && <AutoUpdateSwitch initial={autoUpdate} canRetry={canManualRetry} />}
+  </ActiveSettingsContent></section>;
 }

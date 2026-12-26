@@ -8,6 +8,7 @@ import type { DiscoveryCheck } from "../lib/discovery-verification";
 import { runAction } from "../lib/run-action";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
+import { Picker } from "./settings/companion-ui";
 
 export const channelNames: Record<ConnectorChannel, string> = {
   "115": "115", quark: "夸克", uc: "UC", guangya: "光鸭", "123": "123", tianyi: "天翼", magnet: "磁力",
@@ -79,6 +80,7 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
   pending: boolean; submitText: string; note: string; showContext: boolean | null;
 }) {
   const [advanced, setAdvanced] = useState(showContext);
+  const [mediaType, setMediaType] = useState("");
   return (
     <>
       <div className="flex flex-wrap items-end gap-2">
@@ -96,11 +98,10 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
           按作品编号或季集检测
         </label>
         <div hidden={!advanced} className="mt-3 grid-cols-2 gap-3 sm:grid-cols-3 [&:not([hidden])]:grid">
-          <label className="min-w-0"><span className="m2-field-label">作品类型</span>
-            <select className="m2-select" name="mediaType" disabled={!advanced}>
-              <option value="">不指定</option><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画</option>
-            </select>
-          </label>
+          <div><span className="m2-field-label">作品类型</span>
+            <Picker label="作品类型" name="mediaType" value={mediaType} onChange={setMediaType} disabled={!advanced || pending}
+              options={[["", "不指定"], ["movie", "电影"], ["tv", "剧集"], ["anime", "动画"]]} />
+          </div>
           {Object.entries(fields).map(([key, label]) => (
             <label className="min-w-0" key={key}>
               <span className="m2-field-label">{label}</span>
@@ -115,7 +116,7 @@ export function TestQueryFields({ pending, submitText, note, showContext }: {
   );
 }
 
-export function ConnectorCheckForm({ item }: { item: StoredConnectorItem | "prowlarr" }) {
+export function ConnectorCheckForm({ item, onChanged }: { item: StoredConnectorItem | "prowlarr"; onChanged?: (() => void) | undefined }) {
   const router = useRouter();
   const { mediaQuery, subtitleQuery, subtitles } = item === "prowlarr" ? {} : item.manifest.capabilities;
   const note = subtitles === "text-v1" ? "只查询这个来源。若有字幕，抽取第一份核对正文，不保存文件。" : "只查询这个来源，不会获取影片。";
@@ -134,6 +135,7 @@ export function ConnectorCheckForm({ item }: { item: StoredConnectorItem | "prow
       if (!result.ok) return;
       if (!result.value.ok) { setError(result.value.message); return; }
       setCheck(result.value.check);
+      onChanged?.();
       if (item !== "prowlarr") router.refresh();
     });
   }

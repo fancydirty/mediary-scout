@@ -1,9 +1,11 @@
 "use client";
 
 import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { driveQrStatusLabel, LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
+import { Picker } from "./settings/companion-ui";
 
 type Session = { uid: string; time: number; sign: string; qrcodeContent: string };
 type Phase = "idle" | "loading" | "waiting" | "scanned" | "confirming" | "done" | "expired" | "error";
@@ -17,47 +19,44 @@ const APP_OPTIONS = [
   { value: "web", label: "网页端（不推荐，易失效）" },
 ] as const;
 
-export function Pan115QrConnect() {
+export function Pan115QrConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("idle");
   const [app, setApp] = useState<string>("alipaymini");
   const [session, setSession] = useState<Session | null>(null);
   const [message, setMessage] = useState<string>("");
-  const generation = useRef(0);
-
-  // Unmount: bump the generation so any in-flight poll loop stops instead of
-  // hammering the QR status endpoint until the 5-minute deadline.
-  useEffect(() => {
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
+  const begin = useDriveQr();
 
   async function start() {
-    const myGeneration = ++generation.current;
+    const signal = begin();
     setPhase("loading");
     setMessage("");
     try {
-      const response = await fetch("/api/115/qrcode", { method: "POST" });
-      const data = (await response.json()) as { ok: boolean; session?: Session; error?: string };
-      if (!data.ok || !data.session) {
-        throw new Error(data.error ?? "无法获取二维码");
+      const response = await fetch("/api/115/qrcode", { method: "POST", signal });
+      const data = (await response.json().catch(() => null)) as { ok?: boolean; session?: Session; error?: string } | null;
+      if (response.status === 403) {
+        if (signal.aborted) return;
+        setPhase("error");
+        setMessage(data?.error ?? "当前环境不允许修改网盘连接。");
+        return;
       }
-      if (generation.current !== myGeneration) return;
+      if (!response.ok || !data?.ok || !data.session) {
+        throw new Error(data?.error ?? "无法获取二维码");
+      }
+      if (signal.aborted) return;
       setSession(data.session);
       setPhase("waiting");
-      await pollLoop(data.session, myGeneration);
-    } catch (error) {
-      if (generation.current !== myGeneration) return;
+      await pollLoop(data.session, signal);
+    } catch {
+      if (signal.aborted) return;
       setPhase("error");
-      // `String(Error)` yields "Error: <msg>"; strip it — shown verbatim.
-      setMessage(error instanceof Error ? error.message : String(error));
+      setMessage("暂时无法生成二维码，请稍后再试。");
     }
   }
 
-  async function pollLoop(currentSession: Session, myGeneration: number) {
+  async function pollLoop(currentSession: Session, signal: AbortSignal) {
     const deadline = Date.now() + 5 * 60 * 1000;
-    while (Date.now() < deadline && generation.current === myGeneration) {
+    while (Date.now() < deadline && !signal.aborted) {
       const query = new URLSearchParams({
         uid: currentSession.uid,
         time: String(currentSession.time),
@@ -65,20 +64,22 @@ export function Pan115QrConnect() {
       });
       let status = "waiting";
       try {
-        const response = await fetch(`/api/115/qrcode/status?${query.toString()}`);
+        const response = await fetch(`/api/115/qrcode/status?${query.toString()}`, { signal });
+        if (!response.ok) throw new Error("QR status unavailable");
         const data = (await response.json()) as { ok: boolean; status?: string };
         if (data.ok && data.status) {
           status = data.status;
         }
       } catch {
-        // transient network issue: keep polling
+        // Avoid a tight retry loop when a long poll cannot reach the server.
+        if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 2000));
       }
-      if (generation.current !== myGeneration) return;
+      if (signal.aborted) return;
       if (status === "scanned") {
         setPhase("scanned");
       } else if (status === "confirmed") {
         setPhase("confirming");
-        await confirm(currentSession, myGeneration);
+        await confirm(currentSession, signal);
         return;
       } else if (status === "expired" || status === "canceled") {
         setPhase("expired");
@@ -86,35 +87,35 @@ export function Pan115QrConnect() {
         return;
       }
     }
-    if (generation.current === myGeneration) {
+    if (!signal.aborted) {
       setPhase("expired");
       setMessage("等待超时，请重新生成二维码。");
     }
   }
 
-  async function confirm(currentSession: Session, myGeneration: number) {
+  async function confirm(currentSession: Session, signal: AbortSignal) {
     try {
       const response = await fetch("/api/115/qrcode/confirm", {
-        method: "POST",
+        method: "POST", signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: currentSession, app }),
+        body: JSON.stringify({ session: currentSession, app, expected }),
       });
-      const data = (await response.json()) as { ok: boolean; userName?: string; error?: string };
+      const data = (await response.json()) as { ok: boolean; error?: string };
       if (!data.ok) {
-        if (generation.current !== myGeneration) return;
+        if (signal.aborted) return;
         setPhase("error");
         setMessage(data.error ?? "登录失败");
         return;
       }
-      if (generation.current !== myGeneration) return;
+      if (signal.aborted) return;
       setPhase("done");
-      setMessage(data.userName ? `已连接为 ${data.userName}` : "已连接");
+      setMessage("已连接");
       router.refresh();
     } catch {
       // Anything here is NOT a clean API error (those returned in `data` above):
       // a network failure (fetch threw) OR a JSON decode failure (response.json()
       // threw on a non-JSON body). Show a generic retry hint, no Error: prefix.
-      if (generation.current !== myGeneration) return;
+      if (signal.aborted) return;
       setPhase("error");
       setMessage("网络异常，请重试。");
     }
@@ -123,21 +124,12 @@ export function Pan115QrConnect() {
   return (
     <div className="space-y-3.5">
       <div className="flex flex-wrap items-end gap-3">
-        <label className="flex min-w-0 flex-1 flex-col gap-1.5 sm:max-w-[260px]">
-          <span className="m2-field-label mb-0">客户端类型</span>
-          <select
-            className="m2-select"
-            value={app}
-            onChange={(event) => setApp(event.target.value)}
-            disabled={phase === "confirming"}
-          >
-            {APP_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="field">
+          <span>客户端类型</span>
+          <Picker label="客户端类型" value={app} disabled={phase === "confirming"}
+            options={APP_OPTIONS.map(option => [option.value, option.label] as const)}
+            onChange={next => { begin(); setSession(null); setPhase("idle"); setMessage(""); setApp(next); }} />
+        </div>
         <Button
           type="button"
           variant="primary"
@@ -162,24 +154,9 @@ export function Pan115QrConnect() {
       </p>
 
       {session && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
-          <div className="rounded-2xl bg-white p-3 shadow-sm">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`/api/115/qrcode/image?uid=${encodeURIComponent(session.uid)}`}
-              alt="115 登录二维码"
-              className="block h-[184px] w-[184px] max-w-full object-contain"
-            />
-          </div>
-          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
-            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
-            {phase === "waiting"
-              ? "用 115 App 扫码"
-              : phase === "scanned"
-                ? "已扫码，请在手机上确认"
-                : "正在完成登录…"}
-          </span>
-        </div>
+        <LoginCode src={`/api/115/qrcode/image?uid=${encodeURIComponent(session.uid)}`} alt="115 登录二维码" busy={phase === "confirming"}>
+          {driveQrStatusLabel(phase, "用 115 App 扫码")}
+        </LoginCode>
       ) : null}
 
       {phase === "done" ? (

@@ -1,7 +1,8 @@
 "use client";
 
 import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { driveQrStatusLabel, LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
@@ -31,56 +32,49 @@ type Phase = "idle" | "loading" | "waiting" | "scanned" | "confirming" | "done" 
  * redirectUrl → /confirm 兑换全套 session + 绑定。
  * 🔴 cookie jar 滚动回传:每次 /status 都会带回更新过的 cookies,必须替换进 session
  * 再发起下一轮/最终 confirm —— 用旧 jar 会丢掉天翼轮换过的登录 cookie,真机上兑换会失败。
- * 扫码兑换失败时,外层折叠的 SSON 粘贴是回退。
+ * 扫码兑换失败时，可切换为 SSON 登录。
  */
-export function TianyiQrConnect() {
+const TIANYI_QR_API = "/api/tianyi/qrcode";
+
+export function TianyiQrConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<Session | null>(null);
   const [message, setMessage] = useState<string>("");
-  const generation = useRef(0);
-
-  // Unmount: bump the generation so any in-flight poll loop stops instead of
-  // hammering the QR status endpoint until the 5-minute deadline.
-  useEffect(() => {
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
+  const begin = useDriveQr();
 
   async function start() {
-    const myGen = ++generation.current;
+    const signal = begin();
     setPhase("loading");
     setMessage("");
     try {
-      const res = await fetch("/api/tianyi/qrcode", { method: "POST" });
+      const res = await fetch(TIANYI_QR_API, { method: "POST", signal });
       const data = (await res.json()) as { ok: boolean; session?: Session; error?: string };
       if (!data.ok || !data.session) throw new Error(data.error ?? "无法获取二维码");
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setSession(data.session);
       setPhase("waiting");
-      await pollLoop(data.session, myGen);
-    } catch (error) {
-      if (generation.current !== myGen) return;
+      await pollLoop(data.session, signal);
+    } catch {
+      if (signal.aborted) return;
       setPhase("error");
-      // `String(Error)` yields "Error: <msg>"; strip it — shown verbatim.
-      setMessage(error instanceof Error ? error.message : String(error));
+      setMessage("暂时无法生成二维码，请稍后再试。");
     }
   }
 
-  async function pollLoop(initial: Session, myGen: number) {
+  async function pollLoop(initial: Session, signal: AbortSignal) {
     // `current` is the freshest session — its jar is replaced from EVERY poll
     // response (rolling round-trip), and it is what the final confirm sends.
     let current = initial;
     const deadline = Date.now() + 5 * 60 * 1000;
-    while (Date.now() < deadline && generation.current === myGen) {
+    while (Date.now() < deadline && !signal.aborted) {
       await new Promise((r) => setTimeout(r, 2000));
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       let status = "waiting";
       let redirectUrl: string | undefined;
       try {
-        const res = await fetch("/api/tianyi/qrcode/status", {
-          method: "POST",
+        const res = await fetch(`${TIANYI_QR_API}/status`, {
+          method: "POST", signal,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session: current }),
         });
@@ -93,7 +87,7 @@ export function TianyiQrConnect() {
         if (data.ok && data.status) {
           status = data.status;
           redirectUrl = data.redirectUrl;
-          if (data.cookies) {
+          if (data.cookies && !signal.aborted) {
             // 🔴 make-or-break: store the poll's updated jar back into the
             // session so nothing 天翼 rotated mid-poll is dropped.
             current = { ...current, cookies: data.cookies };
@@ -103,12 +97,12 @@ export function TianyiQrConnect() {
       } catch {
         // transient — keep polling
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       if (status === "scanned") {
         setPhase("scanned");
       } else if (status === "confirmed" && redirectUrl) {
         setPhase("confirming");
-        await confirm(current, redirectUrl, myGen);
+        await confirm(current, redirectUrl, signal);
         return;
       } else if (status === "expired") {
         setPhase("expired");
@@ -116,27 +110,27 @@ export function TianyiQrConnect() {
         return;
       }
     }
-    if (generation.current === myGen) {
+    if (!signal.aborted) {
       setPhase("expired");
       setMessage("等待超时，请重新生成二维码。");
     }
   }
 
-  async function confirm(currentSession: Session, redirectUrl: string, myGen: number) {
+  async function confirm(currentSession: Session, redirectUrl: string, signal: AbortSignal) {
     try {
-      const res = await fetch("/api/tianyi/qrcode/confirm", {
-        method: "POST",
+      const res = await fetch(`${TIANYI_QR_API}/confirm`, {
+        method: "POST", signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: currentSession, redirectUrl }),
+        body: JSON.stringify({ session: currentSession, redirectUrl, expected }),
       });
-      const data = (await res.json()) as { ok: boolean; providerUid?: string; error?: string };
+      const data = (await res.json()) as { ok: boolean; error?: string };
       if (!data.ok) {
-        if (generation.current !== myGen) return;
+        if (signal.aborted) return;
         setPhase("error");
-        setMessage(`${data.error ?? "登录失败"}（可改用下方手动粘 SSON cookie）`);
+        setMessage(`${data.error ?? "登录失败"}（可改用手动填写 SSON）`);
         return;
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setPhase("done");
       setMessage("天翼云盘已连接。");
       router.refresh();
@@ -144,9 +138,9 @@ export function TianyiQrConnect() {
       // Anything here is NOT a clean API error (those returned in `data` above):
       // a network failure (fetch threw) OR a JSON decode failure (response.json()
       // threw on a non-JSON body). Show a generic retry hint + the SSON fallback.
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setPhase("error");
-      setMessage("网络异常，请重试。（可改用下方手动粘 SSON cookie）");
+      setMessage("网络异常，请重试。（可改用手动填写 SSON）");
     }
   }
 
@@ -175,24 +169,9 @@ export function TianyiQrConnect() {
         用天翼云盘 App 扫码登录；凭证持久化到本机数据库，自动用于后续转存。
       </p>
       {session?.qrcodeContent && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
-          <div className="rounded-2xl bg-white p-3 shadow-sm">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`/api/tianyi/qrcode/image?content=${encodeURIComponent(session.qrcodeContent)}`}
-              alt="天翼云盘登录二维码"
-              className="block h-[184px] w-[184px] max-w-full object-contain"
-            />
-          </div>
-          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
-            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
-            {phase === "waiting"
-              ? "用天翼云盘 App 扫码"
-              : phase === "scanned"
-                ? "已扫码，请在手机上确认"
-                : "正在完成登录…"}
-          </span>
-        </div>
+        <LoginCode src={`${TIANYI_QR_API}/image?content=${encodeURIComponent(session.qrcodeContent)}`} alt="天翼云盘登录二维码" busy={phase === "confirming"}>
+          {driveQrStatusLabel(phase, "用天翼云盘 App 扫码")}
+        </LoginCode>
       ) : null}
       {message ? (
         <p

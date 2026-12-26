@@ -19,7 +19,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       qrcodeContent: "",
     });
     return NextResponse.json({ ok: true, status });
-  } catch (error) {
-    return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+  } catch {
+    return NextResponse.json({ ok: false, error: "暂时无法查询登录状态。" }, { status: 502 });
   }
 }

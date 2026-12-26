@@ -1,3 +1,4 @@
+import { settingsDriveId, settingsDriveLabel } from "./settings-drive";
 import { connectorLabel } from "./service-status";
 import {
   getStorageBrand,
@@ -87,9 +88,10 @@ export async function loadSettingsAttentionSummary(options?: {
   const accountId = await getCurrentAccountId();
   const repository = getWorkflowRepository();
   const drives = await repository.listConnectedStorages(accountId);
+  const requested = drives.find(d => d.id === options?.w);
   const workspace = resolveWorkspaceFromParam(
-    drives.filter((drive) => isRegisteredStorageProvider(drive.provider)),
-    options?.w ?? undefined,
+    drives.filter(d => isRegisteredStorageProvider(d.provider)).map(d => ({ createdAt: d.createdAt, id: settingsDriveId(d.id, d.providerUid) })),
+    requested ? settingsDriveId(requested.id, requested.providerUid) : options?.w ?? undefined,
   );
 
   const manager = await canManageCinema(accountId, repository);
@@ -114,9 +116,9 @@ export async function loadSettingsAttentionSummary(options?: {
     isOwner,
     viewer: !manager,
     drives: drives.filter(d => manager || drivePolicy(d, localModes).credentialMode === "local_override").map((drive) => ({
-      id: drive.id,
+      id: settingsDriveId(drive.id, drive.providerUid),
       provider: drive.provider,
-      label: drive.label,
+      label: settingsDriveLabel(drive.label, drive.providerUid),
       status: drive.status,
     })),
     brandLabel,

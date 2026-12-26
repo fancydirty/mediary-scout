@@ -1,7 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
-import { AccessPasswordCard, submitAccessPasswordRequest } from "./access-password-card";
+import { AccessPasswordCard, AccessPasswordPanel, submitAccessPasswordRequest } from "./access-password-card";
 vi.mock("../../lib/use-router", () => ({ useRouter: () => ({refresh:vi.fn()}) }));
 
 const sectionState = vi.hoisted(() => ({
@@ -33,28 +33,30 @@ vi.mock("../../lib/workflow-runtime", () => ({
 }));
 
 describe("AccessPasswordCard", () => {
-  it("renders initial setup state cleanly when password is not set", () => {
-    const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: false }));
-    expect(html).toContain('id="access-password"');
-    expect(html).toContain('data-testid="access-password-card"');
-    expect(html).toContain("尚未设置");
-    expect(html).toContain("设置密码");
-    expect(html).not.toContain("清除访问密码");
-    expect(html).not.toContain("局域网与外网均可直接访问");
-  });
-
-  it("renders update and clear actions when password is already set", () => {
-    const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true }));
-    expect(html).toContain("已设置 · 公网与反代共用");
-    expect(html).toContain("重设密码");
-    expect(html).toContain("清除访问密码");
+  it.each([true, false, "unknown"] as const)("only renders a summary row for %s, without fields or browser data", initialPasswordSet => {
+    const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet,
+      devices: [{ key: "ref", label: "Chrome", entry: "proxy", origin: "https://other.example", createdAt: "t", expiresAt: "t" }] }));
+    expect(html).toMatch(/<button[^>]+id="access-password"[^>]*>.*访问密码与浏览器/);
+    expect(html).toContain(initialPasswordSet === true ? "已设置" : initialPasswordSet === false ? "未设置" : "暂不可用");
+    expect(html).not.toMatch(/<details|<summary|<input|<form|撤销访问|清除访问密码|Chrome|other.example|重设密码/);
   });
 
   it("requires shutting down remote access before clearing the password", () => {
-    const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true, remoteEnabled: true }));
-    expect(html).toContain("重设密码");
-    expect(html).toContain("关闭 OpenTunnel");
-    expect(html).not.toContain(">清除访问密码</button>");
+    const inner = (remoteEnabled: boolean) => renderToStaticMarkup(createElement(AccessPasswordPanel, { initialPasswordSet: true, remoteEnabled }));
+    expect(inner(true)).toContain("重设密码");
+    expect(inner(true)).toContain("关闭 OpenTunnel");
+    expect(inner(true)).toContain("自建反代");
+    expect(inner(true)).toMatch(/<button[^>]*(?=[^>]*role="switch")(?=[^>]*\sdisabled=)/);
+    expect(inner(false)).not.toContain("关闭 OpenTunnel");
+    expect(inner(false)).not.toMatch(/<button[^>]*(?=[^>]*role="switch")(?=[^>]*\sdisabled=)/);
+
+    const proxySession = renderToStaticMarkup(createElement(AccessPasswordPanel, {
+      initialPasswordSet: true,
+      current: { entry: "proxy", remember: false },
+    }));
+    expect(proxySession).toContain("自建反代");
+    expect(proxySession).toContain("重设密码");
+    expect(proxySession).toMatch(/<button[^>]*(?=[^>]*role="switch")(?=[^>]*\sdisabled=)/);
   });
 
   it("submits password set, clear, and maps 401/403/415/network errors accurately", async () => {
@@ -129,6 +131,29 @@ describe("AccessPasswordSection fail-closed auth guard", () => {
     sectionState.demo = false;
     sectionState.isOwner = true;
     sectionState.passwordSet = false;
+    vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("blocks clearing while keeping password management when self-hosted proxy or remote headers are active (R3.43)", async () => {
+    sectionState.passwordSet = true;
+    const { AccessPasswordSection } = await import("./access-password-section");
+
+    vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "https://proxy.example");
+    const proxyEnvEl = await AccessPasswordSection() as React.ReactElement<{ remoteEnabled?: boolean }>;
+    expect(proxyEnvEl.props.remoteEnabled).toBe(true);
+
+    vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "");
+    sectionState.headers = new Headers({ "x-mediary-remote": "proxy" });
+    const proxyHeaderEl = await AccessPasswordSection() as React.ReactElement<{ remoteEnabled?: boolean }>;
+    expect(proxyHeaderEl.props.remoteEnabled).toBe(true);
+
+    sectionState.headers = new Headers({ host: "localhost:3000" });
+    const lanEl = await AccessPasswordSection() as React.ReactElement<{ remoteEnabled?: boolean }>;
+    expect(lanEl.props.remoteEnabled).toBe(false);
   });
 
   it("allows password management for an authenticated owner through both public entrances", async () => {
@@ -159,15 +184,16 @@ describe("AccessPasswordSection fail-closed auth guard", () => {
     const el = await AccessPasswordSection();
     expect(el).not.toBeNull();
     const html = renderToStaticMarkup(el as React.ReactElement);
-    expect(html).toContain("已设置 · 公网与反代共用");
+    expect(html).toContain("已设置");
   });
 });
 
 
 it("offers the browser lock only in a password session, before password and other devices", () => {
-  const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet: true,
+  const html = renderToStaticMarkup(createElement(AccessPasswordPanel, { initialPasswordSet: true,
     current: { entry: "proxy", remember: false }, devices: [{ key: "ref", label:"Chrome", entry:"opentunnel",
       origin:"https://a.example", createdAt:"2026-10-02", expiresAt:"2026-10-03" }] }));
-  expect(html).toMatch(/锁定此浏览器.*只锁住当前浏览器，不影响云端同步和播放器。.*实例访问密码.*其他已解锁的浏览器.*Chrome.*OpenTunnel/);
-  expect(renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet:true }))).not.toContain("锁定此浏览器");
+  expect(html).not.toMatch(/<details|<summary/);
+  expect(html).toMatch(/最长 8 小时.*锁定此浏览器.*其他已登录浏览器.*Chrome.*OpenTunnel.*撤销访问/);
+  expect(renderToStaticMarkup(createElement(AccessPasswordPanel, { initialPasswordSet:true }))).not.toContain("锁定此浏览器");
 });

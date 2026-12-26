@@ -10,7 +10,7 @@ export async function POST(): Promise<NextResponse> {
   try {
     const session = await new TianyiQrLoginClient().getQrSession();
     return NextResponse.json({ ok: true, session });
-  } catch (error) {
-    return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+  } catch {
+    return NextResponse.json({ ok: false, error: "无法生成二维码，请稍后再试。" }, { status: 502 });
   }
 }

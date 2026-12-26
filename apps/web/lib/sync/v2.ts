@@ -1,3 +1,4 @@
+import { resolveSettingsDriveId, settingsDriveId, settingsDriveLabel } from "../settings-drive";
 import { CENTER_SETTING } from "../llm-vault";
 import { SubtitleSession } from "../subtitle-session";
 import { askForSubtitles, SubtitleHostBroker, type SubtitleCommand } from "./subtitle-delegation";
@@ -660,7 +661,7 @@ export class ManagedCinema {
     const pending = pendingShareKeys(config);
     return drives.map(d => {
       const key = portableDriveKey(d.provider, d.providerUid);
-      return { storageId: d.id, provider: d.provider, label: d.label || "",
+      return { storageId: settingsDriveId(d.id, d.providerUid), provider: d.provider, label: settingsDriveLabel(d.label, d.providerUid) || "",
         mode: credentialMode(modes, d.id, key), ...(key && pending.has(key) && { sharePending: true }) };
     });
   }
@@ -2121,16 +2122,18 @@ export class ManagedCinema {
       case "drive": {
         if (!auth.member || !this.attached || !this.db) throw unavailable();
         const { decision, hostExpired } = await this.currentAccess();
+        const target = await resolveSettingsDriveId(this.db.repo, this.profile, a.storageId);
+        if (!target) throw new CinemaError("drive_not_found");
         if (a.mode === "synced") {
           // A disconnected host may retry, but cannot commit until a fresh
           // lease and holder check both authorize the same partition.
           if (decision.access.view !== "cinema" &&
               !(decision.access.view === "solo" && decision.access.scope === "current-host")) throw unavailable();
-          await this.restoreDriveSharing(a.storageId);
+          await this.restoreDriveSharing(target);
         } else {
           if (decision.access.view !== "cinema" && !hostExpired) throw unavailable();
           this.verifiedHolder();
-          await changeMode(this.db.repo, this.profile, auth.member.slot, a.storageId, a.mode);
+          await changeMode(this.db.repo, this.profile, auth.member.slot, target, a.mode);
         }
         this.accountChanges++;
         this.invalidate();

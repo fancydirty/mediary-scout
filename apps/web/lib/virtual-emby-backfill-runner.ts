@@ -102,7 +102,7 @@ const IDLE_SNAPSHOT: VirtualEmbyBackfillJobSnapshot = {
 
 const globalForBackfill = globalThis as typeof globalThis & {
   __mediaryVirtualEmbyBackfillJobs?: Map<string, VirtualEmbyBackfillJobSnapshot>;
-  __mediaryVirtualEmbyActiveAborts?: Set<AbortController>;
+  __mediaryVirtualEmbyActiveAborts?: Map<string, { controller: AbortController; scanning: boolean }>;
   __mediaryVirtualEmbyShutdownHookInstalled?: boolean;
 };
 
@@ -113,14 +113,14 @@ function getJobsMap(): Map<string, VirtualEmbyBackfillJobSnapshot> {
   return globalForBackfill.__mediaryVirtualEmbyBackfillJobs;
 }
 
-function getActiveAborts(): Set<AbortController> {
+function getActiveAborts(): Map<string, { controller: AbortController; scanning: boolean }> {
   if (!globalForBackfill.__mediaryVirtualEmbyActiveAborts) {
-    globalForBackfill.__mediaryVirtualEmbyActiveAborts = new Set();
+    globalForBackfill.__mediaryVirtualEmbyActiveAborts = new Map();
   }
   if (!globalForBackfill.__mediaryVirtualEmbyShutdownHookInstalled && typeof process !== "undefined") {
     globalForBackfill.__mediaryVirtualEmbyShutdownHookInstalled = true;
     const abortAll = () => {
-      for (const ac of globalForBackfill.__mediaryVirtualEmbyActiveAborts ?? []) {
+      for (const { controller: ac } of globalForBackfill.__mediaryVirtualEmbyActiveAborts?.values() ?? []) {
         ac.abort(new Error("Server shutting down"));
       }
     };
@@ -305,6 +305,16 @@ export async function getVirtualEmbyBackfillStatus(accountId: string): Promise<V
   return cloneSnapshot(effective);
 }
 
+/** Never stop a replacement job, another account or a transaction already committing. */
+export async function cancelVirtualEmbyBackfill(accountId: string, leaseId: string) {
+  if (!leaseId || isDemoMode() || !await canManageCinema(accountId, getWorkflowRepository())) return false;
+  const owned = getJobsMap().get(accountId);
+  const scan = getActiveAborts().get(leaseId);
+  if (owned?.leaseId !== leaseId || owned.status !== "running" || !scan?.scanning || scan.controller.signal.aborted) return false;
+  scan.controller.abort();
+  return true;
+}
+
 export async function startVirtualEmbyBackfill(
   accountId: string,
   options?: {
@@ -368,7 +378,8 @@ export async function startVirtualEmbyBackfill(
 
   const activeAborts = getActiveAborts();
   const scanAbort = new AbortController();
-  activeAborts.add(scanAbort);
+  const scan = { controller: scanAbort, scanning: true };
+  activeAborts.set(leaseId, scan);
   let leaseLost = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   const stopHeartbeat = () => {
@@ -511,6 +522,8 @@ export async function startVirtualEmbyBackfill(
     stopHeartbeat();
     await writeChain;
     if (leaseLost) return;
+    signal.throwIfAborted();
+    scan.scanning = false;
     if (updates.length) {
       const success = await commitCalibration({
         repo: repository,
@@ -568,7 +581,7 @@ export async function startVirtualEmbyBackfill(
     })
     .finally(() => {
       stopHeartbeat();
-      activeAborts.delete(scanAbort);
+      activeAborts.delete(leaseId);
     });
 
   if (options?.schedule) {

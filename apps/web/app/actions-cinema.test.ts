@@ -144,8 +144,8 @@ describe("cinema-managed actions", () => {
     expect(fixtures.testConnection).not.toHaveBeenCalled();
     await expect(actions.testStorageConnectionAction("local")).resolves.toMatchObject({ ok: true });
     expect(fixtures.testConnection).toHaveBeenCalledExactlyOnceWith(fixtures.accountId, "local");
-    await expect(actions.connectUcAction("fixture")).resolves.toMatchObject({ ok: true });
-    expect(fixtures.connectUcCookie).toHaveBeenCalledExactlyOnceWith("fixture");
+    await expect(actions.connectUcAction("fixture", "local")).resolves.toMatchObject({ ok: true });
+    expect(fixtures.connectUcCookie).toHaveBeenCalledExactlyOnceWith("fixture", "local");
   });
 
   it("keeps the shared Cue quality preference read-only on viewing devices", async () => {
@@ -170,10 +170,39 @@ describe("cinema-managed actions", () => {
     expect(fixtures.canManageCinema).not.toHaveBeenCalled();
   });
 
-  it("keeps local Virtual Emby administration available on a viewing server", async () => {
+  it("denies every virtual cinema management operation before reading, issuing or writing a token", async () => {
     vi.stubEnv("MEDIA_TRACK_DESKTOP", "0");
-    await expect(actions.setVirtualEmbyEnabledAction(false)).resolves.toEqual({ ok: true });
-    expect(fixtures.canManageCinema).not.toHaveBeenCalled();
+    const read = vi.spyOn(repo, "getAccountSetting");
+    const issue = vi.spyOn(repo, "setAccountSettingIfAbsent");
+    const write = vi.spyOn(repo, "setSettingIfAbsent");
+    for (const action of [
+      () => actions.setVirtualEmbyEnabledAction(false), () => actions.setVirtualEmbyEnabledAction(true),
+      () => actions.regenerateVirtualEmbyTokenAction(), () => actions.getVirtualEmbyTokenAction(),
+    ]) expect(await action()).toMatchObject({ ok: false });
+    expect(read).not.toHaveBeenCalled();
+    expect(issue).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(repo.setAccountSetting).not.toHaveBeenCalled();
+    expect(repo.setSetting).not.toHaveBeenCalled();
+  });
+
+  it("rejects duplicate slots and stale schedule or concurrency edits without overwriting newer changes", async () => {
+    fixtures.canManageCinema.mockResolvedValue(true);
+    for (const invalid of [[], ["00:00", "00:00"], ["24:00"], ["06:60"], ["01:00","02:00","03:00","04:00","05:00","06:00","07:00"]]) {
+      expect((await actions.saveDailySweepTimesAction(invalid, null)).success).toBe(false);
+    }
+    expect(repo.setSetting).not.toHaveBeenCalled();
+    const first = await actions.saveDailySweepTimesAction(["23:59", "00:00"], null);
+    expect(first).toMatchObject({ success: true, revision: expect.any(String) });
+    expect(await repo.getSetting("daily_sweep_times")).toBe('["00:00","23:59"]');
+    const preset = await actions.saveDailySweepTimesAction(["06:00", "21:00"], first.revision!);
+    expect(preset.success).toBe(true);
+    await repo.setSetting("daily_sweep_times", '["08:15"]');
+    expect(await actions.saveDailySweepTimesAction(["00:00", "23:59"], preset.revision!)).toMatchObject({ success: false, conflict: true });
+    expect(await repo.getSetting("daily_sweep_times")).toBe('["08:15"]');
+    const changes = await Promise.all([2, 4].map(value => actions.savePatrolConcurrencyAction(value, null)));
+    expect(changes.map(r => r.success).sort()).toEqual([false, true]);
+    expect(await repo.getSetting("patrol_max_concurrent_runs")).toEqual(String(changes[0]!.success ? 2 : 4));
   });
 
   it("lets an authorized cinema host change patrol times", async () => {

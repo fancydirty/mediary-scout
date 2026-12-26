@@ -113,6 +113,20 @@ describe("connectQuarkCookie (C10 live-check before bind)", () => {
     expect(quarkClientConstructions).toBe(0);
   });
 
+  it.each(["quark", "uc"] as const)("rejects a different %s relogin before probing or provisioning", async provider => {
+    const connect = provider === "uc" ? rt.connectUcCookie : rt.connectQuarkCookie;
+    const repo = rt.getWorkflowRepository();
+    await repo.upsertConnectedStorage({
+      id: "original", accountId: "acct_default", provider, providerUid: "original_uid",
+      payload: { cookie: "original cookie" }, createdAt: "2020-01-01T00:00:00.000Z",
+    });
+    await expect(connect(LIVE_COOKIE, "original")).rejects.toThrow(/同一个网盘账号/);
+    expect(listRequests).toEqual([]);
+    expect(await repo.listConnectedStorages("acct_default")).toMatchObject([{ id: "original", payload: { cookie: "original cookie" } }]);
+    await connect("__uid=original_uid; __kps=fresh", "original");
+    expect(await repo.listConnectedStorages("acct_default")).toMatchObject([{ id: "original", payload: { cookie: expect.stringContaining("fresh") } }]);
+  });
+
   it("cross-account bind rejected", async () => {
     const repo = rt.getWorkflowRepository();
     await repo.createAccount({

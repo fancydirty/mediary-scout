@@ -486,6 +486,18 @@ export function syncStateWriteStatement(row: SyncStateWrite, sqlite: boolean): S
     values: [...keys, ...fields] };
 }
 
+/** Preserve the legacy value format for the worker and Agent API. All
+ * writers advance the revision, even when restoring an earlier value. */
+export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
+export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
+export interface SettingRevision { expected: string | null; revision: string }
+export function patrolRevisionKey(key: string) {
+  return key === DAILY_SWEEP_TIMES_SETTING_KEY || key === PATROL_CONCURRENCY_SETTING_KEY ? key + ":revision" : null;
+}
+export function assertPatrolRevisionGuard(revisionKey: string | null, guard: SettingRevision): void {
+  if (!revisionKey || guard.revision === guard.expected) throw new Error("setting_conflict");
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
@@ -637,7 +649,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   }): Promise<Array<{ accountId: string; connectedStorageId: string | null; notification: NotificationEvent }>>;
   /** Instance-level (global) settings, e.g. the multi-account migration marker. */
   getSetting(key: string): Promise<string | null>;
-  setSetting(key: string, value: string): Promise<void>;
+  setSetting(key: string, value: string, guard?: SettingRevision): Promise<void>;
   /** Remove an instance-level setting (no-op if missing). */
   deleteSetting(key: string): Promise<void>;
   /** Per-account settings: LLM/TMDB/Prowlarr/connectors/画质/语言/push, etc. */
@@ -656,6 +668,15 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     guardKey: string,
     expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean>;
+  /**
+   * Atomically verify every guard equals its expected value and persist all `entries` in one
+   * transaction. Returns `false` if any guard changed before commit.
+   */
+  compareAndSetAccountSettingsGuarded?(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<boolean>;
   /**
@@ -1301,7 +1322,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return this.settings.get(key) ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) {
+      assertPatrolRevisionGuard(revisionKey, guard);
+      if ((this.settings.get(revisionKey!) ?? null) !== guard.expected) throw new Error("setting_conflict");
+    }
+    if (revisionKey) this.settings.set(revisionKey, guard?.revision ?? crypto.randomUUID());
     this.settings.set(key, value);
   }
 
@@ -1311,11 +1338,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       return existing;
     }
     this.settings.set(key, value);
+    const revisionKey = patrolRevisionKey(key);
+    if (revisionKey) this.settings.set(revisionKey, crypto.randomUUID());
     return value;
   }
 
   async deleteSetting(key: string): Promise<void> {
-    this.settings.delete(key);
+    const deleted = this.settings.delete(key);
+    const revisionKey = patrolRevisionKey(key);
+    if (deleted && revisionKey) this.settings.set(revisionKey, crypto.randomUUID());
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -1351,10 +1382,24 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     expectedValue: string | null,
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<boolean> {
+    return this.compareAndSetAccountSettingsGuarded(
+      accountId,
+      [{ key: guardKey, expectedValue }],
+      entries,
+    );
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
     let bucket = this.accountSettings.get(accountId);
-    const current = bucket?.get(guardKey) ?? null;
-    if (current !== expectedValue) {
-      return false;
+    for (const guard of guards) {
+      const current = bucket?.get(guard.key) ?? null;
+      if (current !== guard.expectedValue) {
+        return false;
+      }
     }
     if (!bucket) {
       bucket = new Map<string, string>();

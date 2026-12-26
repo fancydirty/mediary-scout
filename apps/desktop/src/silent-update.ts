@@ -1,3 +1,4 @@
+import { readLocalDevicePreferences } from "./device-preferences.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, createWriteStream, lstatSync, realpathSync } from "node:fs";
@@ -263,6 +264,7 @@ async function prepare(runtime: UpdateRuntime, release: LatestRelease, targetApp
 export class DesktopUpdater {
   private current: DesktopUpdateState;
   private pending: Promise<DesktopUpdateState> | undefined;
+  private downloading?: AbortController | undefined;
   private prepared: PreparedUpdate | undefined;
   private readonly closing = new AbortController();
   constructor(private readonly runtime: UpdateRuntime,
@@ -287,10 +289,23 @@ export class DesktopUpdater {
     return this.pending;
   }
 
+  stopAutomaticDownload() {
+    this.downloading?.abort();
+  }
+
   async shutdown() {
     this.closing.abort();
     // In particular, let the mount's finally block detach before app.exit.
     await this.pending?.catch(() => {});
+  }
+
+  private manualPreference(
+    info: { tag: string; download: NonNullable<DesktopUpdateState["download"]>; canRestartToUpdate: boolean },
+    release: LatestRelease,
+  ) {
+    const state = this.set({ ...info, status: "manual", reason: "preference" });
+    this.checked(release);
+    return state;
   }
 
   private async checkOnce() {
@@ -335,20 +350,44 @@ export class DesktopUpdater {
       this.checked(release);
       return state;
     }
+    // Both the timer and a manual check may read release metadata. When
+    // opted out, neither may request checksums or a DMG, including after restart.
+    let automatic = false;
+    try { automatic = readLocalDevicePreferences(path.join(r.userData, "device-preferences.json")).autoDownloadUpdates; }
+    catch { /* An unreadable opt-out must never start a background download. */ }
+    if (!automatic) {
+      return this.manualPreference(info, release);
+    }
+    const transfer = this.downloading = new AbortController();
+    const signal = AbortSignal.any([closing, transfer.signal]);
     this.set({ ...info, status: "downloading" });
     try {
-      this.prepared = await prepare(r, release, target,
+      const transferRuntime: UpdateRuntime = { ...r, fetch: (url, init) => {
+        signal.throwIfAborted();
+        return r.fetch(url, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
+      } };
+      this.prepared = await prepare(transferRuntime, release, target,
         percent => this.set({ ...info, status: "downloading", percent }),
         () => this.set({ ...info, status: "verifying" }),
-        closing);
+        signal);
+      if (transfer.signal.aborted) {
+        const stage = path.dirname(this.prepared.stagedApp);
+        this.prepared = undefined;
+        await removeStage(stage).catch(() => {});
+        if (closing.aborted) return this.current;
+        return this.manualPreference(info, release);
+      }
     } catch (error) {
       if (closing.aborted) return this.current;
+      if (transfer.signal.aborted) return this.manualPreference(info, release);
       const reason = error instanceof UpdateFailure ? error.reason : "verification";
       const state = reason === "verification"
         ? this.set({ tag: release.tag, canRestartToUpdate: false, status: "manual", reason })
         : this.set({ ...info, status: "manual", reason });
       this.checked(release);
       return state;
+    } finally {
+      this.downloading = undefined;
     }
     const state = this.set({ ...info, status: "ready", canRestartToUpdate: true });
     this.checked(release);

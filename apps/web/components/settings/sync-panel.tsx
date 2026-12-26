@@ -6,6 +6,7 @@ import type { AccountView } from "../../lib/sync/v2-actions";
 import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
+import { LocalDriveLogins } from "./drive-settings";
 import { SyncLine } from "./sync-ui";
 import { SyncShowcase } from "./sync-showcase";
 import { rosterIcon, SyncRoster } from "./sync-roster";
@@ -174,6 +175,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
     {renderSyncContent()}
     {!solo && !s.legacy && <section className="sync-section">
       <h3>共享与隐私</h3>
+      {normal && !host && s.active && !s.upgradeRequired && <LocalDriveLogins key={status.scope} drives={status.drives} />}
       {canManageDrives && <SyncLine name="网盘共享" icon={CloudCheck} hint="组内共用或仅本机登录"
         disabled={disabled} onClick={e => open("sharing", e.currentTarget, status)} />}
       <SyncLine name="数据与隐私" icon={LockKeyhole} hint="原始聊天和附件保留在各自设备。"

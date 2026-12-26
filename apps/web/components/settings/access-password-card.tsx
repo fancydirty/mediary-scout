@@ -1,12 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import { ChevronRight, KeyRound, Laptop, LockKeyhole, LockKeyholeOpen } from "lucide-react";
+import { KeyRound, Laptop, LockKeyhole, LockKeyholeOpen } from "lucide-react";
+import { CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE } from "../../lib/request-boundary";
 import { useRouter } from "../../lib/use-router";
 import type { remoteBrowsers } from "../../lib/remote-identity";
 import { lockBrowser } from "../browser-lock";
 import { Button } from "../ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { Switch } from "../ui/switch";
+import { Row, SettingsDialog, State } from "./companion-ui";
 
 export type AccessPasswordSubmitResult =
   | { ok: true; passwordSet: boolean; notice: string }
@@ -98,12 +100,40 @@ export function PasswordForm({ submit, busy, button }: {
   </form>;
 }
 
-export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, current, devices = [] }: {
+type PasswordProps = {
   initialPasswordSet: boolean | "unknown"; remoteEnabled?: boolean;
   current?: { entry: Browser["entry"]; remember: boolean } | null;
   devices?: Browser[] | null;
-}) {
-  const [popup, setPopup] = useState<"password" | "clear" | "lock" | Browser | null>(null);
+};
+
+function passwordStateBadge(status: boolean | "unknown"): { tone: "warn" | "dim" | undefined; label: string } {
+  if (status === "unknown") return { tone: "warn", label: "暂不可用" };
+  if (status) return { tone: undefined, label: "已设置" };
+  return { tone: "dim", label: "未设置" };
+}
+
+function passwordSwitchHint(unknown: boolean, passwordSet: boolean, remoteEnabled: boolean): string | undefined {
+  if (unknown) return "暂时无法确认密码状态";
+  if (passwordSet && remoteEnabled) return CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE;
+  return undefined;
+}
+
+export function AccessPasswordCard(props: PasswordProps) {
+  const [open, setOpen] = useState(false);
+  const badge = passwordStateBadge(props.initialPasswordSet);
+  return <>
+    <Row id="access-password" openOnHash icon={LockKeyhole} name="访问密码与浏览器" hint="首次设置请使用本机、局域网或 Tailscale" onClick={() => setOpen(true)}>
+      <State tone={badge.tone}>{badge.label}</State>
+    </Row>
+    {open && <SettingsDialog title="访问密码" body="OpenTunnel 与自建反代共用实例访问密码。" onClose={() => setOpen(false)}
+      className="service-dialog" footer={<Button onClick={() => setOpen(false)}>完成</Button>}>
+      <AccessPasswordPanel {...props} />
+    </SettingsDialog>}
+  </>;
+}
+
+export function AccessPasswordPanel({ initialPasswordSet, remoteEnabled = false, current, devices = [] }: PasswordProps) {
+  const [popup, setPopup] = useState<PasswordDialogAction | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -116,6 +146,7 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
     if (popup === "lock") return lockBrowser();
     setPending(true);
     setError("");
+    setNotice("");
     try {
       if (typeof popup === "object") {
         const res = await fetch("/api/auth/session", {
@@ -136,48 +167,37 @@ export function AccessPasswordCard({ initialPasswordSet, remoteEnabled = false, 
     finally { setPending(false); }
   }
   const copy = popup ? passwordDialogCopy(popup, passwordSet) : null;
-  return <section id="access-password" data-testid="access-password-card" className="m2-card m2-form-col m2-access">
-    <h2 className="m2-card-title">访问锁</h2>
-    {current && <div className="m2-current-browser">
-      <div className="m2-access-row">
-        <LockKeyholeOpen className="is-live" />
-        <div><h3>此浏览器</h3><p>{label(current.entry)} · {current.remember ? "在此浏览器保留 30 天" : "本次访问（最长 8 小时）"}</p></div>
-        <Button variant="secondary" size="sm" onClick={() => setPopup("lock")}><LockKeyhole size={15} />锁定此浏览器</Button>
-      </div>
-      <p className="m2-pref-note">{lockNote}</p>
-    </div>}
-    <div className="m2-access-row">
-      <KeyRound />
-      <div><h3>实例访问密码</h3><p>{unknown ? "暂时无法确认密码状态" : passwordSet ? "已设置 · 公网与反代共用" : "尚未设置 · 公网访问保持关闭"}</p></div>
+  const clearBlocked = remoteEnabled || !!current;
+  const passwordHint = passwordSwitchHint(unknown, passwordSet, clearBlocked);
+  return <>
+    <Row name="启用访问密码" hint={passwordHint}>
       {unknown ? <Button size="sm" variant="secondary" onClick={() => router.refresh()}>重试</Button> :
-        <Button variant={passwordSet ? "secondary" : "primary"} size="sm" onClick={() => setPopup("password")}>{passwordSet ? "重设密码" : "设置密码"}</Button>}
-    </div>
-    {devices === null ? <p role="alert">无法读取已解锁的浏览器，请刷新重试。</p> : devices.length > 0 && <details className="m2-service-disclosure">
-      <summary>{current ? "其他已解锁的浏览器" : "已解锁的浏览器"} · {devices.length}<ChevronRight size={16} aria-hidden /></summary>
-      <div className="m2-service-body">
-        {devices.map(device => <div className="m2-access-row" key={device.key}>
-          <Laptop /><div><h3>{device.label}</h3><p>{label(device.entry)} · {device.origin}</p>
-            <p>有效至 <time dateTime={device.expiresAt}>{device.expiresAt.slice(0, 16).replace("T", " ")} UTC</time></p></div>
+        <Switch aria-label="启用访问密码" checked={passwordSet} disabled={pending || passwordSet && clearBlocked}
+          onCheckedChange={() => setPopup(passwordSet ? "clear" : "password")} />}
+    </Row>
+    {passwordSet && <Row name="重设密码" icon={KeyRound} onClick={() => setPopup("password")} />}
+    {current && <Row icon={LockKeyholeOpen} name="此浏览器"
+      hint={label(current.entry) + " · " + (current.remember ? "保留 30 天" : "本次登录，最长 8 小时")}>
+      <Button variant="secondary" size="sm" onClick={() => setPopup("lock")}>锁定此浏览器</Button>
+    </Row>}
+    {devices === null ? <p className="notice warn" role="alert">无法读取已登录的浏览器。<button className="textbtn" onClick={() => router.refresh()}>重试</button></p> :
+      devices.length > 0 && <>
+        <h4 className="mt-4">{current ? "其他已登录浏览器" : "已登录浏览器"} · {devices.length}</h4>
+        {devices.map(device => <Row icon={Laptop} key={device.key} name={device.label} hint={<>{label(device.entry)} · {device.origin}<br />
+          有效至 <time dateTime={device.expiresAt}>{device.expiresAt.slice(0, 16).replace("T", " ")} UTC</time></>}>
           <Button variant="ghost" size="sm" onClick={() => setPopup(device)}>撤销访问</Button>
-        </div>)}
-      </div>
-    </details>}
-    {passwordSet && (remoteEnabled ? <p className="m2-pref-note mt-3">清除密码前请先关闭 OpenTunnel。</p> :
-      <Button variant="ghost" size="sm" className="mt-2 px-0" onClick={() => setPopup("clear")}>清除访问密码<ChevronRight size={14} /></Button>)}
-    {notice && <p role="status" className="m2-pref-note">{notice}</p>}
-    <Dialog open={!!popup} onOpenChange={open => { if (!open && !pending) close(); }}>
-      <DialogContent className="max-w-md overflow-y-auto p-6">
-        <DialogTitle className="m2-card-title">{copy?.title}</DialogTitle>
-        <DialogDescription className="m2-card-note mt-2">{copy?.description}</DialogDescription>
-        {popup === "password" && <PasswordForm busy={pending} submit={confirm} button={passwordSet ? "保存新密码" : "保存密码"} />}
-        {error && <p role="alert" className="mt-3 text-sm text-[var(--m2-danger)]">{error}</p>}
-        <div className="mt-5 flex justify-end gap-3">
-          <Button variant="ghost" disabled={pending} onClick={close}>取消</Button>
-          {popup !== "password" && <Button variant={popup === "lock" ? "primary" : "danger"} disabled={pending} onClick={() => void confirm()}>
-            {popup === "lock" ? "确认锁定" : popup === "clear" ? "确认清除" : "确认撤销"}
-          </Button>}
-        </div>
-      </DialogContent>
-    </Dialog>
-  </section>;
+        </Row>)}
+      </>}
+    {notice && <p role="status" className="notice ok">{notice}</p>}
+    {copy && <SettingsDialog title={copy.title} body={copy.description} confirm onClose={() => { if (!pending) close(); }}
+      footer={<>
+        <Button variant="ghost" data-safe disabled={pending} onClick={close}>取消</Button>
+        {popup !== "password" && <Button variant={popup === "lock" ? "primary" : "danger"} disabled={pending} onClick={() => void confirm()}>
+          {popup === "lock" ? "确认锁定" : popup === "clear" ? "确认清除" : "确认撤销"}
+        </Button>}
+      </>}>
+      {popup === "password" && <PasswordForm busy={pending} submit={confirm} button={passwordSet ? "保存新密码" : "保存密码"} />}
+      {error && <p role="alert" className="notice warn">{error}</p>}
+    </SettingsDialog>}
+  </>;
 }

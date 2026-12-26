@@ -1,7 +1,8 @@
 "use client";
 
 import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
@@ -35,64 +36,53 @@ function buttonIcon(phase: Phase) {
 
 /**
  * 扫码登录(阿里云盘族):生成二维码 → 用户用对应 App 扫 → 每 2s 轮询(非长轮询)
- * → confirmed 拿 service_ticket → /confirm 兑换+绑定。扫码兑换失败时,外层折叠的
+ * → confirmed 拿 service_ticket → /confirm 兑换+绑定。扫码兑换失败时,可改用
  * cookie 粘贴是回退 —— 兑换这一步只有真机扫码才能确认。
  *
  * 外层固定 key={brand}:session/phase/pollLoop 都绑定在某个品牌上,换品牌却沿用
  * 旧状态会让旧二维码继续被轮询、旧 ticket 被拿去兑换别的品牌。当前调用方各品牌用
  * 不同的组件元素因而恰好会重挂,但那是调用方的巧合;key 让这个不变量由组件自己保证。
  */
-export function CloudFamilyQrConnect({ brand }: { brand: keyof typeof BRANDS }) {
-  return <FamilyQrConnectBody key={brand} brand={brand} />;
+export function CloudFamilyQrConnect({ brand, expected }: { brand: keyof typeof BRANDS } & LoginTarget) {
+  return <FamilyQrConnectBody key={brand} brand={brand} expected={expected} />;
 }
 
-function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
+function FamilyQrConnectBody({ brand, expected }: { brand: keyof typeof BRANDS } & LoginTarget) {
   const config = BRANDS[brand];
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<Session | null>(null);
   const [message, setMessage] = useState<string>("");
-  const generation = useRef(0);
-
-  // Stop the 2s poll when the panel is unmounted (user switched brand / left the
-  // page): without this the loop keeps hitting the CAS endpoint for up to the
-  // 5-minute deadline after the user is gone. Same guard as Pan123QrConnect.
-  useEffect(() => {
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
+  const begin = useDriveQr();
 
   async function start() {
-    const myGen = ++generation.current;
+    const signal = begin();
     setPhase("loading");
     setMessage("");
     try {
-      const res = await fetch(config.api, { method: "POST" });
+      const res = await fetch(config.api, { method: "POST", signal });
       const data = (await res.json()) as { ok: boolean; session?: Session; error?: string };
       if (!data.ok || !data.session) throw new Error(data.error ?? "无法获取二维码");
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setSession(data.session);
       setPhase("waiting");
-      await pollLoop(data.session, myGen);
-    } catch (error) {
-      if (generation.current !== myGen) return;
+      await pollLoop(data.session, signal);
+    } catch {
+      if (signal.aborted) return;
       setPhase("error");
-      // `String(Error)` yields "Error: <msg>"; strip the prefix — this text is
-      // shown verbatim in the panel.
-      setMessage(error instanceof Error ? error.message : String(error));
+      setMessage("暂时无法生成二维码，请稍后再试。");
     }
   }
 
-  async function pollLoop(s: Session, myGen: number) {
+  async function pollLoop(s: Session, signal: AbortSignal) {
     const deadline = Date.now() + 5 * 60 * 1000;
-    while (Date.now() < deadline && generation.current === myGen) {
+    while (Date.now() < deadline && !signal.aborted) {
       await new Promise((r) => setTimeout(r, 2000));
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       let status = "waiting";
       let serviceTicket: string | undefined;
       try {
-        const res = await fetch(`${config.api}/status?token=${encodeURIComponent(s.token)}`);
+        const res = await fetch(`${config.api}/status?token=${encodeURIComponent(s.token)}`, { signal });
         const data = (await res.json()) as { ok: boolean; status?: string; serviceTicket?: string };
         if (data.ok && data.status) {
           status = data.status;
@@ -101,12 +91,12 @@ function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
       } catch {
         // transient — keep polling
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       if (status === "scanned") {
         setPhase("scanned");
       } else if (status === "confirmed" && serviceTicket) {
         setPhase("confirming");
-        await confirm(serviceTicket, myGen);
+        await confirm(serviceTicket, signal);
         return;
       } else if (status === "expired") {
         setPhase("expired");
@@ -114,27 +104,27 @@ function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
         return;
       }
     }
-    if (generation.current === myGen) {
+    if (!signal.aborted) {
       setPhase("expired");
       setMessage("等待超时，请重新生成二维码。");
     }
   }
 
-  async function confirm(serviceTicket: string, myGen: number) {
+  async function confirm(serviceTicket: string, signal: AbortSignal) {
     try {
       const res = await fetch(`${config.api}/confirm`, {
-        method: "POST",
+        method: "POST", signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ serviceTicket }),
+        body: JSON.stringify({ serviceTicket, expected }),
       });
-      const data = (await res.json()) as { ok: boolean; providerUid?: string; error?: string };
+      const data = (await res.json()) as { ok: boolean; error?: string };
       if (!data.ok) {
-        if (generation.current !== myGen) return;
+        if (signal.aborted) return;
         setPhase("error");
-        setMessage(`${data.error ?? "登录失败"}（可改用下方手动粘 cookie）`);
+        setMessage(`${data.error ?? "登录失败"}（可改用手动填写 Cookie）`);
         return;
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setPhase("done");
       setMessage(`${config.label}已连接。`);
       router.refresh();
@@ -142,9 +132,9 @@ function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
       // Anything here is NOT a clean API error (those returned in `data` above):
       // a network failure (fetch threw) OR a JSON decode failure (response.json()
       // threw on a non-JSON body). Show a generic retry hint + the cookie fallback.
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       setPhase("error");
-      setMessage("网络异常，请重试。（可改用下方手动粘 cookie）");
+      setMessage("网络异常，请重试。（可改用手动填写 Cookie）");
     }
   }
 
@@ -167,20 +157,9 @@ function FamilyQrConnectBody({ brand }: { brand: keyof typeof BRANDS }) {
         用手机{config.app}扫码登录；凭证持久化到本机数据库，自动用于后续转存。
       </p>
       {session && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
-          <div className="rounded-2xl bg-white p-3 shadow-sm">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`${config.api}/image?content=${encodeURIComponent(session.qrcodeContent)}`}
-              alt={`${config.label}登录二维码`}
-              className="block h-[184px] w-[184px] max-w-full object-contain"
-            />
-          </div>
-          <span className={phase === "waiting" ? "m2-badge" : "m2-badge m2-badge-ok"}>
-            {phase === "confirming" ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : null}
-            {statusLabel(phase, config.app)}
-          </span>
-        </div>
+        <LoginCode src={`${config.api}/image?content=${encodeURIComponent(session.qrcodeContent)}`} alt={`${config.label}登录二维码`} busy={phase === "confirming"}>
+          {statusLabel(phase, config.app)}
+        </LoginCode>
       ) : null}
       {message ? (
         <p

@@ -2,7 +2,7 @@ import pg from "pg";
 import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
 export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
-import { CUE_POSTER_PREVIEW_LIMIT } from "./repository.js";
+import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -1571,18 +1571,40 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows[0]?.value ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) assertPatrolRevisionGuard(revisionKey, guard);
     await this.ensureSchema();
-    await this.pool.query(
-      "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-      [key, value],
-    );
+    const upsert = "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value";
+    if (!revisionKey) {
+      await this.pool.query(upsert, [key, value]);
+      return;
+    }
+    await this.withTransaction(async client => {
+      let result: { rowCount: number | null };
+      if (!guard) {
+        result = await client.query(upsert, [revisionKey, crypto.randomUUID()]);
+      } else if (guard.expected === null) {
+        result = await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+          [revisionKey, guard.revision],
+        );
+      } else {
+        result = await client.query(
+          "UPDATE app_settings SET value = $2 WHERE key = $1 AND value = $3",
+          [revisionKey, guard.revision, guard.expected],
+        );
+      }
+      if (result.rowCount !== 1) throw new Error("setting_conflict");
+      await client.query(upsert, [key, value]);
+    });
   }
 
   async setSettingIfAbsent(key: string, value: string): Promise<string> {
     await this.ensureSchema();
+    const revisionKey = patrolRevisionKey(key);
     return this.withTransaction(async (client) => {
-      await client.query(
+      const inserted = await client.query(
         "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
         [key, value],
       );
@@ -1591,20 +1613,42 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         [key],
       );
       const existing = row.rows[0]?.value;
-      if (existing && existing.trim().length > 0) {
+      const wroteNew = (inserted.rowCount ?? 0) > 0;
+      if (!wroteNew && existing && existing.trim().length > 0) {
         return existing;
       }
-      await client.query(
-        "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-        [key, value],
-      );
+      if (!wroteNew) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [key, value],
+        );
+      }
+      if (revisionKey) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [revisionKey, crypto.randomUUID()],
+        );
+      }
       return value;
     });
   }
 
   async deleteSetting(key: string): Promise<void> {
     await this.ensureSchema();
-    await this.pool.query("DELETE FROM app_settings WHERE key = $1", [key]);
+    const revisionKey = patrolRevisionKey(key);
+    if (!revisionKey) {
+      await this.pool.query("DELETE FROM app_settings WHERE key = $1", [key]);
+      return;
+    }
+    await this.withTransaction(async (client) => {
+      const result = await client.query("DELETE FROM app_settings WHERE key = $1", [key]);
+      if ((result.rowCount ?? 0) > 0) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [revisionKey, crypto.randomUUID()],
+        );
+      }
+    });
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -1689,6 +1733,45 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           if (expectedValue === null && guardEntry && entry.key === guardKey) {
             continue;
           }
+          await client.query(
+            "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+              "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+            [accountId, entry.key, entry.value],
+          );
+        }
+        return true;
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && (err as { code?: string }).code === "40001") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const hasAbsentGuard = guards.some((g) => g.expectedValue === null);
+    try {
+      return await this.withTransaction(async (client) => {
+        if (hasAbsentGuard) {
+          await client.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+        }
+        for (const guard of guards) {
+          const query = guard.expectedValue === null
+            ? "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2"
+            : "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE";
+          const row = await client.query<{ value: string }>(query, [accountId, guard.key]);
+          const current = row.rows[0]?.value ?? null;
+          if (current !== guard.expectedValue) {
+            return false;
+          }
+        }
+        for (const entry of entries) {
           await client.query(
             "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
               "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",

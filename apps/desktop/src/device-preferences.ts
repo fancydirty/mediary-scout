@@ -4,6 +4,7 @@ import { linkTarget } from "./external-links.js";
 
 export interface DevicePreferences {
   openAtLogin: boolean;
+  autoDownloadUpdates: boolean;
   keepRunning: boolean;
   speed: 1 | 1.25 | 1.5 | 2;
   subtitles: "preferred" | "zh" | "hans" | "hant" | "bilingual" | "embedded" | "off";
@@ -16,6 +17,7 @@ type PreferenceChange = {
 }[keyof DevicePreferences];
 
 export const defaultLocalDevicePreferences: Readonly<LocalDevicePreferences> = {
+  autoDownloadUpdates: true,
   keepRunning: true,
   speed: 1,
   subtitles: "preferred",
@@ -39,6 +41,7 @@ export function parseDevicePreferenceChange(key: unknown, value: unknown): Prefe
   switch (key) {
     case "openAtLogin":
     case "keepRunning":
+    case "autoDownloadUpdates":
       if (typeof value === "boolean") return { key, value };
       break;
     case "speed":
@@ -55,20 +58,33 @@ export function parseDevicePreferenceChange(key: unknown, value: unknown): Prefe
 }
 
 export function readLocalDevicePreferences(file: string): LocalDevicePreferences {
+  const corruptDefaults: LocalDevicePreferences = {
+    ...defaultLocalDevicePreferences,
+    autoDownloadUpdates: false,
+  };
   let stored: unknown;
   try {
     stored = JSON.parse(readFileSync(file, "utf8"));
   } catch (error) {
-    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { ...defaultLocalDevicePreferences };
+    }
+    if (error instanceof SyntaxError) {
+      return corruptDefaults;
     }
     throw error;
   }
   if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
-    return { ...defaultLocalDevicePreferences };
+    return corruptDefaults;
   }
-  const { keepRunning, speed, subtitles, subtitleSize } = stored as Record<string, unknown>;
+  const record = stored as Record<string, unknown>;
+  const { keepRunning, speed, subtitles, subtitleSize } = record;
+  let autoDownloadUpdates = defaultLocalDevicePreferences.autoDownloadUpdates;
+  if (Object.prototype.hasOwnProperty.call(record, "autoDownloadUpdates")) {
+    autoDownloadUpdates = typeof record.autoDownloadUpdates === "boolean" ? record.autoDownloadUpdates : false;
+  }
   return {
+    autoDownloadUpdates,
     keepRunning: typeof keepRunning === "boolean" ? keepRunning : defaultLocalDevicePreferences.keepRunning,
     speed: isPlaybackSpeed(speed) ? speed : defaultLocalDevicePreferences.speed,
     subtitles: isSubtitlePreference(subtitles) ? subtitles : defaultLocalDevicePreferences.subtitles,

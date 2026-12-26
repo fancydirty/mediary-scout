@@ -293,8 +293,10 @@ export async function readMediaServerConfig(
     delaySeconds: number;
   }>,
   env: Record<string, string | undefined> = process.env,
+  target?: MediaServerChannelKey,
 ): Promise<ResolvedMediaServerConfig> {
-  const pick = async (overrideVal: string | undefined, settingKey: string, envKey: string): Promise<string> => {
+  const pick = async (channel: MediaServerChannelKey, overrideVal: string | undefined, settingKey: string, envKey: string): Promise<string> => {
+    if (target !== undefined && target !== channel) return "";
     // `""` is an EXPLICIT clear (the settings form sends every field it shows),
     // distinct from `undefined` = not provided → fall back to DB/env.
     if (overrideVal !== undefined) return overrideVal.trim();
@@ -305,13 +307,13 @@ export async function readMediaServerConfig(
 
   const [embyUrl, embyApiKey, jellyfinUrl, jellyfinApiKey, plexUrl, plexToken, webhookUrl, delayRaw] =
     await Promise.all([
-      pick(overrides?.embyUrl, MEDIA_SERVER_SETTING_KEYS.embyUrl, "MEDIA_TRACK_EMBY_URL"),
-      pick(overrides?.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "MEDIA_TRACK_EMBY_API_KEY"),
-      pick(overrides?.jellyfinUrl, MEDIA_SERVER_SETTING_KEYS.jellyfinUrl, "MEDIA_TRACK_JELLYFIN_URL"),
-      pick(overrides?.jellyfinApiKey, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "MEDIA_TRACK_JELLYFIN_API_KEY"),
-      pick(overrides?.plexUrl, MEDIA_SERVER_SETTING_KEYS.plexUrl, "MEDIA_TRACK_PLEX_URL"),
-      pick(overrides?.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken, "MEDIA_TRACK_PLEX_TOKEN"),
-      pick(overrides?.webhookUrl, MEDIA_SERVER_SETTING_KEYS.webhookUrl, "MEDIA_TRACK_MEDIA_WEBHOOK_URL"),
+      pick("emby", overrides?.embyUrl, MEDIA_SERVER_SETTING_KEYS.embyUrl, "MEDIA_TRACK_EMBY_URL"),
+      pick("emby", overrides?.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "MEDIA_TRACK_EMBY_API_KEY"),
+      pick("jellyfin", overrides?.jellyfinUrl, MEDIA_SERVER_SETTING_KEYS.jellyfinUrl, "MEDIA_TRACK_JELLYFIN_URL"),
+      pick("jellyfin", overrides?.jellyfinApiKey, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "MEDIA_TRACK_JELLYFIN_API_KEY"),
+      pick("plex", overrides?.plexUrl, MEDIA_SERVER_SETTING_KEYS.plexUrl, "MEDIA_TRACK_PLEX_URL"),
+      pick("plex", overrides?.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken, "MEDIA_TRACK_PLEX_TOKEN"),
+      pick("webhook", overrides?.webhookUrl, MEDIA_SERVER_SETTING_KEYS.webhookUrl, "MEDIA_TRACK_MEDIA_WEBHOOK_URL"),
       repository.getSetting(MEDIA_SERVER_SETTING_KEYS.delaySeconds),
     ]);
 
@@ -354,13 +356,14 @@ export async function refreshConfiguredMediaServers(input: {
   items: readonly LandedMediaItem[];
   test?: boolean;
   delayMs?: number;
+  target?: MediaServerChannelKey;
   overrides?: Parameters<typeof readMediaServerConfig>[1];
   fetchImpl?: MediaServerFetch;
 }): Promise<MediaServerRefreshSummary> {
   if (!input.test && input.items.length === 0) {
     return { refreshed: [], failures: [] };
   }
-  const cfg = await readMediaServerConfig(input.repository, input.overrides);
+  const cfg = await readMediaServerConfig(input.repository, input.overrides, process.env, input.target);
   const hasAny = Boolean(cfg.emby || cfg.jellyfin || cfg.plex || cfg.webhookUrl);
   if (!hasAny) {
     return { refreshed: [], failures: [] };

@@ -154,6 +154,12 @@ async function dispatch(
   await connection();
   // Desktop upgrades may still have the old server switch saved.
   if (resolveIsDesktop()) return new Response(null, { status: 404 });
+  if (isDemoMode()) {
+    return NextResponse.json(
+      { error: "Virtual Emby server is disabled in demo mode." },
+      { status: 403, headers: { "Cache-Control": "private, no-store" } },
+    );
+  }
   const requestOrigin = resolveRequestOrigin(request.headers);
   const corsHeaders = buildCorsHeaders(request, requestOrigin);
 

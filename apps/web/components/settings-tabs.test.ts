@@ -12,6 +12,7 @@ vi.mock("next/navigation", () => ({
   usePathname: () => nav.pathname,
   useSearchParams: () => new URLSearchParams(nav.search),
 }));
+vi.mock("react", async load => ({ ...(await load<typeof import("react")>()) }));
 vi.mock("../lib/use-is-desktop", () => ({ useIsDesktop: () => true }));
 vi.mock("react/jsx-dev-runtime", async load => {
   const actual = await load<typeof import("react/jsx-dev-runtime")>();
@@ -157,5 +158,75 @@ describe("SettingsTabs restoration and keyboard visibility", () => {
     expect(canShallowSettingsHashNav(cur, new URL("http://localhost/other?w=ws1#sources"), "/settings")).toBe(false);
     const withCheck = new URL("http://localhost/settings?check=sources#sources");
     expect(canShallowSettingsHashNav(withCheck, new URL("http://localhost/settings?check=sources&tab=drives#source-list"), "/settings")).toBe(true);
+  });
+
+  it("respects an explicit #drive-* fragment on ?check=sources loads before hash state commits", async () => {
+    const React = await import("react");
+    const clicked: string[] = [];
+    const makeRow = (id: string) => ({
+      id,
+      tabIndex: 0,
+      dataset: { settingsOpen: "ready" },
+      hasAttribute: () => true,
+      focus: vi.fn(),
+      scrollIntoView: vi.fn(),
+      click: () => clicked.push(id),
+    });
+    const driveRow = makeRow("drive-abc");
+    const sourceRow = makeRow("source-list");
+    const panel = {
+      ownerDocument: null as unknown as Document,
+      querySelector: () => ({ dataset: { sourceCheck: "source-list" } }),
+      contains: (el: unknown) => el === driveRow || el === sourceRow,
+    };
+    const doc = {
+      activeElement: null,
+      documentElement: { scrollHeight: 900 },
+      defaultView: { innerHeight: 900, scrollTo: vi.fn() },
+      getElementById: (id: string) => {
+        if (id === "settings-panel-drives") return panel;
+        if (id === "drive-abc") return driveRow;
+        if (id === "source-list") return sourceRow;
+        return null;
+      },
+    };
+    panel.ownerDocument = doc as unknown as Document;
+
+    const runWithHash = (hash: string) => {
+      clicked.length = 0;
+      nav.search = "check=sources";
+      const effects: Array<() => void> = [];
+      const slots: unknown[] = [];
+      const refs: Array<{ current: unknown }> = [];
+      let cursor = 0;
+      vi.stubGlobal("window", {
+        location: { search: "?check=sources", hash, href: `http://localhost/settings?check=sources${hash}` },
+        history: { state: null, pushState: vi.fn(), replaceState: vi.fn() },
+        scrollY: 0,
+        scrollTo: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        requestAnimationFrame: vi.fn(),
+        cancelAnimationFrame: vi.fn(),
+        setTimeout: vi.fn(),
+        clearTimeout: vi.fn(),
+      });
+      vi.stubGlobal("document", doc);
+      vi.spyOn(React, "useState").mockImplementation((init?: unknown) => {
+        const i = cursor++;
+        if (!(i in slots)) slots[i] = init;
+        return [slots[i], (v: unknown) => { slots[i] = typeof v === "function" ? (v as (p: unknown) => unknown)(slots[i]) : v; }];
+      });
+      vi.spyOn(React, "useRef").mockImplementation(init => (refs[cursor++] ??= { current: init }));
+      vi.spyOn(React, "useEffect").mockImplementation(effect => { effects.push(() => { effect(); }); });
+      SettingsTabs({ drives: null, playback: null, sync: null, cue: null, patrol: null, update: null });
+      // Invoke the reveal effect (last registered) while hash state is still undefined on first mount.
+      effects.at(-1)?.();
+      vi.restoreAllMocks();
+      return [...clicked];
+    };
+
+    expect(runWithHash("#drive-abc")).toEqual(["drive-abc"]);
+    expect(runWithHash("")).toEqual(["source-list"]);
   });
 });

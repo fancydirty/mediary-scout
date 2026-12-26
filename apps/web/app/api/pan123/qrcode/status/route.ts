@@ -18,7 +18,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
     const result = await new Pan123QrLoginClient().pollStatus({ uniID });
     return NextResponse.json({ ok: true, ...result });
-  } catch (error) {
-    return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+  } catch {
+    return NextResponse.json({ ok: false, error: "暂时无法查询登录状态。" }, { status: 502 });
   }
 }

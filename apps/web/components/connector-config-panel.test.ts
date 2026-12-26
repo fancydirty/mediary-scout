@@ -16,10 +16,11 @@ vi.mock("../app/actions", () => ({
 vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 describe("ConnectorConfigPanel", () => {
-  it("exposes two neutral tabs and one service form, with credentials opt-in", () => {
+  it("offers the three authentication modes and separate import without exposing credentials", () => {
     const html = renderToStaticMarkup(createElement(ConnectorConfigPanel, { connectors: [] }));
-    expect(html.match(/role="tab"/g)).toHaveLength(2);
-    expect(html).toMatch(/连接服务.*导入定义.*服务地址.*认证方式.*无需认证.*访问密钥.*账号密码.*接口格式.*自动识别（默认）.*标准连接器.*通用搜索接口.*连接服务/);
+    expect(html.match(/role="tab"/g)).toHaveLength(3);
+    expect(html).not.toContain("<select");
+    expect(html).toMatch(/认证方式.*访问密钥.*账号密码.*无需认证.*服务地址.*接口格式.*自动识别（默认）.*连接服务.*导入来源定义/);
     expect(html).not.toMatch(/pansou|haisou|type="password"|role="switch"|name="(?:key|username|password)"/i);
     const fields = html.match(/<input\b[^>]*>/g)!;
     expect(fields).toHaveLength(1);

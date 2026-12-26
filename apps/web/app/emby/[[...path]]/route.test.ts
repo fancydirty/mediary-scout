@@ -6,12 +6,19 @@ import { managedFixture, type ManagedFixture } from "../../../lib/sync/test-work
 import { managedFor } from "../../../lib/sync/v2-access";
 import { getVirtualEmbyCatalogCache } from "../../../lib/virtual-emby-proxy";
 import { POST as save } from "../../api/playback/progress/route";
-import { POST, DELETE } from "./route";
+import { GET, POST, DELETE } from "./route";
 
+vi.mock("@media-track/workflow", async original => {
+  const actual = await original<typeof import("@media-track/workflow")>();
+  return {
+    ...actual,
+    ensureVirtualEmbyToken: vi.fn(actual.ensureVirtualEmbyToken),
+    handleVirtualEmbyRequest: vi.fn(actual.handleVirtualEmbyRequest),
+  };
+});
 vi.mock("server-only", () => ({}));
 vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), connection: async () => {} }));
 vi.mock("../../../lib/agent-api/auth", () => ({ verifyAgentApiToken: async () => true }));
-vi.mock("../../../lib/demo-mode", () => ({ isDemoMode: () => false }));
 vi.mock("../../../lib/workflow-runtime", async original => ({
   ...await original<typeof import("../../../lib/workflow-runtime")>(),
   getWorkflowRepository: () => repository, getCurrentAccountId: async () => accountId, isRemoteRequest: () => false,
@@ -150,4 +157,43 @@ it("coalesces concurrent wakes, schedules a single trailing check, and stops whe
   check();
   await new Promise(resolve => setTimeout(resolve, 150));
   expect(transport.mock.calls.length).toBe(attempts);
+});
+
+it("blocks all Virtual Emby GET/POST auth and media routes with 403 in demo mode without touching token issuance (R3.22)", async () => {
+  const workflow = await import("@media-track/workflow");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "1");
+  vi.mocked(workflow.ensureVirtualEmbyToken).mockClear();
+  vi.mocked(workflow.handleVirtualEmbyRequest).mockClear();
+  const getSettingSpy = vi.spyOn(repository, "getAccountSetting");
+  const setIfAbsentSpy = vi.spyOn(repository, "setAccountSettingIfAbsent");
+
+  const calls = [
+    GET(new NextRequest("http://localhost/emby/System/Info/Public"), {
+      params: Promise.resolve({ path: ["System", "Info", "Public"] }),
+    }),
+    GET(new NextRequest("http://localhost/emby/Users/me/Items", { headers: { "x-emby-token": token } }), {
+      params: Promise.resolve({ path: ["Users", "me", "Items"] }),
+    }),
+    GET(new NextRequest("http://localhost/emby/Videos/mov_550/stream", { headers: { "x-emby-token": token } }), {
+      params: Promise.resolve({ path: ["Videos", "mov_550", "stream"] }),
+    }),
+    POST(new NextRequest("http://localhost/emby/Users/AuthenticateByName", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ Username: "default", Pw: "" }),
+    }), { params: Promise.resolve({ path: ["Users", "AuthenticateByName"] }) }),
+    request(progress, 60),
+  ];
+
+  const responses = await Promise.all(calls);
+  for (const res of responses) {
+    expect(res.status).toBe(403);
+    const text = await res.text();
+    expect(text).not.toContain(token);
+    expect(text).not.toContain("AccessToken");
+  }
+  expect(workflow.ensureVirtualEmbyToken).not.toHaveBeenCalled();
+  expect(workflow.handleVirtualEmbyRequest).not.toHaveBeenCalled();
+  expect(getSettingSpy).not.toHaveBeenCalled();
+  expect(setIfAbsentSpy).not.toHaveBeenCalled();
 });

@@ -15,9 +15,9 @@ import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { downloadSource, SourceImportForm } from "./source-import-form";
 import { Switch } from "./ui/switch";
+import { Picker, Segments } from "./settings/companion-ui";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { channelNames, ConnectorCheckForm } from "./connector-check";
 
@@ -53,27 +53,15 @@ function ServiceForm({ pending, onConnect, address, onCancel }: {
   }
   return <form onSubmit={submit} aria-label={address ? "更新登录" : "连接服务"}>
     <fieldset disabled={pending} className="min-w-0 space-y-3">
-      <div className="grid min-w-0 grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-        <label className="min-w-0"><span className="m2-field-label">服务地址</span>
-          <input className="m2-input w-full" type="text" name="baseUrl" inputMode="url" placeholder="https://example.com"
-            required maxLength={2048} defaultValue={address} readOnly={!!address} {...settingsNoAutofill} /></label>
-        <label className="min-w-0"><span className="m2-field-label">认证方式</span>
-          <select className="m2-select w-full" value={auth} onChange={e => setAuth(e.currentTarget.value)}>
-            <option value="none">无需认证</option>
-            <option value="token">访问密钥</option><option value="account">账号密码</option>
-          </select>
-        </label>
-      </div>
-      {!address && (
-        <label className="block max-w-xs"><span className="m2-field-label">接口格式</span>
-          <select className="m2-select w-full" value={auth === "account" ? "compat-search" : format}
-            disabled={auth === "account"} onChange={e => setFormat(e.currentTarget.value as "auto" | "connector" | "compat-search")}>
-            <option value="auto">自动识别（默认）</option>
-            <option value="connector">标准连接器</option>
-            <option value="compat-search">通用搜索接口</option>
-          </select>
-        </label>
-      )}
+      <Segments label="认证方式" options={[["token", "访问密钥"], ["account", "账号密码"], ["none", "无需认证"]]}
+        value={auth} onChange={setAuth} disabled={pending} />
+      <label className="field"><span>服务地址</span>
+        <input className="m2-input w-full" type="text" name="baseUrl" inputMode="url" placeholder="https://example.com"
+          required maxLength={2048} defaultValue={address} readOnly={!!address} {...settingsNoAutofill} /></label>
+      {!address && <div className="between"><span className="m2-field-label">接口格式</span>
+        <Picker label="接口格式" value={auth === "account" ? "compat-search" : format} onChange={setFormat}
+          disabled={pending || auth === "account"} options={[["auto", "自动识别（默认）"], ["connector", "标准连接器"], ["compat-search", "通用搜索接口"]]} />
+      </div>}
       {auth === "account" ? <div key="account" className="grid gap-3 sm:grid-cols-2">
         <label className="min-w-0"><span className="m2-field-label">账号</span>
           <input className="m2-input w-full" name="username" maxLength={256} required {...settingsNoAutofill} /></label>
@@ -85,7 +73,7 @@ function ServiceForm({ pending, onConnect, address, onCancel }: {
       </label>}
       <p className="m2-pref-note">填写主机能访问的服务根地址。{auth === "account" ? "账号密码只保存在这台主机。" :
         auth === "none" ? address ? "更新后会清除已有登录信息。" : "更新同一地址时会保留已有登录信息。" : "公网服务请使用 HTTPS。"}</p>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="actions">
         <Button size="sm" type="submit">{pending ? "连接中…" : address ? "更新登录" : "连接服务"}</Button>
         {onCancel && <Button size="sm" variant="ghost" onClick={onCancel}>取消</Button>}
       </div>
@@ -93,9 +81,12 @@ function ServiceForm({ pending, onConnect, address, onCancel }: {
   </form>;
 }
 
-export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnectorItem[] }) {
+export function ConnectorConfigPanel({ connectors, onChanged, initial = "list" }: {
+  connectors: PublicConnectorItem[]; onChanged?: () => void; initial?: "list" | "definition" | "service";
+}) {
   const router = useRouter();
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(initial !== "list");
+  const [definition, setDefinition] = useState(initial === "definition");
   const [editor, setEditor] = useState<{ id: string; mode: "check" | "update" | "rotate" }>();
   const [menu, setMenu] = useState<string>();
   const [confirming, setConfirming] = useState<"remove" | "clear">();
@@ -112,7 +103,8 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
       const result = outcome.value;
       setFeedback(result.ok ? { ok: true, message: successMessage } : result);
       if (result.ok) onSuccess?.();
-      // A failed probe also writes health, so re-read the list after either result.
+      // A failed probe also writes health.
+      onChanged?.();
       router.refresh();
     });
   }
@@ -121,6 +113,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
     setEditor(undefined);
     setAdding(false);
     setFeedback({ ok: true, message });
+    onChanged?.();
     router.refresh();
   }
 
@@ -170,7 +163,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
                       <PopoverTrigger asChild>
                         <Button variant="ghost" size="icon" disabled={pending} aria-label={`管理 ${name}`}><Ellipsis size={18} aria-hidden /></Button>
                       </PopoverTrigger>
-                      <PopoverContent className="w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
+                      <PopoverContent className="z-[550] w-[min(300px,calc(100vw-24px))] p-4" aria-label={`管理 ${name}`}>
                         <p className="m-0 text-sm font-medium [overflow-wrap:anywhere]">{name} · v{version}</p>
                         <p className="m2-pref-note [overflow-wrap:anywhere]">{item.baseUrl}</p>
                         <p className="m2-pref-note">{[item.hasToken ? "已配置认证" : "无需认证", (item.compatible || item.definition || item.networkClass === "private") && "仅本机"].filter(Boolean).join(" · ")}</p>
@@ -213,7 +206,7 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
                     </Popover>
                   </div>
                 </div>
-                {showCheck && <ConnectorCheckForm key={item.rev} item={item} />}
+                {showCheck && <ConnectorCheckForm key={item.rev} item={item} onChanged={onChanged} />}
                 {item.compatible && mode === "rotate" && (
                   <div className="mt-4"><ServiceForm address={item.baseUrl} pending={pending} onConnect={connect} onCancel={() => setEditor(undefined)} /></div>
                 )}
@@ -234,18 +227,14 @@ export function ConnectorConfigPanel({ connectors }: { connectors: PublicConnect
         }}>{adding ? "取消添加" : "添加来源"}</Button>
       )}
       {(!connectors.length || adding) && (
-        <Tabs defaultValue="service" className={connectors.length ? "mt-4" : ""} onValueChange={() => { setFeedback(null); }}>
-          <TabsList className="max-w-full flex-wrap" aria-label="来源接入方式">
-            <TabsTrigger value="service" disabled={pending}>连接服务</TabsTrigger>
-            <TabsTrigger value="definition" disabled={pending}>导入定义</TabsTrigger>
-          </TabsList>
-          <TabsContent value="service" className="mt-4">
-            <ServiceForm pending={pending} onConnect={connect} />
-          </TabsContent>
-          <TabsContent value="definition" className="mt-4">
-            <SourceImportForm onSaved={saved} onCancel={() => setAdding(false)} />
-          </TabsContent>
-        </Tabs>
+        <div className={connectors.length ? "mt-4" : ""}>
+          {definition ? <SourceImportForm onSaved={saved} onCancel={() => setAdding(false)} />
+            : <ServiceForm pending={pending} onConnect={connect} />}
+          <button type="button" className="textbtn mt-2" disabled={pending}
+            onClick={() => { setDefinition(!definition); setFeedback(null); }}>
+            {definition ? "改为连接服务" : "导入来源定义"}
+          </button>
+        </div>
       )}
       <ActionFeedback feedback={feedback} />
     </div>
@@ -282,7 +271,7 @@ export function LegacyDiscoveryUpgradeNotice({
       <div className="min-w-0 flex-1 space-y-1 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
         {needsSource ? <>
           <p className="font-semibold text-[var(--m2-ink)]">接入片源连接器</p>
-          <p>片库里的影片可以照常播放。要继续自动追更，请在「资源来源」中选择「连接服务」。</p>
+          <p>片库里的影片可以照常播放。要继续自动追更，请在「影院连接器」中选择「连接服务」。</p>
           <p>如果旧版搜索容器仍在同一网络运行，可填入 <code className="select-all">{composeAddress}</code>，也可以接入新连接器。</p>
         </> : <p>旧版搜索设置已停用。请保留原来的地址和配置，在「连接服务」中重新接入。</p>}
         {legacyHint.hasEnvLegacy ? <p>旧版环境变量不再用于搜索。确认新连接可用后，可以移除旧配置。</p> : null}

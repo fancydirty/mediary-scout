@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
-import { CUE_POSTER_PREVIEW_LIMIT } from "./repository.js";
+import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
@@ -1768,34 +1768,65 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return row?.value ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
-    this.db
-      .prepare(
-        "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-      )
-      .run(key, value);
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) assertPatrolRevisionGuard(revisionKey, guard);
+    const upsert = this.db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value");
+    if (!revisionKey) {
+      upsert.run(key, value);
+      return;
+    }
+    this.db.transaction(() => {
+      if (guard) {
+        const current = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").pluck().get(revisionKey);
+        if ((current ?? null) !== guard.expected) throw new Error("setting_conflict");
+      }
+      upsert.run(revisionKey, guard?.revision ?? crypto.randomUUID());
+      upsert.run(key, value);
+    }).immediate();
   }
 
   async setSettingIfAbsent(key: string, value: string): Promise<string> {
+    const revisionKey = patrolRevisionKey(key);
     return this.db.transaction(() => {
-      this.db
+      const inserted = this.db
         .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
         .run(key, value);
       const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
         | { value: string }
         | undefined;
-      if (row && row.value.trim().length > 0) {
+      const wroteNew = inserted.changes > 0;
+      if (!wroteNew && row && row.value.trim().length > 0) {
         return row.value;
       }
-      this.db
-        .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-        .run(key, value);
+      if (!wroteNew) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(key, value);
+      }
+      if (revisionKey) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(revisionKey, crypto.randomUUID());
+      }
       return value;
-    })();
+    }).immediate();
   }
 
   async deleteSetting(key: string): Promise<void> {
-    this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+    const revisionKey = patrolRevisionKey(key);
+    if (!revisionKey) {
+      this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+      return;
+    }
+    this.db.transaction(() => {
+      const deleted = this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+      if (deleted.changes > 0) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(revisionKey, crypto.randomUUID());
+      }
+    }).immediate();
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -1835,6 +1866,18 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     expectedValue: string | null,
     entries: ReadonlyArray<{ key: string; value: string }>,
   ): Promise<boolean> {
+    return this.compareAndSetAccountSettingsGuarded(
+      accountId,
+      [{ key: guardKey, expectedValue }],
+      entries,
+    );
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
     const readStmt = this.db.prepare(
       "SELECT value FROM account_settings WHERE account_id = ? AND key = ?",
     );
@@ -1842,10 +1885,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
     );
     const tx = this.db.transaction(() => {
-      const row = readStmt.get(accountId, guardKey) as { value: string } | undefined;
-      const current = row?.value ?? null;
-      if (current !== expectedValue) {
-        return false;
+      for (const guard of guards) {
+        const row = readStmt.get(accountId, guard.key) as { value: string } | undefined;
+        const current = row?.value ?? null;
+        if (current !== guard.expectedValue) {
+          return false;
+        }
       }
       for (const entry of entries) {
         writeStmt.run(accountId, entry.key, entry.value);

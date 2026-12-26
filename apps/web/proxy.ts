@@ -11,6 +11,7 @@ import {
 import { NextResponse, type NextRequest } from "next/server";
 
 import { verifiedTailnet } from "./lib/tailnet-media";
+import { isSameOriginMutation } from "./lib/request-origin";
 import { isDemoMode } from "./lib/demo-mode";
 
 // /api/update/busy and /api/update/hold are called by the updater. It has no session
@@ -33,6 +34,10 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   const path = request.nextUrl.pathname;
   const action = request.headers.has("next-action");
   const read = request.method === "GET" || request.method === "HEAD";
+  // Authenticate the browser and verify the initiating site independently.
+  if (action && !read && !isSameOriginMutation(request)) {
+    return new NextResponse(null, { status: 403, headers: { "cache-control": "private, no-store" } });
+  }
   if (
     isPublicRequest(request.method, path, action) ||
     (!action && request.method === "POST" && path === "/api/auth/password")

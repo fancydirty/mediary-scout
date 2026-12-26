@@ -131,6 +131,62 @@ describe("SettingsPage top-level fail-closed auth gate", () => {
 });
 
 describe("SettingsPage sync slot", () => {
+  beforeEach(() => {
+    state.demo = false;
+    state.isOwner = true;
+    state.repo = new InMemoryWorkflowRepository();
+  });
+
+  it.each(["viewer", "standby", "quarantined", "non-owner", "demo", "desktop"] as const)(
+    "omits the entire direct-play management subtree and defends its internal entry for %s", async condition => {
+      const { bindTestMembership } = await import("../../lib/sync/test-membership");
+      const repo = state.repo!;
+      const secret = "unique-only-for-the-direct-service-08765149";
+      await repo.setSetting("virtual_emby_enabled", "1");
+      await repo.setAccountSetting(ACCOUNT_ID, "virtual_emby_token", secret);
+      vi.stubEnv("MEDIA_TRACK_DESKTOP", "0");
+      try {
+        const page = SettingsPage({ searchParams: Promise.resolve({}) });
+        const root = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "PlaybackSection")!;
+        const render = () => (root.type as () => Promise<SettingsElement>)();
+        const isEmby = (el: SettingsElement) => typeof el.type === "function" && el.type.name === "VirtualEmbySection";
+        const allowed = findSettingsElement(await render(), isEmby)!;
+        expect(allowed).toBeDefined();
+        if (condition === "non-owner") state.isOwner = false;
+        else if (condition === "desktop") vi.stubEnv("MEDIA_TRACK_DESKTOP", "1");
+        else if (condition === "demo") state.demo = true;
+        else bindTestMembership(repo, condition);
+        const count = vi.spyOn(repo, "listTrackedSeasonStates");
+        const account = vi.spyOn(repo, "getAccountById");
+        const token = vi.spyOn(repo, "getAccountSetting");
+        const write = vi.spyOn(repo, "setAccountSettingIfAbsent");
+        const content = await render();
+        expect(findSettingsElement(content, isEmby)).toBeUndefined();
+        if (condition !== "desktop") for (const name of ["CalibrationSection", "MediaServerRefreshSection"]) {
+          expect(findSettingsElement(content, el => typeof el.type === "function" && el.type.name === name)).toBeUndefined();
+        }
+        const stale = await (allowed.type as (props: unknown) => Promise<SettingsElement | null>)(allowed.props);
+        expect(stale).toBeNull();
+        expect(JSON.stringify(content)).not.toContain(secret);
+        expect(count).not.toHaveBeenCalled();
+        expect(account).not.toHaveBeenCalled();
+        expect(token.mock.calls.map(call => call[1])).not.toContain("virtual_emby_token");
+        expect(write).not.toHaveBeenCalled();
+      } finally { vi.unstubAllEnvs(); vi.restoreAllMocks(); }
+    });
+
+  it("never puts the direct service secret into owner page props even when enabled", async () => {
+    const repo = state.repo!;
+    await repo.setSetting("virtual_emby_enabled", "1");
+    const token = vi.spyOn(repo, "setAccountSettingIfAbsent");
+    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    const root = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "PlaybackSection")!;
+    const content = await (root.type as () => Promise<SettingsElement>)();
+    const child = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection")!;
+    const row = await (child.type as (props: unknown) => Promise<SettingsElement>)(child.props);
+    expect(JSON.stringify(row.props)).not.toContain("initialToken");
+    expect(token).not.toHaveBeenCalled();
+  });
   it("shows every host tab through verified Tailscale",async()=>{
     state.demo = false;
     state.repo = new InMemoryWorkflowRepository();
@@ -193,6 +249,7 @@ describe("SettingsPage sync slot", () => {
   });
 
   it.each([true, false])("uses the device at request time for settings and skips Emby controls on desktop (%s)", async desktop => {
+    state.isOwner = true;
     const { PlaybackPreferences } = await import("../../components/settings/playback-preferences");
     const { MediaServerRefreshSection } = await import("../../components/settings/media-server-refresh-section");
     state.demo = false;
@@ -211,9 +268,9 @@ describe("SettingsPage sync slot", () => {
       const tabs = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
       if (!tabs || typeof tabs.type !== "function") throw Error("Missing request-time device gate");
       const allowed = await (tabs.type as (props: unknown) => Promise<SettingsElement>)(tabs.props);
-      for (const name of ["AccessPasswordSection", "RemoteAccessSection", "UpdateSection"]) {
-        expect(findSettingsElement(allowed.props.update, el => typeof el.type === "function" && el.type.name === name), name).toBeDefined();
-      }
+      const hasSection = (name: string) => !!findSettingsElement(allowed.props.update, el => typeof el.type === "function" && el.type.name === name);
+      expect(hasSection("RemoteAccessSection")).toBe(!desktop);
+      expect(hasSection("UpdateSection")).toBe(true);
       const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
       const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
       expect(player?.props.desktop).toBe(desktop);

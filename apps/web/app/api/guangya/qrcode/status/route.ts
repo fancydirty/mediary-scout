@@ -1,3 +1,4 @@
+import { DriveLoginMismatch, driveLoginMessage, parseExpectedDriveTarget } from "../../../../../lib/settings-drive";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { GuangYaDeviceLogin } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../lib/demo-mode";
@@ -18,7 +19,7 @@ import { requireAuthenticatedAccountId, UnauthenticatedAccountError } from "../.
  *
  * Consequences for the contract:
  *  - `pending` / `expired` are the only statuses this route reports.
- *  - On approval it binds immediately and returns `confirmed` + the uid. The
+ *  - On approval it binds immediately and returns `confirmed`. The
  *    tokens are exchanged and persisted here and never travel to the browser.
  *  - A bind failure is reported as an error (502/409), NOT as "keep waiting" —
  *    the code is already spent, so waiting would hang forever.
@@ -39,14 +40,22 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     await requireAuthenticatedAccountId();
   } catch (error) {
     if (error instanceof UnauthenticatedAccountError) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 401 });
+      return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 401 });
     }
     throw error;
   }
-  const body = (await request.json().catch(() => ({}))) as { deviceCode?: unknown };
+  const rawBody = await request.json().catch(() => null);
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return NextResponse.json({ ok: false, error: "invalid request body" }, { status: 400 });
+  }
+  const body = rawBody as { deviceCode?: unknown; expected?: unknown };
   const deviceCode = typeof body.deviceCode === "string" ? body.deviceCode : "";
   if (!deviceCode.trim()) {
     return NextResponse.json({ ok: false, error: "missing deviceCode" }, { status: 400 });
+  }
+  const expected = parseExpectedDriveTarget(body.expected);
+  if (!expected.ok) {
+    return NextResponse.json({ ok: false, error: "invalid expected target" }, { status: 400 });
   }
 
   const result = await pollOnce(deviceCode);
@@ -64,22 +73,23 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
     runtime = await import("../../../../../lib/workflow-runtime");
   } catch (error) {
-    return NextResponse.json({ ok: false, error: messageOf(error) }, { status: 502 });
+    return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 });
   }
 
   try {
-    const { providerUid } = await runtime.connectGuangYa(
+    await runtime.connectGuangYa(
       result.poll.accessToken,
       result.poll.refreshToken,
+      expected.value,
     );
-    return NextResponse.json({ ok: true, status: "confirmed", providerUid });
+    return NextResponse.json({ ok: true, status: "confirmed" });
   } catch (error) {
-    if (error instanceof runtime.StorageOwnedByOtherAccountError) {
+    if (error instanceof runtime.StorageOwnedByOtherAccountError || error instanceof DriveLoginMismatch) {
       // Distinct from pending: the user DID approve, this account just can't be
       // bound here. The UI must show this, not go back to "waiting".
-      return NextResponse.json({ ok: false, error: error.message || "该光鸭账号已被其他用户连接" }, { status: 409 });
+      return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 409 });
     }
-    return NextResponse.json({ ok: false, error: messageOf(error) }, { status: 502 });
+    return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 });
   }
 }
 
@@ -92,14 +102,6 @@ async function pollOnce(
   try {
     return { poll: await new GuangYaDeviceLogin().poll(deviceCode) };
   } catch (error) {
-    return { error: NextResponse.json({ ok: false, error: messageOf(error) }, { status: 502 }) };
+    return { error: NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 }) };
   }
-}
-
-/** An Error with an EMPTY message yields "" and the UI renders a blank "❌ ".
- *  Fall through message → name → generic. */
-function messageOf(error: unknown): string {
-  if (error instanceof Error) return error.message.trim() || error.name || "登录失败";
-  const text = String(error).trim();
-  return text || "登录失败";
 }

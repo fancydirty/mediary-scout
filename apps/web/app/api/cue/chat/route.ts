@@ -1,4 +1,5 @@
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
+import { resolveSettingsDriveId } from "../../../../lib/settings-drive";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
@@ -869,8 +870,11 @@ export async function POST(request: NextRequest) {
   const body = parsedBody.data as CueChatRequestBody;
   const isSideThread = body.sideThread === true;
 
-  const storageId =
+  const rawStorageId =
     typeof body.storageId === "string" && body.storageId.trim() ? body.storageId.trim() : undefined;
+  const storageId = rawStorageId
+    ? await resolveSettingsDriveId(repo, accountId, rawStorageId)
+    : undefined;
 
   const initialClientMessages = Array.isArray(body.messages) ? body.messages : [];
   const initialClientLast = initialClientMessages[initialClientMessages.length - 1];

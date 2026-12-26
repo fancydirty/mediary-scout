@@ -1,3 +1,4 @@
+import { settingsDriveId, settingsDriveLabel } from "../settings-drive";
 import {
   isStagingJanitorId, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, SYNC_DRIVE_ALIASES_KEY, UNSCOPED_STORAGE, writeSyncedLocalSubtitleFile,
   type SyncProjection, type SyncProjectionRow, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
@@ -109,7 +110,8 @@ export function preview(profile: string, local: SyncProjection, remote: SyncProj
   const counts = previewLibrary(projectedTitleRows(local), projectedTitleRows(remote));
   const hash = wireHash(canonicalJsonStringify([profile, local, seq]));
   return { ...counts, revision: hash, drives: local.connected_storages.map(r => ({
-    id: String(r.id), provider: String(r.provider), label: String(r.label || r.provider),
+    id: settingsDriveId(String(r.id), String(r.provider_uid)), provider: String(r.provider),
+    label: settingsDriveLabel(String(r.label || r.provider), String(r.provider_uid)) ?? "",
     conflict: remote.connected_storages.some(other => other.provider === r.provider && other.provider_uid === r.provider_uid),
   })) };
 }
@@ -120,7 +122,7 @@ export function consent(local: SyncProjection, modes: DriveModes): DriveModes {
   const choices: DriveModes = {};
   for (const row of local.connected_storages) {
     const key = portableDriveKey(String(row.provider), String(row.provider_uid));
-    const choice = modes[String(row.id)];
+    const choice = modes[settingsDriveId(String(row.id), String(row.provider_uid))] ?? modes[String(row.id)];
     if (!key || (choice !== "synced" && choice !== "local_override")) throw new CinemaError("drive_consent_required");
     choices[key] = choice;
   }

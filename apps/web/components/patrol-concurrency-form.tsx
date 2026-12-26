@@ -1,71 +1,52 @@
 "use client";
 
-import { useState, useTransition } from "react";
-import { LoaderCircle } from "lucide-react";
+import { useRef, useState, useTransition } from "react";
+import { Minus, Plus } from "lucide-react";
 import { savePatrolConcurrencyAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
+import { useRouter } from "../lib/use-router";
+import { Row } from "./settings/companion-ui";
 
-/**
- * 同时处理几部作品，巡检和手动获取共用这个数。和时间点 chips 一样即改即存，失败回滚；
- * 范围由服务端 action 再校验一遍。
- */
-export function PatrolConcurrencyForm({ initial, max }: { initial: number; max: number }) {
-  const [value, setValue] = useState(initial);
-  const [isPending, startTransition] = useTransition();
-  const [note, setNote] = useState<string | null>(null);
+export function PatrolConcurrencyForm({ initial, max, revision = null }: { initial: number; max: number; revision?: string | null }) {
+  const router = useRouter();
+  const limit = Math.max(1, max);
+  const key = JSON.stringify([initial, revision]);
+  const [saved, setSaved] = useState({ value: initial, revision, key });
+  const [pending, start] = useTransition();
+  const [error, setError] = useState("");
+  const writing = useRef(false);
+  const current = !pending && saved.key !== key ? { value: initial, revision, key } : saved;
+  if (current !== saved) setSaved(current);
 
-  const flash = (text: string) => {
-    setNote(text);
-    setTimeout(() => setNote(null), 3000);
-  };
-
-  const change = (next: number) => {
-    if (next === value) return;
-    const previous = value;
-    setValue(next);
-    startTransition(async () => {
-      const r = await runAction(
-        () => savePatrolConcurrencyAction(next),
-        (msg) => {
-          setValue(previous);
-          flash(`❌ ${msg}`);
-        },
-      );
-      if (!r.ok) return;
-      if (!r.value.success) {
-        setValue(previous);
-        flash(`❌ ${r.value.message}`);
-        return;
-      }
-      flash("✅ 已保存");
+  function change(next: number) {
+    if (pending || writing.current || next < 1 || next > limit) return;
+    writing.current = true;
+    setError("");
+    start(async () => {
+      try {
+        const result = await runAction(() => savePatrolConcurrencyAction(next, current.revision), setError);
+        if (!result.ok) return;
+        if (!result.value.success || !result.value.revision) {
+          setError(result.value.message ?? "未能保存，请稍后重试。");
+          if (result.value.conflict) router.refresh();
+          return;
+        }
+        setSaved({ value: next, revision: result.value.revision, key });
+        router.refresh();
+      } finally { writing.current = false; }
     });
-  };
+  }
 
-  return (
-    <div className="mt-4 flex flex-col gap-2.5 border-t border-[var(--m2-rule-subtle)] pt-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <label htmlFor="patrol-concurrency" className="text-[13px] font-medium text-[var(--m2-ink)]">
-          同时处理
-        </label>
-        <select
-          id="patrol-concurrency"
-          className="m2-select !w-[164px]"
-          value={value}
-          disabled={isPending}
-          onChange={(event) => change(Number(event.target.value))}
-        >
-          {Array.from({ length: max }, (_, i) => i + 1).map((n) => (
-            <option key={n} value={n}>
-              {n === 1 ? "1 部（默认）" : `最多 ${n} 部`}
-            </option>
-          ))}
-        </select>
-        {isPending ? <LoaderCircle size={14} className="animate-spin text-[var(--m2-ink-2)]" aria-hidden /> : null}
+  return <>
+    <Row name="同时处理" hint="不同网盘可并行。同盘依次处理，手动获取也遵循这个设置。">
+      <div className="stepper" aria-busy={pending}>
+        <button type="button" className="icon" aria-label="减少并发" disabled={pending || current.value <= 1}
+          onClick={() => change(current.value - 1)}><Minus size={15} /></button>
+        <b aria-live="polite">{current.value} 部</b>
+        <button type="button" className="icon" aria-label="增加并发" disabled={pending || current.value >= limit}
+          onClick={() => change(current.value + 1)}><Plus size={15} /></button>
       </div>
-      <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-3)]">
-        巡检和手动点的「获取」都按这个数：放在不同网盘上的作品才会一起跑；同一块网盘上的仍是一部接一部，免得触发网盘风控。调高后 AI 模型也会同时收到多路请求，免费模型容易撞到限额。
-      </p>
-      {note ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{note}</p> : null}
-    </div>
-  );
+    </Row>
+    {error && <p role="alert" className="notice warn">{error}</p>}
+  </>;
 }

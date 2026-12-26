@@ -1,6 +1,9 @@
 import { tailnetAccess } from "../../lib/tailnet-access";
-import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
-import { driveConnectionBadge } from "../../lib/settings-badge";
+import { allowsTailnetMedia, tailnetPath, verifiedTailnet } from "../../lib/tailnet-media";
+import { isPublicIngressActive } from "../../lib/request-boundary";
+import { settingsDriveId } from "../../lib/settings-drive";
+import { DriveSettings, type SettingsDrive } from "../../components/settings/drive-settings";
+import { SourceSettings } from "../../components/settings/source-settings";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { cuePreferences } from "@media-track/workflow/sync";
 import { readModelCenter } from "../../lib/llm-model-center";
@@ -20,59 +23,31 @@ import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { headers } from "next/headers";
 import { Suspense } from "react";
-import {
-  Bell,
-  ChevronRight,
-  ExternalLink,
-  Plus,
-  ShieldCheck,
-  TriangleAlert,
-  Tv,
-  X,
-} from "lucide-react";
 import { CinemaShell } from "../../components/cinema-shell";
-import { Button } from "../../components/ui/button";
-import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "../../components/ui/dialog";
-import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
-import { TestConnectionButton } from "../../components/test-connection-button";
-import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
-import { RemoteAccessPanel } from "../../components/settings/remote-access-panel";
+import { RemoteAccessRow, ReverseProxyRow } from "../../components/settings/remote-access-panel";
 import { remoteAccess } from "../../lib/remote-access";
-import { sourceAgentOrigin } from "../../lib/remote-identity";
 import { composeEmbyEndpoints } from "../../lib/emby-endpoints";
 import { LibraryCalibrationPanel } from "../../components/settings/library-calibration-panel";
-import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
+import { VirtualEmbyRow } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
-import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
-import { AssrtTokenForm } from "../../components/assrt-token-form";
-import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
-import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
-import { ConnectorConfigPanel, LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
-import { connectorForUi, installedCapabilities, listConnectorsForUi, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
+import { LegacyDiscoveryUpgradeNotice } from "../../components/connector-config-panel";
+import { installedCapabilities, missingSourceKey, readConnectorBindings } from "../../lib/connector-registry";
 import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
-import { SourceSetup } from "../../components/settings/source-setup";
-import { SourceSetupLink } from "../../components/source-setup-link";
-import { ServiceBlock } from "../../components/service-block";
 import {
   isAgentMemoryEnabled,
   memoryStatsForUi,
 } from "../../lib/agent-memory-server";
 import {
-  assrtPills,
   connectorOverviewPills,
-  connectorSubtitlePills,
   isEnvBackedValue,
   prowlarrPills,
-  subdlPills,
-  tmdbPills,
 } from "../../lib/service-status";
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
-import { PatrolNowButton } from "../../components/patrol-now-button";
 import { PlaybackPreferences } from "../../components/settings/playback-preferences";
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../../lib/playback-mode";
-import { SettingsTabs } from "../../components/settings-tabs";
+import { ActiveSettingsContent, SettingsTabs } from "../../components/settings-tabs";
 import { AccessPasswordSection } from "../../components/settings/access-password-section";
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
 import { SyncSection } from "../../components/settings/sync-section";
@@ -96,7 +71,9 @@ import {
   getPatrolConcurrency,
   MAX_DAILY_SWEEP_TIMES,
   MAX_PATROL_CONCURRENCY,
-  LAST_SWEEP_COMPLETED_AT_SETTING_KEY,
+  getPatrolStatus,
+  DAILY_SWEEP_TIMES_SETTING_KEY,
+  PATROL_CONCURRENCY_SETTING_KEY,
   beijingDateTime,
   getPan115ConnectionStatus,
   getWorkflowRepository,
@@ -114,12 +91,13 @@ import {
 } from "../../lib/workflow-runtime";
 import {
   brandSupportsProwlarr,
+  formatByteSize,
+  PUSH_CHANNEL_KEYS,
+  resolvePushValue,
+  patrolRevisionKey,
   brandsSupportingProwlarr,
   COMPAT_SEARCH_DRIVER,
-  ensureVirtualEmbyToken,
-  formatDriveSpaceSummary,
   loadVirtualEmbySettingsSummary,
-  getStorageBrand,
   isFreeLlmPreset,
   isRegisteredStorageProvider,
   isVirtualEmbyEnabled,
@@ -150,8 +128,6 @@ export default function SettingsPage({
             drives={<>
               <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
               <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection searchParams={searchParams} /></Suspense>
-              <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
-              <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
             </>}
             playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
             sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
@@ -198,9 +174,8 @@ async function DeviceSettingsTabs({ searchParams, ...props }: Omit<React.Compone
       <CompanionSection viewer={viewer} searchParams={searchParams} />
     </Suspense>}
     update={<>
-      {!viewer && <Suspense fallback={null}><AccessPasswordSection /></Suspense>}
-      {!viewer && <Suspense fallback={null}><RemoteAccessSection /></Suspense>}
       {props.update}
+      {!viewer && isOwner && !isDemoMode() && !resolveIsDesktop() && <Suspense fallback={null}><RemoteAccessSection /></Suspense>}
     </>} />;
 }
 
@@ -244,7 +219,7 @@ async function SettingsWorkspaceShell({
   return (
     <CinemaShell
       active="settings"
-      storageId={workspace.activeStorageId}
+      storageId={workspace.settingsStorageId ?? workspace.activeStorageId}
       hasSpaceAttention={hasSpaceAttention}
     >
       {children}
@@ -275,11 +250,13 @@ async function CompanionSection({ viewer, searchParams }: { viewer: boolean; sea
     repo.listCuePosterPaths(accountId).catch(() => []),
     !viewer && await canManageCinema(accountId, repo) ? companionHost(accountId) : null,
   ]);
+  const workspace = w && (await repo.listConnectedStorages(accountId)).find(d => d.id === w);
+  const chatWorkspace = workspace ? settingsDriveId(workspace.id, workspace.providerUid) : w;
   const preferences = files && cuePreferences(files.map(f => ({ ...f, revision: f.readToken })));
   const counts = preferences && countCueMemoryPreferences(preferences);
   const posters = paths.flatMap(path => tmdbImageUrl(path, "w342", scope) ?? []);
   return <CompanionSettings key={scope} host={host} counts={counts} posters={posters}
-    chatHref={w ? "/cue?w=" + encodeURIComponent(w) : "/cue"} />;
+    chatHref={chatWorkspace ? "/cue?w=" + encodeURIComponent(chatWorkspace) : "/cue"} />;
 }
 
 async function companionHost(accountId: string): Promise<CompanionHost> {
@@ -325,458 +302,102 @@ async function companionModel(accountId: string) {
   return { label: [primary, ...details].join(" · "), count: state.connections.length };
 }
 
-async function TmdbApiKeySection() {
-  await connection();
-  const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const apiKeySet = Boolean((await repository.getSetting(TMDB_API_KEY_SETTING_KEY))?.trim());
-  // Mirrors getTmdbAccesses' second layer: no DB key → env TMDB_READ_TOKEN goes direct.
-  const envKeySet = Boolean(process.env.TMDB_READ_TOKEN?.trim());
-
-  return (
-    <ServiceBlock name="TMDB 影视资料" collapsible pills={tmdbPills({ userKeySet: apiKeySet, envKeySet })}
-      summary="默认使用内置服务获取海报与排期，也可以填入自己的 Token。"
-      details={
-        <p className="m-0">
-          了解 TMDB{" "}
-          <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">
-            官网 <ExternalLink size={12} aria-hidden />
-          </a>
-          {" · 申请自己的 API Read Token "}
-          <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">
-            获取方法 <ExternalLink size={12} aria-hidden />
-          </a>
-        </p>
-      }
-    >
-      <TmdbApiKeyForm apiKeySet={apiKeySet} />
-    </ServiceBlock>
-  );
-}
-
 async function ResourceProviderSection({ searchParams }: { searchParams: Promise<{ w?: string; check?: string }> }) {
   await connection();
   const accountId = await getCurrentAccountId();
-  const repository = getAccountScopedSettings(accountId);
   const repo = getWorkflowRepository();
-  // Ownership-tier isolated Prowlarr reads (never raw `repository.getSetting` on PROWLARR_*):
-  // `prowlarrDb` reads DB-only config; `prowlarr` applies DB → env fallback for the pill.
-  const [prowlarrDb, prowlarr, bindings, drives, legacyHint, hdrs] = await Promise.all([
-    getProwlarrConfig(repository, {} as NodeJS.ProcessEnv), getProwlarrConfig(repository),
-    readConnectorBindings(repo, accountId), repo.listConnectedStorages(accountId), hasLegacyDiscoveryConfigHint(accountId), headers(),
+  if (isDemoMode() || !await resolveCurrentIsOwner() || !await canManageCinema(accountId, repo)) return null;
+  const settings = getAccountScopedSettings(accountId);
+  // Only status and coverage cross the initial RSC boundary. Credentials,
+  // private addresses and imported definitions never become row props.
+  const [saved, effective, bindings, drives, legacy, assrt, subdl, tmdb, request] = await Promise.all([
+    getProwlarrConfig(settings, {} as NodeJS.ProcessEnv), getProwlarrConfig(settings),
+    readConnectorBindings(repo, accountId), repo.listConnectedStorages(accountId), hasLegacyDiscoveryConfigHint(accountId),
+    getAssrtToken(settings), getSubdlApiKey(settings), settings.getSetting(TMDB_API_KEY_SETTING_KEY), searchParams,
   ]);
-  // Only the public installation and the affected drive labels may cross into client props.
-  const connectors = bindings.map(({ item }) => connectorForUi({
-    ...item, manifest: { ...item.manifest, capabilities: installedCapabilities(item) },
-  }));
   const sources = bindings.map(binding => ({ ...binding.item, missingCredential: missingSourceKey(binding) }));
-  const hasIndex = !!(prowlarr.baseURL && prowlarr.apiKey);
-  const states = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))].map(provider => ({
-    label: providerLabel(provider), state: sourceSetupForDrive(provider, sources, hasIndex),
-  }));
-  const missing = states.filter(d => d.state === "configure").map(d => d.label);
-  // Cue lookups are read-only. A live failure can be newer than the saved check.
-  const request = await searchParams;
-  const selected = drives.find(d => d.id === request.w);
-  const requestedCheck = request.check === "sources" && (selected
-    ? usableCueDrive(selected) && ["ready", "repair"].includes(sourceSetupForDrive(selected.provider, sources, hasIndex))
-    : states.some(d => d.state === "ready" || d.state === "repair"));
-  const repair = requestedCheck || (!missing.length && states.some(d => d.state === "repair"));
-  const control = sourceAgentOrigin(hdrs);
-  const prowlarrBaseURL = prowlarrDb.baseURL ?? "";
-  const prowlarrApiKeySet = Boolean(prowlarrDb.apiKey);
-  const prowlarrFromEnv =
-    (!prowlarrBaseURL && Boolean(prowlarr.baseURL)) || (!prowlarrApiKeySet && Boolean(prowlarr.apiKey));
-  // Prowlarr (磁力/PT) only works for brands that support magnet. Hide it when no
-  // connected drive supports it. Shown for legacy/env-only setups (no
-  // connected_storages rows) so we never hide it from a working 115.
-  const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
-  const magnetBrands = brandsSupportingProwlarr().join(" / ");
-
-  return (
-    <section className="m2-card m2-form-col m2-service-group" id="sources">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="m2-card-title">片源</h2>
-        {!repair && !missing.length && states.some(d => d.state === "ready") && (
-          <SourceSetupLink state="repair" />
-        )}
-      </div>
-      <LegacyDiscoveryUpgradeNotice legacyHint={legacyHint} connectorCount={connectors.length} hasProwlarr={hasIndex}
-        needsDriveSource={missing.length > 0}
-        composeAddress={legacyHint.upgradedFromV1 ? `http://${COMPAT_SEARCH_DRIVER}` : undefined} />
-      <SourceSetup desktop={resolveIsDesktop()} agentOrigin={control}
-        publicSearch={canUseExaMcp()} missing={missing} repair={repair} configured={connectors.length > 0 || hasIndex}>
-        <ServiceBlock
-          id="source-list"
-          name="资源来源"
-          collapsible
-          defaultOpen={repair || (missing.length > 0 && (connectors.length > 0 || hasIndex))}
-          pills={connectorOverviewPills(connectors)}
-          summary={connectors.length ? "" : "接入已有服务，或导入来源定义。"}
-        >
-          <ConnectorConfigPanel connectors={connectors} />
-        </ServiceBlock>
-        {showProwlarr ? (
-          <ServiceBlock
-            name="Prowlarr 磁力 / PT"
-            collapsible
-            defaultOpen={requestedCheck && hasIndex}
-            pills={prowlarrPills({
-              baseURL: prowlarr.baseURL ?? "",
-              apiKeySet: Boolean(prowlarr.apiKey),
-              fromEnv: prowlarrFromEnv,
-            })}
-            summary={`通过已接入的索引器搜索磁力资源，适用于${magnetBrands}。`}
-            details={
-              <>
-                <p className="m-0">
-                  巡影只使用能提取磁力哈希的种子结果。仅有下载地址或 Usenet 条目时，网盘无法使用。更换服务地址时请重新填写密钥。
-                </p>
-                <p className="m-0">
-                  了解 Prowlarr{" "}
-                  <a href="https://prowlarr.com/" target="_blank" rel="noopener noreferrer">
-                    官网 <ExternalLink size={12} aria-hidden />
-                  </a>
-                </p>
-              </>
-            }
-          >
-            <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} configured={hasIndex} />
-          </ServiceBlock>
-        ) : null}
-      </SourceSetup>
-    </section>
-  );
-}
-
-async function SubtitleSourceSection() {
-  await connection();
-  const accountId = await getCurrentAccountId();
-  const repository = getAccountScopedSettings(accountId);
-  const [connectors, assrtToken, subdlApiKey] = await Promise.all([
-    listConnectorsForUi(getWorkflowRepository(), accountId),
-    getAssrtToken(repository),
-    getSubdlApiKey(repository),
-  ]);
-  const subtitleConnectorNames = connectors
-    .filter((item) => item.enabled && item.manifest.capabilities.subtitles === "text-v1")
-    .map((item) => item.manifest.name);
-  const tokenSet = Boolean(assrtToken);
-  const subdlKeySet = Boolean(subdlApiKey);
-
-  return (
-    <section id="subtitle-sources" className="m2-card m2-form-col m2-service-group">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="m2-card-title">字幕来源</h2>
-        <span className="text-sm text-ink-2">{[...subtitleConnectorNames, tokenSet && "assrt.net", subdlKeySet && "SubDL"].filter(Boolean).join("、") || "未设置"}</span>
-      </div>
-      <div className="m2-service-list">
-        {subtitleConnectorNames.length > 0 ? (
-          <ServiceBlock
-            name="连接器字幕"
-            collapsible
-            pills={connectorSubtitlePills(subtitleConnectorNames)}
-            summary={`${subtitleConnectorNames.join("、")} 声明支持文本字幕。`}
-          >
-            <p className="m2-pref-note">可在<a className="text-accent-text underline" href="#source-list">片源设置</a>中检测搜索和正文读取。</p>
-          </ServiceBlock>
-        ) : null}
-
-        <ServiceBlock
-          name="assrt.net 字幕"
-          collapsible
-          defaultOpen={tokenSet}
-          pills={assrtPills({ tokenSet })}
-          summary="自动查找中文字幕。"
-          details={
-            <>
-              <p className="m-0">
-                assrt.net（伪射手）提供免费官方 API，获取非国产剧集/电影时会自动搜字幕候选，直接下载保存到服务端本地持久化卷，六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）全部通用、不消耗网盘配额，播放时直接加载。国产内容原生中文对白，不需要此功能。
-              </p>
-              <p className="m-0">
-                了解 assrt.net{" "}
-                <a href="https://assrt.net" target="_blank" rel="noopener noreferrer">
-                  官网 <ExternalLink size={12} aria-hidden />
-                </a>
-                {" · 免费申请 Token "}
-                <a href="https://secure.assrt.net/user/register.xml" target="_blank" rel="noopener noreferrer">
-                  注册页面 <ExternalLink size={12} aria-hidden />
-                </a>
-              </p>
-            </>
-          }
-        >
-          <AssrtTokenForm tokenSet={tokenSet} />
-        </ServiceBlock>
-
-        <ServiceBlock
-          name="SubDL 字幕"
-          collapsible
-          defaultOpen={subdlKeySet}
-          pills={subdlPills({ apiKeySet: subdlKeySet })}
-          summary="按影片编号匹配字幕，可与 assrt.net 一起使用。"
-          details={
-            <>
-              <p className="m-0">
-                SubDL 提供免费官方 API，支持直接用影片 TMDB ID 检索中文字幕包，海外新片与美剧覆盖率高。可与 assrt.net 同时启用，后台与详情页会自动汇总多个来源的候选。
-              </p>
-              <p className="m-0">
-                前往{" "}
-                <a href="https://subdl.com/panel/api" target="_blank" rel="noopener noreferrer">
-                  SubDL 控制台免费申请 API Key <ExternalLink size={12} aria-hidden />
-                </a>
-              </p>
-            </>
-          }
-        >
-          <SubdlApiKeyForm apiKeySet={subdlKeySet} />
-        </ServiceBlock>
-      </div>
-    </section>
-  );
-}
-
-const DISPLAY_DRIVE_LABELS: Record<string, string> = {
-  pan115: "115 网盘",
-  quark: "夸克网盘",
-  uc: "UC 网盘",
-  guangya: "光鸭云盘",
-  tianyi: "天翼云盘",
-  pan123: "123 网盘",
-};
-
-/** 品牌显示名：中英文间空格统一规范，未注册品牌兜底显示原始 provider 串。盘卡与解绑确认共用。 */
-function providerLabel(provider: string): string {
-  if (provider in DISPLAY_DRIVE_LABELS) return DISPLAY_DRIVE_LABELS[provider]!;
-  return isRegisteredStorageProvider(provider) ? getStorageBrand(provider).label : provider;
+  const hasIndex = !!(effective.baseURL && effective.apiKey);
+  const available = drives.filter(usableCueDrive);
+  const selected = available.find(d => d.id === request.w || settingsDriveId(d.id, d.providerUid) === request.w);
+  const providers = [...new Set(available.map(d => d.provider))];
+  const states = providers.map(provider => ({ provider, state: sourceSetupForDrive(provider, sources, hasIndex) }));
+  const missing = states.filter(d => d.state === "configure").map(d => d.provider);
+  const repair = states.some(d => d.state === "repair");
+  const active = sources.filter(s => s.enabled);
+  const summary = connectorOverviewPills(sources);
+  const capabilities = active.map(installedCapabilities);
+  const warning = summary.find(p => p.tone === "warn")?.label ??
+    (active.some(c => c.missingCredential) ? "需要检查" : null);
+  const fromEnv = (!saved.baseURL && !!effective.baseURL) || (!saved.apiKey && !!effective.apiKey);
+  const prowlarr = prowlarrPills({ baseURL: effective.baseURL ?? "", apiKeySet: !!effective.apiKey, fromEnv })[0]!;
+  const showIndex = !drives.length || drives.some(d => brandSupportsProwlarr(d.provider));
+  const selectedDriveState = selected && brandSupportsProwlarr(selected.provider)
+    ? sourceSetupForDrive(selected.provider, sources, false)
+    : null;
+  return <SourceSettings scope={cueMemoryScope(repo, accountId)}
+    connector={{ status: warning ?? summary[0]!.label, warning: !!warning, enabled: active.length,
+      media: capabilities.some(c => !!c.media.length), subtitles: capabilities.filter(c => c.subtitles === "text-v1").length }}
+    missing={missing} repair={repair} desktop={resolveIsDesktop()} publicSearch={canUseExaMcp()}
+    checkIndex={!!(showIndex && hasIndex && (!active.length ||
+      selectedDriveState === "configure" || selectedDriveState === "disabled"))}
+    prowlarr={showIndex ? { status: prowlarr.label, fromEnv, warning: prowlarr.tone === "warn", brands: brandsSupportingProwlarr().join(" / ") } : null}
+    credentials={{ assrt: !!assrt, subdl: !!subdl, tmdb: !!tmdb?.trim(), tmdbEnv: !!process.env.TMDB_READ_TOKEN?.trim() }}>
+    <LegacyDiscoveryUpgradeNotice legacyHint={legacy} connectorCount={sources.length} hasProwlarr={hasIndex}
+      needsDriveSource={!!missing.length && !sources.length}
+      composeAddress={legacy.upgradedFromV1 ? `http://${COMPAT_SEARCH_DRIVER}` : undefined} />
+  </SourceSettings>;
 }
 
 async function DriveSection() {
   await connection();
-  const status = await getPan115ConnectionStatus();
-  const drives = await getAccountConnectedStorages({ includeSpace: true });
-  // #93: derive the header badge from ALL drives — 115-only status made
-  // a 光鸭/夸克-only user read a permanent misleading 未连接.
-  const headerBadge = driveConnectionBadge({ envConnected: status.connected && status.source === "env", drives });
-
-  return (
-    <section className="m2-card">
-      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="m2-card-title">网盘</h2>
-        </div>
-        <span className={headerBadge.tone === "green" ? "m2-badge m2-badge-ok" : "m2-badge m2-badge-warn"}>
-          {headerBadge.tone === "green" ? (
-            <ShieldCheck size={12} aria-hidden />
-          ) : (
-            <TriangleAlert size={12} aria-hidden />
-          )}
-          {headerBadge.label}
-        </span>
-      </div>
-
-      {drives.length === 0 ? (
-        <p className="mt-0 mb-5 text-xs leading-relaxed text-[var(--m2-ink-2)]">
-          选择用来保存影片的网盘。
-        </p>
-      ) : (
-        <div className="m2-drive-grid">
-          {drives.map((drive) => {
-            const frozen = drive.status === "frozen";
-            const ready = !frozen && drive.provisioned;
-            const spaceSummary = formatDriveSpaceSummary(drive.space);
-            const hasCapacity =
-              Boolean(drive.space) &&
-              Number.isFinite(drive.space?.totalBytes) &&
-              (drive.space?.totalBytes ?? 0) > 0 &&
-              Number.isFinite(drive.space?.usedBytes);
-            const usedPercent = hasCapacity
-              ? Math.min(100, Math.max(0, Math.round(((drive.space?.usedBytes ?? 0) / (drive.space?.totalBytes ?? 1)) * 100)))
-              : null;
-
-            let badgeTitle = "目录待建";
-            let badgeLabel = "目录待建";
-            if (frozen) {
-              badgeTitle = "凭证已失效，重新绑定同一账号即可恢复";
-              badgeLabel = "掉线";
-            } else if (ready) {
-              badgeTitle = "目录已就绪";
-              badgeLabel = "就绪";
-            }
-
-            let statusMetaNode = <span className="text-[var(--m2-ink-2)]">就绪</span>;
-            if (frozen) {
-              statusMetaNode = <span className="font-medium text-[var(--m2-warn)]">掉线 · 重新绑定即恢复</span>;
-            } else if (!drive.provisioned) {
-              statusMetaNode = <span className="text-[var(--m2-warn)]">目录待建</span>;
-            } else if (drive.connectedAt) {
-              statusMetaNode = <span className="m2-tabular text-[var(--m2-ink-3)]">{drive.connectedAt.slice(0, 10)} 连接</span>;
-            }
-
-            const barTone = spaceSummary.overQuota
-              ? "bg-[var(--m2-danger)]"
-              : (usedPercent ?? 0) >= 85
-                ? "bg-[var(--m2-warn)]"
-                : "bg-[var(--m2-accent)]";
-
-            return (
-              <article
-                key={drive.id}
-                id={`drive-${drive.id}`}
-                className={`flex min-w-0 scroll-mt-32 flex-col gap-3 rounded-2xl border p-4 transition-colors ${
-                  frozen
-                    ? "border-[color-mix(in_oklch,var(--m2-warn)_45%,transparent)] bg-[var(--m2-paper-2)]"
-                    : "border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)]"
-                }`}
-              >
-                <div className="flex items-center gap-3">
-                  {isRegisteredStorageProvider(drive.provider) ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      className="h-9 w-9 shrink-0 rounded-[10px] object-contain drop-shadow-[0_4px_10px_rgba(0,0,0,0.32)]"
-                      src={`/brands/${drive.provider}.svg`}
-                      alt=""
-                      width={36}
-                      height={36}
-                    />
-                  ) : (
-                    <span
-                      className="inline-block h-9 w-9 shrink-0 rounded-[10px] border border-[var(--m2-rule)] bg-[var(--m2-paper-3)]"
-                      aria-hidden
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-semibold text-[var(--m2-ink)]">
-                      {providerLabel(drive.provider)}
-                    </div>
-                    <div
-                      className="truncate font-mono text-[11px] text-[var(--m2-ink-3)]"
-                      title={drive.providerUid}
-                    >
-                      {maskProviderUid(drive.providerUid)}
-                    </div>
-                  </div>
-                  <span
-                    className={ready ? "m2-badge m2-badge-ok" : "m2-badge m2-badge-warn"}
-                    title={badgeTitle}
-                    aria-label={badgeLabel}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        ready ? "bg-[var(--m2-ok)]" : "bg-[var(--m2-warn)]"
-                      }`}
-                      aria-hidden
-                    />
-                    {badgeLabel}
-                  </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className={spaceSummary.overQuota ? "font-medium text-[var(--m2-warn)]" : "m2-tabular text-[var(--m2-ink-2)]"}>
-                      {spaceSummary.badgeText}
-                    </span>
-                    {usedPercent !== null ? (
-                      <span className="m2-tabular shrink-0 text-[11px] text-[var(--m2-ink-3)]">
-                        已用 {usedPercent}%
-                      </span>
-                    ) : null}
-                  </div>
-                  {usedPercent !== null ? (
-                    <div
-                      className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--m2-progress-track)]"
-                      aria-hidden
-                    >
-                      <div
-                        className={`h-full rounded-full transition-[width] duration-300 ${barTone}`}
-                        style={{ width: `${usedPercent}%` }}
-                      />
-                    </div>
-                  ) : null}
-                  <div className="text-[11px] leading-snug">{statusMetaNode}</div>
-                </div>
-
-                <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-[var(--m2-rule-subtle)] pt-3">
-                  <TestConnectionButton storageId={drive.id} />
-                  <UnbindStorageButton storageId={drive.id} label={providerLabel(drive.provider)} />
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
-
-      {drives.length > 0 ? (
-        <Dialog>
-          <DialogTrigger asChild>
-            <Button variant="secondary" className="mt-4">
-              <Plus size={16} aria-hidden />添加或重新登录网盘
-            </Button>
-          </DialogTrigger>
-          <DialogContent aria-describedby={undefined} className="m2-theater-scroll w-[min(856px,calc(100vw-24px))] overflow-y-auto overscroll-contain p-5 sm:p-6">
-            <div className="mb-5 flex items-center justify-between gap-3">
-              <DialogTitle className="m2-card-title">添加或重新登录网盘</DialogTitle>
-              <DialogClose asChild>
-                <Button variant="ghost" size="icon" aria-label="关闭网盘面板"><X size={18} aria-hidden /></Button>
-              </DialogClose>
-            </div>
-            <AddDriveBrandTabs defaultBrand={null} />
-          </DialogContent>
-        </Dialog>
-      ) : <AddDriveBrandTabs defaultBrand={null} />}
-    </section>
-  );
+  const accountId = await getCurrentAccountId();
+  if (isDemoMode() || !await resolveCurrentIsOwner() || !await canManageCinema(accountId, getWorkflowRepository())) return null;
+  const [status, rows] = await Promise.all([getPan115ConnectionStatus(), getAccountConnectedStorages({ includeSpace: true })]);
+  const drives: SettingsDrive[] = rows.flatMap(drive => {
+    if (!isRegisteredStorageProvider(drive.provider)) return [];
+    const { space } = drive;
+    const known = space && Number.isFinite(space.totalBytes) && Number.isFinite(space.usedBytes) &&
+      space.totalBytes > 0 && space.usedBytes >= 0;
+    return [{
+      id: settingsDriveId(drive.id, drive.providerUid), provider: drive.provider,
+      account: maskProviderUid(drive.providerUid) || "已绑定账号",
+      capacity: known ? formatByteSize(space.usedBytes) + " / " + formatByteSize(space.totalBytes) : "容量暂不可用",
+      percent: known ? Math.min(100, space.usedBytes / space.totalBytes * 100) : null,
+      frozen: drive.status === "frozen", provisioned: drive.provisioned,
+    }];
+  });
+  return <DriveSettings drives={drives}
+    envConnected={status.connected && status.source === "env" && !drives.some(d => d.provider === "pan115")} />;
 }
 
 async function DailySweepSection() {
   await connection();
-  const repository = getWorkflowRepository();
-  const times = await getDailySweepTimes(repository);
-  const concurrency = await getPatrolConcurrency(repository);
-  const lastSweepAt = await repository.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
-  const { hhmm } = beijingDateTime();
-
-  return (
-    <section className="m2-card m2-form-col">
-      <div className="mb-5">
-        <h2 className="m2-card-title">
-          每日追更
-        </h2>
-        <p className="m2-card-note">定时检查新集，补齐片库中缺少的集数。</p>
-      </div>
-      <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} initialTime={hhmm} />
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-rule-subtle)] pt-4">
-        <PatrolNowButton initialLastSweepAt={lastSweepAt} times={times} initialTime={hhmm} />
-      </div>
-      <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
-    </section>
-  );
+  const repo = getWorkflowRepository();
+  if (isDemoMode() || !await resolveCurrentIsOwner() || !await canManageCinema(await getCurrentAccountId(), repo)) return null;
+  // Read the guards first. If a writer races the following reads, saving is
+  // refused rather than overwriting an unseen revision.
+  const [revision, concurrencyRevision] = await Promise.all([
+    repo.getSetting(patrolRevisionKey(DAILY_SWEEP_TIMES_SETTING_KEY)!),
+    repo.getSetting(patrolRevisionKey(PATROL_CONCURRENCY_SETTING_KEY)!),
+  ]);
+  const [times, concurrency, status] = await Promise.all([getDailySweepTimes(repo), getPatrolConcurrency(repo), getPatrolStatus(repo)]);
+  return <section>
+    <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} initialTime={beijingDateTime().hhmm}
+      revision={revision} initialStatus={status} />
+    <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} revision={concurrencyRevision} />
+  </section>;
 }
 
 async function PushNotificationSection() {
   await connection();
-  const repository = getAccountScopedSettings(await getCurrentAccountId());
-
-  // Only whether each channel is configured — the plaintext key is never sent
-  // to the client.
-  const configured: Record<string, boolean> = {};
-  for (const key of ["bark", "serverchan", "wecom", "webhook"]) {
-    const value = await repository.getSetting(`push_${key}`);
-    configured[key] = Boolean(value && value.trim());
-  }
-  const hasAnyPushConfigured = Object.values(configured).some(Boolean);
-
-  return (
-    <ServiceBlock
-      name="获取通知"
-      icon={<Bell size={17} aria-hidden />}
-      summary="通过 Bark、Server酱、企业微信或 Webhook 接收进展。"
-      pills={[hasAnyPushConfigured ? { label: "已配置", tone: "on" } : { label: "按需开启", tone: "neutral" }]}
-      collapsible
-      defaultOpen={hasAnyPushConfigured}
-    >
-      <PushNotificationForm configured={configured} />
-    </ServiceBlock>
-  );
+  const repo = getWorkflowRepository();
+  const accountId = await getCurrentAccountId();
+  if (isDemoMode() || !await resolveCurrentIsOwner() || !await canManageCinema(accountId, repo)) return null;
+  const channels = await Promise.all(PUSH_CHANNEL_KEYS.map(async key => {
+    const [own, fallback] = await Promise.all([repo.getAccountSetting(accountId, "push_" + key), resolvePushValue(repo, key)]);
+    return { key, saved: !!own?.trim(), inherited: !!fallback };
+  }));
+  return <PushNotificationForm channels={channels} />;
 }
 
 async function PlaybackSection() {
@@ -785,20 +406,26 @@ async function PlaybackSection() {
   if (!accountId || accountId === "acct_unauthenticated") return null;
   const desktop = resolveIsDesktop();
   const repository = getWorkflowRepository();
-  const manager = await canManageCinema(accountId, repository);
+  const [manager, isOwner] = await Promise.all([canManageCinema(accountId, repository), resolveCurrentIsOwner()]);
+  const isDemo = isDemoMode();
   const autoplay = !desktop || (await repository.getSetting(DESKTOP_AUTOPLAY_KEY)) !== "0";
-  return (
-    <>
-      <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
-      {manager && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>}
-      {manager && !desktop && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection accountId={accountId} manager={manager} /></Suspense>}
-      {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
-    </>
-  );
+  return <>
+    <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
+    {manager && isOwner && !isDemo && <section className="setting-group">
+      <h3>本机资料</h3>
+      <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>
+      {!desktop && <Suspense fallback={<SectionSkeleton />}>
+        <VirtualEmbySection accountId={accountId} />
+      </Suspense>}
+      <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>
+    </section>}
+  </>;
 }
 
 async function CalibrationSection({ accountId }: { accountId: string }) {
   await connection();
+  if (isDemoMode() || !await resolveCurrentIsOwner() || accountId !== await getCurrentAccountId() ||
+      !await canManageCinema(accountId, getWorkflowRepository())) return null;
   const job = await getVirtualEmbyBackfillStatus(accountId).catch(() => null);
   return <LibraryCalibrationPanel initial={job} />;
 }
@@ -824,28 +451,34 @@ async function RemoteAccessSection() {
   ]);
   const [passwordSet, h] = await Promise.all([hasLoginPassword(), headers()]);
   const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
-  return <section id="remote-access" className="m2-card m2-form-col m2-access">
-    <h2 className="m2-card-title">远程访问</h2>
-    {tailnetResult.error
-      ? <p role="alert" className="m2-pref-note">暂时读不到 Tailscale 私网配置，请检查主机数据目录。</p>
-      : tailnetResult.state && <RemoteAccessPanel kind="tailscale" initial={tailnetResult.state} current={entry === "tailscale"} />}
-    {opentunnelResult.error
-      ? <p role="alert" className="m2-pref-note">暂时读不到 OpenTunnel 公网配置，请检查主机数据目录。</p>
-      : opentunnelResult.state && <RemoteAccessPanel kind="opentunnel" initial={opentunnelResult.state} current={entry === "opentunnel"} passwordSet={passwordSet} />}
-    <details className="m2-service-disclosure">
-      <summary>使用自建反代<ChevronRight size={16} aria-hidden /></summary>
-      <p className="m2-service-body m2-pref-note">将 MEDIA_TRACK_PROXY_ORIGIN 设为完整的公网 HTTPS 来源。让 Cloudflare Tunnel、Nginx 或 Caddy 保留该 Host，只连接专用上游（默认 127.0.0.1:3301），不要转发局域网端口。公网共用实例访问密码。</p>
-    </details>
-  </section>;
+  const upstream = (process.env.MEDIA_TRACK_PROXY_BIND === "0.0.0.0" ? "web:" : "127.0.0.1:") +
+    (Number(process.env.MEDIA_TRACK_PROXY_PORT) || 3301);
+  return <ActiveSettingsContent>
+    <section id="remote-access" className="setting-group">
+      <h3>访问与安全</h3>
+      <AccessPasswordSection passwordSet={passwordSet} remoteEnabled={isPublicIngressActive(h, {
+        openTunnelEnabled: opentunnelResult.error || !!opentunnelResult.state?.enabled,
+        verifiedTailnet: verifiedTailnet(h),
+      })} />
+      {tailnetResult.error
+        ? <p role="alert" className="notice warn">暂时读不到 Tailscale 私网配置，请检查主机数据目录。</p>
+        : tailnetResult.state && <RemoteAccessRow kind="tailscale" phase={tailnetResult.state.phase} current={entry === "tailscale"} />}
+      {opentunnelResult.error
+        ? <p role="alert" className="notice warn">暂时读不到 OpenTunnel 公网配置，请检查主机数据目录。</p>
+        : opentunnelResult.state && <RemoteAccessRow kind="opentunnel" phase={opentunnelResult.state.phase} current={entry === "opentunnel"} passwordSet={passwordSet} />}
+      <ReverseProxyRow upstream={upstream} />
+    </section>
+  </ActiveSettingsContent>;
 }
 
-async function VirtualEmbySection({ accountId, manager }: { accountId: string; manager: boolean }) {
+async function VirtualEmbySection({ accountId }: { accountId: string }) {
   await connection();
   if (!accountId || accountId === "acct_unauthenticated") return null;
-  if (!manager || isDemoMode() || resolveIsDesktop()) return null;
-  const isOwner = await resolveCurrentIsOwner();
-  if (!isOwner) return null;
-  const [hdrs, repository] = await Promise.all([headers(), Promise.resolve(getWorkflowRepository())]);
+  if (isDemoMode() || resolveIsDesktop() || accountId !== await getCurrentAccountId()) return null;
+  const repository = getWorkflowRepository();
+  if (!await resolveCurrentIsOwner() || !await canManageCinema(accountId, repository)) return null;
+  const scope = cueMemoryScope(repository, accountId);
+  const hdrs = await headers();
   const isRemote = isRemoteRequest(hdrs);
   const [enabled, account, summaryState] = await Promise.all([
     isVirtualEmbyEnabled(repository),
@@ -862,7 +495,6 @@ async function VirtualEmbySection({ accountId, manager }: { accountId: string; m
     series: summaryState.value.series,
     episodes: summaryState.value.episodes,
   };
-  const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = resolveRequestOrigin(hdrs);
   let access;
   try { access = remoteAccess()?.status(); } catch { /* Keep existing addresses usable on a volume error. */ }
@@ -878,30 +510,9 @@ async function VirtualEmbySection({ accountId, manager }: { accountId: string; m
     tailscale: privateAccess?.address ?? privateAccess?.ipAddress,
   });
 
-  return (
-    <section id="virtual-emby" className="m2-card m2-form-col">
-      <div className="mb-5">
-        <h2 className="m2-card-title">
-          <Tv size={17} aria-hidden className="shrink-0 text-[var(--m2-ink-2)]" />
-          <span>私人影院直连服务</span>
-        </h2>
-        <p className="m2-card-note">
-          在 Infuse、VidHub、网易爆米花或 Yamby 里直接打开巡影片库。
-        </p>
-      </div>
-      <VirtualEmbyPanel
-        initialEnabled={enabled}
-        initialServerUrl={initialServerUrl}
-        endpoints={endpoints}
-        {...(privateEntry && {tailnetMedia:allowsTailnetMedia(hdrs)})}
-        username={account?.username ?? "default"}
-        initialToken={token}
-        isOwner={isOwner}
-        isRemote={isRemote}
-        counts={counts}
-        publicCounts={summaryState.value.publicCounts}
-        countError={summaryState.error}
-      />
-    </section>
-  );
+  if (scope !== cueMemoryScope(repository, accountId) || !await canManageCinema(accountId, repository)) return null;
+  return <VirtualEmbyRow initialEnabled={enabled} initialServerUrl={initialServerUrl} endpoints={endpoints}
+    {...(privateEntry && { tailnetMedia: allowsTailnetMedia(hdrs) })}
+    username={account?.username ?? "default"} isRemote={isRemote} scope={scope} counts={counts}
+    publicCounts={summaryState.value.publicCounts} countError={summaryState.error} />;
 }

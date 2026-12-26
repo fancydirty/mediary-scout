@@ -17,9 +17,9 @@ export async function POST(): Promise<NextResponse> {
   try {
     const code = await new GuangYaDeviceLogin().start();
     return NextResponse.json({ ok: true, ...code });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
-      { ok: false, error: error instanceof Error ? error.message : String(error) },
+      { ok: false, error: "无法生成二维码，请稍后再试。" },
       { status: 502 },
     );
   }

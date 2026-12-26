@@ -21,15 +21,15 @@ describe("desktop preference persistence", () => {
   afterEach(() => rmSync(userData, { recursive: true, force: true }));
 
   it("returns defaults without creating a preference file", () => {
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: true, speed: 1, subtitles: "preferred", subtitleSize: "md" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: true, keepRunning: true, speed: 1, subtitles: "preferred", subtitleSize: "md" });
     expect(readdirSync(userData)).toEqual([]);
   });
 
   it("restores saved local preferences and updates the existing file", () => {
-    writeLocalDevicePreferences(file, { keepRunning: false, speed: 1.5, subtitles: "off", subtitleSize: "lg" });
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: false, speed: 1.5, subtitles: "off", subtitleSize: "lg" });
-    writeLocalDevicePreferences(file, { keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "sm" });
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "sm" });
+    writeLocalDevicePreferences(file, { autoDownloadUpdates: true, keepRunning: false, speed: 1.5, subtitles: "off", subtitleSize: "lg" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: true, keepRunning: false, speed: 1.5, subtitles: "off", subtitleSize: "lg" });
+    writeLocalDevicePreferences(file, { autoDownloadUpdates: true, keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "sm" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: true, keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "sm" });
     expect(readdirSync(userData)).toEqual(["device-preferences.json"]);
   });
 
@@ -41,25 +41,29 @@ describe("desktop preference persistence", () => {
     },
   );
 
-  it("restores valid fields from partial data and ignores any stored login item", () => {
+  it("restores valid fields from legacy data and disables auto-downloads on malformed input", () => {
     writeFileSync(file, '{"openAtLogin":true,"keepRunning":false,"speed":"2"}');
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: false, speed: 1, subtitles: "preferred", subtitleSize: "md" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: true, keepRunning: false, speed: 1, subtitles: "preferred", subtitleSize: "md" });
     writeFileSync(file, '{"keepRunning":');
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: true, speed: 1, subtitles: "preferred", subtitleSize: "md" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: false, keepRunning: true, speed: 1, subtitles: "preferred", subtitleSize: "md" });
+    for (const raw of ["null", "[]", '"invalid"', '{"autoDownloadUpdates":"false"}', '{"autoDownloadUpdates":null}', '{"autoDownloadUpdates":1}']) {
+      writeFileSync(file, raw);
+      expect(readLocalDevicePreferences(file).autoDownloadUpdates).toBe(false);
+    }
     writeFileSync(file, '{"subtitleSize":"unknown","speed":1.25,"subtitles":"zh"}');
-    expect(readLocalDevicePreferences(file)).toEqual({ keepRunning: true, speed: 1.25, subtitles: "zh", subtitleSize: "md" });
+    expect(readLocalDevicePreferences(file)).toEqual({ autoDownloadUpdates: true, keepRunning: true, speed: 1.25, subtitles: "zh", subtitleSize: "md" });
   });
 
   it("surfaces a failed write and cleans up the temporary file", () => {
     mkdirSync(file);
-    expect(() => writeLocalDevicePreferences(file, { keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "lg" })).toThrow();
+    expect(() => writeLocalDevicePreferences(file, { autoDownloadUpdates: true, keepRunning: false, speed: 2, subtitles: "off", subtitleSize: "lg" })).toThrow();
     expect(readdirSync(userData)).toEqual(["device-preferences.json"]);
   });
 });
 
 describe("desktop preference IPC validation", () => {
   it.each([
-    ["openAtLogin", true], ["keepRunning", false],
+    ["openAtLogin", true], ["keepRunning", false], ["autoDownloadUpdates", false],
     ["speed", 1], ["speed", 1.25], ["speed", 1.5], ["speed", 2],
     ["subtitles", "preferred"], ["subtitles", "zh"], ["subtitles", "off"],
     ["subtitleSize", "sm"], ["subtitleSize", "md"], ["subtitleSize", "lg"],
@@ -68,7 +72,7 @@ describe("desktop preference IPC validation", () => {
   });
 
   it.each([
-    ["openAtLogin", 1], ["keepRunning", "false"], ["keepRunning", null],
+    ["openAtLogin", 1], ["autoDownloadUpdates", "false"], ["keepRunning", "false"], ["keepRunning", null],
     ["speed", "1.25"], ["speed", 1.75], ["speed", NaN], ["speed", Infinity],
     ["subtitles", "eng"], ["subtitles", ["off"]], ["__proto__", true], ["constructor", true],
     ["subtitleSize", "xl"], ["subtitleSize", 1],

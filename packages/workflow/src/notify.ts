@@ -1,5 +1,5 @@
 import type { NotificationEvent, NotificationReport } from "./domain.js";
-import { withResponseBodyTimeout } from "./fetch-with-timeout.js";
+import { withRequestTimeout } from "./fetch-with-timeout.js";
 import { formatReportPushText, landedSize } from "./notification-report.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 
@@ -145,22 +145,89 @@ export interface NotifyChannel {
   send(message: NotifyMessage): Promise<void>;
 }
 
+export const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook"] as const;
+export type PushChannelKey = (typeof PUSH_CHANNEL_KEYS)[number];
+export type PushDelivery = { key: PushChannelKey; accepted: boolean; reason?: string };
+
+const pushEnvironment = {
+  bark: "MEDIA_TRACK_PUSH_BARK_KEY", serverchan: "MEDIA_TRACK_PUSH_SERVERCHAN_SENDKEY",
+  wecom: "MEDIA_TRACK_PUSH_WECOM_WEBHOOK", webhook: "MEDIA_TRACK_PUSH_WEBHOOK_URL",
+} as const;
+
 export type NotifyFetch = (
   url: string,
-  init: { method: string; headers?: Record<string, string>; body?: string },
-) => Promise<{ ok: boolean; status: number }>;
+  init: { method: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; body?: ReadableStream<Uint8Array> | null }>;
 
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
+export const PUSH_RECEIPT_MAX_BYTES = 16 * 1024;
+const defaultFetch: NotifyFetch = (url, init) => fetch(url, { ...init, redirect: "error" });
 
-const defaultFetch: NotifyFetch = (url, init) => withResponseBodyTimeout(url, { ...init, redirect: "error" }, DEFAULT_HTTP_TIMEOUT_MS, async response => {
-  void response.body?.cancel().catch(() => undefined);
-  return { ok: response.ok, status: response.status };
-});
+class DeliveryFailure extends Error {}
 
-function assertDelivered(channelId: string, result: { ok: boolean; status: number }): void {
-  if (!result.ok) {
-    throw new Error(`${channelId} push failed with HTTP ${result.status}`);
+function failureReason(error: unknown) {
+  if (error instanceof DeliveryFailure) return error.message;
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+    ? "等待回执超时" : "连接失败，请检查地址或网络";
+}
+
+/** Read at most one small JSON receipt. Provider descriptions may contain the
+ * submitted credential or a read key, so no raw message leaves this function. */
+async function readReceipt(body: ReadableStream<Uint8Array> | null | undefined, signal: AbortSignal) {
+  if (!body) throw new DeliveryFailure("未收到有效回执");
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener("abort", cancel, { once: true });
+  let size = 0, text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > PUSH_RECEIPT_MAX_BYTES) throw new DeliveryFailure("回执过长，无法确认");
+      text += decoder.decode(value, { stream: true });
+    }
+    const receipt: unknown = JSON.parse(text + decoder.decode());
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) throw new Error();
+    return receipt as Record<string, unknown>;
+  } catch (error) {
+    cancel();
+    if (error instanceof DeliveryFailure) throw error;
+    throw new DeliveryFailure("未收到有效回执");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
+}
+
+function acceptedReceipt(key: Exclude<PushChannelKey, "webhook">, receipt: Record<string, unknown>) {
+  if (key === "bark") return receipt.code === 200;
+  if (key === "wecom") return receipt.errcode === 0;
+  const data = receipt.data as Record<string, unknown> | undefined;
+  return receipt.code === 0 && (receipt.errno === undefined || receipt.errno === 0) &&
+    (data?.errno === undefined || data.errno === 0) &&
+    (!data?.error || data.error === "SUCCESS");
+}
+
+function pushRequest(key: PushChannelKey, transport: NotifyFetch = defaultFetch) {
+  return (url: string, init: Parameters<NotifyFetch>[1]) => withRequestTimeout(DEFAULT_HTTP_TIMEOUT_MS, init.signal, async signal => {
+    const response = await transport(url, { ...init, signal });
+    if (signal.aborted) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new DeliveryFailure("等待回执超时");
+    }
+    if (!response.ok || response.status < 200 || response.status >= 300) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new DeliveryFailure("端点返回 HTTP " + response.status);
+    }
+    if (key === "webhook") {
+      void response.body?.cancel().catch(() => undefined);
+      return;
+    }
+    const receipt = await readReceipt(response.body, signal);
+    if (!acceptedReceipt(key, receipt)) throw new DeliveryFailure("渠道未确认接受，请检查凭据或额度");
+  });
 }
 
 /** Bark (iOS, APNs). 3-step user setup: install app, copy key, paste. */
@@ -169,7 +236,7 @@ export function createBarkChannel(options: {
   baseUrl?: string;
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  const fetchImpl = pushRequest("bark", options.fetchImpl);
   const baseUrl = (options.baseUrl ?? "https://api.day.app").replace(/\/$/, "");
   const trimmedKey = options.key.trim();
   const endpoint = /^https?:\/\//i.test(trimmedKey)
@@ -178,7 +245,7 @@ export function createBarkChannel(options: {
   return {
     id: "bark",
     async send(message) {
-      const result = await fetchImpl(endpoint, {
+      await fetchImpl(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -189,7 +256,6 @@ export function createBarkChannel(options: {
           ...(message.imageUrl === undefined ? {} : { icon: message.imageUrl }),
         }),
       });
-      assertDelivered("bark", result);
     },
   };
 }
@@ -205,7 +271,7 @@ export function createServerChanChannel(options: {
   if (!SERVERCHAN_SEND_KEY_RE.test(sendKey)) {
     throw new TypeError("Invalid ServerChan SendKey");
   }
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  const fetchImpl = pushRequest("serverchan", options.fetchImpl);
   return {
     id: "serverchan",
     async send(message) {
@@ -213,12 +279,11 @@ export function createServerChanChannel(options: {
         title: message.title,
         desp: message.markdown ?? message.text,
       });
-      const result = await fetchImpl(`https://sctapi.ftqq.com/${sendKey}.send`, {
+      await fetchImpl(`https://sctapi.ftqq.com/${sendKey}.send`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
         body: body.toString(),
       });
-      assertDelivered("serverchan", result);
     },
   };
 }
@@ -228,7 +293,7 @@ export function createWeComChannel(options: {
   webhookUrl: string;
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  const fetchImpl = pushRequest("wecom", options.fetchImpl);
   return {
     id: "wecom",
     async send(message) {
@@ -246,12 +311,11 @@ export function createWeComChannel(options: {
           : message.markdown !== undefined
             ? { msgtype: "markdown", markdown: { content: `**${message.title}**\n${message.markdown}` } }
             : { msgtype: "text", text: { content: `${message.title}\n${message.text}` } };
-      const result = await fetchImpl(options.webhookUrl, {
+      await fetchImpl(options.webhookUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      assertDelivered("wecom", result);
     },
   };
 }
@@ -261,18 +325,39 @@ export function createWebhookChannel(options: {
   url: string;
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  const fetchImpl = pushRequest("webhook", options.fetchImpl);
   return {
     id: "webhook",
     async send(message) {
-      const result = await fetchImpl(options.url, {
+      await fetchImpl(options.url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(message),
       });
-      assertDelivered("webhook", result);
     },
   };
+}
+
+function createPushChannel(
+  key: PushChannelKey,
+  value: string,
+  options: { barkBaseUrl?: string; fetchImpl?: NotifyFetch },
+): NotifyChannel {
+  const shared = options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl };
+  switch (key) {
+    case "bark":
+      return createBarkChannel({
+        key: value,
+        ...(options.barkBaseUrl ? { baseUrl: options.barkBaseUrl } : {}),
+        ...shared,
+      });
+    case "serverchan":
+      return createServerChanChannel({ sendKey: value, ...shared });
+    case "wecom":
+      return createWeComChannel({ webhookUrl: value, ...shared });
+    case "webhook":
+      return createWebhookChannel({ url: value, ...shared });
+  }
 }
 
 export function createNotifyChannelsFromEnv(
@@ -280,28 +365,14 @@ export function createNotifyChannelsFromEnv(
   fetchImpl?: NotifyFetch,
 ): NotifyChannel[] {
   const channels: NotifyChannel[] = [];
-  const shared = fetchImpl === undefined ? {} : { fetchImpl };
-  if (env["MEDIA_TRACK_PUSH_BARK_KEY"]) {
-    channels.push(
-      createBarkChannel({
-        key: env["MEDIA_TRACK_PUSH_BARK_KEY"],
-        ...(env["MEDIA_TRACK_PUSH_BARK_BASE_URL"]
-          ? { baseUrl: env["MEDIA_TRACK_PUSH_BARK_BASE_URL"] }
-          : {}),
-        ...shared,
-      }),
-    );
-  }
-  if (env["MEDIA_TRACK_PUSH_SERVERCHAN_SENDKEY"]) {
-    channels.push(
-      createServerChanChannel({ sendKey: env["MEDIA_TRACK_PUSH_SERVERCHAN_SENDKEY"], ...shared }),
-    );
-  }
-  if (env["MEDIA_TRACK_PUSH_WECOM_WEBHOOK"]) {
-    channels.push(createWeComChannel({ webhookUrl: env["MEDIA_TRACK_PUSH_WECOM_WEBHOOK"], ...shared }));
-  }
-  if (env["MEDIA_TRACK_PUSH_WEBHOOK_URL"]) {
-    channels.push(createWebhookChannel({ url: env["MEDIA_TRACK_PUSH_WEBHOOK_URL"], ...shared }));
+  const barkBaseUrl = env["MEDIA_TRACK_PUSH_BARK_BASE_URL"]?.trim();
+  for (const key of PUSH_CHANNEL_KEYS) {
+    const value = env[pushEnvironment[key]];
+    if (!value) continue;
+    channels.push(createPushChannel(key, value, {
+      ...(barkBaseUrl ? { barkBaseUrl } : {}),
+      ...(fetchImpl === undefined ? {} : { fetchImpl }),
+    }));
   }
   return channels;
 }
@@ -335,7 +406,7 @@ export async function dispatchNotifications(input: {
         failures.push({
           channelId: channel.id,
           notificationId: notification.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: failureReason(error),
         });
       }
     }
@@ -346,67 +417,50 @@ export async function dispatchNotifications(input: {
   return { sent, failures };
 }
 
-/**
- * Unified push dispatch: reads config from DB (priority: overrideConfig > DB >
- * env), creates channels, and sends. Used by worker routes and test actions.
- * Returns channel IDs that successfully sent.
- */
-export async function sendPushNotifications(input: {
+type PushInput = {
   repository: { getSetting(key: string): Promise<string | null> };
   notification: NotificationEvent;
   overrideConfig?: Record<string, string>;
   fetchImpl?: NotifyFetch;
-  /** Source-drive tag for the message (set by the push layer when ≥2 drives). */
   sourceLabel?: string;
-}): Promise<string[]> {
-  const config: Record<string, string> = {};
+  targets?: readonly PushChannelKey[];
+  validate?: (key: PushChannelKey, value: string) => Promise<boolean>;
+};
 
-  for (const key of ["bark", "serverchan", "wecom", "webhook"]) {
-    const override = input.overrideConfig?.[key];
-    const dbValue = await input.repository.getSetting(`push_${key}`);
-    const envKey =
-      key === "bark"
-        ? "MEDIA_TRACK_PUSH_BARK_KEY"
-        : key === "serverchan"
-          ? "MEDIA_TRACK_PUSH_SERVERCHAN_SENDKEY"
-          : key === "wecom"
-            ? "MEDIA_TRACK_PUSH_WECOM_WEBHOOK"
-            : "MEDIA_TRACK_PUSH_WEBHOOK_URL";
-    const envValue = process.env[envKey];
-    config[key] = (override || dbValue || envValue || "").trim();
-  }
+export async function resolvePushValue(repository: PushInput["repository"], key: PushChannelKey, override?: string) {
+  return override?.trim() || (await repository.getSetting("push_" + key))?.trim() || process.env[pushEnvironment[key]]?.trim() || "";
+}
 
-  const channels: NotifyChannel[] = [];
-  const shared = input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl };
-
-  if (config.bark) {
-    channels.push(createBarkChannel({ key: config.bark, ...shared }));
-  }
-  if (config.serverchan) {
-    channels.push(createServerChanChannel({ sendKey: config.serverchan, ...shared }));
-  }
-  if (config.wecom) {
-    channels.push(createWeComChannel({ webhookUrl: config.wecom, ...shared }));
-  }
-  if (config.webhook) {
-    channels.push(createWebhookChannel({ url: config.webhook, ...shared }));
-  }
-
-  if (channels.length === 0) {
-    return [];
-  }
-
+/** Select before resolving *any* override, account, global or environment
+ * value. An empty override means inherit, never "disable another channel". */
+export async function sendPushNotificationDetails(input: PushInput): Promise<PushDelivery[]> {
+  const selected = PUSH_CHANNEL_KEYS.filter(key => input.targets === undefined || input.targets.includes(key));
   const webBaseUrl = process.env.MEDIA_TRACK_PUBLIC_BASE_URL?.trim();
-  const opts: { webBaseUrl?: string; sourceLabel?: string } = {};
-  if (webBaseUrl) opts.webBaseUrl = webBaseUrl;
-  if (input.sourceLabel) opts.sourceLabel = input.sourceLabel;
-  const result = await dispatchNotifications({
-    channels,
-    notifications: [input.notification],
-    ...(opts.webBaseUrl || opts.sourceLabel ? { opts } : {}),
-  });
-  const sentChannels = channels
-    .filter((ch) => !result.failures.some((f) => f.channelId === ch.id))
-    .map((ch) => ch.id);
-  return sentChannels;
+  const message = input.notification.report ? buildNotifyMessage(input.notification.report, {
+    ...(webBaseUrl ? { webBaseUrl } : {}), ...(input.sourceLabel ? { sourceLabel: input.sourceLabel } : {}),
+  }) : { title: input.notification.title, text: input.notification.body };
+  const shared = input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl };
+  return Promise.all(selected.map(async key => {
+    try {
+      const value = await resolvePushValue(input.repository, key, input.overrideConfig?.[key]);
+      if (!value) return { key, accepted: false, reason: "尚未配置该渠道" };
+      if (input.validate && !await input.validate(key, value)) return { key, accepted: false, reason: "地址或凭据无效" };
+      const barkBaseUrl = process.env.MEDIA_TRACK_PUSH_BARK_BASE_URL?.trim();
+      const channel = createPushChannel(key, value, {
+        ...(barkBaseUrl ? { barkBaseUrl } : {}),
+        ...(shared),
+      });
+      await channel.send(message);
+      return { key, accepted: true };
+    } catch (error) {
+      return { key, accepted: false, reason: failureReason(error) };
+    }
+  }));
+}
+
+/** Background callers expect the IDs that accepted this notification.
+ * dispatchNotifications.sent instead counts *notifications* with any success. */
+export async function sendPushNotifications(input: PushInput): Promise<string[]> {
+  const result = await sendPushNotificationDetails(input);
+  return result.filter(row => row.accepted).map(row => row.key);
 }

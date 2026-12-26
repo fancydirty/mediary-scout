@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import { bindTestMembership } from "../../../../lib/sync/test-membership";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
@@ -9,6 +11,7 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   );
   return {
     isRemoteRequest: actual.isRemoteRequest,
+    getWorkflowRepository: vi.fn(),
     hasLoginPassword: vi.fn(),
     setSingleUserPassword: vi.fn(async () => ({ ok: true })),
     clearSingleUserPassword: vi.fn(async () => undefined),
@@ -40,8 +43,24 @@ function post(headers: Record<string, string> = {}, body: unknown = { password: 
 describe("POST /api/auth/password", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "");
+    vi.stubEnv("MEDIA_TRACK_REMOTE_ACCESS", "0");
+    vi.mocked(runtime.getWorkflowRepository).mockReturnValue(new InMemoryWorkflowRepository());
     // clearAllMocks keeps implementations and queued one-shot values: start every test signed in.
     vi.mocked(runtime.requireAuthenticatedAccountId).mockReset().mockResolvedValue("acct_default");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(["viewer", "standby", "quarantined"] as const)("rejects stale %s password controls", async role => {
+    bindTestMembership(runtime.getWorkflowRepository(), role);
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+    expect((await POST(post())).status).toBe(403);
+    expect((await POST(post({}, { clear: true }))).status).toBe(403);
+    expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+    expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
   });
 
   it("refuses to set the first password over the tunnel", async () => {
@@ -87,6 +106,17 @@ describe("POST /api/auth/password", () => {
     expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
   });
 
+  it("returns retryable 503 when cinema permission lookup fails", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+    const brokenRepo = new InMemoryWorkflowRepository();
+    vi.spyOn(brokenRepo, "getAccountSetting").mockRejectedValueOnce(new Error("sync starting"));
+    vi.mocked(runtime.getWorkflowRepository).mockReturnValue(brokenRepo);
+    const res = await POST(post(TUNNEL));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "暂时无法确认管理权限，请稍后重试。" });
+    expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+  });
+
   it("blocks cross-origin CSRF with 403 and text/plain simple requests with 415", async () => {
     vi.mocked(runtime.hasLoginPassword).mockResolvedValue(false);
 
@@ -97,5 +127,42 @@ describe("POST /api/auth/password", () => {
     const textPlain = await POST(post({ "content-type": "text/plain" }, JSON.stringify({ password: "pwned" })));
     expect(textPlain.status).toBe(415);
     expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+  });
+
+  it("refuses clearing the password with 409 when self-hosted reverse proxy is configured, while still allowing password rotation (R3.43)", async () => {
+    vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", "https://proxy.example");
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+
+    const clear = await POST(post({}, { clear: true }));
+    expect(clear.status).toBe(409);
+    expect(await clear.json()).toEqual({
+      error: "清除密码前请先关闭 OpenTunnel 或自建反代，并从本机、局域网或 Tailscale 操作。",
+    });
+    expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
+
+    const change = await POST(post({}, { password: "new correct horse" }));
+    expect(change.status).toBe(200);
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("new correct horse");
+  });
+
+  it("refuses clearing the password with 409 from a remote/reverse-proxy session even when OpenTunnel and proxy env are unset (R3.43)", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+
+    for (const remoteHeaders of [TUNNEL, { "x-mediary-remote": "proxy" }]) {
+      const clear = await POST(post(remoteHeaders, { clear: true }));
+      expect(clear.status).toBe(409);
+      expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
+    }
+
+    const change = await POST(post(TUNNEL, { password: "rotated password" }));
+    expect(change.status).toBe(200);
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("rotated password");
+  });
+
+  it("still allows clearing the password from LAN when OpenTunnel and self-hosted reverse proxy are off", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+    const clear = await POST(post({}, { clear: true }));
+    expect(clear.status).toBe(200);
+    expect(runtime.clearSingleUserPassword).toHaveBeenCalledTimes(1);
   });
 });

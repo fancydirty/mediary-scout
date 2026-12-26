@@ -24,6 +24,7 @@ import { legacyBrainDocs } from "../cue/brain-files";
 import { loadCueWorkspace } from "../cue/cue-workspace";
 import { curationNotes } from "../cue/workspace-memory";
 import { isDemoMode } from "../demo-mode";
+import { settingsDriveId, settingsDriveLabel } from "../settings-drive";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "../episode-ranges";
 import {
   buildNotificationDriveLookups,
@@ -1262,7 +1263,10 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     libraryCount: lib.libraryCount,
     hasSpaceAttention: lib.hasSpaceAttention,
     frozenDrives: lib.rawStorages.filter((drive) => drive.status === "frozen")
-      .map(({ id, label }) => ({ id, label: label?.trim() || driveLabelById.get(id) || "网盘" })),
+      .map(({ id, label, providerUid }) => ({
+        id: settingsDriveId(id, providerUid),
+        label: settingsDriveLabel(label?.trim() || driveLabelById.get(id) || "网盘", providerUid) || "网盘",
+      })),
     timelineDays,
     collections,
     edition: editionView,

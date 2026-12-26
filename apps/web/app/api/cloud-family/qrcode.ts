@@ -1,3 +1,4 @@
+import { DriveLoginMismatch, driveLoginMessage, parseExpectedDriveTarget } from "../../../lib/settings-drive";
 import QRCode from "qrcode";
 import { NextResponse, type NextRequest } from "next/server";
 import { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } from "@media-track/workflow";
@@ -39,7 +40,7 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
         const session = await client().getToken();
         return NextResponse.json({ ok: true, session });
       } catch (error) {
-        return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+        return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 });
       }
     },
 
@@ -53,7 +54,7 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
         const result = await client().pollStatus({ token });
         return NextResponse.json({ ok: true, ...result });
       } catch (error) {
-        return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+        return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 });
       }
     },
 
@@ -94,9 +95,13 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
       // matters: `request.json()` is `any`, so a body of `{serviceTicket:{}}` or
       // `{serviceTicket:123}` would sail past a truthiness test and blow up
       // inside string handling as a 502 instead of a 400.
-      const body = (await request.json().catch(() => null)) as { serviceTicket?: unknown } | null;
+      const body = (await request.json().catch(() => null)) as { serviceTicket?: unknown; expected?: unknown } | null;
       if (typeof body?.serviceTicket !== "string" || !body.serviceTicket.trim()) {
         return NextResponse.json({ ok: false, error: "missing serviceTicket" }, { status: 400 });
+      }
+      const expected = parseExpectedDriveTarget(body.expected);
+      if (!expected.ok) {
+        return NextResponse.json({ ok: false, error: "invalid expected target" }, { status: 400 });
       }
       const serviceTicket = body.serviceTicket;
 
@@ -106,23 +111,23 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
       try {
         runtime = await import("../../../lib/workflow-runtime");
       } catch (error) {
-        return NextResponse.json({ ok: false, error: String(error) }, { status: 502 });
+        return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 502 });
       }
 
       // Binding UC with 夸克's helper would store a UC cookie under the 夸克 row.
       const complete = config.brand === "uc" ? runtime.completeUcQrLogin : runtime.completeQuarkQrLogin;
       try {
-        const result = await complete(serviceTicket);
-        return NextResponse.json({ ok: true, ...result });
+        await complete(serviceTicket, expected.value);
+        return NextResponse.json({ ok: true });
       } catch (error) {
         if (error instanceof runtime.UnauthenticatedAccountError) {
-          return NextResponse.json({ ok: false, error: error.message }, { status: 401 });
+          return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 401 });
         }
-        if (error instanceof runtime.StorageOwnedByOtherAccountError) {
-          return NextResponse.json({ ok: false, error: error.message }, { status: 409 });
+        if (error instanceof runtime.StorageOwnedByOtherAccountError || error instanceof DriveLoginMismatch) {
+          return NextResponse.json({ ok: false, error: driveLoginMessage(error) }, { status: 409 });
         }
         return NextResponse.json(
-          { ok: false, error: (error as Error)?.message || "登录失败" },
+          { ok: false, error: driveLoginMessage(error) },
           { status: 502 },
         );
       }

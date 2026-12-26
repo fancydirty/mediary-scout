@@ -10,7 +10,28 @@ export const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
 export const TEMPORARY_SESSION_SECONDS = 8 * 3600;
 export const PASSWORD_BODY_LIMIT_BYTES = 16 * 1024;
 export const LOGIN_BODY_LIMIT_BYTES = PASSWORD_BODY_LIMIT_BYTES + 256;
+export const CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE =
+  "清除密码前请先关闭 OpenTunnel 或自建反代，并从本机、局域网或 Tailscale 操作。";
 export type BrowserScope = { remoteEntry: "opentunnel" | "proxy"; remoteOrigin: string };
+
+export function isProxyIngressConfigured(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return Boolean(env.MEDIA_TRACK_PROXY_ORIGIN?.trim());
+}
+
+export function isPublicIngressActive(
+  headers: Fields,
+  options: {
+    openTunnelEnabled?: boolean;
+    verifiedTailnet?: boolean;
+    env?: Record<string, string | undefined>;
+  } = {},
+): boolean {
+  if (options.openTunnelEnabled) return true;
+  if (isProxyIngressConfigured(options.env)) return true;
+  return isRemoteRequest(headers) && !options.verifiedTailnet;
+}
 const PUBLIC_READ_PATHS = new Set([
   "/login",
   "/favicon.ico",

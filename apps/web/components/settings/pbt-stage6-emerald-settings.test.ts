@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 import fc from "fast-check";
-import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
 import { parse as parseCss } from "postcss";
 import * as React from "react";
 import { createElement, isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
@@ -16,15 +15,16 @@ import { managedSession } from "../../lib/sync/v2-access";
 import type { CinemaRole } from "../../lib/sync-types";
 import { DEFAULT_DAILY_SWEEP_TIME } from "../../lib/daily-sweep";
 import { DEFAULT_DAILY_SWEEP_TIME as RUNTIME_DEFAULT_DAILY_SWEEP_TIME, getDailySweepTimes, resolveAgentModelConfig } from "../../lib/workflow-runtime";
+import { DriveSettings } from "./drive-settings";
+import { PushNotificationForm } from "../push-notification-form";
 import { TestQueryFields } from "../connector-check";
-import { DailySweepForm, sweepPosition } from "../daily-sweep-form";
-import { ServiceBlock } from "../service-block";
+import { DailySweepForm, EditTime, PresetTimes, sweepPosition, timelineTime } from "../daily-sweep-form";
 import { SettingsTabs, restoreSettingsPosition, revealSettingsHash } from "../settings-tabs";
 
 const accountId = "acct_emerald";
 const state = vi.hoisted(() => ({
   repo: null as InMemoryWorkflowRepository | null,
-  drives: vi.fn(), save: vi.fn(), refresh: vi.fn(),
+  env115: false, drives: vi.fn(), save: vi.fn(), refresh: vi.fn(), pushSave: vi.fn(), pushClear: vi.fn(), unbind: vi.fn(),
 }));
 
 vi.mock("react", async load => ({ ...await load<typeof import("react")>() }));
@@ -41,6 +41,7 @@ vi.mock("../../lib/cinema-library", () => ({ getHasSpaceAttention: async () => f
 vi.mock("../cinema-shell", () => ({ CinemaShell: ({ children }: { children: ReactNode }) => children }));
 vi.mock("../../app/actions", async load => ({
   ...await load<typeof import("../../app/actions")>(), saveDailySweepTimesAction: state.save,
+  savePushSettingsAction: state.pushSave, clearPushChannelAction: state.pushClear, unbindStorageAction: state.unbind,
 }));
 vi.mock("../../lib/workflow-runtime", async load => {
   const runtime = await load<typeof import("../../lib/workflow-runtime")>();
@@ -49,7 +50,7 @@ vi.mock("../../lib/workflow-runtime", async load => {
     getCurrentAccountId: async () => accountId,
     getWorkflowRepository: () => state.repo!,
     getAccountScopedSettings: (id: string) => runtime.getAccountScopedSettings(id, state.repo!),
-    getPan115ConnectionStatus: async () => ({ connected: false }),
+    getPan115ConnectionStatus: async () => ({ connected: state.env115, source: state.env115 ? "env" : "none" }),
     getAccountConnectedStorages: state.drives,
     getDailySweepTimes: vi.fn(runtime.getDailySweepTimes),
     resolveAgentModelConfig: vi.fn(runtime.resolveAgentModelConfig),
@@ -79,20 +80,6 @@ function elements(node: unknown): ReactElement<Record<string, unknown>>[] {
   if (Array.isArray(node)) return node.flatMap(elements);
   if (!isValidElement<Record<string, unknown>>(node)) return [];
   return [node, ...elements(node.props.children)];
-}
-
-function checkDisclosures(html: string) {
-  function visit(node: DefaultTreeAdapterTypes.ParentNode, inDetails: boolean) {
-    for (const child of node.childNodes) {
-      if (!("tagName" in child)) continue;
-      const details = child.tagName === "details";
-      if (details) {
-        expect(inDetails, "nested <details>").toBe(false);
-      }
-      visit(child, inDetails || details);
-    }
-  }
-  visit(parseFragment(html), false);
 }
 
 describe("emerald settings and accessible service controls", () => {
@@ -131,7 +118,7 @@ describe("emerald settings and accessible service controls", () => {
     const source = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
     for (const name of [
       "../../app/mediary-2.css", "../../app/layout.tsx", "../../app/settings/page.tsx",
-      "../../../desktop/src/main.ts", "../../../desktop/src/preload.ts", "../service-block.tsx",
+      "../../../desktop/src/main.ts", "../../../desktop/src/preload.ts", "../../app/settings/preferences.css",
       "./source-setup.tsx", "./sync-panel.tsx", "./update-section.tsx",
     ]) {
       expect(source(name), name).not.toMatch(/obsidian|spotify|mediary[-:]theme|themeFile|ThemeSwitcher|data-theme|m2-setting-fold/i);
@@ -141,15 +128,17 @@ describe("emerald settings and accessible service controls", () => {
     expect(css).not.toMatch(/\.m2-settings-rail\s*\{[^}]*(?:mask-image|overflow-x:\s*auto)|\.pass-line\b/);
   });
 
-  it.each([true, false])("keeps advanced connector fields in a single service (expanded %s)", expanded => {
-    const html = renderToStaticMarkup(createElement(ServiceBlock, {
-      name: "资源来源", summary: "检测", collapsible: true, defaultOpen: expanded,
-      pills: [{ tone: "on", label: "已连接" }], details: createElement("p", null, "说明"),
-      children: createElement(TestQueryFields, { pending: false, submitText: "检测", note: "", showContext: expanded }),
+  it.each([true, false])("includes season and episode in the test request only when enabled (%s)", expanded => {
+    const html = renderToStaticMarkup(createElement(TestQueryFields, {
+      pending: false, submitText: "检测", note: "", showContext: expanded,
     }));
-    checkDisclosures(html);
-    for (const text of ["资源来源", "检测", "已连接", "说明"]) expect(html).toContain(text);
+    expect(html).not.toMatch(/<details|<summary|<select/);
     expect(html).toContain("按作品编号或季集检测");
+    for (const field of ["tmdbId", "season", "episode", "mediaType"]) {
+      const input = html.match(new RegExp('<input[^>]*name="' + field + '"[^>]*>'))?.[0];
+      expect(input, field).toBeTruthy();
+      expect(input?.includes('disabled=""'), field).toBe(!expanded);
+    }
   });
 });
 
@@ -190,6 +179,7 @@ describe("request-time settings surface", () => {
     const repo = state.repo = new InMemoryWorkflowRepository();
     const drive = { id: "stage6", accountId, provider: "pan115", providerUid: "fixture", createdAt: "2026-01-01", payload: {} };
     await repo.upsertConnectedStorage(drive);
+    state.env115 = false;
     state.drives.mockResolvedValue([{ ...drive, status: "active", provisioned: true }]);
     await repo.upsertAgentMemory({
       accountId, titleKey: null, now: "2026-01-01T00:00:00Z",
@@ -197,28 +187,94 @@ describe("request-time settings surface", () => {
     });
   });
 
-  it("reveals a damaged source directly while connector subtitles remain a sibling disclosure", async () => {
+  it("shows coverage and partial failure without sending the private connector configuration", async () => {
+    const connector = connectorFixture({ status: "fault" });
     await state.repo!.setAccountSetting(accountId, CONNECTOR_REGISTRY_KEY,
-      JSON.stringify({ v: 1, rev: 1, items: [connectorFixture({ status: "fault" })] }));
+      JSON.stringify({ v: 1, rev: 1, items: [connector] }));
     const tabs = await serverTabs("standalone");
     const html = await markup(tabs.props.drives);
-    checkDisclosures(html);
-    expect(html).toMatch(/<details[^>]+id="source-list"[^>]+open=""/);
-    expect(html).toContain("连接器字幕");
-    expect(html).toContain("家庭连接器");
-    expect(html).toContain('href="#source-list"');
+    expect(html).toContain('id="source-list"');
+    for (const text of ["影院连接器", "需要检查", "文本字幕", "接入指引", "字幕与资料"]) expect(html).toContain(text);
+    expect(html).not.toMatch(/<details|<form|<textarea|<input|<select|管理 家庭连接器/);
+    expect(html).not.toContain(connector.baseUrl);
+  });
+
+  it("does not serialize a UID via titles, labels, props, legacy IDs, errors or log messages", async () => {
+    const uid = "710492836";
+    const row = { id: "cs_" + uid, provider: "pan115", providerUid: uid, label: uid,
+      status: "frozen", provisioned: false, space: { totalBytes: 100, usedBytes: 99 } };
+    state.drives.mockResolvedValue([row, { ...row, id: "another", providerUid: "012345678", status: "active" }]);
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tabs = await serverTabs("host");
+    const slot = elements(tabs.props.drives).find(el => typeof el.type === "function" && el.type.name === "DriveSection")!;
+    const component = await (slot.type as () => Promise<ReactElement>)();
+    const html = await markup(component);
+    expect(JSON.stringify([component.props, html, log.mock.calls, error.mock.calls])).not.toContain(uid);
+    expect(html).toContain("71•••36");
+    expect(html.match(/115 网盘/g)).toHaveLength(2);
+    expect(html).toContain("重新登录");
+    expect(html).toContain("目录待建");
+    expect(html).not.toMatch(/<article|测试连接|解绑|已连接 [0-9]|已用 [0-9]|选择网盘品牌|空间紧张/);
+  });
+
+  it("supports an empty library, an environment-only 115 and six independent brands", async () => {
+    const tabs = await serverTabs("standalone");
+    state.drives.mockResolvedValue([]);
+    const empty = await markup(tabs.props.drives);
+    expect(empty).toContain("选择用来保存影片的网盘");
+    expect(empty).not.toMatch(/选择网盘品牌|测试连接|<form/);
+    expect(empty).toContain("Prowlarr");
+    state.env115 = true;
+    const envOnly = await markup(tabs.props.drives);
+    expect(envOnly).toContain("115 网盘");
+    expect(envOnly).toContain("来自环境变量");
+    expect(envOnly).not.toMatch(/选择用来保存影片|测试连接|解绑/);
+    const providers = ["pan115", "quark", "uc", "pan123", "tianyi", "guangya"];
+    const rows = providers.map((provider, index) => ({ id: "D-" + index, provider, providerUid: "9972134" + index,
+      status: "active", provisioned: true, space: index === 0 ? null : { totalBytes: 1000, usedBytes: [0, 0, 850, 851, 1000, 1250][index] } }));
+    state.drives.mockResolvedValue(rows);
+    const all = await markup(tabs.props.drives);
+    expect(all.match(/class="drive-line"/g)).toHaveLength(6);
+    for (const row of rows) {
+      expect(all).not.toContain(row.providerUid);
+      expect(all).toContain('src="/brands/' + row.provider + '.svg"');
+    }
+    expect(all.match(/class="capacity almost"/g)).toHaveLength(4);
+    expect(all.match(/空间已满/g)).toHaveLength(2);
+    expect(all).toContain('aria-valuenow="0"');
+    expect(all).toContain('aria-valuenow="85"');
+    const driveRows = [...all.matchAll(/<button[^>]+class="drive-line"[^>]*>(.*?)<\/button>/g)].map(m => m[1]!);
+    expect(driveRows).toHaveLength(6);
+    expect(driveRows.map(row => ["就绪", "空间紧张", "空间已满"].filter(status => row.includes(status)))).toEqual([
+      ["就绪"], ["就绪"], ["空间紧张"], ["空间紧张"], ["空间已满"], ["空间已满"],
+    ]);
+    expect(all).toContain("容量暂不可用");
+    expect(all).not.toContain("来自环境变量");
+    const repo = state.repo!;
+    await repo.tryUnbindConnectedStorage(accountId, "stage6");
+    await repo.upsertConnectedStorage({ id: "nonmagnet", accountId, provider: "uc", providerUid: "uc123", payload: {}, createdAt: "2026-01-01" });
+    state.env115 = false;
+    state.drives.mockResolvedValue([rows[2]]);
+    expect(await markup(tabs.props.drives)).not.toContain("Prowlarr");
   });
 
   it.each(["standalone", "host"] as const)("renders the %s companion summary without mounting private fields, operational notes or dangerous forms", async role => {
     const tabs = await serverTabs(role);
     expect(tabs.props.viewer).toBe(false);
-    const html = await markup(tabs);
-    checkDisclosures(html);
+    const visible = await markup(tabs);
+    expect(visible).not.toMatch(/生成二维码|选择网盘品牌|添加网盘|预选巡检整点/);
+    expect(visible).not.toMatch(/访问密码与浏览器|使用自建反代|每日自动更新|重设密码/);
+    const security = await markup(tabs.props.update);
+    expect(security).toMatch(/系统与更新.*更新日志.*访问与安全.*访问密码与浏览器.*使用自建反代/s);
+    expect(security).not.toMatch(/<details|<summary|<input|MEDIA_TRACK_PROXY_ORIGIN|锁定此浏览器|重设密码/);
+    const html = visible + security + await markup([tabs.props.drives, tabs.props.playback, tabs.props.patrol]);
+    expect(html).not.toMatch(/<details|<summary/);
     for (const id of ["sources", "source-list", "subtitle-sources", "drive-stage6", "virtual-emby", "model-center-entry",
       "companion-channels", "remote-access"]) {
       expect(html.split(`id="${id}"`), id).toHaveLength(2);
     }
-    for (const text of ["添加或重新登录网盘", "自己配置", "TMDB 影视资料", "assrt.net 字幕", "SubDL 字幕",
+    for (const text of ["添加网盘", "接入指引", "TMDB 影视资料", "射手网", "SubDL",
       "模型中心", "Jev 候选预筛", "找片经验记忆", "微信影伴", "Telegram 影伴", "清空本机聊天", "清除长期偏好", "同时处理", "获取通知"]) {
       expect(html).toContain(text);
     }
@@ -257,202 +313,254 @@ const hhmm = (minutes: number) => new Date(minutes * 60_000).toISOString().slice
 const schedule = fc.uniqueArray(minute, { minLength: 1, maxLength: 6 }).map(values => values.map(hhmm).sort());
 
 describe("Beijing patrol timeline", () => {
-  it("retains at least one valid slot, honors the supplied max without a second cap, and never offers oversized presets", () => {
-    const minimal = renderToStaticMarkup(createElement(DailySweepForm, { initial: ["24:00", "99:00"], max: 1 }));
-    expect(minimal).toContain(`data-time="${DEFAULT_DAILY_SWEEP_TIME}" data-next="true"`);
-    expect(minimal).not.toMatch(/早晚各一次|早中晚三次|删除 |添加时间/);
-    const sevenOfEight = renderToStaticMarkup(createElement(DailySweepForm, {
-      initial: Array.from({ length: 7 }, (_, i) => hhmm(i * 60)), max: 8,
-    }));
-    expect(sevenOfEight.match(/data-time=/g)).toHaveLength(7);
-    expect(sevenOfEight.match(/class="m2-sweep-tick"/g)).toHaveLength(25);
-    expect(sevenOfEight).toContain("添加时间");
-    const cappedAtMax = renderToStaticMarkup(createElement(DailySweepForm, {
-      initial: Array.from({ length: 9 }, (_, i) => hhmm(i * 60)), max: 8,
-    }));
-    expect(cappedAtMax.match(/data-time=/g)).toHaveLength(8);
-    expect(cappedAtMax).not.toContain("添加时间");
-  });
-
-  it("shares a single client-safe default sweep time constant with the runtime", () => {
+  it("keeps the 940×180 scene, five mountains, 96 stars, 97 ticks and never mounts a permanent editor", () => {
+    const html = renderToStaticMarkup(createElement(DailySweepForm, { initial: ["99:00"], max: 6 }));
+    expect(html).toContain('viewBox="0 0 940 180"');
+    expect(html.split('viewBox="0 0 940 180"')[1]!.split("</svg>")[0]!.match(/<circle /g)).toHaveLength(97);
+    expect(html.match(/<path d="M0 [78][0-9]|<path d="M0 103/g)).toHaveLength(5);
+    expect(html.match(/<ellipse /g)).toHaveLength(2);
+    expect(html.match(/<linearGradient /g)).toHaveLength(3);
+    expect(html).toContain("<radialGradient");
+    expect(html.split('class="h-bars"')[1]!.split("</div>")[0]!.match(/<i[ >]/g)).toHaveLength(97);
+    expect(html).toContain("now-marker");
+    expect(html).toContain('data-time="' + DEFAULT_DAILY_SWEEP_TIME + '"');
+    expect(html).not.toMatch(/<select|type="range"|移除|删除 |模拟|<details|新增巡检小时/);
     expect(DEFAULT_DAILY_SWEEP_TIME).toBe(RUNTIME_DEFAULT_DAILY_SWEEP_TIME);
-    const shared = readFileSync(new URL("../../lib/daily-sweep.ts", import.meta.url), "utf8");
-    expect(shared).not.toMatch(/node:|Buffer|"use client"/);
   });
 
-  it("maps minutes onto a monotone 24-hour rail, including both edge slots", () => {
-    fc.assert(fc.property(minute, minute, (a, b) => {
-      const left = sweepPosition(hhmm(a)), right = sweepPosition(hhmm(b));
-      expect(left).toBeGreaterThanOrEqual(0);
-      expect(left).toBeLessThan(100);
-      expect(left).toBeCloseTo(a / 14.4, 9);
-      expect(Math.sign(left - right)).toBe(Math.sign(a - b));
-    }), { examples: [[0, 1439], [1439, 0], [719, 720], [0, 0]] });
-    expect(sweepPosition("24:00")).toBe(100);
+  it("maps every click to the closest quarter hour with a 23:59 cap, while saved markers retain precise minutes", () => {
+    fc.assert(fc.property(minute, fc.integer({ min: -1000, max: 10000 }), (n, x) => {
+      expect(sweepPosition(hhmm(n))).toBeCloseTo(n / 14.4, 9);
+      const time = timelineTime(x, 15, 900);
+      expect(time).toBe(hhmm(Math.min(1439, Math.max(0, Math.round((x - 15) / 900 * 96) * 15))));
+    }), { examples: [[0, 15], [765, 465], [1439, 915], [1, 914]] });
+    expect(timelineTime(0, 0, 0)).toBe("12:00");
   });
 
-  it("renders sorted, deduplicated, bounded chips and exactly one upcoming marker including overnight", () => {
-    const extendedSchedule = fc.uniqueArray(minute, { minLength: 1, maxLength: 9 }).map(values => values.map(hhmm).sort());
-    fc.assert(fc.property(extendedSchedule, fc.integer({ min: 1, max: 8 }), minute, (times, max, now) => {
+  it("keeps one to six sorted unique chips, the precise next marker and correct day at both edges", () => {
+    fc.assert(fc.property(schedule, minute, (times, now) => {
       const initial = [...times, ...times].reverse();
-      const expected = times.slice(0, Math.max(1, max));
-      const html = renderToStaticMarkup(createElement(DailySweepForm, { initial, max, initialTime: hhmm(now) }));
-      expect([...html.matchAll(/<time dateTime="([^"]+)"/gi)].map(m => m[1])).toEqual(expected);
+      const html = renderToStaticMarkup(createElement(DailySweepForm, { initial, max: 6, initialTime: hhmm(now) }));
+      expect([...html.matchAll(/<time dateTime="([^"]+)"/gi)].map(m => m[1])).toEqual(times);
       const marks = [...html.matchAll(/data-time="([^"]+)" data-next="(true|false)"[^>]+left:([\d.]+)%/g)];
-      expect(marks.map(m => m[1])).toEqual(expected);
-      expect(marks.map(m => Number(m[3]))).toEqual(expected.map(sweepPosition));
-      expect(marks.filter(m => m[2] === "true").map(m => m[1])).toEqual([expected.find(t => t > hhmm(now)) ?? expected[0]]);
-      expect(html.includes("新增巡检分钟")).toBe(expected.length < Math.max(1, max));
-      expect(html.includes("新增巡检小时（24小时制）")).toBe(expected.length < Math.max(1, max));
-      expect(html.match(/aria-label="删除 /g)?.length ?? 0).toBe(expected.length > 1 ? expected.length : 0);
-    }), { examples: [[["00:00", "23:59"], 6, 1439], [["06:00", "21:00"], 2, 360]] });
+      expect(marks.map(m => m[1])).toEqual(times);
+      expect(marks.map(m => Number(m[3]))).toEqual(times.map(sweepPosition));
+      const first = times.find(t => t > hhmm(now));
+      expect(marks.filter(m => m[2] === "true").map(m => m[1])).toEqual([first ?? times[0]]);
+      expect(html.includes("明天")).toBe(!first);
+      expect(html.includes("添加时间")).toBe(times.length < 6);
+      expect(html).not.toMatch(/<select|删除 |type="range"/);
+    }), { examples: [[["00:00", "23:59"], 1439], [["06:00", "21:00"], 360], [["00:00","06:00","07:00","08:00","20:15","23:59"], 1438]], numRuns: 40 });
   });
 });
 
-// Exercise the actual handlers under the repository's Node-only Vitest runner.
-// Keep state for one mounted form and expose both sides of its async transition.
-function interactiveForm(initial: string[], max: number) {
-  let cursor = 0;
-  let currentInitial = initial;
-  let currentMax = max;
-  let pending = false;
+// Run the real event handlers with retained state in the repository's Node runner.
+function editor(initial: string[]) {
+  let cursor = 0, current = initial, revision = "first", pending = false;
   const slots: unknown[] = [];
   let transition: Promise<unknown> | undefined;
   vi.spyOn(React, "useState").mockImplementation((value?: unknown) => {
-    const index = cursor++;
-    if (!(index in slots)) slots[index] = typeof value === "function" ? value() : value;
-    return [slots[index], (next: unknown) => { slots[index] = typeof next === "function" ? next(slots[index]) : next; }];
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = typeof value === "function" ? value() : value;
+    return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
   });
   vi.spyOn(React, "useEffect").mockImplementation(() => {});
-  vi.spyOn(React, "useRef").mockReturnValue({ current: null });
+  vi.spyOn(React, "useCallback").mockImplementation(fn => fn);
+  vi.spyOn(React, "useRef").mockImplementation(value => {
+    const i = cursor++;
+    return (slots[i] ??= { current: value }) as { current: unknown };
+  });
   vi.spyOn(React, "useTransition").mockImplementation(() => [pending, run => { transition = Promise.resolve(run()); }]);
-
   const draw = () => {
     cursor = 0;
-    return elements(DailySweepForm({ initial: currentInitial, max: currentMax, initialTime: "07:15" }));
+    const tree = DailySweepForm({ initial: current, max: 6, initialTime: "18:10", revision });
+    const nodes = elements(tree);
+    const dialog = nodes.find(el => el.type === EditTime || el.type === PresetTimes);
+    if (dialog) nodes.push(...elements((dialog.type as (p: unknown) => ReactNode)(dialog.props)));
+    for (const el of [...nodes]) if (el.props.footer) nodes.push(...elements(el.props.footer));
+    return nodes;
   };
-  const click = (name: string) => {
-    const button = draw().find(el => el.props.onClick && (el.props["aria-label"] === name || renderToStaticMarkup(el).includes(name)));
-    if (!button || button.props.disabled) throw Error("Missing or disabled button " + name);
-    (button.props.onClick as (e: { detail: number }) => void)({ detail: 1 });
-    return transition;
-  };
-  const set = (label: string, value: string) => {
-    const control = draw().find(el => el.props["aria-label"] === label);
-    if (!control || control.props.disabled) throw Error("Missing or disabled control " + label);
-    (control.props.onChange as (e: { currentTarget: { value: string } }) => void)({ currentTarget: { value } });
-  };
+  function get(label: string) {
+    return draw().find(el => el.props["aria-label"] === label || el.props.label === label ||
+      (el.props.onClick && [el.props.children].flat().includes(label)));
+  }
   return {
-    click, set,
-    update: (nextInitial: string[], nextMax = currentMax) => { currentInitial = nextInitial; currentMax = nextMax; },
-    setPending: (value: boolean) => { pending = value; },
-    times: () => draw().filter(el => el.type === "time").map(el => el.props.dateTime),
-    marks: () => draw().filter(el => typeof el.props["data-time"] === "string").map(el => el.props["data-time"]),
-    has: (name: string) => draw().some(el => el.props["aria-label"] === name),
-    status: () => {
-      const node = draw().find(el => el.props.role === "status");
-      return node ? renderToStaticMarkup(node) : "";
+    change(label: string, value: string) {
+      const item = get(label)!;
+      (item.props.onChange as (next: string) => void)(value);
     },
+    click(label: string) {
+      const button = get(label);
+      if (!button || button.props.disabled || typeof button.props.onClick !== "function") throw Error("Unavailable: " + label);
+      button.props.onClick();
+      return transition;
+    },
+    update(times: string[], token: string) { current = times; revision = token; },
+    busy(value: boolean) { pending = value; },
+    has(label: string) { return !!get(label); },
+    disabled(label: string) { return !!get(label)?.props.disabled; },
+    times: () => draw().filter(el => el.type === "time").map(el => el.props.dateTime),
     error: () => draw().find(el => el.props.role === "alert")?.props.children,
   };
 }
 
-describe("immediate patrol edits", () => {
-  beforeEach(() => { vi.useFakeTimers(); });
-
-  it.each(["rejection", "exception"])("rolls back the exact previous selection on %s without refreshing", async failure => {
-    await fc.assert(fc.asyncProperty(schedule, async previous => {
-      state.save.mockReset();
-      state.refresh.mockClear();
-      const form = interactiveForm(previous, 6);
-      const changed = previous.length === 1 ? ["06:00", "21:00"] : previous.slice(1);
-      if (failure === "exception") state.save.mockRejectedValueOnce(Error("private exception"));
-      else state.save.mockResolvedValueOnce({ success: false, message: "没有保存" });
-      const pending = form.click(previous.length === 1 ? "早晚各一次" : "删除 " + previous[0]);
-      expect(state.save).toHaveBeenCalledExactlyOnceWith(changed);
-      expect(form.times()).toEqual(changed);
-      await pending;
-      expect(form.times()).toEqual(previous);
-      expect(form.error()).toBe(failure === "exception" ? "操作失败了。刷新页面后再试一次。" : "没有保存");
-      expect(state.refresh).not.toHaveBeenCalled();
-    }), { numRuns: 32, examples: [[["23:59"]], [["00:00", "06:00", "12:30", "21:00", "22:00", "23:59"]]] });
+function rowEditor(parent: () => ReactNode) {
+  const slots: unknown[] = [];
+  let cursor = 0, transition: Promise<unknown> | undefined;
+  vi.spyOn(React, "useState").mockImplementation((value?: unknown) => {
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = value;
+    return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
   });
-
-  it("saves precise additions in order, enforces limits, and refreshes only after a successful change", async () => {
-    await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 6 }), minute, async (max, value) => {
-      const previous = Array.from({ length: max }, (_, i) => hhmm((value + i) % 1440)).slice(1).sort();
-      state.save.mockReset().mockResolvedValue({ success: true });
-      state.refresh.mockClear();
-      const form = interactiveForm(previous, max);
-      const time = hhmm(value);
-      form.set("新增巡检小时（24小时制）", time.slice(0, 2));
-      form.set("新增巡检分钟", time.slice(-2));
-      const pending = form.click("添加时间");
-      expect(state.refresh).not.toHaveBeenCalled();
-      await pending;
-      const expected = [...previous, time].sort();
-      expect(form.times()).toEqual(expected);
-      expect(state.save).toHaveBeenCalledExactlyOnceWith(expected);
-      expect(state.refresh).toHaveBeenCalledTimes(1);
-      expect(form.has("新增巡检分钟")).toBe(false);
-      expect(form.has("预选巡检整点")).toBe(false);
-      for (const t of expected.slice(1)) await form.click("删除 " + t);
-      expect(form.times()).toEqual([expected[0]]);
-      expect(form.has("删除 " + expected[0])).toBe(false);
-      expect(state.save.mock.calls.every(([list]) => list.length >= 1 && list.length <= max)).toBe(true);
-    }), { numRuns: 30, examples: [[6, 0], [2, 1439]] });
+  vi.spyOn(React, "useTransition").mockImplementation(() => [false, run => { transition = Promise.resolve(run()); }]);
+  vi.spyOn(React, "useEffect").mockImplementation(() => {});
+  vi.spyOn(React, "useRef").mockImplementation(value => {
+    const i = cursor++;
+    return (slots[i] ??= { current: value }) as { current: unknown };
   });
+  const draw = () => {
+    cursor = 0;
+    const nodes = elements(parent());
+    const editor = nodes.find(el => el.props.close && (el.props.channel || el.props.drive));
+    if (editor) nodes.push(...elements((editor.type as (props: unknown) => ReactNode)(editor.props)));
+    else slots.length = cursor;
+    for (const node of [...nodes]) if (node.props.footer) nodes.push(...elements(node.props.footer));
+    return nodes;
+  };
+  const click = (label: string) => {
+    const item = draw().find(el => el.props.name === label || el.props.id === label || (el.props.children === label && el.props.onClick));
+    if (!item || item.props.disabled || typeof item.props.onClick !== "function") throw Error("Unavailable: " + label);
+    item.props.onClick();
+    return transition;
+  };
+  return { click, draw };
+}
 
-  it("previews whole hours, ignores repeats, and restores a custom list after a failed preset", async () => {
-    const form = interactiveForm(["06:00"], 6);
-    state.save.mockReset().mockResolvedValueOnce({ success: true }).mockResolvedValueOnce({ success: false });
-    form.set("新增巡检分钟", "59");
-    form.set("预选巡检整点", "23");
-    await form.click("清晨追更");
+it("removes only the acknowledged drive before a delayed server refresh and accepts later rebinds", async () => {
+  const drives = ["one","two"].map(id => ({ id, provider: "quark" as const, account: id, capacity: "1 GB",
+    percent: 20, frozen: false, provisioned: true }));
+  let incoming = drives;
+  const { click, draw } = rowEditor(() => DriveSettings({ drives: incoming, envConnected: false }));
+  const ids = () => draw().filter(el => el.props.className === "drive-line").map(el => el.props.id);
+  await click("drive-two");
+  await click("解绑网盘");
+  await click("取消");
+  expect(state.unbind).not.toHaveBeenCalled();
+  expect(ids()).toEqual(["drive-one","drive-two"]);
+  await click("解绑网盘");
+  state.unbind.mockResolvedValueOnce({ ok: false, message: "获取中" }).mockResolvedValueOnce({ ok: true });
+  await click("确认解绑");
+  expect(ids()).toEqual(["drive-one","drive-two"]);
+  expect(draw().some(el => el.props.role === "alert")).toBe(true);
+  await click("确认解绑");
+  expect(state.unbind).toHaveBeenLastCalledWith("two");
+  expect(ids()).toEqual(["drive-one"]);
+  incoming = [...drives];
+  expect(ids()).toEqual(["drive-one","drive-two"]);
+});
+
+it("updates the notification row only on a successful receipt without waiting for a streamed refresh", async () => {
+  const channels = [{ key: "webhook" as const, saved: false, inherited: false }];
+  const { click, draw } = rowEditor(() => PushNotificationForm({ channels }));
+  const label = () => draw().find(el => el.props.name === "通用 Webhook")!.props.children as ReactElement<{ children: string }>;
+  await click("通用 Webhook");
+  (draw().find(el => el.props.onCheckedChange)!.props.onCheckedChange as (v: boolean) => void)(true);
+  (draw().find(el => el.type === "input")!.props.onChange as (e: unknown) => void)({ target: { value: "https://unit.example/test" } });
+  state.pushSave.mockResolvedValueOnce({ success: false }).mockResolvedValueOnce({ success: true });
+  await click("保存");
+  expect(label().props.children).toBe("未连接");
+  expect(draw().some(el => el.props.role === "alert")).toBe(true);
+  await click("保存");
+  expect(label().props.children).toBe("已开启");
+  expect(draw().some(el => el.type === "input")).toBe(false);
+  await click("通用 Webhook");
+  expect(draw().find(el => el.type === "input")?.props.value).toBe("");
+  state.pushClear.mockResolvedValueOnce({ success: true });
+  await click("清除");
+  expect(label().props.children).toBe("未连接");
+  expect(state.refresh).toHaveBeenCalledTimes(2);
+  expect(channels[0]!.saved).toBe(false);
+});
+
+describe("daily patrol edits", () => {
+  it.each(["rejected", "exception"])("preserves the schedule and editable minute after a %s save", async failure => {
+    const form = editor(["06:00", "21:30"]);
+    if (failure === "exception") state.save.mockRejectedValueOnce(Error("private details"));
+    else state.save.mockResolvedValueOnce({ success: false, message: "没有保存" });
+    form.click("添加时间");
+    form.change("小时", "23");
+    form.change("分钟", "59");
     expect(state.save).not.toHaveBeenCalled();
-    await form.click("添加时间");
-    expect(state.save).toHaveBeenCalledExactlyOnceWith(["06:00", "23:00"]);
-    await form.click("早中晚三次");
-    expect(state.save).toHaveBeenLastCalledWith(["06:00", "12:30", "21:00"]);
-    expect(form.times()).toEqual(["06:00", "23:00"]);
-    expect(state.refresh).toHaveBeenCalledTimes(1);
+    await form.click("保存");
+    expect(state.save).toHaveBeenCalledExactlyOnceWith(["06:00", "21:30", "23:59"], "first");
+    expect(form.times()).toEqual(["06:00", "21:30"]);
+    expect(form.has("分钟")).toBe(true);
+    expect(form.error()).toBeTruthy();
+    expect(JSON.stringify(form.error())).not.toContain("private details");
+    expect(state.refresh).not.toHaveBeenCalled();
+    state.save.mockResolvedValueOnce({ success: true, revision: "second" });
+    await form.click("重试");
+    expect(form.times()).toEqual(["06:00", "21:30", "23:59"]);
+    expect(form.has("分钟")).toBe(false);
+    expect(state.refresh).toHaveBeenCalledOnce();
   });
 
-  it("reconciles refreshed server schedules when idle, preserves optimistic edits while pending, and separates status states", async () => {
-    const form = interactiveForm(["06:00", "21:00"], 6);
-    state.save.mockReset().mockResolvedValueOnce({ success: true });
-    state.refresh.mockClear();
+  it("edits to the minute, wraps hour and minute independently and prevents duplicates, a seventh slot or an empty list", async () => {
+    const form = editor(["00:00", "04:00", "10:30", "17:30", "21:00", "23:59"]);
+    expect(form.has("添加时间")).toBe(false);
+    form.click("调整 00:00");
+    form.click("减少小时");
+    form.click("减少分钟");
+    expect(form.disabled("保存")).toBe(true);
+    form.click("增加分钟");
+    state.save.mockResolvedValueOnce({ success: true, revision: "b" });
+    await form.click("保存");
+    expect(form.times()).toEqual(["04:00", "10:30", "17:30", "21:00", "23:00", "23:59"]);
+    expect(state.save).toHaveBeenCalledTimes(1);
+    form.click("调整 23:59");
+    state.save.mockResolvedValueOnce({ success: true, revision: "c" });
+    await form.click("移除");
+    expect(form.times()).toHaveLength(5);
+    expect(form.has("添加时间")).toBe(true);
+    form.update(["23:59"], "d");
+    form.click("调整 23:59");
+    expect(form.disabled("移除")).toBe(true);
+    form.click("取消");
+    expect(state.save).toHaveBeenCalledTimes(2);
+  });
 
-    // Equivalent unsorted/duplicated server input must not discard an unsynced local save.
-    await form.click("早中晚三次");
-    expect(form.times()).toEqual(["06:00", "12:30", "21:00"]);
-    expect(form.status()).toContain("已保存");
-    form.update(["21:00", "06:00", "06:00"]);
-    expect(form.times()).toEqual(["06:00", "12:30", "21:00"]);
-
-    // While a save is pending, remote prop updates wait until the transition settles.
-    form.setPending(true);
-    expect(form.status()).toContain("保存中");
-    expect(form.status()).not.toContain("已保存");
-    form.update(["08:00", "22:00"]);
-    expect(form.times()).toEqual(["06:00", "12:30", "21:00"]);
-
-    // Once idle, displayed times and timeline markers align with the fresh server schedule,
-    // and the next edit operates on that schedule rather than overwriting it.
-    form.setPending(false);
-    expect(form.times()).toEqual(["08:00", "22:00"]);
-    expect(form.marks()).toEqual(["08:00", "22:00"]);
-    state.save.mockResolvedValueOnce({ success: true });
-    await form.click("删除 08:00");
-    expect(state.save).toHaveBeenLastCalledWith(["22:00"]);
+  it("requires preset confirmation, restores the exact previous schedule and invalidates undo on revision change", async () => {
+    const previous = ["00:00", "04:03", "08:23", "23:59"];
+    const form = editor(previous);
+    form.click("早晚各一次");
+    form.click("取消");
+    expect(state.save).not.toHaveBeenCalled();
+    form.click("早晚各一次");
+    state.save.mockResolvedValueOnce({ success: true, revision: "preset" });
+    await form.click("应用预设");
+    expect(state.save).toHaveBeenCalledExactlyOnceWith(["06:00", "21:00"], "first");
+    form.update(["06:00", "21:00"], "preset");
+    state.save.mockResolvedValueOnce({ success: true, revision: "undo" });
+    await form.click("撤销");
+    expect(state.save).toHaveBeenLastCalledWith(previous, "preset");
+    expect(form.times()).toEqual(previous);
+    form.click("早晚各一次");
+    form.change("选择预设", "2");
+    state.save.mockResolvedValueOnce({ success: true, revision: "preset2" });
+    await form.click("应用预设");
+    expect(form.has("撤销")).toBe(true);
+    form.update(["06:00","12:30","21:00"], "other-device");
+    expect(form.has("撤销")).toBe(false);
+    expect(state.save).toHaveBeenCalledTimes(3);
   });
 });
 
 describe("repeated same-fragment anchor activation", () => {
-  it("reopens a collapsed disclosure when clicking the same #source-list anchor again", () => {
+  it("reopens the source editor from the same fragment, preserving modified clicks and restoration", () => {
     class MockElement {}
-    class MockDetails extends MockElement {
-      open = false;
+    class MockRow extends MockElement {
+      dataset = { settingsOpen: "pending" };
+      click = vi.fn();
       parentElement: HTMLElement | null = null;
       scrollIntoView = vi.fn();
       focus = vi.fn();
@@ -461,8 +569,8 @@ describe("repeated same-fragment anchor activation", () => {
       hasAttribute() { return false; }
       contains(node: unknown) { return node === this; }
     }
-    const ancestor = new MockDetails();
-    const target = new MockDetails();
+    const ancestor = new MockRow();
+    const target = new MockRow();
     target.parentElement = ancestor as unknown as HTMLElement;
     const panel = {
       contains: (node: unknown) => node === target || node === ancestor,
@@ -507,16 +615,19 @@ describe("repeated same-fragment anchor activation", () => {
 
     Object.assign(globalThis, {
       Element: MockElement,
-      HTMLDetailsElement: MockDetails,
+      HTMLDetailsElement: class extends MockElement {},
       window: { location: { hash: "#source-list" }, history: { replaceState: vi.fn() } },
       document: {
         getElementById: (id: string) => (id === "settings-panel-drives" ? panel : id === "source-list" ? target : null),
       },
     });
     try {
+      expect(revealSettingsHash(panel, "#source-list")).toBe(false);
+      expect(target.click).not.toHaveBeenCalled();
+      target.dataset.settingsOpen = "ready";
       expect(revealSettingsHash(panel, "#source-list")).toBe(true);
-      expect(target.open).toBe(true);
-      expect(ancestor.open).toBe(true);
+      expect(target.click).toHaveBeenCalledOnce();
+      expect(ancestor.click).not.toHaveBeenCalled();
       expect(target.focus).toHaveBeenCalledWith({ preventScroll: true });
       expect(target.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
 
@@ -536,34 +647,34 @@ describe("repeated same-fragment anchor activation", () => {
         };
       };
 
-      // Arrived at #source-list (resolves to drives panel), collapsed, then clicked again
-      target.open = false;
-      ancestor.open = false;
+      // Arrived at #source-list (resolves to drives panel), closed, then clicked again
+      target.click.mockClear();
+      ancestor.click.mockClear();
       target.scrollIntoView.mockClear();
       const firstClick = makeAnchorEvent("#source-list");
       const first = drawContent();
       expect(first.drivesHidden).toBe(false);
       first.onClick(firstClick);
-      expect(target.open).toBe(true);
-      expect(ancestor.open).toBe(true);
+      expect(target.click).toHaveBeenCalledOnce();
+      expect(ancestor.click).not.toHaveBeenCalled();
       expect(target.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start" });
       expect(firstClick.preventDefault).toHaveBeenCalledTimes(1);
 
-      // Second collapse + repeated same-hash click still reopens
-      target.open = false;
+      // Second close + repeated same-hash click still reopens
+      target.click.mockClear();
       target.scrollIntoView.mockClear();
       const secondClick = makeAnchorEvent("#source-list");
       drawContent().onClick(secondClick);
-      expect(target.open).toBe(true);
+      expect(target.click).toHaveBeenCalledOnce();
       expect(target.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start" });
       expect(secondClick.preventDefault).toHaveBeenCalledTimes(1);
 
       // Modified click is left to the browser
-      target.open = false;
+      target.click.mockClear();
       target.scrollIntoView.mockClear();
       const ctrlClick = makeAnchorEvent("#source-list", { ctrlKey: true });
       drawContent().onClick(ctrlClick);
-      expect(target.open).toBe(false);
+      expect(target.click).not.toHaveBeenCalled();
       expect(target.scrollIntoView).not.toHaveBeenCalled();
       expect(ctrlClick.preventDefault).not.toHaveBeenCalled();
 

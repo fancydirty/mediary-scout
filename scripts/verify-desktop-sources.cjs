@@ -120,7 +120,9 @@ async function run() {
         }
         // Next can stream a second, hidden copy outside the active tabpanel.
         const panel = page.getByRole("tabpanel", { name: "网盘与片源" }).locator("#sources");
-        const copy = panel.getByRole("button", { name: "复制给编程助手" });
+        const panelCopy = panel.getByRole("button", { name: "复制给编程助手" });
+        const dialog = page.getByRole("dialog");
+        const copy = dialog.getByRole("button", { name: "复制给编程助手" });
         if (!restart) {
           stage = "first-run entry order";
           await page.waitForURL(manifest.baseUrl + "/welcome");
@@ -134,7 +136,7 @@ async function run() {
           await choices.first().click();
           await page.waitForURL(manifest.baseUrl + "/settings");
           await panel.waitFor();
-          assert.equal(await copy.count(), 0);
+          assert.equal(await panelCopy.count(), 0);
           const empty = await cli("doctor");
           assert.deepEqual(empty.environment, { desktop: true, role: "standalone" });
           assert.deepEqual([empty.drives, empty.sources], [[], []]);
@@ -146,22 +148,24 @@ async function run() {
             SELECT 'qa',id,'quark','test-user',?,'1','2','3','4',? FROM accounts WHERE is_owner=1`)
             .run(JSON.stringify({ cookie }), new Date().toISOString()).changes, 1);
           await page.reload();
-          await copy.waitFor();
           assert.match(await panel.innerText(), /夸克/);
+          await panel.getByRole("button", { name: "接入指引" }).click();
+          await dialog.getByRole("button", { name: /使用编程助手/ }).click();
+          await copy.waitFor();
           const missing = await cli("doctor");
           assert.deepEqual(missing.channels, test.channels);
           assert.deepEqual(missing.drives[0].issues, ["missing"]);
           stage = "copy actual desktop prompt";
           await app.evaluate(({ clipboard }) => clipboard.clear());
           await copy.click();
-          await panel.getByRole("button", { name: "已复制", exact: true }).waitFor();
+          await dialog.getByRole("button", { name: "已复制", exact: true }).waitFor();
           const prompt = await app.evaluate(({ clipboard }) => clipboard.readText());
           safe(prompt);
           assert.match(prompt, /mediary-sources/);
           assert.match(prompt, /--desktop\b/);
           assert.doesNotMatch(prompt, /--ticket|--admin|\b[a-f0-9]{64}\b/);
-          await panel.getByRole("button", { name: "查看指令" }).click();
-          assert.ok(await panel.locator("textarea[readonly]").inputValue() === prompt);
+          await dialog.getByRole("button", { name: "查看指令" }).click();
+          assert.ok(await dialog.locator("textarea[readonly]").inputValue() === prompt);
           const install = { kind: "connector", baseUrl, accessKey, test };
           requests.reflect = true;
           const rejected = await cli("install", install, 1);
@@ -184,9 +188,17 @@ async function run() {
           await page.goto(manifest.baseUrl + "/settings");
         }
         stage = "installed source in settings";
-        const row = panel.locator("li").filter({ hasText: "自定义搜索服务" });
-        assert.doesNotMatch(await panel.innerText(), /pansou|haisou/i);
+        assert.equal(await panelCopy.count(), 0);
+        await panel.getByRole("button", { name: /影院连接器/ }).click();
+        const row = dialog.locator("li").filter({ hasText: "自定义搜索服务" });
+        const fixtureB = dialog.locator("li").filter({ hasText: "Fixture B" });
         await row.getByText("已查到候选", { exact: true }).waitFor({ state: "attached" });
+        await fixtureB.getByText("已查到候选", { exact: true }).waitFor({ state: "attached" });
+        assert.equal(await row.count(), 1);
+        assert.equal(await fixtureB.count(), 1);
+        assert.equal(await dialog.locator("li").filter({ hasText: "已查到候选" }).count(), 2);
+        assert.doesNotMatch(await panel.innerText(), /pansou|haisou/i);
+        assert.doesNotMatch(await dialog.innerText(), /pansou|haisou/i);
         assert.equal(await copy.count(), 0);
         const ready = await cli("doctor");
         assert.deepEqual(ready.sources.map(source => [source.id, source.enabled, source.revision]), [[sourceId, true, 1], [secondId, true, 1]]);

@@ -6,7 +6,8 @@ import { subtitleCapabilities, subtitleError, subtitleMessages, subtitleTracks, 
 import type { SubtitleCommand } from "./sync/subtitle-delegation";
 import { CinemaError, managedFor, mediaDenial } from "./sync/v2-access";
 import { isDemoMode } from "./demo-mode";
-import { resolveRequestOriginOrNull } from "./request-origin";
+import { isSameOriginMutation } from "./request-origin";
+export { isSameOriginMutation };
 import { getCurrentAccountId } from "./workflow-runtime";
 
 export const SUBTITLE_NO_STORE = { "Cache-Control": "no-store" } as const;
@@ -95,29 +96,6 @@ export function parseAllowedSeasons(
     return { ok: true, value: [...new Set(nums as number[])].sort((a, b) => a - b) };
   }
   return { ok: false };
-}
-
-export function isSameOriginMutation(request: NextRequest): boolean {
-  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
-    return false;
-  }
-  const expected = resolveRequestOriginOrNull(request.headers)?.replace(/\/+$/, "").toLowerCase();
-  const reqOrigin = request.headers.get("origin")?.trim();
-  if (reqOrigin) {
-    if (!expected) return false;
-    return reqOrigin.replace(/\/+$/, "").toLowerCase() === expected;
-  }
-  const referer = request.headers.get("referer")?.trim();
-  if (referer && expected) {
-    try {
-      return new URL(referer).origin.toLowerCase() === expected;
-    } catch {
-      return false;
-    }
-  }
-  // Fail closed when neither Origin nor Referer proves same-origin (require explicit same-origin Fetch Metadata).
-  return fetchSite === "same-origin";
 }
 
 export async function requireSubtitleApiAuth(

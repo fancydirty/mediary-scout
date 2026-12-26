@@ -18,6 +18,7 @@ vi.mock("../../../../../lib/workflow-runtime", async () => {
 });
 
 import { POST } from "./route";
+import { DriveLoginMismatch } from "../../../../../lib/settings-drive";
 import { completeQuarkQrLogin } from "../../../../../lib/workflow-runtime";
 import { NextRequest } from "next/server";
 
@@ -49,12 +50,13 @@ describe("POST /api/quark/qrcode/confirm — error mapping", () => {
     expect(body.error).not.toMatch(/Error:|Quark/);
   });
 
-  it("returns 502 + bare message for other errors", async () => {
-    (completeQuarkQrLogin as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("exchange failed"));
+  it("returns a safe 502 message for other errors", async () => {
+    (completeQuarkQrLogin as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("exchange failed private-uid-9421"));
     const res = await POST(req({ serviceTicket: "st" }));
     expect(res.status).toBe(502);
     const body = await res.json();
-    expect(body.error).toBe("exchange failed");
+    expect(body.error).not.toContain("private-uid-9421");
+    expect(body.error).toContain("登录失败");
     expect(body.error).not.toMatch(/^Error:/);
   });
 
@@ -98,5 +100,16 @@ describe("POST /api/quark/qrcode/confirm — error mapping", () => {
     );
     const unauth = await POST(req({ serviceTicket: "st" }));
     expect(unauth.status).toBe(401);
+  });
+
+  it("rejects malformed expected before redeeming ticket and maps DriveLoginMismatch to 409", async () => {
+    for (const expected of [null, 123, "   ", {}]) {
+      const bad = await POST(req({ serviceTicket: "st", expected }));
+      expect(bad.status).toBe(400);
+      expect(completeQuarkQrLogin).not.toHaveBeenCalled();
+    }
+    (completeQuarkQrLogin as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new DriveLoginMismatch());
+    const mismatch = await POST(req({ serviceTicket: "st", expected: "ref_target" }));
+    expect(mismatch.status).toBe(409);
   });
 });

@@ -1,4 +1,6 @@
 import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY } from "@media-track/workflow";
+export { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY };
 import { DEFAULT_DAILY_SWEEP_TIME, HHMM_RE } from "./daily-sweep";
 export { DEFAULT_DAILY_SWEEP_TIME };
 import { deviceKey } from "./remote-identity";
@@ -142,7 +144,7 @@ import {
   type MediaTitle,
   type MediaType,
   type NotificationEvent,
-  type NotifyFetch,
+  PUSH_RECEIPT_MAX_BYTES,
   type ResourceProvider,
   type DiscoveryMediaChannel,
   type SubtitleProviderConfig,
@@ -178,6 +180,7 @@ import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurr
   withMediarySyncAccountLock } from "./sync";
 import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
 import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
+import { DriveLoginMismatch, settingsDriveId } from "./settings-drive";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
 import { managedFor, subtitleRoot } from "./sync/v2-access";
 import { createProfile, guardedStorage } from "./sync/v2-runtime";
@@ -588,10 +591,11 @@ export async function getActiveWorkspaceScope(storageId?: string): Promise<Workf
     return { accountId, connectedStorageId: null };
   }
   const storages = await getWorkflowRepository().listConnectedStorages(accountId);
-  const connectedStorageId = pickWorkspaceStorageId(
-    storages.filter((storage) => isRegisteredStorageProvider(storage.provider)),
-    storageId,
-  );
+  const registered = storages.filter((storage) => isRegisteredStorageProvider(storage.provider));
+  const byRef = storageId.startsWith("ref_")
+    ? registered.find((storage) => settingsDriveId(storage.id, storage.providerUid) === storageId)?.id
+    : undefined;
+  const connectedStorageId = pickWorkspaceStorageId(registered, byRef ?? storageId);
   return { accountId, connectedStorageId };
 }
 
@@ -975,6 +979,7 @@ export async function resolveGlobalWorkspace(w: string | undefined): Promise<{
   connectedStorageId: string | null;
   basePath: string;
   activeStorageId: string | undefined;
+  settingsStorageId?: string;
 }> {
   const accountId = await getCurrentAccountId();
   if (!w) {
@@ -983,7 +988,10 @@ export async function resolveGlobalWorkspace(w: string | undefined): Promise<{
   const storages = (await getWorkflowRepository().listConnectedStorages(accountId)).filter((storage) =>
     isRegisteredStorageProvider(storage.provider),
   );
-  return { accountId, ...resolveWorkspaceFromParam(storages, w) };
+  const selected = storages.find(d => settingsDriveId(d.id, d.providerUid) === w);
+  const resolved = resolveWorkspaceFromParam(storages, selected?.id ?? w);
+  const active = storages.find(d => d.id === resolved.activeStorageId);
+  return { accountId, ...resolved, ...(active && { settingsStorageId: settingsDriveId(active.id, active.providerUid) }) };
 }
 
 /** Count the account's registered drives (115/quark). Used to gate multi-drive
@@ -1226,7 +1234,7 @@ export async function runStartupMigrations(): Promise<void> {
     });
     if (result.migrated) {
       console.log(
-        `[media-track] migrated legacy 115 cookie → ${DEFAULT_ACCOUNT_ID} connected_storage (uid ${result.providerUid})`,
+        `[media-track] migrated legacy 115 cookie → ${DEFAULT_ACCOUNT_ID} connected_storage`,
       );
     }
     // Tree model: pin legacy tracked rows (null connected_storage_id) to each
@@ -1471,15 +1479,15 @@ export async function resolveAccountActiveDrives(
             parents: { tv, anime, movies },
             space,
           };
-        } catch (error) {
-          console.warn(`[multi-drive] skipping drive ${row.id} for ${accountId}: ${String(error)}`);
+        } catch {
+          console.warn(`[multi-drive] skipping unavailable ${row.provider} drive`);
           return null;
         }
       }),
     );
     return resolved.filter((ctx): ctx is AcquisitionDriveContext => ctx !== null);
-  } catch (error) {
-    console.warn(`[multi-drive] failed to resolve active drives for ${accountId}: ${String(error)}`);
+  } catch {
+    console.warn("[multi-drive] failed to resolve active drives");
     return [];
   }
 }
@@ -2578,10 +2586,8 @@ export async function getDailySweepTime(
   return value && HHMM_RE.test(value) ? value : DEFAULT_DAILY_SWEEP_TIME;
 }
 
-export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
 export const MAX_DAILY_SWEEP_TIMES = 6;
 
-export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
 export const DEFAULT_PATROL_CONCURRENCY = 1;
 export const MAX_PATROL_CONCURRENCY = 5;
 
@@ -2755,19 +2761,12 @@ export async function pushNotificationsSince(
     for (const [accountId, entries] of byAccount) {
       const settings = getAccountScopedSettings(accountId, targetRepository);
       const isOwner = await isAccountOwner(accountId, targetRepository);
-      const pinnedPushFetch = createPinnedEndpointFetch({
+      const pushFetchImpl = createPinnedEndpointFetch({
         requireHttps: !isOwner,
         blockPrivateAndLoopback: !isOwner,
+        streamResponse: true,
+        maxResponseBytes: PUSH_RECEIPT_MAX_BYTES,
       });
-      const pushFetchImpl: NotifyFetch = async (url, init) => {
-        const response = await pinnedPushFetch(url, {
-          method: init.method,
-          ...(init.headers ? { headers: init.headers } : {}),
-          ...(init.body !== undefined ? { body: init.body } : {}),
-          signal: AbortSignal.timeout(20_000),
-        });
-        return { ok: response.ok, status: response.status };
-      };
       const proactivePolicy = parseProactivePolicy(
         await settings.getSetting(MUSE_PROACTIVE_SETTING_KEY).catch(() => null),
       );
@@ -3053,7 +3052,7 @@ interface AutoUpdateFailStreak {
   at: string;
 }
 
-function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStreak | null {
+export function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStreak | null {
   if (!raw?.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<AutoUpdateFailStreak> | null;
@@ -3267,11 +3266,11 @@ const patrolState = patrolProcess[PATROL_STATE_KEY] ??= {
   checkingSchedule: false, patrolSweepInFlight: false, manualAdmission: null,
 };
 
-export async function getPatrolStatus(): Promise<{ running: boolean; lastCompletedAt: string | null }> {
+export async function getPatrolStatus(repo: Pick<WorkflowRepository, "getSetting"> = getWorkflowRepository()): Promise<{ running: boolean; lastCompletedAt: string | null }> {
   // Sample running before the DB read: a sweep that finishes during the read
   // should cause one additional poll, not an early stop with a stale timestamp.
   const running = patrolState.patrolSweepInFlight;
-  const lastCompletedAt = await getWorkflowRepository().getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
+  const lastCompletedAt = await repo.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
   return { running, lastCompletedAt };
 }
 
@@ -4148,7 +4147,7 @@ function makeTokenPersister(
       const drive = (await repository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
       if (!drive) {
         console.warn(
-          `[media-track] ${provider} token refresh: drive ${storageId} (account ${accountId}) vanished, skip persist`,
+          `[media-track] ${provider} token refresh: drive vanished, skip persist`,
         );
         return;
       }
@@ -4156,7 +4155,7 @@ function makeTokenPersister(
       // keys — a buggy/partial refresh would otherwise silently disconnect the
       // drive (extractStorageCredential → null: no freeze, no error, just gone).
       if (!extractStorageCredential(drive.provider, blob).credential) {
-        console.warn(`[media-track] ${provider} token refresh: incomplete blob for ${storageId}, skip persist`);
+        console.warn(`[media-track] ${provider} token refresh: incomplete blob, skip persist`);
         return;
       }
       if (guard && credentialEpoch(drive.payload) !== guard.expectedEpoch) return;
@@ -4176,8 +4175,8 @@ function makeTokenPersister(
         createdAt: drive.createdAt,
       });
       if (guard) guard.expectedEpoch = payload.meta.credentialEpoch;
-    } catch (error) {
-      console.error(`[media-track] token refresh persist failed for ${storageId}: ${String(error)}`);
+    } catch {
+      console.error(`[media-track] ${provider} token refresh persist failed`);
     }
   });
 }
@@ -4265,9 +4264,9 @@ async function getAccountStorageCredentials(
           const blob = objectValue(refreshed);
           if (extractStorageCredential(drive.provider, blob).credential) latestBlob = blob;
         });
-        console.log(`[media-track] auto-provisioned ${drive.provider} dirs for ${drive.id} (root=${provisioned.rootCid})`);
-      } catch (error) {
-        console.error(`[media-track] auto-provision failed for ${drive.id}: ${String(error)}`);
+        console.log(`[media-track] auto-provisioned ${drive.provider} dirs`);
+      } catch {
+        console.error(`[media-track] auto-provision failed for ${drive.provider}`);
       }
       // A refresh token can be consumed before a later directory fails. Persist
       // the refresh independently of the CIDs, without overwriting a newer pull.
@@ -4553,12 +4552,12 @@ async function freezeConnectedStorage(storageId: string, reason: string, failedE
         const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
         if (!latest || credentialEpoch(latest.payload) > epoch) return false;
         await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
-        console.warn(`[media-track] froze connected_storage ${storageId}: ${reason}`);
+        console.warn("[media-track] 网盘认证失效，已暂停使用。");
         return true;
       });
     }
-  } catch (error) {
-    console.error(`[media-track] failed to freeze ${storageId}: ${String(error)}`);
+  } catch {
+    console.error("[media-track] 无法暂停已失效的网盘。");
   }
   return false;
 }
@@ -4593,11 +4592,9 @@ export async function testConnection(
     await resolveCachedDriveSpace(accountId, candidate.id, "active", { forceRefresh: true });
     return { ok: true, status: "active" as const, message: synced ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
   };
-  let authError: unknown;
   try { return await probe(creds); }
   catch (error) {
-    if (!brand.isAuthError(error)) return { ok: false, status: creds.status, message: `连接检测失败：${String(error)}` };
-    authError = error;
+    if (!brand.isAuthError(error)) return { ok: false, status: creds.status, message: "连接检测失败，请检查网络后重试。" };
   }
   // A pulled credential is a candidate, not proof it can authenticate.
   if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(creds.id, failedEpoch)) {
@@ -4605,12 +4602,11 @@ export async function testConnection(
     if (retryCreds) {
       try { return await probe(retryCreds, true); }
       catch (error) {
-        if (!brand.isAuthError(error)) return { ok: false, status: retryCreds.status, message: `连接检测失败：${String(error)}` };
-        authError = error;
+        if (!brand.isAuthError(error)) return { ok: false, status: retryCreds.status, message: "连接检测失败，请检查网络后重试。" };
       }
     }
   }
-  const frozen = await freezeConnectedStorage(creds.id, authError instanceof Error ? authError.message : String(authError), failedEpoch, accountId);
+  const frozen = await freezeConnectedStorage(creds.id, "网盘登录已失效", failedEpoch, accountId);
   if (!frozen) {
     const latest = (await getWorkflowRepository().listConnectedStorages(accountId)).find(row => row.id === creds.id);
     return { ok: false, status: latest?.status ?? "frozen", message: "未能确认网盘连接，请重试。" };
@@ -5358,8 +5354,8 @@ export async function resolveCachedDriveSpace(
     let cached: DriveSpaceCacheEntry | null = null;
     try {
       cached = (await repository.getDriveSpaceCache?.(storageId)) ?? null;
-    } catch (error) {
-      console.warn(`[drive-space] cache read failed for ${storageId}: ${String(error)}`);
+    } catch {
+      console.warn("[drive-space] cache read failed");
     }
 
     const nowMs = Date.now();
@@ -5422,8 +5418,8 @@ export async function resolveCachedDriveSpace(
         });
         return fresh;
       }
-    } catch (error) {
-      console.warn(`[drive-space] probe failed for ${storageId}, falling back to cached value: ${String(error)}`);
+    } catch {
+      console.warn("[drive-space] probe failed, falling back to cached value");
     }
 
     return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
@@ -5455,6 +5451,19 @@ async function storeDriveLogin(repo: WorkflowRepository, row: Parameters<Workflo
   return repo.upsertConnectedStorage(row);
 }
 
+// An explicit relogin is never an insert. Viewers must supply the exact
+// locally authorized drive even if they have another login of that brand.
+async function checkDriveLoginTarget(repo: WorkflowRepository, accountId: string,
+  existing: { id: string; providerUid: string } | null | undefined, expected: string | undefined) {
+  if (expected !== undefined && (!existing || expected !== settingsDriveId(existing.id, existing.providerUid))) {
+    throw new DriveLoginMismatch();
+  }
+  const allowed = expected === undefined
+    ? await canManageCinema(accountId, repo)
+    : await canRefreshCinemaDrive(accountId, existing!.id, repo);
+  if (!allowed) throw new Error(CINEMA_MANAGED_MESSAGE);
+}
+
 async function refreshConnectedStorage(
   repository: ReturnType<typeof getWorkflowRepository>,
   existing: { id: string; status: "active" | "frozen" },
@@ -5463,15 +5472,15 @@ async function refreshConnectedStorage(
   await withMediarySyncAccountLock(row.accountId, async () => {
     const latest = await repository.findConnectedStorageByUid(row.provider, row.providerUid);
     if (latest && latest.accountId !== row.accountId) throw new StorageOwnedByOtherAccountError();
-    if (!await canRefreshCinemaDrive(row.accountId, latest?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
+    if (!latest || latest.id !== existing.id) throw new DriveLoginMismatch();
+    if (!await canRefreshCinemaDrive(row.accountId, latest.id, repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
     const payload = objectValue(row.payload);
-    await storeDriveLogin(repository, { ...row, id: latest?.id ?? row.id,
-      rootCid: latest ? latest.rootCid : row.rootCid ?? null, moviesCid: latest ? latest.moviesCid : row.moviesCid ?? null,
-      tvCid: latest ? latest.tvCid : row.tvCid ?? null, animeCid: latest ? latest.animeCid : row.animeCid ?? null,
+    await storeDriveLogin(repository, { ...row, id: latest.id,
+      rootCid: latest.rootCid, moviesCid: latest.moviesCid, tvCid: latest.tvCid, animeCid: latest.animeCid,
       payload: { ...payload, meta: { ...objectValue(payload.meta), credentialEpoch: credentialEpoch(latest?.payload, 0) + 1 } },
     });
-    if ((latest?.status ?? existing.status) === "frozen") {
-      await repository.setConnectedStorageStatus(latest?.id ?? existing.id, "active", null, null);
+    if (latest.status === "frozen") {
+      await repository.setConnectedStorageStatus(latest.id, "active", null, null);
     }
   });
 }
@@ -5497,6 +5506,7 @@ async function refreshConnectedStorage(
  *   cookie shape) and keep their own binds.
  */
 async function bindTokenConnectedStorage(input: {
+  expected?: string | undefined;
   provider: string;
   providerUid: string;
   credentialBlob: Record<string, unknown>;
@@ -5517,7 +5527,7 @@ async function bindTokenConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
-  if (!await canRefreshCinemaDrive(accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
+  await checkDriveLoginTarget(repository, accountId, existing, input.expected);
   const payload = { ...credentialBlob, meta: { ...meta, credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-login → refresh the credential blob, keep the resolved CIDs.
@@ -5550,8 +5560,8 @@ async function bindTokenConnectedStorage(input: {
       const blob = objectValue(refreshed);
       if (extractStorageCredential(provider, blob).credential) latestBlob = refreshedTokenPayload(provider, blob, latestBlob);
     });
-  } catch (error) {
-    console.error(`[media-track] ${provider} directory provision failed (will store without CIDs): ${String(error)}`);
+  } catch {
+    console.error(`[media-track] ${provider} directory provision failed (will store without CIDs)`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
   await storeDriveLogin(repository, {
@@ -5579,6 +5589,7 @@ async function bindTokenConnectedStorage(input: {
  * - insert: new connection → provision Movies/TV/Anime (or honor env CIDs) + store.
  */
 async function bindPan115ConnectedStorage(input: {
+  expected?: string | undefined;
   accountId: string;
   cookie: string;
   userName: string;
@@ -5596,7 +5607,7 @@ async function bindPan115ConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
-  if (!await canRefreshCinemaDrive(input.accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
+  await checkDriveLoginTarget(repository, input.accountId, existing, input.expected);
   const payload = {
     cookie: input.cookie,
     meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 },
@@ -5650,8 +5661,8 @@ async function bindPan115ConnectedStorage(input: {
         tvCid: provisioned.tvCid,
         animeCid: provisioned.animeCid,
       };
-    } catch (error) {
-      console.error(`[media-track] 115 directory provision failed (will use env fallback): ${String(error)}`);
+    } catch {
+      console.error("[media-track] 115 directory provision failed (will use env fallback)");
     }
   }
   await storeDriveLogin(repository, {
@@ -5670,6 +5681,7 @@ async function bindPan115ConnectedStorage(input: {
 }
 
 export async function completePan115QrLogin(input: {
+  expected?: string | undefined;
   session: { uid: string; time: number; sign: string; qrcodeContent: string };
   app?: string;
 }): Promise<{ userName: string; app: string }> {
@@ -5683,7 +5695,7 @@ export async function completePan115QrLogin(input: {
   // Bind to the current account's connected_storage first — this throws on an
   // ownership conflict BEFORE we touch any global state.
   await bindPan115ConnectedStorage({
-    accountId,
+    accountId, expected: input.expected,
     cookie: result.cookie,
     userName: result.userName,
     app: result.app,
@@ -5716,15 +5728,15 @@ export async function completePan115QrLogin(input: {
  * ownership (same uid can't belong to two accounts) and provisions the
  * media-track/{Movies,TV,Anime} tree on a genuinely new connection (best-effort).
  */
-export async function connectQuarkCookie(rawCookie: string): Promise<{ providerUid: string }> {
-  return connectCloudFamilyCookie(rawCookie, "quark");
+export async function connectQuarkCookie(rawCookie: string, expected?: string): Promise<{ providerUid: string }> {
+  return connectCloudFamilyCookie(rawCookie, "quark", expected);
 }
 
 /** Settings "添加网盘 → UC网盘". Same family protocol as 夸克 — one implementation,
  *  driven by the brand registry (label + provisioning root), so a future family
  *  member needs no new connect path. */
-export async function connectUcCookie(rawCookie: string): Promise<{ providerUid: string }> {
-  return connectCloudFamilyCookie(rawCookie, "uc");
+export async function connectUcCookie(rawCookie: string, expected?: string): Promise<{ providerUid: string }> {
+  return connectCloudFamilyCookie(rawCookie, "uc", expected);
 }
 
 /** Bind a pasted cookie for a 阿里云盘族 brand (夸克 / UC). Enforces instance-wide
@@ -5733,6 +5745,7 @@ export async function connectUcCookie(rawCookie: string): Promise<{ providerUid:
 async function connectCloudFamilyCookie(
   rawCookie: string,
   provider: "quark" | "uc",
+  expected?: string,
 ): Promise<{ providerUid: string }> {
   const accountId = await requireAuthenticatedAccountId();
   const label = getStorageBrand(provider).label;
@@ -5753,7 +5766,7 @@ async function connectCloudFamilyCookie(
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
-  if (!await canRefreshCinemaDrive(accountId, existing?.id ?? "", repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
+  await checkDriveLoginTarget(repository, accountId, existing, expected);
   // Live-check BEFORE bind (parity with 123/天翼/光鸭): dead/revoked cookie must
   // not land in connected_storages. Always probe the account root ("0"), not
   // existing.rootCid (that is the mediary category tree — user may have deleted
@@ -5803,8 +5816,8 @@ async function connectCloudFamilyCookie(
         createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
       },
     });
-  } catch (error) {
-    console.error(`[media-track] ${label} directory provision failed (will store without CIDs): ${String(error)}`);
+  } catch {
+    console.error(`[media-track] ${label} directory provision failed (will store without CIDs)`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
   await storeDriveLogin(repository, {
@@ -5828,14 +5841,14 @@ async function connectCloudFamilyCookie(
  * 相同**的绑定/provision(connectQuarkCookie 即那条核心,接收 cookie 串)。最终凭证
  * 有效性由用户真机扫码确认;兑换失败时设置页折叠的 cookie 粘贴是回退。
  */
-export async function completeQuarkQrLogin(serviceTicket: string): Promise<{ providerUid: string }> {
-  return completeCloudFamilyQrLogin(serviceTicket, "quark");
+export async function completeQuarkQrLogin(serviceTicket: string, expected?: string): Promise<{ providerUid: string }> {
+  return completeCloudFamilyQrLogin(serviceTicket, "quark", expected);
 }
 
 /** Settings "添加网盘 → UC网盘": finish a UC QR scan. Same family CAS flow as 夸克 —
  *  only the QR profile differs, so the whole exchange+bind path is shared. */
-export async function completeUcQrLogin(serviceTicket: string): Promise<{ providerUid: string }> {
-  return completeCloudFamilyQrLogin(serviceTicket, "uc");
+export async function completeUcQrLogin(serviceTicket: string, expected?: string): Promise<{ providerUid: string }> {
+  return completeCloudFamilyQrLogin(serviceTicket, "uc", expected);
 }
 
 /** Redeem a CAS service_ticket into a drive cookie and bind it, for a 阿里云盘族
@@ -5844,12 +5857,13 @@ export async function completeUcQrLogin(serviceTicket: string): Promise<{ provid
 async function completeCloudFamilyQrLogin(
   serviceTicket: string,
   provider: "quark" | "uc",
+  expected?: string,
 ): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } = await import("@media-track/workflow");
   const profile = provider === "uc" ? UC_QR_PROFILE : QUARK_QR_PROFILE;
   const { cookie } = await new QuarkQrLoginClient({ profile }).exchangeCookie(serviceTicket);
-  return provider === "uc" ? connectUcCookie(cookie) : connectQuarkCookie(cookie);
+  return connectCloudFamilyCookie(cookie, provider, expected);
 }
 
 /**
@@ -5858,7 +5872,7 @@ async function completeCloudFamilyQrLogin(
  * 而非 listItems。validateToken() 返回 sub 作为 providerUid(键 UNIQUE(provider,uid));
  * token 失效会抛 GuangYaAuthError → 报错返回。绑定/provision/refresh 全镜像夸克路径。
  */
-export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: string): Promise<{ providerUid: string }> {
+export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: string, expected?: string): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const accessToken = rawAccessToken.trim();
   const refreshToken = rawRefreshToken.trim();
@@ -5891,6 +5905,7 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   const existing = await getWorkflowRepository().findConnectedStorageByUid("guangya", providerUid);
   const pinnedDeviceId = (existing?.payload as { deviceId?: string } | null)?.deviceId ?? deviceId;
   return bindTokenConnectedStorage({
+    expected,
     provider: "guangya",
     providerUid,
     credentialBlob: { accessToken: currentAccessToken, refreshToken: currentRefreshToken, deviceId: pinnedDeviceId },
@@ -5910,7 +5925,7 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
  *   loginName 会被冲掉,只有 meta 里的才持久(见 T6 契约注释 makeTokenPersister)。
  *   顶层放会轮换的凭证(sessionKey/accessToken/refreshToken/familySessionKey)和可选的 SSON。
  */
-async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string): Promise<{ providerUid: string }> {
+async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string, expected?: string): Promise<{ providerUid: string }> {
   const providerUid = parseTianyiUid(session.loginName);
   if (!providerUid) {
     throw new Error("无法确定天翼云盘账号(登录返回的 loginName 为空);请重新扫码或粘贴 SSON 后重试。");
@@ -5928,6 +5943,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string)
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),
   };
   return bindTokenConnectedStorage({
+    expected,
     provider: "tianyi",
     providerUid,
     credentialBlob,
@@ -5945,6 +5961,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string)
 export async function completeTianyiQrLogin(
   session: TianyiQrSession,
   redirectUrl: string,
+  expected?: string,
 ): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const { TianyiQrLoginClient } = await import("@media-track/workflow");
@@ -5957,14 +5974,14 @@ export async function completeTianyiQrLogin(
   } catch (error) {
     throw new Error(`无法完成天翼扫码登录（请重新扫码）：${error instanceof Error ? error.message : String(error)}`);
   }
-  return bindTianyiConnectedStorage(tianyiSession);
+  return bindTianyiConnectedStorage(tianyiSession, undefined, expected);
 }
 
 /**
  * 天翼 SSON 兜底:粘贴 SSON cookie(扫码不便时的回退),loginBySson 走
  * unifyLoginForPC 重定向换全套 session,再绑定。SSON 为空直接报错(不触网)。
  */
-export async function connectTianyiSson(sson: string): Promise<{ providerUid: string }> {
+export async function connectTianyiSson(sson: string, expected?: string): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const trimmed = sson.trim();
   if (!trimmed) {
@@ -5982,7 +5999,7 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
       `无法用该 SSON 登录天翼云盘（请确认 cookie 完整且未过期）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindTianyiConnectedStorage(session, trimmed);
+  return bindTianyiConnectedStorage(session, trimmed, expected);
 }
 
 /**
@@ -5993,10 +6010,11 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
  * - 纯 token 模型:v1 无凭证轮换(makeTokenPersister 对 pan123 永不触发),credential
  *   blob 只有 {token};durable 元数据照约定放 payload.meta。
  */
-async function bindPan123ConnectedStorage(rawToken: string): Promise<{ providerUid: string }> {
+async function bindPan123ConnectedStorage(rawToken: string, expected?: string): Promise<{ providerUid: string }> {
   const token = rawToken.trim();
   const providerUid = parsePan123UidOrThrow(token);
   return bindTokenConnectedStorage({
+    expected,
     provider: "pan123",
     providerUid,
     credentialBlob: { token },
@@ -6021,7 +6039,7 @@ function parsePan123UidOrThrow(token: string): string {
  * 垃圾 token,再 probe 一次验活,防扫码流程异常拿到坏 token 入库。导出供 QR confirm
  * API 路由(T8)调用。
  */
-export async function completePan123QrLogin(token: string): Promise<{ providerUid: string }> {
+export async function completePan123QrLogin(token: string, expected?: string): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const trimmed = token.trim();
   if (!trimmed) {
@@ -6037,14 +6055,14 @@ export async function completePan123QrLogin(token: string): Promise<{ providerUi
       `无法用该扫码 token 连接 123网盘（请重新扫码）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindPan123ConnectedStorage(trimmed);
+  return bindPan123ConnectedStorage(trimmed, expected);
 }
 
 /**
  * 123 粘 token 兜底:用户从浏览器 localStorage/抓包粘贴 90 天 token(扫码不便时的回退)。
  * 空/解不出 uid 直接报错(不触网);probe 验活后绑定。
  */
-export async function connectPan123Token(rawToken: string): Promise<{ providerUid: string }> {
+export async function connectPan123Token(rawToken: string, expected?: string): Promise<{ providerUid: string }> {
   await requireAuthenticatedAccountId();
   const trimmed = rawToken.trim();
   if (!trimmed) {
@@ -6058,5 +6076,5 @@ export async function connectPan123Token(rawToken: string): Promise<{ providerUi
       `无法用该 token 连接 123网盘（请确认 token 完整且未过期）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindPan123ConnectedStorage(trimmed);
+  return bindPan123ConnectedStorage(trimmed, expected);
 }

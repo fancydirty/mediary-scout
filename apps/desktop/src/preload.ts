@@ -58,6 +58,7 @@ ipcRenderer.on("mediary:playback-cutoff", () => {
 });
 
 const updates: DesktopUpdateBridge = {
+  supportsVerifiedUpdates: process.platform === "darwin",
   getDesktopUpdateState: () => ipcRenderer.invoke("mediary:get-desktop-update-state"),
   checkDesktopUpdate: () => ipcRenderer.invoke("mediary:check-desktop-update"),
   applyDesktopUpdate: () => ipcRenderer.invoke("mediary:apply-desktop-update"),

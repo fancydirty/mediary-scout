@@ -207,6 +207,52 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.getSetting("daily_sweep_time")).toBe("07:30");
       });
 
+      it.each(["daily_sweep_times", "patrol_max_concurrent_runs"])("serializes competing %s revisions and rejects a stale undo after an ABA change", async key => {
+        const repo = await fresh();
+        const version = key + ":revision";
+        expect(await repo.getSetting(version)).toBeNull();
+        const values = key === "daily_sweep_times" ? ['["00:00"]', '["23:59"]'] : ["1", "5"];
+        const writes = await Promise.allSettled(values.map((value, i) =>
+          repo.setSetting(key, value, { expected: null, revision: "rev-" + i })));
+        expect(writes.filter(r => r.status === "fulfilled")).toHaveLength(1);
+        const rejected = writes.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        expect(rejected).toHaveLength(1);
+        expect((rejected[0]!.reason as Error).message).toBe("setting_conflict");
+        const winner = writes.findIndex(r => r.status === "fulfilled");
+        const first = await repo.getSetting(version);
+        expect(first).toBe("rev-" + winner);
+        expect(await repo.getSetting(key)).toBe(values[winner]);
+        await expect(repo.setSetting(key, values[1 - winner]!, { expected: first, revision: first! })).rejects.toThrow("setting_conflict");
+        expect(await repo.getSetting(key)).toBe(values[winner]);
+        const guardedRace = await Promise.allSettled(values.map((value, i) =>
+          repo.setSetting(key, value, { expected: first, revision: "rev-next-" + i })));
+        expect(guardedRace.filter(r => r.status === "fulfilled")).toHaveLength(1);
+        const guardedRejected = guardedRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        expect(guardedRejected).toHaveLength(1);
+        expect((guardedRejected[0]!.reason as Error).message).toBe("setting_conflict");
+        const secondWinner = guardedRace.findIndex(r => r.status === "fulfilled");
+        const second = await repo.getSetting(version);
+        expect(second).toBe("rev-next-" + secondWinner);
+        await repo.setSetting(key, values[1 - secondWinner]!);
+        await repo.setSetting(key, values[secondWinner]!);
+        expect(await repo.getSetting(version)).not.toBe(second);
+        await expect(repo.setSetting(key, "stale", { expected: second, revision: "rev-old" })).rejects.toThrow("setting_conflict");
+        const beforeDelete = await repo.getSetting(version);
+        await repo.deleteSetting(key);
+        expect(await repo.getSetting(version)).not.toBe(beforeDelete);
+        await expect(repo.setSetting(key, "recreate", { expected: beforeDelete, revision: "rev-after-del" })).rejects.toThrow("setting_conflict");
+        if (repo.setSettingIfAbsent) {
+          const beforeAbsent = await repo.getSetting(version);
+          expect(await repo.setSettingIfAbsent(key, values[0]!)).toBe(values[0]);
+          const afterAbsent = await repo.getSetting(version);
+          expect(afterAbsent).not.toBe(beforeAbsent);
+          expect(await repo.setSettingIfAbsent(key, values[1]!)).toBe(values[0]);
+          expect(await repo.getSetting(version)).toBe(afterAbsent);
+          await expect(repo.setSetting(key, "stale-absent", { expected: beforeAbsent, revision: "rev-stale-absent" })).rejects.toThrow("setting_conflict");
+        }
+        expect(await repo.getSetting(key)).toBe(values[0]);
+      });
+
       it("deleteSetting removes a key and is a no-op for unknown keys", async () => {
         const repo = await fresh();
         await repo.setSetting("pan115.cookie", "UID=1;CID=2");

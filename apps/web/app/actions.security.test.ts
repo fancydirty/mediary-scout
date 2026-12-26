@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: "localhost", origin: "http://localhost" }) }));
 vi.mock("next/cache", () => ({
   revalidatePath: vi.fn(),
 }));
@@ -79,6 +80,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
     rt = await import("../lib/workflow-runtime");
     guard = await import("../lib/llm-endpoint-guard");
     guard.setLlmEndpointTestHooksForTests({
+      fetchImpl: sendPushMock,
       lookupImpl: async (hostname: string) => {
         if (hostname === "rebind-imds.evil.test") {
           return [{ address: "169.254.169.254", family: 4 }];
@@ -273,7 +275,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       ]) {
         const saveRes = await actions.savePushSettingsAction({ webhook: badUrl });
         expect(saveRes.success, badUrl).toBe(false);
-        const testRes = await actions.testPushNotificationAction({ webhook: badUrl });
+        const testRes = await actions.testPushNotificationAction({ webhook: badUrl }, ["webhook"]);
         expect(testRes.success, badUrl).toBe(false);
       }
       expect(sendPushMock).not.toHaveBeenCalled();
@@ -296,7 +298,7 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       ]) {
         const saveRes = await actions.savePushSettingsAction({ wecom: nonOwnerBlocked });
         expect(saveRes.success, nonOwnerBlocked).toBe(false);
-        const testRes = await actions.testPushNotificationAction({ webhook: nonOwnerBlocked });
+        const testRes = await actions.testPushNotificationAction({ webhook: nonOwnerBlocked }, ["webhook"]);
         expect(testRes.success, nonOwnerBlocked).toBe(false);
       }
       expect(sendPushMock).not.toHaveBeenCalled();
@@ -364,6 +366,35 @@ describe("Server Actions security regression suite (Prowlarr / Jev / Push / Untr
       expect(anyRes.success).toBe(true);
       expect(await repo.getAccountSetting("acct_owner", rt.QUALITY_PREFERENCE_SETTING_KEY)).toBe("");
       expect(await repo.getAccountSetting("acct_owner", rt.SELECTION_PREFERENCE_SETTING_KEY)).toBe("");
+    });
+  });
+
+  describe("proxy response size enforcement", () => {
+    it("enforces maxResponseBytes for both createPinnedEndpointFetch and fetchPinnedLlmEndpoint when outbound proxy env is set", async () => {
+      const prevProxy = process.env.HTTPS_PROXY;
+      const origFetch = globalThis.fetch;
+      process.env.HTTPS_PROXY = "http://127.0.0.1:8888";
+      guard.setLlmEndpointTestHooksForTests({
+        fetchImpl: null,
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      globalThis.fetch = vi.fn(async () => new Response("x".repeat(128), { status: 200 })) as typeof fetch;
+      try {
+        const pinnedFetch = guard.createPinnedEndpointFetch({ maxResponseBytes: 32, requireHttps: true, blockPrivateAndLoopback: true });
+        const res1 = await pinnedFetch("https://example.com/hook", { method: "POST" });
+        await expect(res1.text()).rejects.toThrow("Response body exceeded size limit");
+
+        const res2 = await guard.fetchPinnedLlmEndpoint(
+          "https://example.com/v1/models",
+          { address: "93.184.216.34", family: 4 },
+          { method: "GET", maxResponseBytes: 32 },
+        );
+        await expect(res2.text()).rejects.toThrow("Response body exceeded size limit");
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevProxy === undefined) delete process.env.HTTPS_PROXY;
+        else process.env.HTTPS_PROXY = prevProxy;
+      }
     });
   });
 });

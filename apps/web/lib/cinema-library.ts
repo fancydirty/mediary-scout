@@ -148,7 +148,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
   const windowSince = notificationWindowSince();
 
   const [inProgress, states, progressRows, storages, recentNotifications] = await Promise.all([
-    getInProgressTitles(storageId),
+    getInProgressTitles(scope.connectedStorageId ?? undefined),
     repository.listTrackedSeasonStates(scope),
     accountId && accountId !== "acct_unauthenticated" && repository.listPlaybackProgress
       ? repository.listPlaybackProgress(accountId)

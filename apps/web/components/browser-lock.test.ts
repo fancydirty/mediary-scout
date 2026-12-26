@@ -162,6 +162,73 @@ describe("BrowserLock", () => {
     vi.restoreAllMocks();
   });
 
+  it("covers a returning tab until the current session is confirmed, even if an old poll succeeds", async () => {
+    const { win, doc, replace } = setupBrowserEnv();
+    const key = "r".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const waiting: Array<(response: Response) => void> = [];
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(done => waiting.push(done))));
+    render(key, expires);
+    vi.advanceTimersByTime(60_000);
+    win.dispatchEvent(new Event("pagehide"));
+    expect(doc.documentElement.dataset.browserHidden).toBe("true");
+    win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    expect(waiting).toHaveLength(2);
+    waiting[0]!(Response.json({ key }));
+    await Promise.resolve();
+    expect(doc.documentElement.dataset.browserHidden).toBe("true");
+    waiting[1]!(Response.json({ key: "replacement" }));
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/login?locked=1"));
+    expect(findChildWrapper(render(key, expires))).toBeNull();
+  });
+
+  it("hides and inerts portal overlays while keeping edited page drafts mounted across retry, and ignores late lock retries", async () => {
+    const { doc } = setupBrowserEnv();
+    const key = "b".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const attrs = new Map<string, string>();
+    const portal = {
+      role: "dialog",
+      hidden: false,
+      inert: false,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => { attrs.set(name, value); },
+      removeAttribute: (name: string) => { attrs.delete(name); },
+    };
+    const escSpy = vi.fn();
+    doc.addEventListener("keydown", escSpy);
+    Object.assign(doc, { querySelectorAll: () => [portal] });
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ key }));
+    vi.stubGlobal("fetch", fetchMock);
+    const editedDraft = createElement("input", { id: "edited-field", defaultValue: "unsaved text" });
+    render(key, expires, editedDraft);
+    vi.advanceTimersByTime(60_000);
+    await vi.waitFor(() => expect(findByText(render(key, expires, editedDraft), "暂时无法确认访问状态")).toBe(true));
+    const hiddenWrapper = findChildWrapper(render(key, expires, editedDraft));
+    expect(hiddenWrapper?.props.hidden).toBe(true);
+    expect(hiddenWrapper?.props.inert).toBe(true);
+    expect(hiddenWrapper?.props.children).toBe(editedDraft);
+    expect(portal.hidden).toBe(true);
+    expect(portal.inert).toBe(true);
+    expect(attrs.get("aria-hidden")).toBe("true");
+    if (typeof KeyboardEvent === "function") expect(escSpy).toHaveBeenCalled();
+
+    // Retry recovers the exact same edited page draft and restores portal attributes
+    findButton(render(key, expires, editedDraft), "重试")?.();
+    await vi.waitFor(() => expect(findChildWrapper(render(key, expires, editedDraft))?.props.hidden).toBe(false));
+    expect(findChildWrapper(render(key, expires, editedDraft))?.props.children).toBe(editedDraft);
+    expect(portal.hidden).toBe(false);
+    expect(portal.inert).toBe(false);
+    expect(attrs.has("aria-hidden")).toBe(false);
+
+    const peer = new FakeChannel("mediary:browser-lock:" + key);
+    peer.postMessage("locked");
+    peer.postMessage("retry");
+    expect(findByText(render(key, expires, editedDraft), "此浏览器已锁定")).toBe(true);
+  });
+
   it("transitions a peer tab from locking to retry if the initiator closes before broadcasting completion", () => {
     const env = setupBrowserEnv();
     const key = "k".repeat(43);

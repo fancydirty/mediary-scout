@@ -20,6 +20,7 @@ vi.mock("../../../../../lib/workflow-runtime", async () => {
 });
 
 import { POST } from "./route";
+import { DriveLoginMismatch } from "../../../../../lib/settings-drive";
 import { completePan115QrLogin } from "../../../../../lib/workflow-runtime";
 import { NextRequest } from "next/server";
 
@@ -53,13 +54,14 @@ describe("POST /api/115/qrcode/confirm — error mapping", () => {
     expect(body.error).not.toMatch(/Error:|StorageOwned/);
   });
 
-  it("returns 502 + bare message for other (infra) errors", async () => {
-    (completePan115QrLogin as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("upstream 500"));
+  it("returns a safe 502 message for other (infra) errors", async () => {
+    (completePan115QrLogin as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("upstream 500 private-uid-9421"));
     const res = await POST(req(validBody));
     expect(res.status).toBe(502);
     const body = await res.json();
     expect(body.ok).toBe(false);
-    expect(body.error).toBe("upstream 500");
+    expect(body.error).not.toContain("private-uid-9421");
+    expect(body.error).toContain("登录失败");
     expect(body.error).not.toMatch(/^Error:/);
   });
 
@@ -89,5 +91,16 @@ describe("POST /api/115/qrcode/confirm — error mapping", () => {
     );
     const unauth = await POST(req(validBody));
     expect(unauth.status).toBe(401);
+  });
+
+  it("maps DriveLoginMismatch to 409 and rejects malformed expected with 400", async () => {
+    for (const expected of [null, 123, "   "]) {
+      const bad = await POST(req({ ...validBody, expected }));
+      expect(bad.status).toBe(400);
+      expect(completePan115QrLogin).not.toHaveBeenCalled();
+    }
+    (completePan115QrLogin as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new DriveLoginMismatch());
+    const mismatch = await POST(req({ ...validBody, expected: "ref_target" }));
+    expect(mismatch.status).toBe(409);
   });
 });

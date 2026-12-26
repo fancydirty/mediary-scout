@@ -6,8 +6,13 @@ import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { useCinemaAccount } from "./sync-client";
 
-export function SyncLine({ name, hint, icon: Icon, graphic, children, onClick, disabled, chevron = true, id, danger, href, chosen }: {
-  name: ReactNode; hint?: ReactNode; icon?: LucideIcon; graphic?: ReactNode; children?: ReactNode; href?: string; chosen?: boolean;
+/** A streamed button exists before React has attached its click handler. */
+export function markSettingsTrigger(node: HTMLButtonElement | null) {
+  if (node) node.dataset.settingsOpen = "ready";
+}
+
+export function SyncLine({ name, hint, icon: Icon, graphic, children, onClick, disabled, chevron = true, id, danger, href, chosen, openOnHash }: {
+  name: ReactNode; hint?: ReactNode; icon?: LucideIcon; graphic?: ReactNode; children?: ReactNode; href?: string; chosen?: boolean; openOnHash?: boolean;
   onClick?: MouseEventHandler<HTMLButtonElement> | undefined; disabled?: boolean; chevron?: boolean; id?: string; danger?: boolean;
 }) {
   const content = <>
@@ -18,7 +23,8 @@ export function SyncLine({ name, hint, icon: Icon, graphic, children, onClick, d
   </>;
   if (href) return <a href={href} id={id} className="sync-line">{content}</a>;
   return onClick
-    ? <button type="button" id={id} className="sync-line" aria-pressed={chosen} data-danger={danger || undefined}
+    ? <button type="button" id={id} data-settings-open={openOnHash ? "pending" : undefined}
+        ref={openOnHash ? markSettingsTrigger : undefined} className="sync-line" aria-pressed={chosen} data-danger={danger || undefined}
         onClick={onClick} disabled={disabled}>{content}</button>
     : <div id={id} className="sync-line">{content}</div>;
 }
@@ -33,8 +39,9 @@ export function SyncSheet({ dismiss, restore, children, className, fallbackId = 
         const origin = restore();
         if (className && !origin?.closest("[role=dialog]") &&
             document.querySelector(".m2-companion-sheet[data-state=open]:not([aria-hidden=true])")) return;
-        if (origin?.isConnected) origin.focus({ preventScroll: true });
-        else document.getElementById(fallbackId)?.focus({ preventScroll: true });
+        if (origin?.isConnected && !origin.closest("[hidden]")) origin.focus({ preventScroll: true });
+        else (document.querySelector<HTMLElement>(".m2-settings-rail-tab[aria-selected=true]") ??
+          document.getElementById(fallbackId))?.focus({ preventScroll: true });
       }}
       onOpenAutoFocus={event => {
         const sheet = event.currentTarget as HTMLElement;

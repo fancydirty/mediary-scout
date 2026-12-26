@@ -1,4 +1,5 @@
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
+import { resolveSettingsDriveId } from "../../../../lib/settings-drive";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { MUSE_THREAD_EPOCH_SETTING_KEY, createAgentModel, llmConfigError } from "@media-track/workflow";
 import { expiredCueApproval } from "../../../../lib/cue/approval-intent";
@@ -226,7 +227,11 @@ export async function POST(request: NextRequest) {
   if (parsedBody.data.action === "withdraw") {
     return withdrawCueMessage(repo, accountId, parsedBody.data.messageId);
   }
-  const { action, arg, storageId } = parsedBody.data;
+  const { action, arg, storageId: rawStorageId } = parsedBody.data;
+  const trimmedStorageId = rawStorageId?.trim() || undefined;
+  const resolvedStorageId = trimmedStorageId
+    ? await resolveSettingsDriveId(repo, accountId, trimmedStorageId)
+    : undefined;
 
   const commandText =
     action === "new_segment"
@@ -246,7 +251,7 @@ export async function POST(request: NextRequest) {
     parsed: parsedSlash,
     accountId,
     repo,
-    storageId: storageId?.trim() || null,
+    storageId: resolvedStorageId ?? null,
     modelLabel,
     workspaceFiles,
     forceCompact:
@@ -312,7 +317,10 @@ export async function GET(request: NextRequest) {
   }
 
   const sp = request.nextUrl.searchParams;
-  const storageId = sp.get("w")?.trim() || undefined;
+  const rawW = sp.get("w")?.trim() || undefined;
+  const storageId = rawW && accountId && accountId !== "acct_unauthenticated"
+    ? await resolveSettingsDriveId(getWorkflowRepository(), accountId, rawW)
+    : rawW;
   const beforeCreatedAt = sp.get("beforeCreatedAt")?.trim() || "";
   const beforeId = sp.get("beforeId")?.trim() || "";
   const rawLimit = Number(sp.get("limit"));

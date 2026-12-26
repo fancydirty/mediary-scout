@@ -1,6 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { Row } from "./settings/companion-ui";
+import { ReleaseBanner } from "./settings/release-banner";
+import { Switch } from "./ui/switch";
 import type { DesktopUpdateState } from "../../desktop/src/update-check";
 import { getDesktopBridge } from "../lib/desktop-player";
 import { PUBLIC_RELEASES_LATEST_PAGE } from "../lib/release-version";
@@ -32,9 +35,10 @@ export function resolveDesktopUpdateView(input: {
   tag: string | undefined;
   download: UpdateView["download"];
   applying?: boolean;
+  restartSupported?: boolean;
 }) {
   const { state, status, tag, download } = input;
-  const ready = state?.status === "ready" && state.canRestartToUpdate === true;
+  const ready = input.restartSupported === true && state?.status === "ready" && state.canRestartToUpdate === true;
   const applying = Boolean(input.applying || state?.status === "applying");
   const checking = state?.status === "checking";
   const downloading = state?.status === "downloading";
@@ -80,104 +84,178 @@ export function resolveDesktopUpdateView(input: {
   };
 }
 
-function useDesktopUpdate() {
+function useUpdateSource() {
   const [state, setState] = useState<DesktopUpdateState | null>(null);
   const [starting, setStarting] = useState(false);
   const [canCheck, setCanCheck] = useState(false);
+  const [restartSupported, setRestartSupported] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
+  const [automatic, setAutomatic] = useState<boolean>();
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
+  const generation = useRef(0);
+  const inFlight = useRef(false);
   useEffect(() => {
     const bridge = getDesktopBridge();
     if (!bridge?.isDesktop) return;
-    setCanCheck(Boolean(bridge.checkDesktopUpdate));
-    if (!bridge.onDesktopUpdateState || !bridge.getDesktopUpdateState) return;
-    let initial = true;
-    const unsubscribe = bridge.onDesktopUpdateState(next => {
-      initial = false;
+    let current = true;
+    setCanCheck(typeof bridge.checkDesktopUpdate === "function");
+    const supported = bridge.supportsVerifiedUpdates === true &&
+      !!bridge.applyDesktopUpdate && !!bridge.getDesktopUpdateState && !!bridge.onDesktopUpdateState;
+    setRestartSupported(supported);
+    if (supported && bridge.getDevicePreferences && bridge.setDevicePreference) {
+      void bridge.getDevicePreferences().then(prefs => {
+        if (current && typeof prefs.autoDownloadUpdates === "boolean") setAutomatic(prefs.autoDownloadUpdates);
+      }, () => { if (current) setSaveError(true); });
+    }
+    const listen = ++generation.current;
+    const unsubscribe = bridge.onDesktopUpdateState?.(next => {
+      if (!current) return;
+      ++generation.current;
       setState(next);
-      if (next.status === "ready" || next.status === "applying" || next.status === "checking" || next.status === "latest") {
-        setApplyError(null);
-      }
+      if (["ready", "applying", "checking", "latest"].includes(next.status)) setApplyError(null);
     });
-    // An IPC event can overtake the read during hydration.
-    void bridge.getDesktopUpdateState()
-      .then(next => { if (initial) setState(next); })
-      .catch(() => { if (initial) setState({ status: "error", canRestartToUpdate: false }); });
-    return () => { initial = false; unsubscribe(); };
+    void bridge.getDesktopUpdateState?.().then(next => {
+      if (current && listen === generation.current) setState(next);
+    }, () => {
+      if (current && listen === generation.current) setState({ status: "error", canRestartToUpdate: false });
+    });
+    return () => { current = false; ++generation.current; unsubscribe?.(); };
   }, []);
-  const ready = state?.status === "ready" && state.canRestartToUpdate === true;
+  const ready = restartSupported && state?.status === "ready" && state.canRestartToUpdate === true;
   const applying = starting || state?.status === "applying";
+
   async function apply() {
     const bridge = getDesktopBridge();
-    if (!ready || applying || !bridge?.applyDesktopUpdate) return;
+    if (!ready || applying || inFlight.current || !bridge?.applyDesktopUpdate) return;
+    inFlight.current = true;
     setStarting(true);
     setApplyError(null);
+    const id = ++generation.current;
     try {
       const next = await bridge.applyDesktopUpdate();
-      setState(next);
-      if (next.status !== "applying") {
-        setApplyError(next.reason === "install" ? "更新未完成，已保留当前版本" : "暂无法重启更新，请到设置 → 更新查看");
-      }
+      if (id === generation.current) setState(next);
+      if (next.status !== "applying") setApplyError(next.reason === "install"
+        ? "更新未完成，已保留当前版本。" : "暂无法重启更新，请到设置中查看。");
     } catch {
-      setApplyError("更新未能启动，已保留当前版本");
-      setState(installFailedFallback(state));
+      setApplyError("更新未能启动，已保留当前版本。");
+      if (id === generation.current) setState(installFailedFallback(state));
+      const snapshot = generation.current;
       try {
-        if (bridge.getDesktopUpdateState) setState(await bridge.getDesktopUpdateState());
-      } catch {
-        // Keep the local install-failed state if refreshing authoritative state also fails.
-      }
+        const next = await bridge.getDesktopUpdateState?.();
+        if (next && snapshot === generation.current) setState(next);
+      } catch { /* Keep the safe manual fallback. */ }
     } finally {
+      inFlight.current = false;
       setStarting(false);
     }
   }
   async function check() {
     const bridge = getDesktopBridge();
-    if (!bridge?.checkDesktopUpdate) return;
+    if (inFlight.current || !bridge?.checkDesktopUpdate) return;
+    inFlight.current = true;
     setApplyError(null);
-    try { setState(await bridge.checkDesktopUpdate()); }
-    catch { setState({ status: "error", canRestartToUpdate: false }); }
+    const id = ++generation.current;
+    try {
+      const next = await bridge.checkDesktopUpdate();
+      if (id === generation.current) setState(next);
+    } catch {
+      if (id === generation.current) setState({ status: "error", canRestartToUpdate: false });
+    } finally { inFlight.current = false; }
   }
-  return { state, ready, applying, canCheck, applyError, dismissApplyError: () => setApplyError(null), apply, check };
+  async function save(next: boolean) {
+    const bridge = getDesktopBridge();
+    if (automatic === undefined || saving || !bridge?.setDevicePreference) return;
+    setSaving(true);
+    setSaveError(false);
+    try {
+      const prefs = await bridge.setDevicePreference("autoDownloadUpdates", next);
+      if (prefs.autoDownloadUpdates !== next) throw Error();
+      setAutomatic(next);
+    } catch { setSaveError(true); }
+    finally { setSaving(false); }
+  }
+  return { state, ready, applying, canCheck, restartSupported, applyError, dismissApplyError: () => setApplyError(null),
+    automatic, saving, save, saveError, apply, check };
+}
+
+const UpdateContext = createContext<ReturnType<typeof useUpdateSource> | null>(null);
+
+export function DesktopUpdateProvider({ children }: { children: ReactNode }) {
+  const value = useUpdateSource();
+  return <UpdateContext.Provider value={value}>{children}</UpdateContext.Provider>;
 }
 
 export function DesktopUpdatePill() {
-  const { state, ready, applying, applyError, dismissApplyError, apply } = useDesktopUpdate();
+  const update = useContext(UpdateContext);
+  if (!update) return null;
+  const { state, ready, applying, applyError, dismissApplyError, apply } = update;
   if (applyError && !ready && !applying) {
     return <Button size="sm" variant="secondary" className="m2-desktop-update" role="alert"
-      title={applyError} onClick={dismissApplyError}>
-      {applyError}
-    </Button>;
+      title={applyError} onClick={dismissApplyError}>{applyError}</Button>;
   }
   if (!ready && !applying) return null;
   return <Button size="sm" className="m2-desktop-update" disabled={applying} aria-busy={applying}
-    title={`巡影 ${state?.tag ?? ""}`} onClick={() => void apply()}>
+    title={"巡影 " + (state?.tag ?? "")} onClick={() => void apply()}>
     {applying ? restarting : "↑ 新版本已就绪 · 重启更新"}
   </Button>;
+}
+
+export function DesktopDownloadPreference() {
+  const update = useContext(UpdateContext);
+  if (!update?.restartSupported) return null;
+  return <>
+    {update.automatic !== undefined && <Row name="自动下载已验证的更新" hint="下载后仍由你决定何时重启。">
+      <Switch aria-label="自动下载已验证的更新" checked={update.automatic} disabled={update.saving} onCheckedChange={update.save} />
+    </Row>}
+    {update.saveError && <p role="alert" className="notice warn">暂时无法读写自动下载设置，请稍后重试。</p>}
+  </>;
+}
+
+function renderDesktopUpdateActions(
+  vm: ReturnType<typeof resolveDesktopUpdateView>,
+  source: ReturnType<typeof useUpdateSource> | null,
+  active: boolean,
+) {
+  if (vm.ready || vm.applying) {
+    return <Button className="button" disabled={vm.applying} onClick={() => void source?.apply()}>
+      {vm.applying ? "正在重启…" : "重启并完成更新"}
+    </Button>;
+  }
+  if (vm.asset) {
+    return <Button className="button" asChild>
+      <a href={vm.asset.url} target="_blank" rel="noopener noreferrer">下载新版本</a>
+    </Button>;
+  }
+  const fallback = vm.showFallbackLink ? (
+    <Button className="button" variant={source?.canCheck ? "ghost" : undefined} asChild>
+      <a href={PUBLIC_RELEASES_LATEST_PAGE} target="_blank" rel="noopener noreferrer">查看发布页</a>
+    </Button>
+  ) : null;
+  if (!source?.canCheck) return fallback;
+  return <>
+    <Button className="button" disabled={active} onClick={() => void source.check()}>
+      {active ? "检查中…" : vm.checkLabel}
+    </Button>
+    {fallback}
+  </>;
 }
 
 export function DesktopUpdateControls({ label, status, tag, download }: {
   label: string; status: UpdateView["status"]; tag: string | undefined; download: UpdateView["download"];
 }) {
-  const { state, applying, canCheck, apply, check } = useDesktopUpdate();
-  const vm = resolveDesktopUpdateView({ state, status, tag, download, applying });
+  const source = useContext(UpdateContext);
+  const state = source?.state ?? null;
+  const vm = resolveDesktopUpdateView({ state, status, tag, download, applying: !!source?.applying,
+    restartSupported: !!source?.restartSupported });
+  const active = vm.downloading || vm.verifying || vm.checking;
   return <>
-    <div className="flex flex-wrap items-center justify-between gap-4">
-      <div className="min-w-0">
-        <div className="text-xs text-[var(--m2-ink-3)]">当前版本</div>
-        <div className="m2-tabular mt-1 text-xl font-semibold tracking-tight">{state?.currentVersion ?? label}</div>
-        <p role="status" className={`m2-tabular mt-2 text-[13px] ${vm.ready ? "text-[var(--m2-accent-text)]" : "text-[var(--m2-ink-2)]"}`}>{vm.message}</p>
-      </div>
-      {vm.ready || vm.applying ? <Button disabled={vm.applying} onClick={() => void apply()}>{vm.applying ? "正在重启…" : "重启并完成更新"}</Button>
-        : <div className="flex flex-wrap items-center gap-2">
-          {canCheck && !vm.downloading && !vm.verifying && <Button variant="secondary" size="sm" disabled={vm.checking}
-            onClick={() => void check()}>{vm.checkLabel}</Button>}
-          {vm.asset && <Button size="sm" asChild><a href={vm.asset.url} target="_blank" rel="noopener noreferrer">下载新版本</a></Button>}
-        </div>}
-    </div>
-    {vm.downloading && <progress className="mt-3 h-1.5 w-full accent-[var(--m2-accent)]" max={100} value={state?.percent}
-      aria-label="新版本下载进度" />}
-    {vm.asset ? <p className="m2-pref-note mt-3">{installHint[vm.asset.file ?? "page"]}</p>
-      : vm.showFallbackLink &&
-        <p className="m2-pref-note mt-3">可前往 <a href={PUBLIC_RELEASES_LATEST_PAGE}
-          target="_blank" rel="noopener noreferrer" className="text-[var(--m2-accent-text)] hover:underline">发布页</a> 下载桌面版。</p>}
+    <ReleaseBanner version={state?.currentVersion ?? label} status={vm.message}>
+      {renderDesktopUpdateActions(vm, source, active)}
+    </ReleaseBanner>
+    {vm.downloading && <progress className="mb-3 h-1.5 w-full accent-accent" max={100} value={state?.percent} aria-label="新版本下载进度" />}
+    {vm.asset && <p className="m2-pref-note">{installHint[vm.asset.file ?? "page"]}
+      {source?.canCheck && <button type="button" className="textbtn ml-2" onClick={() => void source.check()}>重新检查</button>}</p>}
+    {source?.applyError && <p className="notice warn" role="alert">{source.applyError}</p>}
   </>;
 }

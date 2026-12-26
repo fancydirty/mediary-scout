@@ -1,96 +1,67 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { Check, LoaderCircle, Trash2 } from "lucide-react";
 import {
-  clearSubdlApiKeyAction,
-  saveSubdlApiKeyAction,
+  clearAssrtTokenAction, clearSubdlApiKeyAction, clearTmdbApiKeyAction,
+  saveAssrtTokenAction, saveSubdlApiKeyAction, saveTmdbApiKeyAction,
 } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
-export function SubdlApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
+const services = {
+  assrt: { label: "assrt Token", url: "https://secure.assrt.net/user/register.xml", site: "assrt.net",
+    hint: "自动查找中文字幕，六个网盘都可使用。", save: saveAssrtTokenAction, clear: clearAssrtTokenAction },
+  subdl: { label: "SubDL API Key", url: "https://subdl.com/panel/api", site: "SubDL",
+    hint: "按 TMDB 编号匹配字幕，可与射手网同时使用。", save: saveSubdlApiKeyAction, clear: clearSubdlApiKeyAction },
+  tmdb: { label: "TMDB API Read Token", url: "https://www.themoviedb.org/settings/api", site: "TMDB",
+    hint: "使用自己的 Token 直接获取海报、剧照与排期。", save: saveTmdbApiKeyAction, clear: clearTmdbApiKeyAction },
+};
+export type SourceKey = keyof typeof services;
+
+function tmdbCredentialStatus(saved: boolean, inherited: boolean): string {
+  if (saved) return "已使用自有 Token";
+  if (inherited) return "当前沿用环境变量";
+  return "当前使用内置服务";
+}
+
+export function SourceCredential({ kind, configured, inherited }: { kind: SourceKey; configured: boolean; inherited: boolean }) {
   const router = useRouter();
-  const [isPending, startTransition] = useTransition();
-  const [apiKey, setApiKey] = useState("");
-  const [hasKey, setHasKey] = useState(apiKeySet);
-  const [result, setResult] = useState<string | null>(null);
-
-  const handleSave = () => {
-    if (!apiKey.trim()) {
-      setResult("❌ 请输入 SubDL API Key 后再保存");
-      setTimeout(() => setResult(null), 3000);
-      return;
-    }
-    startTransition(async () => {
-      const r = await runAction(
-        () => saveSubdlApiKeyAction(apiKey),
-        (msg) => {
-          setResult(`❌ ${msg}`);
-          setTimeout(() => setResult(null), 3000);
-        },
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      setResult(res.success ? "✅ 保存成功" : `❌ ${res.message ?? "保存失败"}`);
-      if (res.success && apiKey.trim()) {
-        setApiKey("");
-        setHasKey(true);
-        router.refresh();
+  const service = services[kind];
+  const [pending, start] = useTransition();
+  const [value, setValue] = useState("");
+  const [saved, setSaved] = useState(configured);
+  const [result, setResult] = useState<{ success: boolean; message: string }>();
+  function submit(clear: boolean) {
+    if (pending || (clear ? !saved : !value.trim())) return;
+    setResult(undefined);
+    start(async () => {
+      const reply = await runAction(() => clear ? service.clear() : service.save(value.trim()),
+        message => setResult({ success: false, message }));
+      if (!reply.ok) return;
+      if (!reply.value.success) {
+        setResult({ success: false, message: reply.value.message || "操作失败，原配置已保留。" });
+        return;
       }
-      setTimeout(() => setResult(null), 3000);
+      setValue("");
+      setSaved(!clear);
+      setResult({ success: true, message: clear ? "已清除本机凭据。" : "已保存。" });
+      router.refresh();
     });
-  };
-
-  const handleClear = () => {
-    startTransition(async () => {
-      const r = await runAction(
-        () => clearSubdlApiKeyAction(),
-        (msg) => {
-          setResult(`❌ ${msg}`);
-          setTimeout(() => setResult(null), 3000);
-        },
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      setResult(res.success ? "✅ 已清除 SubDL API Key" : `❌ ${res.message ?? "清除失败"}`);
-      if (res.success) {
-        setHasKey(false);
-        setApiKey("");
-        router.refresh();
-      }
-      setTimeout(() => setResult(null), 3000);
-    });
-  };
-
-  return (
-    <div className="flex flex-col gap-2.5">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <input
-          type="text"
-          className="m2-input flex-1 m2-secret-masked"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={hasKey ? "已设置(留空不改)" : "SubDL API Key"}
-          aria-label="SubDL API Key"
-          {...settingsNoAutofill}
-        />
-        <div className="flex shrink-0 items-center gap-2">
-          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
-            {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
-            保存
-          </Button>
-          {hasKey ? (
-            <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
-              <Trash2 size={14} aria-hidden />
-              清除
-            </Button>
-          ) : null}
-        </div>
-      </div>
-      {result ? <p className="m-0 text-xs text-[var(--m2-ink-2)]">{result}</p> : null}
+  }
+  return <form onSubmit={event => { event.preventDefault(); submit(false); }}>
+    <p className="mb-4 text-[13px] text-ink-2">{service.hint} <a href={service.url} target="_blank" rel="noreferrer">前往 {service.site} 申请</a></p>
+    <label className="field">{service.label}
+      <input className="m2-secret-masked" type="text" disabled={pending} {...settingsNoAutofill}
+        value={value} placeholder={saved ? "已保存，留空不变" : "填写 " + service.label}
+        onChange={event => { setValue(event.target.value); setResult(undefined); }} />
+      {kind === "tmdb" && <small>{tmdbCredentialStatus(saved, inherited)}</small>}
+    </label>
+    {result && <p role={result.success ? "status" : "alert"} className={result.success ? "notice ok" : "notice warn"}>{result.message}</p>}
+    <div className="actions">
+      {saved && <Button variant="ghost" disabled={pending} onClick={() => submit(true)}>清除</Button>}
+      <Button type="submit" disabled={pending || !value.trim()}>{pending ? "处理中…" : "保存"}</Button>
     </div>
-  );
+  </form>;
 }

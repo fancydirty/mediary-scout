@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 const state = vi.hoisted(() => ({
   isOwner: false,
+  manager: true,
   getAccountScopedSettings: vi.fn(),
   readMediaServerConfig: vi.fn(),
 }));
@@ -16,7 +17,9 @@ vi.mock("../../lib/settings-attention-server", () => ({
   resolveCurrentIsOwner: vi.fn(async () => state.isOwner),
 }));
 
+vi.mock("../../lib/sync/access", () => ({ CINEMA_MANAGED_MESSAGE: "由影院主机管理", canManageCinema: async () => state.manager }));
 vi.mock("../../lib/workflow-runtime", () => ({
+  getWorkflowRepository: () => ({}),
   getCurrentAccountId: vi.fn(async () => (state.isOwner ? "acct_default" : "acct_unauthenticated")),
   getAccountScopedSettings: (...args: unknown[]) => state.getAccountScopedSettings(...args),
 }));
@@ -29,15 +32,13 @@ vi.mock("@media-track/workflow", async () => {
   };
 });
 
-vi.mock("../media-server-refresh-form", () => ({
-  MediaServerRefreshForm: ({ initial }: { initial: { embyUrl: string } }) =>
-    `FORM:${initial.embyUrl}`,
-}));
+vi.mock("../../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 describe("MediaServerRefreshSection fail-closed auth guard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     state.isOwner = false;
+    state.manager = true;
     state.getAccountScopedSettings.mockReturnValue({
       getSetting: vi.fn(async (key: string) =>
         key === "media_server_emby_url" ? "http://192.168.1.99:8096" : null,
@@ -50,9 +51,19 @@ describe("MediaServerRefreshSection fail-closed auth guard", () => {
 
   it("returns null without reading global settings or env vars for unauthenticated remote callers", async () => {
     state.isOwner = false;
+    state.manager = true;
     const { MediaServerRefreshSection } = await import("./media-server-refresh-section");
     const result = await MediaServerRefreshSection();
     expect(result).toBeNull();
+    expect(state.getAccountScopedSettings).not.toHaveBeenCalled();
+    expect(state.readMediaServerConfig).not.toHaveBeenCalled();
+  });
+
+  it("does not read media credentials for a viewing device even when the browser is authenticated", async () => {
+    state.isOwner = true;
+    state.manager = false;
+    const { MediaServerRefreshSection } = await import("./media-server-refresh-section");
+    expect(await MediaServerRefreshSection()).toBeNull();
     expect(state.getAccountScopedSettings).not.toHaveBeenCalled();
     expect(state.readMediaServerConfig).not.toHaveBeenCalled();
   });
@@ -73,8 +84,9 @@ describe("MediaServerRefreshSection fail-closed auth guard", () => {
     const el = await MediaServerRefreshSection();
     expect(el).not.toBeNull();
     const html = renderToStaticMarkup(el as React.ReactElement);
-    expect(html).toContain("同步外部 Emby / Jellyfin / Plex / Webhook");
+    expect(html).toContain("外部媒体服务器");
     expect(html).toContain("已配置");
-    expect(html).toContain("http://192.168.1.99:8096");
+    expect(html).not.toMatch(/192\.168\.1\.99|<form|<input|<select|<details/);
+    expect(JSON.stringify(el)).not.toMatch(/192\.168\.1\.99|secret/);
   });
 });

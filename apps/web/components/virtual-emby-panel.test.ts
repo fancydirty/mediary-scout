@@ -8,17 +8,20 @@ import {
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Button } from "./ui/button";
+import { Confirm } from "./settings/companion-ui";
 import { Tabs } from "./ui/tabs";
 import { VirtualEmbyPanel, type VirtualEmbyPanelProps } from "./virtual-emby-panel";
 
 const actionsMock = vi.hoisted(() => ({
   regenerateVirtualEmbyTokenAction: vi.fn(),
+  getVirtualEmbyTokenAction: vi.fn(),
   setVirtualEmbyEnabledAction: vi.fn(),
   routerRefresh: vi.fn(),
 }));
 
 vi.mock("../app/actions", () => ({
   regenerateVirtualEmbyTokenAction: actionsMock.regenerateVirtualEmbyTokenAction,
+  getVirtualEmbyTokenAction: actionsMock.getVirtualEmbyTokenAction,
   setVirtualEmbyEnabledAction: actionsMock.setVirtualEmbyEnabledAction,
 }));
 
@@ -105,7 +108,6 @@ function baseProps(overrides: Partial<VirtualEmbyPanelProps> = {}): VirtualEmbyP
     initialEnabled: true,
     initialServerUrl: "http://192.168.10.10:3300",
     username: "default",
-    initialToken: "vemby_secret_token_9876",
     isOwner: true,
     isRemote: false,
     counts: { movies: 12, series: 5, episodes: 84 },
@@ -138,6 +140,9 @@ interface ClickableProps {
   onClick?: ((e: MouseEvent<HTMLButtonElement>) => unknown) | undefined;
   disabled?: boolean | undefined;
   onValueChange?: (mode: string) => void;
+  "aria-label"?: string;
+  onClose?: () => void;
+  onConfirm?: () => void;
   children?: ReactNode;
 }
 
@@ -147,7 +152,7 @@ function findControls(node: ReactNode, out: Array<{ props: ClickableProps; text:
     return out;
   }
   if (!isValidElement<ClickableProps>(node)) return out;
-  if (node.type === "button" || node.type === Button || node.type === Tabs) {
+  if (node.type === "button" || node.type === Button || node.type === Tabs || node.type === Confirm) {
     out.push({ props: node.props, text: nodeText(node.props.children).trim() });
   }
   if (node.props.children !== undefined) {
@@ -279,29 +284,53 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(actionsMock.regenerateVirtualEmbyTokenAction).not.toHaveBeenCalled();
     expect(actionsMock.setVirtualEmbyEnabledAction).not.toHaveBeenCalled();
     expect(actionsMock.routerRefresh).not.toHaveBeenCalled();
-    expect(html).toContain("vemby_••••••••••••••••9876");
-    expect(html).toContain("关闭服务");
+    expect(html).toContain("••••••••");
+    expect(html).toContain("启用私人影院直连");
+    expect(actionsMock.getVirtualEmbyTokenAction).not.toHaveBeenCalled();
   });
 
-  it("never alters session permissions (isOwner=false stays non-owner across switches)", () => {
-    const nonOwnerProps = baseProps({
-      isOwner: false,
-      endpoints: {
-        lan: "http://nas.local:3300",
-        public: "https://cinema.example.com",
-      },
-    });
-    let tree = mountCycle(nonOwnerProps);
-    expect(renderToStaticMarkup(tree)).not.toContain("关闭服务");
-    expect(renderToStaticMarkup(tree)).not.toContain("补建播放索引");
+  it("does not display any administration data or controls for an unauthorized caller", () => {
+    const tree = mountCycle(baseProps({ isOwner: false }));
+    expect(renderToStaticMarkup(tree)).toBe("");
+    expect(findControls(tree)).toEqual([]);
+    expect(actionsMock.getVirtualEmbyTokenAction).not.toHaveBeenCalled();
+  });
 
-    findControls(tree)
-      .find((b) => b.props.onValueChange)!.props.onValueChange!("public");
-    tree = mountCycle(nonOwnerProps);
-    const html = renderToStaticMarkup(tree);
-    expect(html).toContain("https://cinema.example.com");
-    expect(html).not.toContain("关闭服务");
-    expect(html).not.toContain("补建播放索引");
+  it("reads only by explicit action, allows hiding, and requires a separate rotation confirmation", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://192.168.10.10" }, isSecureContext: true });
+    const props = baseProps({ scope: "current" });
+    const secret = "vemby_secret_token_9876";
+    actionsMock.getVirtualEmbyTokenAction.mockResolvedValue({ ok: true, token: secret });
+    actionsMock.regenerateVirtualEmbyTokenAction.mockResolvedValue({ ok: true, token: "replacement-key" });
+    const controls = () => findControls(mountCycle(props));
+    function click(label: string) {
+      const button = controls().find(b => b.text === label || b.props["aria-label"] === label)!;
+      button.props.onClick!({} as MouseEvent<HTMLButtonElement>);
+    }
+    const html = () => renderToStaticMarkup(mountCycle(props));
+    expect(html()).not.toContain(secret);
+    expect(actionsMock.getVirtualEmbyTokenAction).not.toHaveBeenCalled();
+    click("显示密钥");
+    await vi.waitFor(() => expect(html()).toContain(secret));
+    click("隐藏密钥");
+    expect(html()).not.toContain(secret);
+    click("重置密钥");
+    expect(actionsMock.regenerateVirtualEmbyTokenAction).not.toHaveBeenCalled();
+    controls().find(b => b.props.onClose)!.props.onClose!();
+    expect(actionsMock.regenerateVirtualEmbyTokenAction).not.toHaveBeenCalled();
+    click("重置密钥");
+    controls().find(b => b.props.onConfirm)!.props.onConfirm!();
+    await vi.waitFor(() => expect(html()).toContain("replacement-key"));
+    expect(actionsMock.regenerateVirtualEmbyTokenAction).toHaveBeenCalledExactlyOnceWith("current");
+    click("隐藏密钥");
+    actionsMock.getVirtualEmbyTokenAction.mockResolvedValueOnce({ ok: false, message: "已撤权" });
+    click("复制密钥");
+    await vi.waitFor(() => expect(html()).toContain("已撤权"));
+    expect(writeText).not.toHaveBeenCalled();
+    writeText.mockRejectedValueOnce(new Error("blocked"));
+    click("复制密钥");
+    await vi.waitFor(() => expect(html()).toContain("无法访问剪贴板"));
+    expect(html()).not.toContain(secret);
   });
 
   it("reacts to dynamic endpoints prop updates (IPv6, LAN hostname, address change, and address disappearance)", () => {

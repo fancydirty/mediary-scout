@@ -275,6 +275,7 @@ function registerDevicePreferenceIpcHandlers(): void {
     const openAtLogin = app.getLoginItemSettings().openAtLogin;
     const next = { ...local, [change.key]: change.value };
     writeLocalDevicePreferences(file, next);
+    if (change.key === "autoDownloadUpdates" && !change.value) updater.stopAutomaticDownload();
     return { ...next, openAtLogin };
   });
 }

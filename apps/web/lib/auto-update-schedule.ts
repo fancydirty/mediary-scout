@@ -24,6 +24,13 @@ export interface AutoUpdateInput {
   updateHoldActive: boolean;
 }
 
+export function isAutoUpdatePaused(
+  failStreak: { tag: string; count: number } | null | undefined,
+  available: string | null | undefined,
+): boolean {
+  return Boolean(failStreak && available && failStreak.tag === available && failStreak.count >= 2);
+}
+
 /** Once per Beijing day, after the set time, only when a newer release exists and nothing
  *  else is going on with the deploy folder. Two failed attempts on the same tag stop
  *  auto-updates for that tag until a person clicks 「立即更新」.
@@ -39,6 +46,6 @@ export function shouldAutoUpdate(input: AutoUpdateInput): boolean {
   }
   if (input.now.hhmm < input.time) return false;
   if (input.lastAttemptDate === input.now.date) return false;
-  if (input.failStreak && input.failStreak.tag === input.available && input.failStreak.count >= 2) return false;
+  if (isAutoUpdatePaused(input.failStreak, input.available)) return false;
   return true;
 }

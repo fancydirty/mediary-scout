@@ -2,12 +2,15 @@ import { authorizeRemoteRequest } from "./remote-identity";
 import { normalizeAllowedHostname, openRemoteIngress } from "./remote-ingress";
 import { isDemoMode } from "./demo-mode";
 import { resolveIsDesktop } from "./playback-mode";
+import { isProxyIngressConfigured } from "./request-boundary";
 import { resolveSessionAccountId } from "./workflow-runtime";
+
+export { isProxyIngressConfigured };
 
 // Opt-in dedicated upstream. Never expose the application's LAN port to the proxy.
 export async function startProxyIngress() {
-  const origin = process.env.MEDIA_TRACK_PROXY_ORIGIN;
-  if (!origin || process.env.NEXT_PHASE === "phase-production-build" || isDemoMode() || resolveIsDesktop()) return;
+  if (!isProxyIngressConfigured() || process.env.NEXT_PHASE === "phase-production-build" || isDemoMode() || resolveIsDesktop()) return;
+  const origin = process.env.MEDIA_TRACK_PROXY_ORIGIN!.trim();
   const hostname = normalizeAllowedHostname(new URL(origin).hostname);
   const upstream = Number(process.env.PORT || 3000);
   const port = Number(process.env.MEDIA_TRACK_PROXY_PORT || 3301);

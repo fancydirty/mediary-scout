@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const role = vi.hoisted(() => ({ manager: true }));
+vi.mock("../lib/sync/access", () => ({ canManageCinema: async () => role.manager }));
 vi.mock("../lib/demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 vi.mock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: vi.fn(async () => true) }));
 vi.mock("../lib/update-view-server", () => ({ loadUpdateView: vi.fn() }));
@@ -9,6 +11,7 @@ const settings = vi.hoisted(() => new Map<string, string>());
 /** Keys that fail to write (simulates a DB error part way through a save). */
 const failingWrites = vi.hoisted(() => new Set<string>());
 vi.mock("../lib/workflow-runtime", () => ({
+  requireAuthenticatedAccountId: async () => "acct_default",
   AUTO_UPDATE_ENABLED_SETTING_KEY: "auto_update_enabled",
   AUTO_UPDATE_TIME_SETTING_KEY: "auto_update_time",
   AUTO_UPDATE_FAIL_STREAK_SETTING_KEY: "auto_update_fail_streak",
@@ -194,4 +197,21 @@ describe("checkForUpdatesAction", () => {
     expect(invalidateReleaseFeedCache).toHaveBeenCalledTimes(2);
     now.mockRestore();
   });
+});
+
+it("never starts NAS updates or changes the schedule for a viewing role", async () => {
+  vi.clearAllMocks();
+  role.manager = false;
+  vi.mocked(loadUpdateView).mockResolvedValue({ available: { tag: "v2026.10.02" } } as never);
+  vi.mocked(requestUpdate).mockResolvedValue({ ok: true });
+  vi.mocked(isDemoMode).mockReturnValue(false);
+  vi.mocked(resolveCurrentIsOwner).mockResolvedValue(true);
+  settings.clear();
+  try {
+    expect((await startUpdateAction("v2026.10.02")).ok).toBe(false);
+    expect((await saveAutoUpdateAction(true, "12:00")).ok).toBe(false);
+    expect(settings.size).toBe(0);
+    expect(loadUpdateView).not.toHaveBeenCalled();
+    expect(requestUpdate).not.toHaveBeenCalled();
+  } finally { role.manager = true; }
 });

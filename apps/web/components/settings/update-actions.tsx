@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
+import { Film } from "lucide-react";
+import { useRouter } from "../../lib/use-router";
+import { Picker, Row, SettingsDialog } from "./companion-ui";
 import { checkForUpdatesAction, saveAutoUpdateAction, startUpdateAction } from "../../app/update-actions";
 import { AUTO_UPDATE_HOURS } from "../../lib/auto-update-schedule";
 import { copyText } from "../../lib/copy-text";
@@ -60,7 +62,7 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
 
   if (running && status) {
     return (
-      <div className="mt-4 flex flex-col gap-2" role="status">
+      <div className="release-progress" role="status">
         <div className="text-xs text-[var(--m2-ink-2)]">{message || status.message}</div>
         <div
           role="progressbar"
@@ -79,15 +81,15 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
   }
   if (!tag) return null;
   return (
-    <div className="mt-4 flex flex-wrap items-center gap-3">
+    <div className="release-start">
       <Button
         type="button"
         variant="primary"
-        size="sm"
+        className="button"
         disabled={pending}
         onClick={() => {
-          startTransition(() => {
-            void startUpdateAction(tag).then(
+          startTransition(async () => {
+            await startUpdateAction(tag).then(
               (result) => {
                 // Started, or "busy": another tab or a scheduled update already started one.
                 // Either way switch to the progress card and let the poller fetch the real
@@ -117,7 +119,10 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
 }
 
 /** 「每天自动更新」 and its hour (Beijing time). Every change saves both values at once. */
-export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; time: string } }) {
+export function AutoUpdateSwitch({ initial, canRetry = true }: {
+  initial: { enabled: boolean; time: string; paused?: boolean };
+  canRetry?: boolean;
+}) {
   const [enabled, setEnabled] = useState(initial.enabled);
   const [time, setTime] = useState(initial.time);
   const [note, setNote] = useState("");
@@ -144,74 +149,77 @@ export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; tim
     });
   };
 
-  return (
-    <div className="flex flex-wrap items-center gap-3">
-      <div className="inline-flex items-center gap-2.5">
-        <Switch
-          checked={enabled}
-          disabled={pending}
-          onCheckedChange={(checked) => save({ enabled: checked, time })}
-          aria-label="每天自动更新"
-        />
-        <span className="text-[13px] font-medium text-[var(--m2-ink)]">每天自动更新</span>
-      </div>
-      <select
-        className="m2-select m2-tabular !w-[104px]"
-        value={time}
-        disabled={pending}
-        aria-label="自动更新的时间（北京时间）"
-        onChange={(event) => save({ enabled, time: event.target.value })}
-      >
-        {AUTO_UPDATE_HOURS.map((hour) => (
-          <option key={hour} value={hour}>
-            {hour}
-          </option>
-        ))}
-      </select>
-      <span className="text-xs text-[var(--m2-ink-3)]">北京时间</span>
-      {note ? <span className="text-xs text-[var(--m2-ink-2)]">{note}</span> : null}
-    </div>
-  );
+  return <>
+    <Row name="每日自动更新" hint="按北京时间检查，有获取任务在进行时会等它结束。同版本连续两次失败后暂停。">
+      <Switch checked={enabled} disabled={pending} onCheckedChange={checked => save({ enabled: checked, time })} aria-label="每日自动更新" />
+    </Row>
+    {enabled && <Row name="检查时间">
+      <Picker label="自动更新的时间（北京时间）" options={AUTO_UPDATE_HOURS.map(hour => [hour, hour] as const)}
+        value={time} disabled={pending} onChange={next => save({ enabled, time: next })} />
+    </Row>}
+    {initial.paused && enabled && <p className="notice warn" role="status">
+      {canRetry ? "此版本已暂停自动更新。点「立即更新」重试并恢复。" : "此版本已暂停自动更新。请先恢复更新助手或处理当前异常后重试。"}
+    </p>}
+    {note && <p className="m2-pref-note" role="status">{note}</p>}
+  </>;
+}
+
+export function ReleaseNotes({ children }: { children: ReactNode }) {
+  const [open, show] = useState(false);
+  return <>
+    <Row name="更新日志" icon={Film} onClick={() => show(true)} />
+    {open && <SettingsDialog title="更新日志" onClose={() => show(false)}>{children}</SettingsDialog>}
+  </>;
+}
+
+export function UpdateFailure({ message, log }: { message: string; log: string }) {
+  const [open, show] = useState(false);
+  return <div className="notice warn" data-tone="warn">
+    <p>{message}</p>
+    {log && <button type="button" className="textbtn shrink-0" onClick={() => show(true)}>查看详情</button>}
+    {open && <SettingsDialog title="更新详情" onClose={() => show(false)}>
+      <pre className="whitespace-pre-wrap break-all text-xs">{log}</pre>
+    </SettingsDialog>}
+  </div>;
+}
+
+function checkButtonLabel(pending: boolean, failed: boolean): string {
+  if (pending) return "检查中…";
+  if (failed) return "重新检查";
+  return "检查更新";
+}
+
+function copyButtonLabel(copied: boolean | undefined): string {
+  if (copied === true) return "已复制";
+  if (copied === false) return "复制失败，请手动复制";
+  return "复制命令";
 }
 
 export function CheckUpdatesButton() {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      disabled={pending}
-      onClick={() => {
-        startTransition(() => {
-          void checkForUpdatesAction().then(
-            () => router.refresh(),
-            () => undefined,
-          );
-        });
-      }}
-    >
-      {pending ? "检查中…" : "检查更新"}
-    </Button>
-  );
+  const [failed, fail] = useState(false);
+  return <Button className="button" disabled={pending} onClick={() => startTransition(async () => {
+    fail(false);
+    try { await checkForUpdatesAction(); router.refresh(); }
+    catch { fail(true); }
+  })}>{checkButtonLabel(pending, failed)}</Button>;
 }
 
 export function CopyCommandButton({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean>();
   return (
     <Button
       type="button"
-      variant="secondary"
-      size="sm"
+      className="button"
       onClick={() => {
         void copyText(command).then((ok) => {
           setCopied(ok);
-          if (ok) window.setTimeout(() => setCopied(false), 1500);
+          if (ok) window.setTimeout(() => setCopied(undefined), 1500);
         });
       }}
     >
-      {copied ? "已复制" : "复制"}
+      {copyButtonLabel(copied)}
     </Button>
   );
 }

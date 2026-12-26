@@ -1,9 +1,8 @@
 "use server";
 
-import { isDemoMode } from "../lib/demo-mode";
+import { canManageNasUpdates } from "../lib/update-permissions";
 import { isAutoUpdateTime } from "../lib/auto-update-schedule";
 import { invalidateReleaseFeedCache } from "../lib/release-feed-server";
-import { resolveCurrentIsOwner } from "../lib/settings-attention-server";
 import { loadUpdateView } from "../lib/update-view-server";
 import { requestUpdate } from "../lib/updater-client";
 
@@ -23,7 +22,7 @@ export async function startUpdateAction(
   message: string;
   reason?: "no_updater" | "busy" | "needs_recovery" | "serving_unknown" | "bad_tag" | "unreachable" | "denied" | "stale";
 }> {
-  if (isDemoMode() || !(await resolveCurrentIsOwner()))
+  if (!await canManageNasUpdates())
     return { ok: false, message: "没有权限。", reason: "denied" };
   // Only the release the view itself offers — never an arbitrary string from the client,
   // and never an older tag (that would be a downgrade).
@@ -44,8 +43,8 @@ export async function startUpdateAction(
 
 /** The 「每天自动更新」 switch and its hour, whole hours in Beijing time. */
 export async function saveAutoUpdateAction(enabled: boolean, time: string): Promise<{ ok: boolean; message: string }> {
-  if (isDemoMode() || !(await resolveCurrentIsOwner())) return { ok: false, message: "没有权限。" };
-  if (!isAutoUpdateTime(time)) return { ok: false, message: "时间只能选整点。" };
+  if (!await canManageNasUpdates()) return { ok: false, message: "没有权限。" };
+  if (typeof enabled !== "boolean" || !isAutoUpdateTime(time)) return { ok: false, message: "时间只能选整点。" };
   const { getWorkflowRepository, AUTO_UPDATE_ENABLED_SETTING_KEY, AUTO_UPDATE_TIME_SETTING_KEY } = await import(
     "../lib/workflow-runtime"
   );
@@ -68,7 +67,7 @@ let lastManualCheck = 0;
  *  At most once a minute: a refill costs up to 11 GitHub calls, and anonymous calls
  *  are limited to 60 an hour per IP. */
 export async function checkForUpdatesAction(): Promise<void> {
-  if (isDemoMode() || !(await resolveCurrentIsOwner())) return;
+  if (!await canManageNasUpdates()) return;
   if (Date.now() - lastManualCheck < 60_000) return;
   lastManualCheck = Date.now();
   invalidateReleaseFeedCache();

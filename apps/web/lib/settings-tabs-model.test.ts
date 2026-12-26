@@ -32,7 +32,7 @@ describe("resolveSettingsTab", () => {
   });
 
   it("访问密码锚点映射到系统与更新 tab", () => {
-    for (const anchor of ["#tailnet", "#remote-access"]) expect(resolveSettingsTab("playback", {update:true}, anchor)).toBe("update");
+    for (const anchor of ["#tailnet", "#opentunnel", "#reverse-proxy", "#remote-access"]) expect(resolveSettingsTab("playback", {update:true}, anchor)).toBe("update");
     expect(resolveSettingsTab(null, { update: true }, "#access-password")).toBe("update");
     expect(resolveSettingsTab(null, {}, "#access-password")).toBe("drives");
   });
@@ -104,7 +104,7 @@ describe("SETTINGS_TABS", () => {
   });
 
   it("identifies viewer-unavailable fragments to skip idle MutationObservers", () => {
-    for (const hash of ["#llm", "#companion-channels", "#remote-access", "#tailnet", "#access-password", "#virtual-emby", "#sources", "#source-list", "#subtitle-sources", "#drive-123"]) {
+    for (const hash of ["#llm", "#companion-channels", "#remote-access", "#tailnet", "#opentunnel", "#reverse-proxy", "#access-password", "#virtual-emby", "#sources", "#source-list", "#subtitle-sources", "#drive-123"]) {
       expect(isViewerUnavailableHash(hash), hash).toBe(true);
     }
     for (const hash of ["#mediary-sync", "#sync-pass", "#system-update", "#playback-speed", undefined]) {

@@ -20,8 +20,9 @@ export function visibleSettingsTabs(visibility: SettingsTabVisibility, viewer = 
   }).map(tab => viewer && tab.id === "cue" ? { ...tab, label: "影伴与隐私" } : tab);
 }
 
+const ACCESS_HASHES = new Set(["#remote-access", "#tailnet", "#opentunnel", "#reverse-proxy", "#access-password"]);
 const VIEWER_UNAVAILABLE_HASHES = new Set([
-  "#remote-access", "#tailnet", "#access-password", "#llm", "#companion-channels",
+  ...ACCESS_HASHES, "#llm", "#companion-channels",
   "#virtual-emby", "#sources", "#source-list", "#subtitle-sources",
 ]);
 
@@ -43,7 +44,7 @@ export function resolveSettingsTab(
   if (viewer && isViewerUnavailableHash(hash)) {
     return visibility.sync ? "sync" : "playback";
   }
-  if (hash === "#remote-access" || hash === "#tailnet" || hash === "#access-password" || hash === "#system-update") {
+  if (hash && ACCESS_HASHES.has(hash) || hash === "#system-update") {
     requested = "update";
   } else if (hash === "#mediary-sync" || hash === "#sync-pass" || hash === "#price" || hash === "#benefits" || hash === "#joining") {
     requested = "sync";

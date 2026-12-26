@@ -8,6 +8,7 @@ import type { StoredConnectorItem } from "../lib/connector-registry";
 import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
+import { Picker } from "./settings/companion-ui";
 import { TestQueryFields, channelNames, testQuery } from "./connector-check";
 
 export function sourceImportSavedMessage(
@@ -117,12 +118,12 @@ export function SourceImportForm({ item, rotateKey, onSaved, onCancel }: Props) 
   return (
     <form onSubmit={install} aria-label="验证来源定义">
       <fieldset className="min-w-0" disabled={pending}>
-        {choices.length > 1 && <label className="mb-4 block">
+        {choices.length > 1 && <div className="mb-4">
           <span className="m2-field-label">选择要添加的来源</span>
-          <select className="m2-select" value={index} onChange={e => { setIndex(Number(e.target.value)); setError(""); }}>
-            {choices.map((entry, i) => <option key={entry.id} value={i}>{entry.name} · {entry.id} · v{entry.version}</option>)}
-          </select>
-        </label>}
+          <Picker label="选择要添加的来源" value={String(index)} disabled={pending}
+            onChange={value => { setIndex(Number(value)); setError(""); }}
+            options={choices.map((entry, i) => [String(i), entry.name + " · " + entry.id + " · v" + entry.version] as const)} />
+        </div>}
         <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-[1_1_190px] [overflow-wrap:anywhere]">
             <p className="text-sm font-semibold">{name} <span className="m2-tabular font-normal text-[var(--m2-ink-2)]">

@@ -15,6 +15,9 @@ vi.mock("../../../../lib/settings-attention-server", () => ({
   resolveCurrentIsOwner: () => resolveCurrentIsOwner(),
 }));
 
+const manager = vi.fn(async () => true);
+vi.mock("../../../../lib/workflow-runtime", () => ({ requireAuthenticatedAccountId: async () => "acct_default", getWorkflowRepository: () => ({}) }));
+vi.mock("../../../../lib/sync/access", () => ({ canManageCinema: () => manager() }));
 const getUpdaterStatus = vi.fn(async () => ({ phase: "idle", message: "" }));
 vi.mock("../../../../lib/updater-client", () => ({
   getUpdaterStatus: () => getUpdaterStatus(),
@@ -42,6 +45,12 @@ describe("GET /api/update/status", () => {
     resolveCurrentIsOwner.mockResolvedValue(false);
     const response = await GET();
     expect(response.status).toBe(404);
+    expect(getUpdaterStatus).not.toHaveBeenCalled();
+  });
+
+  it("does not read the updater log for a viewer with a valid browser session", async () => {
+    manager.mockResolvedValueOnce(false);
+    expect((await GET()).status).toBe(404);
     expect(getUpdaterStatus).not.toHaveBeenCalled();
   });
 

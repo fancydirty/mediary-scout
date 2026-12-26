@@ -6,6 +6,8 @@ import { useRouter } from "../lib/use-router";
 import { connectQuarkAction, connectUcAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 import { Button } from "./ui/button";
+import { settingsNoAutofill } from "../lib/settings-inputs";
+import type { LoginTarget } from "./drive-qr";
 
 /** Per-brand copy and wiring for the 阿里云盘族 cookie fallback. The two brands
  *  speak one protocol and expose identical cookie key names, so the ONLY things
@@ -16,14 +18,12 @@ const BRANDS = {
     site: "pan.quark.cn",
     apiHost: "drive-pc.quark.cn",
     homeUrl: "https://pan.quark.cn/",
-    action: connectQuarkAction,
   },
   uc: {
     label: "UC网盘",
     site: "drive.uc.cn",
     apiHost: "pc-api.uc.cn",
     homeUrl: "https://drive.uc.cn/",
-    action: connectUcAction,
   },
 } as const;
 
@@ -31,11 +31,11 @@ const CODE_CHIP =
   "rounded bg-[var(--m2-paper-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--m2-ink)]";
 
 /**
- * 手动 cookie 连接 —— 扫码登录的折叠回退。用户从网盘 web 请求头复制 Cookie
+ * 手动 cookie 连接 —— 扫码登录的手动回退。用户从网盘 web 请求头复制 Cookie
  * (需含 httpOnly 的 __pus,document.cookie 抓不全)粘贴进来。夸克与 UC 同族,
  * 共用这一个组件,由 brand 决定文案与调用的 action。
  */
-export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS }) {
+export function CloudFamilyCookieConnect({ brand, expected }: { brand: keyof typeof BRANDS } & LoginTarget) {
   const config = BRANDS[brand];
   const router = useRouter();
   const [cookie, setCookie] = useState("");
@@ -47,12 +47,12 @@ export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS
       // 必须 catch:server action 会 throw(demo 门禁、运行时错误、网络中断),
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
-        () => config.action(cookie),
-        (msg) => setResult({ ok: false, text: `❌ ${msg}` }),
+        () => (brand === "uc" ? connectUcAction : connectQuarkAction)(cookie, expected),
+        (msg) => setResult({ ok: false, text: msg }),
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult({ ok: res.ok, text: res.ok ? `✅ ${res.message}` : `❌ ${res.message}` });
+      setResult({ ok: res.ok, text: res.message });
       if (res.ok) {
         setCookie("");
         router.refresh();
@@ -80,7 +80,8 @@ export function CloudFamilyCookieConnect({ brand }: { brand: keyof typeof BRANDS
         </a>
       </p>
       <textarea
-        className="m2-textarea font-mono text-xs"
+        className="m2-textarea m2-secret-masked font-mono text-xs"
+        {...settingsNoAutofill}
         value={cookie}
         onChange={(event) => setCookie(event.target.value)}
         placeholder="把完整的 Cookie 粘到这里（形如 __pus=…; __uid=…; __kps=…）"

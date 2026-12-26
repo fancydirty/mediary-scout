@@ -19,6 +19,7 @@ vi.mock("../../../../../lib/workflow-runtime", async () => {
 });
 
 import { POST } from "./route";
+import { DriveLoginMismatch } from "../../../../../lib/settings-drive";
 import { completePan123QrLogin } from "../../../../../lib/workflow-runtime";
 
 const VALID_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.signature_123";
@@ -70,6 +71,17 @@ describe("POST /api/pan123/qrcode/confirm — CSRF, auth, and error mapping", ()
     });
     const ok = await POST(req({ token: VALID_JWT }));
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ ok: true, storageId: "cs_pan123_1", providerUid: "u1" });
+    expect(await ok.json()).toEqual({ ok: true });
+  });
+
+  it("maps DriveLoginMismatch to 409 and rejects malformed expected with 400", async () => {
+    for (const expected of [null, 123, "   "]) {
+      const bad = await POST(req({ token: VALID_JWT, expected }));
+      expect(bad.status).toBe(400);
+      expect(completePan123QrLogin).not.toHaveBeenCalled();
+    }
+    (completePan123QrLogin as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new DriveLoginMismatch());
+    const mismatch = await POST(req({ token: VALID_JWT, expected: "ref_target" }));
+    expect(mismatch.status).toBe(409);
   });
 });

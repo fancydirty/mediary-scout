@@ -9,7 +9,7 @@ import {
   type CalibrationReader,
   type PackageTreeFile,
 } from "@media-track/workflow";
-import { getVirtualEmbyBackfillStatus, startVirtualEmbyBackfill } from "./virtual-emby-backfill-runner";
+import { cancelVirtualEmbyBackfill, getVirtualEmbyBackfillStatus, startVirtualEmbyBackfill } from "./virtual-emby-backfill-runner";
 
 const data = vi.hoisted(() => ({
   repo: null as SqliteWorkflowRepository | null,
@@ -207,3 +207,30 @@ it.each(["demoted", "lease", "untracked"] as const)(
     );
   },
 );
+
+it("cancels only the selected active scan, rejects a stale lease and preserves the pre-scan inventory", async () => {
+  let release!: (files: PackageTreeFile[]) => void;
+  let enter!: () => void;
+  const gate = new Promise<PackageTreeFile[]>(done => { release = done; });
+  const entered = new Promise<void>(done => { enter = done; });
+  data.read.mockImplementationOnce(() => { enter(); return gate; });
+  const scan = job();
+  const { leaseId } = await scan.start;
+  await entered;
+  try {
+    expect(await cancelVirtualEmbyBackfill(account, "older")).toBe(false);
+    expect(await cancelVirtualEmbyBackfill("other", leaseId!)).toBe(false);
+    bindTestMembership(repo, "viewer");
+    expect(await cancelVirtualEmbyBackfill(account, leaseId!)).toBe(false);
+    bindTestMembership(repo, "host");
+    expect(await cancelVirtualEmbyBackfill(account, leaseId!)).toBe(true);
+    expect(await cancelVirtualEmbyBackfill(account, leaseId!)).toBe(false);
+  } finally {
+    release([{ providerFileId: "file", path: "Show.S01E01.mkv", sizeBytes: 90000000 }]);
+    await scan.finish();
+  }
+  expect(await getVirtualEmbyBackfillStatus(account)).toMatchObject({ status: "failed", fatalError: expect.stringContaining("中断") });
+  expect(await repo.listEpisodeCopies("tmdb_tv_42_s1")).toEqual([]);
+  expect(data.invalidate).not.toHaveBeenCalled();
+  expect((await job().finish()).status).toBe("completed");
+});

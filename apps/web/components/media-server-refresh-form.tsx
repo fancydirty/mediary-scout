@@ -1,306 +1,184 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useTransition } from "react";
-import { useRouter } from "../lib/use-router";
-import { Check, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
+import { RefreshCw } from "lucide-react";
+import type { MediaServerChannelKey as Channel } from "@media-track/workflow";
 import {
-  clearMediaServerChannelAction,
-  saveMediaServerSettingsAction,
-  testMediaServerRefreshAction,
+  clearMediaServerChannelAction, getMediaServerSettingsAction, saveMediaServerSettingsAction, testMediaServerRefreshAction,
   type MediaServerFormInput,
 } from "../app/actions";
-import { runAction } from "../lib/run-action";
+import { useRouter } from "../lib/use-router";
 import { settingsNoAutofill } from "../lib/settings-inputs";
+import { runAction } from "../lib/run-action";
 import { Button } from "./ui/button";
+import { Picker, Row, SettingsDialog } from "./settings/companion-ui";
 
-export interface MediaServerFormState {
-  embyUrl: string;
-  embyKeySet: boolean;
-  jellyfinUrl: string;
-  jellyfinKeySet: boolean;
-  plexUrl: string;
-  plexTokenSet: boolean;
-  webhookSet: boolean;
-  delaySeconds: number;
-}
+type Configuration = NonNullable<Awaited<ReturnType<typeof getMediaServerSettingsAction>>>;
+type ChannelDraft = { url: string; secret: string };
+const targets = [["emby", "Emby"], ["jellyfin", "Jellyfin"], ["plex", "Plex"], ["webhook", "Webhook"]] as const;
+const fields = {
+  emby: ["embyUrl", "embyApiKey"], jellyfin: ["jellyfinUrl", "jellyfinApiKey"], plex: ["plexUrl", "plexToken"],
+} as const;
 
-type ServerChannel = "emby" | "jellyfin" | "plex";
-
-const DELAY_OPTIONS = [
-  { value: 0, label: "立即刷新（0 秒）" },
-  { value: 5, label: "延迟 5 秒（默认，适合 CloudDrive2 / OpenList 挂载）" },
-  { value: 15, label: "延迟 15 秒" },
-  { value: 30, label: "延迟 30 秒（适合 rclone / NFS 缓存刷新）" },
-  { value: 60, label: "延迟 60 秒" },
-] as const;
-
-/** Per-brand copy: only the words differ, the block is identical. */
-const SERVER_LABELS: Record<ServerChannel, { name: string; urlPlaceholder: string; secretPlaceholder: string }> = {
-  emby: {
-    name: "Emby",
-    urlPlaceholder: "服务地址，如 http://192.168.x.x:8096",
-    secretPlaceholder: "Emby 后台 → 高级 → API 密钥",
-  },
-  jellyfin: {
-    name: "Jellyfin",
-    urlPlaceholder: "服务地址，如 http://192.168.x.x:8096",
-    secretPlaceholder: "控制台 → 联网 → API 密钥",
-  },
-  plex: {
-    name: "Plex",
-    urlPlaceholder: "服务地址，如 http://192.168.x.x:32400",
-    secretPlaceholder: "粘贴 X-Plex-Token",
-  },
-};
-
-/** The saved value can come from env / a hand-edited row (0–120 s), which the preset
- *  list does not cover — keep it selectable instead of silently rewriting it. */
-function delayOptionsFor(current: number): Array<{ value: number; label: string }> {
-  const options: Array<{ value: number; label: string }> = DELAY_OPTIONS.map((option) => ({ ...option }));
-  if (!options.some((option) => option.value === current)) {
-    options.push({ value: current, label: `延迟 ${current} 秒（当前保存值）` });
-    options.sort((a, b) => a.value - b.value);
-  }
-  return options;
-}
-
-export function MediaServerRefreshForm({ initial }: { initial: MediaServerFormState }) {
+function MediaServerEditor({ config, reload, onPatchChannel }: {
+  config: Configuration;
+  reload: () => Promise<Configuration | null>;
+  onPatchChannel: (channel: Channel, patch: Configuration[Channel], nextDelay?: number) => void;
+}) {
   const router = useRouter();
-  const [isPending, startTransition] = useTransition();
-  // URL + freshly typed secret per channel; `keySet` = a secret is already stored.
-  const [urls, setUrls] = useState<Record<ServerChannel, string>>({
-    emby: initial.embyUrl,
-    jellyfin: initial.jellyfinUrl,
-    plex: initial.plexUrl,
-  });
-  const [secrets, setSecrets] = useState<Record<ServerChannel, string>>({ emby: "", jellyfin: "", plex: "" });
-  const [keySet, setKeySet] = useState<Record<ServerChannel, boolean>>({
-    emby: initial.embyKeySet,
-    jellyfin: initial.jellyfinKeySet,
-    plex: initial.plexTokenSet,
-  });
-  const [webhookUrl, setWebhookUrl] = useState("");
-  const [webhookSet, setWebhookSet] = useState(initial.webhookSet);
-  const [delaySeconds, setDelaySeconds] = useState(initial.delaySeconds);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [channel, select] = useState<Channel>(() => targets.find(([key]) => config[key].configured || config[key].url)?.[0] ?? "emby");
+  const [drafts, setDrafts] = useState<Partial<Record<Channel, ChannelDraft>>>({});
+  const [delay, setDelay] = useState(config.delaySeconds);
+  const [pending, start] = useTransition();
+  const [message, setMessage] = useState<{ success: boolean; message: string }>();
+  const current = config[channel];
+  const draftState = drafts[channel];
+  const url = draftState?.url ?? current.url;
+  const secret = draftState?.secret ?? "";
+  const name = targets.find(([key]) => key === channel)![1];
+  const webhook = channel === "webhook";
+  const environment = current.configured && !current.saved;
+  const delays = [...new Set([0, 5, 15, 30, 60, 120, config.delaySeconds])].sort((a, b) => a - b);
 
-  // One timer for the transient status line: a later action must not be overwritten
-  // by an earlier action's timeout, and nothing fires after unmount.
-  const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearStatusTimer = useCallback(() => {
-    if (statusTimer.current !== null) {
-      clearTimeout(statusTimer.current);
-      statusTimer.current = null;
+  const updateDraft = (patch: Partial<ChannelDraft>) => {
+    setDrafts(prev => ({
+      ...prev,
+      [channel]: {
+        url: patch.url ?? prev[channel]?.url ?? current.url,
+        secret: patch.secret ?? prev[channel]?.secret ?? "",
+      },
+    }));
+  };
+
+  function submit(action: "clear" | "save" | "test") {
+    if (pending) return;
+    const trimmedUrl = url.trim();
+    const trimmedSecret = secret.trim();
+    const channelDirty = webhook
+      ? Boolean(trimmedSecret)
+      : trimmedUrl !== current.url.trim() || Boolean(trimmedSecret);
+    const payload: MediaServerFormInput = { delaySeconds: delay };
+    if (action === "test" || channelDirty) {
+      if (channel === "webhook") {
+        if (trimmedSecret) payload.webhookUrl = trimmedSecret;
+      } else {
+        const [address, key] = fields[channel];
+        if (trimmedUrl) payload[address] = trimmedUrl;
+        if (trimmedSecret) payload[key] = trimmedSecret;
+      }
     }
-  }, []);
-  const showStatus = useCallback(
-    (message: string, ms: number) => {
-      clearStatusTimer();
-      setStatusMessage(message);
-      statusTimer.current = setTimeout(() => {
-        statusTimer.current = null;
-        setStatusMessage(null);
-      }, ms);
-    },
-    [clearStatusTimer],
-  );
-  useEffect(() => clearStatusTimer, [clearStatusTimer]);
-
-  const currentDraft = (): MediaServerFormInput => {
-    const draft: MediaServerFormInput = { delaySeconds };
-    if (urls.emby.trim()) draft.embyUrl = urls.emby;
-    else draft.embyUrl = "";
-    if (secrets.emby.trim()) draft.embyApiKey = secrets.emby;
-    if (urls.jellyfin.trim()) draft.jellyfinUrl = urls.jellyfin;
-    else draft.jellyfinUrl = "";
-    if (secrets.jellyfin.trim()) draft.jellyfinApiKey = secrets.jellyfin;
-    if (urls.plex.trim()) draft.plexUrl = urls.plex;
-    else draft.plexUrl = "";
-    if (secrets.plex.trim()) draft.plexToken = secrets.plex;
-    if (webhookUrl.trim()) draft.webhookUrl = webhookUrl;
-    return draft;
-  };
-
-  const handleSave = () => {
-    startTransition(async () => {
-      const r = await runAction(
-        () => saveMediaServerSettingsAction(currentDraft()),
-        (msg) => showStatus(`❌ ${msg}`, 4000),
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      if (res.success) {
-        // Re-mask the typed secrets that were just stored, and forget keys whose URL was cleared.
-        setKeySet((prev) => {
-          const next = { ...prev };
-          for (const channel of ["emby", "jellyfin", "plex"] as const) {
-            if (secrets[channel].trim()) next[channel] = true;
-            if (!urls[channel].trim()) next[channel] = false;
-          }
-          return next;
-        });
-        setSecrets({ emby: "", jellyfin: "", plex: "" });
-        if (webhookUrl.trim()) {
-          setWebhookSet(true);
-          setWebhookUrl("");
-        }
-        router.refresh();
-      }
-      showStatus(res.success ? "✅ 已保存" : `❌ ${res.message ?? "保存失败"}`, 4000);
-    });
-  };
-
-  const handleClear = (channel: ServerChannel | "webhook") => {
-    startTransition(async () => {
-      const r = await runAction(
-        () => clearMediaServerChannelAction(channel),
-        (msg) => showStatus(`❌ ${msg}`, 3500),
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      if (res.success) {
-        if (channel === "webhook") {
-          setWebhookUrl("");
-          setWebhookSet(false);
-        } else {
-          setUrls((prev) => ({ ...prev, [channel]: "" }));
-          setSecrets((prev) => ({ ...prev, [channel]: "" }));
-          setKeySet((prev) => ({ ...prev, [channel]: false }));
-        }
-        router.refresh();
-      }
-      showStatus(res.success ? "✅ 已清除" : `❌ ${res.message ?? "清除失败"}`, 3500);
-    });
-  };
-
-  const handleTest = () => {
-    startTransition(async () => {
-      const r = await runAction(
-        () => testMediaServerRefreshAction(currentDraft()),
-        (msg) => showStatus(`❌ ${msg}`, 5000),
-      );
-      if (!r.ok) return;
-      const res = r.value;
-      showStatus(
-        res.success
-          ? `✅ 已成功触发刷新：${res.refreshed?.join("、") ?? "已配置服务"}`
-          : `❌ ${res.message ?? "刷新失败"}`,
-        5000,
-      );
-    });
-  };
-
-  return (
-    <div className="divide-y divide-[var(--m2-rule-subtle)]">
-      {(["emby", "jellyfin", "plex"] as const).map((channel) => {
-        const labels = SERVER_LABELS[channel];
-        const configured = Boolean(urls[channel].trim() || keySet[channel]);
-        return (
-          <div className="flex flex-col gap-2.5 py-4 first:pt-0" key={channel}>
-            <div className="flex items-center justify-between gap-2">
-              <strong className="text-[13px] font-semibold text-[var(--m2-ink)]">{labels.name}</strong>
-              {configured ? (
-                <button
-                  type="button"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-danger)] disabled:opacity-50"
-                  onClick={() => handleClear(channel)}
-                  disabled={isPending}
-                  aria-label={`清除 ${labels.name} 配置`}
-                >
-                  <Trash2 size={12} aria-hidden />
-                  清除
-                </button>
-              ) : null}
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <input
-                type="text"
-                className="m2-input"
-                value={urls[channel]}
-                onChange={(event) =>
-                  setUrls((prev) => ({ ...prev, [channel]: event.target.value }))
-                }
-                placeholder={labels.urlPlaceholder}
-                aria-label={`${labels.name} 服务地址`}
-                {...settingsNoAutofill}
-              />
-              <input
-                type="text"
-                className="m2-input m2-secret-masked"
-                value={secrets[channel]}
-                onChange={(event) =>
-                  setSecrets((prev) => ({ ...prev, [channel]: event.target.value }))
-                }
-                placeholder={keySet[channel] ? "密钥已保存（留空不改）" : labels.secretPlaceholder}
-                aria-label={`${labels.name} 密钥`}
-                {...settingsNoAutofill}
-              />
-            </div>
-          </div>
+    setMessage(undefined);
+    start(async () => {
+      const result = await runAction(() => {
+        if (action === "clear") return clearMediaServerChannelAction(channel);
+        if (action === "test") return testMediaServerRefreshAction(payload, channel);
+        return saveMediaServerSettingsAction(payload);
+      }, text => setMessage({ success: false, message: text }));
+      if (!result.ok) return;
+      const reply = result.value;
+      if (!reply.success) { setMessage({ success: false, message: reply.message ?? "操作失败，原设置已保留。" }); return; }
+      setMessage({ success: true, message: action === "test" ? name + " 已接受刷新请求。" : action === "save" ? "已保存。" : "已清除本机配置。" });
+      if (action === "test") return;
+      setDrafts(prev => {
+        const next = { ...prev };
+        delete next[channel];
+        return next;
+      });
+      if (action === "clear") {
+        onPatchChannel(channel, { url: "", saved: false, configured: environment });
+        setDelay(config.delaySeconds);
+      } else if (channelDirty) {
+        onPatchChannel(
+          channel,
+          { url: webhook ? "" : trimmedUrl, saved: true, configured: true },
+          delay,
         );
-      })}
-
-      <div className="flex flex-col gap-2.5 py-4">
-        <div className="flex items-center justify-between gap-2">
-          <strong className="text-[13px] font-semibold text-[var(--m2-ink)]">
-            自定义入库 Webhook（飞牛 fnOS / 脚本桥接）
-          </strong>
-          {webhookSet ? (
-            <button
-              type="button"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs text-[var(--m2-ink-3)] transition hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-danger)] disabled:opacity-50"
-              onClick={() => handleClear("webhook")}
-              disabled={isPending}
-              aria-label="清除入库 Webhook"
-            >
-              <Trash2 size={12} aria-hidden />
-              清除
-            </button>
-          ) : null}
-        </div>
-        <input
-          type="text"
-          className="m2-input m2-secret-masked"
-          value={webhookUrl}
-          onChange={(event) => setWebhookUrl(event.target.value)}
-          placeholder={webhookSet ? "Webhook 已保存（留空不改）" : "https://你的接收端/library-landed（仅新文件落盘时 POST JSON）"}
-          aria-label="自定义入库 Webhook 地址"
-          {...settingsNoAutofill}
-        />
-      </div>
-
-      <div className="flex flex-col gap-3.5 pt-4">
-        <div className="flex flex-col gap-1.5">
-          <label className="m2-field-label !mb-0" htmlFor="media-server-delay">
-            落盘后等待时间（给远程挂载目录留出刷新缓存的时间）
-          </label>
-          <select
-            id="media-server-delay"
-            className="m2-select"
-            value={delaySeconds}
-            onChange={(event) => setDelaySeconds(Number(event.target.value))}
-            aria-label="落盘后等待时间"
-          >
-            {delayOptionsFor(delaySeconds).map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
-          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
-            {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
-            保存
-          </Button>
-          <Button type="button" variant="secondary" size="sm" onClick={handleTest} disabled={isPending}>
-            {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <RefreshCw size={14} aria-hidden />}
-            测试刷新
-          </Button>
-          {statusMessage ? <span className="text-xs text-[var(--m2-ink-2)]">{statusMessage}</span> : null}
-        </div>
-      </div>
+      } else {
+        onPatchChannel(channel, current, delay);
+      }
+      const fresh = await reload();
+      if (fresh && action === "clear") setDelay(fresh.delaySeconds);
+      else if (fresh && action === "save") setDelay(fresh.delaySeconds);
+      router.refresh();
+    });
+  }
+  const trimmedUrl = url.trim();
+  const trimmedSecret = secret.trim();
+  const channelDirty = webhook
+    ? Boolean(trimmedSecret)
+    : trimmedUrl !== current.url.trim() || Boolean(trimmedSecret);
+  const delayDirty = delay !== config.delaySeconds;
+  const empty = !current.configured && !trimmedSecret && !trimmedUrl;
+  const needsUrl = !webhook && !trimmedUrl && (!environment || Boolean(trimmedSecret));
+  const saveDisabled = pending || (channelDirty ? needsUrl : !delayDirty);
+  return <form onSubmit={event => { event.preventDefault(); submit("save"); }}
+    onChange={() => setMessage(undefined)}>
+    <Row name="服务器">
+      <Picker label="外部服务器" options={targets} disabled={pending} value={channel} onChange={key => {
+        select(key); setMessage(undefined);
+      }} />
+    </Row>
+    {environment && <p className="m2-pref-note">当前使用实例配置。填写新地址时需要同时提供新密钥。</p>}
+    {!webhook && <label className="field">服务地址
+      <input type="text" inputMode="url" disabled={pending} value={url} {...settingsNoAutofill}
+        onChange={event => updateDraft({ url: event.target.value })} aria-label={name + " 服务地址"}
+        placeholder={environment ? "沿用实例配置" : channel === "plex" ? "http://192.168.x.x:32400" : "http://192.168.x.x:8096"} />
+    </label>}
+    <label className="field">{webhook ? "入库 Webhook 地址" : channel === "plex" ? "Plex Token" : name + " API 密钥"}
+      <input type="text" className="m2-secret-masked" value={secret} disabled={pending} {...settingsNoAutofill}
+        onChange={event => updateDraft({ secret: event.target.value })} placeholder={current.saved ? "已保存，留空不改" :
+          environment ? "沿用实例配置" : webhook ? "https://example.com/library-landed" : "填写密钥"} />
+      {webhook && <small>适用于飞牛 fnOS 或脚本桥接。新文件落盘后发送 JSON。</small>}
+    </label>
+    <Row name="刷新延迟" hint="给挂载目录留出更新缓存的时间。所有服务共用。">
+      <Picker label="刷新延迟" value={String(delay)} disabled={pending} onChange={v => { setDelay(Number(v)); setMessage(undefined); }}
+        options={delays.map(n => [String(n), n ? n + " 秒" + (n === 5 ? "（默认）" : "") : "立即"] as const)} />
+    </Row>
+    {message && <p role={message.success ? "status" : "alert"} className={message.success ? "notice ok" : "notice warn"}>{message.message}</p>}
+    <div className="actions">
+      {(current.saved || current.url) && <Button className="mr-auto" variant="ghost" disabled={pending}
+        onClick={() => submit("clear")}>清除</Button>}
+      <Button variant="secondary" disabled={pending || empty || needsUrl} onClick={() => submit("test")}>测试刷新</Button>
+      <Button type="submit" disabled={saveDisabled}>{pending ? "处理中…" : "保存"}</Button>
     </div>
-  );
+  </form>;
+}
+
+export function MediaServerRefreshForm({ configured, scope }: { configured: boolean; scope: string }) {
+  const [open, setOpen] = useState(false);
+  const [config, setConfig] = useState<Configuration | null>();
+  const requestSeq = useRef(0);
+  const reload = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    try {
+      const value = await getMediaServerSettingsAction(scope);
+      if (seq === requestSeq.current) setConfig(value);
+      return value;
+    } catch {
+      if (seq === requestSeq.current) setConfig(null);
+      return null;
+    }
+  }, [scope]);
+  const patchChannel = useCallback((channel: Channel, patch: Configuration[Channel], nextDelay?: number) => {
+    setConfig(prev => prev ? {
+      ...prev,
+      ...(nextDelay !== undefined ? { delaySeconds: nextDelay } : {}),
+      [channel]: patch,
+    } : prev);
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    void reload();
+    return () => { requestSeq.current += 1; };
+  }, [open, reload]);
+  return <>
+    <Row icon={RefreshCw} name="外部媒体服务器" hint="Emby、Jellyfin、Plex 与 Webhook" onClick={() => setOpen(true)}>
+      {configured && <small>已配置</small>}
+    </Row>
+    {open && <SettingsDialog title="外部媒体服务器" body="新视频入库后通知刷新。" onClose={() => { setOpen(false); setConfig(undefined); }}>
+      {config ? <MediaServerEditor config={config} reload={reload} onPatchChannel={patchChannel} /> :
+        config === undefined ? <p role="status">正在读取配置…</p> :
+          <p className="notice warn" role="alert">暂时无法读取设置。<button type="button" onClick={() => void reload()}>重试</button></p>}
+    </SettingsDialog>}
+  </>;
 }

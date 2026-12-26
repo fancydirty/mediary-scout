@@ -1,3 +1,8 @@
+import { NextRequest } from "next/server";
+import { randomBytes } from "node:crypto";
+import * as tunnel from "./remote-access";
+import { REMOTE_SESSION_COOKIE } from "./request-boundary";
+import { proxy } from "../proxy";
 import type { RemoteIngressOptions } from "./remote-ingress";
 import { EventEmitter, on } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
@@ -5,10 +10,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY } from "@media-track/workflow";
+import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import { advertisedLanOrigin, authorizeRemoteRequest, localControlOrigin, revokeRemoteBrowsers, remoteBrowsers } from "./remote-identity";
 import { RemoteAccess, supportsRemoteAccess } from "./remote-access";
 import type { OpenTunnelClientEvent, OpenTunnelPromiseClient } from "@opentunnel/client";
+
+const request = vi.hoisted(() => ({ headers: new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => request.headers }));
+vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
+vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
+vi.mock("@media-track/workflow", async load => {
+  const workflow = await load<typeof import("@media-track/workflow")>();
+  return { ...workflow, fetchDistilledModelCatalog: async () => workflow.BUILTIN_FALLBACK_CATALOG };
+});
 
 const origin = "https://unit.example";
 const lan = "http://192.168.3.19:3300";
@@ -22,6 +36,8 @@ function deferred<T>() {
 }
 
 afterEach(async () => {
+  request.headers = new Headers();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const s of services.splice(0)) await s.shutdown();
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
@@ -86,10 +102,9 @@ describe("remote access", () => {
   });
 });
 
-async function fixture() {
+async function fixture(repo: WorkflowRepository = new InMemoryWorkflowRepository()) {
   const directory = await mkdtemp(path.join(tmpdir(),"remote-qa-"));
   dirs.push(directory);
-  const repo = new InMemoryWorkflowRepository();
   const accountId = DEFAULT_ACCOUNT_ID;
   if (!await repo.getAccountById(accountId)) await repo.createAccount({
     id: accountId, username: "default", passwordHash:"", isOwner:true, createdAt:"t", groupId:null,
@@ -262,3 +277,197 @@ it("never retries permission loss at startup, but distinguishes a temporary DB o
   expect(b.status()).toMatchObject({ enabled: false, phase: "off", address: null });
   expect(f.connect).toHaveBeenCalledTimes(1);
 });
+
+// Exercise the real password, storage, vault, request and action boundaries.
+// Only the tunnel transport, catalog and connector manifest stay offline.
+it("R3.42 gives LAN, OpenTunnel and proxy owners the same host controls and enforces the signed lifetimes", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "owner-remote-"));
+  dirs.push(dataDir);
+  vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", path.join(dataDir, "owner.db"));
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", dataDir);
+  vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", origin);
+  vi.stubEnv("MEDIA_TRACK_REMOTE_ACCESS", "1");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+  vi.stubEnv("MEDIA_TRACK_DESKTOP", "0");
+  const rt = await import("./workflow-runtime");
+  const repo = rt.getWorkflowRepository(), account = DEFAULT_ACCOUNT_ID;
+  const f = await fixture(repo);
+  const service = f.make();
+  vi.spyOn(tunnel, "remoteAccess").mockReturnValue(service);
+  const { POST: change } = await import("../app/api/auth/password/route");
+  const { POST: login } = await import("../app/api/auth/login/route");
+  const { POST: remote } = await import("../app/api/remote-access/route");
+  const { resolveCurrentIsOwner } = await import("./settings-attention-server");
+  const { canManageNasUpdates } = await import("./update-permissions");
+  const { saveAutoUpdateAction } = await import("../app/update-actions");
+  const { prepareLlmRequest } = await import("./llm-request");
+  const { readModelCenter, getEnabledConnection, modelCenterView } = await import("./llm-model-center");
+  const { readCredential } = await import("./llm-vault");
+  const { cueMemoryScope } = await import("./cue/memory-scope");
+  const { addOrUpdateConnector } = await import("./connector-registry");
+  const actions = await import("../app/actions");
+  const password = randomBytes(18).toString("hex");
+  const headers = (url: string, entry?: "proxy" | "opentunnel") => new Headers({
+    host: new URL(url).host, origin: url, "content-type": "application/json",
+    ...(entry && { "x-forwarded-proto": "https", "x-mediary-remote": entry }),
+  });
+  function post(route: string, body: unknown, h = request.headers) {
+    request.headers = h;
+    return new NextRequest(new URL(route, h.get("origin")!), { method: "POST", headers: h, body: JSON.stringify(body) });
+  }
+  const refused: Headers[] = [];
+  async function denied(h: Headers) {
+    request.headers = h;
+    expect(await rt.getCurrentAccountId()).toBe(rt.UNAUTHENTICATED_ACCOUNT_ID);
+    expect(await resolveCurrentIsOwner()).toBe(false);
+    expect(await canManageNasUpdates()).toBe(false);
+    expect((await actions.saveDailySweepTimesAction(["23:57"])).success).toBe(false);
+    expect((await actions.savePushSettingsAction({ serverchan: "denied" })).success).toBe(false);
+    expect((await actions.getVirtualEmbyTokenAction()).ok).toBe(false);
+    expect((await prepareLlmRequest(post("/api/llm/models", {})) as Response).status).toBe(401);
+  }
+  try {
+    expect((await change(post("/api/auth/password", { password }, headers(origin, "proxy")))).status).toBe(403);
+    expect((await remote(post("/api/remote-access", { action: "enable" }, headers(lan)))).status).toBe(409);
+    expect((await change(post("/api/auth/password", { password }, headers(lan)))).status).toBe(200);
+    expect((await remote(post("/api/remote-access", { action: "enable" }))).status).toBe(200);
+    await nextTurn();
+    const address = service.status().address!;
+    expect(address).toMatch(/\.opentunnel\.xyz$/);
+    expect((await change(post("/api/auth/password", { clear: true }))).status).toBe(409);
+    const connector = await addOrUpdateConnector(repo, account, { baseUrl: "https://source.example/v1" }, {
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async () => Response.json({ protocol: "mediary-connector", protocolVersion: 1, name: "Source", version: "1.0.0",
+        capabilities: { media: ["115"], subtitles: "text-v1" } }),
+    });
+    if (!connector.ok) throw new Error("Test connector missing");
+    const sessions = [headers(lan)];
+    for (const [entry, url] of [["opentunnel", address], ["proxy", origin]] as const) {
+      const h = headers(url, entry);
+      refused.push(h, new Headers([...h, ["cookie", "mt_session=obsolete"]]));
+      for (const remember of [false, true]) {
+        const response = await login(post("/api/auth/login", { password, remember }, h));
+        expect(response.status, entry).toBe(200);
+        const cookie = response.cookies.get(REMOTE_SESSION_COOKIE)!;
+        expect(cookie.secure && cookie.httpOnly).toBe(true);
+        expect(cookie.maxAge).toBe(remember ? 2592000 : undefined);
+        const valid = new Headers(h);
+        valid.set("cookie", REMOTE_SESSION_COOKIE + "=" + cookie.value);
+        const row = await rt.currentBrowser(valid);
+        expect(row?.remoteEntry).toBe(entry);
+        expect(Date.parse(row!.expiresAt) - Date.parse(row!.createdAt)).toBe(remember ? 2592000000 : 28800000);
+        const foreign = headers(entry === "proxy" ? address : origin, entry === "proxy" ? "opentunnel" : "proxy");
+        foreign.set("cookie", valid.get("cookie")!);
+        const stale = new Headers(h);
+        stale.set("cookie", "mt_session=" + cookie.value);
+        refused.push(foreign, stale);
+        sessions.push(valid);
+      }
+    }
+    for (const [i, h] of sessions.entries()) {
+      request.headers = h;
+      const actionHeaders = new Headers(h);
+      actionHeaders.set("next-action", "settings");
+      expect((await proxy(post("/settings", {}, actionHeaders))).headers.get("x-middleware-next")).toBe("1");
+      expect(await resolveCurrentIsOwner()).toBe(true);
+      expect(await canManageNasUpdates()).toBe(true);
+      expect(await rt.requireAuthenticatedAccountId()).toBe(account);
+      const tag = "local-" + i, key = "isolated-model-token-" + i, time = "0" + i + ":00";
+      const result = await actions.saveLlmConfigAction({ baseURL: "http://127.0.0.1:11434/v1", modelId: tag, apiKey: key });
+      expect(result).toMatchObject({ success: true });
+      const { state } = await readModelCenter(repo, account);
+      expect(modelCenterView(state).routing.defaultRef?.modelId).toBe(tag);
+      expect(JSON.stringify(modelCenterView(state))).not.toContain(key);
+      expect(await readCredential(repo, account, getEnabledConnection(state, state.routing.defaultRef!)!)).toBe(key);
+      const prepared = await prepareLlmRequest(post("/api/llm/models", {}));
+      expect("apiKey" in prepared && prepared.apiKey === key).toBe(true);
+      const enabled = i % 2 === 1;
+      expect((await actions.toggleConnectorAction({ connectorId: connector.item.id, enabled })).ok).toBe(true);
+      const sources = await actions.getSourceEditorAction("connector", cueMemoryScope(repo, account));
+      expect(sources).toMatchObject({ ok: true, connectors: [{ enabled }] });
+      await repo.upsertConnectedStorage({ id: tag, accountId: account, provider: "quark", providerUid: "user-" + i,
+        payload: {}, createdAt: new Date().toISOString() });
+      expect(await actions.settingsDriveAnchorAction(tag)).toBe(tag);
+      expect((await actions.unbindStorageAction(tag)).ok).toBe(true);
+      expect(await repo.listConnectedStorages(account)).toHaveLength(0);
+      expect((await actions.saveAssrtTokenAction(tag)).success).toBe(true);
+      expect(await repo.getAccountSetting(account, rt.ASSRT_TOKEN_SETTING_KEY)).toBe(tag);
+      expect((await actions.saveDailySweepTimesAction([time])).success).toBe(true);
+      expect(await rt.getDailySweepTimes(repo)).toEqual([time]);
+      expect((await actions.savePushSettingsAction({ serverchan: tag })).success).toBe(true);
+      expect(await repo.getAccountSetting(account, "push_serverchan")).toBe(tag);
+      expect((await actions.setVirtualEmbyEnabledAction(true)).ok).toBe(true);
+      const rotated = await actions.regenerateVirtualEmbyTokenAction();
+      expect(rotated.ok && !!rotated.token).toBe(true);
+      expect((await actions.getVirtualEmbyTokenAction()).token === rotated.token).toBe(true);
+      expect((await saveAutoUpdateAction(true, time)).ok).toBe(true);
+      expect(await rt.getAutoUpdateSettings(repo)).toEqual({ enabled: true, time });
+    }
+    for (const h of refused) await denied(h);
+    for (const h of sessions.slice(1)) {
+      const other = new Headers(h);
+      other.set("origin", "https://foreign.example");
+      other.set("next-action", "settings");
+      expect((await proxy(post("/settings", {}, other))).status).toBe(403);
+      expect((await actions.savePushSettingsAction({ serverchan: "forbidden" })).success).toBe(false);
+      expect((await prepareLlmRequest(post("/api/llm/models", {})) as Response).status).toBe(403);
+    }
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "1");
+    expect((await login(post("/api/auth/login", { password }, sessions[1]))).status).toBe(403);
+    expect(await canManageNasUpdates()).toBe(false);
+    await expect(actions.saveDailySweepTimesAction(["23:57"])).rejects.toThrow(/只读/);
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    expect((await change(post("/api/auth/password", { password: password + "2" }, sessions[1]))).status).toBe(200);
+    for (const h of sessions.slice(1)) await denied(h);
+    expect(await repo.getAccountSetting(account, "push_serverchan")).toBe("local-4");
+    expect(await rt.getDailySweepTimes(repo)).toEqual(["04:00"]);
+  } finally {
+    await service.shutdown();
+    if ("close" in repo && typeof repo.close === "function") await repo.close();
+  }
+}, 30000);
+
+it("R3.43 reloads a paid B after unpaid A leaves without reassigning the installation's tunnel", async () => {
+  const { managedFixture } = await import("./sync/test-worker");
+  const { second } = await import("../../../packages/workflow/tests/fixtures/cinema.js");
+  const site = await managedFixture();
+  const nas = site.device("nas");
+  const f = await fixture(nas.repo);
+  const access = f.make();
+  try {
+    await nas.repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "fixture-password-hash");
+    await access.enable(lan);
+    await nextTurn();
+    const remote = await access.reconcile();
+    expect(remote.phase).toBe("online");
+    await nas.login(site.address);
+    const first = await nas.s.accountView();
+    expect(first).toMatchObject({ email: site.address, accountState: "inactive", enabled: false });
+    expect(await access.reconcile()).toEqual(remote);
+    await nas.s.action({ op: "leave" });
+    expect((await nas.s.accountView()).email).toBeUndefined();
+    site.f.pay();
+    await nas.login(second);
+    const paid = await nas.s.accountView();
+    expect(paid).toMatchObject({ email: second, accountState: "active", enabled: false, passEnd: site.f.state.passEnd });
+    expect(paid.scope).not.toBe(first.scope);
+    await expect(nas.s.accountView(first)).rejects.toMatchObject({ code: "partition_changed" });
+    await access.shutdown();
+    await nas.s.close();
+    const reloaded = nas.open();
+    const after = await reloaded.accountView();
+    expect(after).toMatchObject({ email: second, accountState: "active", passEnd: site.f.state.passEnd });
+    expect(JSON.stringify(after)).not.toContain(site.address);
+    const resumed = new RemoteAccess({ directory: f.directory, port: 3000, repo: reloaded.repository });
+    services.push(resumed);
+    expect(await resumed.reconcile()).toMatchObject({ enabled: true, address: remote.address });
+    expect(f.ensure).toHaveBeenCalledTimes(1);
+    expect(f.connect).toHaveBeenCalledTimes(1);
+    await reloaded.action({ op: "leave" });
+    expect((await reloaded.accountView()).email).toBeUndefined();
+  } finally {
+    await access.shutdown();
+    await site.close();
+  }
+}, 30000);

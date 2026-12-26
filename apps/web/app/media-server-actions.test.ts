@@ -5,6 +5,8 @@ const state = {
   isOwner: true,
   accountId: "acct_default",
   settings: new Map<string, string>(),
+  failBatch: false,
+  onBeforeGuardedCommit: null as null | (() => void),
 };
 
 vi.mock("../lib/demo-mode", () => ({
@@ -31,6 +33,24 @@ vi.mock("../lib/workflow-runtime", () => ({
   getWorkflowRepository: () => ({
     getAccountSetting: async (accountId: string, key: string) =>
       state.settings.get(`${accountId}:${key}`) ?? null,
+    setAccountSettingsBatch: async (accountId: string, entries: { key: string; value: string }[]) => {
+      if (state.failBatch) throw new Error("private-token");
+      for (const { key, value } of entries) state.settings.set(accountId + ":" + key, value);
+    },
+    compareAndSetAccountSettingsGuarded: async (
+      accountId: string,
+      guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+      entries: ReadonlyArray<{ key: string; value: string }>,
+    ) => {
+      state.onBeforeGuardedCommit?.();
+      for (const guard of guards) {
+        const current = state.settings.get(`${accountId}:${guard.key}`) ?? null;
+        if (current !== guard.expectedValue) return false;
+      }
+      if (state.failBatch) throw new Error("private-token");
+      for (const { key, value } of entries) state.settings.set(accountId + ":" + key, value);
+      return true;
+    },
     setAccountSetting: async (accountId: string, key: string, value: string) => {
       state.settings.set(`${accountId}:${key}`, value);
     },
@@ -122,4 +142,60 @@ describe("media server settings actions (owner-gated)", () => {
     expect(state.settings.get("acct_default:media_server_emby_url")).toBe("");
     expect(state.settings.get("acct_default:media_server_emby_api_key")).toBe("");
   });
+});
+
+it("rolls back the entire server, key and delay on failed save and failed clear", async () => {
+  state.isOwner = true;
+  state.settings.clear();
+  await saveMediaServerSettingsAction({ embyUrl: "https://media.example", embyApiKey: "original", delaySeconds: 30 });
+  const original = new Map(state.settings);
+  state.failBatch = true;
+  try {
+    const save = await saveMediaServerSettingsAction({ embyUrl: "https://new.example", embyApiKey: "replacement", delaySeconds: 15 });
+    expect(save.success).toBe(false);
+    expect(save.message).not.toContain("private-token");
+    expect(state.settings).toEqual(original);
+    expect((await clearMediaServerChannelAction("emby")).success).toBe(false);
+    expect(state.settings).toEqual(original);
+  } finally { state.failBatch = false; }
+});
+
+it("tests only the selected service and reports a rejected HTTP response without overwriting saved state", async () => {
+  state.isOwner = true;
+  state.settings.clear();
+  await saveMediaServerSettingsAction({
+    embyUrl: "https://emby.example", embyApiKey: "saved", jellyfinUrl: "https://other.example", jellyfinApiKey: "other-key",
+    webhookUrl: "https://notify.example/target?key=private",
+  });
+  const original = new Map(state.settings);
+  const probe = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("private", { status: 502 }));
+  try {
+    const status = await testMediaServerRefreshAction({ embyUrl: "https://emby.example" }, "emby");
+    expect(status.success).toBe(false);
+    expect(status.message).toContain("502");
+    expect(status.message).not.toContain("private");
+    expect(probe.mock.calls.map(call => String(call[0]))).toEqual(["https://emby.example/Library/Refresh"]);
+    expect(state.settings).toEqual(original);
+  } finally { probe.mockRestore(); }
+});
+
+it("rejects stale media server saves that would pair URL A with a concurrently saved key B", async () => {
+  state.isOwner = true;
+  state.accountId = "acct_default";
+  state.settings.clear();
+  await saveMediaServerSettingsAction({ embyUrl: "https://a.example", embyApiKey: "key_a" });
+  state.onBeforeGuardedCommit = () => {
+    state.settings.set("acct_default:media_server_emby_url", "https://b.example");
+    state.settings.set("acct_default:media_server_emby_api_key", "key_b");
+    state.onBeforeGuardedCommit = null;
+  };
+  try {
+    const stale = await saveMediaServerSettingsAction({ embyUrl: "https://a.example/emby" });
+    expect(stale.success).toBe(false);
+    expect(stale.message).toContain("已在别处更新");
+    expect(state.settings.get("acct_default:media_server_emby_url")).toBe("https://b.example");
+    expect(state.settings.get("acct_default:media_server_emby_api_key")).toBe("key_b");
+  } finally {
+    state.onBeforeGuardedCommit = null;
+  }
 });

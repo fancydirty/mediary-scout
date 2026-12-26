@@ -1,3 +1,4 @@
+import { canManageCinema } from "../../../../lib/sync/access";
 import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
 import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { subtitleVariant } from "../../../../lib/subtitle-selection";
@@ -172,7 +173,10 @@ export async function GET(
   }
   const playbackTokens: Record<string, string> = {};
   const hasAuthenticatedAccount = Boolean(accountId && accountId !== "acct_unauthenticated");
-  const mode = !demo && hasAuthenticatedAccount ? await playbackMode(repo, allowProxyStreams) : "off";
+  const playback = !demo && hasAuthenticatedAccount ? await playbackMode(repo, allowProxyStreams) : "off";
+  // A restricted Web seat cannot mint server tickets. Native desktop playback
+  // uses item-scoped local tickets even when the device is a viewer.
+  const mode = playback === "server" && !await canManageCinema(accountId, repo) ? "off" : playback;
   const canStream = mode !== "off";
 
   const mediaType: MediaType = view.kind === "movie" ? "movie" : (view.mediaType ?? "tv");

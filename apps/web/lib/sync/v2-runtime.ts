@@ -15,7 +15,7 @@ const shared = globalThis as typeof globalThis & {
   __mediaryDirectoryTreeCache?: { clear(): void };
   __mediaryCatalogCache?: { invalidate(accountId?: string): void };
   __mediaryLocalTmdbImageCache?: unknown;
-  __mediaryVirtualEmbyActiveAborts?: Set<AbortController>;
+  __mediaryVirtualEmbyActiveAborts?: Map<string, { controller: AbortController; scanning: boolean }>;
   __mediaryVirtualEmbyBackfillJobs?: { clear(): void };
 };
 
@@ -25,7 +25,7 @@ function invalidate() {
   shared.__mediaryCatalogCache?.invalidate();
   delete shared.__mediaryCatalogCache;
   delete shared.__mediaryLocalTmdbImageCache;
-  for (const scan of shared.__mediaryVirtualEmbyActiveAborts ?? []) scan.abort();
+  for (const scan of shared.__mediaryVirtualEmbyActiveAborts?.values() ?? []) scan.controller.abort();
   shared.__mediaryVirtualEmbyBackfillJobs?.clear();
 }
 

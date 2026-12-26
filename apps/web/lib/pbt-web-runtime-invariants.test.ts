@@ -25,6 +25,7 @@ import * as runtime from "./workflow-runtime";
 vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("./workflow-runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("./workflow-runtime")>(),
+  getWorkflowRepository: () => new InMemoryWorkflowRepository(),
   hasLoginPassword: vi.fn(),
   setSingleUserPassword: vi.fn(),
   clearSingleUserPassword: vi.fn(),
@@ -431,11 +432,12 @@ it("allows only same-origin, non-demo password mutations with the required local
       body: JSON.stringify(clear ? { clear: true } : { password: "new-password" }),
     }));
     const forbidden = !sameOrigin || demoMode || (hasPassword === false && cloudflareHeader !== null);
-    const allowed = !forbidden && hasPassword !== "unknown" && isAuthenticated;
+    const blockedRemoteClear = !forbidden && hasPassword !== "unknown" && isAuthenticated && clear && cloudflareHeader !== null;
+    const allowed = !forbidden && hasPassword !== "unknown" && isAuthenticated && !blockedRemoteClear;
     expect(set).toHaveBeenCalledTimes(Number(allowed && !clear));
     expect(unset).toHaveBeenCalledTimes(Number(allowed && clear));
     expect(stored).toBe(allowed ? (clear ? null : "new-password") : initial);
-    expect(response.status).toBe(allowed ? 200 : forbidden ? 403 : hasPassword === "unknown" ? 503 : 401);
+    expect(response.status).toBe(allowed ? 200 : forbidden ? 403 : hasPassword === "unknown" ? 503 : !isAuthenticated ? 401 : 409);
   }), options);
 });
 

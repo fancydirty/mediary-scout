@@ -298,11 +298,12 @@ describe("CinemaShell nav reorder + FeedClient + TrackingTimeline + FeedSideChat
 
     const offline = renderToStaticMarkup(
       createElement(CinemaOverlayProvider, null, createElement(FeedClient, {
-        initialData: { ...data, frozenDrives: [{ id: "one", label: "家庭网盘" }] },
+        initialData: { ...data, frozenDrives: [{ id: "ref_masked_115", label: "99•••22" }] },
       })),
     );
-    expect(offline).toContain("家庭网盘已掉线");
-    expect(offline).toContain('href="/settings?tab=drives#drive-one"');
+    expect(offline).toContain("99•••22已掉线");
+    expect(offline).toContain('href="/settings?tab=drives#drive-ref_masked_115"');
+    expect(offline).not.toContain("9988776655443322");
     expect(html).not.toContain("重新绑定");
     // 1. >3 ranges not truncated at 3: 6 ranges rendered inline + "+1 段" toggle!
     expect(html).toContain("追更与入库");

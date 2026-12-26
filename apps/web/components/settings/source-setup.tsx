@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, Copy, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { copyText } from "../../lib/copy-text";
 import { sourceSetupPrompt } from "../../lib/source-setup-prompt";
 import { useRouter } from "../../lib/use-router";
@@ -46,8 +46,8 @@ function setupInstructionText(opts: { ticket: boolean; copied: boolean; agentOri
   return "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。";
 }
 
-export function SourceSetup({ desktop, agentOrigin, missing, repair, children, configured, publicSearch }: {
-  desktop: boolean; agentOrigin: string | null; missing: string[]; repair: boolean; children: ReactNode; configured: boolean; publicSearch?: boolean;
+export function SourceSetup({ desktop, agentOrigin, missing, repair, publicSearch, forceShow = false }: {
+  desktop: boolean; agentOrigin: string | null; missing: string[]; repair: boolean; publicSearch?: boolean; forceShow?: boolean;
 }) {
   const router = useRouter();
   const [grant, setGrant] = useState<Grant>();
@@ -62,7 +62,9 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
   const ticket = active?.ticket;
   const approved = active?.status === "approved";
   const needsSetup = missing.length > 0 || repair;
-  const offer = needsSetup || !!active;
+  const offer = needsSetup || !!active || forceShow;
+
+  useEffect(() => () => { generation.current++; }, []);
 
   useEffect(() => {
     if (desktop || !agentOrigin) return;
@@ -130,8 +132,9 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
         if (desktop) text = sourceSetupPrompt(repair);
         else {
           const next = active ?? await pair("begin");
+          if (!active) remember(next.ticket);
           if (current !== generation.current) return;
-          setGrant(next); remember(next.ticket);
+          setGrant(next);
           text = sourceSetupPrompt(repair, { origin: agentOrigin!, ticket: next.ticket });
         }
         setPrompt(text);
@@ -145,6 +148,7 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
         requestAnimationFrame(() => promptField.current?.select());
       }
     } catch (e) {
+      if (current !== generation.current) return;
       setError(e instanceof Error && e.message === "busy" ? "另一个窗口正在配对，请先在那里结束授权。" :
         "暂时无法配对，请在影院主机或局域网内重试。");
     } finally { if (current === generation.current) setBusy(false); }
@@ -209,11 +213,6 @@ export function SourceSetup({ desktop, agentOrigin, missing, repair, children, c
           </div>
         </div>
       )}
-      {/* Each service owns its disclosure so #source-list is always directly reachable. */}
-      <div className="m2-service-list">
-        {offer && !configured && <h3 className="text-sm font-medium text-ink-2">自己配置</h3>}
-        {children}
-      </div>
     </>
   );
 }

@@ -247,7 +247,9 @@ export function CinemaWebPlayer({
   const vttRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [prefs, setPrefs] = useState(readWebPlayerPreferences);
+  const [defaults, setDefaults] = useState(readWebPlayerPreferences);
+  const [override, setOverride] = useState<{ itemId: string; values: Partial<typeof defaults> }>();
+  const prefs = override?.itemId === itemId ? { ...defaults, ...override.values } : defaults;
   const [subtitleOpen, setSubtitleOpen] = useState(false);
   const [moreSubtitles, setMoreSubtitles] = useState(false);
   const [failedTracks, setFailedTracks] = useState<string[]>([]);
@@ -275,7 +277,7 @@ export function CinemaWebPlayer({
 
   const [temporaryRate, setTemporaryRate] = useState<{ itemId: string; rate: number } | null>(null);
   const playbackRate = temporaryRate?.itemId === itemId ? temporaryRate.rate : prefs.speed;
-  useLayoutEffect(() => { setTemporaryRate(null); }, [itemId]);
+  useLayoutEffect(() => { setTemporaryRate(null); setOverride(undefined); }, [itemId]);
   const [shouldAutoPlay, setShouldAutoPlay] = useState(true);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const [reload, setReload] = useState<{ url: string; nonce: number } | null>(null);
@@ -309,12 +311,22 @@ export function CinemaWebPlayer({
 
   const updatePrefs = useCallback((patch: Parameters<typeof saveWebPlayerSubtitlePreferences>[0]) => {
     try {
-      saveWebPlayerSubtitlePreferences(patch);
+      // HUD size and track selection belong to this item only. The renderer
+      // preference is independent of the browser's playback defaults.
+      if (patch.preferStyledAss !== undefined) saveWebPlayerSubtitlePreferences({ preferStyledAss: patch.preferStyledAss });
     } catch {
       // In-player changes remain available for the session when storage is blocked.
     }
-    setPrefs((prev) => ({ ...prev, ...patch }));
-  }, []);
+    if (patch.preferStyledAss !== undefined) {
+      const { preferStyledAss } = patch;
+      setDefaults(prev => ({ ...prev, preferStyledAss }));
+    }
+    const itemPatch = { ...patch };
+    delete itemPatch.preferStyledAss;
+    if (Object.keys(itemPatch).length > 0) {
+      setOverride(prev => ({ itemId, values: { ...(prev?.itemId === itemId ? prev.values : {}), ...itemPatch } }));
+    }
+  }, [itemId]);
 
   const selectSubtitle = useCallback((id: string | null) => {
     manualSubSelectionRef.current = true;

@@ -24,8 +24,11 @@ const ActivePanel = createContext(true);
 
 // Keep the streamed section marker for capability discovery, but do not
 // mount live account effects while another settings section is open.
-export function ActiveSettingsContent({ children }: { children: ReactNode }) {
-  return useContext(ActivePanel) ? children : null;
+export function ActiveSettingsContent({ children, persist = false }: { children: ReactNode; persist?: boolean }) {
+  const active = useContext(ActivePanel);
+  const [visited, setVisited] = useState(active);
+  if (active && !visited) setVisited(true);
+  return active || (persist && visited) ? children : null;
 }
 
 const tabIcons = {
@@ -50,17 +53,13 @@ function decodeHashId(hash: string): string {
 export function revealSettingsHash(panel: HTMLElement, hash: string): boolean {
   const id = decodeHashId(hash);
   if (!id) return false;
-  const target = panel.ownerDocument.getElementById(id);
-  if (!target || !panel.contains(target)) return false;
-  let current: HTMLElement | null = target;
-  while (current && current !== panel) {
-    if (current instanceof HTMLDetailsElement) current.open = true;
-    current = current.parentElement;
-  }
-  const focus = target.querySelector<HTMLElement>(":scope > summary") ?? target;
-  if (focus.tabIndex < 0 && !focus.hasAttribute("tabindex")) focus.tabIndex = -1;
-  focus.focus({ preventScroll: true });
+  const check = id === "source-check" ? panel.querySelector<HTMLElement>("[data-source-check]") : null;
+  const target = panel.ownerDocument.getElementById(check?.dataset.sourceCheck ?? id);
+  if (!target || !panel.contains(target) || target.dataset?.settingsOpen === "pending") return false;
+  if (target.tabIndex < 0 && !target.hasAttribute("tabindex")) target.tabIndex = -1;
+  target.focus({ preventScroll: true });
   target.scrollIntoView({ block: "start" });
+  if (target.dataset?.settingsOpen === "ready") target.click();
   return true;
 }
 
@@ -121,6 +120,7 @@ export function SettingsTabs(props: {
   const observedRefs = useRef(new Map<ObservedSettingsTabId, HTMLDivElement | null>());
   const [observedVisible, setObservedVisible] = useState<SettingsTabVisibility>({});
   const [hash, setHash] = useState<string | undefined>(undefined);
+  const [hashReady, setHashReady] = useState(false);
   const [revealCount, setRevealCount] = useState(0);
   const showModels = !props.viewer && hash === "#llm";
   const restore = useRef<{ y: number; focus?: string; focused?: boolean } | null>(null);
@@ -129,7 +129,10 @@ export function SettingsTabs(props: {
     // Hash 只能挂载后读 + 订阅变化：SSR 渲染不知道 hash，若用 lazy initializer
     // 从 window.location.hash 初始化会造成 hydration mismatch——一帧回落是
     // hydration-safe 的代价。
-    const readHash = () => setHash(window.location.hash || undefined);
+    const readHash = () => {
+      setHash(window.location.hash || undefined);
+      setHashReady(true);
+    };
     readHash();
     const onBack = (e: PopStateEvent) => {
       const position = e.state?.settingsPosition;
@@ -238,7 +241,10 @@ export function SettingsTabs(props: {
         stop();
       };
     }
-    if (restoreSettingsPosition(panel, null, hash, props.viewer)) return;
+    const effectiveHash = hashReady ? hash : (window.location.hash || undefined);
+    const destination = active === "drives" && searchParams.get("check") === "sources" &&
+      (!effectiveHash || effectiveHash === "#sources") ? "#source-check" : effectiveHash;
+    if (restoreSettingsPosition(panel, null, destination, props.viewer)) return;
     let disposed = false;
     let observer: MutationObserver | undefined;
     let timeout: number | undefined;
@@ -251,15 +257,15 @@ export function SettingsTabs(props: {
       window.removeEventListener("keydown", stop);
     };
     observer = new MutationObserver(() => {
-      if (!disposed && restoreSettingsPosition(panel, null, hash, props.viewer)) stop();
+      if (!disposed && restoreSettingsPosition(panel, null, destination, props.viewer)) stop();
     });
-    observer.observe(panel, { childList: true, subtree: true });
+    observer.observe(panel, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-settings-open"] });
     timeout = window.setTimeout(stop, 5_000);
     window.addEventListener("wheel", stop, { once: true, passive: true });
     window.addEventListener("pointerdown", stop, { once: true, passive: true });
     window.addEventListener("keydown", stop, { once: true });
     return stop;
-  }, [active, hash, props.viewer, revealCount, searchParams, showModels]);
+  }, [active, hash, hashReady, props.viewer, revealCount, searchParams, showModels]);
 
   function rememberPosition(trigger?: string) {
     const id = trigger || document.activeElement?.id;
@@ -416,7 +422,8 @@ export function SettingsTabs(props: {
             id={`settings-panel-${panel.id}`}
             role="tabpanel"
             aria-labelledby={`settings-tab-${panel.id}`}
-            className="[&:not([hidden])]:flex [&:not([hidden])]:flex-col [&:not([hidden])]:gap-6"
+            className={panel.id === "sync" || panel.id === "cue"
+              ? "[&:not([hidden])]:flex [&:not([hidden])]:flex-col" : "settings-view"}
             ref={
               isObserved(panel.id)
                 ? (node) => {
@@ -426,7 +433,9 @@ export function SettingsTabs(props: {
             }
             hidden={active !== panel.id}
           >
-            <ActivePanel.Provider value={active === panel.id}>{panel.content}</ActivePanel.Provider>
+            <ActivePanel.Provider value={active === panel.id}>
+              {(active === panel.id || isObserved(panel.id)) && panel.content}
+            </ActivePanel.Provider>
           </div>
         ))}
       </div>

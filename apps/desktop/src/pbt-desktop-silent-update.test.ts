@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APP_ID } from "./app-identity.js";
+import { readLocalDevicePreferences, writeLocalDevicePreferences } from "./device-preferences.js";
 import { DesktopUpdater, platformDownload, writableApp } from "./silent-update.js";
 import { parseLatestRelease, RELEASES_LATEST_URL, type DesktopUpdateState } from "./update-check.js";
 import { backupDatabase, bootOkReceiptPath, installPreparedUpdate, stopServerForUpdate, SWAP_APP } from "./update-install.js";
@@ -538,4 +539,47 @@ describe.skipIf(process.platform === "win32")("restart boundary", () => {
       mainDb.close();
     }
   });
+});
+
+it("keeps an opt-out through restart, checks manually without assets and resumes verified downloads after re-enabling", async () => {
+  const file = path.join(userData, "device-preferences.json");
+  writeLocalDevicePreferences(file, { ...readLocalDevicePreferences(file), autoDownloadUpdates: false });
+  const first = scenario();
+  const restart = scenario();
+  for (const check of [first, restart]) {
+    expect(await check.updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
+    expect(check.fetch.mock.calls.map(c => c[0])).toEqual([RELEASES_LATEST_URL]);
+    expect(check.run).not.toHaveBeenCalled();
+    expect(existsSync(check.stage)).toBe(false);
+  }
+  writeLocalDevicePreferences(file, { ...readLocalDevicePreferences(file), autoDownloadUpdates: true });
+  expect(await restart.updater.check()).toMatchObject({ status: "ready", canRestartToUpdate: true });
+  expect(restart.fetch.mock.calls.map(c => c[0])).toContain(mac.browser_download_url);
+});
+
+it("refuses automatic downloads on malformed preference JSON and invokes checked() when opted out mid-download", async () => {
+  const file = path.join(userData, "device-preferences.json");
+  await writeFile(file, '{"autoDownloadUpdates":');
+  const corrupt = scenario();
+  expect(await corrupt.updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
+  expect(corrupt.fetch.mock.calls.map(c => c[0])).toEqual([RELEASES_LATEST_URL]);
+
+  await writeFile(file, '{"autoDownloadUpdates":true}');
+  const checked = vi.fn();
+  const fetch = vi.fn(async (url: string) => {
+    if (url === RELEASES_LATEST_URL) return Response.json(release(mac));
+    updater.stopAutomaticDownload();
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(dmg);
+        controller.close();
+      },
+    }));
+  });
+  const updater = new DesktopUpdater({
+    platform: "darwin", isPackaged: true, currentVersion: "2026.1129.0", execPath, userData, fetch,
+  }, () => {}, checked);
+  expect(await updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
+  expect(checked).toHaveBeenCalledTimes(1);
+  expect(checked.mock.calls[0]?.[0]?.tag).toBe(tag);
 });

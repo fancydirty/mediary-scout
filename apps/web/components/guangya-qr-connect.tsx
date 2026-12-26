@@ -1,7 +1,8 @@
 "use client";
 
 import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
 import { useRouter } from "../lib/use-router";
 import { buildGuangYaQrContent } from "../lib/guangya-qr-content";
 import { Button } from "./ui/button";
@@ -33,28 +34,19 @@ function buttonIcon(phase: Phase) {
  * service_ticket；光鸭直接给 access_token + refresh_token。轮询期服务端不收
  * 任何状态 —— deviceCode 由本组件持有并回传，多实例部署行为一致。
  */
-export function GuangYaQrConnect() {
+export function GuangYaQrConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<Session | null>(null);
   const [message, setMessage] = useState<string>("");
-  const generation = useRef(0);
-
-  // Stop the poll loop when the panel unmounts (user switched brand / left the
-  // page). Without this the loop keeps hitting the token endpoint until the
-  // device code's own 120s expiry. Same guard as the quark/uc component.
-  useEffect(() => {
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
+  const begin = useDriveQr();
 
   async function start() {
-    const myGen = ++generation.current;
+    const signal = begin();
     setPhase("loading");
     setMessage("");
     try {
-      const res = await fetch(API, { method: "POST" });
+      const res = await fetch(API, { method: "POST", signal });
       const data = (await res.json()) as { ok: boolean; error?: string } & Partial<Session>;
       // userCode is required too: without it the QR resolves to a 404 in the
       // 光鸭 app (see buildGuangYaQrContent). Fail fast rather than render a
@@ -62,7 +54,7 @@ export function GuangYaQrConnect() {
       if (!data.ok || !data.deviceCode || !data.userCode || !data.verificationUrl) {
         throw new Error(data.error ?? "无法获取二维码");
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       const next: Session = {
         deviceCode: data.deviceCode,
         userCode: data.userCode,
@@ -72,22 +64,22 @@ export function GuangYaQrConnect() {
       };
       setSession(next);
       setPhase("waiting");
-      await pollLoop(next, myGen);
-    } catch (error) {
-      if (generation.current !== myGen) return;
+      await pollLoop(next, signal);
+    } catch {
+      if (signal.aborted) return;
       setPhase("error");
-      setMessage(error instanceof Error ? error.message : String(error));
+      setMessage("暂时无法生成二维码，请稍后再试。");
     }
   }
 
-  async function pollLoop(s: Session, myGen: number) {
+  async function pollLoop(s: Session, signal: AbortSignal) {
     // The server's own expires_in (120s) is authoritative; poll slightly past it
     // so a last-second approval is not missed.
     const deadline = Date.now() + (s.expiresIn + 5) * 1000;
     const waitMs = Math.max(1, s.interval) * 1000;
-    while (Date.now() < deadline && generation.current === myGen) {
+    while (Date.now() < deadline && !signal.aborted) {
       await new Promise((r) => setTimeout(r, waitMs));
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
 
       let status = "pending";
       let error: string | undefined;
@@ -95,9 +87,9 @@ export function GuangYaQrConnect() {
         // This call also BINDS on approval — the device code is single-use, so
         // the exchange has to happen in the same request that observes it.
         const res = await fetch(`${API}/status`, {
-          method: "POST",
+          method: "POST", signal,
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceCode: s.deviceCode }),
+          body: JSON.stringify({ deviceCode: s.deviceCode, expected }),
         });
         const data = (await res.json()) as { ok: boolean; status?: string; error?: string };
         if (data.ok && data.status) {
@@ -109,9 +101,10 @@ export function GuangYaQrConnect() {
           error = data.error || "登录失败，请重新生成二维码";
         }
       } catch {
-        // network blip — keep polling
+        // The single-use code may already have been exchanged. Never redeem it twice.
+        error = "未收到确认结果，请先刷新网盘列表再重试。";
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
 
       if (error) {
         setPhase("error");
@@ -130,7 +123,7 @@ export function GuangYaQrConnect() {
         return;
       }
     }
-    if (generation.current === myGen) {
+    if (!signal.aborted) {
       setPhase("expired");
       setMessage("等待超时，请重新生成二维码。");
     }
@@ -155,17 +148,9 @@ export function GuangYaQrConnect() {
         用光鸭 App 扫码登录；凭证持久化到本机数据库，过期时自动续期并保存。
       </p>
       {session && phase === "waiting" ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] px-5 py-6 text-center">
-          <div className="rounded-2xl bg-white p-3 shadow-sm">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`}
-              alt="光鸭云盘登录二维码"
-              className="block h-[184px] w-[184px] max-w-full object-contain"
-            />
-          </div>
-          <span className="m2-badge">用光鸭 App 扫码</span>
-        </div>
+        <LoginCode src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`} alt="光鸭云盘登录二维码">
+          {"用光鸭 App 扫码"}
+        </LoginCode>
       ) : null}
       {message ? (
         <p

@@ -1,3 +1,5 @@
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import { bindTestMembership } from "../../../../lib/sync/test-membership";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
@@ -23,6 +25,7 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
 });
 
 import { DELETE } from "./route";
+import * as runtime from "../../../../lib/workflow-runtime";
 import { revokeRemoteBrowsers } from "../../../../lib/remote-identity";
 
 function del(contentType: string, body: string): NextRequest {
@@ -40,6 +43,13 @@ function del(contentType: string, body: string): NextRequest {
 describe("DELETE /api/auth/session", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(runtime.getWorkflowRepository).mockReturnValue(new InMemoryWorkflowRepository());
+  });
+
+  it.each(["viewer", "standby", "quarantined"] as const)("prevents a former host from revoking browsers as %s", async role => {
+    bindTestMembership(runtime.getWorkflowRepository(), role);
+    expect((await DELETE(del("application/json", JSON.stringify({ key: "a".repeat(43) })))).status).toBe(403);
+    expect(revokeRemoteBrowsers).not.toHaveBeenCalled();
   });
 
   it("accepts case-insensitive JSON content-type with parameters", async () => {

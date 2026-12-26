@@ -9,8 +9,8 @@ import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 import { ConnectorCheckForm } from "./connector-check";
 
-export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configured }: {
-  baseURL: string; apiKeySet: boolean; configured: boolean;
+export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configured, onChanged }: {
+  baseURL: string; apiKeySet: boolean; configured: boolean; onChanged?: () => void;
 }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -27,17 +27,18 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configu
       const r = await runAction(
         () => saveProwlarrConfigAction({ baseURL, apiKey }),
         (msg) => {
-          setResult(`❌ ${msg}`);
+          setResult(`${msg}`);
           setTimeout(() => setResult(null), 3000);
         },
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.success ? "✅ 保存成功" : `❌ ${res.message ?? "保存失败"}`);
+      setResult(res.success ? "保存成功" : `${res.message ?? "保存失败"}`);
       if (res.success) {
         setBaseURL(res.baseURL);
         setApiKey("");
         setHasKey(res.apiKeySet);
+        onChanged?.();
         router.refresh();
       }
       setTimeout(() => setResult(null), 3000);
@@ -52,16 +53,18 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configu
       const r = await runAction(
         () => clearProwlarrConfigAction(),
         (msg) => {
-          setResult(`❌ ${msg}`);
+          setResult(`${msg}`);
           setTimeout(() => setResult(null), 3000);
         },
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.success ? "✅ 已清除" : `❌ ${res.message ?? "清除失败"}`);
+      setResult(res.success ? "已清除" : `${res.message ?? "清除失败"}`);
       if (res.success) {
         setHasKey(false);
+        setApiKey("");
         setBaseURL("");
+        onChanged?.();
         router.refresh();
       }
       setTimeout(() => setResult(null), 3000);
@@ -95,11 +98,11 @@ export function ProwlarrConfigForm({ baseURL: initialBaseURL, apiKeySet, configu
         />
       </div>
       <div className="flex flex-wrap items-center gap-2.5 pt-1">
-        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending}>
+        <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={isPending || !baseURL.trim()}>
           {isPending ? <LoaderCircle size={14} className="animate-spin" aria-hidden /> : <Check size={14} aria-hidden />}
           保存
         </Button>
-        {hasKey ? (
+        {hasKey || initialBaseURL ? (
           <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
             <Trash2 size={14} aria-hidden />
             清除

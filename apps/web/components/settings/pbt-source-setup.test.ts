@@ -23,7 +23,7 @@ vi.mock("react", async load => ({
     if (!(i in slots)) slots[i] = value;
     return [slots[i], (v: unknown) => { slots[i] = v; }];
   },
-  useEffect(effect: () => (() => void) | void, deps: unknown[]) {
+  useEffect(effect: () => (() => void) | void, deps: unknown[] = []) {
     const i = index++;
     const previous = slots[i] as unknown[] | undefined;
     if (previous && previous.length === deps.length && previous.every((v, n) => Object.is(v, deps[n]))) return;

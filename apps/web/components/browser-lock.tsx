@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { MediaryWordmark } from "./mediary-brand";
 import { Button } from "./ui/button";
 
@@ -24,6 +25,7 @@ export function lockBrowser(alreadyRevoked = false) {
 export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: string; expiresAt: string; children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>("open");
   const verify = useRef<() => void>(() => {});
+  const hiddenPortalsRef = useRef<Array<{ el: HTMLElement; hidden: boolean; inert: boolean; ariaHidden: string | null }>>([]);
   useEffect(() => {
     let generation = 0;
     let locking = false;
@@ -39,7 +41,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       }
     }
     function apply(next: Phase) {
-      if (disposed || (next === "locking" && settled)) return;
+      if (disposed || settled) return;
       if (next === "locking") {
         locking = true;
         ++generation;
@@ -53,8 +55,47 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
         ++generation;
         clearWatchdog();
       }
+      // Radix dialogs/popovers render in portals outside the hidden shell.
+      // Close or hide+inert only those portal nodes on failed verification,
+      // keeping the hidden, inert page mounted so unsaved edits survive retry.
+      const commit = () => {
+        if (next === "open") {
+          for (const saved of hiddenPortalsRef.current) {
+            saved.el.hidden = saved.hidden;
+            saved.el.inert = saved.inert;
+            if (saved.ariaHidden === null) saved.el.removeAttribute?.("aria-hidden");
+            else saved.el.setAttribute?.("aria-hidden", saved.ariaHidden);
+          }
+          hiddenPortalsRef.current = [];
+        } else if (next === "unreachable") {
+          if (typeof KeyboardEvent === "function") {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          }
+          const nodes = document.querySelectorAll?.(
+            '[role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]',
+          );
+          if (nodes && nodes.length > 0) {
+            const seen = new Set(hiddenPortalsRef.current.map(entry => entry.el));
+            for (const node of Array.from(nodes)) {
+              const el = node as HTMLElement;
+              if (seen.has(el)) continue;
+              hiddenPortalsRef.current.push({
+                el,
+                hidden: Boolean(el.hidden),
+                inert: Boolean(el.inert),
+                ariaHidden: el.getAttribute?.("aria-hidden") ?? null,
+              });
+              el.hidden = true;
+              el.inert = true;
+              el.setAttribute?.("aria-hidden", "true");
+            }
+          }
+        }
+        setPhase(next);
+      };
+      if (document.documentElement.dataset.browserHidden && next !== "open") flushSync(commit);
+      else commit();
       delete document.documentElement.dataset.browserHidden;
-      setPhase(next);
       if (next === "locked") location.replace("/login?locked=1");
     }
     function publish(next: "locking" | "retry" | "locked") {

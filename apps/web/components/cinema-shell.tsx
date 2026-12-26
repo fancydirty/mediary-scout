@@ -17,7 +17,7 @@ import { ActivityContext, useActivityPoll } from "./use-activity";
 import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
 import { ActivityIsland } from "./activity-island";
 import { CinemaDevices } from "./cinema-devices";
-import { DesktopUpdatePill } from "./desktop-update";
+import { DesktopUpdatePill, DesktopUpdateProvider } from "./desktop-update";
 import { CinemaAccountProvider, useCinemaAccount, type Status } from "./settings/sync-client";
 import { SyncDialogs } from "./settings/sync-dialogs";
 import { CinemaLock } from "./settings/cinema-lock";
@@ -234,6 +234,7 @@ function CinemaShellFrame({
   };
 
   return (
+    <DesktopUpdateProvider>
     <div className={`m2-shell${active === "cue" ? " m2-shell-cue" : ""}`}>
       <header className={`m2-topbar${scrolled ? " is-scrolled" : ""}`}>
         <div className="m2-topbar-inner">
@@ -310,5 +311,6 @@ function CinemaShellFrame({
         ))}
       </nav>
     </div>
+    </DesktopUpdateProvider>
   );
 }

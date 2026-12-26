@@ -41,7 +41,6 @@ const FALLBACK_MESSAGE = "操作失败了。刷新页面后再试一次。";
  * **⚠️ 失败时调用方通常还有状态机要复位。** 直接 `if (!r.ok) return;` 会吞掉
  * 本来在成功路径上做的收尾，例如：
  *
- * - `unbind-storage-button`：不复位 `confirming`，按钮永远停在「确认取消绑定」
  * - `patrol-now-button`：不跑 `router.refresh()`，也不清 note
  *
  * 这些不是可选的收尾，是**状态机复位**。每个调用点改造时要单独看一眼，
