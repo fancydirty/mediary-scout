@@ -8,6 +8,7 @@ import { CinemaShell } from "../../components/cinema-shell";
 import { CueChatClient } from "../../components/cue/cue-chat-client";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { loadCueHistoryData } from "../../lib/cue/history-loader";
+import "./cue.css";
 
 export default function CuePage({
   searchParams,
@@ -18,7 +19,7 @@ export default function CuePage({
     <Suspense
       fallback={
         <CinemaShell active="cue">
-          <div className="mx-auto max-w-[840px] px-[var(--m2-page-gutter)] py-8" aria-busy="true" />
+          <div className="cue-wrap" aria-busy="true" />
         </CinemaShell>
       }
     >

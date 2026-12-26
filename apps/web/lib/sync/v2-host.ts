@@ -1,21 +1,22 @@
 import type { WorkflowRepository } from "@media-track/workflow";
 import {
-  buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
-  isTicketClaimLive, parseAcquireTicket, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
+  acquireTicketLogicalKey, buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
+  isTicketClaimLive, parseAcquireTicket, supportsOrderScopeV1, ticketCoversOrder, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
   type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope, type SyncVaultStatus,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY, wireHash } from "./projection";
 import { commitRuntimeRecord } from "./repository-adapter";
 import { hasUsableCredential, objectValue, portableDriveKey } from "./drive-policy";
 import {
-  localTicket, reconcileOrderTickets, routeOrder, ticketKeyFor,
-  type AcquisitionOrder, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
+  HOST_UPGRADE_REQUIRED_MESSAGE, localTicket, publishTerminalRejection, reconcileOrderTickets, routeOrder, ticketKeyFor,
+  type AcquisitionOrder, type AcquisitionRefusal, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
 } from "./acquisition-router";
 import { CinemaError } from "./v2-access";
 
 export const WRITE_TTL = 90_000;
 export interface HostTicket {
   holderDeviceId: string; hostEpoch: number; expiresAt: number; orderId: string;
+  orderScopeVersion?: 1;
   drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
 }
 interface HostContext {
@@ -43,12 +44,14 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   observe?.(status);
   const { row, ticket } = await readHostTicket(repo, accountId);
   const own = ticket?.holderDeviceId === grant.slot && ticket.hostEpoch === grant.hostEpoch;
+  const orderScopeVersion = status.orderScopeVersion === 1 ? 1 : undefined;
   if (ticket && ticket.expiresAt > serverTime && !own) return null;
-  if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2) return ticket;
+  if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion) return ticket;
   const payload: HostTicket = {
     holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
     orderId: own && ticket.expiresAt > serverTime ? ticket.orderId : installationNonce(),
     expiresAt: update?.drainedTo ? serverTime : Math.min(serverTime + WRITE_TTL, grant.verifiedLease.exp),
+    ...(orderScopeVersion === 1 ? { orderScopeVersion: 1 as const } : {}),
     completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
   };
   const result = await casLeaseRecord({ client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",
@@ -62,9 +65,14 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
 }
 
 export async function dispatchRequest({ client, grant, repo, accountId }: HostContext, driveKey: string, order: AcquisitionOrder, now: number):
-Promise<RemoteAcquisitionReceipt> {
+Promise<RemoteAcquisitionReceipt | AcquisitionRefusal> {
   const { target, op } = order;
   if (op === "patrol" || order.automatic) throw new CinemaError("host_required", 403);
+  const { ticket: patrol } = await readHostTicket(repo, accountId);
+  const negotiated = supportsOrderScopeV1(patrol, grant.ownerSlot, grant.hostEpoch);
+  if (!negotiated && op !== "replace" && order.targetMode === "auto") {
+    return { status: "unsupported", code: "host_upgrade_required", message: HOST_UPGRADE_REQUIRED_MESSAGE };
+  }
   // Viewers can publish an immutable order, never the household message table.
   // Bind the selected replacement note to the same title and physical drive.
   let message;
@@ -76,6 +84,7 @@ Promise<RemoteAcquisitionReceipt> {
     if (target.replaceMessageId && !message) throw new CinemaError("message_changed");
   }
   const requestPayload = { ...target, driveKey, op,
+    ...(negotiated && order.targetMode !== undefined ? { targetMode: order.targetMode } : {}),
     ...(message ? { note: message.body, replaceMessageId: message.id, episodeTags: target.episodeTags ?? message.episodeTags } : {}),
     ...(op === "replace" ? { existingTitleId: target.candidateId } : {}),
     ...(op === "track_series" ? { anchorSeasonNumber: target.seasonNumber ?? 1 } : {}),
@@ -182,6 +191,25 @@ export async function acceptRequests(runtime: OrderRuntime) {
   const rows = await repo.listSyncStateRecords!(accountId);
   let publish = false;
   const seen = new Set(rows.filter(r => r.coll === "request_receipt").map(r => r.logicalKey));
+  const activeKeysByTitle = new Map<string, Set<string>>();
+  const ticketByRequest = new Map<string, { logicalKey: string; driveKey: string }>();
+  for (const candidate of rows) {
+    if (candidate.coll !== "lease" || !candidate.logicalKey.startsWith("acquire:")) continue;
+    const active = localTicket(candidate);
+    if (!active) continue;
+    ticketByRequest.set(`${active.requestedBy}\0${active.requestId}`, {
+      logicalKey: candidate.logicalKey,
+      driveKey: active.driveKey,
+    });
+    if (active.op !== "replace" && (active.state === "queued" || active.state === "claimed")) {
+      let keys = activeKeysByTitle.get(active.titleKey);
+      if (!keys) {
+        keys = new Set<string>();
+        activeKeysByTitle.set(active.titleKey, keys);
+      }
+      keys.add(candidate.logicalKey);
+    }
+  }
   const cooldowns = unsupportedCooldowns.get(repo) ?? new Map<string, number>();
   unsupportedCooldowns.set(repo, cooldowns);
   const now = Date.now();
@@ -204,26 +232,98 @@ export async function acceptRequests(runtime: OrderRuntime) {
       await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
       continue;
     }
-    const current = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: order.logicalKey });
+    const isAutoTarget = order.op !== "replace" && order.targetMode === "auto";
+    const reqIndexKey = `${envelope.deviceId}\0${p.requestId}`;
+    const existingForRequest = ticketByRequest.get(reqIndexKey);
+    const availableDrives = [...new Set(runtime.roster.flatMap(peer => peer.acquireTargets.map(t => t.driveKey)))].sort();
+    const occupiedDrives = new Set<string>();
+    const activeKeysForTitle = activeKeysByTitle.get(order.titleKey);
+    if (isAutoTarget && !existingForRequest && activeKeysForTitle && activeKeysForTitle.size > 0) {
+      let coveredByActive = false;
+      for (const candidateKey of [...activeKeysForTitle]) {
+        const candidateRow = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: candidateKey });
+        const active = candidateRow && localTicket(candidateRow);
+        if (!active || active.op === "replace" || (active.state !== "queued" && active.state !== "claimed")) {
+          activeKeysForTitle.delete(candidateKey);
+          continue;
+        }
+        occupiedDrives.add(active.driveKey);
+        if (active.titleKey === order.titleKey &&
+            (active.requestId !== p.requestId || active.requestedBy !== envelope.deviceId) &&
+            ticketCoversOrder(active, order)) {
+          coveredByActive = true;
+        }
+      }
+      if (activeKeysForTitle.size === 0) activeKeysByTitle.delete(order.titleKey);
+      if (coveredByActive) continue;
+    }
+    const ticketDriveKey = existingForRequest
+      ? existingForRequest.driveKey
+      : isAutoTarget && availableDrives.length > 0
+        ? (!availableDrives.includes(order.driveKey) || occupiedDrives.has(order.driveKey)
+          ? availableDrives.find(d => !occupiedDrives.has(d)) ?? (availableDrives.includes(order.driveKey) ? order.driveKey : availableDrives[0]!)
+          : order.driveKey)
+        : order.driveKey;
+    const ticketKey = existingForRequest
+      ? existingForRequest.logicalKey
+      : ticketDriveKey === order.driveKey
+        ? order.logicalKey
+        : acquireTicketLogicalKey(ticketDriveKey, order.titleKey);
+    const current = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: ticketKey });
     const ticket = current && localTicket(current);
-    if (ticket?.requestId !== p.requestId) {
+    if (ticket?.requestId !== p.requestId || ticket?.requestedBy !== envelope.deviceId) {
       if (ticket?.state === "queued" || ticket?.state === "claimed") continue;
+      const scopedOrder: AcquisitionOrder = {
+        ...order,
+        ...(order.targetMode !== undefined ? { targetMode: order.targetMode } : {}),
+      };
       const result = await routeOrder({ ...runtime, request: { id: p.requestId, by: envelope.deviceId } },
-        order.driveKey, order, () => { throw new CinemaError("unbound_request"); });
+        ticketDriveKey, scopedOrder, () => { throw new CinemaError("unbound_request"); });
       if (result.status === "unsupported") {
         if (result.code && PERMANENT_UNSUPPORTED_CODES.has(result.code)) {
-          cooldowns.delete(r.logicalKey);
-          await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
+          const drives = await repo.listConnectedStorages(accountId);
+          const targetDrive = drives.find(d => portableDriveKey(d.provider, d.providerUid) === ticketDriveKey);
+          const isFrozen = result.code === "drive_not_on_primary" && targetDrive?.status === "frozen";
+          const outcomeCode = isFrozen ? "drive_frozen" : "unsupported";
+          const outcomeMessage = isFrozen
+            ? "指定的网盘已掉线，请重新登录后再试（未更换其他网盘）。"
+            : result.code === "drive_not_on_primary"
+              ? "指定的网盘在主机上不可用或已移除（未更换其他网盘）。"
+              : result.message;
+          const published = await publishTerminalRejection(
+            runtime,
+            ticketDriveKey,
+            scopedOrder,
+            { id: p.requestId, by: envelope.deviceId },
+            outcomeCode,
+            outcomeMessage,
+          );
+          if (published) {
+            cooldowns.delete(r.logicalKey);
+            publish = true;
+            await repo.upsertSyncStateRecord!({ ...r, coll: "request_receipt", envelopeJson: "{}", expectedLocalHash: null });
+          } else {
+            cooldowns.set(r.logicalKey, Date.now() + UNSUPPORTED_RETRY_MS);
+          }
         } else {
           cooldowns.set(r.logicalKey, Date.now() + UNSUPPORTED_RETRY_MS);
         }
         continue;
       }
+      if (order.op !== "replace") {
+        let keys = activeKeysByTitle.get(order.titleKey);
+        if (!keys) {
+          keys = new Set<string>();
+          activeKeysByTitle.set(order.titleKey, keys);
+        }
+        keys.add(ticketKey);
+      }
       if (result.status === "already_running_on_peer" || result.status === "already_queued") {
-        const updated = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: order.logicalKey });
+        const updated = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: ticketKey });
         const settled = updated && localTicket(updated);
         if (settled?.requestId !== p.requestId || settled?.requestedBy !== envelope.deviceId) continue;
       }
+      ticketByRequest.set(reqIndexKey, { logicalKey: ticketKey, driveKey: ticketDriveKey });
       publish = true;
     }
     cooldowns.delete(r.logicalKey);

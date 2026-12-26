@@ -49,7 +49,6 @@ export function directCueActions(
   };
 
   return async (input: CueActionInput, media: VerifiedCueMedia, verifiedDrive?: string) => {
-    const scope = verifiedDrive ? { accountId, connectedStorageId: verifiedDrive } : workspace;
     if (!named(media) || !turn.current || guard.tainted || turn.signal.aborted) {
       return refused("没有核实到本次交办，未执行。请在对话里说清要处理的作品。");
     }
@@ -62,6 +61,8 @@ export function directCueActions(
     }
     const replacing = input.action === "replace_source";
     const filling = decision.action === "acquire_episode";
+    const effectiveStorageId = verifiedDrive ?? (replacing || filling ? workspace.connectedStorageId : null);
+    const scope: WorkflowScope = { accountId, connectedStorageId: effectiveStorageId };
     if (replacing !== (decision.action === "replace") || (input.action === "acquire_series" && media.mediaType === "movie")) {
       return refused("当前操作与交办不一致，未执行。");
     }
@@ -73,6 +74,11 @@ export function directCueActions(
     }
     if (!episode && (input.episodeNumber != null || input.seasonNumber != null)) return refused("不能把单集请求扩大到全剧。");
     if (input.storageId && input.storageId !== scope.connectedStorageId) return refused("请先选定要处理的网盘。");
+    if (dispatched) return refused("没有重复派单。");
+    if (decision.conditional) {
+      const baseKey = cueIntentKey(binding, input.action, { ...input, ...episode, conditional: undefined });
+      guard.markConditionalTarget(baseKey);
+    }
     if (decision.conditional || filling) {
       let expectedDriveKey: string | undefined;
       if (scope.connectedStorageId) {
@@ -144,6 +150,7 @@ export function directCueActions(
     const actionInput: CueActionInput = {
       action: replacing || filling ? "replace_source" : media.mediaType === "movie" ? "acquire_movie" : "acquire_series",
       tmdbId: media.tmdbId, mediaType: media.mediaType, title: media.title,
+      ...(effectiveStorageId ? { storageId: effectiveStorageId } : {}),
       ...(filling ? { fillMissing: true } : {}), ...episode,
       ...(input.reason ? { reason: input.reason } : {}),
     };

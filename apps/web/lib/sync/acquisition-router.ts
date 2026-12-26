@@ -1,14 +1,19 @@
 import {
   ACQUIRE_TICKET_RENEW_AT_MS, ACQUIRE_TICKET_TTL_MS, DISPATCH_GRACE_MS,
   acquireTicketLogicalKey, casLeaseRecord, generateClaimNonce, isHlc, isTicketClaimLive, parseAcquireTicket,
-  planOrder, rankExecutors, titleLogicalKey, toMediaNamespace,
+  planOrder, rankExecutors, ticketCoversOrder, titleLogicalKey, toMediaNamespace,
   type AcquireOp, type AcquireTicketPayload, type AcquireTicketTarget, type CasLeaseOutcome,
   type RosterDevice, type SyncEnvelope, type SyncVaultStatus, type TicketOutcomeCode,
 } from "@media-track/workflow/sync";
 import type { SyncStateRow, WorkflowRepository } from "@media-track/workflow";
 import type { SyncOrderView } from "../sync-types";
+import { portableDriveKey } from "./drive-policy";
 
-export type AcquisitionUnavailableCode = "no_primary" | "no_connector_in_group" | "drive_not_on_primary";
+export type AcquisitionUnavailableCode =
+  | "no_primary"
+  | "no_connector_in_group"
+  | "drive_not_on_primary"
+  | "host_upgrade_required";
 type Peer = { deviceId: string; label: string };
 export type RemoteAcquisitionReceipt =
   | { status: "dispatched_to_peer"; peer: Peer; ticketKey: string }
@@ -35,15 +40,18 @@ export function describeAcquisitionReceipt(receipt: RemoteAcquisitionReceipt): s
 }
 
 export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 多端同步」中恢复为本机独立使用或重新加入同步组。";
+export const HOST_UPGRADE_REQUIRED_MESSAGE = "主机需要更新后才能自动选盘，或先指定目标网盘。";
 const unavailable: Record<AcquisitionUnavailableCode, string> = {
   no_primary: "同步组里还没有主处理设备，请先将常开的那台电脑或主路由设为「主处理设备」。",
   no_connector_in_group: "同步组的主处理设备尚未配置可用的资源连接器。",
   drive_not_on_primary: "主处理设备尚未连接该网盘或缺少对应搜索渠道。",
+  host_upgrade_required: HOST_UPGRADE_REQUIRED_MESSAGE,
 };
 
 export interface AcquisitionOrder {
   op: AcquireOp;
   target: AcquireTicketTarget;
+  targetMode?: "auto" | "explicit";
   note?: string;
   /** An idle scan can continue work that was interrupted, but must not retry a terminal order. */
   automatic?: boolean;
@@ -160,9 +168,10 @@ function sameOrderEpoch(runtime: OrderRuntime, ticket: AcquireTicketPayload) {
 }
 
 async function settle(runtime: OrderRuntime, key: string, nonce: string, state: "done" | "failed", code: TicketOutcomeCode,
-  message: string, workflowRunId?: string | null) {
+  message: string, workflowRunId?: string | null, actualDriveKey?: string) {
   const result = await changeTicket(runtime, key, ({ ticket, now }) => matches(ticket, runtime, nonce)
-    ? { write: terminal(ticket, state, { code, message, at: now, ...(workflowRunId !== undefined ? { workflowRunId } : {}) }) }
+    ? { write: terminal(ticket, state, { code, message, at: now, ...(workflowRunId !== undefined ? { workflowRunId } : {}),
+        ...(actualDriveKey ? { actualDriveKey } : {}) }) }
     : { result: false });
   await runtime.forgetHeld(key, nonce);
   return "updated" in result;
@@ -224,6 +233,30 @@ const peerOf = (device: Peer): Peer => ({ deviceId: device.deviceId, label: devi
 export async function routeOrder<T extends LocalAcquisitionResult>(runtime: OrderRuntime, driveKey: string,
   order: AcquisitionOrder, runLocal: () => Promise<T>): Promise<T | RemoteAcquisitionReceipt | AcquisitionRefusal> {
   const key = ticketKeyFor(driveKey, order.target);
+  const titleKey = titleLogicalKey(toMediaNamespace(order.target.mediaType), order.target.tmdbId);
+  if (order.op !== "replace" && order.targetMode === "auto") {
+    let statusNow: number | undefined;
+    for (const row of await records(runtime)) {
+      if (row.logicalKey === key) continue;
+      const other = localTicket(row);
+      if (!other || other.titleKey !== titleKey || other.op === "replace") continue;
+      if (other.state !== "queued" && other.state !== "claimed") continue;
+      if (!ticketCoversOrder(other, order)) continue;
+      if (!sameOrderEpoch(runtime, other)) {
+        return { status: "unsupported", message: "上一台主机的任务结果尚未确认，已暂停重复获取。" };
+      }
+      if (other.state === "claimed") {
+        statusNow ??= (await runtime.status()).serverTime;
+        if (!isTicketClaimLive(other, statusNow) && !runtime.roster.some(d => d.deviceId === other.holderDeviceId && d.online && d.role === "primary")) {
+          return { status: "already_queued", ticketKey: row.logicalKey };
+        }
+        const holder = runtime.roster.find(d => d.deviceId === other.holderDeviceId);
+        return { status: "already_running_on_peer", since: other.requestedAt,
+          peer: holder ? peerOf(holder) : { deviceId: other.holderDeviceId!, label: "同步组设备" } };
+      }
+      return { status: "already_queued", ticketKey: row.logicalKey };
+    }
+  }
   const plan = planOrder(runtime.deviceId, driveKey, runtime.roster);
   const requestId = runtime.request?.id ?? globalThis.crypto.randomUUID();
   const result = await changeTicket<RemoteAcquisitionReceipt | AcquisitionRefusal>(runtime, key, ({ ticket, now }) => {
@@ -246,7 +279,8 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     if (order.automatic && ticket?.state === "failed") return { result: { status: "unsupported", message: "上次处理未成功，请手动重试。" } };
     if (plan.kind === "no_capable_device") return { result: { status: "unsupported", code: plan.reason, message: unavailable[plan.reason] } };
     const next: AcquireTicketPayload = { kind: "acquire", v: 1, requestId, op: order.op, driveKey,
-      titleKey: titleLogicalKey(toMediaNamespace(order.target.mediaType), order.target.tmdbId), target: order.target,
+      ...(order.targetMode !== undefined ? { targetMode: order.targetMode } : {}),
+      titleKey, target: order.target,
       ...(order.note ? { note: order.note } : {}), requestedBy: runtime.request?.by ?? runtime.deviceId, requestedAt: now,
       targetDeviceId: plan.kind === "dispatch" ? plan.to.deviceId : null,
       state: "queued", holderDeviceId: null, claimNonce: null, expiresAt: null, attempt: 0 };
@@ -269,6 +303,39 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
   if (plan.kind === "dispatch") return { status: "dispatched_to_peer", peer: peerOf(plan.to), ticketKey: key };
   return { status: "queued_waiting_for_peer", ticketKey: key,
     waitingFor: plan.kind === "queue" ? plan.waitingFor.map(({ label, lastSeenAt }) => ({ label, lastSeenAt })) : [] };
+}
+
+/** Publish a synced terminal rejection ticket bound to the original requestId/requestedBy
+ * without executing or switching drives. Returns false only if another active request holds the slot. */
+export async function publishTerminalRejection(
+  runtime: OrderRuntime,
+  driveKey: string,
+  order: AcquisitionOrder,
+  request: { id: string; by: string },
+  code: TicketOutcomeCode,
+  message: string,
+): Promise<boolean> {
+  const key = ticketKeyFor(driveKey, order.target);
+  const titleKey = titleLogicalKey(toMediaNamespace(order.target.mediaType), order.target.tmdbId);
+  const result = await changeTicket(runtime, key, ({ ticket, now }) => {
+    if (ticket && (ticket.state === "queued" || ticket.state === "claimed") &&
+        (ticket.requestId !== request.id || ticket.requestedBy !== request.by)) {
+      return { result: false };
+    }
+    if (ticket?.state === "failed" && ticket.requestId === request.id && ticket.requestedBy === request.by) {
+      return { result: true };
+    }
+    const next: AcquireTicketPayload = {
+      kind: "acquire", v: 1, requestId: request.id, op: order.op, driveKey,
+      ...(order.targetMode !== undefined ? { targetMode: order.targetMode } : {}),
+      titleKey, target: order.target, ...(order.note ? { note: order.note } : {}),
+      requestedBy: request.by, requestedAt: now, targetDeviceId: null,
+      state: "failed", holderDeviceId: null, claimNonce: null, expiresAt: null, attempt: 0,
+      outcome: { code, message, at: now, actualDriveKey: driveKey },
+    };
+    return { write: next };
+  });
+  return "updated" in result || result.result;
 }
 
 export async function renewHeldTicket(runtime: OrderRuntime, key: string, held: HeldTicket): Promise<HeldTicket | null> {
@@ -306,13 +373,17 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
       // *before* the admission gate, which must not mistake it for standalone.
       if (status === "queued") await returnUnstartedOrder(runtime, key, held);
     } else if (status === "completed" || status === "succeeded") {
-      publish = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId) || publish;
+      const actualDrive = snap?.connectedStorageId &&
+        (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === snap.connectedStorageId);
+      const actualDriveKey = actualDrive ? portableDriveKey(actualDrive.provider, actualDrive.providerUid) : undefined;
+      publish = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId, actualDriveKey) || publish;
     } else {
       const drive = snap?.connectedStorageId && (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === snap.connectedStorageId);
+      const actualDriveKey = drive ? portableDriveKey(drive.provider, drive.providerUid) : undefined;
       const code = status === "no_coverage" || snap?.workflowRun.auditEvents.some(e => /no_coverage/.test(e.type)) ? "no_coverage"
         : drive && drive.status === "frozen" ? "drive_frozen" : "failed";
       await settle(runtime, key, held.claimNonce, "failed", code, code === "no_coverage" ? "没有找到合适的片源"
-        : code === "drive_frozen" ? "网盘连接已失效" : "获取未完成，请手动重试", held.workflowRunId);
+        : code === "drive_frozen" ? "网盘连接已失效" : "获取未完成，请手动重试", held.workflowRunId, actualDriveKey);
     }
   }
   const self = runtime.roster.find(d => d.deviceId === runtime.deviceId);

@@ -61,24 +61,51 @@ export function summarizeCueToolResult(name: string, output: unknown): string | 
 }
 
 export type CueClue = {
-  id: string; label: string; detail: string | null; status: "running" | "done" | "error";
+  id: string;
+  label: string;
+  detail: string | null;
+  status: "running" | "done" | "error";
+  hasEvidence?: boolean | undefined;
 };
+
+/** True only when a completed tool returned real structured hits/evidence (zero-hit searches do not count as clues). */
+export function cueClueHasEvidence(name: string, output: unknown): boolean {
+  if (!output || typeof output !== "object") return false;
+  const out = output as Record<string, unknown>;
+  if (out.status === CUE_UNVERIFIED_MEDIA) return false;
+  if (name === "searchTmdb") return Array.isArray(out.results) && out.results.length > 0;
+  if (name === "queryLibrary") return Array.isArray(out.matches) && out.matches.length > 0;
+  if (name === "webSearchMedia") return Array.isArray(out.hits) && out.hits.length > 0;
+  if (name === "searchPastConversations") return Array.isArray(out.hits) && out.hits.length > 0;
+  if (name === "readWebPage") return typeof out.content === "string" && out.content.trim().length > 0;
+  if (name === "checkMovieResources" || name === "checkEpisodeResources") {
+    return out.status === "found" && typeof out.count === "number" && out.count > 0;
+  }
+  if (name === "inspectDrivesAndQueue") return Array.isArray(out.drives) && out.drives.length > 0;
+  if (name === "viewCueFile" || name === "manageCueFile") return out.ok === true;
+  if (out.ok === false) return false;
+  if (Array.isArray(out.results)) return out.results.length > 0;
+  if (Array.isArray(out.matches)) return out.matches.length > 0;
+  if (Array.isArray(out.hits)) return out.hits.length > 0;
+  return true;
+}
 
 export function cueWhisperLine(steps: readonly CueClue[], streaming: boolean) {
   const current = steps.find(s => s.status === "running");
   const previous = [...steps].reverse().find(s => s.status === "done" && s.detail);
   if (streaming && current) return [previous?.detail, current.label].filter(Boolean).join(" · ");
   if (streaming && previous) return previous.detail!;
-  const count = steps.filter(s => s.status === "done").length;
+  const count = steps.filter(s => s.status === "done" && s.hasEvidence !== false).length;
   if (count === 0) {
     const failed = steps.find(s => s.status === "error");
     if (failed) {
       if (failed.detail) return `${failed.label} · ${failed.detail}`;
       return /未|没|失败|异常/.test(failed.label) ? failed.label : `${failed.label} · 查询失败`;
     }
-    return "线索尚未核实";
+    return "";
   }
-  return count + " 条线索" + (steps.length > count ? " · 部分未核实" : "");
+  const hasUnverified = steps.some(s => s.status === "error" || s.status === "running");
+  return count + " 条线索" + (hasUnverified ? " · 部分未核实" : "");
 }
 
 /** Only report evidence from the typed result. Never echo a page title,

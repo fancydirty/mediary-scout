@@ -33,6 +33,7 @@ export interface AcquireTicketPayload {
   requestId: string;
   op: AcquireOp;
   driveKey: string;
+  targetMode?: "auto" | "explicit";
   titleKey: string;
   target: AcquireTicketTarget;
   note?: string;
@@ -50,6 +51,7 @@ export interface AcquireTicketPayload {
     message: string;
     at: number;
     workflowRunId?: string | null;
+    actualDriveKey?: string;
   };
 }
 
@@ -73,9 +75,10 @@ function isTarget(value: unknown): value is AcquireTicketTarget {
 
 function isOutcome(value: unknown): value is NonNullable<AcquireTicketPayload["outcome"]> {
   if (!isObject(value)) return false;
-  const { code, message, at, workflowRunId } = value;
+  const { code, message, at, workflowRunId, actualDriveKey } = value;
   return (OUTCOMES as readonly unknown[]).includes(code) && typeof message === "string" && Number.isSafeInteger(at) &&
-    (workflowRunId === undefined || workflowRunId === null || typeof workflowRunId === "string");
+    (workflowRunId === undefined || workflowRunId === null || typeof workflowRunId === "string") &&
+    (actualDriveKey === undefined || nonEmptyString(actualDriveKey));
 }
 
 export function parseAcquireTicket(envelope: SyncEnvelope): AcquireTicketPayload | null {
@@ -83,6 +86,8 @@ export function parseAcquireTicket(envelope: SyncEnvelope): AcquireTicketPayload
   const ticket = envelope.payload as Partial<AcquireTicketPayload>;
   if (ticket.kind !== "acquire" || ticket.v !== 1 || !nonEmptyString(ticket.requestId) ||
       !(OPS as readonly unknown[]).includes(ticket.op) || !nonEmptyString(ticket.driveKey) || !nonEmptyString(ticket.titleKey) ||
+      (ticket.targetMode !== undefined && ticket.targetMode !== "auto" && ticket.targetMode !== "explicit") ||
+      (ticket.op === "replace" && ticket.targetMode === "auto") ||
       !nonEmptyString(ticket.requestedBy) || !Number.isSafeInteger(ticket.requestedAt) ||
       (ticket.targetDeviceId !== null && !nonEmptyString(ticket.targetDeviceId)) || !nonNegativeInt(ticket.attempt) ||
       (ticket.note !== undefined && typeof ticket.note !== "string") || !isTarget(ticket.target) ||

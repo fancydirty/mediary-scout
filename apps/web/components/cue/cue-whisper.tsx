@@ -1,13 +1,18 @@
 "use client";
 
 import { useEffect, useId, useState } from "react";
-import { BookOpenText, ChevronDown, ShieldCheck, ThumbsDown, ThumbsUp } from "lucide-react";
+import { BookOpenText, ChevronDown, Globe2, ShieldCheck, ThumbsDown, ThumbsUp } from "lucide-react";
 import { cueWhisperLine, type CueClue } from "../../lib/cue/tool-step-blocks";
 import type { CueMessageMetadata } from "../../lib/cue/shared";
 import { Button } from "../ui/button";
+import { CompanionDialog, Row } from "../settings/companion-ui";
 
 type Recalled = NonNullable<CueMessageMetadata["cueRecall"]>[number];
 const PRIVACY_API = "/api/cue/privacy";
+const RECALL_KIND_LABELS: Readonly<Record<string, string>> = {
+  spoiler: "防剧透",
+  avoid: "避雷偏好",
+};
 
 function RecallFeedback({ feedback, value, onVoted }: {
   feedback: NonNullable<Recalled["feedback"]>;
@@ -19,36 +24,65 @@ function RecallFeedback({ feedback, value, onVoted }: {
     if (state === "saving" || value === useful) return;
     setState("saving");
     try {
-      const response = await fetch(PRIVACY_API, { method: "PUT", redirect: "error",
+      const response = await fetch(PRIVACY_API, {
+        method: "PUT",
+        redirect: "error",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "feedback", id: feedback.id, target: feedback.target, useful }) });
+        body: JSON.stringify({ op: "feedback", id: feedback.id, target: feedback.target, useful }),
+      });
       if (!response.ok || !(await response.json()).ok) throw Error();
       onVoted(useful);
       setState("idle");
-    } catch { setState("failed"); }
+    } catch {
+      setState("failed");
+    }
   };
   return (
     <span className="inline-flex shrink-0 items-center gap-0.5 align-middle">
-      {[true, false].map(useful => {
+      {[true, false].map((useful) => {
         const Icon = useful ? ThumbsUp : ThumbsDown;
         const label = useful ? "这条偏好有帮助" : "这次不相关";
-        return <Button key={label} size="icon" variant="ghost" className="size-8 aria-pressed:text-[var(--m2-accent-text)]"
-          title={label} aria-label={label} aria-pressed={value === useful} disabled={state === "saving"}
-          onClick={() => void vote(useful)}><Icon size={13} aria-hidden /></Button>;
+        return (
+          <Button
+            key={label}
+            size="icon"
+            variant="ghost"
+            className="size-8 aria-pressed:text-[var(--m2-accent-text)]"
+            title={label}
+            aria-label={label}
+            aria-pressed={value === useful}
+            disabled={state === "saving"}
+            onClick={() => void vote(useful)}
+          >
+            <Icon size={13} aria-hidden />
+          </Button>
+        );
       })}
       {state === "failed" && <span role="alert" className="text-xs">反馈未保存</span>}
     </span>
   );
 }
 
-export function CueWhisper({ steps, streaming, preferences = [] }: {
-  steps: CueClue[]; streaming: boolean; preferences?: CueMessageMetadata["cueRecall"];
+/** R4.01: Streaming whisper line (>350ms or >=2 milestones) plus TWO independent
+ * capsule buttons once clues or recalled preferences actually exist. */
+export function CueWhisper({
+  steps,
+  streaming,
+  preferences = [],
+  onManageMemory,
+}: {
+  steps: CueClue[];
+  streaming: boolean;
+  preferences?: CueMessageMetadata["cueRecall"];
+  onManageMemory?: (() => void) | undefined;
 }) {
   const detailsId = useId();
-  const [open, setOpen] = useState(false);
+  const [proofOpen, setProofOpen] = useState(false);
+  const [whyOpen, setWhyOpen] = useState(false);
   const [slow, setSlow] = useState(false);
   const [votes, setVotes] = useState<Record<string, boolean>>({});
-  const running = steps.some(step => step.status === "running");
+
+  const running = steps.some((step) => step.status === "running");
   const waiting = streaming && !slow && steps.length < 2;
   useEffect(() => {
     if (!waiting || !running) return;
@@ -56,45 +90,128 @@ export function CueWhisper({ steps, streaming, preferences = [] }: {
     return () => window.clearTimeout(timer);
   }, [waiting, running]);
 
-  const line = steps.length ? cueWhisperLine(steps, streaming) : "";
-  const preferenceLabel = preferences.some(p => p.kind === "spoiler") ? "防剧透" : "已顾及偏好";
-  const label = [line, preferences.length ? preferenceLabel : ""].filter(Boolean).join(" · ");
-  if (waiting || !label) return null;
+  const clueLabel = steps.length ? cueWhisperLine(steps, streaming) : "";
+  const hasPrefs = preferences.length > 0;
+  const hasSpoiler = preferences.some((p) => p.kind === "spoiler");
+  const hasAvoid = preferences.some((p) => p.kind === "avoid");
+  let prefLabel = "已顾及偏好";
+  if (hasSpoiler) {
+    prefLabel = "防剧透";
+  } else if (hasAvoid) {
+    prefLabel = "已避雷";
+  }
+
+  if (waiting || (!clueLabel && !hasPrefs)) return null;
+
+  // During active tool streaming, show a calm single-line whisper without gluing preferences.
+  if (streaming && running) {
+    return (
+      <div className="whisper" role="status" aria-live="polite" aria-atomic="true">
+        <i aria-hidden="true" className="motion-safe:animate-pulse" />
+        <span className="min-w-0 truncate">{clueLabel || "正在核对资料…"}</span>
+      </div>
+    );
+  }
+
+  const hasCatalogue = steps.some((s) => /影视资料|片库/.test(s.label));
+  const hasWeb = steps.some((s) => /公开|网页/.test(s.label));
+
   return (
     <div className="max-w-full min-w-0">
-      <Button size="sm" variant="ghost" aria-expanded={open} aria-controls={detailsId}
-        onClick={() => setOpen(v => !v)}
-        className="h-8 max-w-full gap-2 bg-[var(--m2-paper-2)]/55 px-3 font-medium text-[var(--m2-ink-2)] motion-reduce:transition-none">
-        {streaming && running
-          ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-[var(--m2-accent)] motion-safe:animate-pulse" />
-          : steps.length ? <BookOpenText size={14} aria-hidden className="shrink-0" />
-            : <ShieldCheck size={14} aria-hidden className="shrink-0 text-[var(--m2-accent-text)]" />}
-        <span aria-live="polite" aria-atomic="true" className="min-w-0 truncate">{label}</span>
-        <ChevronDown size={13} aria-hidden className={`shrink-0 motion-safe:transition-transform ${open ? "rotate-180" : ""}`} />
-      </Button>
-      <div id={detailsId} hidden={!open} className="max-w-[480px] pt-2 pl-3 text-[13px] leading-5 text-[var(--m2-ink-2)]">
-        {open && <>
-          {!!steps.length && <ul className="grid list-none gap-1.5 border-l border-[var(--m2-rule)] pl-3">
-            {steps.map(step => (
-              <li key={step.id} className="flex flex-wrap gap-x-3">
-                <span>{step.label}</span>
-                {step.detail && <span className="text-[var(--m2-ink-3)]">{step.detail}</span>}
-              </li>
-            ))}
-          </ul>}
-          {!!preferences.length && <div className={steps.length ? "mt-3" : ""}>
-            <p className="mb-1 text-xs font-medium text-[var(--m2-accent-text)]">本轮参考的偏好</p>
-            <ul className="grid list-none gap-1.5">
-              {preferences.map((item, i) => <li key={item.feedback?.id ?? i} className="flex items-start gap-2">
-                <span className="min-w-0 self-center whitespace-pre-line [overflow-wrap:anywhere]">{item.text}</span>
-                {item.feedback && <RecallFeedback feedback={item.feedback}
-                  value={votes[item.feedback.id] ?? item.feedback.useful}
-                  onVoted={useful => setVotes(prev => ({ ...prev, [item.feedback!.id]: useful }))} />}
-              </li>)}
-            </ul>
-          </div>}
-        </>}
+      <div className="source-chips">
+        {clueLabel ? (
+          <button
+            type="button"
+            data-act="proof"
+            aria-expanded={proofOpen}
+            aria-controls={detailsId}
+            onClick={() => setProofOpen((v) => !v)}
+          >
+            {hasCatalogue || hasWeb ? (
+              <>
+                {hasCatalogue ? <span className="dbdot" aria-hidden="true">T</span> : null}
+                {hasWeb ? (
+                  <span className={hasCatalogue ? "webdot" : "dbdot"} aria-hidden="true">
+                    <Globe2 size={11} />
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <BookOpenText size={13} aria-hidden="true" />
+            )}
+            <span aria-live="polite" aria-atomic="true">{clueLabel}</span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
+        ) : null}
+
+        {hasPrefs ? (
+          <button
+            type="button"
+            data-act="why"
+            aria-haspopup="dialog"
+            onClick={() => setWhyOpen(true)}
+          >
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>{prefLabel}</span>
+          </button>
+        ) : null}
       </div>
+
+      {clueLabel ? (
+        <div id={detailsId} hidden={!proofOpen} className="clues">
+          {proofOpen
+            ? steps.map((step) => (
+                <div key={step.id}>
+                  <b>{step.label}</b>
+                  {step.detail ? <span>{step.detail}</span> : null}
+                </div>
+              ))
+            : null}
+        </div>
+      ) : null}
+
+      {whyOpen && hasPrefs ? (
+        <CompanionDialog
+          confirm
+          title="这次用到了哪条记忆？"
+          onClose={() => setWhyOpen(false)}
+          footer={
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setWhyOpen(false)}>关闭</Button>
+              {onManageMemory ? (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setWhyOpen(false);
+                    onManageMemory();
+                  }}
+                >
+                  管理偏好
+                </Button>
+              ) : null}
+            </>
+          }
+        >
+          <div className="mt-2 flex flex-col gap-2">
+            {preferences.map((item, i) => (
+              <div key={item.feedback?.id ?? i} className="flex items-start justify-between gap-2">
+                <Row
+                  icon={ShieldCheck}
+                  name={RECALL_KIND_LABELS[item.kind] ?? "观影口味"}
+                  hint={<span className="whitespace-pre-line [overflow-wrap:anywhere]">{item.text}</span>}
+                />
+                {item.feedback ? (
+                  <RecallFeedback
+                    feedback={item.feedback}
+                    value={votes[item.feedback.id] ?? item.feedback.useful}
+                    onVoted={(useful) => setVotes((prev) => ({ ...prev, [item.feedback!.id]: useful }))}
+                  />
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </CompanionDialog>
+      ) : null}
     </div>
   );
 }

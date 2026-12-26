@@ -361,7 +361,7 @@ export function createInProcessSyncWorker(options: {
     const { incarnation } = cinema;
     const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
-    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
+    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, orderScopeVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {

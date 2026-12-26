@@ -463,14 +463,18 @@ it("conditionally dispatches a verified movie once on a same-drive match, rechec
   await drive("pan115", "pan115");
   const conditionalMovie = JSON.stringify({ action: "acquire", key: "movie:42", conditional: true });
 
-  // 1. Same-drive hit: lookup does not dispatch, conditional acquire dispatches once, second call blocked
+  // 1. Lookup on browsing workspace "quark" does not pin an unspecified acquireMovie (R4.03):
+  // direct-action rechecks in auto multi-drive mode, dispatches once without storageId, and blocks the second call.
   state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
-  const hit = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  const hit = tools(["[1]", conditionalMovie, "[1]"], [movie], movie, "quark", true, [movie]);
   expect(await hit.lookup()).toMatchObject({ status: "found", count: 1, obtained: false, busy: false });
   expect(state.dispatch).not.toHaveBeenCalled();
   expect(await hit.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "条件获取" }, call))
     .toMatchObject({ ok: true, status: "queued" });
   expect(state.dispatch).toHaveBeenCalledTimes(1);
+  const firstDispatch = (state.dispatch.mock.calls as unknown as Array<[{ scope: { connectedStorageId: string | null }; input?: { storageId?: string } }]>)[0]?.[0];
+  expect(firstDispatch?.scope.connectedStorageId).toBeNull();
+  expect(firstDispatch?.input?.storageId).toBeUndefined();
   expect(await hit.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "重复" }, call))
     .toMatchObject({ ok: false, status: "not_requested" });
   expect(state.dispatch).toHaveBeenCalledTimes(1);
@@ -506,15 +510,16 @@ it("conditionally dispatches a verified movie once on a same-drive match, rechec
   expect(await pan115Lookup.checkMovieResources.execute!({ tmdbId: 42 }, call)).toMatchObject({ status: "found", count: 1 });
   state.provider = null;
   state.providerCall.mockClear();
+  const quarkAcquireReplies = ["1", conditionalMovie];
   const quarkAcquire = createCueTools({
     repo, accountId, scope: { accountId, connectedStorageId: "quark" }, llmCfg: {}, turnGuard: sharedGuard,
-    direct: { id: "d2", current: "有就帮我收了", previous: [], previousEvidence: [movie], allowProxyStreams: true, focus: movie,
+    direct: { id: "d2", current: "有就帮我收进夸克", previous: [], previousEvidence: [movie], allowProxyStreams: true, focus: movie,
       signal: new AbortController().signal, model: () => new MockLanguageModelV3({ doGenerate: async () => ({
-        content: [{ type: "text", text: conditionalMovie }], finishReason: { unified: "stop", raw: undefined }, warnings: [],
+        content: [{ type: "text", text: quarkAcquireReplies.shift() ?? "" }], finishReason: { unified: "stop", raw: undefined }, warnings: [],
         usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
       }) }) },
   });
-  expect(await quarkAcquire.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "跨盘尝试" }, call))
+  expect(await quarkAcquire.acquireMovie.execute!({ tmdbId: 42, title: movie.title, storageId: "quark", reason: "跨盘尝试" }, call))
     .toMatchObject({ ok: false, status: "unconfigured", sourceSetup: "configure" });
   expect(state.providerCall).toHaveBeenCalledWith(expect.anything(), ["quark"], accountId, repo, expect.objectContaining({ readOnly: true }));
   expect(state.dispatch).not.toHaveBeenCalled();
@@ -546,7 +551,7 @@ it("conditionally dispatches a verified movie once on a same-drive match, rechec
       airDate: "2025-01-01", title: "正片", airStatus: "aired", metadataStatus: "confirmed" },
   ], workflowRun: { id: "movie-busy", kind: "movie_init", status: "running", trackedSeasonId: movieSeason.id,
     startedAt: createdAt, finishedAt: null, auditEvents: [] }, notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
-  const busyCase = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  const busyCase = tools(["[1]", conditionalMovie, "[1]"], [movie], movie, "quark", true, [movie]);
   expect(await busyCase.lookup()).toMatchObject({ status: "found", busy: true });
   expect(await busyCase.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "忙" }, call))
     .toMatchObject({ ok: false, status: "already_running" });
@@ -555,7 +560,7 @@ it("conditionally dispatches a verified movie once on a same-drive match, rechec
       airDate: "2025-01-01", title: "正片", airStatus: "aired", metadataStatus: "confirmed" },
   ], workflowRun: { id: "movie-busy", kind: "movie_init", status: "succeeded", trackedSeasonId: movieSeason.id,
     startedAt: createdAt, finishedAt: createdAt, auditEvents: [] }, notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [] });
-  const obtainedCase = tools(["[1]", conditionalMovie], [movie], movie, "quark", true, [movie]);
+  const obtainedCase = tools(["[1]", conditionalMovie, "[1]"], [movie], movie, "quark", true, [movie]);
   expect(await obtainedCase.lookup()).toMatchObject({ status: "found", obtained: true, busy: false });
   expect(await obtainedCase.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "已入库" }, call))
     .toMatchObject({ ok: false, status: "already_tracked" });
@@ -663,7 +668,7 @@ it("never leaks driveKey or providerUid into tool outputs, turnGuard history exp
   const actOut = await setup.api.acquireSeries.execute!({ tmdbId: 42, mediaType: "tv", seasonNumber: 1, episodeNumber: 2, title: show.title, reason: "补齐" }, call);
   expect(actOut).toMatchObject({ ok: true, status: "queued" });
 
-  const movieSetup = tools(["[1]", JSON.stringify({ action: "acquire", key: "movie:42", conditional: true })], [movie], movie, "quark", true, [movie]);
+  const movieSetup = tools(["[1]", JSON.stringify({ action: "acquire", key: "movie:42", conditional: true }), "[1]"], [movie], movie, "quark", true, [movie]);
   const movieOut = await movieSetup.lookup();
   const movieAct = await movieSetup.api.acquireMovie.execute!({ tmdbId: 42, title: movie.title, reason: "收下" }, call);
   expect(movieAct).toMatchObject({ ok: true, status: "queued" });

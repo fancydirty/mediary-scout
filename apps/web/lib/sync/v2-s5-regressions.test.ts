@@ -16,8 +16,10 @@ import {
   authorReplicaRecord,
   cinemaRequestKey,
   cueQueryKey,
+  deriveCinemaKeys,
   EnvelopeReplicaAdapter,
   installationNonce,
+  openSyncRecord,
   runSyncCycle,
   SyncHttpError,
 } from "@media-track/workflow/sync";
@@ -388,6 +390,8 @@ describe("Stage S5 regressions", () => {
       envelopeJson: JSON.stringify(makeReq(permId, permKey, "115:missing")),
       updatedAt: new Date(now).toISOString(),
     });
+    const keys = await deriveCinemaKeys(new Uint8Array(32).fill(5));
+    const putRecord = vi.fn(async () => ({ ok: true as const, rev: 1, seq: 1, serverTime: now, incarnation: "i" }));
     const runtime = {
       repo, accountId: profile, deviceId: "host", deviceLabel: "host", hostEpoch: 1,
       roster: [{
@@ -395,7 +399,10 @@ describe("Stage S5 regressions", () => {
         acquireTargets: [{ driveKey: "115:other", channels: ["pan115"] }],
         routingProtocol: 1, joinedAt: now, online: true, presence: "online", lastSeenAt: now, holdsPatrol: true,
       }],
-      connection: { deviceId: "host", keys: {} as never, client: { status: async () => ({ serverTime: now, incarnation: "i" }) } as never },
+      connection: {
+        deviceId: "host", keys,
+        client: { vaultId: keys.vaultId, status: async () => ({ serverTime: now, incarnation: "i" }), putRecord } as never,
+      },
       status: async () => ({ serverTime: now, incarnation: "i" }),
       execute: async () => ({ status: "already_tracked", workflowRunId: null }),
       held: async () => ({}), saveHeld: async () => {}, forgetHeld: async () => {}, remember: async () => {},
@@ -405,6 +412,10 @@ describe("Stage S5 regressions", () => {
     const receipts = (await repo.listSyncStateRecords!(profile)).filter(r => r.coll === "request_receipt").map(r => r.logicalKey);
     expect(receipts).not.toContain(unconfKey);
     expect(receipts).toContain(permKey);
+    expect(putRecord).toHaveBeenCalledTimes(1);
+    const [coll, ek, body] = putRecord.mock.calls[0] as unknown as ["lease", string, { rev?: number; deleted: boolean; hlc: string; device: string; ct: string }];
+    const opened = await openSyncRecord(keys, { coll, ek, ...body, rev: 1 });
+    expect(opened.payload).toMatchObject({ state: "failed", requestId: permId, requestedBy: requester, outcome: { code: "unsupported" } });
   });
 
   it("B-M4: changing back to synced without a remote session preserves the cursor, policy and login", async () => {

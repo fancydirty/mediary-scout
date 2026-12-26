@@ -4331,7 +4331,8 @@ export async function resolveQueueStorage(
     const order = await getAccountDriveOrder(accountId, repo);
     const ordered = sortDrivesByOrder(storages, order);
     if (!explicitConnectedStorageId) {
-      const firstActive = ordered.find((s) => s.status !== "frozen");
+      const firstActive = ordered.find((s) => s.status !== "frozen" && hasUsableCredential(s.provider, s.payload))
+        ?? ordered.find((s) => s.status !== "frozen");
       if (firstActive) {
         return { id: firstActive.id, frozen: false, unknown: false, provider: firstActive.provider };
       }
@@ -4432,19 +4433,22 @@ export async function enqueueMediaryUrgentReplaceRequests(repository: WorkflowRe
 export async function executeMediarySyncAcquisition(repo: WorkflowRepository, accountId: string,
   ticket: AcquireTicketPayload,
   refreshReplica: () => Promise<void | { ok: boolean; message?: string }> = () => runMediarySyncNow(accountId)): Promise<LocalAcquisitionResult> {
+  const isAutoTarget = ticket.op !== "replace" && ticket.targetMode === "auto";
   const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === ticket.driveKey);
   const { op, target } = ticket;
-  if (!drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
+  if (!isAutoTarget && !drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
+  const scopedStorageId = isAutoTarget ? undefined : drive!.id;
   const track = (run: () => Promise<LocalAcquisitionResult>) => withTitleIntent(repo, accountId, target, ticket.note, run);
   switch (op) {
     case "track_movie":
-    case "track_season": return track(() => queueCandidateTrackingLocal(target.candidateId, drive.id, accountId));
-    case "track_series": return track(() => queueCandidateSeriesLocal(target.candidateId, drive.id, accountId));
+    case "track_season": return track(() => queueCandidateTrackingLocal(target.candidateId, scopedStorageId, accountId));
+    case "track_series": return track(() => queueCandidateSeriesLocal(target.candidateId, scopedStorageId, accountId));
     case "track_remaining": return track(async () => {
       const { queueRemainingSeasonsLocal } = await import("./library-catalog");
-      return queueRemainingSeasonsLocal(target.tmdbId, drive.id, accountId, target.seasonNumbers);
+      return queueRemainingSeasonsLocal(target.tmdbId, scopedStorageId, accountId, target.seasonNumbers);
     });
     case "replace": {
+      if (!drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
       const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).filter(s =>
         s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
       const requestedTags = normalizeEpisodeTags(target.episodeTags);

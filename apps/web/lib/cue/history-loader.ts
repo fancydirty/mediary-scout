@@ -53,6 +53,7 @@ export type MuseRecapItem = CueRecapItem;
 export interface CueDriveOption {
   id: string;
   label: string;
+  provider?: string | undefined;
   status: "active" | "frozen";
   frozenReason?: string | null | undefined;
 }
@@ -307,6 +308,7 @@ export async function loadCueHistoryData(options?: {
     .map((s) => ({
       id: s.id,
       label: s.label?.trim() || getStorageBrand(s.provider).label,
+      provider: s.provider,
       status: s.status === "frozen" ? "frozen" : "active",
       frozenReason: typeof s.frozenReason === "string" ? s.frozenReason : null,
     }));

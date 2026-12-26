@@ -268,10 +268,13 @@ describe("CueMessageBubble & CueChatClient", () => {
       step, toolPart("acquireMovie", "write1", { ok: false, status: "unverified_media" }),
     ] } as CueUIMessage;
     const html = renderToStaticMarkup(createElement(CueChatClient, { initialHistory: { ...emptyCueHistory, messages: [message] } }));
-    expect(html).not.toMatch(/步核对|重复调用/);
-    expect(html.indexOf("3 条线索")).toBeGreaterThan(-1);
-    expect(html.indexOf("3 条线索")).toBeLessThan(html.indexOf("再核对一次。"));
+    expect(html).not.toMatch(/步核对|重复调用|条线索/);
     expect(html.indexOf("还没核实到这部作品")).toBeGreaterThan(html.indexOf("再核对一次。"));
+    // Side-by-side memory panel starts closed and has a real toggle button (no simulation/replay buttons).
+    expect(html).toContain('id="cue-memory-toggle"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('id="cue-memory-aside"');
+    expect(html).not.toMatch(/重放这次对话|模拟主机上线|模拟重复调用|场景预演/);
   });
 
   it.each(["text", "approval", "choice", "userChoice", "profileEvent", "memoryEvent"])("keeps a %s block as a tool grouping separator", (kind) => {
@@ -349,9 +352,33 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(live).toContain("motion-safe:animate-pulse");
     expect(live).not.toMatch(/searchTmdb|webSearchMedia|防剧透|已顾及偏好/);
     const end = render([done, { ...second, state: "output-available", output: { hits: [] } }], false, true);
-    expect(end).toContain("2 条线索 · 防剧透");
+    expect(end).toContain("1 条线索");
+    expect(end).not.toContain("2 条线索");
+    expect(end).toContain("防剧透");
+    expect(end).not.toContain("1 条线索 · 防剧透");
+    expect(end.match(/data-act="proof"/g)).toHaveLength(1);
+    expect(end.match(/data-act="why"/g)).toHaveLength(1);
     expect(end).toContain('aria-expanded="false"');
     expect(end).not.toContain("先问看到哪集");
+    // B8: Zero-hit searches must NEVER render a clue chip.
+    const zeroHits = render([
+      { ...first, state: "output-available", output: { results: [] } },
+      { ...second, state: "output-available", output: { hits: [] } },
+    ], false, false);
+    expect(zeroHits).not.toContain("条线索");
+    expect(zeroHits).not.toContain('data-act="proof"');
+    // B8: Two real hits render "2 条线索".
+    const twoHits = render([
+      done,
+      { ...second, state: "output-available", output: { hits: [{ title: "x", url: "https://e.example", snippet: "s" }] } },
+    ], false, false);
+    expect(twoHits).toContain("2 条线索");
+    // No fake clue chip when only preferences exist without lookup steps.
+    const prefOnly = render([], false, true);
+    expect(prefOnly).not.toContain('data-act="proof"');
+    expect(prefOnly).not.toContain("2 条线索");
+    expect(prefOnly).toContain('data-act="why"');
+    expect(prefOnly).toContain("防剧透");
   });
 
   it("shows one rejection per intent, never swallows separate works or episodes, and gives priority to the pending card", () => {
@@ -518,6 +545,8 @@ describe("CueMessageBubble & CueChatClient", () => {
 
     expect(html).toContain('src="/api/cue/attachments/matt_0123456789abcdef01234567"');
     expect(html).not.toContain('src="/api/muse/attachments/');
+    expect(html).toContain("max-w-[min(80%,520px)]");
+    expect(html).not.toContain("max-w-[min(85%,520px)]");
     expect(html).toContain('alt="gundam-poster.png"');
     expect(html).toContain("ASS");
     expect(html).toContain("看看这张海报和字幕");

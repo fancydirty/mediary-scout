@@ -33,6 +33,7 @@ export function issueCueApproval(secret: string, key: string, callId: string, in
   const signature = createHmac("sha256", secret).update(JSON.stringify([
     "cue-approval-v1", stamp, key, callId, input.title, input.year, input.candidateId, input.mediaType,
     input.posterPath, input.reason, input.seasonNumber, input.episodeNumber, input.episodeCode, input.storageId, input.attachmentIds,
+    ...(input.conditional === true ? [true] : []),
   ])).digest("base64url");
   return `cue1.${stamp}.${key}.${signature}`;
 }

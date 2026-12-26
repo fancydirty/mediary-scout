@@ -1545,6 +1545,7 @@ export async function POST(request: NextRequest) {
       } : {}),
       turnGuard,
       intentScope, approvedActions, signal: turnSignal,
+      allowProxyStreams: !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers),
       repo,
       accountId,
       scope,
@@ -1740,6 +1741,7 @@ export async function POST(request: NextRequest) {
     // The SDK streams the tool input separately from the approval request. Canonicalize
     // that input before signing the one card the user actually sees.
     const actions = new Map<string, TypedToolCall<typeof tools>>();
+    const emittedApprovalByKey = new Map<string, string>();
     const canonicalizeApprovalInput: StreamTextTransform<typeof tools> = () => new TransformStream({
       async transform(part, controller) {
         if (part.type === "tool-call" && !part.invalid && CUE_APPROVAL_TOOL_NAMES.has(part.toolName)) {
@@ -1759,11 +1761,33 @@ export async function POST(request: NextRequest) {
         }
         if (part.type === "tool-approval-request" || (part.type === "tool-result" &&
             (part.output as { status?: string } | null)?.status === "approval_required")) {
-          const call = actions.get(part.type === "tool-approval-request" ? part.toolCall.toolCallId : part.toolCallId);
+          let call = actions.get(part.type === "tool-approval-request" ? part.toolCall.toolCallId : part.toolCallId);
           if (call) {
             const action = TOOL_NAME_TO_ACTION[call.toolName as CueApprovalToolName];
-            const input = call.input as CueConfirmCardInput;
+            const rawInput = call.input as CueConfirmCardInput;
+            const baseKey = cueIntentKey(intentScope, action, { ...rawInput, conditional: undefined });
+            const input: CueConfirmCardInput = turnGuard.isConditionalTarget(baseKey) && rawInput.conditional !== true
+              ? { ...rawInput, conditional: true }
+              : rawInput;
+            if (input !== rawInput) {
+              call = { ...call, input } as typeof call;
+              actions.set(call.toolCallId, call);
+            }
             const key = cueIntentKey(intentScope, action, input);
+            const primaryCallId = emittedApprovalByKey.get(key);
+            if (primaryCallId !== undefined) {
+              if (primaryCallId !== call.toolCallId) {
+                controller.enqueue({
+                  type: "tool-result",
+                  toolCallId: call.toolCallId,
+                  toolName: call.toolName,
+                  input: call.input,
+                  output: { ok: false, status: "duplicate_intent", intentKey: key, title: input.title },
+                } as typeof part);
+              }
+              return;
+            }
+            emittedApprovalByKey.set(key, call.toolCallId);
             controller.enqueue({ type: "tool-approval-request", toolCall: call,
               approvalId: issueCueApproval(approvalSecret, key, call.toolCallId, input) });
             return;

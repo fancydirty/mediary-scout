@@ -34,6 +34,7 @@ export async function cinemaRequest(session: { keys: CinemaKeys; slot: string; h
   const normalizedOrder: MobileAcquireOrderInput = {
     op: built.op,
     driveKey: built.driveKey,
+    ...(built.targetMode !== undefined ? { targetMode: built.targetMode } : {}),
     mediaType: target.mediaType,
     tmdbId: target.tmdbId,
     title: target.title,

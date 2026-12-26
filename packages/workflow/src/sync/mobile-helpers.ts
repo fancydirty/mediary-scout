@@ -40,10 +40,61 @@ export function normalizeEpisodeTags(tags: readonly string[] | null | undefined)
   return [...seen];
 }
 
+export type AcquireTargetMode = "auto" | "explicit";
+
+/** Verify that both the Sync Worker and the current host epoch advertised `orderScopeVersion: 1`
+ * on the replicated `lease/patrol` ticket before sending `targetMode` on `/v2/requests`. */
+export function supportsOrderScopeV1(patrolPayload: unknown, ownerSlot: string | null, hostEpoch: number): boolean {
+  if (!patrolPayload || typeof patrolPayload !== "object" || Array.isArray(patrolPayload)) return false;
+  if (!ownerSlot || !Number.isSafeInteger(hostEpoch) || hostEpoch <= 0) return false;
+  const ticket = patrolPayload as Record<string, unknown>;
+  return (
+    ticket.holderDeviceId === ownerSlot &&
+    ticket.hostEpoch === hostEpoch &&
+    ticket.orderScopeVersion === 1
+  );
+}
+
+/** True when an active acquisition ticket already covers the full op and season/episode scope of `order`. */
+export function ticketCoversOrder(
+  existing: {
+    op: AcquireOp;
+    target: Pick<AcquireTicketTarget, "seasonNumber" | "seasonNumbers" | "episodeTags">;
+  },
+  order: {
+    op: AcquireOp;
+    target: Pick<AcquireTicketTarget, "seasonNumber" | "seasonNumbers" | "episodeTags">;
+  },
+): boolean {
+  if (existing.op === "replace" || existing.op === "patrol" || order.op === "replace" || order.op === "patrol") return false;
+  if (order.op === "track_movie") return existing.op === "track_movie";
+  if (existing.op === "track_series") return true;
+  if (order.op === "track_series") return false;
+  if (existing.target.episodeTags?.length) {
+    if (!order.target.episodeTags?.length) return false;
+    const covered = new Set(normalizeEpisodeTags(existing.target.episodeTags));
+    if (!normalizeEpisodeTags(order.target.episodeTags).every(tag => covered.has(tag))) return false;
+  }
+  const coversSeason = (season: number) =>
+    (existing.op === "track_season" && existing.target.seasonNumber === season) ||
+    (existing.op === "track_remaining" && Boolean(existing.target.seasonNumbers?.includes(season)));
+  if (order.op === "track_season") {
+    return order.target.seasonNumber !== undefined && coversSeason(order.target.seasonNumber);
+  }
+  if (order.op === "track_remaining") {
+    if (order.target.seasonNumbers?.length) {
+      return order.target.seasonNumbers.every(coversSeason);
+    }
+    return existing.op === "track_remaining" && !existing.target.seasonNumbers?.length;
+  }
+  return false;
+}
+
 type MobileAcquireOp = Exclude<AcquireOp, "patrol">;
 export interface MobileAcquireOrderInput {
   op: MobileAcquireOp;
   driveKey: string;
+  targetMode?: AcquireTargetMode | undefined;
   mediaType: AcquireTicketTarget["mediaType"];
   tmdbId: number;
   title: string;
@@ -59,6 +110,7 @@ export interface MobileAcquireOrderInput {
 export interface MobileAcquireOrder {
   logicalKey: string;
   driveKey: string;
+  targetMode?: AcquireTargetMode;
   titleKey: string;
   op: MobileAcquireOp;
   target: AcquireTicketTarget;
@@ -87,7 +139,13 @@ function checkedSeason(value: number | null | undefined): number {
 
 /** Build the portable key and target together so a ticket routes to the same title it describes. */
 export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileAcquireOrder {
-  const { op, driveKey, mediaType, tmdbId } = input;
+  const { op, driveKey, mediaType, tmdbId, targetMode } = input;
+  if (targetMode !== undefined && targetMode !== "auto" && targetMode !== "explicit") {
+    throw new TypeError("Invalid acquisition target mode");
+  }
+  if (op === "replace" && targetMode === "auto") {
+    throw new TypeError("Replacement requires explicit drive scope");
+  }
   const colon = driveKey.indexOf(":");
   if (colon < 0 || colon === driveKey.length - 1 || driveKey.length > ACQUIRE_ORDER_LIMITS.driveKey ||
       hasControlChars(driveKey) || !isSyncDriveProvider(driveKey.slice(0, colon))) {
@@ -150,7 +208,15 @@ export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileA
     default: throw new TypeError("Unsupported mobile acquisition operation");
   }
   const note = op === "replace" ? normalizeReplaceMessageBody(input.note) : normalizeOrderNote(input.note);
-  return { logicalKey, driveKey, titleKey, op, target, ...(note ? { note } : {}) };
+  return {
+    logicalKey,
+    driveKey,
+    ...(targetMode !== undefined ? { targetMode } : {}),
+    titleKey,
+    op,
+    target,
+    ...(note ? { note } : {}),
+  };
 }
 
 export interface PortableRosterItem {

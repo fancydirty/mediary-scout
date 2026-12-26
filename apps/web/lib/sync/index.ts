@@ -13,6 +13,7 @@ import {
   localTicket, QUARANTINED_ACQUISITION_MESSAGE, ticketKeyFor, viewOrders, type AcquisitionOrder,
   type AcquisitionRefusal, type LocalAcquisitionResult, type RemoteAcquisitionReceipt,
 } from "./acquisition-router";
+import { ticketCoversOrder, titleLogicalKey, toMediaNamespace } from "@media-track/workflow/sync";
 
 export const PATROL_LEASE_TTL_MS = WRITE_TTL;
 const TICK_INTERVAL_MS = 15_000;
@@ -94,12 +95,44 @@ export async function routeMediarySyncAcquisition<T extends LocalAcquisitionResu
     try {
       const order = await input.prepare();
       if (!order) return { status: "unsupported", message: "无法识别要处理的影片。" };
+      const explicitStorageId = input.storageId?.trim() || null;
+      const defaultMode = explicitStorageId ? "explicit" : "auto";
+      const targetMode = order.op === "replace" ? "explicit" : (order.targetMode ?? defaultMode);
+      const storages = await ctx.repo.listConnectedStorages(ctx.accountId);
       const runtime = await import("../workflow-runtime");
-      const workspace = await runtime.resolveQueueStorage(ctx.accountId, input.storageId, ctx.repo);
-      const drive = (await ctx.repo.listConnectedStorages(ctx.accountId)).find(d => d.id === workspace.id);
+      const workspace = await runtime.resolveQueueStorage(ctx.accountId, targetMode === "explicit" ? explicitStorageId : null, ctx.repo);
+      if (workspace.unknown) {
+        return { status: "unsupported", message: "暂时无法确认网盘状态，请稍后重试。" };
+      }
+      let drive = storages.find(d => d.id === workspace.id);
+      if (targetMode === "auto") {
+        const isHost = service.role === "host";
+        const isEligibleCarrier = (d: (typeof storages)[number]) =>
+          Boolean(portableDriveKey(d.provider, d.providerUid)) &&
+          (isHost ? d.status === "active" && hasUsableCredential(d.provider, d.payload) : d.status !== "frozen");
+        const orderTitleKey = titleLogicalKey(toMediaNamespace(order.target.mediaType), order.target.tmdbId);
+        const occupiedDrives = new Set<string>();
+        if (order.op !== "replace" && ctx.repo.listSyncStateRecords) {
+          for (const row of await ctx.repo.listSyncStateRecords(ctx.accountId)) {
+            const ticket = localTicket(row);
+            if (!ticket || ticket.op === "replace" || ticket.titleKey !== orderTitleKey) continue;
+            if (ticket.state !== "queued" && ticket.state !== "claimed") continue;
+            if (!ticketCoversOrder(ticket, order)) occupiedDrives.add(ticket.driveKey);
+          }
+        }
+        const currentKey = drive && portableDriveKey(drive.provider, drive.providerUid);
+        const eligibleDrives = storages.filter(isEligibleCarrier);
+        if (!drive || !isEligibleCarrier(drive) || (currentKey && occupiedDrives.has(currentKey))) {
+          drive = eligibleDrives.find(d => {
+            const key = portableDriveKey(d.provider, d.providerUid);
+            return Boolean(key && !occupiedDrives.has(key));
+          }) ?? eligibleDrives[0]
+            ?? (!isHost ? storages.find(d => d.status !== "frozen" && Boolean(portableDriveKey(d.provider, d.providerUid))) : drive);
+        }
+      }
       const driveKey = drive && portableDriveKey(drive.provider, drive.providerUid);
       if (!driveKey) return { status: "unsupported", code: "drive_not_on_primary", message: "找不到这项任务对应的网盘，请先连接网盘。" };
-      return await service.route(driveKey, order, input.runLocal);
+      return await service.route(driveKey, { ...order, targetMode }, input.runLocal);
     } catch {
       return { status: "unsupported", message: "请先联网确认影院主机和同步状态。" };
     }

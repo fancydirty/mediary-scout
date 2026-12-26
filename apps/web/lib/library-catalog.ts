@@ -763,6 +763,7 @@ export async function queueRemainingSeasonsLocal(tmdbId: number, storageId: stri
       trackedSeasonId: `tmdb_tv_${tmdbId}_s${target.seasons[0]?.seasonNumber ?? 1}`,
     };
   }
+  const pinnedStorage = Boolean(storageId && storageId.trim());
   const queueWorkspace = await resolveQueueStorage(scope.accountId, storageId, repository);
   const blocked = await checkQueueDiscovery(repository, scope.accountId, queueWorkspace, storageId);
   if (blocked) return blocked;
@@ -773,6 +774,7 @@ export async function queueRemainingSeasonsLocal(tmdbId: number, storageId: stri
     repository,
     accountId: scope.accountId,
     connectedStorageId: queueWorkspace.id,
+    ...(pinnedStorage ? { pinnedStorage: true } : {}),
   });
   return {
     status: request.status === "queued" ? "queued" : request.status,

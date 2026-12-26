@@ -14,11 +14,13 @@ import { CUE_APPROVAL_TOOL_NAMES as MUSE_APPROVAL_TOOL_NAMES } from "../../../..
 import { cueClaimId, cueIntentKey, validCueApproval } from "../../../../lib/cue/approval-intent";
 import { managedFor, mediaSignal } from "../../../../lib/sync/v2-access";
 import { isSameOriginMutation } from "../../../../lib/subtitle-api-auth";
+import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import {
   getActiveWorkspaceScope,
   getCurrentAccountId,
   getSessionSecret,
   getWorkflowRepository,
+  isRemoteRequest,
 } from "../../../../lib/workflow-runtime";
 
 const MuseConfirmRequestSchema = z.object({
@@ -463,6 +465,7 @@ export async function POST(request: NextRequest) {
         scope,
         toolCallId: claimId,
         signal: AbortSignal.any([executionSignal, executionAbort.signal]),
+        allowProxyStreams: !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers),
       });
 
       if (!result.ok) {

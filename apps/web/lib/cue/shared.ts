@@ -174,6 +174,7 @@ export interface CueApprovalInput {
   storageId?: string | undefined;
   attachmentIds?: string[] | undefined;
   episodeCode?: string | undefined;
+  conditional?: boolean | undefined;
 }
 export type MuseApprovalInput = CueApprovalInput;
 
@@ -188,7 +189,8 @@ export function cueActionTarget(action: CueActionType, input: Partial<Omit<CueAp
     action === "acquire_series" && !input.episodeNumber ? null : input.seasonNumber ?? null,
     episode,
     (typeof input.storageId === "string" && input.storageId.trim()) || storage || null,
-    ...(action === "mount_subtitle" && Array.isArray(input.attachmentIds) ? [[...new Set(input.attachmentIds)].sort()] : [])]);
+    ...(action === "mount_subtitle" && Array.isArray(input.attachmentIds) ? [[...new Set(input.attachmentIds)].sort()] : []),
+    ...(input.conditional === true ? ["conditional"] : [])]);
 }
 
 export const SUBTITLE_EPISODE_SEASON_REQUIRED = "为剧集或动画的单集补字幕时，请同时指定季号。";

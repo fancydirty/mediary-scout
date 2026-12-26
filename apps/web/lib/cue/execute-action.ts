@@ -38,6 +38,7 @@ import {
 } from "../workflow-runtime";
 import { MUSE_ATTACHMENT_ID_RE } from "./attachments-shared";
 import { readMuseAttachment } from "./attachments-store";
+import { checkCueMovieResources, checkCueResources } from "./resource-check";
 import { rankSubtitleCandidates } from "./subtitle-pick";
 import { hasSubtitleEpisodeSeason, SUBTITLE_EPISODE_SEASON_REQUIRED } from "./shared";
 import { setupForRefusal, type SourceSetup } from "./source-setup";
@@ -65,6 +66,7 @@ export const MuseActionInputSchema = z.object({
   fillMissing: z.boolean().optional(),
   attachmentIds: z.array(z.string().regex(MUSE_ATTACHMENT_ID_RE)).min(1).max(3).optional(),
   episodeCode: z.string().regex(/^S\d{2}E\d{2,4}$/).optional(),
+  conditional: z.boolean().optional(),
 }).refine((input) => input.action !== "fetch_subtitles" || hasSubtitleEpisodeSeason(input), {
   path: ["seasonNumber"], message: SUBTITLE_EPISODE_SEASON_REQUIRED,
 });
@@ -294,8 +296,10 @@ export async function executeMuseAction(params: {
   scope: WorkflowScope;
   toolCallId?: string | undefined;
   signal?: AbortSignal | undefined;
+  model?: LanguageModel | undefined;
+  allowProxyStreams?: boolean | undefined;
 }): Promise<MuseActionExecutionResult> {
-  const { accountId, scope, toolCallId, signal } = params;
+  const { accountId, scope, toolCallId, signal, model, allowProxyStreams } = params;
   // The series queue always covers *all* seasons. An approved single-episode
   // fill must use the same scoped path as a verified direct request.
   const input = params.input.action === "acquire_series" && params.input.episodeNumber !== undefined
@@ -372,7 +376,10 @@ export async function executeMuseAction(params: {
   const markSideEffectStarted = () => {
     sideEffectStarted = true;
   };
-  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal, markSideEffectStarted);
+  const runPromise = performMuseAction(input, accountId, scope, leaseAbort.signal, markSideEffectStarted, {
+    model,
+    allowProxyStreams,
+  });
   if (dedupKey) {
     inFlightByKey.set(dedupKey, runPromise);
   }
@@ -464,13 +471,17 @@ async function performMuseAction(
   scope: WorkflowScope,
   signal?: AbortSignal,
   markSideEffectStarted?: () => void,
+  options?: { model?: LanguageModel | undefined; allowProxyStreams?: boolean | undefined },
 ): Promise<MuseActionExecutionResult> {
   if (signal?.aborted) return leaseLostResult();
   const { action, tmdbId, mediaType, title, reason, storageId, seasonNumber } = input;
   const repo = getWorkflowRepository();
 
   // Resolve target drive: explicit override must belong to the account.
-  let targetStorageId: string | null = scope.connectedStorageId ?? null;
+  // Unspecified acquisitions stay in multi-drive auto mode (never inherit a browsing workspace default).
+  // Replacements keep the workspace drive scope so they never silently mutate another drive's copy.
+  const isAcquisition = action === "acquire_movie" || action === "acquire_series";
+  let targetStorageId: string | null = isAcquisition ? null : (scope.connectedStorageId ?? null);
   if (storageId && storageId.trim()) {
     const storages = await repo.listConnectedStorages(accountId);
     const matched = storages.find((s) => s.id === storageId.trim());
@@ -507,6 +518,70 @@ async function performMuseAction(
 
   if (action === "acquire_movie" || action === "acquire_series" || action === "replace_source") {
     if (await isMediarySyncQuarantined(accountId, repo)) return { ok: false, status: "unsupported", httpStatus: 409, message: QUARANTINED_ACQUISITION_MESSAGE };
+    if (input.conditional === true && (action === "acquire_movie" || action === "acquire_series" || input.fillMissing === true)) {
+      let checkModel = options?.model;
+      if (!checkModel) {
+        try {
+          const llmCfg = await resolveAgentModelConfig(getAccountScopedSettings(accountId, repo), "cue");
+          if (!llmConfigError(llmCfg)) {
+            checkModel = createAgentModel({
+              ...llmCfg,
+              providerName: "mediary-cue-conditional",
+              ssrfPolicy: llmCfg.ssrfPolicy ?? { blockPrivateAndLoopback: false, requireHttps: false },
+            });
+          }
+        } catch {
+          checkModel = undefined;
+        }
+      }
+      const noSourceResult = async (source?: Parameters<typeof setupForRefusal>[3]): Promise<MuseActionExecutionResult> => ({
+        ok: false,
+        status: "no_resource_for_conditional",
+        httpStatus: 409,
+        message: "暂未查到可用片源，按你的要求没有下单。",
+        ...await setupForRefusal(repo, accountId, targetStorageId, source),
+      });
+      if (!checkModel) return noSourceResult();
+      const checkOptions = {
+        accountId,
+        repo,
+        storageId: targetStorageId,
+        model: checkModel,
+        signal: signal ?? new AbortController().signal,
+        allowProxyStreams: options?.allowProxyStreams ?? false,
+      };
+      const checked = mediaType === "movie"
+        ? await checkCueMovieResources({
+            ...checkOptions,
+            target: { tmdbId, mediaType: "movie", title },
+          })
+        : await checkCueResources({
+            ...checkOptions,
+            target: {
+              tmdbId,
+              mediaType,
+              seasonNumber: seasonNumber ?? 1,
+              ...(input.episodeNumber !== undefined ? { episodeNumber: input.episodeNumber } : {}),
+            },
+            verifiedMedia: { title },
+          });
+      if (signal?.aborted) return leaseLostResult();
+      if (!("checkedAt" in checked)) return noSourceResult();
+      if (checked.busy) {
+        return { ok: false, status: "already_running", httpStatus: 409, message: "这部作品正在处理，没重复派单。" };
+      }
+      if (checked.obtained && (mediaType === "movie" || input.fillMissing === true)) {
+        return {
+          ok: false,
+          status: "already_tracked",
+          httpStatus: 200,
+          message: mediaType === "movie" ? "这部电影已在片库，没重复获取。" : "这一集已在片库，没重复获取。",
+        };
+      }
+      if (checked.status !== "found" || checked.count < 1) {
+        return noSourceResult();
+      }
+    }
     if (action !== "replace_source" && !await isMediarySyncEnabled(accountId, repo)) {
       const workspace = await resolveQueueStorage(accountId, targetStorageId, repo);
       const blocked = await checkQueueDiscovery(repo, accountId, workspace, targetStorageId);
@@ -590,6 +665,8 @@ async function performMuseAction(
       if (matches.length > 1) return { ok: false, status: "ambiguous_drive", httpStatus: 409, message: `${label}在多个网盘里都有，想换哪一个？` };
       work = matches[0];
       episodeTags.push(tag);
+    } else if (works.length > 1) {
+      return { ok: false, status: "ambiguous_drive", httpStatus: 409, message: `${label}在多个网盘里都有，想换哪一个？` };
     }
     if (!work) {
       return {

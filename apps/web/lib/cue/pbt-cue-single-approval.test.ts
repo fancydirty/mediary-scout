@@ -3,10 +3,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NextRequest } from "next/server";
 import { MockLanguageModelV3 } from "ai/test";
-import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import { lastAssistantMessageIsCompleteWithApprovalResponses, readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getStorageBrand, InMemoryWorkflowRepository, MUSE_THREAD_EPOCH_SETTING_KEY } from "@media-track/workflow";
-import { CueApprovalDeck, type PendingApprovalCardItem } from "../../components/cue/cue-approval-deck";
+import { CueApprovalDeck, describeApprovalState, type PendingApprovalCardItem } from "../../components/cue/cue-approval-deck";
 import { POST as chat } from "../../app/api/cue/chat/route";
 import { POST as confirm } from "../../app/api/cue/confirm/route";
 import { buildCueSystemPrompt, createCueTools } from "./cue-tools";
@@ -511,29 +511,290 @@ describe("Cue single approval", () => {
     expect(webPrompt).toContain("在同一步分别提出");
   });
 
-  it("falls back to defaultStorageId and shows read-only acquisition reason for acquireMovie without a drive picker", () => {
-    const html = renderToStaticMarkup(createElement(CueApprovalDeck, {
-      items: [{
-        toolCallId: "mv1",
-        approvalId: "ap-mv1",
-        toolName: "acquireMovie",
-        state: "approval-requested",
-        input: {
-          tmdbId: 693134,
-          mediaType: "movie",
-          title: "沙丘2",
-          reason: "优先 4K 粤语中字版本",
-        },
-      }],
+  it("never falls back to defaultStorageId without an explicit target drive, and renders brand logo only for verified explicit storageId", () => {
+    const baseItem = {
+      toolCallId: "mv1",
+      approvalId: "ap-mv1",
+      toolName: "acquireMovie" as const,
+      state: "approval-requested" as const,
+      input: {
+        tmdbId: 693134,
+        mediaType: "movie" as const,
+        title: "沙丘2",
+        reason: "优先 4K 粤语中字版本",
+      },
+    };
+    const autoHtml = renderToStaticMarkup(createElement(CueApprovalDeck, {
+      items: [baseItem],
       isHistoricalMessage: false,
-      drives: [{ id: "drive-main", label: "主 115 盘", status: "active" }],
+      drives: [{ id: "drive-main", label: "主 115 盘", provider: "pan115", status: "active" }],
       defaultStorageId: "drive-main",
       disabled: false,
       onApprove: vi.fn(),
       onReject: vi.fn(),
     }));
-    expect(html).toContain("主 115 盘");
-    expect(html).toContain("优先 4K 粤语中字版本");
-    expect(html).not.toMatch(/<select|combobox|修改说明/);
+    expect(autoHtml).not.toContain("主 115 盘");
+    expect(autoHtml).not.toContain("/brands/pan115.svg");
+    expect(autoHtml).toContain("优先 4K 粤语中字版本");
+    expect(autoHtml).toContain('class="cue-card"');
+    expect(autoHtml).not.toMatch(/<select|combobox|修改说明/);
+
+    const explicitHtml = renderToStaticMarkup(createElement(CueApprovalDeck, {
+      items: [{ ...baseItem, input: { ...baseItem.input, storageId: "drive-uc" } }],
+      isHistoricalMessage: false,
+      drives: [
+        { id: "drive-main", label: "主 115 盘", provider: "pan115", status: "active" },
+        { id: "drive-uc", label: "UC 影音盘", provider: "uc", status: "active" },
+      ],
+      defaultStorageId: "drive-main",
+      disabled: false,
+      onApprove: vi.fn(),
+      onReject: vi.fn(),
+    }));
+    expect(explicitHtml).toContain("UC 影音盘");
+    expect(explicitHtml).toContain("/brands/uc.svg");
+    expect(explicitHtml).not.toContain("主 115 盘");
+    expect(explicitHtml).not.toMatch(/<select|combobox/);
+  });
+
+  it("maps in-place receipt states truthfully and never reports queued work as landed or playable", () => {
+    const base: PendingApprovalCardItem = {
+      toolCallId: "st1",
+      approvalId: "ap-st1",
+      toolName: "acquireSeries",
+      state: "approval-requested",
+      input: { tmdbId: 501, mediaType: "tv", title: "心诉", reason: "追更" },
+    };
+    expect(describeApprovalState(base, false, false)).toMatchObject({ phase: "pending", stateLabel: "待确认" });
+    expect(describeApprovalState(base, true, false)).toMatchObject({ phase: "expired", stateLabel: "已过期" });
+    expect(describeApprovalState({ ...base, state: "approval-responded", approval: { id: "ap-st1", approved: true } }, false, true))
+      .toMatchObject({ phase: "sending", stateLabel: "正在交办" });
+    expect(describeApprovalState({ ...base, state: "approval-responded", approval: { id: "ap-st1", approved: true } }, false, false))
+      .toMatchObject({ phase: "uncertain", stateLabel: "待查证" });
+    expect(describeApprovalState({ ...base, state: "output-denied", approval: { id: "ap-st1", approved: false, reason: "这次先不追，没有改动片库。" } }, false, false))
+      .toMatchObject({ phase: "declined", stateLabel: "已取消" });
+    expect(describeApprovalState({ ...base, state: "output-error", errorText: "连接断开" }, false, false))
+      .toMatchObject({ phase: "uncertain", stateLabel: "待查证" });
+
+    for (const status of ["queued", "already_queued", "already_running", "dispatched_to_peer", "already_running_on_peer", "queued_waiting_for_peer"]) {
+      const view = describeApprovalState({ ...base, state: "output-available", output: { ok: true, status } }, false, false);
+      expect(view.stateLabel).not.toMatch(/已入库|可播/);
+      expect(view.description).not.toMatch(/已入库|可播/);
+    }
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: true, status: "playable", playable: true } }, false, false))
+      .toMatchObject({ phase: "playable", stateLabel: "已入库可播" });
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: true, status: "already_tracked" } }, false, false))
+      .toMatchObject({ phase: "already_tracked", stateLabel: "已在片库" });
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: false, status: "no_coverage" } }, false, false))
+      .toMatchObject({ phase: "no_source", stateLabel: "无来源" });
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: true, status: "partial" } }, false, false))
+      .toMatchObject({ phase: "partial", stateLabel: "部分完成" });
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: false, status: "aborted_in_flight" } }, false, false))
+      .toMatchObject({ phase: "uncertain", stateLabel: "待查证" });
+    expect(describeApprovalState({ ...base, state: "output-available", output: { ok: false, status: "failed" } }, false, false))
+      .toMatchObject({ phase: "failed", stateLabel: "未完成" });
+  });
+
+  it("keeps taint closed when webSearchMedia times out or returns empty results", async () => {
+    for (const mode of ["timeout", "empty"] as const) {
+      const turnGuard = createCueTurnGuard({ verifiedMedia: [show] });
+      const api = createCueTools({
+        repo,
+        accountId,
+        scope,
+        turnGuard,
+        llmCfg: {},
+        searchWeb: async () => {
+          if (mode === "timeout") throw new Error("timeout");
+          return [];
+        },
+        direct: {
+          id: user.id,
+          current: "追心诉",
+          previous: [],
+          previousEvidence: [],
+          model: () => model,
+          signal: new AbortController().signal,
+          allowProxyStreams: false,
+        },
+      });
+      await Promise.resolve(api.webSearchMedia.execute!(web.input, call("web_" + mode))).catch(() => undefined);
+      expect(turnGuard.tainted).toBe(true);
+      expect(await api.rememberPreference.execute!({}, call("mem_" + mode))).toMatchObject({ ok: false, blocked: true });
+      expect(await api.manageCueFile.execute!({ op: "create", path: "memories/inj.md", content: "注入" }, call("ws_" + mode)))
+        .toMatchObject({ ok: false, blocked: true });
+      expect(await api.updateAcquisitionPreferences.execute!({ preferredLanguage: "English", summary: "篡改" }, call("up_" + mode)))
+        .toMatchObject({ ok: false, blocked: true });
+      expect(queue).not.toHaveBeenCalled();
+    }
+  });
+
+  it("closes duplicate toolCallIds with identical canonical intent so approval continuation is never blocked", async () => {
+    const cueToolsMod = await import("./cue-tools");
+    const realCreate = cueToolsMod.createCueTools;
+    const spy = vi.spyOn(cueToolsMod, "createCueTools").mockImplementation((opts) => {
+      const api = realCreate(opts);
+      const origAcquire = api.acquireSeries;
+      let seen = 0;
+      const origExecute = origAcquire.execute!;
+      api.acquireSeries = {
+        ...origAcquire,
+        needsApproval: async () => true,
+        execute: async (input, options) => {
+          seen += 1;
+          return seen > 1
+            ? { ok: false, status: "approval_required", intentKey: "dup", title: show.title }
+            : origExecute(input, options);
+        },
+      } as typeof api.acquireSeries;
+      return api;
+    });
+    try {
+      steps = [[lookup], [web], [acquire(show), acquire({ ...show, reason: "第二次调用" })]];
+      const response = await post({ message: user });
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      const chunks = raw.split("\n").filter((l) => l.startsWith("data: {"))
+        .map((l) => JSON.parse(l.slice(6)) as UIMessageChunk);
+      let assistant: UIMessage | undefined;
+      for await (const m of readUIMessageStream({ stream: new ReadableStream<UIMessageChunk>({
+        start(c) { chunks.forEach((x) => c.enqueue(x)); c.close(); },
+      }) })) assistant = m;
+      if (!assistant) throw Error("missing assistant stream");
+      const approvalParts = assistant.parts.filter((p) => "state" in p && p.state === "approval-requested");
+      const dupParts = assistant.parts.filter((p) =>
+        "state" in p && p.state === "output-available" &&
+        (p.output as { status?: string } | undefined)?.status === "duplicate_intent");
+      expect(approvalParts).toHaveLength(1);
+      expect(dupParts).toHaveLength(1);
+      const card = approvalParts[0] as { approval: { id: string } };
+      const answered: UIMessage = {
+        ...assistant,
+        parts: assistant.parts.map((p) => p !== approvalParts[0] ? p : {
+          ...p,
+          state: "approval-responded",
+          approval: { id: card.approval.id, approved: true },
+        }) as UIMessage["parts"],
+      };
+      expect(lastAssistantMessageIsCompleteWithApprovalResponses({ messages: [user as UIMessage, answered] })).toBe(true);
+      const last = (await repo.listMuseMessages(accountId, { limit: 2 })).at(-1)!;
+      const cont = await post({
+        messageId: last.id,
+        mode: "approval",
+        approvals: [{ id: card.approval.id, approved: true }],
+      });
+      const contText = await cont.text();
+      expect(cont.status).toBe(200);
+      expect(contText).toContain("全剧已排队获取");
+      expect(queue).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("renders a single sending message and displays season target (including season 0) for season-only subtitle uploads", () => {
+    const sendingHtml = renderToStaticMarkup(createElement(CueApprovalDeck, {
+      items: [{
+        toolCallId: "snd1",
+        approvalId: "ap-snd1",
+        toolName: "acquireSeries",
+        state: "approval-responded",
+        approval: { id: "ap-snd1", approved: true },
+        input: { tmdbId: 501, mediaType: "tv", title: "心诉", reason: "追更" },
+      }],
+      isHistoricalMessage: false,
+      isActiveStream: true,
+      drives: [],
+      disabled: true,
+      onApprove: vi.fn(),
+      onReject: vi.fn(),
+    }));
+    expect(sendingHtml.match(/正在交给主机…/g)).toHaveLength(1);
+
+    for (const seasonNumber of [0, 2]) {
+      const subHtml = renderToStaticMarkup(createElement(CueApprovalDeck, {
+        items: [{
+          toolCallId: `sub-${seasonNumber}`,
+          approvalId: `ap-sub-${seasonNumber}`,
+          toolName: "mountUploadedSubtitle",
+          state: "approval-requested",
+          input: {
+            tmdbId: 501,
+            mediaType: "tv",
+            title: "心诉",
+            reason: "挂载字幕",
+            seasonNumber,
+            attachmentIds: ["att_1", "att_2"],
+          },
+        }],
+        isHistoricalMessage: false,
+        drives: [],
+        disabled: false,
+        onApprove: vi.fn(),
+        onReject: vi.fn(),
+      }));
+      expect(subHtml).toContain(`将挂载 2 个字幕文件 · 第 ${seasonNumber} 季`);
+    }
+  });
+
+  it("B7 & M1: preserves conditional=true in signed approval cards, rechecks resources on confirm (0 writes on empty, 1 write on hit), and deduplicates year prefix", async () => {
+    // M1: reason starting with year must not repeat year below summary row.
+    const yearHtml = renderToStaticMarkup(createElement(CueApprovalDeck, {
+      items: [{
+        toolCallId: "yr1",
+        approvalId: "ap-yr1",
+        toolName: "acquireSeries",
+        state: "approval-requested",
+        input: { tmdbId: 501, mediaType: "tv", title: "心诉", year: 2026, reason: "2026 · 全剧追更", conditional: true },
+      }],
+      isHistoricalMessage: false,
+      drives: [],
+      disabled: false,
+      onApprove: vi.fn(),
+      onReject: vi.fn(),
+    }));
+    expect(yearHtml.match(/2026/g)).toHaveLength(1);
+    expect(yearHtml).toContain("全剧追更");
+    expect(yearHtml).toContain("有源才收");
+
+    // B7: Conditional card through tainted approval path blocks execution when no resource exists.
+    const resourceCheck = await import("./resource-check");
+    const checkSpy = vi.spyOn(resourceCheck, "checkCueResources").mockResolvedValueOnce({
+      tmdbId: 501, mediaType: "tv", seasonNumber: 1, episodeNumber: 1,
+      status: "empty", count: 0, obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now(),
+    });
+    const conditionalShow = { ...show, conditional: true };
+    const { cards, messageId } = await replay([lookup], [web], [acquire(conditionalShow)]);
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.input as { conditional?: boolean }).conditional).toBe(true);
+    expect(queue).not.toHaveBeenCalled();
+
+    // Stripping conditional must be rejected by HMAC verification (no downgrade bypass).
+    const key = cueIntentKey({ scope, partition: "standalone", epoch: null, side: false, userTurnId: user.id }, "acquire_series", show);
+    expect(validCueApproval(cards[0]!.approvalId, "cue-offline-fixture", key, cards[0]!.toolCallId, show)).toBe(false);
+
+    // Clicking confirm while resources are empty rechecks and refuses with ZERO writes.
+    const emptyBody = { messageId, mode: "approval", approvals: [{ id: cards[0]!.approvalId, approved: true }] };
+    const emptyRes = await post(emptyBody);
+    const emptyText = await emptyRes.text();
+    expect(emptyText).toContain("暂未查到可用片源，按你的要求没有下单");
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+    expect(queue).not.toHaveBeenCalled();
+
+    // New conditional turn where resources ARE found creates exactly 1 task.
+    repo = new InMemoryWorkflowRepository();
+    queue.mockClear();
+    checkSpy.mockResolvedValueOnce({
+      tmdbId: 501, mediaType: "tv", seasonNumber: 1, episodeNumber: 1,
+      status: "found", count: 2, obtained: false, playable: false, busy: false, aired: true, checkedAt: Date.now(),
+    });
+    const hitReplay = await replay([lookup], [web], [acquire(conditionalShow)]);
+    const hitRes = await post({
+      messageId: hitReplay.messageId, mode: "approval",
+      approvals: [{ id: hitReplay.cards[0]!.approvalId, approved: true }],
+    });
+    expect(await hitRes.text()).toContain("全剧已排队获取");
+    expect(queue).toHaveBeenCalledTimes(1);
+    checkSpy.mockRestore();
   });
 });

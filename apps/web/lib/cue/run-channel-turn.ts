@@ -482,10 +482,7 @@ export async function runCueChannelTurn(opts: RunCueChannelTurnOptions): Promise
   }
 
   const storages = await repo.listConnectedStorages(accountId);
-  const activeStorage =
-    (opts.storageId ? storages.find((s) => s.id === opts.storageId) : undefined) ??
-    storages.find((s) => s.status !== "frozen") ??
-    storages[0];
+  const activeStorage = opts.storageId ? storages.find((s) => s.id === opts.storageId) : undefined;
   const scope: WorkflowScope = {
     accountId,
     connectedStorageId: activeStorage?.id ?? null,
@@ -1088,11 +1085,9 @@ export async function handleChannelConfirmCallback(params: {
     return { ok: true, message: msg };
   }
 
-  const storages = await repo.listConnectedStorages(params.accountId);
-  const activeStorage = storages.find((s) => s.status !== "frozen") ?? storages[0];
   const scope: WorkflowScope = {
     accountId: params.accountId,
-    connectedStorageId: record.input.storageId ?? activeStorage?.id ?? null,
+    connectedStorageId: record.input.storageId?.trim() || null,
   };
 
   let res: Awaited<ReturnType<typeof executeCueAction>>;

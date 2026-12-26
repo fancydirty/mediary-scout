@@ -16,6 +16,7 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   ArrowDown,
   ArrowUp,
+  BookHeart,
   Brain,
   Check,
   Film,
@@ -31,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
+import { Memory } from "../settings/cue-privacy";
 import { CueChoiceCard } from "./cue-picks";
 import { CueWhisper } from "./cue-whisper";
 import type { SourceSetup } from "../../lib/cue/source-setup";
@@ -63,7 +65,7 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
-import { CUE_UNVERIFIED_MEDIA, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
+import { CUE_UNVERIFIED_MEDIA, cueClueHasEvidence, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
 import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
@@ -275,6 +277,10 @@ export function CueChatClient({
   const [localNotices, setLocalNotices] = useState<LocalSlashNotice[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const memoryToggleRef = useRef<HTMLButtonElement | null>(null);
+  const memoryCloseRef = useRef<HTMLButtonElement | null>(null);
+  const savedScrollTopRef = useRef<number | null>(null);
 
   const [segmentBoundary, setSegmentBoundary] = useState(initialHistory.segmentBoundary ?? null);
   const lastSegmentBoundaryIdRef = useRef<string | null>(initialHistory.segmentBoundary?.id ?? null);
@@ -1014,13 +1020,94 @@ export function CueChatClient({
 
   const welcome = !messages.length && !localNotices.length && !isBusy && !error;
 
+  const memoryPosters = useMemo(() => {
+    if (!memoryOpen) return [];
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    const add = (posterPath?: string | null) => {
+      if (!posterPath || urls.length >= 3) return;
+      const url = tmdbImageUrl(posterPath, "w342");
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        urls.push(url);
+      }
+    };
+    for (const recap of initialHistory.recaps) add(recap.posterPath);
+    for (const msg of [...messages].reverse()) {
+      for (const part of msg.parts) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as { input?: { posterPath?: string | null }; output?: { choices?: Array<{ posterPath?: string | null }>; results?: Array<{ posterPath?: string | null }> } };
+        add(p.input?.posterPath);
+        if (Array.isArray(p.output?.choices)) for (const c of p.output.choices) add(c?.posterPath);
+        if (Array.isArray(p.output?.results)) for (const r of p.output.results) add(r?.posterPath);
+        if (urls.length >= 3) return urls;
+      }
+    }
+    return urls;
+  }, [initialHistory.recaps, memoryOpen, messages]);
+
+  const isCompactMemoryLayout = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 950px)").matches;
+
+  const toggleMemory = useCallback((next: boolean) => {
+    if (next && !memoryOpen) {
+      savedScrollTopRef.current = isCompactMemoryLayout() ? (scrollRef.current?.scrollTop ?? null) : null;
+      setMemoryOpen(true);
+      return;
+    }
+    if (!next && memoryOpen) {
+      setMemoryOpen(false);
+      const restore = savedScrollTopRef.current;
+      savedScrollTopRef.current = null;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (restore !== null && isCompactMemoryLayout() && scrollRef.current) {
+            scrollRef.current.scrollTop = restore;
+          }
+          memoryToggleRef.current?.focus();
+        });
+      }
+    }
+  }, [memoryOpen, scrollRef]);
+
+  useEffect(() => {
+    if (!memoryOpen || !isCompactMemoryLayout()) return;
+    const frame = window.requestAnimationFrame(() => {
+      memoryCloseRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [memoryOpen]);
+
   return (
     <MotionConfig reducedMotion="user">
-      <div className={`relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden ${welcome ? "sm:justify-center sm:pb-[9dvh]" : ""}`}>
-          <div ref={scrollRef} className={`relative min-h-0 min-w-0 max-w-full overflow-x-hidden overflow-y-auto ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}>
+      <div className={`cue-wrap${memoryOpen ? " mem-open" : ""}`}>
+        <div className={`cue-main relative ${welcome ? "sm:justify-center sm:pb-[6dvh]" : ""}`}>
+          <div className="cue-title">
+            <h1>
+              <CueFace size={32} expression={isBusy ? "working" : "idle"} />
+              Cue <span>影伴</span>
+            </h1>
+            <div className="flow">
+              <button
+                ref={memoryToggleRef}
+                id="cue-memory-toggle"
+                type="button"
+                aria-expanded={memoryOpen}
+                aria-controls="cue-memory-aside"
+                className={`button${memoryOpen ? " is-current" : ""}`}
+                onClick={() => toggleMemory(!memoryOpen)}
+              >
+                <BookHeart size={16} aria-hidden="true" />
+                Cue 记得你
+              </button>
+            </div>
+          </div>
+          <div ref={scrollRef} className={`cue-scroll relative ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}>
             <div
               ref={contentRef}
-              className={`mx-auto flex min-w-0 w-full max-w-[780px] flex-col gap-5 px-[var(--m2-page-gutter)] py-7 ${welcome ? "min-h-full justify-center sm:min-h-0" : ""}`}
+              className={`cue-stream${welcome ? " is-welcome" : ""}`}
             >
               {/* Upward History / Archived Segment Expansion */}
               {hasMore ? (
@@ -1130,6 +1217,7 @@ export function CueChatClient({
                         onDelete={() => void handleDeleteMessage(msg.id)}
                         onWithdraw={canWithdrawCueMessage(msg, segmentBoundary) ? () => void handleWithdrawMessage(msg.id) : undefined}
                         withdrawDisabled={withdrawBusy || slashBusy}
+                        onManageMemory={() => toggleMemory(true)}
                         onToast={showToast}
                       />
                       {segmentAfterLabel ? <SegmentBoundaryDivider label={segmentAfterLabel} /> : null}
@@ -1226,7 +1314,7 @@ export function CueChatClient({
             </AnimatePresence>
           </div>
 
-          <div className={`relative mx-auto w-full shrink-0 px-[var(--m2-page-gutter)] pt-1.5 pb-3 md:pb-6 ${welcome ? "max-w-[740px]" : "max-w-[780px]"}`}>
+          <div className="cue-send relative w-full">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1265,11 +1353,7 @@ export function CueChatClient({
                   composerAttachments.addFiles(dropped);
                 }
               }}
-              className={`relative z-10 flex flex-col gap-1.5 rounded-[26px] bg-[var(--m2-paper-2)]/80 px-3 py-2.5 shadow-[0_8px_32px_rgba(0,0,0,0.08)] ring-1 ring-[var(--m2-rule-subtle)] transition-[box-shadow,background-color] duration-150 ${
-                isDraggingFiles
-                  ? "bg-[var(--m2-paper-2)] ring-2 ring-[var(--m2-accent)]"
-                  : "focus-within:bg-[var(--m2-paper-2)] focus-within:ring-1 focus-within:ring-[var(--m2-rule-strong)]"
-              }`}
+              className={`relative z-10${isDraggingFiles ? " is-dragging" : ""}`}
             >
               {isDraggingFiles ? (
                 <div className="px-2 pt-0.5 text-xs font-medium text-[var(--m2-accent-text)]">
@@ -1384,6 +1468,22 @@ export function CueChatClient({
               </div>
             </form>
           </div>
+        </div>
+        {memoryOpen ? (
+          <aside id="cue-memory-aside" className="memory-aside" aria-label="Cue 的记忆">
+            <button
+              ref={memoryCloseRef}
+              id="cue-memory-close"
+              type="button"
+              className="icon mem-close"
+              aria-label="收起记忆"
+              onClick={() => toggleMemory(false)}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+            <Memory posters={memoryPosters} readOnly={isDemo} />
+          </aside>
+        ) : null}
       </div>
     </MotionConfig>
   );
@@ -1436,7 +1536,7 @@ function CueReceipt({ title, line, activity, storageId }: {
 function ReplyFace({ message, busy, latest }: { message: CueUIMessage; busy: boolean; latest: boolean }) {
   // Mounting a transcript must not celebrate a previous day's results again.
   const [live] = useState(() => busy || !message.metadata?.createdAt);
-  return <CueFace size={29} expression={replyExpression(message.parts, busy, latest, live)} />;
+  return <CueFace size={33} expression={replyExpression(message.parts, busy, latest, live)} />;
 }
 
 export function CueMessageBubble({
@@ -1461,6 +1561,7 @@ export function CueMessageBubble({
   onDelete,
   onWithdraw,
   withdrawDisabled,
+  onManageMemory,
   onToast,
 }: {
   message: CueUIMessage;
@@ -1484,6 +1585,7 @@ export function CueMessageBubble({
   onDelete: () => void;
   onWithdraw?: (() => void) | undefined;
   withdrawDisabled?: boolean;
+  onManageMemory?: (() => void) | undefined;
   onToast: (msg: string) => void;
 }) {
   const channel = message.metadata?.channel;
@@ -1496,13 +1598,13 @@ export function CueMessageBubble({
       .map((p) => p.text)
       .join("\n");
     return (
-      <div className="group/msg flex max-w-[min(85%,520px)] flex-col items-end gap-1.5 self-end">
+      <div className="group/msg flex max-w-[min(80%,520px)] flex-col items-end gap-1.5 self-end">
         {channelBadge ? (
           <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
         ) : null}
         <CueMessageAttachments parts={message.parts} />
         {text.trim().length > 0 ? (
-          <div className="rounded-[22px] rounded-br-[8px] bg-[var(--m2-paper-2)] px-4 py-3 text-[15px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--m2-ink)]">
+          <div className="user-line !m-0 !max-w-full">
             {text}
           </div>
         ) : null}
@@ -1662,7 +1764,7 @@ export function CueMessageBubble({
         if (receipts.has(key)) continue;
         receipts.add(key);
         if (p.state === "output-error" || result?.status === CUE_UNVERIFIED_MEDIA) {
-          appendToolStep({ id: callId, status: "error", detail: null,
+          appendToolStep({ id: callId, status: "error", detail: null, hasEvidence: false,
             label: result?.status === CUE_UNVERIFIED_MEDIA ? "还没核实到这部作品" : "暂时无法核实执行结果" });
           continue;
         }
@@ -1970,6 +2072,7 @@ export function CueMessageBubble({
               ? cueClueDetail(name, p.output)
               : null,
         status: stepStatus,
+        hasEvidence: stepStatus === "done" && cueClueHasEvidence(name, p.output),
       });
     }
   }
@@ -1982,8 +2085,9 @@ export function CueMessageBubble({
   }
 
   return (
-    <div className="group/msg flex min-w-0 flex-col items-start gap-2.5">
+    <div className="group/msg assistant">
       <ReplyFace message={message} busy={isStreamingThis} latest={isLatestAssistant} />
+      <div className="answer">
       {channelBadge ? (
         <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
@@ -1994,7 +2098,7 @@ export function CueMessageBubble({
             return (
               <div
                 key={`text-${blockIndex}`}
-                className="max-w-full text-[15px] leading-[1.78] [overflow-wrap:anywhere] sm:text-base text-[var(--m2-ink)] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+                className="cue-text max-w-full [overflow-wrap:anywhere] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
               >
                 <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
                   {textBlocks[block.index]}
@@ -2005,7 +2109,7 @@ export function CueMessageBubble({
             return <CueReceipt key={`receipt-${blockIndex}`} {...block} storageId={storageId} />;
           case "toolSteps":
             return <CueWhisper key={`steps-${blockIndex}`} steps={block.steps} streaming={isStreamingThis && !approvalCards.length}
-              preferences={blockIndex === firstClue ? preferences : undefined} />;
+              preferences={blockIndex === firstClue ? preferences : undefined} onManageMemory={onManageMemory} />;
           case "userChoice": {
             const card = userChoiceCards[block.index]!;
             return (
@@ -2129,6 +2233,7 @@ export function CueMessageBubble({
           </button>
         </div>
       ) : null}
+      </div>
     </div>
   );
 }

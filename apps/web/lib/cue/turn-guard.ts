@@ -154,6 +154,7 @@ export function createCueTurnGuard(options?: {
   let duplicateCalls = 0;
   let tainted = false;
   let needsConfirmation = false;
+  const conditionalTargets = new Set<string>();
   const directAbort = new AbortController();
   function rememberFreshLookup(proof: FreshCueLookupProof) {
     lastFreshLookup = { ...proof };
@@ -190,6 +191,8 @@ export function createCueTurnGuard(options?: {
     get directSignal() { return directAbort.signal; },
     requireConfirmation() { needsConfirmation = true; },
     get needsConfirmation() { return needsConfirmation; },
+    markConditionalTarget(baseKey: string) { conditionalTargets.add(baseKey); },
+    isConditionalTarget(baseKey: string) { return conditionalTargets.has(baseKey); },
     getFreshMedia: () => [...freshMedia.values()],
     getVerifiedMedia: () => [...verified.values()],
     rememberApprovalMedia(media: VerifiedCueMedia) {
