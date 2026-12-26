@@ -3,6 +3,7 @@ import { Suspense, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getCinemaRole } from "../../lib/sync/access";
+import { loadSettingsAttentionSummary, markSettingsAttentionSeen } from "../../lib/settings-attention-server";
 import SettingsPage from "./page";
 
 const ACCOUNT_ID = "acct_settings_test";
@@ -35,7 +36,7 @@ vi.mock("../../lib/demo-mode", () => ({
 }));
 
 vi.mock("../../lib/settings-attention-server", () => ({
-  loadSettingsAttentionSummary: vi.fn(),
+  loadSettingsAttentionSummary: vi.fn(async () => ({ count: 0, severity: null, items: [] })),
   markSettingsAttentionSeen: vi.fn(),
   resolveCurrentIsOwner: vi.fn(async () => state.isOwner),
 }));
@@ -151,11 +152,16 @@ describe("SettingsPage sync slot", () => {
     state.repo = new InMemoryWorkflowRepository();
     const { SettingsTabs } = await import("../../components/settings-tabs");
     const { SyncSection } = await import("../../components/settings/sync-section");
-    const page = SettingsPage({ searchParams: Promise.resolve({}) });
+    vi.clearAllMocks();
+    const page = SettingsPage({ searchParams: Promise.resolve({ w: "sto_1" }) });
     const boundary = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
     if (!boundary || typeof boundary.type !== "function") throw new Error("Expected request-time device settings");
     const rendered = await (boundary.type as (props: unknown) => Promise<ReactElement>)(boundary.props);
     const tabs = findSettingsElement(rendered, el => el.type === SettingsTabs);
+    await expect(tabs?.props.attention).resolves.toEqual([]);
+    expect(loadSettingsAttentionSummary).toHaveBeenCalledExactlyOnceWith({ w: "sto_1" });
+    expect(markSettingsAttentionSeen).toHaveBeenCalledOnce();
+    expect(loadSettingsAttentionSummary).toHaveBeenCalledBefore(vi.mocked(markSettingsAttentionSeen));
     const slot = tabs?.props.sync;
     if (!isValidElement<{ children: unknown; fallback: ReactElement }>(slot)) throw new Error("Expected sync slot");
     expect(slot.type).toBe(Suspense);
@@ -181,6 +187,9 @@ describe("SettingsPage sync slot", () => {
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CompanionChannelsSection")).toBeUndefined();
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "LlmConfigSection")).toBeUndefined();
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CuePrivacySettings")).toBeDefined();
+    for (const name of ["AccessPasswordSection", "RemoteAccessSection"]) {
+      expect(findSettingsElement(tabs.props.update, el => typeof el.type === "function" && el.type.name === name)).toBeUndefined();
+    }
   });
 
   it.each([true, false])("uses the device at request time for settings and skips Emby controls on desktop (%s)", async desktop => {
@@ -200,10 +209,11 @@ describe("SettingsPage sync slot", () => {
       const access = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "RemoteAccessSection");
       expect(access).toBeUndefined();
       const tabs = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
-      const update = tabs?.props.update;
-      if (!isValidElement<{children: ReactElement<{children: ReactElement}>[]}>(update)) throw Error("Missing update tab");
-      expect(update.props.children.map(slot => (slot.props.children.type as {name:string}).name))
-        .toEqual(["AccessPasswordSection","RemoteAccessSection","UpdateSection"]);
+      if (!tabs || typeof tabs.type !== "function") throw Error("Missing request-time device gate");
+      const allowed = await (tabs.type as (props: unknown) => Promise<SettingsElement>)(tabs.props);
+      for (const name of ["AccessPasswordSection", "RemoteAccessSection", "UpdateSection"]) {
+        expect(findSettingsElement(allowed.props.update, el => typeof el.type === "function" && el.type.name === name), name).toBeDefined();
+      }
       const virtual = findSettingsElement(content, el => typeof el.type === "function" && el.type.name === "VirtualEmbySection");
       const external = findSettingsElement(content, el => el.type === MediaServerRefreshSection);
       expect(player?.props.desktop).toBe(desktop);

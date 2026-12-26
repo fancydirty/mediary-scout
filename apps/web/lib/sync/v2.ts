@@ -6,24 +6,25 @@ import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
-  base64UrlToBytes, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
+  base64UrlToBytes, canonicalJsonStringify, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   isClientUpgradeRequired as needsUpgrade,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
 import { CINEMA_STARTED_KEY } from "../cinema-start";
 import { CONFIG_KEY, Projection, wireHash } from "./projection";
-import { consent, importLocal, originRow, preview, sharedLoginWitnesses } from "./partition";
+import { consent, importLocal, originRow, preview, projectedTitleRows, sharedLoginWitnesses } from "./partition";
 import { recoverLegacySubtitleFile, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { DRIVE_MODES_KEY, credentialMode, hasUsableCredential, isPortableDriveKey, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CinemaError, decide, evidenceOf, permits, verifyEvidence, type AccessState, type Evidence } from "./v2-access";
 import { type AccountView, type ManagedAction, type ManagedReply, type ManagedSummary } from "./v2-actions";
 import { erasePartition, openPartition, partitionDir } from "./v2-database";
 import { createInstallationBox, installationProof, newKeyId, seal, unseal, type ProtectedKeys } from "./v2-protection";
-import { changeMode, profileRepository } from "./v2-profile";
+import { changeMode, changeModes, pendingShareKeys, profileRepository, reconcileCloudDrives, reconcilePendingShares } from "./v2-profile";
 import { acceptRequests, checkOrder, dispatchRequest, hostOrders, hostTicket, readHostTicket, type HostTicket } from "./v2-host";
 import { legacyBinding, retainLegacyLibrary } from "./legacy";
 import { clearReceipt, keepReceipt, receiptStatus } from "./v2-deletion";
+import { safeDeviceName } from "./device-summary";
 import { buildRoster } from "./roster";
 import { cancelOrder, viewOrders, routeOrder, type AcquisitionOrder, type LocalAcquisitionResult } from "./acquisition-router";
 
@@ -39,7 +40,11 @@ type Auth = {
   awaitingDeletion?: boolean;
   otp?: { purpose: "login" | "switch_host" | "wipe_cinema" | "delete_account"; challenge: OtpChallenge };
   scope?: string; member?: Member; status?: AccessState["status"]; lastSuccessAt?: number;
-  devices?: CinemaRoster["devices"]; draining?: string; floor?: number; pendingHost?: CinemaSnapshot;
+  devices?: (CinemaRoster["devices"][number] & { displayName?: string })[];
+  draining?: string; floor?: number; pendingHost?: CinemaSnapshot;
+  pendingMerge?: { localHash: string; driveModes: DriveModes };
+  pendingDriveModes?: DriveModes;
+  hostPreview?: boolean;
 };
 interface Disk {
   phase: Phase; installId?: string; partition?: string; chunks?: number; revision?: string;
@@ -70,18 +75,23 @@ const unavailable = () => new CinemaError("recheck", 403);
 const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" || phase === "purge_pending" || phase === "removed";
 const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
 const PROGRESS_SYNC_COALESCE_MS = 100;
+const DEVICE_NAME_ENDPOINTS = new Set(["/v2/devices", "/v2/changes", "/v2/status"]);
 const SYNC_DEFAULT_TIMEOUT_MS = 8_000;
 const SYNC_DATA_TIMEOUT_MS = 25_000;
 const SYNC_BLOB_TIMEOUT_MS = 60_000;
 
-function syncRequestTimeoutMs(target: RequestInfo | URL): number {
-  let pathname: string;
+function requestPathname(target: RequestInfo | URL): string | null {
   try {
     const raw = typeof target === "string" || target instanceof URL ? target : target.url;
-    pathname = new URL(raw).pathname;
+    return new URL(raw).pathname;
   } catch {
-    return SYNC_DEFAULT_TIMEOUT_MS;
+    return null;
   }
+}
+
+function syncRequestTimeoutMs(target: RequestInfo | URL): number {
+  const pathname = requestPathname(target);
+  if (!pathname) return SYNC_DEFAULT_TIMEOUT_MS;
   if (pathname.startsWith("/v2/blobs/") || pathname.startsWith("/v2/subtitle-inbox/")) return SYNC_BLOB_TIMEOUT_MS;
   if (
     pathname === "/v2/changes" ||
@@ -143,6 +153,18 @@ function preparingErrorCode(err: unknown): string {
   return "sync_unavailable";
 }
 
+function cinemaAssignmentKey(
+  cinema: Pick<CinemaSnapshot, "accountId" | "incarnation" | "hostEpoch" | "ownerSlot" | "ready">,
+) {
+  return {
+    accountId: cinema.accountId,
+    incarnation: cinema.incarnation,
+    hostEpoch: cinema.hostEpoch,
+    ownerSlot: cinema.ownerSlot,
+    ready: cinema.ready,
+  };
+}
+
 /** A single local profile owns the active pointer. The SQL databases never
  * exchange accounts, sessions, run histories or raw chat tables. */
 export class ManagedCinema {
@@ -169,6 +191,15 @@ export class ManagedCinema {
   private activeWrites = 0;
   private destructiveInFlight = false;
   private syncProgress: ManagedSummary["syncProgress"];
+  private joiningFrom: string | undefined;
+
+  // The initial seat grant changes viewScope before the first page. Keep
+  // the initiating view bound only for this serialized join, never a later one.
+  async joinStatus(scope: string) {
+    await this.start();
+    if (scope === this.joiningFrom) return { syncProgress: this.syncProgress };
+    return scope === this.viewScope() ? {} : null;
+  }
   readonly subtitleSession = new SubtitleSession();
   private readonly subtitleBroker = new SubtitleHostBroker();
   private subtitleActive = false;
@@ -188,6 +219,7 @@ export class ManagedCinema {
   private lastView = "";
   private stopped = false;
   private revision = Date.now() * 1000;
+  private accountChanges = 0;
   private intent: { proof: string; value: AccountDeletionIntent | CinemaIntent } | undefined;
   private legacy = false;
   private deletionPending = false;
@@ -402,7 +434,7 @@ export class ManagedCinema {
     }
   }
 
-  private async client() {
+  private async client(hostPreview = false) {
     const { keys, clock, audience, publicKeys, transport, surface } = this.options;
     if (!this.auth || !this.disk.installId) throw unavailable();
     const key = await keys("get", this.disk.installId);
@@ -414,7 +446,14 @@ export class ManagedCinema {
         transport: async (target, init) => {
           const timeout = AbortSignal.timeout(syncRequestTimeoutMs(target));
           const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
-          try { return await (transport ?? fetch)(target, { ...init, cache: "no-store", signal }); }
+          const headers = new Headers(init?.headers);
+          const path = requestPathname(target);
+          if (init?.method === "POST" && path === "/v2/host/switch") headers.set("X-Mediary-Switch-Prepare", "1");
+          if (init?.method === "GET" && path && DEVICE_NAME_ENDPOINTS.has(path)) {
+            headers.set("X-Mediary-Device-Names", "1");
+            if (hostPreview && path === "/v2/devices") headers.set("X-Mediary-Host-Preview", "1");
+          }
+          try { return await (transport ?? fetch)(target, { ...init, headers, cache: "no-store", signal }); }
           catch (err) { if (needsUpgrade(err)) throw err; throw new Offline(); }
         },
         ...(this.auth.scope ? { scope: this.auth.scope } : {}),
@@ -560,6 +599,11 @@ export class ManagedCinema {
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
+      // The shell observes the lease clock on every tick. Only changes to
+      // visible rows or their actions need a full settings read.
+      detailsRevision: wireHash(JSON.stringify([this.accountChanges, this.disk.phase, holder,
+        auth?.devices?.map(d => [d.slot, d.kind, d.role, d.displayName, d.ownerVerified,
+          classifyDevicePresence(d.lastSeenAt, now)])])).slice(0, 24),
       online: this.online, epoch: m?.hostEpoch ?? null, passEnd, hostExpired,
       ...(this.upgradeRequired && { upgradeRequired: true }),
       purgeAt: auth?.account?.purgeAt ?? (expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null),
@@ -576,20 +620,29 @@ export class ManagedCinema {
         : auth.account.accountState === "evicted" || auth.account.accountState === "wiping" ? auth.account.accountState
         : access.view === "cinema" ? "active" : auth.account.accountState } : {}),
       ...(this.disk.remoteReleasePending ? { remoteReleasePending: true } : {}),
-      ...(auth?.devices && access.view !== "locked" ? { devices: auth.devices.map(d => ({
-        slot: d.slot, kind: d.kind, role: d.role, self: d.slot === m?.slot, lastSeenAt: d.lastSeenAt,
-        ...(holder && d.ownerVerified !== undefined ? { ownerVerified: d.ownerVerified } : {}),
-      })) } : {}) };
+      ...(auth?.devices && access.view !== "locked" ? { devices: auth.devices.map(d => {
+        const displayName = safeDeviceName(d.displayName);
+        return {
+          slot: d.slot, kind: d.kind, role: d.role, self: d.slot === m?.slot, lastSeenAt: d.lastSeenAt,
+          ...(holder && d.ownerVerified !== undefined ? { ownerVerified: d.ownerVerified } : {}),
+          ...(displayName && { displayName }),
+        };
+      }) } : {}) };
   }
 
   private async projectDriveChoices(db: WorkflowRepository) {
-    const [drives, saved] = await Promise.all([
+    const [drives, saved, config] = await Promise.all([
       db.listConnectedStorages(this.profile),
       db.getAccountSetting(this.profile, DRIVE_MODES_KEY),
+      db.getAccountSetting(this.profile, CONFIG_KEY),
     ]);
     const modes = objectValue(saved) as DriveModes;
-    return drives.map(d => ({ storageId: d.id, provider: d.provider, label: d.label || "",
-      mode: credentialMode(modes, d.id, portableDriveKey(d.provider, d.providerUid)) }));
+    const pending = pendingShareKeys(config);
+    return drives.map(d => {
+      const key = portableDriveKey(d.provider, d.providerUid);
+      return { storageId: d.id, provider: d.provider, label: d.label || "",
+        mode: credentialMode(modes, d.id, key), ...(key && pending.has(key) && { sharePending: true }) };
+    });
   }
 
   private async touchControlSession() {
@@ -607,19 +660,34 @@ export class ManagedCinema {
       this.controlTouched = { token, elapsed: this.options.clock().elapsed };
       try {
         const refreshed = await (await this.client()).me(control);
-        if (this.auth === auth && auth.account?.sessionToken === token) {
-          auth.account = refreshed;
-          this.controlTouched = { token, elapsed: this.options.clock().elapsed };
-          await this.save();
-          this.bumpRevision();
-        }
+        await this.exclusive(async () => {
+          if (!this.stopped && this.disk.phase !== "purge_pending" &&
+              this.auth === auth && auth.account?.sessionToken === token) {
+            auth.account = refreshed;
+            this.controlTouched = { token: refreshed.sessionToken || token, elapsed: this.options.clock().elapsed };
+            await this.save();
+            this.bumpRevision();
+          }
+        });
       } catch (err) {
-        if (needsUpgrade(err) && this.auth === auth) return this.pauseForUpgrade();
-        if (err instanceof SyncHttpError && err.status === 401 &&
-            this.auth === auth && auth.account?.sessionToken === token) {
-          delete auth.account;
-          await this.save();
-          this.bumpRevision();
+        if (needsUpgrade(err)) {
+          await this.exclusive(async () => {
+            if (!this.stopped && this.disk.phase !== "purge_pending" &&
+                this.auth === auth && auth.account?.sessionToken === token) {
+              this.pauseForUpgrade();
+            }
+          });
+          return;
+        }
+        if (err instanceof SyncHttpError && err.status === 401) {
+          await this.exclusive(async () => {
+            if (!this.stopped && this.disk.phase !== "purge_pending" &&
+                this.auth === auth && auth.account?.sessionToken === token) {
+              delete auth.account;
+              await this.save();
+              this.bumpRevision();
+            }
+          });
         }
       }
     })();
@@ -635,11 +703,14 @@ export class ManagedCinema {
     const { account } = this.auth ?? {};
     const details: AccountView = { ...state, drives: [],
       ...(state.mayRequestOwnDeletion && account?.email ? { email: account.email } : {}) };
+    const replaceHostPreview = !state.enabled && state.phase === "account" && !!state.hasCinema &&
+      state.mayRequestOwnDeletion && (Boolean(reply?.hostPreview) || Boolean(this.auth?.hostPreview));
     if (state.surface === "desktop" && (state.phase === "account" || state.phase === "preview") &&
-        state.hasCinema && state.accountState !== "needs_host") {
+        state.hasCinema && state.accountState !== "needs_host" && !replaceHostPreview) {
       return details;
     }
-    if (!state.enabled && state.hasCinema && (state.surface === "nas" || state.accountState === "needs_host") &&
+    if (!state.enabled && state.hasCinema &&
+        (state.surface === "nas" || state.accountState === "needs_host" || replaceHostPreview) &&
         this.options.local.readSyncLocalPresence) {
       const presence = await this.options.local.readSyncLocalPresence(this.profile);
       details.hasLocalLibrary = presence.localLibrary;
@@ -654,6 +725,9 @@ export class ManagedCinema {
       details.qr = { image: await QRCode.toDataURL(quick.ticket, { margin: 3, width: 256 }), expiresAt: quick.expiresAt };
     }
     if (state.phase === "preparing" && state.role === "host" && state.mayRequestOwnDeletion) {
+      if (this.auth?.pendingMerge) details.mergePending = true;
+      details.drives = await this.projectDriveChoices(this.options.local);
+    } else if (replaceHostPreview) {
       details.drives = await this.projectDriveChoices(this.options.local);
     } else if (state.access.view !== "locked" && (state.enabled || state.mayRequestOwnDeletion || state.phase === "preview")) {
       const db = await this.currentRepository();
@@ -668,6 +742,9 @@ export class ManagedCinema {
   }
 
   private async accept(grant: DeviceGrant, phase: Phase, ownerVerified?: boolean, initialDriveModes?: DriveModes) {
+    // A lost switch and recovery response may leave a mounted viewer on
+    // disk. Its next refresh must pass the same barrier as a direct switch.
+    if (phase === "mounted" && grant.role === "host" && !grant.ready) phase = "preparing";
     const first = !this.partitionId;
     const previous = this.auth!.member;
     if (previous && (previous.accountId !== grant.accountId || previous.slot !== grant.slot ||
@@ -716,6 +793,7 @@ export class ManagedCinema {
     this.auth!.status = "active";
     delete this.auth!.expiredAt;
     delete this.auth!.pendingHost;
+    delete this.auth!.hostPreview;
     const prior = objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY));
     if (prior.configGeneration !== hostEpoch) {
       // Keep a durable fence for local queue rows that could be recovered
@@ -729,6 +807,7 @@ export class ManagedCinema {
     }
     if (initialDriveModes) {
       await repo.setAccountSetting(this.profile, DRIVE_MODES_KEY, JSON.stringify(initialDriveModes));
+      delete this.auth!.pendingDriveModes;
     }
     await repo.setAccountSetting(this.profile, CONFIG_KEY, JSON.stringify({ ...prior, enabled: true, managed: true,
       deviceId: slot, configGeneration: hostEpoch, role: role === "host" ? "primary" : "follower", vaultId, incarnation,
@@ -1066,12 +1145,19 @@ export class ManagedCinema {
 
   private async runReplica(pullOnly: boolean) {
     const { grant, client, repo, accountId } = await this.context();
+    const scope = this.viewScope();
+    const confirmed = await reconcilePendingShares(repo, accountId, { grant, client, guard: () => {
+      if (this.stopped || this.viewScope() !== scope || this.db?.repo !== repo || !this.online ||
+          (this.disk.phase === "mounted" && this.inspect().decision.access.view !== "cinema")) throw unavailable();
+    } });
+    if (confirmed.size) this.accountChanges++;
     const result = await runSyncCycle({ keys: grant.keys, client, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
       onProgress: ({ pulled, hasMore }) => {
         this.syncProgress = { pulled, hasMore };
         this.bumpRevision();
       },
       adapter: new RepositorySyncAdapter(repo, accountId, grant.slot, {
+        onAccountChange: () => { this.accountChanges++; },
         rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: this.directory! }), vaultId: grant.vaultId, configGeneration: grant.hostEpoch,
         ...(grant.role === "host" && !pullOnly && (this.disk.phase === "mounted" || grant.hostEpoch === 1) ? {
           primaryMobileSettings: async (runs: unknown, feed?: unknown) => {
@@ -1101,8 +1187,9 @@ export class ManagedCinema {
         if (roster.hostEpoch !== grant.hostEpoch || roster.ownerSlot !== grant.ownerSlot) throw unavailable();
         this.auth!.devices = roster.devices;
       } else this.auth!.devices = live.map(d => {
-        const prior = previous.find(p => p.slot === d.slot)!;
-        return { ...prior, lastSeenAt: d.lastSeenAt, role: d.slot === grant.ownerSlot ? "host"
+        const { displayName: cached, ...prior } = previous.find(p => p.slot === d.slot)!;
+        const displayName = safeDeviceName("displayName" in d ? d.displayName : cached);
+        return { ...prior, ...(displayName && { displayName }), lastSeenAt: d.lastSeenAt, role: d.slot === grant.ownerSlot ? "host"
           : d.slot === grant.slot ? grant.role : prior.role === "standby" ? "standby" : "viewer" };
       });
     }
@@ -1112,9 +1199,40 @@ export class ManagedCinema {
     return result;
   }
 
+  private async savedPortableOptOuts(): Promise<DriveModes> {
+    const saved = objectValue(await this.options.local.getAccountSetting(this.profile, DRIVE_MODES_KEY));
+    return Object.fromEntries(Object.entries(saved).filter(([key, choice]) =>
+      isPortableDriveKey(key) && choice === "local_override")) as DriveModes;
+  }
+
   private async activateHost() {
+    if (!this.preparingHost) throw unavailable();
+    const merge = this.auth?.pendingMerge;
+    if (merge) {
+      // Check the durable import marker before re-reading or revalidating the
+      // standalone snapshot, so a crash after importLocal commits can recover.
+      const repo = await this.open();
+      if (!objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY)).imported) {
+        const local = await this.original();
+        if (wireHash(canonicalJsonStringify(local)) !== merge.localHash) throw new CinemaError("local_changed");
+        const existing = objectValue(await repo.getAccountSetting(this.profile, DRIVE_MODES_KEY));
+        const prior = Object.fromEntries(Object.entries(existing).filter(([key, choice]) =>
+          isPortableDriveKey(key) && choice === "local_override")) as DriveModes;
+        const saved = await this.savedPortableOptOuts();
+        await repo.setAccountSetting(this.profile, DRIVE_MODES_KEY, JSON.stringify({
+          ...saved,
+          ...prior,
+          ...consent(local, merge.driveModes),
+        }));
+        await this.replica(true);
+        await this.import(local, merge.driveModes, false, merge.localHash);
+      }
+      delete this.auth!.pendingMerge;
+      await this.save();
+    }
     const result = await this.replica();
     const ctx = await this.context();
+    if (!ctx.grant.ready && result.pushed) await this.replica();
     // The viewer cursor can already be past every subtitle record. Hydrate
     // those files before advertising readiness or accepting any host work.
     const subtitles = await ctx.repo.listAllLocalSubtitles!(this.profile);
@@ -1134,9 +1252,8 @@ export class ManagedCinema {
       }
     }
     if (!ctx.grant.ready) {
-      if (result.pushed) await this.replica();
       await (await this.client()).ready(ctx.grant);
-      this.auth!.member!.ready = true;
+      ctx.grant.ready = this.auth!.member!.ready = true;
     }
     await this.save({ ...this.disk, phase: "mounted" });
     if (!this.auth?.draining) await this.renewHostAndServeSubtitles(ctx, true);
@@ -1156,6 +1273,7 @@ export class ManagedCinema {
     const local = await this.original();
     consent(local, modes);
     if (this.disk.phase === "preparing" && this.auth?.member?.role === "host" && !this.auth.member.ready) {
+      if (this.auth.pendingMerge) throw new CinemaError("local_changed");
       await this.verifyLocalSubtitles(local);
       await this.runPreparing(async () => {
         if (!await this.refresh()) throw unavailable();
@@ -1198,20 +1316,120 @@ export class ManagedCinema {
     return this.auth.account;
   }
 
+  private verifiedHolder() {
+    const account = this.owner();
+    if (account.surface !== this.options.surface || !account.rights.mayRequestOwnDeletion ||
+        !this.inspect().decision.mayRequestOwnDeletion) throw new CinemaError("email_required", 401);
+    return account;
+  }
+
+  private async restoreDriveSharing(storageId: string) {
+    const scope = this.viewScope();
+    const holder = this.verifiedHolder();
+    if (!await this.refresh()) throw this.upgradeRequired
+      ? new CinemaError("client_upgrade_required", 426) : new CinemaError("sync_unavailable", 503);
+    const guard = () => {
+      if (this.viewScope() !== scope || this.auth?.draining || this.disk.phase !== "mounted" ||
+          this.inspect().decision.access.view !== "cinema") throw new CinemaError("partition_changed");
+      this.verifiedHolder();
+    };
+    guard();
+    const { repo, grant, client } = await this.context();
+    // A rejected control session must not revoke the independent device lease.
+    const verified = await (await this.client()).me(holder).catch(err => {
+      if (transient(err)) throw new CinemaError("sync_unavailable", 503);
+      throw err;
+    });
+    if (verified.surface !== this.options.surface || !verified.rights.mayRequestOwnDeletion) throw new CinemaError("email_required", 401);
+    const cinema = verified.cinema;
+    if (!cinema?.ready || cinema.accountId !== grant.accountId || cinema.incarnation !== grant.incarnation ||
+        cinema.hostEpoch !== grant.hostEpoch || cinema.ownerSlot !== grant.ownerSlot) throw new CinemaError("assignment_changed");
+    guard();
+    const session = { grant, client, guard };
+    try {
+      const prior = await reconcilePendingShares(repo, this.profile, session);
+      if (prior.has(storageId)) {
+        if (prior.get(storageId)) return;
+        throw new CinemaError("drive_not_shared");
+      }
+      try {
+        await changeMode(repo, this.profile, grant.slot, storageId, "synced", session);
+      } catch (error) {
+        // The remote transaction may already be visible to another device,
+        // even if the HTTP receipt or the following local CAS was lost.
+        if ((await reconcilePendingShares(repo, this.profile, session)).get(storageId)) return;
+        throw error;
+      }
+    } catch (err) {
+      const pending = pendingShareKeys(await repo.getAccountSetting(this.profile, CONFIG_KEY));
+      if (pending.size) {
+        this.accountChanges++;
+        this.bumpRevision();
+      }
+      if (!(err instanceof CinemaError)) await this.failure(err, scope);
+      if (pending.size && !revoked(err) && !expired(err) && !needsUpgrade(err) &&
+          !(err instanceof SyncHttpError && [401, 403].includes(err.status))) throw new CinemaError("share_pending", 503);
+      if (transient(err)) throw new CinemaError("sync_unavailable", 503);
+      throw err;
+    }
+  }
+
   private rememberLogin(account: CinemaAccount) {
     const auth = this.auth!;
     auth.account = account;
     if (account.sessionToken) this.controlTouched = { token: account.sessionToken, elapsed: this.options.clock().elapsed };
     delete auth.otp;
+    delete auth.hostPreview;
     if (!auth.member) delete auth.devices;
   }
 
-  private async prepare(modes?: DriveModes) {
+  private async previewHost(local: SyncProjection, cinema: CinemaSnapshot) {
+    // NAS cannot join as a viewer, even temporarily. A signed holder request
+    // negotiates counts, without opening the private catalog or taking a seat.
+    const roster = await (await this.client(true)).devices(this.owner());
+    if (roster.hostEpoch !== cinema.hostEpoch || roster.ownerSlot !== cinema.ownerSlot) throw new CinemaError("assignment_changed");
+    const info = "libraryPreview" in roster && objectValue(roster.libraryPreview);
+    if (!info || typeof info.titles !== "number" || !Number.isSafeInteger(info.titles) || info.titles < 0 ||
+        typeof info.revision !== "number" || !Number.isSafeInteger(info.revision) || info.revision < 0) {
+      throw new CinemaError("host_preview_unavailable");
+    }
+    const localHash = wireHash(canonicalJsonStringify(local));
+    const revision = wireHash(canonicalJsonStringify([this.viewScope(), cinemaAssignmentKey(cinema), localHash, info.revision]));
+    return { localHash, expectedLibraryRevision: info.revision,
+      hostPreview: { local: projectedTitleRows(local).length, remote: info.titles, drives: local.connected_storages.length, revision } };
+  }
+
+  private async prepare(modes?: DriveModes, replaceHost = false) {
+    if (this.disk.phase === "preparing" && this.auth?.member?.role === "host" && this.auth.pendingMerge) {
+      this.verifiedHolder();
+      if (!await this.refresh()) throw unavailable();
+      const repo = await this.open();
+      if (objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY)).imported) return {};
+      const local = await this.original();
+      if (modes) consent(local, modes);
+      const snapshot = await this.replica(true);
+      const remote = await repo.readSyncProjection!(this.profile);
+      const localHash = wireHash(canonicalJsonStringify(local));
+      const revision = wireHash(canonicalJsonStringify([this.viewScope(), cinemaAssignmentKey(this.auth.member), localHash, snapshot.cursor]));
+      return { hostPreview: { local: projectedTitleRows(local).length, remote: projectedTitleRows(remote).length,
+        drives: local.connected_storages.length, revision } };
+    }
+    const control = this.owner();
+    if (!this.auth!.member && (this.options.surface === "nas" || control.accountState === "needs_host" || replaceHost)) {
+      if (replaceHost) this.verifiedHolder();
+      const local = await this.original();
+      if (!control.cinema?.ready && !(replaceHost && control.cinema?.ownerSlot)) {
+        throw new CinemaError("cinema_not_ready");
+      }
+      if (modes) consent(local, modes);
+      const { hostPreview } = await this.previewHost(local, control.cinema);
+      if (replaceHost) this.auth!.hostPreview = true;
+      return { hostPreview };
+    }
+    delete this.auth!.hostPreview;
     const client = await this.client();
     if (!this.auth!.member) {
-      const saved = objectValue(await this.options.local.getAccountSetting(this.profile, DRIVE_MODES_KEY));
-      const prior = Object.fromEntries(Object.entries(saved).filter(([key, choice]) =>
-        isPortableDriveKey(key) && choice === "local_override"));
+      const prior = await this.savedPortableOptOuts();
       // Install opt-outs before the first decrypted drive page, including
       // cloud-only joins. A cancelled preview never writes the local policy.
       const selection = modes ? consent(await this.original(), modes) : {};
@@ -1219,7 +1437,7 @@ export class ManagedCinema {
         sharingVersion: 1, library: "cloud-only", ...(this.owner().cinema ? { expectedIncarnation: this.owner().cinema!.incarnation } : {}),
       });
       if (grant.role === "host") throw new CinemaError("use_host_recovery");
-      await this.accept(grant, "preview", true, { ...(prior as DriveModes), ...selection });
+      await this.accept(grant, "preview", true, { ...prior, ...selection });
     } else if (this.disk.phase !== "preview" || !await this.refresh()) throw unavailable();
     const snapshot = await this.replica(true);
     const local = await this.original();
@@ -1278,12 +1496,91 @@ export class ManagedCinema {
       sharingVersion: 1, library: "cloud-only", expectedIncarnation: cinema.incarnation,
     });
     if (grant.role === "host") throw new CinemaError("use_host_recovery");
+    delete auth.hostPreview;
     auth.localLibrary = presence.localLibrary;
     auth.localDrives = presence.localDrives;
     await this.accept(grant, "preview", true, {});
     try { await this.replica(true); }
     catch (error) { await this.failure(error); throw error; }
     await this.save({ ...this.disk, phase: "mounted" });
+  }
+
+  private async resolveMerge(action: Extract<ManagedAction, { op: "resolve-merge" }>) {
+    if (this.disk.phase !== "preparing" || this.auth?.member?.role !== "host") {
+      throw unavailable();
+    }
+    this.verifiedHolder();
+    if (!this.auth.pendingMerge) throw unavailable();
+    if (!await this.refresh()) throw unavailable();
+    const repo = await this.open();
+    if (objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY)).imported) {
+      delete this.auth.pendingMerge;
+      await this.save();
+      await this.runPreparing(() => this.activateHost());
+      return;
+    }
+    const local = await this.original();
+    const ctx = await this.context();
+    const head = await ctx.client.status();
+    const localHash = wireHash(canonicalJsonStringify(local));
+    const expectedRevision = wireHash(canonicalJsonStringify([
+      this.viewScope(), cinemaAssignmentKey(this.auth.member), localHash, head.nextSeq,
+    ]));
+    if (head.incarnation !== ctx.grant.incarnation || action.revision !== expectedRevision) {
+      throw new CinemaError("preview_changed");
+    }
+    const priorOptOuts = await this.savedPortableOptOuts();
+    if (action.choice === "merge") {
+      consent(local, action.driveModes);
+      await this.verifyLocalSubtitles(local);
+      this.auth.pendingMerge = { localHash, driveModes: action.driveModes };
+      delete this.auth.pendingDriveModes;
+    } else {
+      const before = await repo.readSyncProjection!(this.profile);
+      const currentModes = objectValue(before.account_settings.find(r => r.key === DRIVE_MODES_KEY)?.value) as DriveModes;
+      const toOptOut: string[] = [];
+      const toSync: string[] = [];
+      for (const row of before.connected_storages) {
+        const storageId = String(row.id);
+        const key = portableDriveKey(String(row.provider), String(row.provider_uid));
+        if (!key) continue;
+        const wasOverride = credentialMode(currentModes, storageId, key) === "local_override";
+        const wantOverride = credentialMode(priorOptOuts, storageId, key) === "local_override";
+        if (!wasOverride && wantOverride) toOptOut.push(storageId);
+        else if ((wasOverride && !wantOverride) || (!wantOverride && !hasUsableCredential(String(row.provider), row.payload))) {
+          toSync.push(storageId);
+        }
+      }
+      if (toOptOut.length) await changeModes(repo, this.profile, ctx.grant.slot, toOptOut, "local_override");
+      if (toSync.length) {
+        const scope = this.viewScope();
+        await reconcileCloudDrives(repo, this.profile, {
+          grant: ctx.grant,
+          client: ctx.client,
+          guard: () => {
+            if (this.viewScope() !== scope || this.disk.phase !== "preparing" || this.auth?.member?.role !== "host") {
+              throw new CinemaError("partition_changed");
+            }
+            this.verifiedHolder();
+          },
+        }, toSync);
+      }
+      const after = await repo.readSyncProjection!(this.profile);
+      const afterModes = objectValue(after.account_settings.find(r => r.key === DRIVE_MODES_KEY)?.value) as DriveModes;
+      const mergedModes: DriveModes = { ...priorOptOuts };
+      for (const row of after.connected_storages) {
+        const storageId = String(row.id);
+        const key = portableDriveKey(String(row.provider), String(row.provider_uid));
+        if (!key) continue;
+        if (credentialMode(afterModes, storageId, key) === "local_override") mergedModes[key] = "local_override";
+        else delete mergedModes[key];
+      }
+      await repo.setAccountSetting(this.profile, DRIVE_MODES_KEY, JSON.stringify(mergedModes));
+      delete this.auth.pendingMerge;
+      delete this.auth.pendingDriveModes;
+    }
+    await this.save();
+    await this.runPreparing(() => this.activateHost());
   }
 
   private async join(action: Extract<ManagedAction, { op: "join" }>) {
@@ -1405,12 +1702,19 @@ export class ManagedCinema {
     const otp = this.auth!.otp;
     if (otp?.purpose !== "switch_host") throw new CinemaError("challenge_required");
     const current = (await client.me(control)).cinema;
-    if (!current || !current.ready || (member && (member.role === "host" || current.incarnation !== member.incarnation ||
-        current.hostEpoch !== member.hostEpoch || current.accountId !== member.accountId))) throw new CinemaError("assignment_changed");
+    const canReplaceStalled = action.mode === "replace" && Boolean(current?.ownerSlot);
+    const epochMismatch = current && member && (canReplaceStalled && !current.ready
+      ? current.hostEpoch < member.hostEpoch
+      : current.hostEpoch !== member.hostEpoch);
+    if (!current || (!current.ready && !canReplaceStalled) || (member && (member.role === "host" || current.incarnation !== member.incarnation ||
+        epochMismatch || current.accountId !== member.accountId))) throw new CinemaError("assignment_changed");
+    let expectedLibraryRevision: number | undefined;
+    let merge: Auth["pendingMerge"];
+    let pendingDriveModes: DriveModes | undefined;
     if (member) {
-      if (this.disk.phase !== "mounted") throw unavailable();
+      if (action.hostImport || this.disk.phase !== "mounted") throw unavailable();
       if (!await this.refresh() && this.auth?.status !== "needs-host") throw unavailable();
-      if (current.ownerSlot) {
+      if (current.ownerSlot && current.ready) {
         await this.replica();
         const { ticket } = await readHostTicket(this.db!.repo, this.profile);
         if (action.mode === "handoff" && (ticket?.drainedTo !== member.slot || ticket.hostEpoch !== current.hostEpoch ||
@@ -1420,20 +1724,45 @@ export class ManagedCinema {
       if (space.bavail * space.bsize < 1024 * 1024) throw new CinemaError("insufficient_space");
     } else {
       const local = await this.original();
-      if (action.mode === "handoff" || local.media_titles.length > 0 || local.connected_storages.length > 0 || local.playback_progress.length > 0) {
+      const priorOptOuts = await this.savedPortableOptOuts();
+      if (action.mode === "handoff") throw new CinemaError("preview_required");
+      if (action.hostImport) {
+        const { choice, driveModes, revision } = action.hostImport;
+        const reviewed = await this.previewHost(local, current);
+        if (reviewed.hostPreview.revision !== revision) throw new CinemaError("preview_changed");
+        expectedLibraryRevision = reviewed.expectedLibraryRevision;
+        if (choice === "merge") {
+          const explicitModes = consent(local, driveModes);
+          await this.verifyLocalSubtitles(local);
+          merge = { localHash: reviewed.localHash, driveModes };
+          pendingDriveModes = { ...priorOptOuts, ...explicitModes };
+        } else {
+          pendingDriveModes = priorOptOuts;
+        }
+      } else if (local.media_titles.length || local.connected_storages.length || local.playback_progress.length) {
         throw new CinemaError("preview_required");
+      } else {
+        pendingDriveModes = priorOptOuts;
       }
     }
     const intent = await client.verifyOtp("switch_host", otp.challenge, action.code, control);
     this.auth!.pendingHost = current;
+    if (merge) this.auth!.pendingMerge = merge;
+    else delete this.auth!.pendingMerge;
+    if (pendingDriveModes) this.auth!.pendingDriveModes = pendingDriveModes;
+    else delete this.auth!.pendingDriveModes;
     delete this.auth!.otp;
     await this.save();
     let grant: DeviceGrant;
     try {
-      grant = await client.switchHost(control, intent, current, { prepared: true, ...(action.mode === "replace" ? { replaceHost: true } : {}) });
+      const confirmation = { prepared: true as const, ...(action.mode === "replace" && { replaceHost: true }),
+        ...(expectedLibraryRevision !== undefined && { expectedLibraryRevision }) };
+      grant = await client.switchHost(control, intent, current, confirmation);
     } catch (err) {
       if (!transient(err)) {
         delete this.auth!.pendingHost;
+        delete this.auth!.pendingMerge;
+        delete this.auth!.pendingDriveModes;
         await this.save();
         throw err;
       }
@@ -1441,7 +1770,7 @@ export class ManagedCinema {
       if (!("verifiedLease" in recovered)) throw unavailable();
       grant = recovered;
     }
-    await this.accept(grant, "preparing", true);
+    await this.accept(grant, "preparing", true, pendingDriveModes);
     await this.runPreparing(() => this.activateHost());
   }
 
@@ -1469,7 +1798,8 @@ export class ManagedCinema {
       if (this.auth.pendingHost) {
         const grant = await (await this.client()).recoverHost(this.auth.pendingHost);
         if (!("verifiedLease" in grant)) throw unavailable();
-        await this.accept(grant, "preparing", true);
+        const initialDriveModes = this.auth.pendingDriveModes ?? await this.savedPortableOptOuts();
+        await this.accept(grant, "preparing", true, initialDriveModes);
         await this.runPreparing(() => this.activateHost());
       } else {
         this.auth.account = await (await this.client()).me(this.owner());
@@ -1484,7 +1814,14 @@ export class ManagedCinema {
       if (this.disk.phase === "preparing") {
         const repo = await this.open();
         const config = objectValue(await repo.getAccountSetting(this.profile, CONFIG_KEY));
-        if (!this.auth.member.ready && !config.imported) {
+        if (this.auth.pendingMerge && !config.imported) {
+          const local = await this.original();
+          if (wireHash(canonicalJsonStringify(local)) !== this.auth.pendingMerge.localHash) {
+            this.preparingFailure = "local_changed";
+            this.bumpRevision();
+            throw new CinemaError("local_changed");
+          }
+        } else if (this.auth.member.hostEpoch === 1 && !this.auth.member.ready && !config.imported) {
           this.preparingFailure = "incomplete_snapshot";
           this.bumpRevision();
           throw new CinemaError("incomplete_snapshot");
@@ -1547,6 +1884,7 @@ export class ManagedCinema {
     const task = this.exclusive(async () => {
       if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
       this.currentTask = entry;
+      if (["join-viewer", "preview", "join", "redeem"].includes(request.op)) this.joiningFrom = this.viewScope();
       try {
         const extra = await this.perform(request).catch((err: unknown) => {
           if (needsUpgrade(err)) {
@@ -1560,6 +1898,7 @@ export class ManagedCinema {
         const scope = this.viewScope();
         return { reply: { ...await this.summary(), ...extra }, extra, serveSubtitles, scope };
       } finally {
+        this.joiningFrom = undefined;
         if (this.currentTask === entry) this.currentTask = undefined;
       }
     }).then(async ({ reply, extra, serveSubtitles, scope }) => {
@@ -1605,7 +1944,7 @@ export class ManagedCinema {
   ): Promise<{ reply: ManagedReply; accepted: boolean }> {
     const { task, tracker } = await this.dispatchAction(request, expectedScope);
     const canReturnPreparing = request.op === "start" || request.op === "switch" ||
-      request.op === "sync" || request.op === "check";
+      request.op === "resolve-merge" || request.op === "sync" || request.op === "check";
     if (!canReturnPreparing || waitMs <= 0) {
       return { reply: await task, accepted: false };
     }
@@ -1676,7 +2015,7 @@ export class ManagedCinema {
     if (this.disk.phase === "purge_pending") throw unavailable();
     if (a.op === "send" || a.op === "redeem") await this.install();
     const auth = this.auth;
-    if (!auth) throw new CinemaError("login_required", 401);
+    if (!auth) throw new CinemaError(a.op === "quick" ? "email_required" : "login_required", 401);
     switch (a.op) {
       case "send": {
         this.intent = undefined;
@@ -1707,23 +2046,38 @@ export class ManagedCinema {
         return {};
       }
       case "start":
-        if (auth.member && !(this.disk.phase === "preparing" && auth.member.role === "host" && !auth.member.ready)) {
+        if (this.disk.phase === "preparing" && auth.member?.role === "host" && auth.pendingMerge) {
+          throw new CinemaError("local_changed");
+        }
+        if (auth.member && !(this.disk.phase === "preparing" && auth.member.role === "host" &&
+            auth.member.hostEpoch === 1 && !auth.member.ready)) {
           throw new CinemaError("already_joined");
         }
         await this.initialize(a.driveModes);
         break;
-      case "preview": return this.prepare(a.driveModes);
+      case "preview": return this.prepare(a.driveModes, a.replaceHost);
       case "join-viewer": await this.joinViewer(); break;
       case "redeem": return this.redeemViewer(a.ticket);
       case "join": await this.join(a); break;
+      case "resolve-merge": await this.resolveMerge(a); break;
       case "check": case "sync": await this.sync(a.op === "check"); break;
       case "drive": {
         if (!auth.member || !this.attached || !this.db) throw unavailable();
         const { decision, hostExpired } = await this.currentAccess();
-        if (decision.access.view !== "cinema" && !hostExpired) throw unavailable();
-        await changeMode(this.db.repo, this.profile, auth.member.slot, a.storageId, a.mode);
+        if (a.mode === "synced") {
+          // A disconnected host may retry, but cannot commit until a fresh
+          // lease and holder check both authorize the same partition.
+          if (decision.access.view !== "cinema" &&
+              !(decision.access.view === "solo" && decision.access.scope === "current-host")) throw unavailable();
+          await this.restoreDriveSharing(a.storageId);
+        } else {
+          if (decision.access.view !== "cinema" && !hostExpired) throw unavailable();
+          this.verifiedHolder();
+          await changeMode(this.db.repo, this.profile, auth.member.slot, a.storageId, a.mode);
+        }
+        this.accountChanges++;
         this.invalidate();
-        if (a.mode === "synced") await this.sync(false);
+        this.bumpRevision();
         break;
       }
       case "roster": {
@@ -1760,6 +2114,7 @@ export class ManagedCinema {
         if (!row || !await cancelOrder(await hostOrders(ctx, t => this.execute(t)), row.logicalKey)) {
           throw new CinemaError("order_not_queued");
         }
+        this.accountChanges++;
         break;
       }
       case "tv-preview": case "tv-decide": {
@@ -1773,8 +2128,26 @@ export class ManagedCinema {
         const client = await this.client();
         if (a.op === "tv-preview") {
           const tvPreview = await client.previewTvPairing(account, { userCode: a.userCode });
+          const previewAt = this.options.clock().elapsed;
+          tvPreview.deviceName = safeDeviceName(tvPreview.deviceName) ?? "电视";
           if (!tvPreview.devices.some(d => d.role === "host" && d.slot === auth.member?.slot && !d.replaceable)) {
             throw new CinemaError("assignment_changed");
+          }
+          if (!tvPreview.existingSlot && tvPreview.devices.length === tvPreview.maxDevices) {
+            // The portable pairing client intentionally strips extensions.
+            // Join names by live slot only, never by the review array index.
+            const roster = await client.devices(account);
+            if (roster.ownerSlot !== auth.member.slot || roster.hostEpoch !== auth.member.hostEpoch ||
+              roster.devices.length !== tvPreview.devices.length) throw new CinemaError("assignment_changed");
+            const devices = tvPreview.devices.map(d => {
+              const row = roster.devices.find(p => p.slot === d.slot && p.kind === d.kind && p.role === d.role);
+              if (!row) throw new CinemaError("assignment_changed");
+              const displayName = "displayName" in row && safeDeviceName(row.displayName);
+              return displayName ? { ...d, displayName } : d;
+            });
+            const elapsed = Math.max(0, Math.ceil(this.options.clock().elapsed - previewAt));
+            const serverTime = Math.max(tvPreview.serverTime + elapsed, roster.serverTime);
+            return { tvPreview: { ...tvPreview, devices, serverTime } };
           }
           return { tvPreview };
         }
@@ -1783,17 +2156,21 @@ export class ManagedCinema {
         return { tvDecision: reply.state };
       }
       case "quick": case "revoke-quick": {
+        if (a.op === "quick") this.verifiedHolder();
         if (this.role !== "host" || !auth.member?.ready || !await this.refresh()) throw unavailable();
         const client = await this.client();
         const { grant } = await this.context();
         if (a.op === "quick") {
           if (auth.draining || grant.role !== "host" || this.disk.phase !== "mounted") throw unavailable();
-          const roster = await client.devices(grant);
+          // Authorize the existing capacity check with the control session.
+          // The device lease alone remains sufficient to revoke a ticket.
+          const roster = await client.devices(this.verifiedHolder());
           if (roster.ownerSlot !== grant.slot || roster.hostEpoch !== grant.hostEpoch) throw unavailable();
           auth.devices = roster.devices;
           auth.observedAt = roster.serverTime;
           await this.save();
           if (roster.devices.length >= MAX_GROUP_DEVICES) throw new CinemaError("device_limit_reached");
+          this.verifiedHolder();
           return { quick: await client.quickLogin(grant) };
         }
         await client.revokeQuickLogin(grant);

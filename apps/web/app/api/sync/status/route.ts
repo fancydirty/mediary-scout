@@ -14,6 +14,12 @@ export async function GET(request: NextRequest) {
     if (!await resolveCurrentIsOwner()) return Response.json({ ok: false, code: "unauthorized" }, { status: 401, headers });
     if (request.nextUrl.search) return Response.json({ ok: false, code: "invalid_input" }, { status: 400, headers });
     const service = managedFor(getWorkflowRepository());
+    const scope = request.headers.get("X-Mediary-Join-View");
+    if (service && scope !== null) {
+      const status = await service.joinStatus(scope);
+      if (!status) return Response.json({ ok: false, code: "partition_changed" }, { status: 409, headers });
+      return Response.json({ ok: true, status }, { headers });
+    }
     if (service) return Response.json({ ok: true, status: deviceSummary(await service.summary()) }, { headers });
   } catch { /* No local errors or partial identities in the response. */ }
   return Response.json({ ok: false, code: "unavailable" }, { status: 503, headers });

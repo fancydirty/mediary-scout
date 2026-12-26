@@ -42,7 +42,7 @@ describe("buildSettingsAttentionItems", () => {
         severity: "blocker",
         title: "夸克网盘 已失效",
         actionLabel: "去处理",
-        href: "/settings",
+        href: "/settings#drive-cs_q",
       }),
     ]);
   });
@@ -118,11 +118,11 @@ describe("buildSettingsAttentionItems", () => {
     const item = items.find((entry) => entry.kind === "update_available");
     // Release-scoped id (7 hex of the commit): a newer release gets a new id → reappears after dismiss.
     expect(item).toMatchObject({ id: "update:ccccccc", severity: "info", title: "有新版本可用", actionLabel: "去更新" });
-    expect(item?.href).toContain("tab=update");
+    expect(item?.href).toBe("/settings?tab=update#system-update");
     expect(item).not.toHaveProperty("prompt");
     // Desktop downloads an installer and an old compose file has no updater yet: the text
     // must not promise a one-click update the tab may not offer.
-    expect(item?.body).toBe("当前 v2026.09.28 · 新版本 v2026.10.02。去「更新与安全」看看改了什么。");
+    expect(item?.body).toBe("当前 v2026.09.28 · 新版本 v2026.10.02。去「系统与更新」看看改了什么。");
   });
 
   it("shows no update item to a non-owner or when nothing newer exists", () => {
@@ -192,7 +192,7 @@ describe("buildSettingsAttentionItems", () => {
       activeStorageId: "cs_other",
     });
     expect(items.map((i) => i.href)).toEqual([
-      "/settings?w=cs_other",
+      "/settings?w=cs_other#drive-cs_q",
       "/settings?tab=cue&w=cs_other#llm",
     ]);
   });

@@ -7,26 +7,50 @@ import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 
 export type SyncScreen = "email" | "scan" | "consent" | "account" | "quick" | "tv" | "checkout" | "leave" | "retain" |
-  "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster";
+  "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster" | "sharing" | "orders";
 export type RequestAction = ManagedAction | { op: "read" };
 export type Status = DeviceSummary | null | undefined;
 export type Reply = { ok: true; status: AccountView | null } | { ok: false; code: string };
 
-export async function submitSyncRequest(action: RequestAction, scope?: string): Promise<Reply> {
+export const SYNC_STATUS_ENDPOINT = "/api/sync/status";
+const PREPARING_UPLOAD_NOTICE = "已在后台继续加密上传片库…";
+
+export async function fetchSyncStatus(scope: string, signal: AbortSignal): Promise<Response> {
+  return fetch(SYNC_STATUS_ENDPOINT, {
+    cache: "no-store", credentials: "same-origin", signal,
+    headers: { "X-Mediary-Join-View": scope },
+  });
+}
+
+export async function submitSyncRequest(action: RequestAction, scope?: string, options?: { signal?: AbortSignal }): Promise<Reply> {
   const get = action.op === "read";
   const revoke = action.op === "revoke-quick";
-  try {
+  const signal = options?.signal;
+  async function request(): Promise<Reply> {
     const res = await fetch("/api/sync/v2", {
       method: get ? "GET" : revoke ? "DELETE" : "POST", cache: "no-store", credentials: "same-origin",
       redirect: "manual", keepalive: revoke || action.op === "discard-intent",
       headers: { "Content-Type": "application/json", ...(scope ? { "X-Mediary-View": scope } : {}) },
+      ...(signal ? { signal } : {}),
       ...(!get && !revoke ? { body: JSON.stringify(action) } : {}),
     });
     if (revoke && res.status === 204) return { ok: true, status: null };
     const data = await res.json();
-    if (!res.ok || !data.ok || !data.status) return { ok: false, code: data.code ?? "sync_unavailable" };
+    if (revoke || !res.ok || !data.ok || !data.status) return { ok: false, code: data.code ?? "sync_unavailable" };
     return { ok: true, status: data.status };
+  }
+  let abort: (() => void) | undefined;
+  try {
+    if (!signal) return await request();
+    signal.throwIfAborted();
+    // Also bound a stalled body/transport which fails to settle on abort.
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    return await Promise.race([request(), cancelled]);
   } catch { return { ok: false, code: "sync_unavailable" }; }
+  finally { if (abort) signal?.removeEventListener("abort", abort); }
 }
 
 const errors: Record<string, string> = {
@@ -49,6 +73,12 @@ const errors: Record<string, string> = {
   insufficient_space: "本机剩余空间不足，尚未切换主机。", leave_before_switch: "请使用当前影院的邮箱，切换账号前请先退出。",
   cinema_wiping: "正在清理云端数据，请稍后再试。", payment_required: "同步已暂停，请重新检查状态。",
   receipt_unavailable: "本机已没有可查询的回执。", incomplete_snapshot: "同步尚未完成，请稍后再试。",
+  host_preview_unavailable: "当前同步服务还不能预览主机合并范围。更新同步服务后再试，本机片库未改动。",
+  cinema_not_ready: "主机还在准备片库，请稍后重新检查。",
+  mailbox_full: "影院云端空间已满，无法继续上传。本机待同步内容已保留。",
+  drive_not_found: "网盘已变化，请重新打开网盘共享。",
+  share_pending: "未能确认共享是否已上传，请重新检查状态。",
+  drive_not_shared: "组内没有可用的共享登录，已保留本机登录方式。请在主机检查这个网盘。",
   order_not_queued: "任务已开始或已结束，无法取消。", legacy_library: "请先确认保留本机片库。",
 };
 
@@ -64,8 +94,9 @@ interface AccountActions {
   notice: string;
   screen: SyncScreen | null;
   observe: (summary: Status) => void;
-  open: (screen: SyncScreen, trigger?: HTMLElement | null) => void;
-  run: (action: RequestAction, options?: { silent?: boolean }) => Promise<AccountView | null>;
+  open: (screen: SyncScreen, trigger?: HTMLElement | null, status?: AccountView) => void;
+  back: () => void;
+  run: (action: RequestAction, options?: { silent?: boolean; signal?: AbortSignal }) => Promise<AccountView | null>;
   close: () => void;
   trigger: () => HTMLElement | null;
   clearMessage: () => void;
@@ -73,6 +104,63 @@ interface AccountActions {
 }
 const Context = createContext<AccountActions | null>(null);
 export const useCinemaAccount = () => useContext(Context)!;
+
+export function resumePreparing({ needsConsent, summary, open, run }: {
+  needsConsent: boolean;
+  summary: Pick<DeviceSummary, "needsEmail" | "holder">;
+  open: AccountActions["open"];
+  run: AccountActions["run"];
+}) {
+  if (needsConsent) {
+    open(summary.needsEmail && !summary.holder ? "email" : "consent");
+    return;
+  }
+  return run({ op: "sync" });
+}
+
+export const PREPARING_POLL_TIMEOUT_MS = 10_000;
+
+export function preparingActionLabel(localChanged: boolean, needsConsent: boolean): string {
+  if (localChanged) return "重新确认并继续";
+  if (needsConsent) return "重新确认并上传";
+  return "继续完成同步";
+}
+
+// During host preparation CinemaBoundary replaces the entire settings tree
+// with CinemaLock. Continue the same bounded read while that view is visible.
+export function usePreparingPoll(active: boolean) {
+  const { screen, busy, run } = useCinemaAccount();
+  useEffect(() => {
+    if (!active || screen || busy) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let requestController: AbortController | null = null;
+    let disposed = false;
+    let reading = false;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (!disposed && !document.hidden && !reading) timer = setTimeout(() => {
+        const controller = new AbortController();
+        requestController = controller;
+        const timeout = setTimeout(() => controller.abort(), PREPARING_POLL_TIMEOUT_MS);
+        reading = true;
+        void run({ op: "read" }, { silent: true, signal: controller.signal }).finally(() => {
+          clearTimeout(timeout);
+          if (requestController === controller) requestController = null;
+          reading = false;
+          schedule();
+        });
+      }, 3000);
+    };
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      requestController?.abort();
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [active, busy, screen, run]);
+}
 
 export function CinemaAccountProvider({ initial, children }: { initial: Status; children: ReactNode }) {
   const [summary, setSummary] = useState(initial);
@@ -82,29 +170,52 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const origin = useRef<HTMLElement | null>(null);
+  const fromAccount = useRef<{ screen: SyncScreen; focusId?: string | undefined } | null>(null);
   const pending = useRef(false);
   const silentPending = useRef(false);
   const actionSeq = useRef(0);
-  const queuedObservation = useRef<Status>(undefined);
+  const queuedObservations = useRef(new Map<string, DeviceSummary>());
   const current = useRef(initial);
   const router = useRouter();
   const clearMessage = useCallback(() => { setError(""); setNotice(""); }, []);
+  const syncPreparingNotice = useCallback((next: DeviceSummary) => {
+    if (!(next.phase === "preparing" && next.preparingActive)) {
+      setNotice(prev => prev === PREPARING_UPLOAD_NOTICE ? "" : prev);
+    }
+  }, []);
   const observe = useCallback((next: Status) => {
     const before = current.current;
     if (next === undefined && before) return;
+    if (next === null) {
+      // A revoked browser cannot wait behind an action or reuse a queued
+      // snapshot from its previous login.
+      actionSeq.current++;
+      queuedObservations.current.clear();
+      current.current = null;
+      setSummary(null);
+      setAccount(null);
+      show(null);
+      clearMessage();
+      return;
+    }
     if (pending.current) {
-      if (next && (!queuedObservation.current || next.revision >= queuedObservation.current.revision)) {
-        queuedObservation.current = next;
+      if (next) {
+        const queue = queuedObservations.current;
+        const prior = queue.get(next.scope);
+        if (!prior || newerSummary(prior, next, next.scope) === next) {
+          queue.delete(next.scope);
+          queue.set(next.scope, next);
+        }
       }
       return;
     }
     if (!next || !before) {
       current.current = next;
       setSummary(next);
-      if (next === null) { setAccount(null); show(null); }
+      if (next) syncPreparingNotice(next);
       return;
     }
-    if (next.revision < before.revision) return;
+    if (next.scope === before.scope && newerSummary(before, next, before.scope) !== next) return;
     if (next.scope !== before.scope) {
       setAccount(null);
       show(null);
@@ -113,7 +224,8 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     }
     current.current = next;
     setSummary(next);
-  }, [clearMessage, router]);
+    syncPreparingNotice(next);
+  }, [clearMessage, router, syncPreparingNotice]);
   useEffect(() => { observe(initial); }, [initial, observe]);
 
   // An existing activity refresh supplies updates. A one-shot local cutoff
@@ -152,7 +264,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", cutoff); };
   }, [summary]);
 
-  const run = useCallback(async (action: RequestAction, options?: { silent?: boolean }) => {
+  const run = useCallback(async (action: RequestAction, options?: { silent?: boolean; signal?: AbortSignal }) => {
     const silent = options?.silent === true && action.op === "read";
     if (current.current === null) return null;
     if (silent) {
@@ -161,15 +273,16 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       const seq = actionSeq.current;
       silentPending.current = true;
       try {
-        const reply = await submitSyncRequest(action, before?.scope);
+        const reply = await submitSyncRequest(action, before?.scope, options?.signal ? { signal: options.signal } : undefined);
         const live = current.current;
         if (actionSeq.current !== seq || live?.scope !== before?.scope) return null;
-        if (!reply.ok || !reply.status) return null;
+        if (!reply.ok || !reply.status || (before && reply.status.scope !== before.scope)) return null;
         const next = deviceSummary(reply.status);
         if (live && newerSummary(live, next, before!.scope) !== next) return null;
         current.current = next;
         setSummary(next);
-        const { proof: _proof, qr: _qr, preview: _preview, tvPreview: _tv, tvDecision: _decision,
+        syncPreparingNotice(next);
+        const { proof: _proof, qr: _qr, preview: _preview, hostPreview: _hostPreview, tvPreview: _tv, tvDecision: _decision,
           checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
         setAccount(details);
         if (before && (before.access.view === "locked") !== (next.access.view === "locked")) router.refresh();
@@ -180,15 +293,22 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     }
     if (pending.current) return null;
     const before = current.current;
-    actionSeq.current += 1;
+    const seq = ++actionSeq.current;
     pending.current = true;
     setBusy(action.op);
     clearMessage();
     try {
-      const reply = await submitSyncRequest(action, before?.scope);
+      const reply = await submitSyncRequest(action, before?.scope, options);
       const live = current.current;
-      if (live?.scope !== before?.scope) return null;
+      if (actionSeq.current !== seq || live?.scope !== before?.scope) return null;
       if (!reply.ok) {
+        if (action.op === "drive" && action.mode === "synced" && ["share_pending", "sync_unavailable"].includes(reply.code)) {
+          // A lost browser response is ambiguous too. Never display a
+          // cached local-only guarantee while re-reading the host's state.
+          setAccount(previous => previous && previous.scope === before?.scope ? { ...previous,
+            drives: previous.drives.map(d => d.storageId === action.storageId ? { ...d, sharePending: true } : d),
+          } : previous);
+        }
         const tv = action.op === "tv-preview" || action.op === "tv-decide";
         if (tv && reply.code === "ticket_expired") setError("未确认或已失效，请核对电视上最新的短码。");
         else if (tv && ["assignment_changed", "device_limit_reached", "conflict"].includes(reply.code)) {
@@ -197,21 +317,22 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
         if (["assignment_changed", "partition_changed", "device_evicted", "unauthorized", "device_limit_reached"].includes(reply.code)) router.refresh();
         return null;
       }
-      if (!reply.status) return null;
+      if (!reply.status || (action.op === "read" && before && reply.status.scope !== before.scope)) return null;
       const next = deviceSummary(reply.status);
-      if (live && newerSummary(live, next, before!.scope) !== next) return null;
+      if (live && live.scope === next.scope && newerSummary(live, next, live.scope) !== next) return null;
       current.current = next;
       setSummary(next);
+      syncPreparingNotice(next);
       // One-use assets and confirmation handles belong to the active dialog.
       // TV pairing responses intentionally omit account details (email, drives, orders).
       if (action.op !== "tv-preview" && action.op !== "tv-decide") {
-        const { proof: _proof, qr: _qr, preview: _preview, tvPreview: _tv, tvDecision: _decision,
+        const { proof: _proof, qr: _qr, preview: _preview, hostPreview: _hostPreview, tvPreview: _tv, tvDecision: _decision,
           checkout: _checkout, checkoutPassEnd: _checkoutPassEnd, ...details } = reply.status;
         setAccount(details);
       }
       if (action.op === "sync" && !next.upgradeRequired) {
         if (next.phase === "preparing" && next.preparingActive) {
-          setNotice("已在后台继续加密上传片库…");
+          setNotice(PREPARING_UPLOAD_NOTICE);
         } else {
           setNotice(next.active && next.fresh ? "已同步，内容是最新的" : "未能同步，正在显示上次的设备记录。");
         }
@@ -224,28 +345,47 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     } finally {
       pending.current = false;
       setBusy("");
-      const queued = queuedObservation.current;
-      queuedObservation.current = undefined;
-      if (queued) {
-        const live = current.current;
-        if (!live || live.scope !== queued.scope || newerSummary(live, queued, live.scope) === queued) {
-          observe(queued);
-        }
-      }
+      // A committed switch fences all observations from the former partition.
+      // Revisions on different installations cannot be compared. Outside this
+      // action, an independent observation can still install another scope.
+      const live = current.current;
+      const queue = queuedObservations.current;
+      const queued = live && live.scope !== before?.scope ? queue.get(live.scope) : [...queue.values()].at(-1);
+      queue.clear();
+      if (queued && actionSeq.current === seq) observe(queued);
     }
-  }, [clearMessage, observe, router]);
+  }, [clearMessage, observe, router, syncPreparingNotice]);
 
-  function open(next: SyncScreen, trigger?: HTMLElement | null) {
+  function open(next: SyncScreen, trigger?: HTMLElement | null, status?: AccountView) {
+    const live = current.current;
+    if (status && live && status.scope === live.scope &&
+      (status.revision >= live.revision || (status.detailsRevision && status.detailsRevision === live.detailsRevision))) {
+      setAccount(status);
+    }
+    fromAccount.current = screen === "account"
+      ? { screen: next, focusId: trigger?.id || (document.activeElement instanceof HTMLElement ? document.activeElement.id : undefined) }
+      : null;
     if (!screen) origin.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     clearMessage();
     show(next);
   }
   const close = useCallback(() => {
+    fromAccount.current = null;
     show(null);
     clearMessage();
   }, [clearMessage]);
 
-  return <Context.Provider value={{ summary, account, screen, busy, error, notice, observe, open, close, clearMessage,
+  function back() {
+    const previous = fromAccount.current;
+    if (!previous) { close(); return; }
+    fromAccount.current = null;
+    clearMessage();
+    show("account");
+    const targetId = previous.focusId || ("sync-account-" + previous.screen);
+    requestAnimationFrame(() => document.getElementById(targetId)?.focus({ preventScroll: true }));
+  }
+
+  return <Context.Provider value={{ summary, account, screen, busy, error, notice, observe, open, close, back, clearMessage,
     run, trigger: () => origin.current, refresh: router.refresh }}>
     {children}
   </Context.Provider>;

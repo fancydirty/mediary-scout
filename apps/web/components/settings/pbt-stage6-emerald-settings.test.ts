@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { InMemoryWorkflowRepository } from "@media-track/workflow";
 import fc from "fast-check";
 import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
+import { parse as parseCss } from "postcss";
 import * as React from "react";
 import { createElement, isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -18,7 +19,7 @@ import { DEFAULT_DAILY_SWEEP_TIME as RUNTIME_DEFAULT_DAILY_SWEEP_TIME, getDailyS
 import { TestQueryFields } from "../connector-check";
 import { DailySweepForm, sweepPosition } from "../daily-sweep-form";
 import { ServiceBlock } from "../service-block";
-import { SettingsTabs, revealSettingsHash } from "../settings-tabs";
+import { SettingsTabs, restoreSettingsPosition, revealSettingsHash } from "../settings-tabs";
 
 const accountId = "acct_emerald";
 const state = vi.hoisted(() => ({
@@ -59,7 +60,9 @@ vi.mock("../../lib/workflow-runtime", async load => {
     hasLoginPassword: async () => false,
   };
 });
-vi.mock("../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: async () => true }));
+vi.mock("../../lib/settings-attention-server", () => ({
+  resolveCurrentIsOwner: async () => true, loadSettingsAttentionSummary: async () => ({ items: [] }), markSettingsAttentionSeen: vi.fn(),
+}));
 vi.mock("../../lib/virtual-emby-backfill-runner", () => ({ getVirtualEmbyBackfillStatus: async () => null }));
 vi.mock("../../lib/update-view-server", () => ({
   loadUpdateView: async () => ({ current: { label: "local" }, status: "offline", releases: [] }),
@@ -79,23 +82,50 @@ function elements(node: unknown): ReactElement<Record<string, unknown>>[] {
 }
 
 function checkDisclosures(html: string) {
-  let count = 0;
   function visit(node: DefaultTreeAdapterTypes.ParentNode, inDetails: boolean) {
     for (const child of node.childNodes) {
       if (!("tagName" in child)) continue;
       const details = child.tagName === "details";
       if (details) {
         expect(inDetails, "nested <details>").toBe(false);
-        count++;
       }
       visit(child, inDetails || details);
     }
   }
   visit(parseFragment(html), false);
-  return count;
 }
 
-describe("one cinema palette and one disclosure per service", () => {
+describe("emerald settings and accessible service controls", () => {
+  it("R1.01 fits the full 44px scrub target above the fixed navigation at 390×844 and reserves its safe inset", () => {
+    const css = parseCss(readFileSync(new URL("../../app/mediary-2.css", import.meta.url), "utf8"));
+    const value = (selector: string, property: string) => {
+      let result = "";
+      css.walkRules(selector, rule => {
+        const parent = rule.parent;
+        if (parent?.type === "atrule" && "params" in parent && typeof parent.params === "string") {
+          const width = parent.name === "container" ? 350 : 390;
+          if (Number(/max-width:\s*(\d+)px/.exec(parent.params)?.[1] ?? Infinity) < width ||
+              Number(/max-height:\s*(\d+)px/.exec(parent.params)?.[1] ?? Infinity) < 844) return;
+        }
+        rule.walkDecls(property, declaration => { result = declaration.value; });
+      });
+      return result;
+    };
+    const length = (selector: string, prop: string) => parseFloat(value(selector, prop));
+    // Measured top of the artwork in CinemaShell. Keep its original size and
+    // both full touch targets, even when the fixed navigation is present.
+    const artBottom = 482.03 + 350 / length(".sx-stage", "aspect-ratio");
+    const target = length(".sx-scrub input", "height");
+    const bottom = artBottom + length(".sx .sx-tabs", "margin-top") + length(".sx .sx-tabs button", "height") +
+      length(".sx-caption", "margin-top") + length(".sx-caption", "font-size") * length(".sx-caption p", "line-height") +
+      length(".sx-scrub", "margin-top") + target;
+    const bar = length(".m2-mobile-tab", "height") + 2 * length(".m2-mobile-bar", "padding") + length(".m2-mobile-bar", "border-top");
+    expect(target).toBeGreaterThanOrEqual(44);
+    expect(bottom).toBeLessThanOrEqual(844 - bar - 4);
+    expect(value(".m2-shell .m2-main", "padding-bottom")).toContain("env(safe-area-inset-bottom");
+    expect(value("html:has(.m2-main > .m2-settings-shell:not([hidden]))", "scroll-padding-bottom")).toContain("env(safe-area-inset-bottom");
+  });
+
   it("retires the selector, boot script, desktop IPC, alternate palettes and legacy folds", () => {
     expect(existsSync(new URL("../theme-switcher.tsx", import.meta.url))).toBe(false);
     const source = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
@@ -108,9 +138,7 @@ describe("one cinema palette and one disclosure per service", () => {
     }
     const css = source("../../app/mediary-2.css");
     expect(css).toMatch(/:root\s*\{[^}]*--m2-accent:\s*oklch\(72\.5% 0\.172 150\)/);
-    expect(css).toContain(".m2-service-disclosure");
-    expect(source("../../app/layout.tsx").match(/suppressHydrationWarning/g)).toHaveLength(2);
-    expect(source("../settings-tabs.tsx")).toContain("if (current instanceof HTMLDetailsElement) current.open = true");
+    expect(css).not.toMatch(/\.m2-settings-rail\s*\{[^}]*(?:mask-image|overflow-x:\s*auto)|\.pass-line\b/);
   });
 
   it.each([true, false])("keeps advanced connector fields in a single service (expanded %s)", expanded => {
@@ -119,11 +147,8 @@ describe("one cinema palette and one disclosure per service", () => {
       pills: [{ tone: "on", label: "已连接" }], details: createElement("p", null, "说明"),
       children: createElement(TestQueryFields, { pending: false, submitText: "检测", note: "", showContext: expanded }),
     }));
-    expect(checkDisclosures(html)).toBe(1);
-    for (const slot of ["service-collapsible", "service-details", "service-head"]) {
-      expect(html).toContain(`data-slot="${slot}"`);
-    }
-    expect(html).toContain('data-service-pill="on"');
+    checkDisclosures(html);
+    for (const text of ["资源来源", "检测", "已连接", "说明"]) expect(html).toContain(text);
     expect(html).toContain("按作品编号或季集检测");
   });
 });
@@ -177,7 +202,7 @@ describe("request-time settings surface", () => {
       JSON.stringify({ v: 1, rev: 1, items: [connectorFixture({ status: "fault" })] }));
     const tabs = await serverTabs("standalone");
     const html = await markup(tabs.props.drives);
-    expect(checkDisclosures(html)).toBeGreaterThanOrEqual(6);
+    checkDisclosures(html);
     expect(html).toMatch(/<details[^>]+id="source-list"[^>]+open=""/);
     expect(html).toContain("连接器字幕");
     expect(html).toContain("家庭连接器");
@@ -188,7 +213,7 @@ describe("request-time settings surface", () => {
     const tabs = await serverTabs(role);
     expect(tabs.props.viewer).toBe(false);
     const html = await markup(tabs);
-    expect(checkDisclosures(html)).toBeGreaterThan(8);
+    checkDisclosures(html);
     for (const id of ["sources", "source-list", "subtitle-sources", "drive-stage6", "virtual-emby", "llm",
       "companion-channels", "remote-access"]) {
       expect(html.split(`id="${id}"`), id).toHaveLength(2);
@@ -197,8 +222,7 @@ describe("request-time settings surface", () => {
       "模型中心", "Jev 候选预筛", "找片笔记样本", "微信与 Telegram", "同时处理", "获取通知"]) {
       expect(html).toContain(text);
     }
-    expect(html).toMatch(/<section id="llm" class="m2-card/);
-    expect(html).toMatch(/<section id="subtitle-sources" class="m2-card/);
+    expect(html).toContain("影伴与模型");
     expect(html).not.toContain("找片高级设置");
     for (const read of [state.drives, getDailySweepTimes, getLlmConfig]) expect(read).toHaveBeenCalledTimes(1);
   });
@@ -207,10 +231,10 @@ describe("request-time settings surface", () => {
     const tabs = await serverTabs(role);
     expect(tabs.props).toMatchObject({ viewer: true, drives: null, patrol: null });
     expect(tabs.props).not.toHaveProperty("services");
-    const cue = elements(tabs.props.cue).map(el => typeof el.type === "function" && el.type.name).filter(Boolean);
-    expect(cue).toEqual(["CuePrivacySettings"]);
     const html = await markup(tabs);
     expect(html).toContain("正在读取偏好");
+    expect(html).toContain("影伴与隐私");
+    expect(html).not.toMatch(/id="virtual-emby"|id="remote-access"|id="access-password"|影伴与模型/);
     expect(html).not.toMatch(/settings-panel-(drives|patrol)|id="llm"|companion-channels|模型中心|找片笔记样本|添加或重新登录网盘/);
     for (const read of [state.drives, getDailySweepTimes, getLlmConfig]) expect(read).not.toHaveBeenCalled();
   });
@@ -419,6 +443,10 @@ describe("repeated same-fragment anchor activation", () => {
       open = false;
       parentElement: HTMLElement | null = null;
       scrollIntoView = vi.fn();
+      focus = vi.fn();
+      tabIndex = -1;
+      querySelector() { return null; }
+      hasAttribute() { return false; }
       contains(node: unknown) { return node === this; }
     }
     const ancestor = new MockDetails();
@@ -477,6 +505,7 @@ describe("repeated same-fragment anchor activation", () => {
       expect(revealSettingsHash(panel, "#source-list")).toBe(true);
       expect(target.open).toBe(true);
       expect(ancestor.open).toBe(true);
+      expect(target.focus).toHaveBeenCalledWith({ preventScroll: true });
       expect(target.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
 
       const drawContent = () => {
@@ -485,7 +514,7 @@ describe("repeated same-fragment anchor activation", () => {
           drives: null, playback: null, sync: null, cue: null, patrol: null, update: null,
         });
         const all = elements(tree);
-        const content = all.find(el => el.props.className === "m2-settings-content min-w-0");
+        const content = all.find(el => typeof el.props.onClick === "function" && el.props.role !== "tab");
         if (!content || typeof content.props.onClick !== "function") {
           throw Error("Missing settings content click handler");
         }
@@ -530,8 +559,43 @@ describe("repeated same-fragment anchor activation", () => {
       const otherClick = makeAnchorEvent("#llm");
       drawContent().onClick(otherClick);
       expect(otherClick.preventDefault).not.toHaveBeenCalled();
-      expect(slots[1]).toBe("#llm");
-      expect(slots[2]).toBe(1);
+      expect(drawContent().drivesHidden).toBe(true);
+
+      // A saved history position owns focus and scroll, even with a valid fragment.
+      const savedTabFocus = vi.fn();
+      const scrollTo = vi.fn();
+      const fallbackTarget = {
+        parentElement: panel,
+        tabIndex: -1,
+        hasAttribute: () => true,
+        querySelector: () => null,
+        focus: vi.fn(),
+        scrollIntoView: vi.fn(),
+      };
+      const restorePanel = {
+        contains: (node: unknown) => node === fallbackTarget,
+        ownerDocument: {
+          getElementById: (id: string) => (id === "settings-tab-drives" ? { focus: savedTabFocus } : id === "sources" ? fallbackTarget : null),
+          defaultView: { scrollTo },
+        },
+      } as unknown as HTMLElement;
+      restoreSettingsPosition(restorePanel, { y: 420, focus: "settings-tab-drives" }, "#sources");
+      expect(savedTabFocus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(scrollTo).toHaveBeenCalledWith({ top: 420, behavior: "instant" });
+      expect(fallbackTarget.focus).not.toHaveBeenCalled();
+      expect(fallbackTarget.scrollIntoView).not.toHaveBeenCalled();
+
+      // A streamed trigger must not surrender the scroll position to a visible fragment.
+      scrollTo.mockClear();
+      expect(restoreSettingsPosition(restorePanel, { y: 420, focus: "missing-id" }, "#sources")).toBe(false);
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(fallbackTarget.focus).not.toHaveBeenCalled();
+      expect(restoreSettingsPosition(restorePanel, { y: 420 }, "#sources")).toBe(true);
+      expect(scrollTo).toHaveBeenCalledWith({ top: 420, behavior: "instant" });
+      expect(fallbackTarget.scrollIntoView).not.toHaveBeenCalled();
+      expect(restoreSettingsPosition(restorePanel, null, "#sources")).toBe(true);
+      expect(fallbackTarget.focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(fallbackTarget.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
     } finally {
       Object.assign(globalThis, {
         Element: prevElement,

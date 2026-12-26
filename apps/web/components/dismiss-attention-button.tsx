@@ -14,6 +14,7 @@ import { useRouter } from "../lib/use-router";
 export function DismissAttentionButton({ id }: { id: string }) {
   const router = useRouter();
   const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [refreshing, startRefresh] = useTransition();
   // refresh 期间也保持禁用，避免同一条被连点两次。
   const pending = saving || refreshing;
@@ -21,20 +22,21 @@ export function DismissAttentionButton({ id }: { id: string }) {
   const dismiss = async () => {
     if (pending) return;
     setSaving(true);
+    setFailed(false);
     try {
       const res = await fetch("/api/settings/attention/dismiss", {
-        method: "POST",
+        method: "POST", credentials: "same-origin", redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id }),
       });
       // 失败（含网络异常）不刷新，按钮恢复可点，用户可重试。
-      if (!res.ok) return;
+      if (!res.ok || !(await res.json()).ok) { setFailed(true); return; }
       // 服务端已记住删除；重渲染后这一条不再出现，最后一条删完 inbox 整体消失。
       startRefresh(() => {
         router.refresh();
       });
     } catch {
-      // keep retryable
+      setFailed(true);
     } finally {
       setSaving(false);
     }
@@ -47,10 +49,10 @@ export function DismissAttentionButton({ id }: { id: string }) {
       data-dismiss-id={id}
       onClick={() => void dismiss()}
       disabled={pending}
-      aria-label="删除此条提醒"
-      title="删除此条"
+      aria-label={failed ? "忽略失败，点击重试" : "忽略此条提醒"}
+      title={failed ? "忽略失败，点击重试" : "忽略此条提醒"}
     >
-      <X size={14} aria-hidden />
+      {failed ? <span role="alert">重试</span> : <X size={14} aria-hidden />}
     </button>
   );
 }

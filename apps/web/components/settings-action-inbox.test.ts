@@ -8,7 +8,7 @@ vi.mock("./dismiss-attention-button", () => ({
     createElement("button", { type: "button", "data-dismiss-id": id }, "×"),
 }));
 
-import { SettingsActionInbox } from "./settings-action-inbox";
+import { sectionReminders, SettingsActionInbox } from "./settings-action-inbox";
 
 const SAMPLE_ITEMS: SettingsAttentionItem[] = [
   {
@@ -40,21 +40,18 @@ const SAMPLE_ITEMS: SettingsAttentionItem[] = [
   },
 ];
 
-describe("SettingsActionInbox single-layer surface", () => {
+describe("section-owned settings reminders", () => {
   it("renders nothing when items is empty", () => {
     const html = renderToStaticMarkup(createElement(SettingsActionInbox, { items: [] }));
     expect(html).toBe("");
   });
 
-  it("renders items on a single quiet surface with divide-y and zero border-l-[3px] colored bars", () => {
+  it("deduplicates occurrences in sectionReminders and renders actions and dismissals", () => {
+    const deduped = sectionReminders([...SAMPLE_ITEMS, SAMPLE_ITEMS[0]!], "drives", false);
+    expect(deduped).toHaveLength(1);
     const html = renderToStaticMarkup(createElement(SettingsActionInbox, { items: SAMPLE_ITEMS }));
-    expect(html).toContain("需要处理（3）");
-    expect(html).toContain("rounded-[14px]");
-    expect(html).toContain("bg-[var(--m2-paper-1)]");
-    expect(html).toContain("divide-y divide-[var(--m2-rule-subtle)]");
-    expect(html).not.toContain("border-l-[3px]");
-    expect(html).not.toContain("border-l-[var(");
-
+    expect(html.match(/data-dismiss-id=/g)).toHaveLength(3);
+    expect(html).not.toContain("rounded-[14px]");
     for (const item of SAMPLE_ITEMS) {
       expect(html).toContain(item.title);
       expect(html).toContain(item.body);
@@ -62,5 +59,19 @@ describe("SettingsActionInbox single-layer surface", () => {
       expect(html).toContain(`href="${item.href}"`);
       expect(html).toContain(`data-dismiss-id="${item.id}"`);
     }
+  });
+
+  it("routes viewer frozen_drive reminders to playback without a broken sync link when SyncSection is unavailable", () => {
+    const frozen = SAMPLE_ITEMS[0]!;
+    expect(sectionReminders([frozen], "sync", true, false)).toEqual([]);
+    expect(sectionReminders([frozen], "playback", true, false)).toEqual([frozen]);
+    expect(sectionReminders([frozen], "sync", true, true)).toEqual([frozen]);
+    const html = renderToStaticMarkup(createElement(SettingsActionInbox, {
+      items: [frozen], viewer: true, syncAvailable: false,
+    }));
+    expect(html).not.toContain('href="/settings?tab=drives"');
+    expect(html).not.toContain("#mediary-sync");
+    expect(html).toContain("请联系影院持有人");
+    expect(html).toContain(`data-dismiss-id="${frozen.id}"`);
   });
 });

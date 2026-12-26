@@ -559,6 +559,9 @@ it("mounts a real 86 + 324 - 21 replica, keeps both drive copies, and never expo
   await host.s.action({ op: "drain", target: slot });
   expect((await guest.s.action({ op: "switch", mode: "handoff", code: fixtureCode(f), confirm: true })).role).toBe("host");
   const another = device("readback");
+  // Handoff revokes both control sessions even though the new host holds a device lease.
+  await expect(guest.s.action({ op: "quick" }).then(() => "issued")).rejects.toMatchObject({ code: "email_required", status: 401 });
+  await login(guest.s, f);
   const quick = await guest.s.action({ op: "quick" });
   await another.s.action({ op: "redeem", ticket: quick.quick!.ticket });
   expect(await titles(another.s.repository)).toBe(389);

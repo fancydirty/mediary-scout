@@ -7,8 +7,8 @@ import { CueFace, MediaryWordmark } from "../mediary-brand";
 import { Button } from "../ui/button";
 import { syncTime } from "../cinema-devices";
 import { CLIENT_UPGRADE_MESSAGE } from "../../lib/sync/device-summary";
-import { useCinemaAccount } from "./sync-client";
-import { leaveLabel } from "./sync-dialogs";
+import { preparingActionLabel, resumePreparing, syncError, useCinemaAccount, usePreparingPoll } from "./sync-client";
+import { leaveLabel } from "./sync-management";
 
 type Cause = Extract<Access, { view: "locked" }>["cause"];
 export function lockCopy(cause: Cause, mobile: boolean): readonly [string, string] {
@@ -31,14 +31,45 @@ export function lockHeading(cause: Cause, mobile: boolean, upgradeRequired?: boo
   return lockCopy(cause, mobile);
 }
 
+function resolveLockContent(input: {
+  cause: Cause;
+  mobile: boolean;
+  upgradeRequired?: boolean | undefined;
+  preparing: boolean;
+  working: boolean;
+  consent: boolean;
+  localChanged: boolean;
+}): readonly [string, string] {
+  if (!input.preparing || input.upgradeRequired) {
+    return lockHeading(input.cause, input.mobile, input.upgradeRequired);
+  }
+  if (input.working) {
+    return ["正在首次同步片库", "片库和外挂字幕正在后台加密上传到影院。"];
+  }
+  if (input.localChanged) {
+    return ["首次同步尚未完成", "本机片库在接管后发生变动，请重新确认合并范围或选择仅使用云端片库。"];
+  }
+  if (input.consent) {
+    return ["首次同步尚未完成", "请重新确认网盘范围后继续上传。"];
+  }
+  return ["首次同步尚未完成", "你可以继续完成上一次同步。"];
+}
+
 export function CinemaLock() {
   const { summary: s, open, run, busy, error, notice, screen, refresh } = useCinemaAccount();
   const [details, show] = useState(false);
+  usePreparingPoll(s?.phase === "preparing" && !!s.preparingActive);
   if (!s || s.access.view !== "locked") return null;
   const { cause } = s.access;
   const mobile = s.surface === "mobile";
   const gone = cause === "deleted" || cause === "removed";
-  const [title, text] = lockHeading(cause, mobile, s.upgradeRequired);
+  const preparing = s.phase === "preparing" && s.role === "host";
+  const working = preparing && s.preparingActive;
+  const localChanged = preparing && s.preparingError === "local_changed";
+  const consent = preparing && (s.preparingError === "incomplete_snapshot" || localChanged);
+  const [title, text] = resolveLockContent({
+    cause, mobile, upgradeRequired: s.upgradeRequired, preparing, working: Boolean(working), consent, localChanged,
+  });
   const showUpgradeStatus = Boolean(s.upgradeRequired && cause === "expired");
   const Mark = cause === "expired" ? CirclePause : CloudOff;
   return details ? <MobileAccount back={() => show(false)} /> : <main className={"m2-cinema-lock" + (mobile ? " is-mobile" : "")}>
@@ -51,14 +82,21 @@ export function CinemaLock() {
     <div className="m2-lock-art" aria-hidden />
     <section>
       <span className="m2-lock-mark"><Mark size={26} /></span>
-      <h1>{title}</h1><p>{text}</p>
+      <h1>{title}</h1>
+      <p>{text}</p>
       {showUpgradeStatus && <p role="status" className="m2-sync-feedback">{CLIENT_UPGRADE_MESSAGE}</p>}
       {!mobile && s.hasLocalDrives && <p>退出后保留你在本机独立登录的网盘。</p>}
     </section>
     <div className="m2-lock-controls">
       {!screen && error && <p role="alert" className="m2-sync-error">{error}</p>}
+      {!screen && !error && preparing && !working && !s.upgradeRequired && s.preparingError && !consent &&
+        <p role="alert" className="m2-sync-error">{syncError(s.preparingError)}</p>}
       {!screen && notice && <p role="status" className="m2-sync-feedback">{notice}</p>}
       {s.mayBill && cause === "expired" && <Button disabled={!!busy} onClick={() => open("checkout")}>续费恢复影院<ArrowUpRight size={16} /></Button>}
+      {preparing && !working && !s.upgradeRequired && <Button disabled={!!busy}
+        onClick={() => void resumePreparing({ needsConsent: consent, summary: s, open, run })}>
+        {preparingActionLabel(localChanged, consent)}
+      </Button>}
       {!gone && <Button disabled={!!busy} variant={s.mayBill && cause === "expired" ? "secondary" : "primary"}
         onClick={() => void run({ op: "check" })}><RefreshCw size={16} />重新检查状态</Button>}
       {!mobile && cause === "needs-host" && s.holder && s.role !== "host" &&

@@ -283,3 +283,27 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
     );
   });
 });
+
+it("R1.02/R1.08 fences every old host write during drain and after a completed handoff", async () => {
+  const t = await managedFixture();
+  try {
+    const old = t.device(), next = t.device();
+    await old.start();
+    await next.joinCinema();
+    const before = old.s.signal;
+    const writes = vi.fn(async () => "written");
+    await old.s.action({ op: "drain", target: await next.slot() });
+    const denied = async (signal: AbortSignal) => {
+      await expect(old.s.write(writes, signal)).rejects.toMatchObject({ code: "write_ticket_required" });
+    };
+    await Promise.all(Array.from({ length: 5 }, () => denied(before)));
+    expect((await next.promote("handoff")).role).toBe("host");
+    await old.s.action({ op: "check" });
+    await Promise.all([denied(before), denied(old.s.signal), denied(old.s.signal)]);
+    expect(writes).not.toHaveBeenCalled();
+    expect((await old.s.summary()).mayRunCinemaJobs).toBe(false);
+    expect((await next.s.summary()).mayRunCinemaJobs).toBe(true);
+    expect(await next.s.write(writes, next.s.signal)).toBe("written");
+    expect(writes).toHaveBeenCalledTimes(1);
+  } finally { await t.close(); }
+});

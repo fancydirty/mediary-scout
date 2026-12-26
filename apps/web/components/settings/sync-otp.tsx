@@ -1,9 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Mail } from "lucide-react";
 import { Button } from "../ui/button";
-import { DialogDescription, DialogTitle } from "../ui/dialog";
+import { SyncPage } from "./sync-ui";
 
 export function normalizeCode(raw: string) {
   return raw.normalize("NFKC").replace(/[\s-]/g, "");
@@ -35,28 +34,27 @@ export function EmailCode({ address, busy, resendAt, onVerify, onResend, onSwap 
     setInvalid(false);
     set(digits);
   };
-  return <form className="m2-sync-verify" onSubmit={e => {
-    e.preventDefault();
-    if (!busy && value.length === 6 && !invalid) onVerify(value);
-  }}>
-    <Mail size={32} strokeWidth={1.6} className="mx-auto mb-5 text-accent-text" aria-hidden />
-    <DialogTitle>输入邮箱验证码</DialogTitle>
-    <DialogDescription>验证码已发送至 <strong>{address}</strong><br />请在 10 分钟内输入。</DialogDescription>
-    <div className="m2-sync-otp">
-      <input ref={input} value={value} type="text" aria-label="6 位邮箱验证码" inputMode="numeric"
-        autoComplete="one-time-code" pattern="[0-9]{6}" enterKeyHint="done" required disabled={busy}
-        onPaste={e => { e.preventDefault(); update(e.clipboardData.getData("text"), true); }}
-        onChange={e => update(e.currentTarget.value)} />
-      {Array.from({ length: 6 }, (_, index) =>
-        <span key={index} aria-hidden className={index === Math.min(5, value.length) ? "is-current" : ""}>{value[index]}</span>)}
-    </div>
-    {invalid && <p role="alert" className="text-danger">请输入完整的 6 位数字。</p>}
-    <Button type="submit" disabled={busy || invalid || value.length !== 6} className="w-full">{busy ? "正在验证…" : "验证邮箱"}</Button>
-    <div className="m2-sync-actions">
-      {onSwap && <button type="button" onClick={onSwap} disabled={busy}>换个邮箱</button>}
-      <button type="button" disabled={busy || left > 0} onClick={() => { set(""); onResend(); }}>
-        {left > 0 ? left + " 秒后可重发" : "重新发送"}
-      </button>
-    </div>
-  </form>;
+  return <SyncPage title="输入邮箱验证码" body={<>验证码已发送至 <strong>{address}</strong>，请在 10 分钟内输入。</>}>
+    <form className="m2-sync-verify" onSubmit={e => {
+      e.preventDefault();
+      if (!busy && value.length === 6 && !invalid) onVerify(value);
+    }}>
+      <div className="m2-sync-otp">
+        <input ref={input} value={value} type="text" aria-label="6 位邮箱验证码" inputMode="numeric"
+          autoComplete="one-time-code" pattern="[0-9]{6}" enterKeyHint="done" required disabled={busy}
+          onPaste={e => { e.preventDefault(); update(e.clipboardData.getData("text"), true); }}
+          onChange={e => update(e.currentTarget.value)} />
+        {Array.from({ length: 6 }, (_, index) =>
+          <span key={index} aria-hidden className={index === Math.min(5, value.length) ? "is-current" : ""}>{value[index]}</span>)}
+      </div>
+      {invalid && <p role="alert" className="text-danger">请输入完整的 6 位数字。</p>}
+      <Button type="submit" disabled={busy || invalid || value.length !== 6} className="w-full">{busy ? "正在验证…" : "验证邮箱"}</Button>
+      <div className="m2-sync-actions">
+        {onSwap && <button type="button" onClick={onSwap} disabled={busy}>换个邮箱</button>}
+        <button type="button" disabled={busy || left > 0} onClick={() => { set(""); onResend(); }}>
+          {left > 0 ? left + " 秒后可重发" : "重新发送"}
+        </button>
+      </div>
+    </form>
+  </SyncPage>;
 }

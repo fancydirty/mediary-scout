@@ -106,6 +106,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
   constructor(private readonly repo: WorkflowRepository, private readonly accountId: string,
     private readonly deviceId: string, private readonly options?: { rootDir?: string; configGeneration?: number; vaultId?: string;
       managed?: { role: "host" | "viewer" | "standby"; now: () => number; pullOnly?: boolean; ownerVerified?: boolean; surface?: "desktop" | "nas" };
+      onAccountChange?: () => void;
       primaryMobileSettings?: (previousRuns: unknown, previousFeed?: unknown) => Promise<ReadonlyMap<string, string>> }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
@@ -573,6 +574,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       changes: this.projection.changes(), states: [...states, ...refs] });
     if (!next) {
       throw new SyncLocalRaceError();
+    }
+    if (states.some(row => row.coll === "drive" || (row.coll === "lease" && row.logicalKey.startsWith("acquire:")))) {
+      this.options?.onAccountChange?.();
     }
     for (const row of states) this.states.set(entity(row.coll as SyncCollection, row.logicalKey), row);
     if (refs.length) this.origins.push(...referencesOf(refs).filter(r => r.coll === "drive"));

@@ -14,6 +14,7 @@ function tvActionView(result: ManagedReply, op: "tv-preview" | "tv-decide"): Man
   return {
     scope: result.scope,
     revision: result.revision,
+    ...(result.detailsRevision && { detailsRevision: result.detailsRevision }),
     surface: result.surface,
     phase: result.phase,
     enabled: result.enabled,
@@ -45,6 +46,7 @@ function tvActionView(result: ManagedReply, op: "tv-preview" | "tv-decide"): Man
         self: d.self,
         lastSeenAt: d.lastSeenAt,
         ...(d.ownerVerified !== undefined ? { ownerVerified: d.ownerVerified } : {}),
+        ...(d.displayName && { displayName: d.displayName }),
       })),
     } : {}),
     mayDispatch: result.mayDispatch,

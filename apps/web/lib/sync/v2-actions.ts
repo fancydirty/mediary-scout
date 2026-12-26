@@ -9,6 +9,9 @@ const id = z.string().trim().min(1).max(256);
 const driveModes = z.record(id, mode);
 const slot = z.string().regex(/^[\w-]{43}$/);
 const code = z.string().regex(/^\d{6}$/);
+const hostImport = z.strictObject({
+  choice: z.enum(["merge", "cloud-only"]), revision: z.string().regex(/^[a-f0-9]{64}$/), driveModes,
+});
 const proof = z.string().regex(/^[a-f0-9]{32}$/);
 const purpose = z.enum(["wipe_cinema", "delete_account"]);
 export const managedAction = z.discriminatedUnion("op", [
@@ -17,8 +20,9 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("verify"), code }),
   z.strictObject({ op: z.literal("start"), driveModes }),
   z.strictObject({ op: z.literal("join-viewer") }),
-  z.strictObject({ op: z.literal("preview"), driveModes: driveModes.optional() }),
+  z.strictObject({ op: z.literal("preview"), driveModes: driveModes.optional(), replaceHost: z.boolean().optional() }),
   z.strictObject({ op: z.literal("join"), choice: z.enum(["merge", "cloud-only"]), revision: z.string().regex(/^[a-f0-9]{64}$/), driveModes }),
+  z.strictObject({ op: z.literal("resolve-merge"), choice: z.enum(["merge", "cloud-only"]), revision: z.string().regex(/^[a-f0-9]{64}$/), driveModes }),
   z.strictObject({ op: z.literal("cancel") }),
   z.strictObject({ op: z.literal("sync") }),
   z.strictObject({ op: z.literal("check") }),
@@ -39,7 +43,7 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("drain"), target: slot }),
   z.strictObject({ op: z.literal("resume") }),
   z.strictObject({ op: z.literal("challenge"), purpose: z.enum(["switch_host", "wipe_cinema", "delete_account"]) }),
-  z.strictObject({ op: z.literal("switch"), code, mode: z.enum(["handoff", "takeover", "replace"]), confirm: z.literal(true) }),
+  z.strictObject({ op: z.literal("switch"), code, mode: z.enum(["handoff", "takeover", "replace"]), confirm: z.literal(true), hostImport: hostImport.optional() }),
   z.strictObject({ op: z.literal("verify-intent"), purpose, code }),
   z.strictObject({ op: z.literal("discard-intent"), proof }),
   z.strictObject({ op: z.literal("wipe"), proof, confirm: z.literal(true) }),
@@ -54,11 +58,12 @@ export interface ManagedSummary extends DeviceSource {
   epoch: number | null; remoteReleasePending?: boolean;
   deletionPending?: boolean;
 }
-export type DriveChoice = { storageId: string; provider: string; label: string; mode: SyncDriveCredentialMode };
+export type DriveChoice = { storageId: string; provider: string; label: string; mode: SyncDriveCredentialMode; sharePending?: boolean };
 export interface ManagedReply extends ManagedSummary {
   preview?: ReturnType<typeof preview>;
+  hostPreview?: { local: number; remote: number; drives: number; revision: string };
   quick?: { ticket: string; expiresAt: number };
-  tvPreview?: TvPairingPreview;
+  tvPreview?: Omit<TvPairingPreview, "devices"> & { devices: (TvPairingPreview["devices"][number] & { displayName?: string })[] };
   tvDecision?: "approved" | "denied";
   resendAt?: number;
   proof?: string;
@@ -67,5 +72,6 @@ export interface ManagedReply extends ManagedSummary {
   checkoutPassEnd?: number;
 }
 export type AccountView = Omit<ManagedReply, "quick"> & {
+  mergePending?: boolean;
   email?: string; drives: DriveChoice[]; orders?: SyncOrderView[]; qr?: { image: string; expiresAt: number };
 };

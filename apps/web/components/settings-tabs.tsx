@@ -1,11 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { createContext, Suspense, useContext, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { Bell, Cloud, MonitorPlay, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { CueFace } from "./mediary-brand";
+import { SectionAttention } from "./settings-action-inbox";
+import type { SettingsAttentionItem } from "../lib/settings-attention";
 import { usePathname, useSearchParams } from "next/navigation";
 import {
   OBSERVED_SETTINGS_TABS,
+  isSettingsTabSelectedInUrl,
+  isViewerUnavailableHash,
   visibleSettingsTabs,
   resolveSettingsTab,
   settingsTabQuery,
@@ -14,6 +18,14 @@ import {
   type SettingsTabVisibility,
 } from "../lib/settings-tabs-model";
 import { useIsDesktop } from "../lib/use-is-desktop";
+
+const ActivePanel = createContext(true);
+
+// Keep the streamed section marker for capability discovery, but do not
+// mount live account effects while another settings section is open.
+export function ActiveSettingsContent({ children }: { children: ReactNode }) {
+  return useContext(ActivePanel) ? children : null;
+}
 
 const tabIcons = {
   drives: Cloud, playback: MonitorPlay, sync: MonitorSmartphone,
@@ -44,22 +56,59 @@ export function revealSettingsHash(panel: HTMLElement, hash: string): boolean {
     if (current instanceof HTMLDetailsElement) current.open = true;
     current = current.parentElement;
   }
+  const focus = target.querySelector<HTMLElement>(":scope > summary") ?? target;
+  if (focus.tabIndex < 0 && !focus.hasAttribute("tabindex")) focus.tabIndex = -1;
+  focus.focus({ preventScroll: true });
   target.scrollIntoView({ block: "start" });
   return true;
 }
 
-/**
- * 设置页 tab 壳：服务端区域保持流式挂载，私人偏好只在进入时读取。
- * - tab 状态 = ?tab=（原生 replaceState 软导航，保留 ?w）。
- * - 「设备与同步」与「更新与安全」是否可见取决于服务端实际流出的内容，
- *   不读取会被 cacheComponents 烤进静态壳的构建时 env 值。
- */
+function needsScrollRetry(panel: HTMLElement, savedY: number): boolean {
+  const win = panel.ownerDocument.defaultView;
+  const docEl = panel.ownerDocument.documentElement;
+  if (!win || !docEl || savedY <= 0) return false;
+  const maxScroll = Math.max(0, docEl.scrollHeight - win.innerHeight);
+  return maxScroll < savedY;
+}
+
+export function restoreSettingsPosition(
+  panel: HTMLElement,
+  saved: { y: number; focus?: string; focused?: boolean } | null,
+  hash?: string,
+  viewer = false,
+): boolean {
+  if (!saved) return !hash || (viewer && isViewerUnavailableHash(hash)) || revealSettingsHash(panel, hash);
+  if (saved.focus) {
+    const focusTarget = panel.ownerDocument.getElementById(saved.focus);
+    if (!focusTarget || focusTarget.closest?.("[hidden]")) return false;
+    if (!saved.focused) {
+      focusTarget.focus({ preventScroll: true });
+      saved.focused = true;
+    }
+  }
+  if (needsScrollRetry(panel, saved.y)) return false;
+  panel.ownerDocument.defaultView?.scrollTo({ top: saved.y, behavior: "instant" });
+  return true;
+}
+
+export function canShallowSettingsHashNav(current: URL, next: URL, pathname: string): boolean {
+  if (next.pathname !== pathname || !next.hash) return false;
+  const left = new URLSearchParams(current.search);
+  const right = new URLSearchParams(next.search);
+  left.delete("tab");
+  right.delete("tab");
+  left.sort();
+  right.sort();
+  return left.toString() === right.toString();
+}
+
 export function SettingsTabs(props: {
-  desktop?: boolean;
+  attention?: Promise<SettingsAttentionItem[]>;
   drives: ReactNode;
   playback: ReactNode;
   sync: ReactNode;
   viewer?: boolean;
+  syncAvailable?: boolean;
   cue: ReactNode;
   patrol: ReactNode;
   update: ReactNode;
@@ -72,6 +121,7 @@ export function SettingsTabs(props: {
   const [observedVisible, setObservedVisible] = useState<SettingsTabVisibility>({});
   const [hash, setHash] = useState<string | undefined>(undefined);
   const [revealCount, setRevealCount] = useState(0);
+  const restore = useRef<{ y: number; focus?: string; focused?: boolean } | null>(null);
 
   useEffect(() => {
     // Hash 只能挂载后读 + 订阅变化：SSR 渲染不知道 hash，若用 lazy initializer
@@ -79,7 +129,14 @@ export function SettingsTabs(props: {
     // hydration-safe 的代价。
     const readHash = () => setHash(window.location.hash || undefined);
     readHash();
+    const onBack = (e: PopStateEvent) => {
+      const position = e.state?.settingsPosition;
+      restore.current = Number.isFinite(position?.y) ? { y: position.y, focus: position.focus } : null;
+      readHash();
+      setRevealCount(n => n + 1);
+    };
     window.addEventListener("hashchange", readHash);
+    window.addEventListener("popstate", onBack);
     const observers: MutationObserver[] = [];
     for (const id of OBSERVED_SETTINGS_TABS) {
       const node = observedRefs.current.get(id);
@@ -102,62 +159,117 @@ export function SettingsTabs(props: {
     }
     return () => {
       window.removeEventListener("hashchange", readHash);
+      window.removeEventListener("popstate", onBack);
       for (const observer of observers) observer.disconnect();
     };
   }, []);
 
-  const active = resolveSettingsTab(searchParams.get("tab"), observedVisible, hash, props.viewer);
-  const isDesktopRail = useIsDesktop(1025);
+  const requested = searchParams.get("check") === "sources" ? "drives" : searchParams.get("tab");
+  const active = resolveSettingsTab(requested, observedVisible, hash, props.viewer);
+  const isDesktopRail = useIsDesktop(941);
 
   const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer);
 
   useEffect(() => {
-    if (!hash) return;
     const panel = document.getElementById(`settings-panel-${active}`);
     if (!panel) return;
-    if (revealSettingsHash(panel, hash)) return;
-    const observer = new MutationObserver(() => {
-      if (revealSettingsHash(panel, hash)) observer.disconnect();
+    const saved = restore.current;
+    if (saved) {
+      // The history entry is made before unmounting the previous panel.
+      // Restore after its height/target is available, even when Next defers the URL.
+      const current = new URL(window.location.href);
+      if (current.searchParams.get("tab") !== searchParams.get("tab") || current.hash !== (hash ?? "")) return;
+      let observer: MutationObserver | undefined;
+      let resize: ResizeObserver | undefined;
+      let timeout: number | undefined;
+      let disposed = false;
+      const stop = () => {
+        disposed = true;
+        observer?.disconnect();
+        resize?.disconnect();
+        window.clearTimeout(timeout);
+        window.removeEventListener("wheel", cancelRestore);
+        window.removeEventListener("pointerdown", cancelRestore);
+        window.removeEventListener("keydown", cancelRestore);
+      };
+      const cancelRestore = () => {
+        if (restore.current === saved) restore.current = null;
+        stop();
+      };
+      const attempt = () => {
+        if (disposed || restore.current !== saved) return true;
+        if (restoreSettingsPosition(panel, saved, hash, props.viewer)) {
+          restore.current = null;
+          stop();
+          return true;
+        }
+        return false;
+      };
+      const raf = window.requestAnimationFrame(() => {
+        if (attempt()) return;
+        observer = new MutationObserver(() => { void attempt(); });
+        observer.observe(panel, { childList: true, subtree: true, attributes: true, attributeFilter: ["id", "hidden"] });
+        if (typeof ResizeObserver !== "undefined") {
+          resize = new ResizeObserver(() => { void attempt(); });
+          resize.observe(panel);
+          resize.observe(document.documentElement);
+        }
+        timeout = window.setTimeout(() => {
+          if (disposed || restore.current !== saved) return;
+          // A removed trigger or shorter page must not strand observers or
+          // let an old fragment overwrite the user's saved scroll position.
+          window.scrollTo({ top: saved.y, behavior: "instant" });
+          cancelRestore();
+        }, 5_000);
+        window.addEventListener("wheel", cancelRestore, { once: true, passive: true });
+        window.addEventListener("pointerdown", cancelRestore, { once: true, passive: true });
+        window.addEventListener("keydown", cancelRestore, { once: true });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf);
+        stop();
+      };
+    }
+    if (restoreSettingsPosition(panel, null, hash, props.viewer)) return;
+    let disposed = false;
+    let observer: MutationObserver | undefined;
+    let timeout: number | undefined;
+    const stop = () => {
+      disposed = true;
+      observer?.disconnect();
+      window.clearTimeout(timeout);
+      window.removeEventListener("wheel", stop);
+      window.removeEventListener("pointerdown", stop);
+      window.removeEventListener("keydown", stop);
+    };
+    observer = new MutationObserver(() => {
+      if (!disposed && restoreSettingsPosition(panel, null, hash, props.viewer)) stop();
     });
     observer.observe(panel, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [active, hash, revealCount]);
+    timeout = window.setTimeout(stop, 5_000);
+    window.addEventListener("wheel", stop, { once: true, passive: true });
+    window.addEventListener("pointerdown", stop, { once: true, passive: true });
+    window.addEventListener("keydown", stop, { once: true });
+    return stop;
+  }, [active, hash, props.viewer, revealCount, searchParams]);
 
-  // Horizontally center the active tab in the mobile rail without hijacking vertical page scroll
-  useEffect(() => {
-    if (isDesktopRail !== false) return;
-    const rafId = window.requestAnimationFrame(() => {
-      const tabEl = document.getElementById(`settings-tab-${active}`);
-      const rail = tabEl?.parentElement;
-      if (!tabEl || !rail || window.matchMedia("(min-width: 1025px)").matches) return;
-      if (rail.scrollWidth <= rail.clientWidth) return;
-      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const railRect = rail.getBoundingClientRect();
-      const tabRect = tabEl.getBoundingClientRect();
-      const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth);
-      const targetLeft = Math.min(
-        maxScroll,
-        Math.max(
-          0,
-          rail.scrollLeft + tabRect.left - railRect.left - (rail.clientWidth - tabRect.width) / 2,
-        ),
-      );
-      rail.scrollTo({ left: targetLeft, behavior: reduced ? "auto" : "smooth" });
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [active, isDesktopRail, visibleTabs.length]);
+  function rememberPosition() {
+    const id = document.activeElement?.id;
+    const focus = id?.startsWith("settings-tab-") ? "settings-tab-" + active : id;
+    window.history.replaceState({ ...window.history.state, settingsPosition: { y: window.scrollY, focus } }, "");
+    restore.current = null;
+  }
 
-  const select = (tab: SettingsTabId) => {
-    // 显式选 tab 即废弃 legacy hash 提示：replaceState 清 URL 片段但不触发
-    // hashchange，避免历史锚点把默认 tab 拉偏。
+  function select(tab: SettingsTabId) {
+    const currentParams = new URLSearchParams(window.location.search);
+    if (tab === active && isSettingsTabSelectedInUrl(currentParams, tab, window.location.hash, props.viewer)) return;
+    const query = settingsTabQuery(currentParams, tab);
+    rememberPosition();
     setHash(undefined);
-    const query = settingsTabQuery(new URLSearchParams(searchParams), tab);
-    // 浅路由（官方 Native History API 姿势）：tab 状态只有客户端消费、面板全部
-    // 常挂载，用 router.replace 会走一次 RSC 服务器往返且高亮要等提交——高延迟
-    // 链路（CF Tunnel）下每次点击都卡。原生 replaceState 与 useSearchParams
-    // 保持同步，零网络、即时切换。
-    window.history.replaceState(null, "", query ? `${pathname}?${query}` : pathname);
-  };
+    // Native history keeps the current workspace and does not refetch the RSC tree.
+    window.history.pushState(null, "", query ? `${pathname}?${query}` : pathname);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
 
   const panels: Array<{ id: SettingsTabId; content: ReactNode }> = [
     ...(!props.viewer ? [{ id: "drives" as const, content: props.drives }] : []),
@@ -188,7 +300,9 @@ export function SettingsTabs(props: {
     const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
     const next = visibleTabs[(index + step + visibleTabs.length) % visibleTabs.length]!;
     select(next.id);
-    document.getElementById(`settings-tab-${next.id}`)?.focus();
+    const nextTab = document.getElementById(`settings-tab-${next.id}`);
+    nextTab?.focus({ preventScroll: true });
+    nextTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
 
   const onContentClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -207,19 +321,31 @@ export function SettingsTabs(props: {
     const targetAttr = anchor.getAttribute("target");
     if (targetAttr && targetAttr !== "_self") return;
     const href = anchor.getAttribute("href");
-    if (!href || !href.startsWith("#") || href.length < 2) return;
-    const panel = document.getElementById(`settings-panel-${active}`);
-    const revealed = panel ? revealSettingsHash(panel, href) : false;
-    // Same-fragment clicks do not emit hashchange; reopen collapsed disclosures immediately.
-    if (revealed && window.location.hash === href) {
+    if (!href) return;
+    if (href.startsWith("/settings") && href.includes("#")) {
+      const next = new URL(href, window.location.href);
+      if (!canShallowSettingsHashNav(new URL(window.location.href), next, pathname)) return;
       event.preventDefault();
-      setHash((prev) => (prev === href ? prev : href));
+      if (next.href !== window.location.href) {
+        rememberPosition();
+        window.history.pushState(null, "", href);
+      }
+      setHash(next.hash);
+      setRevealCount(count => count + 1);
       return;
     }
+    if (!href.startsWith("#") || href.length < 2) return;
+    if (window.location.hash === href) {
+      event.preventDefault();
+      const panel = document.getElementById(`settings-panel-${active}`);
+      if (!panel || !revealSettingsHash(panel, href)) setRevealCount(count => count + 1);
+    } else {
+      rememberPosition();
+    }
     setHash(href);
-    if (!revealed) setRevealCount((count) => count + 1);
   };
 
+  const syncAvailable = props.syncAvailable ?? (observedVisible.sync ?? true);
   return (
     <div className="m2-settings-grid">
       <div
@@ -244,12 +370,18 @@ export function SettingsTabs(props: {
               onClick={() => select(tab.id)}
             >
               <Icon size={tab.id === "cue" ? 22 : 18} aria-hidden />
-              <span>{props.desktop && tab.id === "update" ? "更新" : tab.label}</span>
+              <span>{tab.label}</span>
+              {props.attention && <Suspense fallback={null}>
+                <SectionAttention pending={props.attention} tab={tab.id} viewer={!!props.viewer} syncAvailable={syncAvailable} badge />
+              </Suspense>}
             </button>
           );
         })}
       </div>
-      <div className="m2-settings-content min-w-0" onClick={onContentClick}>
+      <div className="m2-settings-content" onClick={onContentClick}>
+        {props.attention && <Suspense fallback={null}>
+          <SectionAttention pending={props.attention} tab={active} viewer={!!props.viewer} syncAvailable={syncAvailable} />
+        </Suspense>}
         {panels.map((panel) => (
           <div
             key={panel.id}
@@ -266,7 +398,7 @@ export function SettingsTabs(props: {
             }
             hidden={active !== panel.id}
           >
-            {panel.content}
+            <ActivePanel.Provider value={active === panel.id}>{panel.content}</ActivePanel.Provider>
           </div>
         ))}
       </div>

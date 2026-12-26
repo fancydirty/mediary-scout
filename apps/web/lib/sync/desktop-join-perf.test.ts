@@ -72,7 +72,7 @@ async function seed(f: ManagedFixture["f"], count: number) {
   expect(f.box.records.size).toBe(count);
 }
 
-it.each([4600, 15000])("joins an encrypted SQLite cinema with parents last (%i)", async count => {
+it.each([4600, 15000, 50_000])("joins an encrypted SQLite cinema with parents last (%i)", async count => {
   const { f, device, transport, close } = await managedFixture();
   try {
     await seed(f, count);
@@ -99,14 +99,20 @@ it.each([4600, 15000])("joins an encrypted SQLite cinema with parents last (%i)"
     expect(networkMs).toBeGreaterThanOrEqual(26 * 2 * 249);
 
     const viewer = device();
-    await viewer.login();
+    const { scope } = await viewer.login();
     repository = viewer.repo;
     let downloads = 0, inflight = 0, peak = 0, joining = true;
     const samples = new Map<number, boolean>();
+    let firstPageMs: number | undefined, lastPageMs: number | undefined;
     async function sample() {
-      const response = await status(new NextRequest("http://localhost/api/sync/status"));
+      const response = await status(new NextRequest("http://localhost/api/sync/status", { headers: { "X-Mediary-Join-View": scope } }));
+      expect(response.status).toBe(200);
       const { status: { syncProgress } } = await response.json();
-      if (syncProgress) samples.set(syncProgress.pulled, syncProgress.hasMore);
+      if (syncProgress) {
+        samples.set(syncProgress.pulled, syncProgress.hasMore);
+        firstPageMs ??= Math.round(performance.now() - start);
+        if (!syncProgress.hasMore) lastPageMs ??= Math.round(performance.now() - start);
+      }
     }
     const save = viewer.local.compareAndSetAccountSettingsBatch!.bind(viewer.local);
     vi.spyOn(viewer.local, "compareAndSetAccountSettingsBatch").mockImplementation(async (...args) => {
@@ -114,7 +120,15 @@ it.each([4600, 15000])("joins an encrypted SQLite cinema with parents last (%i)"
       return save(...args);
     });
     transport.mockImplementation(async (url, init) => {
-      if (joining && String(url).includes("/v2/changes?")) await sample();
+      if (joining && String(url).includes("/v2/changes?")) {
+        await sample();
+        if (samples.size === Math.ceil(count / 500) - 1) {
+          await delay(375);
+          expect((await viewer.s.summary()).enabled).toBe(false);
+          expect(await viewer.s.joinStatus("previous-cinema")).toBeNull();
+          await sample();
+        }
+      }
       if (String(url).includes("/v2/blobs/") && init?.method === "GET") {
         downloads++;
         peak = Math.max(peak, ++inflight);
@@ -130,15 +144,16 @@ it.each([4600, 15000])("joins an encrypted SQLite cinema with parents last (%i)"
     const elapsed = performance.now() - start;
     joining = false;
     // Pre-change run at 67a39bf5, 250 ms per blob RTT, same encrypted data and on-disk SQLite.
-    const beforeMs = count === 4600 ? 16164 : 24751;
-    console.info({ count, beforeMs, eagerMs: Math.round(eagerMs), elapsedMs: Math.round(elapsed),
-      baselineSpeedup: beforeMs / elapsed, eagerSpeedup: eagerMs / elapsed, savedMs: Math.round(eagerMs - elapsed), downloads });
+    const beforeMs = count === 4600 ? 16164 : count === 15000 ? 24751 : null;
+    console.info({ count, beforeMs, eagerMs: Math.round(eagerMs), firstPageMs, lastPageMs, elapsedMs: Math.round(elapsed),
+      baselineSpeedup: beforeMs && beforeMs / elapsed, eagerSpeedup: eagerMs / elapsed, savedMs: Math.round(eagerMs - elapsed), downloads });
     // Compare actual wall time in this run. Cross-run ratios vary with CPU
     // load, so guard the exact number of eliminated network requests as well.
     expect(eagerMs / elapsed).toBeGreaterThan(1);
     expect([...samples]).toEqual(Array.from({ length: Math.ceil(count / 500) }, (_, i) =>
       [Math.min(count, (i + 1) * 500), (i + 1) * 500 < count]));
     expect((await viewer.s.summary()).syncProgress).toBeUndefined();
+    expect(await viewer.s.joinStatus(scope)).toBeNull();
     expect(result.phase).toBe("mounted");
     const projection = await viewer.repo.readSyncProjection!(viewer.profile);
     expect(projection.connected_storages).toHaveLength(6);

@@ -86,7 +86,7 @@ export function UpdateTab({
   const updating = Boolean(view.updater && ACTIVE_UPDATER_PHASES.has(view.updater.phase));
   const failed = Boolean(view.updater && (view.updater.phase === "rolled_back" || view.updater.phase === "failed"));
   return (
-    <div className="m2-form-col flex flex-col gap-5">
+    <div id="system-update" className="m2-form-col flex flex-col gap-5">
       <section className="m2-card">
         {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={view.available?.tag}
           download={view.download} /> : <div className="flex flex-wrap items-start justify-between gap-4">

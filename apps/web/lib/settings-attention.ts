@@ -81,7 +81,9 @@ export function buildSettingsAttentionItems(input: {
       title: `${name} 已失效`,
       body: "重新扫码或重新绑定即可恢复，不影响已有媒体库。",
       actionLabel: "去处理",
-      href: href(input.viewer ? "sync" : "drives"),
+      href: input.viewer
+        ? (input.isOwner ? href("sync") + "#mediary-sync" : href("playback"))
+        : href("drives") + "#drive-" + encodeURIComponent(drive.id),
     });
   }
 
@@ -117,9 +119,9 @@ export function buildSettingsAttentionItems(input: {
       kind: "update_available",
       severity: "info",
       title: "有新版本可用",
-      body: `当前 ${input.availableUpdate.currentLabel} · 新版本 ${input.availableUpdate.tag}。去「更新与安全」看看改了什么。`,
+      body: `当前 ${input.availableUpdate.currentLabel} · 新版本 ${input.availableUpdate.tag}。去「系统与更新」看看改了什么。`,
       actionLabel: "去更新",
-      href: href("update"),
+      href: href("update") + "#system-update",
     });
   }
 

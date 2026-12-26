@@ -60,6 +60,20 @@ function Continuity() {
   </div>;
 }
 
+function devicesFooterLabel(input: {
+  full: boolean;
+  host: boolean;
+  paused: boolean;
+  holder: boolean;
+  legacy: boolean;
+  surface: string;
+}): string {
+  if (input.full && input.host && !input.paused) return "设备已满，前往管理";
+  if (input.host && input.holder && input.surface !== "mobile") return "管理设备与通行证";
+  if (input.holder || input.legacy) return "多端同步";
+  return "查看设备";
+}
+
 export function CinemaDevices({ visible, toggle, storageId }: {
   visible: boolean; toggle: (next: boolean) => void; storageId?: string | undefined;
 }) {
@@ -151,7 +165,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <h3>{s.preparingActive ? "正在首次上传片库" : "首次同步尚未完成"}</h3>
         <p>{s.preparingActive
           ? "片库和外挂字幕正在后台加密上传，完成后会自动连接。"
-          : "上次首次同步未完成，请前往设备与同步继续上传。"}</p>
+          : "上次首次同步未完成，请前往多端同步继续上传。"}</p>
       </div>;
     }
     return <>
@@ -163,10 +177,10 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <button disabled={!!busy} onClick={() => void run({ op: "sync" })}><RefreshCw size={14}
           className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
       </div>
-      {(s.canIssue || s.canAddTv) && <div className="mb-4 flex flex-wrap gap-2">
-        {s.canAddTv && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
-          <TvMinimal size={17} aria-hidden />添加电视</Button>}
-        {s.canIssue && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
+      {s.canAddTv && <div className="mb-4 flex flex-wrap gap-2">
+        <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
+          <TvMinimal size={17} aria-hidden />{full ? "替换电视" : "添加电视"}</Button>
+        {!full && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
           <QrCode size={17} aria-hidden />显示快捷登录二维码</Button>}
       </div>}
       {!s.fresh && <p className="m2-device-note">暂时无法确认在线状态，正在显示上次的设备记录。</p>}
@@ -195,11 +209,10 @@ export function CinemaDevices({ visible, toggle, storageId }: {
       {s && <footer className={intro ? "is-intro" : undefined}>
         {standalone && !s.holder && !s.legacy ? <>
           {intro && s.surface === "mobile" && <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} aria-hidden />扫码加入家里的影院</button>}
-          <button onClick={manage}>设备与同步 <ChevronRight size={15} aria-hidden /></button>
+          <button onClick={manage}>多端同步 <ChevronRight size={15} aria-hidden /></button>
         </> : <>
           {paused && <button disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
-          <button onClick={manage}>{full && host && !paused ? "设备已满，前往管理" : host && s.holder && s.surface !== "mobile" ? "管理设备与通行证"
-            : s.holder || s.legacy ? "设备与同步" : "查看设备"}<ArrowRight size={15} /></button>
+          <button onClick={manage}>{devicesFooterLabel({ full, host, paused, holder: s.holder, legacy: s.legacy, surface: s.surface })}<ArrowRight size={15} /></button>
         </>}
       </footer>}
     </PopoverContent>

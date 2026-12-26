@@ -1,58 +1,23 @@
 "use client";
 
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronRight, Mail, MonitorSmartphone, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { Check, ChevronRight, Mail, MonitorSmartphone, RefreshCw, ShieldCheck } from "lucide-react";
 import { classifyDevicePresence, PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { Button } from "../ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
-import type { AccountView, DriveChoice } from "../../lib/sync/v2-actions";
+import { SyncLine, SyncPage as Summary, SyncSheet } from "./sync-ui";
+import { DriveChoices, DriveSharing, ManageCinema, OrderQueue } from "./sync-management";
+import type { AccountView, DriveChoice, ManagedAction } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { EmailCode } from "./sync-otp";
 import { QuickLoginCode, QuickLoginScanner } from "./quick-login";
-import { submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
+import { fetchSyncStatus, resumePreparing, submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
 import { checkoutTarget, PASS_PLANS, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
 import { SyncRoster } from "./sync-roster";
 import { TvPairingDialog } from "./sync-tv";
 import type { DeviceSummary } from "../../lib/sync/device-summary";
 
-const providers: Record<string, string> = { pan115: "115", quark: "夸克", uc: "UC", guangya: "光鸭", pan123: "123", tianyi: "天翼" };
+export { DriveChoices, driveName, leaveLabel } from "./sync-management";
 type Modes = Record<string, SyncDriveCredentialMode>;
-export function driveName(d: DriveChoice) {
-  const brand = providers[d.provider] ?? d.provider;
-  return d.label && !d.label.includes(brand) ? brand + " · " + d.label : d.label || brand;
-}
-export function DriveChoices({ drives, modes, choose, disabled }: {
-  drives: DriveChoice[]; modes: Modes; choose: (id: string, mode: SyncDriveCredentialMode) => void; disabled: boolean;
-}) {
-  if (!drives.length) return <p className="m2-pref-note">本机暂未登录网盘。以后连接时可以单独选择登录方式。</p>;
-  return <div className="m2-sync-drives divide-y divide-rule-subtle">
-    {drives.map(d => <label className="m2-pref-row" key={d.storageId}>
-      <span>{driveName(d)}
-        <small className="m2-pref-note">{(modes[d.storageId] ?? d.mode) === "synced"
-          ? "组内共用时，其他设备可以播放这里的内容。" : "仅本机登录，凭证不会离开这台设备。"}</small>
-        {d.provider === "pan123" && <small className="m2-pref-note">多地同时登录可能使其他设备掉线。</small>}
-      </span>
-      <select className="m2-select" aria-label={driveName(d) + "登录方式"} value={modes[d.storageId] ?? d.mode} disabled={disabled}
-        onChange={e => choose(d.storageId, e.currentTarget.value as SyncDriveCredentialMode)}>
-        <option value="synced">组内共用</option><option value="local_override">仅本机登录</option>
-      </select>
-    </label>)}
-  </div>;
-}
-
-export function leaveLabel({ hasLocalLibrary, hasLocalDrives, role, surface }: {
-  hasLocalLibrary: boolean; hasLocalDrives: boolean; role: string; surface: string;
-}) {
-  if (surface === "mobile") return "退出登录";
-  if (role === "host") return "退出同步组";
-  if (role === "standalone") return "退出登录";
-  if (hasLocalLibrary) return "退出影院，回到原来的单机片库";
-  return hasLocalDrives ? "退出影院，保留本机网盘" : "退出影院，转为全新免费单机";
-}
-
-function Summary({ title, children, body }: { title: string; children: ReactNode; body: ReactNode }) {
-  return <><DialogTitle>{title}</DialogTitle><DialogDescription>{body}</DialogDescription>{children}</>;
-}
 
 export function joinProgressLabel(progress?: DeviceSummary["syncProgress"]) {
   if (!progress?.pulled) return "正在验证席位并连接影院…";
@@ -60,28 +25,39 @@ export function joinProgressLabel(progress?: DeviceSummary["syncProgress"]) {
   return `${stage} · 已接收 ${progress.pulled.toLocaleString("zh-CN")} 条记录…`;
 }
 
-function JoinProgress() {
-  const [progress, setProgress] = useState<DeviceSummary["syncProgress"]>();
-  useEffect(() => {
-    // A join owns the account action lock. Read only the status projection
-    // here, without replacing the provider's current account or dialog.
-    const controller = new AbortController();
-    const { signal } = controller;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const res = await fetch("/api/sync/status", { cache: "no-store", credentials: "same-origin", signal });
-        const data = res.ok && await res.json();
-        const next = data?.status?.syncProgress;
-        if (!signal.aborted && data.ok && Number.isSafeInteger(next?.pulled) && next.pulled >= 0 && typeof next.hasMore === "boolean") {
-          setProgress(next);
+export function watchJoinProgress(scope: string, publish: (value: NonNullable<DeviceSummary["syncProgress"]>) => void) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer: ReturnType<typeof setTimeout>;
+  let last: DeviceSummary["syncProgress"];
+  function stop() {
+    controller.abort();
+    clearTimeout(timer);
+    if (typeof window !== "undefined") window.removeEventListener("pagehide", stop);
+  }
+  async function poll() {
+    try {
+      const res = await fetchSyncStatus(scope, signal);
+      if (res.status === 409 || res.status === 401 || res.status === 403) return stop();
+      const data = res.ok && await res.json();
+      const next = data?.status?.syncProgress;
+      if (!signal.aborted && data.ok && Number.isSafeInteger(next?.pulled) && next.pulled >= 0 && typeof next.hasMore === "boolean") {
+        if (!last || next.pulled > last.pulled || (next.pulled === last.pulled && last.hasMore && !next.hasMore)) {
+          last = { pulled: next.pulled, hasMore: next.hasMore };
+          publish(last);
         }
-      } catch { /* A missed status sample does not fail the join. */ }
-      if (!signal.aborted) timer = setTimeout(() => { void poll(); }, 350);
-    }
-    void poll();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, []);
+      }
+    } catch { /* A missed status sample does not fail the join. */ }
+    if (!signal.aborted) timer = setTimeout(() => { void poll(); }, 350);
+  }
+  if (typeof window !== "undefined") window.addEventListener("pagehide", stop);
+  void poll();
+  return stop;
+}
+
+function JoinProgress({ scope }: { scope: string }) {
+  const [progress, setProgress] = useState<DeviceSummary["syncProgress"]>();
+  useEffect(() => watchJoinProgress(scope, setProgress), [scope]);
   return <div className="m2-sync-progress tabular-nums" role="status" aria-atomic="true">
     {joinProgressLabel(progress)}<span aria-hidden="true" />
   </div>;
@@ -115,20 +91,84 @@ function Receipt() {
 type Step = SyncScreen | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
 
 export function resolveUnjoinedHostAction(
-  data: Pick<AccountView, "enabled" | "hasCinema" | "phase" | "role" | "surface" | "accountState" | "hasLocalLibrary" | "hasLocalDrives" | "drives">,
-): "start" | "join-viewer" | "preview" | "switch" {
+  data: Pick<AccountView, "enabled" | "hasCinema" | "phase" | "role" | "surface" | "accountState" | "hasLocalLibrary" | "hasLocalDrives" | "drives" | "preparingError" | "epoch" | "mergePending">,
+  replaceHost = false,
+): "start" | "join-viewer" | "preview" | "switch" | "sync" {
   const resumingPreparingHost = data.phase === "preparing" && data.role === "host";
+  if (resumingPreparingHost && (data.mergePending || data.preparingError === "local_changed")) return "preview";
+  if (resumingPreparingHost && (data.epoch ?? 0) > 1 && data.preparingError === "incomplete_snapshot") return "sync";
   if (!data.hasCinema || resumingPreparingHost) return "start";
-  if (data.surface === "nas" || data.accountState === "needs_host") {
+  if (data.surface === "nas" || data.accountState === "needs_host" || replaceHost) {
     const unjoinedWithLocal = !data.enabled && (data.hasLocalLibrary || data.hasLocalDrives || data.drives.length > 0);
     return unjoinedWithLocal ? "preview" : "switch";
   }
   return "join-viewer";
 }
 
-export function consentSignature(drives: DriveChoice[], modes: Modes, hasCinema: boolean) {
-  const sorted = drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]).sort(([a], [b]) => a!.localeCompare(b!));
+export function resolveHostImportPlan(
+  plan: "handoff" | "takeover" | "replace",
+  enabled: boolean,
+  used: number,
+  limit: number,
+): "takeover" | "replace" {
+  return plan === "replace" || (!enabled && used >= limit) ? "replace" : "takeover";
+}
+
+export function consentSignature(drives: readonly DriveChoice[], modes: Modes, hasCinema: boolean) {
+  const sorted = drives.map(d => [d.storageId, d.provider, d.label, modes[d.storageId] ?? d.mode] as const)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return JSON.stringify({ hasCinema: Boolean(hasCinema), drives: sorted });
+}
+export function hostPreviewMatchesApproval(
+  approvedDrives: readonly DriveChoice[],
+  approvedModes: Modes,
+  approvedSignature: string,
+  returned: Pick<AccountView, "drives" | "hasCinema">,
+): boolean {
+  const expectedIds = JSON.stringify(approvedDrives.map(d => d.storageId).sort());
+  const returnedIds = JSON.stringify(returned.drives.map(d => d.storageId).sort());
+  if (returnedIds !== expectedIds) return false;
+  return consentSignature(returned.drives, approvedModes, Boolean(returned.hasCinema)) === approvedSignature;
+}
+export const MAX_SILENT_REFRESH_RETRIES = 3;
+export interface SilentRefreshState {
+  inFlight: string | null;
+  settled: string | null;
+  settledAccountKey?: string | null;
+  attempts: Map<string, number>;
+}
+export function dialogAccountKey(account: AccountView | null): string | null {
+  return account ? `${account.scope}:${account.revision}:${account.detailsRevision ?? ""}` : null;
+}
+export function nextSilentRefreshAttempt(
+  read: boolean,
+  summary: DeviceSummary | null | undefined,
+  account: AccountView | null,
+  state: SilentRefreshState,
+): { token: string; attempt: number } | null {
+  if (state.inFlight !== null) return null;
+  const currentKey = dialogAccountKey(account);
+  if (state.settled !== null && state.settledAccountKey !== undefined && state.settledAccountKey !== currentKey) {
+    state.settled = null;
+    state.settledAccountKey = null;
+  }
+  const token = shouldRefreshDialogAccount(read, summary, account, state.settled);
+  if (!token) return null;
+  const attempt = (state.attempts.get(token) ?? 0) + 1;
+  if (attempt > MAX_SILENT_REFRESH_RETRIES) return null;
+  return { token, attempt };
+}
+export function shouldRefreshDialogAccount(
+  read: boolean,
+  summary: DeviceSummary | null | undefined,
+  account: AccountView | null,
+  lastRequestedRevision: string | null,
+): string | null {
+  if (!read || !summary?.detailsRevision || !account) return null;
+  if (summary.scope !== account.scope) return null;
+  if (summary.detailsRevision === account.detailsRevision) return null;
+  const token = `${summary.scope}:${summary.detailsRevision}`;
+  return lastRequestedRevision === token ? null : token;
 }
 export function staleSyncSuccess(step: Step, summary: DeviceSummary | null | undefined) {
   return step === "done" && (!summary?.active || summary.expired || !summary.passEnd ||
@@ -136,7 +176,7 @@ export function staleSyncSuccess(step: Step, summary: DeviceSummary | null | und
 }
 
 function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => void }) {
-  const { summary: s, account, run, busy, close, open, refresh, clearMessage, error } = useCinemaAccount();
+  const { summary: s, account, run, busy, close, back, open, refresh, clearMessage, error } = useCinemaAccount();
   const [step, changeState] = useState<Step>(start);
   const change = (next: Step) => { changeState(next); onStep?.(next); };
   const [email, edit] = useState("");
@@ -154,13 +194,19 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const wasPendingAccount = useRef(false);
   const [plan, select] = useState<"handoff" | "takeover" | "replace">(start === "replace" ? "replace" : "handoff");
   const [preview, setPreview] = useState<AccountView["preview"]>();
+  const [hostPreview, setHostPreview] = useState<AccountView["hostPreview"]>();
+  const [hostApprovedModes, setHostApprovedModes] = useState<Modes>({});
+  const [hostImport, setHostImport] = useState<Extract<ManagedAction, { op: "switch" }>["hostImport"]>();
+  const refreshState = useRef<SilentRefreshState>({ inFlight: null, settled: null, attempts: new Map() });
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [refreshTick, setRefreshTick] = useState(0);
   const proof = useRef<{ id: string; scope: string } | null>(null);
   const safe = useRef<HTMLButtonElement>(null);
   const read = start === "consent" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
-    start === "account" || start === "roster" || start === "checkout";
+    start === "account" || start === "roster" || start === "checkout" || start === "orders" || start === "sharing";
   const active = useRef(true);
   const disabled = !!busy;
-  const progress = ["join-viewer", "preview", "join", "redeem"].includes(busy) && <JoinProgress key={busy} />;
+  const progress = s && ["join-viewer", "preview", "join", "redeem"].includes(busy) && <JoinProgress key={busy + s.scope} scope={s.scope} />;
   const stale = staleSyncSuccess(step, s);
   useEffect(() => { if (stale) close(); }, [stale, close]);
 
@@ -173,15 +219,48 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   useEffect(() => {
     active.current = true;
     const timer = setTimeout(() => {
-      if (read && (!account || start === "roster")) void run({ op: start === "roster" ? "roster" : "read" });
+      const loadReplacePreview = start === "replace" && !!s && !s.enabled && s.phase === "account" &&
+        s.holder && s.hasCinema && s.surface === "desktop" && s.accountState !== "needs_host" &&
+        !hostImport && (s.passEnd ?? 0) > s.serverNow;
+      if (loadReplacePreview) void run({ op: "preview", replaceHost: true });
+      else if (read && (!account || start === "roster" || start === "replace")) {
+        void run({ op: start === "roster" ? "roster" : "read" });
+      }
     }, 0);
     return () => {
       active.current = false;
       clearTimeout(timer);
+      if (retryTimer.current) clearTimeout(retryTimer.current);
       const issued = proof.current;
       if (issued) void submitDiscard(issued);
     };
   }, []);
+
+  useEffect(() => {
+    if (busy) return;
+    const next = nextSilentRefreshAttempt(read, s, account, refreshState.current);
+    if (!next) return;
+    const tracker = refreshState.current;
+    tracker.inFlight = next.token;
+    tracker.attempts.set(next.token, next.attempt);
+    void run({ op: "read" }, { silent: true }).then(result => {
+      if (tracker.inFlight === next.token) tracker.inFlight = null;
+      if (!active.current) return;
+      if (result) {
+        tracker.settled = next.token;
+        tracker.settledAccountKey = dialogAccountKey(result);
+        tracker.attempts.delete(next.token);
+        return;
+      }
+      if (next.attempt < MAX_SILENT_REFRESH_RETRIES) {
+        if (retryTimer.current) clearTimeout(retryTimer.current);
+        retryTimer.current = setTimeout(() => {
+          retryTimer.current = undefined;
+          if (active.current) setRefreshTick(n => n + 1);
+        }, 500 * 2 ** (next.attempt - 1));
+      }
+    });
+  }, [read, s, account, busy, run, refreshTick]);
 
   useEffect(() => {
     if (step === "final" || step === "delete" || step === "wipe" || step === "leave") safe.current?.focus();
@@ -242,7 +321,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const mayBill = !mobile && s.mayBill;
   const machine = s.surface === "nas" ? "这台 NAS " : "这台电脑";
   const remove = start === "delete";
-  const sensitive = remove || start === "wipe" || start === "switch" || start === "replace";
+  // A successful switch consumed the intent and revoked control. Its old
+  // dialog may still be open when we need an ordinary owner login.
+  const preparingHost = s.phase === "preparing" && s.role === "host";
+  const sensitive = remove || start === "wipe" || (!preparingHost && (start === "switch" || start === "replace" || !!hostImport));
   const purpose = remove ? "delete_account" : start === "wipe" ? "wipe_cinema" : "switch_host";
   const drives = account?.drives ?? [];
   const choices = Object.fromEntries(drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]));
@@ -256,10 +338,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
   };
   const cancel = async () => {
-    if (step === "merge" || s.phase === "preview") {
+    if (s.phase === "preview" && (step === "merge" || step === "consent")) {
       if (!await run({ op: "cancel" })) return;
     }
-    close();
+    back();
   };
 
   async function send() {
@@ -279,7 +361,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       proof.current = issued;
       change("final");
     } else if (sensitive) {
-      const result = await run({ op: "switch", mode: plan, confirm: true, code });
+      const result = await run({ op: "switch", mode: plan, confirm: true, code, ...(hostImport && { hostImport }) });
       if (result) {
         if (result.phase === "preparing") { setUploadTick(0); change("uploading"); }
         else home(result);
@@ -287,9 +369,13 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     } else {
       const data = await run({ op: "verify", code });
       if (!data || !active.current) return;
+      if (data.enabled && data.phase === "preparing" && (data.preparingError === "incomplete_snapshot" || data.preparingError === "local_changed")) {
+        change("consent");
+        return;
+      }
       if (data.enabled) {
         const checked = await run({ op: "check" });
-        if (checked && start === "tv") change("tv");
+        if (checked && (start === "tv" || start === "quick")) change(start);
         else if (checked) { close(); refresh(); }
         else if (active.current) change("account");
       } else if (mobile) { close(); refresh(); }
@@ -351,12 +437,14 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     change("waiting");
   }
 
+  const replacingHost = plan === "replace";
   async function join(data: AccountView, approved = choices) {
-    const nextAction = resolveUnjoinedHostAction(data);
+    const nextAction = resolveUnjoinedHostAction(data, replacingHost);
     if (nextAction === "switch") {
-      open("switch");
+      open(replacingHost ? "replace" : "switch");
       return;
     }
+    const approvedSignature = consentedSignature ?? consentSignature(data.drives, approved, Boolean(data.hasCinema));
     if (nextAction === "start") {
       setApprovedStart({
         signature: consentSignature(data.drives, approved, false),
@@ -365,10 +453,23 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
     let result: AccountView | null;
     if (nextAction === "start") result = await run({ op: "start", driveModes: approved });
-    else if (nextAction === "preview") result = await run({ op: "preview", driveModes: approved });
+    else if (nextAction === "preview") result = await run({ op: "preview", driveModes: approved, ...(replacingHost && { replaceHost: true }) });
+    else if (nextAction === "sync") result = await run({ op: "sync" });
     else result = await run({ op: "join-viewer" });
     if (!result || !active.current) return;
-    if (result.preview) {
+    if (result.hostPreview) {
+      if (!hostPreviewMatchesApproval(data.drives, approved, approvedSignature, result)) {
+        setConsentedSignature(null);
+        setHostPreview(undefined);
+        setHostImport(undefined);
+        setHostApprovedModes({});
+        change("consent");
+        return;
+      }
+      setHostApprovedModes({ ...approved });
+      setHostPreview(result.hostPreview);
+      change("merge");
+    } else if (result.preview) {
       const nextDriveIdsKey = JSON.stringify(result.preview.drives.map(d => d.id).sort());
       if (consentedSignature !== null && nextDriveIdsKey !== driveIdsKey) {
         setConsentedSignature(null);
@@ -406,7 +507,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       // Compare strictly against the snapshot (drives + hasCinema) the user approved.
       if (consent && consentedSignature === consentSignature(result.drives, modes, Boolean(result.hasCinema))) {
         change("consent");
-        await join(result);
+        const approvedForResult = Object.fromEntries(result.drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]));
+        await join(result, approvedForResult);
       } else {
         setConsentedSignature(null);
         change("consent");
@@ -417,12 +519,30 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     } else change("waiting");
   }
 
-  const cancelButton = (title: string) => <button type="button" ref={safe} className="m2-sync-safe"
+  const cancelButton = (title: string) => <button type="button" ref={safe} data-safe className="m2-sync-safe"
     disabled={disabled} onClick={() => void cancel()}>{title}</button>;
   const safeAction = remove ? "保留账号" : "取消";
   switch (step) {
+    case "account": return <ManageCinema s={s} />;
+    case "orders": case "sharing": {
+      if (!s.holder || !account || account.scope !== s.scope || !account.mayRequestOwnDeletion) {
+        return <Summary title={step === "sharing" ? "网盘共享" : "跨设备获取队列"}
+          body={error ? "暂时无法读取，请稍后重试。" : "正在核对影院状态…"}>
+          {error && <Button onClick={() => void run({ op: "read" })}>重新读取</Button>}
+        </Summary>;
+      }
+      return step === "orders" ? <OrderQueue account={account} /> : <DriveSharing account={account} />;
+    }
     case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
-    case "quick": return <QuickLoginCode />;
+    case "quick": {
+      if (s.canIssue) return <QuickLoginCode />;
+      const verify = s.canAddTv && s.used < s.limit && !s.holder;
+      let quickBody = "请确认主机在线且同步已启用。";
+      if (verify) quickBody = "请先验证影院持有人的邮箱，再显示二维码。";
+      else if (s.used >= s.limit) quickBody = "影院设备已满，请先移除不再使用的设备。";
+      return <Summary title="快捷登录" body={quickBody}
+        footer={<Button onClick={verify ? () => change("email") : close}>{verify ? "验证邮箱" : "关闭"}</Button>} />;
+    }
     case "receipt": return <Receipt />;
     case "scan": return <><QuickLoginScanner busy={disabled} onEmail={() => open("email")} onTicket={ticket => {
       void run({ op: "redeem", ticket }).then(data => {
@@ -436,28 +556,45 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       }}>保留本机片库并继续</Button>
       {cancelButton("暂不处理")}
     </Summary>;
-    case "email": return <form onSubmit={e => { e.preventDefault(); void send(); }}>
-      <DialogTitle>用邮箱继续</DialogTitle>
-      <DialogDescription>{mobile ? "输入电脑或 NAS 主机上使用的邮箱。" : s.enabled ? "请验证这座影院的持有人邮箱。"
-        : "一个邮箱就是你和这座影院的账号。第一次用会自动开通，已有账号会直接登录。"}</DialogDescription>
-      <label className="m2-field-label" htmlFor="cinema-email">邮箱地址</label>
-      <input className="m2-input mb-5 w-full" id="cinema-email" autoComplete="email" type="email" inputMode="email" maxLength={254}
-        placeholder="name@example.com" required autoFocus disabled={disabled} value={email} onChange={e => edit(e.currentTarget.value)} />
-      <Button type="submit" className="w-full" disabled={!email.trim() || disabled}><Mail size={17} />发送验证码</Button>
-    </form>;
-    case "otp": return <EmailCode address={sensitive ? account?.email ?? "当前邮箱" : email} busy={disabled} resendAt={resendAt}
-      onVerify={code => void verify(code)} onResend={() => void send()} onSwap={sensitive ? undefined : () => { clearMessage(); change("email"); }} />;
+    case "email": {
+      let emailBody = "一个邮箱就是你和这座影院的账号。第一次用会自动开通，已有账号会直接登录。";
+      if (mobile) emailBody = "输入电脑或 NAS 主机上使用的邮箱。";
+      else if (s.enabled) emailBody = "请验证这座影院的持有人邮箱。";
+      return <Summary title="用邮箱继续" body={emailBody}>
+      <form onSubmit={e => { e.preventDefault(); void send(); }}>
+        <label className="m2-field-label" htmlFor="cinema-email">邮箱地址</label>
+        <input className="m2-input mb-5 w-full" id="cinema-email" autoComplete="email" type="email" inputMode="email" maxLength={254}
+          placeholder="name@example.com" required autoFocus disabled={disabled} value={email} onChange={e => edit(e.currentTarget.value)} />
+        <Button type="submit" className="w-full" disabled={!email.trim() || disabled}><Mail size={17} />发送验证码</Button>
+      </form>
+    </Summary>;
+    }
+    case "otp": return <><EmailCode address={sensitive ? account?.email ?? "当前邮箱" : email} busy={disabled} resendAt={resendAt}
+      onVerify={code => void verify(code)} onResend={() => void send()} onSwap={sensitive ? undefined : () => { clearMessage(); change("email"); }} />
+      {hostImport && error && <button type="button" className="m2-sync-safe" disabled={disabled}
+        onClick={async () => {
+          if (!await run({ op: "check" }) || !active.current) return;
+          setHostImport(undefined);
+          setHostPreview(undefined);
+          setConsentedSignature(null);
+          change("consent");
+        }}>重新预览合并范围</button>}
+    </>;
     case "consent": {
       const state = account ?? s;
       const paid = (state.passEnd ?? 0) > state.serverNow;
       const localPreparingHost = state.phase === "preparing" && state.role === "host";
+      const resolvingLocalChange = localPreparingHost && (state.preparingError === "local_changed" || account?.mergePending);
       const creating = (!state.hasCinema || localPreparingHost) && !mobile;
-      const pending = state.accountState === "wiping" || (state.accountState === "preparing" && !localPreparingHost);
+      const pending = state.accountState === "wiping" || (state.accountState === "preparing" && !localPreparingHost && !replacingHost);
       if (pending || mobile || (!paid && !mayBill)) return <Summary title={pending ? "正在更新影院状态" : "确认影院状态"}
         body={state.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" : "请等待主机准备好，再重新检查状态。"}>
         <Button className="w-full" disabled={disabled} onClick={() => void recheck()}>重新检查状态</Button>
+        {pending && state.accountState === "preparing" && !mobile && s.holder && !s.enabled && s.hasCinema && (
+          <button type="button" className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>
+        )}
       </Summary>;
-      if (!creating && state.surface === "desktop" && state.accountState !== "needs_host") {
+      if (!creating && state.surface === "desktop" && state.accountState !== "needs_host" && !replacingHost) {
         let viewerLabel = "确认加入影院";
         if (!paid) viewerLabel = "去开通通行证";
         else if (busy === "join-viewer") viewerLabel = "正在加入影院…";
@@ -472,12 +609,16 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         </Summary>;
       }
       let actionLabel = "开始同步";
-      if (busy === "start") actionLabel = "正在启动首次同步…";
+      if (resolvingLocalChange) actionLabel = busy === "preview" ? "正在读取变更…" : "预览变更范围";
+      else if (replacingHost && !creating && paid) actionLabel = busy === "preview" ? "正在读取合并范围…" : "预览合并范围";
+      else if (busy === "start") actionLabel = "正在启动首次同步…";
       else if (!paid) actionLabel = "去开通通行证";
       else if (account?.hasCinema && !creating) actionLabel = "继续连接影院";
-      return <Summary title={creating ? machine + "将成为影院主机" : "确认同步范围"} body={creating
-        ? "主机负责找片、巡检和派单。手机或另一台电脑用同一个邮箱登录后，会成为观影设备。"
-        : "已找到这座影院。请核对本机网盘的共享范围，本机已有的片库会先让你预览。"}>
+      let consentBody = "已找到这座影院。请核对本机网盘的共享范围，本机已有的片库会先让你预览。";
+      if (resolvingLocalChange) consentBody = "本机片库在接管后发生变动。请核对网盘共享范围，再预览变更或选择仅使用云端片库。";
+      else if (creating) consentBody = "主机负责找片、巡检和派单。手机或另一台电脑用同一个邮箱登录后，会成为观影设备。";
+      else if (replacingHost) consentBody = "将移除故障主机并使用它的席位。请先核对本机网盘的共享范围，再预览合并范围。";
+      return <Summary size="large" title={creating ? machine + "将成为影院主机" : "确认同步范围"} body={consentBody}>
         <DriveChoices drives={drives} modes={modes} disabled={disabled} choose={(id, mode) => { setModes({ ...modes, [id]: mode }); setConsentedSignature(null); }} />
         <p className="m2-pref-note">巡影托管影院密钥。原始 Cue 聊天、附件和私网连接器留在本机。</p>
         <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
@@ -491,6 +632,33 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       </Summary>;
     }
     case "merge": {
+      if (hostPreview) {
+        const resumingHostMerge = s.enabled && s.phase === "preparing" && s.role === "host";
+        const choose = async (choice: "merge" | "cloud-only") => {
+          const selectedModes = choice === "merge" ? hostApprovedModes : {};
+          if (resumingHostMerge) {
+            const res = await run({ op: "resolve-merge", choice, revision: hostPreview.revision, driveModes: selectedModes });
+            if (!res || !active.current) return;
+            if (res.enabled && res.phase === "mounted") home(res);
+            else if (res.phase === "preparing") { setUploadTick(0); change("uploading"); }
+            return;
+          }
+          const nextPlan = resolveHostImportPlan(plan, s.enabled, account?.devices?.length ?? s.used, s.limit);
+          setHostImport({ choice, revision: hostPreview.revision, driveModes: selectedModes });
+          select(nextPlan);
+          change(nextPlan === "replace" ? "replace" : "switch");
+        };
+        const previewBody = resumingHostMerge
+          ? <>本机 {hostPreview.local} 部作品、{hostPreview.drives} 个网盘，影院 {hostPreview.remote} 部作品。无需重复切换主机，确认后继续挂载。</>
+          : <>本机 {hostPreview.local} 部作品、{hostPreview.drives} 个网盘，影院 {hostPreview.remote} 部作品。验证并确认接管后才会读取影院片库。</>;
+        return <Summary title="预览合并范围" body={previewBody}>
+          <SyncLine name="合并片库" hint="按已确认的网盘范围合并。重复作品保留双方片源，进度以影院为准。"
+            disabled={disabled} onClick={() => void choose("merge")} />
+          <SyncLine name="仅使用云端片库" hint="本机原库单独保留，不上传本机作品。"
+            disabled={disabled} onClick={() => void choose("cloud-only")} />
+          {cancelButton("取消")}
+        </Summary>;
+      }
       if (!preview) return null;
       const finish = async (choice: "merge" | "cloud-only") => {
         const result = await run({ op: "join", choice, revision: preview.revision, driveModes: choice === "merge" ? choices : {} });
@@ -553,6 +721,9 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       if (!mayBill || previousEnd === null || pending) return <Summary title={wiping ? "正在清理云端副本" : "等主机准备好"}
         body={wiping ? "旧云端副本无法恢复，请等清理完成后再继续。" : "主机完成首次同步后，再检查一次。"}>
         <Button className="w-full" variant="secondary" disabled={disabled} onClick={() => void recheck()}><RefreshCw size={16} />重新检查状态</Button>
+        {!wiping && (account?.accountState === "preparing" || s.accountState === "preparing") && s.holder && !s.enabled && s.hasCinema && (
+          <button type="button" className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>
+        )}
       </Summary>;
       const safeCheckoutUrl = checkoutUrl && checkoutTarget(checkoutUrl, duration) ? checkoutUrl : null;
       return <Summary title="等待付款核实" body="付款完成后这里会自动继续。已付款请勿重复支付。">
@@ -573,9 +744,18 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     case "uploading": {
       const uploading = s.phase === "preparing" && !!s.preparingActive;
       const failMsg = !uploading && s.preparingError ? syncError(s.preparingError) : "";
-      const needsImportConsent = !sensitive && s.preparingError === "incomplete_snapshot";
+      const needsImportConsent = s.preparingError === "incomplete_snapshot" || s.preparingError === "local_changed";
       const retryUpload = async () => {
-        if (needsImportConsent) {
+        if (needsImportConsent && (s.preparingError === "local_changed" || account?.mergePending || (s.needsEmail && !s.holder))) {
+          clearMessage();
+          setConsentedSignature(null);
+          setHostImport(undefined);
+          setHostPreview(undefined);
+          setHostApprovedModes({});
+          await resumePreparing({ needsConsent: true, summary: s, open: change, run });
+          return;
+        }
+        if (needsImportConsent && (account?.epoch ?? 0) <= 1) {
           const latest = await run({ op: "read" });
           if (!latest || !active.current) return;
           if (latest.enabled && latest.phase === "mounted") {
@@ -635,35 +815,34 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         account.serverNow - account.observedAt <= PRESENCE_ONLINE_WINDOW_MS;
       const hostOnline = rosterFresh && devices.some(d => d.role === "host" &&
         classifyDevicePresence(d.lastSeenAt, account.serverNow) === "online");
-      return <Summary title="影院设备" body={full
-        ? "影院已有 5 台设备。先移除一台不再使用的设备，随后重新检查。"
-        : `当前已连接 ${count} / ${s.limit} 台设备，还可以加入 ${s.limit - count} 台。`}>
+      let rosterBody = `当前已连接 ${count} / ${s.limit} 台设备，还可以加入 ${s.limit - count} 台。`;
+      if (s.enabled) rosterBody = `已连接 ${count} / ${s.limit} 台设备。`;
+      else if (full) rosterBody = `影院已有 ${s.limit} 台设备。先移除一台不再使用的设备，随后重新检查。`;
+      return <Summary title="影院设备" body={rosterBody}>
         {account && <SyncRoster status={account} />}
-        <Button variant="secondary" className="mt-4 w-full" disabled={disabled} onClick={() => open("consent")}>继续连接影院</Button>
-        {s.holder && !hostOnline && <button className="m2-sync-safe" onClick={() => open("replace")}>替换失联的主机</button>}
+        {!s.enabled && <Button variant="secondary" className="mt-4 w-full" disabled={disabled} onClick={() => open("consent")}>继续连接影院</Button>}
+        {s.holder && !s.enabled && (!hostOnline || account?.accountState === "preparing" || s.accountState === "preparing") && <button className="m2-sync-safe" onClick={() => open("replace")}>替换失联的主机</button>}
       </Summary>;
     }
-    case "account": return <Summary title="账号与同步" body={s.holder ? account?.email ?? "邮箱登录" : "快捷登录 · 观影设备"}>
-      {s.holder && <button className="m2-sync-danger" onClick={() => open("delete")}>注销账号</button>}
-      <button className="m2-sync-safe" onClick={() => open("leave")}>退出登录</button>
-      <button className="m2-sync-safe" onClick={() => open("privacy")}>数据与隐私</button>
-    </Summary>;
     case "switch": case "replace": {
-      const blockedByLocal = !s.enabled && (s.hasLocalLibrary || s.hasLocalDrives);
-      return <Summary title="将这台设为影院主机？" body={blockedByLocal
+      const isReplace = plan === "replace";
+      const blockedByLocal = !hostImport && !s.enabled && (s.hasLocalLibrary || s.hasLocalDrives || drives.length > 0);
+      return <Summary size="confirm" title="将这台设为影院主机？" body={blockedByLocal
         ? "本机已有片库或网盘，无法直接切换为主机。请先退出当前步骤并完成合并预览确认。"
         : "新主机将接手找片和追更。旧主机尚未上传的变化无法找回，仅在原机登录的网盘和私网连接器需要重新连接。"}>
-        {!blockedByLocal && start === "switch" && s.enabled && <label className="m2-sync-confirm"><input type="checkbox" checked={plan === "takeover"}
+        {!blockedByLocal && !isReplace && start === "switch" && s.enabled && <label className="m2-sync-confirm"><input type="checkbox" checked={plan === "takeover"}
           onChange={e => select(e.currentTarget.checked ? "takeover" : "handoff")} />原主机已失联，按上次同步的版本接管</label>}
-        {!blockedByLocal && start === "replace" && <p className="m2-pref-note">将移除故障主机并使用它的席位。</p>}
-        <Button className="w-full" disabled={disabled || !s.holder || blockedByLocal} onClick={() => {
-          if (!s.enabled && start !== "replace") select("takeover");
-          void send();
-        }}>发送邮箱验证码</Button>
+        {!blockedByLocal && isReplace && <p className="m2-pref-note">将移除故障主机并使用它的席位。</p>}
+        {blockedByLocal && isReplace
+          ? <Button className="w-full" disabled={disabled || !s.holder} onClick={() => change("consent")}>先预览合并范围</Button>
+          : <Button className="w-full" disabled={disabled || !s.holder || blockedByLocal} onClick={() => {
+              if (!s.enabled && !isReplace) select("takeover");
+              void send();
+            }}>发送邮箱验证码</Button>}
         {cancelButton("取消")}
       </Summary>;
     }
-    case "leave": return <Summary title={s.role === "host" ? "主机退出同步组？" : "退出这座影院？"} body={mobile
+    case "leave": return <Summary size="confirm" title={s.role === "host" ? "主机退出同步组？" : "退出这座影院？"} body={mobile
       ? "只清除这台手机上的共享副本。其他设备上的影院和网盘原片不受影响。"
       : <>{s.role === "host" ? "其他设备将暂停连接，直到设置新主机。" : "本机将清除影院共享副本、缓存和共享登录。"}
         {s.hasLocalLibrary ? "原有片库和独立登录会保留。" : s.hasLocalDrives ? "保留本机独立登录的网盘。" : "退出后回到本机独立使用。"}网盘原片不会删除。</>}>
@@ -675,25 +854,38 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     </Summary>;
     case "delete": case "wipe": case "final": {
       const final = step === "final";
-      return <div className="m2-sync-decision">
-        <DialogTitle>{remove ? final ? "永久注销这个账号？" : "注销巡影同步账号？" : final ? "确认永久清空？" : "清空云端数据？"}</DialogTitle>
-        <DialogDescription>
+      let confirmTitle = "清空云端数据？";
+      let confirmLabel = "发送邮箱验证码";
+      if (remove) confirmTitle = final ? "永久注销这个账号？" : "注销巡影同步账号？";
+      else if (final) confirmTitle = "确认永久清空？";
+      if (final) confirmLabel = remove ? "确认永久注销" : "确认清空云端数据";
+      let confirmNote = "需要重新验证邮箱，再由你最后确认。";
+      if (final && remove) confirmNote = "仅依法保留必要的结算凭证。";
+      const confirmEffect = remove
+        ? <>将永久删除同步账号和云端片库副本，<br />解绑全部设备，剩余同步时长作废。<br /></>
+        : <>所有设备将断开，云端片库、进度、偏好和共享登录会被删除。账号与剩余时长保留。<br /></>;
+      return <Summary size="confirm" title={confirmTitle} body={<>
           {final && <><strong>{account?.email}</strong> 已通过验证。此操作无法撤销。<br /></>}
-          {remove ? <>将永久删除同步账号和云端片库副本，<br />解绑全部设备，剩余同步时长作废。<br /></>
-            : <>所有设备将断开，云端片库、进度、偏好和共享登录会被删除。账号与剩余时长保留。<br /></>}
+          {confirmEffect}
           <strong>网盘原片和电脑本地片库不受影响。</strong>
-        </DialogDescription>
-        <p className="m2-pref-note">{final && remove ? "仅依法保留必要的结算凭证。" : "需要重新验证邮箱，再由你最后确认。"}</p>
-        <Button className="w-full" variant={final ? "danger" : "secondary"} disabled={disabled || !account?.mayRequestOwnDeletion}
-          onClick={() => void (final ? confirm() : send())}>
-          {final ? remove ? "确认永久注销" : "确认清空云端数据" : "发送邮箱验证码"}
-        </Button>
-        {cancelButton(safeAction)}
-      </div>;
+        </>}>
+        <div className="m2-sync-decision">
+          <p className="m2-pref-note">{confirmNote}</p>
+          <Button className="w-full" variant={final ? "danger" : "secondary"} disabled={disabled || !s.holder || account?.scope !== s.scope || !account.mayRequestOwnDeletion || (!remove && s.role !== "host")}
+            onClick={() => void (final ? confirm() : send())}>
+            {confirmLabel}
+          </Button>
+          {cancelButton(safeAction)}
+        </div>
+      </Summary>;
     }
-    case "privacy": case "help": return <Summary title={step === "privacy" ? "数据与隐私" : "登录同一座影院"}
-      body={step === "privacy" ? "片库、进度和 Cue 偏好会加密同步。巡影托管影院密钥。原始聊天和附件不参与同步。账号持有人可在「账号与同步」中注销账号。"
-        : "使用影院持有人的邮箱登录，或扫描主机「影院设备」中的快捷登录二维码。二维码仅用于登录。"}>
+    case "privacy": return <Summary title="数据与隐私">
+      <SyncLine name="加密同步" hint="片库、进度、共享字幕、Cue 偏好和允许共享的当前对话模型。" />
+      <SyncLine name="仅在此设备" hint="聊天原文、附件、图片缓存、未共享的服务商凭据。" />
+      <SyncLine name="仅在主机" hint="私有连接器、局域网模型、字幕服务密钥。" />
+    </Summary>;
+    case "help": return <Summary title="登录同一座影院"
+      body="使用影院持有人的邮箱登录，或扫描主机「影院设备」中的快捷登录二维码。二维码仅用于登录。">
       <Button onClick={close} className="w-full"><ShieldCheck size={16} />知道了</Button>
     </Summary>;
     default: return null;
@@ -705,29 +897,21 @@ async function submitDiscard(issued: { id: string; scope: string }) {
 }
 
 export function SyncDialogs() {
-  const { screen, summary, trigger, close, open, run, busy, error, notice } = useCinemaAccount();
+  const { screen, summary, trigger, back, open, run, busy, error, notice } = useCinemaAccount();
   const [step, setStep] = useState<Step | null>(screen);
   useEffect(() => { setStep(screen); }, [screen]);
   if (!screen) return null;
   const dismiss = async () => {
     if (busy && step !== "quick" && !(step === "scan" && busy !== "redeem")) return;
-    if ((step === "merge" || summary?.phase === "preview") && !await run({ op: "cancel" })) return;
-    close();
+    if (summary?.phase === "preview" && (step === "merge" || step === "consent") && !await run({ op: "cancel" })) return;
+    back();
   };
-  return <Dialog open onOpenChange={value => { if (!value) void dismiss(); }}>
-    <DialogContent className={`m2-sync-sheet m2-sync-${screen}`}
-      onCloseAutoFocus={e => { e.preventDefault(); trigger()?.focus(); }}
-      onOpenAutoFocus={e => {
-        const safe = (e.currentTarget as HTMLElement).querySelector<HTMLElement>(".m2-sync-safe");
-        if (safe) { e.preventDefault(); safe.focus(); }
-      }}>
-      <Flow key={screen} start={screen} onStep={setStep} />
-      <button className="m2-sync-close" aria-label="关闭" type="button" onClick={() => void dismiss()}><X size={18} /></button>
-      {error && <p role="alert" className="m2-sync-error">{error}</p>}
-      {error && summary?.holder && summary.hasCinema && !summary.enabled && screen !== "roster" && <button type="button" onClick={() => {
-        open("roster");
-      }} className="m2-sync-safe"><MonitorSmartphone size={16} />查看设备</button>}
-      {notice && <p role="status" className="m2-sync-feedback"><Check size={15} />{notice}</p>}
-    </DialogContent>
-  </Dialog>;
+  return <SyncSheet dismiss={() => void dismiss()} restore={trigger}>
+    <Flow key={screen} start={screen} onStep={setStep} />
+    {error && <p role="alert" className="m2-sync-error">{error}</p>}
+    {error && summary?.holder && summary.hasCinema && !summary.enabled && screen !== "roster" && <button type="button" onClick={() => {
+      open("roster");
+    }} className="m2-sync-safe"><MonitorSmartphone size={16} />查看设备</button>}
+    {notice && <p role="status" className="m2-sync-feedback"><Check size={15} />{notice}</p>}
+  </SyncSheet>;
 }

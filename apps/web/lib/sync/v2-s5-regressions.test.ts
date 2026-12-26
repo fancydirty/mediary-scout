@@ -25,7 +25,7 @@ import { createMemoryReplicaStore } from "../../../../packages/workflow/src/mobi
 import { ManagedCinema, MOUNT_KEY, resolveLocalDeviceLabel } from "./v2";
 import { protectedFiles } from "./v2-protection";
 import { acceptRequests, readHostTicket } from "./v2-host";
-import { changeMode } from "./v2-profile";
+import { changeMode, changeModes, pendingShareKeys, reconcilePendingShares } from "./v2-profile";
 import { canManageCinema, canManageRemoteAccess, canRefreshCinemaDrive, readCinemaModel } from "./access";
 import { receiptStatus } from "./v2-deletion";
 import { readViewerActivity } from "./viewer-activity";
@@ -407,7 +407,7 @@ describe("Stage S5 regressions", () => {
     expect(receipts).toContain(permKey);
   });
 
-  it("B-M4: changeMode back to synced resets cursor without wiping connected_storages payload", async () => {
+  it("B-M4: changing back to synced without a remote session preserves the cursor, policy and login", async () => {
     const dir = await makeTempDir();
     const repo = createSqliteWorkflowRepository({ path: join(dir, "bm4.sqlite") });
     cleanups.push(() => repo.close());
@@ -417,9 +417,70 @@ describe("Stage S5 regressions", () => {
       id: "d1", accountId: profile, provider: "pan115", providerUid: "u1",
       payload: { cookie: "UID=u1; SEID=keep-me" }, createdAt: "2026-10-10T00:00:00.000Z",
     });
-    await changeMode(repo, profile, "dev1", "d1", "synced");
-    expect(JSON.parse((await repo.getAccountSetting(profile, CONFIG_KEY))!).cursor).toBe(0);
+    await expect(changeMode(repo, profile, "dev1", "d1", "synced")).rejects.toMatchObject({ code: "sync_unavailable" });
+    expect(JSON.parse((await repo.getAccountSetting(profile, CONFIG_KEY))!).cursor).toBe(42);
+    expect(JSON.parse((await repo.getAccountSetting(profile, DRIVE_MODES_KEY))!)).toEqual({ "115:u1": "local_override" });
     expect((await repo.findConnectedStorageByUid("pan115", "u1"))?.payload).toMatchObject({ cookie: "UID=u1; SEID=keep-me" });
+  });
+
+  it("R1 restores group login without overwriting pending local drive metadata and batches multiple drives into one feed replay", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const { service } = await makeHost({ f });
+    await service.action({ op: "send", email: address });
+    await service.action({ op: "verify", code: fixtureCode(f) });
+    f.pay();
+    const createdAt = new Date(f.clock.now).toISOString();
+    await service.repository.upsertConnectedStorage({
+      id: "d1", accountId: profile, provider: "pan115", providerUid: "u1", label: "原始标签", rootCid: "100",
+      payload: { cookie: "UID=u1; SEID=group-1" }, createdAt,
+    });
+    await service.repository.upsertConnectedStorage({
+      id: "d2", accountId: profile, provider: "quark", providerUid: "u2", label: "夸克原始", rootCid: "200",
+      payload: { cookie: "UID=u2; token=group-2" }, createdAt,
+    });
+    await service.action({ op: "start", driveModes: { d1: "synced", d2: "synced" } });
+
+    // Opt out both drives, then edit d1's label and folder ID locally while opted out.
+    const internal = service as unknown as {
+      context: () => Promise<{ grant: Parameters<typeof changeModes>[5] extends infer S ? S extends { grant: infer G } ? G : never : never; client: Parameters<typeof changeModes>[5] extends infer S ? S extends { client: infer C } ? C : never : never; repo: WorkflowRepository }>;
+    };
+    const ctx = await internal.context();
+    const d1Id = (await ctx.repo.findConnectedStorageByUid("pan115", "u1"))!.id;
+    const d2Id = (await ctx.repo.findConnectedStorageByUid("quark", "u2"))!.id;
+    await changeModes(ctx.repo, profile, ctx.grant.slot, [d1Id, d2Id], "local_override");
+    const d1OptOut = (await ctx.repo.findConnectedStorageByUid("pan115", "u1"))!;
+    await ctx.repo.upsertConnectedStorage({ ...d1OptOut, label: "本地新标签", rootCid: "999" });
+
+    let changeReads = 0;
+    const countingClient = {
+      ...ctx.client,
+      changes: async (since?: number, limit?: number) => {
+        if ((since ?? 0) === 0) changeReads++;
+        return ctx.client.changes(since, limit);
+      },
+    };
+    await changeModes(ctx.repo, profile, ctx.grant.slot, [d1Id, d2Id], "synced", {
+      grant: ctx.grant,
+      client: countingClient,
+      guard: () => {},
+    });
+    // Both drives restored in a single feed replay from cursor 0.
+    expect(changeReads).toBe(1);
+    const d1After = (await ctx.repo.findConnectedStorageByUid("pan115", "u1"))!;
+    expect(d1After.label).toBe("本地新标签");
+    expect(d1After.rootCid).toBe("999");
+    expect(d1After.payload).toMatchObject({ cookie: "UID=u1; SEID=group-1" });
+    // Stored projectionHash must still reflect the remote envelope so the next sync cycle pushes the pending metadata edit.
+    const d1State = (await ctx.repo.getSyncStateRecord!({ accountId: profile, coll: "drive", logicalKey: "115:u1" }))!;
+    expect(JSON.parse(d1State.envelopeJson).payload.label).toBe("原始标签");
+    const adapter = new RepositorySyncAdapter(ctx.repo, profile, ctx.grant.slot, {
+      managed: { role: "host", now: () => f.clock.now, pullOnly: false },
+    });
+    await adapter.loadCheckpoint();
+    const dirty = await adapter.listDirtyRecords();
+    const dirtyDrive = dirty.find(r => r.coll === "drive" && r.envelope.logicalKey === "115:u1");
+    expect(dirtyDrive?.envelope.payload).toMatchObject({ label: "本地新标签", rootCid: "999" });
   });
 
   it("B-M5: readViewerActivity dedupes completed runs against digest receipts using startedAt", async () => {
@@ -792,5 +853,635 @@ describe("Stage S5 regressions", () => {
     expect(revoked.mayRequestOwnDeletion).toBe(false);
     expect(revoked.needsEmail).toBe(true);
     expect(revoked.enabled).toBe(true);
+  });
+
+  it("reconciles orphaned pendingShared keys in reconcilePendingShares (all disconnected and partial)", async () => {
+    const dir = await makeTempDir();
+    const repo = createSqliteWorkflowRepository({ path: join(dir, "pending.sqlite") });
+    cleanups.push(() => repo.close());
+    await repo.setAccountSetting(profile, CONFIG_KEY, JSON.stringify({
+      pendingShared: ["quark:gone", "uc:also-gone"],
+    }));
+    const session = {
+      grant: { slot: "s1", keys: {} as never, incarnation: "inc1", serverTime: 100 } as never,
+      client: {} as never,
+      guard: () => {},
+    };
+    await reconcilePendingShares(repo, profile, session);
+    expect([...pendingShareKeys(await repo.getAccountSetting(profile, CONFIG_KEY))]).toEqual([]);
+
+    // Partial orphan: one drive remains connected (no remote record -> downgraded to local_override & cleared),
+    // while the disconnected drive is retired atomically alongside it.
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const { service } = await makeHost({ f });
+    await service.repository.upsertConnectedStorage({
+      id: "cs_keep", accountId: profile, provider: "quark", providerUid: "keep1",
+      label: "保留夸克", payload: { cookie: "SEID=keep; __pus=ok" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await startHost(service, f, { cs_keep: "local_override" });
+    const partRepo = service.repository;
+    const cfg = JSON.parse(await partRepo.getAccountSetting(profile, CONFIG_KEY) ?? "{}") as Record<string, unknown>;
+    await partRepo.setAccountSetting(profile, CONFIG_KEY, JSON.stringify({
+      ...cfg,
+      pendingShared: ["quark:keep1", "uc:disconnected1"],
+    }));
+    await service.action({ op: "sync" });
+    expect([...pendingShareKeys(await partRepo.getAccountSetting(profile, CONFIG_KEY))]).toEqual([]);
+  });
+
+  it("handles changeModes opt-out across 150,000 sync state rows without exceeding argument limits", async () => {
+    const bigRowCount = 150_000;
+    const rows = Array.from({ length: bigRowCount }, (_, i) => ({
+      accountId: profile,
+      coll: "setting",
+      logicalKey: `k_${i}`,
+      remoteRev: 1,
+      localHash: "h",
+      pushedHash: "h",
+      envelopeJson: "{}",
+      updatedAt: "2026-10-10T00:00:00.000Z",
+    }));
+    const projection = {
+      connected_storages: [{ id: "d1", account_id: profile, provider: "quark", provider_uid: "u1", label: "夸克", payload: '{"cookie":"c=1"}', status: "active", created_at: "2026-10-10T00:00:00.000Z" }],
+      media_titles: [], tracked_seasons: [], episode_states: [], episode_copies: [], playback_progress: [],
+      account_settings: [{ account_id: profile, key: DRIVE_MODES_KEY, value: "{}" }],
+      local_subtitles: [], muse_spaces: [], agent_memories: [], user_memories: [], rejected_resources: [],
+      episode_sources: [], dead_links: [], user_messages: [],
+    };
+    let committed = false;
+    const mockRepo = {
+      readSyncProjection: async () => projection,
+      listSyncStateRecords: async () => rows,
+      commitSyncProjection: async () => { committed = true; return true; },
+    } as unknown as WorkflowRepository;
+    await expect(changeModes(mockRepo, profile, "dev1", ["d1"], "local_override")).resolves.toBeUndefined();
+    expect(committed).toBe(true);
+  });
+
+  it("reconciles drive credentials when choosing cloud-only after merge preview, uses replica cursor for prepare revision, and completes switch -> re-verify -> quickLogin", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    const withPreview: typeof fetch = async (url, init) => {
+      const res = await f.transport(url, init);
+      const headers = new Headers(init?.headers);
+      if (String(url).endsWith("/v2/devices") && headers.get("X-Mediary-Host-Preview") === "1" && res.ok) {
+        const body = await res.json() as Record<string, unknown>;
+        return Response.json({ ...body, libraryPreview: { titles: 0, revision: 0 } }, { status: res.status });
+      }
+      return res;
+    };
+    // 1. Original host starts with a shared Quark drive and an opted-in 115 drive.
+    const hostA = await makeHost({ f, transport: withPreview });
+    await hostA.local.upsertConnectedStorage({
+      id: "cs_shared_a", accountId: profile, provider: "quark", providerUid: "q-uid-1",
+      label: "家庭夸克", payload: { cookie: "SEID=shared123; __pus=ok" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await hostA.local.upsertConnectedStorage({
+      id: "cs_115_a", accountId: profile, provider: "pan115", providerUid: "p115-uid-1",
+      label: "家庭115", payload: { cookie: "UID=115_shared; CID=c; SEID=s" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await startHost(hostA.service, f, { cs_shared_a: "synced", cs_115_a: "synced" });
+
+    // 2. Host B has local data, opts out 115 in standalone, and starts a replace preview while accountState !== needs_host.
+    const hostB = await makeHost({ f, transport: withPreview });
+    await hostB.local.upsertConnectedStorage({
+      id: "cs_local_b", accountId: profile, provider: "quark", providerUid: "q-uid-1",
+      label: "本机夸克", payload: { cookie: "SEID=private999; __pus=priv" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await hostB.local.setAccountSetting(profile, DRIVE_MODES_KEY, JSON.stringify({ "115:p115-uid-1": "local_override" }));
+    await hostB.service.action({ op: "send", email: address });
+    await hostB.service.action({ op: "verify", code: fixtureCode(f) });
+
+    // Preview with replaceHost: true on desktop even when accountState is NOT needs_host.
+    const previewRes = await hostB.service.action({
+      op: "preview",
+      driveModes: { cs_local_b: "local_override" },
+      replaceHost: true,
+    });
+    expect(previewRes.hostPreview).toBeTruthy();
+    expect((await hostB.service.summary()).enabled).toBe(false);
+
+    f.advance(61_000);
+    await hostB.service.action({ op: "challenge", purpose: "switch_host" });
+    await hostB.service.action({
+      op: "switch",
+      mode: "replace",
+      confirm: true,
+      code: fixtureCode(f),
+      hostImport: {
+        choice: "merge",
+        revision: previewRes.hostPreview!.revision,
+        driveModes: { cs_local_b: "local_override" },
+      },
+    });
+    const postSwitch = await hostB.service.summary();
+    expect(postSwitch.needsEmail).toBe(true);
+    await expect(hostB.service.action({ op: "quick" })).rejects.toMatchObject({ status: 401 });
+
+    // Re-verify email on Host B -> quickLogin succeeds!
+    f.advance(61_000);
+    await hostB.service.action({ op: "send", email: address });
+    await hostB.service.action({ op: "verify", code: fixtureCode(f) });
+    const afterVerify = await hostB.service.summary();
+    expect(afterVerify.needsEmail).toBe(false);
+    expect(afterVerify.phase).toBe("mounted");
+    expect((await hostB.service.action({ op: "quick" })).quick?.ticket).toMatch(/^[\w-]{43}$/);
+  });
+
+  it("reconciles cloud-only resolution after local_override preview and signs prepare revision with replica cursor", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    // Host A shares Quark + 115 into the cinema.
+    const hostA = await makeHost({ f });
+    await hostA.local.upsertConnectedStorage({
+      id: "cs_shared_q", accountId: profile, provider: "quark", providerUid: "q-reconcile",
+      label: "家庭夸克", payload: { cookie: "SEID=shared_q; __pus=ok" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await hostA.local.upsertConnectedStorage({
+      id: "cs_shared_115", accountId: profile, provider: "pan115", providerUid: "115-reconcile",
+      label: "家庭115", payload: { cookie: "UID=shared_115; CID=c; SEID=s" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await startHost(hostA.service, f, { cs_shared_q: "synced", cs_shared_115: "synced" });
+
+    // Host B has a standalone Quark drive, opts out 115 in standalone, and starts replacing Host A with Quark local_override.
+    const hostBDir = await makeTempDir();
+    let skewStatus = false;
+    let flipLocalChanged = false;
+    const transport: typeof fetch = async (url, init) => {
+      const target = String(url);
+      const headers = new Headers(init?.headers);
+      if (target.endsWith("/v2/host/switch")) {
+        const res = await f.transport(url, init);
+        if (res.ok) flipLocalChanged = true;
+        return res;
+      }
+      const res = await f.transport(url, init);
+      if (target.endsWith("/v2/devices") && headers.get("X-Mediary-Host-Preview") === "1" && res.ok) {
+        const body = await res.json() as Record<string, unknown>;
+        return Response.json({ ...body, libraryPreview: { titles: 0, revision: 0 } }, { status: res.status });
+      }
+      if (skewStatus && target.endsWith("/v2/status") && res.ok) {
+        const body = await res.json() as Record<string, unknown>;
+        return Response.json({ ...body, nextSeq: Number(body.nextSeq ?? 0) + 50 }, { status: res.status });
+      }
+      return res;
+    };
+    const hostB = await makeHost({ f, dir: hostBDir, transport });
+    await hostB.local.upsertConnectedStorage({
+      id: "cs_b_q", accountId: profile, provider: "quark", providerUid: "q-reconcile",
+      label: "本机夸克", payload: { cookie: "SEID=priv_b; __pus=priv" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await hostB.local.setAccountSetting(profile, DRIVE_MODES_KEY, JSON.stringify({ "115:115-reconcile": "local_override" }));
+    await hostB.service.action({ op: "send", email: address });
+    await hostB.service.action({ op: "verify", code: fixtureCode(f) });
+    const prev = await hostB.service.action({
+      op: "preview", driveModes: { cs_b_q: "local_override" }, replaceHost: true,
+    });
+    f.advance(61_000);
+    await hostB.service.action({ op: "challenge", purpose: "switch_host" });
+    const origRead = hostB.local.readSyncProjection!.bind(hostB.local);
+    vi.spyOn(hostB.local, "readSyncProjection").mockImplementation(async (accId: string) => {
+      const snap = await origRead(accId);
+      if (!flipLocalChanged) return snap;
+      return {
+        ...snap,
+        media_titles: [...snap.media_titles, {
+          id: "mt_changed", account_id: accId, payload: JSON.stringify({ type: "movie", tmdbId: 999, title: "Changed" }),
+          created_at: "2026-10-10T00:00:00.000Z", updated_at: "2026-10-10T00:00:00.000Z",
+        }],
+      };
+    });
+    await expect(hostB.service.action({
+      op: "switch",
+      mode: "replace",
+      confirm: true,
+      code: fixtureCode(f),
+      hostImport: { choice: "merge", revision: prev.hostPreview!.revision, driveModes: { cs_b_q: "local_override" } },
+    })).rejects.toMatchObject({ code: "local_changed" });
+    expect((await hostB.service.summary()).phase).toBe("preparing");
+
+    // Re-verify email after switch revoked the control session.
+    f.advance(61_000);
+    await hostB.service.action({ op: "send", email: address });
+    await hostB.service.action({ op: "verify", code: fixtureCode(f) });
+
+    // Skew /v2/status nextSeq so prepare() MUST sign with replica(true)'s cursor rather than status().nextSeq!
+    skewStatus = true;
+    const rePreview = await hostB.service.action({ op: "preview", driveModes: { cs_b_q: "local_override" } });
+    expect(rePreview.hostPreview).toBeTruthy();
+
+    // Stop skewing status so resolve-merge compares against the real server head === replica cursor.
+    skewStatus = false;
+    await hostB.service.action({
+      op: "resolve-merge",
+      choice: "cloud-only",
+      revision: rePreview.hostPreview!.revision,
+      driveModes: {},
+    });
+    expect((await hostB.service.summary()).phase).toBe("mounted");
+
+    const partRepo = hostB.service.repository;
+    const quarkRow = await partRepo.findConnectedStorageByUid("quark", "q-reconcile");
+    expect(quarkRow).toBeTruthy();
+    expect(JSON.stringify(quarkRow!.payload)).toContain("shared_q");
+    const pan115Row = await partRepo.findConnectedStorageByUid("pan115", "115-reconcile");
+    expect(pan115Row).toBeTruthy();
+    expect(JSON.stringify(pan115Row!.payload)).toBe("{}");
+    const modesAfter = JSON.parse(await partRepo.getAccountSetting(profile, DRIVE_MODES_KEY) ?? "{}") as Record<string, string>;
+    expect(modesAfter["quark:q-reconcile"]).toBeUndefined();
+    expect(modesAfter["115:115-reconcile"]).toBe("local_override");
+  });
+
+  it.each(["renew", "revoke-401", "renew-after-account-cleared"] as const)(
+    "B6 serializes touchControlSession %s against concurrent accept()/save() without poisoning stopped",
+    async mode => {
+      const f = await cinemaFixture();
+      cleanups.push(() => f.close());
+      const DAY = 86_400_000;
+      const dir = await makeTempDir("mediary-b6-");
+      let meStarted!: () => void;
+      let releaseMe!: () => void;
+      const meArrived = new Promise<void>(resolve => { meStarted = resolve; });
+      const meGate = new Promise<void>(resolve => { releaseMe = resolve; });
+      let verifiedAccount: Record<string, unknown> | undefined;
+      let renewedExpiresAt = 0;
+      let holdMe = false;
+
+      const transport: typeof fetch = async (url, init) => {
+        if (holdMe && String(url).endsWith("/v2/me")) {
+          meStarted();
+          await meGate;
+          if (mode === "revoke-401") return Response.json({ error: "unauthorized" }, { status: 401 });
+          renewedExpiresAt = f.clock.now + 30 * DAY;
+          return Response.json({
+            ...verifiedAccount,
+            serverTime: f.clock.now,
+            sessionExpiresAt: renewedExpiresAt,
+          }, { status: 200 });
+        }
+        const res = await f.transport(url, init);
+        if (String(url).endsWith("/v2/otp/verify") && res.ok) {
+          const body = await res.json() as Record<string, unknown>;
+          verifiedAccount = { ...body, sessionExpiresAt: f.clock.now + 30 * DAY };
+          return Response.json(verifiedAccount, { status: res.status });
+        }
+        return res;
+      };
+
+      const { local, keys, service } = await makeHost({ f, dir, transport });
+      const origCas = local.compareAndSetAccountSettingsBatch!.bind(local);
+      let casFailures = 0;
+      vi.spyOn(local, "compareAndSetAccountSettingsBatch").mockImplementation(async (...args) => {
+        const ok = await origCas(...args);
+        if (!ok) casFailures++;
+        return ok;
+      });
+      await startHost(service, f);
+      const internal = service as unknown as {
+        exclusive: <T>(fn: () => Promise<T>) => Promise<T>;
+        accept: (grant: unknown, phase: string) => Promise<void>;
+        auth?: { account?: Record<string, unknown>; member?: { hostEpoch: number; ready: boolean; ownerSlot: string | null } };
+      };
+      // Advance past 12h debounce and below 29d remaining session window.
+      f.advance(2 * DAY);
+      holdMe = true;
+      const viewPromise = service.accountView();
+      await meArrived;
+
+      // Obtain a real refreshed grant from the server, then commit accept() concurrently while /v2/me is returning.
+      const beforeEpoch = internal.auth!.member!.hostEpoch;
+      const syncPromise = service.action({ op: "sync" });
+      if (mode === "renew-after-account-cleared") {
+        const clearPromise = internal.exclusive(async () => {
+          delete internal.auth!.account;
+        });
+        await Promise.all([syncPromise, clearPromise]);
+      } else {
+        await syncPromise;
+      }
+      // Stamp an updated durable field through accept()/save() right before releasing /v2/me.
+      const acceptPromise = internal.exclusive(async () => {
+        const savedAt = f.clock.now;
+        const member = internal.auth!.member!;
+        member.ready = true;
+        // Reuse save() via refresh-like mutation to exercise CAS directly against touchControlSession.
+        internal.auth!.member = { ...member, ownerSlot: member.ownerSlot };
+        await (service as unknown as { save: () => Promise<void> }).save();
+        expect(savedAt).toBe(f.clock.now);
+      });
+      releaseMe();
+      const [view] = await Promise.all([viewPromise, acceptPromise]);
+      expect(casFailures).toBe(0);
+      expect(view.enabled).toBe(true);
+      await expect(service.summary()).resolves.toMatchObject({ enabled: true, role: "host" });
+      await service.close();
+
+      // Reopen a fresh instance on the same durable local store to verify both updates persisted.
+      const reopened = new ManagedCinema({
+        local, profile, dataDir: dir, keys, surface: "desktop", audience: "sync-test",
+        publicKeys: f.publicKeys, transport: f.transport,
+        clock: () => ({ boot: "b1", clock: "c", elapsed: f.clock.now, wall: f.clock.now, includesSleep: true }),
+      });
+      cleanups.push(() => reopened.close());
+      const reopenedSummary = await reopened.summary();
+      expect(reopenedSummary.enabled).toBe(true);
+      expect(reopenedSummary.epoch).toBe(beforeEpoch);
+      if (mode === "renew") {
+        expect(reopenedSummary.mayRequestOwnDeletion).toBe(true);
+        const reopenedInternal = reopened as unknown as { auth?: { account?: { sessionExpiresAt?: number } } };
+        expect(reopenedInternal.auth?.account?.sessionExpiresAt).toBe(renewedExpiresAt);
+      } else {
+        expect(reopenedSummary.mayRequestOwnDeletion).toBe(false);
+        expect(reopenedSummary.needsEmail).toBe(true);
+      }
+    },
+  );
+
+  it.each(["merge", "cloud-only"] as const)(
+    "B4 allows a desktop with standalone library and drives to replace an active host (%s) using real accountView()",
+    async choice => {
+      const f = await cinemaFixture();
+      cleanups.push(() => f.close());
+      const withPreview: typeof fetch = async (url, init) => {
+        const res = await f.transport(url, init);
+        const headers = new Headers(init?.headers);
+        if (String(url).endsWith("/v2/devices") && headers.get("X-Mediary-Host-Preview") === "1" && res.ok) {
+          const body = await res.json() as Record<string, unknown>;
+          return Response.json({ ...body, libraryPreview: { titles: 0, revision: 0 } }, { status: res.status });
+        }
+        return res;
+      };
+      const hostA = await makeHost({ f, transport: withPreview });
+      await startHost(hostA.service, f);
+
+      const desktop = await makeHost({ f, transport: withPreview });
+      await desktop.local.upsertConnectedStorage({
+        id: "cs_desktop_115", accountId: profile, provider: "pan115", providerUid: "desk-u1",
+        label: "桌面 115", payload: { cookie: "UID=desk_u1; CID=c; SEID=s" },
+        createdAt: "2026-10-10T00:00:00.000Z",
+      });
+      await desktop.local.saveWorkflowRunSnapshot({
+        accountId: profile,
+        connectedStorageId: "cs_desktop_115",
+        title: { id: "tmdb_movie_404", tmdbId: 404, type: "movie", title: "桌面独立电影", originalTitle: "Desktop Film", year: 2026, aliases: [] },
+        season: {
+          id: "tmdb_movie_404_s1", mediaTitleId: "tmdb_movie_404", seasonNumber: 1,
+          status: "active", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata",
+          storageDirectoryId: "cid_404", qualityPreference: "4K",
+        },
+        episodes: [{
+          trackedSeasonId: "tmdb_movie_404_s1",
+          episodeCode: "MOVIE", title: "正片", airDate: "2026-10-01", airStatus: "aired",
+          obtained: true, metadataStatus: "confirmed", verifiedFileIds: ["f404"],
+        }],
+        workflowRun: {
+          id: "run_desk_404", kind: "movie_init", status: "succeeded", trackedSeasonId: "tmdb_movie_404_s1",
+          startedAt: "2026-10-10T00:00:00.000Z", finishedAt: "2026-10-10T00:01:00.000Z", auditEvents: [],
+        },
+        notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      });
+      await desktop.service.action({ op: "send", email: address });
+      await desktop.service.action({ op: "verify", code: fixtureCode(f) });
+
+      // Ordinary join path MUST stay completely isolated and hide standalone drives.
+      const before = await desktop.service.accountView();
+      expect(before.accountState).toBe("active");
+      expect(before.drives).toEqual([]);
+      expect(before.hasLocalLibrary).toBe(false);
+      expect(before.hasLocalDrives).toBe(false);
+
+      // Explicit replaceHost preview reveals real standalone presence and drives via real accountView().
+      const initialPreview = await desktop.service.action({ op: "preview", replaceHost: true });
+      expect(initialPreview.hostPreview).toMatchObject({ local: 1, remote: 0, drives: 1 });
+      const revealedFromReply = await desktop.service.accountView(initialPreview);
+      const revealedFromRead = await desktop.service.accountView();
+      for (const view of [revealedFromReply, revealedFromRead]) {
+        expect(view.hasLocalLibrary).toBe(true);
+        expect(view.hasLocalDrives).toBe(true);
+        expect(view.drives).toMatchObject([{ storageId: "cs_desktop_115", provider: "pan115", label: "桌面 115" }]);
+      }
+
+      const driveModes = { cs_desktop_115: "local_override" as const };
+      const confirmedPreview = await desktop.service.action({ op: "preview", driveModes, replaceHost: true });
+      f.advance(61_000);
+      await desktop.service.action({ op: "challenge", purpose: "switch_host" });
+      const switched = await desktop.service.action({
+        op: "switch",
+        mode: "replace",
+        confirm: true,
+        code: fixtureCode(f),
+        hostImport: {
+          choice,
+          revision: confirmedPreview.hostPreview!.revision,
+          driveModes: choice === "merge" ? driveModes : {},
+        },
+      });
+      expect(switched).toMatchObject({ phase: "mounted", role: "host", enabled: true });
+      expect(await desktop.service.repository.listConnectedStorages(profile)).toHaveLength(choice === "merge" ? 1 : 0);
+    },
+  );
+
+  it("B2 recovers a cinema after a prepared switch host fails subtitle download in preparing and calls leave()", async () => {
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    // Overlay protocol-faithful ready_at / preparing / libraryPreview semantics matching mediary-sync Worker.
+    let ready = false;
+    let failBlobOnB = false;
+    let ownerSlotBeforeSwitch: string | null = null;
+    const transport: typeof fetch = async (url, init) => {
+      const target = String(url);
+      const pathname = new URL(target).pathname;
+      const headers = new Headers(init?.headers);
+      if (failBlobOnB && init?.method === "GET" && pathname.startsWith("/v2/blobs/")) {
+        return Response.json({ error: "unavailable" }, { status: 503 });
+      }
+      if (pathname === "/v2/cinema/ready" && init?.method === "POST") {
+        const res = await f.transport(url, init);
+        if (res.ok) ready = true;
+        return res;
+      }
+      if (pathname === "/v2/host/switch" && init?.method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { replaceHost?: boolean; expectedOwnerSlot?: string | null };
+        ownerSlotBeforeSwitch = body.expectedOwnerSlot ?? null;
+        const res = await f.transport(url, init);
+        if (res.ok) {
+          const data = await res.json() as Record<string, unknown>;
+          if (headers.get("X-Mediary-Switch-Prepare") === "1") {
+            ready = false;
+            return Response.json({ ...data, ready: false }, { status: res.status });
+          }
+          return Response.json(data, { status: res.status });
+        }
+        return res;
+      }
+      if (pathname === "/v2/devices/refresh" && init?.method === "POST") {
+        const res = await f.transport(url, init);
+        if (res.ok) {
+          const data = await res.json() as Record<string, unknown>;
+          if (!ready && data.role !== "host") {
+            return Response.json({ accountState: "preparing", role: data.role, hostEpoch: data.hostEpoch,
+              ownerSlot: data.ownerSlot, ready: false, incarnation: data.incarnation, serverTime: f.clock.now });
+          }
+          return Response.json({ ...data, ready }, { status: res.status });
+        }
+        return res;
+      }
+      const res = await f.transport(url, init);
+      if (!res.ok) return res;
+      if (pathname === "/v2/me" || pathname === "/v2/otp/verify") {
+        const data = await res.json() as Record<string, unknown>;
+        if (data.cinema && typeof data.cinema === "object") {
+          const cinema: Record<string, unknown> = { ...(data.cinema as Record<string, unknown>), ready };
+          const accountState = !cinema.ownerSlot ? "needs_host" : !ready ? "preparing" : data.accountState;
+          return Response.json({ ...data, cinema, accountState }, { status: res.status });
+        }
+        return Response.json(data, { status: res.status });
+      }
+      if (pathname === "/v2/devices" && headers.has("Authorization") && headers.get("X-Mediary-Host-Preview") === "1") {
+        const data = await res.json() as Record<string, unknown>;
+        if (data.ownerSlot) {
+          return Response.json({ ...data, libraryPreview: { titles: 0, revision: f.box.nextSeq } }, { status: res.status });
+        }
+        return Response.json(data, { status: res.status });
+      }
+      return res;
+    };
+
+    const hostA = await makeHost({ f, transport });
+    const hostB = await makeHost({ f, transport });
+    const hostC = await makeHost({ f, transport });
+    const viewerV = await makeHost({ f, transport });
+
+    // Host A starts cinema and uploads one subtitle blob so Host B hits subtitle hydration in preparing.
+    await startHost(hostA.service, f);
+    const subBytes = new TextEncoder().encode("1\n00:00:01,000 --> 00:00:02,000\nB2 subtitle\n");
+    const { cinemaRecord, deriveBlobId, sealSyncBlob, sha256Hex } = await import("@media-track/workflow/sync");
+    const subSha = await sha256Hex(subBytes);
+    const hostAContext = await (hostA.service as unknown as {
+      context: () => Promise<{ grant: { keys: Parameters<typeof cinemaRecord>[0]; slot: string } }>;
+    }).context();
+    const blobId = await deriveBlobId(hostAContext.grant.keys.kId, subSha);
+    f.blobs.set(blobId, new Uint8Array(await sealSyncBlob(hostAContext.grant.keys, blobId, subBytes)).buffer);
+    const record = await cinemaRecord(hostAContext.grant.keys, "subtitle", {
+      logicalKey: `tv:505:s1:S01E01:${subSha}`,
+      deviceId: hostAContext.grant.slot,
+      hlc: advanceHlcLocal(null, f.clock.now, hostAContext.grant.slot),
+      deleted: false,
+      payload: {
+        sha256: subSha, tmdb_id: 505, media_type: "tv", season_number: 1, episode_code: "S01E01",
+        file_name: "b2.srt", ext: "srt", codec: "srt", language: "zh", title: "中文",
+        is_forced: false, is_hearing_impaired: false, size_bytes: subBytes.length,
+        source: "upload", source_ref: null, created_at: new Date(f.clock.now).toISOString(),
+      },
+    });
+    expect(f.box.cas(record).ok).toBe(true);
+
+    // Join viewer V before the switch to verify seated viewer replacement too doesn't fail on replica().
+    const qr = await hostA.service.action({ op: "quick" });
+    await viewerV.service.action({ op: "redeem", ticket: qr.quick!.ticket });
+
+    // Host B logs in and switches from A with prepare header, then fails subtitle hydration and leaves.
+    await hostB.service.action({ op: "send", email: address });
+    await hostB.service.action({ op: "verify", code: fixtureCode(f) });
+    f.advance(61_000);
+    await hostB.service.action({ op: "challenge", purpose: "switch_host" });
+    failBlobOnB = true;
+    await expect(hostB.service.action({ op: "switch", mode: "takeover", confirm: true, code: fixtureCode(f) }))
+      .rejects.toMatchObject({ status: 503 });
+    expect((await hostB.service.summary()).phase).toBe("preparing");
+    expect(ready).toBe(false);
+    await hostB.service.action({ op: "leave" });
+    expect((await hostB.service.summary()).phase).toBe("standalone");
+    // Host B's stuck owner_slot remains on server with ready: false.
+    const stuckSlot = [...f.devices.values()].find(d => d.role === "host")?.slot;
+    expect(stuckSlot).toBeTruthy();
+
+    // New device C with standalone drive logs in -> server reports accountState: "preparing", ready: false.
+    await hostC.local.upsertConnectedStorage({
+      id: "cs_c_115", accountId: profile, provider: "pan115", providerUid: "c-u1",
+      label: "新主机 115", payload: { cookie: "UID=c_u1; CID=c; SEID=s" },
+      createdAt: "2026-10-10T00:00:00.000Z",
+    });
+    await hostC.service.action({ op: "send", email: address });
+    await hostC.service.action({ op: "verify", code: fixtureCode(f) });
+    const cBefore = await hostC.service.accountView();
+    expect(cBefore.accountState).toBe("preparing");
+    expect(cBefore.drives).toEqual([]);
+
+    // Ordinary handoff MUST still reject !current.ready.
+    f.advance(61_000);
+    await hostC.service.action({ op: "challenge", purpose: "switch_host" });
+    await expect(hostC.service.action({ op: "switch", mode: "handoff", confirm: true, code: fixtureCode(f) }))
+      .rejects.toMatchObject({ code: "assignment_changed" });
+
+    // Explicit replaceHost preview succeeds even while ready === false, exposing real local drives.
+    const cPreview = await hostC.service.action({ op: "preview", replaceHost: true });
+    expect(cPreview.hostPreview).toBeTruthy();
+    const cView = await hostC.service.accountView(cPreview);
+    expect(cView.hasLocalDrives).toBe(true);
+    expect(cView.drives).toMatchObject([{ storageId: "cs_c_115", provider: "pan115" }]);
+
+    // Now allow blob download and replace the stalled host B with C!
+    failBlobOnB = false;
+    const cConfirmed = await hostC.service.action({
+      op: "preview", driveModes: { cs_c_115: "local_override" }, replaceHost: true,
+    });
+    f.advance(61_000);
+    await hostC.service.action({ op: "challenge", purpose: "switch_host" });
+    const recovered = await hostC.service.action({
+      op: "switch",
+      mode: "replace",
+      confirm: true,
+      code: fixtureCode(f),
+      hostImport: {
+        choice: "cloud-only",
+        revision: cConfirmed.hostPreview!.revision,
+        driveModes: {},
+      },
+    });
+    expect(ownerSlotBeforeSwitch).toBe(stuckSlot);
+    expect(recovered).toMatchObject({ phase: "mounted", role: "host", enabled: true, mayRunCinemaJobs: true });
+    expect(ready).toBe(true);
+
+    // Viewer V refreshes cleanly back to active on C's epoch.
+    const vRefreshed = await viewerV.service.action({ op: "check" });
+    expect(vRefreshed).toMatchObject({ enabled: true, role: "viewer", access: { view: "cinema" } });
+
+    // Also verify a seated viewer can replace a stalled preparing host without failing on replica().
+    f.advance(61_000);
+    await hostC.service.action({ op: "send", email: address });
+    await hostC.service.action({ op: "verify", code: fixtureCode(f) });
+    const viewerReplacement = await makeHost({ f, transport });
+    const qr2 = await hostC.service.action({ op: "quick" });
+    await viewerReplacement.service.action({ op: "redeem", ticket: qr2.quick!.ticket });
+    const hostD = await makeHost({ f, transport });
+    await hostD.service.action({ op: "send", email: address });
+    await hostD.service.action({ op: "verify", code: fixtureCode(f) });
+    f.advance(61_000);
+    await hostD.service.action({ op: "challenge", purpose: "switch_host" });
+    failBlobOnB = true;
+    await expect(hostD.service.action({ op: "switch", mode: "takeover", confirm: true, code: fixtureCode(f) }))
+      .rejects.toMatchObject({ status: 503 });
+    await hostD.service.action({ op: "leave" });
+    expect(ready).toBe(false);
+    failBlobOnB = false;
+    f.advance(61_000);
+    await viewerReplacement.service.action({ op: "send", email: address });
+    await viewerReplacement.service.action({ op: "verify", code: fixtureCode(f) });
+    f.advance(61_000);
+    await viewerReplacement.service.action({ op: "challenge", purpose: "switch_host" });
+    const viewerRecovered = await viewerReplacement.service.action({
+      op: "switch", mode: "replace", confirm: true, code: fixtureCode(f),
+    });
+    expect(viewerRecovered).toMatchObject({ phase: "mounted", role: "host", enabled: true, mayRunCinemaJobs: true });
+    expect(ready).toBe(true);
   });
 });

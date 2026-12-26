@@ -5,14 +5,12 @@ import {
   ArrowUp,
   ChevronDown,
   LockKeyhole,
-  Mail,
   Maximize,
   Monitor,
   Play,
   ScanLine,
   Smartphone,
   Subtitles,
-  Ticket,
   Volume2,
 } from "lucide-react";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
@@ -416,7 +414,7 @@ export function SyncShowcase({
   const cta = useRef<HTMLButtonElement>(null);
   if (surface === "mobile") {
     return (
-      <section className="sx-join-only" aria-label="设备与同步">
+      <section className="sx-join-only" aria-label="多端同步">
         <h2 className="m2-card-title">加入家里的影院</h2>
         <p className="m2-card-note">使用电脑或 NAS 主机上的邮箱登录，或扫描主机上的快捷登录二维码。</p>
         <div className="m2-sync-actions">
@@ -432,32 +430,19 @@ export function SyncShowcase({
     );
   }
   return (
-    <section className="sx" aria-label="设备与同步" id="sync-pass">
+    <section className="sx" aria-label="多端同步" id="sync-pass">
       <header className="sx-intro">
-        <p className="sx-line">
-          <Ticket size={17} strokeWidth={1.8} aria-hidden />
-          Mediary Sync <span>同步通行证</span>
-        </p>
-        <h2>
-          <span>一座影院，</span>
-          <span>不止一块屏幕。</span>
-        </h2>
-        <p className="sx-lede">
-          <span>从手机到客厅电视，最多 {limit} 台设备</span>
-          <span>共享片库、观影进度和 Cue 的记忆。</span>
-        </p>
-        <div className="sx-choice">
-          <Button ref={cta} className="sx-email" disabled={disabled} onClick={onEmail}>
-            <Mail size={18} aria-hidden />
-            用邮箱开通或登录
-          </Button>
-          <a className="sx-quote" href="#price">
-            ¥{month.priceYuan} / 月 <i /> ¥{year.priceYuan} / 首发年 <ChevronDown size={15} />
-          </a>
-        </div>
+        <h2>一座影院，不止一块屏幕。</h2>
+        <p className="sx-lede">同一份片库，换个地方接着看。</p>
+        <Button ref={cta} size="sm" className="sx-email" aria-label="连接已有影院，用邮箱开通或登录" disabled={disabled} onClick={onEmail}>
+          连接已有影院
+        </Button>
       </header>
       <SyncStage />
       <div className="sx-reading">
+        <a className="sx-quote" href="#price">
+          最多 {limit} 台设备 <i /> ¥{month.priceYuan} / 月 <i /> ¥{year.priceYuan} / 首发年 <ChevronDown size={15} />
+        </a>
         <section className="sx-stream" aria-labelledby="stream-title">
           <h3 id="stream-title">在家或出门，都直连原盘。</h3>
           <p>
@@ -496,6 +481,7 @@ export function SyncShowcase({
             网盘原片和本地片库不受影响。<span className="sx-unit">云端副本保留 <b>180 天</b>，</span>
             期间续费即可恢复。
           </p>
+          <Button className="mt-4" size="sm" disabled={disabled} onClick={onEmail}>用邮箱开通</Button>
         </section>
         <Joining />
         <footer className="sx-footer">

@@ -3,6 +3,8 @@ import {
   DEFAULT_SETTINGS_TAB,
   OBSERVED_SETTINGS_TABS,
   SETTINGS_TABS,
+  isSettingsTabSelectedInUrl,
+  isViewerUnavailableHash,
   resolveSettingsTab,
   settingsTabQuery,
   visibleSettingsTabs,
@@ -29,14 +31,14 @@ describe("resolveSettingsTab", () => {
     expect(resolveSettingsTab("nonsense", false)).toBe("drives");
   });
 
-  it("访问密码锚点映射到更新与安全 tab", () => {
+  it("访问密码锚点映射到系统与更新 tab", () => {
     for (const anchor of ["#tailnet", "#remote-access"]) expect(resolveSettingsTab("playback", {update:true}, anchor)).toBe("update");
     expect(resolveSettingsTab(null, { update: true }, "#access-password")).toBe("update");
     expect(resolveSettingsTab(null, {}, "#access-password")).toBe("drives");
   });
 
   it.each([
-    ["#llm", "cue"], ["#companion-channels", "cue"], ["#virtual-emby", "playback"],
+    ["#access-password", "update"], ["#llm", "cue"], ["#companion-channels", "cue"], ["#virtual-emby", "playback"],
     ["#sources", "drives"], ["#source-list", "drives"], ["#subtitle-sources", "drives"],
     ["#drive-sto_1", "drives"], ["#remote-access", "update"],
   ])("resolves %s with a bare URL, legacy services or a stale tab", (hash, tab) => {
@@ -62,7 +64,7 @@ describe("settingsTabQuery", () => {
 });
 
 describe("update tab", () => {
-  it("is listed after 追更与通知", () => {
+  it("is listed after 自动追更", () => {
     const ids = SETTINGS_TABS.map((tab) => tab.id);
     expect(ids.indexOf("update")).toBe(ids.indexOf("patrol") + 1);
   });
@@ -85,18 +87,45 @@ describe("sync tab", () => {
 describe("SETTINGS_TABS", () => {
   it("groups source settings with drives and model settings with Cue", () => {
     expect(SETTINGS_TABS.map(tab => tab.id)).toEqual(["drives", "playback", "sync", "cue", "patrol", "update"]);
-    expect(SETTINGS_TABS.map(tab => tab.label)).toEqual(["网盘与片源", "播放", "设备与同步", "影伴与隐私", "追更与通知", "更新与安全"]);
+    expect(SETTINGS_TABS.map(tab => tab.label)).toEqual(["网盘与片源", "播放", "多端同步", "影伴与模型", "自动追更", "系统与更新"]);
   });
 
   it("shows local controls only to a viewer and routes stale administration bookmarks to devices", () => {
     const all = { sync: true, update: true };
     expect(visibleSettingsTabs(all, true).map(t => t.id)).toEqual(["playback", "sync", "cue", "update"]);
+    expect(visibleSettingsTabs(all, true).map(t => t.label)).toEqual(["播放", "多端同步", "影伴与隐私", "系统与更新"]);
     expect(resolveSettingsTab(null, all, undefined, true)).toBe("playback");
+    for (const hash of ["#llm", "#companion-channels", "#sources", "#source-list", "#subtitle-sources", "#drive-x", "#virtual-emby", "#tailnet", "#remote-access", "#access-password"]) {
+      expect(resolveSettingsTab("services", all, hash, true), hash).toBe("sync");
+      expect(resolveSettingsTab(null, {}, hash, true), hash).toBe("playback");
+    }
     for (const tab of ["drives", "patrol", "services"]) expect(resolveSettingsTab(tab, all, undefined, true)).toBe("sync");
     expect(resolveSettingsTab("update", {}, undefined, true)).toBe("playback");
   });
 
+  it("identifies viewer-unavailable fragments to skip idle MutationObservers", () => {
+    for (const hash of ["#llm", "#companion-channels", "#remote-access", "#tailnet", "#access-password", "#virtual-emby", "#sources", "#source-list", "#subtitle-sources", "#drive-123"]) {
+      expect(isViewerUnavailableHash(hash), hash).toBe(true);
+    }
+    for (const hash of ["#mediary-sync", "#sync-pass", "#system-update", "#playback-speed", undefined]) {
+      expect(isViewerUnavailableHash(hash), String(hash)).toBe(false);
+    }
+  });
   it("仅观察 sync 和 update tab 是否有内容", () => {
     expect([...OBSERVED_SETTINGS_TABS]).toEqual(["sync", "update"]);
+  });
+  it("resolves #system-update directly to the update tab when visible", () => {
+    expect(resolveSettingsTab(null, { update: true }, "#system-update")).toBe("update");
+    expect(resolveSettingsTab(null, {}, "#system-update")).toBe("drives");
+  });
+  it("only skips tab navigation when the live URL already represents the selected tab with no hash or check=sources", () => {
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams(""), "drives", "")).toBe(true);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams("tab=sync"), "drives", "")).toBe(false);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams("check=sources"), "drives", "")).toBe(false);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams("tab=drives"), "drives", "")).toBe(false);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams(""), "drives", "#sources")).toBe(false);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams("tab=cue"), "cue", "")).toBe(true);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams("tab=sync"), "playback", "", true)).toBe(false);
+    expect(isSettingsTabSelectedInUrl(new URLSearchParams(""), "playback", "", true)).toBe(true);
   });
 });

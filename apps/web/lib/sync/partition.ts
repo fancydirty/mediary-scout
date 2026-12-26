@@ -85,7 +85,7 @@ export function previewLibrary(local: SyncProjectionRow[], remote: SyncProjectio
   return { local: a.size, remote: b.size, overlap, merged: a.size + b.size - overlap };
 }
 
-function projectedTitleRows(snapshot: SyncProjection): SyncProjectionRow[] {
+export function projectedTitleRows(snapshot: SyncProjection): SyncProjectionRow[] {
   const driveIds = new Set(snapshot.connected_storages
     .filter(r => portableDriveKey(String(r.provider), String(r.provider_uid)))
     .map(r => String(r.id)));

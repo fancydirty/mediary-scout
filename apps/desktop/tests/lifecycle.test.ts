@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { EventEmitter } from "node:events";
+import fc from "fast-check";
+import { describe, it, expect, vi } from "vitest";
+import { resolveServerExecutable } from "../src/server-launch.js";
 import { onWindowClose, trayMenuState, type TrayItem } from "../src/lifecycle.js";
 
 describe("onWindowClose", () => {
@@ -50,4 +53,54 @@ describe("trayMenuState", () => {
       "quit",
     ]);
   });
+});
+
+it("R1.10 allows only the lock owner to schedule startup across double launch and restart", async () => {
+  let locked = false;
+  async function launch() {
+    const app = Object.assign(new EventEmitter(), {
+      isPackaged: false,
+      requestSingleInstanceLock: vi.fn(() => {
+        if (locked) return false;
+        return locked = true;
+      }),
+      quit: vi.fn(), setAppUserModelId: vi.fn(),
+      whenReady: vi.fn(() => new Promise<void>(() => {})),
+    });
+    vi.resetModules();
+    vi.doMock("electron", () => ({ app }));
+    await import("../src/main.js");
+    return app;
+  }
+  try {
+    for (let restart = 0; restart < 2; restart++) {
+      const owner = await launch(), duplicate = await launch();
+      expect(owner.requestSingleInstanceLock).toHaveBeenCalledOnce();
+      expect(owner.whenReady).toHaveBeenCalledOnce();
+      expect(duplicate.quit).toHaveBeenCalledOnce();
+      expect(duplicate.whenReady).not.toHaveBeenCalled();
+      for (const event of ["second-instance", "activate"]) {
+        expect(owner.listenerCount(event)).toBe(1);
+        expect(duplicate.listenerCount(event)).toBe(0);
+        // Repeated activation while the server is starting does not run a second bootstrap.
+        owner.emit(event);
+        owner.emit(event);
+      }
+      expect(onWindowClose({ isQuitting: false, keepRunning: true })).toBe("hide");
+      expect(owner.quit).not.toHaveBeenCalled();
+      expect(owner.whenReady).toHaveBeenCalledOnce();
+      locked = false;
+    }
+  } finally { vi.doUnmock("electron"); vi.resetModules(); }
+});
+
+it("R1.10 chooses the exact bundled macOS background Helper across renamed installation directories", () => {
+  fc.assert(fc.property(fc.constantFrom("Mediary Scout", "巡影 测试", "Mediary Beta"), fc.nat(), (name, suffix) => {
+    const root = "/隔离目录 " + suffix + "/" + name + ".app/Contents";
+    const execPath = root + "/MacOS/" + name;
+    const expected = root + "/Frameworks/" + name + " Helper.app/Contents/MacOS/" + name + " Helper";
+    const result = resolveServerExecutable({ platform: "darwin", isPackaged: true, execPath, existsSync: file => file === expected });
+    expect(result).toBe(expected);
+    expect(result).not.toBe(execPath);
+  }), { seed: 520110, numRuns: 20 });
 });

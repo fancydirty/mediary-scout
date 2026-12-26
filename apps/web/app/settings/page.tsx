@@ -77,7 +77,6 @@ import { AccessPasswordSection } from "../../components/settings/access-password
 import { MediaServerRefreshSection } from "../../components/settings/media-server-refresh-section";
 import { SyncSection } from "../../components/settings/sync-section";
 import { UpdateSection } from "../../components/settings/update-section";
-import { SettingsActionInbox } from "../../components/settings-action-inbox";
 import {
   loadSettingsAttentionSummary,
   markSettingsAttentionSeen,
@@ -145,50 +144,35 @@ export default function SettingsPage({
   searchParams: Promise<{ w?: string; check?: string }>;
 }) {
   const content = (
-    <div className="m2-container pt-10 pb-16">
-      <div className="m2-settings-shell">
-        <header className="mb-7">
-          <h1 className="m2-display text-[clamp(26px,3vw,34px)] font-semibold tracking-[-0.02em] text-[var(--m2-ink)]">
-            设置
-          </h1>
-        </header>
-
-        <SettingsModeContent>
-          <>
-            <Suspense fallback={null}>
-              <SettingsAttentionSection searchParams={searchParams} />
-            </Suspense>
-            <Suspense fallback={<SectionSkeleton fullWidth />}>
-              <DeviceSettingsTabs
-                drives={<>
-                  <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
-                  <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection searchParams={searchParams} /></Suspense>
-                  <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
-                  <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
-                </>}
-                playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
-                sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
-                services={<>
-                  <Suspense fallback={<SectionSkeleton />}><LlmConfigSection /></Suspense>
-                  <ServiceBlock id="companion-channels" name="微信与 Telegram" summary="" collapsible>
-                    <CompanionChannelsSection />
-                  </ServiceBlock>
-                </>}
-                cue={<CuePrivacySettings />}
-                patrol={<>
-                  <Suspense fallback={<SectionSkeleton />}><DailySweepSection /></Suspense>
-                  <Suspense fallback={<SectionSkeleton />}><PushNotificationSection /></Suspense>
-                </>}
-                update={<>
-                  <Suspense fallback={null}><AccessPasswordSection /></Suspense>
-                  <Suspense fallback={null}><RemoteAccessSection /></Suspense>
-                  <Suspense fallback={null}><UpdateSection /></Suspense>
-                </>}
-              />
-            </Suspense>
-          </>
-        </SettingsModeContent>
-      </div>
+    <div className="m2-settings-shell">
+      <header><h1>设置</h1></header>
+      <SettingsModeContent>
+        <Suspense fallback={<SectionSkeleton fullWidth />}>
+          <DeviceSettingsTabs
+            searchParams={searchParams}
+            drives={<>
+              <Suspense fallback={<SectionSkeleton fullWidth />}><DriveSection /></Suspense>
+              <Suspense fallback={<SectionSkeleton />}><ResourceProviderSection searchParams={searchParams} /></Suspense>
+              <Suspense fallback={<SectionSkeleton />}><SubtitleSourceSection /></Suspense>
+              <Suspense fallback={<SectionSkeleton />}><TmdbApiKeySection /></Suspense>
+            </>}
+            playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
+            sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
+            services={<>
+              <Suspense fallback={<SectionSkeleton />}><LlmConfigSection /></Suspense>
+              <ServiceBlock id="companion-channels" name="微信与 Telegram" summary="" collapsible>
+                <CompanionChannelsSection />
+              </ServiceBlock>
+            </>}
+            cue={<CuePrivacySettings />}
+            patrol={<>
+              <Suspense fallback={<SectionSkeleton />}><DailySweepSection /></Suspense>
+              <Suspense fallback={<SectionSkeleton />}><PushNotificationSection /></Suspense>
+            </>}
+            update={<Suspense fallback={null}><UpdateSection /></Suspense>}
+          />
+        </Suspense>
+      </SettingsModeContent>
     </div>
   );
 
@@ -196,11 +180,7 @@ export default function SettingsPage({
     <Suspense
       fallback={
         <CinemaShell active="settings">
-          <div className="m2-container pt-10 pb-16" aria-busy="true">
-            <div className="m2-settings-shell">
-              <div className="h-[320px] animate-pulse rounded-[20px] bg-[var(--m2-paper-1)]" />
-            </div>
-          </div>
+          <div className="m2-settings-shell" aria-busy="true"><SectionSkeleton fullWidth /></div>
         </CinemaShell>
       }
     >
@@ -209,15 +189,27 @@ export default function SettingsPage({
   );
 }
 
-async function DeviceSettingsTabs({ services, ...props }: React.ComponentProps<typeof SettingsTabs> & { services: React.ReactNode }) {
+async function DeviceSettingsTabs({ services, searchParams, ...props }: React.ComponentProps<typeof SettingsTabs> & {
+  services: React.ReactNode;
+  searchParams: Promise<{ w?: string }>;
+}) {
   await connection();
-  const role = await getCinemaRole(await getCurrentAccountId(), getWorkflowRepository());
+  const [role, isOwner] = await Promise.all([
+    getCinemaRole(await getCurrentAccountId(), getWorkflowRepository()),
+    resolveCurrentIsOwner(),
+  ]);
   const viewer = role !== "host" && role !== "standalone";
+  const syncAvailable = !isDemoMode() && isOwner;
   // Omit the server sections entirely so hidden forms do not fetch credentials
   // or start their own channel polling on a viewing device.
-  return <SettingsTabs {...props} viewer={viewer} desktop={resolveIsDesktop()}
+  return <SettingsTabs {...props} viewer={viewer} syncAvailable={syncAvailable} attention={loadAttention(searchParams)}
     drives={viewer ? null : props.drives} patrol={viewer ? null : props.patrol}
-    cue={<>{props.cue}{viewer ? null : services}</>} />;
+    cue={<>{props.cue}{viewer ? null : services}</>}
+    update={<>
+      {!viewer && <Suspense fallback={null}><AccessPasswordSection /></Suspense>}
+      {!viewer && <Suspense fallback={null}><RemoteAccessSection /></Suspense>}
+      {props.update}
+    </>} />;
 }
 
 async function SettingsModeContent({ children }: { children: React.ReactNode }) {
@@ -268,11 +260,7 @@ async function SettingsWorkspaceShell({
   );
 }
 
-async function SettingsAttentionSection({
-  searchParams,
-}: {
-  searchParams: Promise<{ w?: string }>;
-}) {
+async function loadAttention(searchParams: Promise<{ w?: string }>) {
   // Request-time only: account drives + LLM config + optional update probe.
   // Loader resolves account/drives once (including optional ?w deep-link context).
   await connection();
@@ -281,7 +269,7 @@ async function SettingsAttentionSection({
   // AFTER the summary load: anything first sighted during THIS render gets
   // createdAt <= the seen_at written here → never badges the page it was shown on.
   await markSettingsAttentionSeen();
-  return <SettingsActionInbox items={summary.items} />;
+  return summary.items;
 }
 
 async function LlmConfigSection() {
@@ -884,7 +872,7 @@ async function PlaybackSection() {
     <>
       <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
       {manager && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>}
-      {!desktop && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection /></Suspense>}
+      {manager && !desktop && !isDemoMode() && <Suspense fallback={<SectionSkeleton />}><VirtualEmbySection accountId={accountId} manager={manager} /></Suspense>}
       {manager && <Suspense fallback={<SectionSkeleton />}><MediaServerRefreshSection configuredOnly={desktop} /></Suspense>}
     </>
   );
@@ -910,11 +898,11 @@ async function RemoteAccessSection() {
   if (resolveIsDesktop() || isDemoMode() || !await resolveCurrentIsOwner()) return null;
   const repo = getWorkflowRepository();
   const manager = await canManageRemoteAccess(await getCurrentAccountId(), repo);
+  if (!manager) return null;
   const [tailnetResult, opentunnelResult] = await Promise.all([
     loadRemoteEntryState(tailnetAccess),
     loadRemoteEntryState(remoteAccess),
   ]);
-  if (!manager) return null;
   const [passwordSet, h] = await Promise.all([hasLoginPassword(), headers()]);
   const entry = tailnetPath(h) ? "tailscale" : h.get("x-mediary-remote");
   return <section id="remote-access" className="m2-card m2-form-col m2-access">
@@ -932,12 +920,13 @@ async function RemoteAccessSection() {
   </section>;
 }
 
-async function VirtualEmbySection() {
+async function VirtualEmbySection({ accountId, manager }: { accountId: string; manager: boolean }) {
   await connection();
-  const [accountId, hdrs] = await Promise.all([getCurrentAccountId(), headers()]);
   if (!accountId || accountId === "acct_unauthenticated") return null;
-  const repository = getWorkflowRepository();
+  if (!manager || isDemoMode() || resolveIsDesktop()) return null;
   const isOwner = await resolveCurrentIsOwner();
+  if (!isOwner) return null;
+  const [hdrs, repository] = await Promise.all([headers(), Promise.resolve(getWorkflowRepository())]);
   const isRemote = isRemoteRequest(hdrs);
   const [enabled, account, summaryState] = await Promise.all([
     isVirtualEmbyEnabled(repository),

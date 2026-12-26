@@ -6,7 +6,7 @@ import { GET as local } from "./status/route";
 import { GET, POST, DELETE } from "./v2/route";
 
 const f = vi.hoisted(() => ({
-  demo: vi.fn(), owner: vi.fn(), repo: vi.fn(), action: vi.fn(), accountView: vi.fn(), summary: vi.fn(),
+  demo: vi.fn(), owner: vi.fn(), repo: vi.fn(), action: vi.fn(), accountView: vi.fn(), summary: vi.fn(), joinStatus: vi.fn(),
 }));
 vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), connection: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../../lib/demo-mode", () => ({ isDemoMode: f.demo }));
@@ -37,11 +37,16 @@ async function check(response: Response, status: number) {
 const mutations = [
   { op: "retain-local", confirm: true }, { op: "send", email: "holder@example.org" }, { op: "verify", code: "000009" },
   { op: "start", driveModes }, { op: "join-viewer" }, { op: "preview" }, { op: "join", choice: "merge", revision, driveModes },
-  { op: "join", choice: "cloud-only", revision, driveModes: {} }, { op: "drive", storageId: "a", mode: "synced" },
+  { op: "join", choice: "merge", revision, driveModes },
+  { op: "join", choice: "cloud-only", revision, driveModes: {} },
+  { op: "resolve-merge", choice: "merge", revision, driveModes },
+  { op: "resolve-merge", choice: "cloud-only", revision, driveModes: {} },
+  { op: "drive", storageId: "a", mode: "synced" },
   { op: "cancel-order", key: revision }, { op: "cancel" }, { op: "leave" }, { op: "sync" }, { op: "check" },
   { op: "quick" }, { op: "redeem", ticket: slot }, { op: "remove", slot }, { op: "drain", target: slot }, { op: "resume" },
   { op: "challenge", purpose: "delete_account" }, { op: "verify-intent", purpose: "wipe_cinema", code: "001230" },
   { op: "discard-intent", proof }, { op: "wipe", proof, confirm: true }, { op: "switch", mode: "takeover", code: "012345", confirm: true },
+  { op: "switch", mode: "takeover", code: "012345", confirm: true, hostImport: { revision, choice: "merge", driveModes } },
   { op: "delete-account", confirm: true, proof }, { op: "deletion-status" }, { op: "checkout" }, { op: "roster" },
 ];
 
@@ -107,6 +112,25 @@ it("reads a non-sensitive local summary without touching account, order or billi
   expect(f.accountView).not.toHaveBeenCalled();
   f.summary.mockRejectedValueOnce(new Error("hidden"));
   expect(await check(await local(request("GET")), 503)).toEqual({ ok: false, code: "unavailable" });
+});
+
+it("keeps the initiating join projection separate from the general status response", async () => {
+  const req = request("GET");
+  req.headers.set("X-Mediary-Join-View", "joining");
+  const syncProgress = { pulled: 500, hasMore: true };
+  f.joinStatus.mockResolvedValueOnce({ syncProgress }).mockResolvedValueOnce(null);
+  expect(await check(await local(req), 200)).toEqual({ ok: true, status: { syncProgress } });
+  expect(f.joinStatus).toHaveBeenCalledExactlyOnceWith("joining");
+  expect(await check(await local(req), 409)).toMatchObject({ code: "partition_changed" });
+  expect(f.summary).not.toHaveBeenCalled();
+  expect(f.accountView).not.toHaveBeenCalled();
+
+  const emptyScopeReq = request("GET");
+  emptyScopeReq.headers.set("X-Mediary-Join-View", "");
+  f.joinStatus.mockResolvedValueOnce(null);
+  expect(await check(await local(emptyScopeReq), 409)).toMatchObject({ code: "partition_changed" });
+  expect(f.joinStatus).toHaveBeenLastCalledWith("");
+  expect(f.summary).not.toHaveBeenCalled();
 });
 
 it("only accepts an empty same-origin DELETE to revoke a quick ticket", async () => {

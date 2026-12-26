@@ -1,21 +1,25 @@
 "use client";
 
-import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { MonitorSmartphone, QrCode, RefreshCw, Ticket, TvMinimal } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { CloudCheck, ListOrdered, LockKeyhole, LogOut, Mail, QrCode, RefreshCw, Tv, UserRound } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
-import type { SyncDriveCredentialMode, SyncOrderView } from "../../lib/sync-types";
 import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
-import { ServiceBlock } from "../service-block";
+import { SyncLine } from "./sync-ui";
 import { SyncShowcase } from "./sync-showcase";
-import { SyncRoster } from "./sync-roster";
-import { DriveChoices, leaveLabel } from "./sync-dialogs";
-import { syncError, useCinemaAccount } from "./sync-client";
+import { rosterIcon, SyncRoster } from "./sync-roster";
+import { preparingActionLabel, resumePreparing, syncError, useCinemaAccount, usePreparingPoll } from "./sync-client";
+import { passDate } from "./sync-management";
 
-const orders: Record<SyncOrderView["state"], string> = {
-  waiting_for_device: "等待主机上线", dispatched: "已交给主机", running: "正在处理", done: "已完成", failed: "未成功", cancelled: "已取消",
-};
+function accountHint(s: DeviceSummary) {
+  if (s.surface === "mobile") return;
+  if (!s.holder && s.needsEmail) return "验证持有人邮箱后管理影院";
+  if (s.expired) return "同步通行证已到期";
+  if (!s.passEnd || s.passEnd <= s.serverNow) return "同步通行证待开通";
+  if (!s.fresh && s.enabled) return "上次同步记录 · 请先刷新状态";
+  return "同步通行证 · 有效至 " + passDate(s.passEnd);
+}
 
 function pendingSyncNote(s: DeviceSummary): string {
   if (s.accountState === "wiping") return "正在清理云端副本。旧副本无法恢复。";
@@ -27,49 +31,34 @@ function pendingSyncNote(s: DeviceSummary): string {
   return "本机独立使用，确认后才会启用同步。";
 }
 
-function DriveSharing({ status }: { status: AccountView }) {
-  const { busy, run } = useCinemaAccount();
-  const [draft, setDraft] = useState<{ id: string; mode: SyncDriveCredentialMode }>();
-  return <ServiceBlock name="网盘共享设置" summary="" collapsible>
-    <DriveChoices drives={status.drives} modes={draft ? { [draft.id]: draft.mode } : {}} disabled={!!busy}
-      choose={(id, mode) => setDraft(mode === status.drives.find(d => d.storageId === id)?.mode ? undefined : { id, mode })} />
-    {draft && <>
-      <p className="m2-pref-note">{draft.mode === "local_override"
-        ? "切换后会清除本机的共享登录，需要在这台设备上重新登录该网盘。"
-        : "切换后会重新读取影院中的有效登录，本机的独立登录不会自动覆盖它。"}</p>
-      <div className="m2-sync-actions">
-        <button onClick={() => setDraft(undefined)}>取消</button>
-        <Button size="sm" disabled={!!busy} onClick={async () => {
-          if (await run({ op: "drive", storageId: draft.id, mode: draft.mode })) setDraft(undefined);
-        }}>确认切换</Button>
-      </div>
-    </>}
-  </ServiceBlock>;
-}
-
 export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const { summary, account, screen, open, run, busy, error, notice } = useCinemaAccount();
-  const status = account && account.revision >= initialStatus.revision ? account : initialStatus;
-  const s = summary && summary.revision >= status.revision ? summary : deviceSummary(status);
-  const lastRefreshedRevision = useRef(status.revision);
-  const [preparingTick, setPreparingTick] = useState(0);
+  const status = account && account.scope === summary?.scope &&
+    (account.scope !== initialStatus.scope || account.revision >= initialStatus.revision) ? account : initialStatus;
+  const s = summary && (summary.scope !== status.scope || summary.revision >= status.revision) ? summary : deviceSummary(status);
+  const lastRefreshed = useRef<{ scope: string; revision: number; detailsRevision?: string }>({
+    scope: status.scope,
+    revision: status.revision,
+    ...(status.detailsRevision ? { detailsRevision: status.detailsRevision } : {}),
+  });
+  usePreparingPoll(s.phase === "preparing" && !!s.preparingActive);
   useEffect(() => {
     if (!summary || summary.scope !== status.scope || screen || busy) return;
-    if (summary.revision > status.revision && summary.revision > lastRefreshedRevision.current) {
-      lastRefreshedRevision.current = summary.revision;
+    if (summary.detailsRevision && summary.detailsRevision === status.detailsRevision) return;
+    const prior = lastRefreshed.current;
+    const sameScope = prior.scope === summary.scope;
+    const detailsChanged = Boolean(summary.detailsRevision && summary.detailsRevision !== status.detailsRevision);
+    const shouldRefresh = (!sameScope || summary.revision > prior.revision || (summary.detailsRevision !== undefined && summary.detailsRevision !== prior.detailsRevision))
+      && (summary.revision > status.revision || detailsChanged);
+    if (shouldRefresh) {
+      lastRefreshed.current = {
+        scope: summary.scope,
+        revision: summary.revision,
+        ...(summary.detailsRevision ? { detailsRevision: summary.detailsRevision } : {}),
+      };
       void run({ op: "read" }, { silent: true });
     }
-  }, [summary, status.scope, status.revision, screen, busy, run]);
-  const pollPreparing = useEffectEvent(async () => {
-    if (screen || busy) return;
-    await run({ op: "read" }, { silent: true });
-    setPreparingTick(n => n + 1);
-  });
-  useEffect(() => {
-    if (screen || busy || s.phase !== "preparing" || !s.preparingActive) return;
-    const timer = setTimeout(() => { void pollPreparing(); }, 3000);
-    return () => clearTimeout(timer);
-  }, [screen, busy, s.phase, s.preparingActive, preparingTick]);
+  }, [summary, status.scope, status.revision, status.detailsRevision, screen, busy, run]);
   const daysLeft = Math.ceil(((s.passEnd ?? 0) - s.serverNow) / 86_400_000);
   const host = s.role === "host";
   const solo = !s.enabled && !s.holder && !s.needsEmail && s.phase !== "preview";
@@ -77,40 +66,16 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const full = s.used >= s.limit;
   const restricted = status.scope !== s.scope;
   const disabled = !!busy;
-  let accountNote: string | undefined;
-  if (s.holder) {
-    accountNote = status.email;
-  } else if (s.upgradeRequired) {
-    accountNote = "本机保留了上次同步的设备记录。";
-  } else if (s.needsEmail) {
-    if (!s.enabled) {
-      accountNote = "验证持有人邮箱后可继续设置影院。";
-    } else if (s.expired) {
-      accountNote = "验证持有人邮箱后可续费或管理影院账号。";
-    } else if (s.active) {
-      accountNote = "影院同步照常运行。验证持有人邮箱后，可调整网盘共享、续费、添加电视或移除设备。";
-    } else {
-      accountNote = "验证持有人邮箱后，可调整网盘共享、续费、添加电视或移除设备。";
-    }
-  } else {
-    accountNote = "本机为观影设备，尚未登录持有人账号。";
-  }
+  const manage = host || s.holder || (!s.enabled && s.needsEmail);
+  const normal = s.enabled && !s.legacy && s.phase === "mounted";
+  const update = s.active && s.fresh ? "sync" : "check";
+  const syncing = busy === "sync";
+  const canManageDrives = normal && s.holder && status.drives.length > 0 && !s.upgradeRequired;
 
   function renderSyncContent() {
-    if (s.upgradeRequired && s.enabled && !s.expired) {
-      return <div className="m2-sync-head" role="status">
-        <div><h2 className="m2-card-title">{CLIENT_UPGRADE_MESSAGE}</h2>
-          <p className="m2-pref-note">本机片库和待同步的播放进度已保留。更新后会自动重试。</p>
-          {s.lastSuccessAt && <p className="m2-pref-note">{syncTime(s)}</p>}
-        </div>
-        <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run({ op: "check" })}>
-          <RefreshCw size={14} />重新检查状态
-        </Button>
-      </div>;
-    }
     if (s.legacy) {
       return <>
-        <h2 className="m2-card-title">保留本机片库</h2>
+        <h3>保留本机片库</h3>
         <p className="m2-card-note">旧开发版同步已停止。请先核对本机片库，确认后再用邮箱重新加入或新建影院。邮箱不能恢复旧云端副本。</p>
         <Button disabled={disabled} onClick={() => open("retain")}>保留本机片库并继续</Button>
       </>;
@@ -120,8 +85,8 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
     }
     if (!s.enabled) {
       return <>
-        <h2 className="m2-card-title">{s.phase === "preview" ? "尚未确认加入影院" : "设备与同步"}</h2>
-        <p className="m2-card-note">{pendingSyncNote(s)}</p>
+        <h3>{s.phase === "preview" ? "尚未确认加入影院" : "连接影院"}</h3>
+        <p className="m2-pref-note">{s.needsEmail ? "验证持有人邮箱后可继续设置影院。" : pendingSyncNote(s)}</p>
         <div className="m2-sync-actions">
           <Button disabled={disabled} onClick={() => open(s.needsEmail ? "email" : "consent")}>{s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
           {s.holder && <button disabled={disabled} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
@@ -130,29 +95,26 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       </>;
     }
     if (s.phase === "preparing") {
-      const needsConsent = s.preparingError === "incomplete_snapshot";
-      const resumePreparing = async () => {
-        if (needsConsent) {
-          open(s.needsEmail ? "email" : "consent");
-          return;
-        }
-        await run({ op: "sync" });
-      };
+      const localChanged = s.preparingError === "local_changed";
+      const needsConsent = s.preparingError === "incomplete_snapshot" || localChanged;
       let preparingNote = "上次首次同步未能完成，可以继续把剩余内容上传到影院。";
       if (s.preparingActive) {
         preparingNote = "片库和外挂字幕正在后台加密上传到影院，完成后会自动进入已连接状态。";
+      } else if (localChanged) {
+        preparingNote = "本机片库在接管后发生变动，请重新确认合并范围或选择仅使用云端片库。";
       } else if (needsConsent) {
         preparingNote = "首次导入尚未完成，请重新确认网盘范围后继续上传。";
       }
       return <>
         <div className="m2-sync-head">
           <div>
-            <h2 className="m2-card-title">{s.preparingActive ? "正在首次同步片库" : "首次同步尚未完成"}</h2>
+            <h3>{s.preparingActive ? "正在首次同步片库" : "首次同步尚未完成"}</h3>
             <p className="m2-pref-note">{preparingNote}</p>
           </div>
-          {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled} onClick={() => void resumePreparing()}>
+          {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled}
+            onClick={() => void resumePreparing({ needsConsent, summary: s, open, run })}>
             <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />
-            {needsConsent ? "重新确认并上传" : "继续完成同步"}
+            {preparingActionLabel(localChanged, needsConsent)}
           </Button>}
         </div>
         {!s.preparingActive && !needsConsent && s.holder && <button type="button" className="m2-sync-safe" disabled={disabled}
@@ -160,76 +122,70 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         {!s.preparingActive && s.preparingError && !needsConsent && <p role="alert" className="m2-sync-error">{syncError(s.preparingError)}</p>}
       </>;
     }
-    const passLabel = s.surface === "mobile" ? "同步" : "同步通行证";
+    const idleActionLabel = update === "sync" ? "立即同步" : "重新检查状态";
+    const actionLabel = syncing ? "同步中" : idleActionLabel;
     return <>
-      <div className="m2-sync-head">
-        <div><h2 className="m2-card-title">影院设备 <small className="m2-tabular">{s.used} / {s.limit} 台</small></h2>
-          <p className="m2-pref-note">{syncTime(s)}</p></div>
-        <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run({ op: s.active ? "sync" : "check" })}>
-          <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />{s.active ? "立即同步" : "重新检查状态"}
+      <div className="sync-banner">
+        {s.roster.length > 0 && <div className="roster-logos" aria-hidden>
+          {(status.devices ?? []).slice(0, s.limit).map(d => {
+            const Icon = rosterIcon(d.kind);
+            return <span key={d.slot}><Icon size={23} /></span>;
+          })}
+        </div>}
+        <div>
+          <h3>影院设备　<span>{s.used} / {s.limit}</span></h3>
+          <small role="status">{syncing ? "正在同步片库…" : syncTime(s)}</small>
+        </div>
+        <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run({ op: update })}>
+          <RefreshCw size={15} aria-hidden className={syncing || busy === "check" ? "animate-spin motion-reduce:animate-none" : ""} />
+          {actionLabel}
         </Button>
       </div>
-      {(s.holder || host || s.needsEmail) && s.passEnd && !s.expired && daysLeft > 0 ? <div className="pass-line m2-tabular">
-        <Ticket size={17} aria-hidden />
-        <span>{s.fresh
-          ? <>{passLabel} <b>有效至 {localDate(s.passEnd)}</b> · 还剩 {daysLeft} 天</>
-          : <>{passLabel} · 上次同步记录 <b>{localDate(s.passEnd)}</b>（请先刷新状态）</>}</span>
-        {s.fresh
-          ? s.mayBill && <button type="button" disabled={disabled} onClick={() => open("checkout")}>续费</button>
-          : <button type="button" disabled={disabled} onClick={() => void run({ op: s.active ? "sync" : "check" })}>刷新状态</button>}
-      </div> : null}
       {warning === "expired" ? <div className="m2-sync-pause" role="status">
         <h3>同步已暂停 · 本机照常可用</h3>
         <p>片库、播放、找片和追更均可继续使用。手机和观影电脑已暂停访问。</p>
         {s.purgeAt && s.purgeAt > s.serverNow ? <p>云端副本保留至 {localDate(s.purgeAt)}。</p> : null}
-      </div> : <>
-        {!s.fresh && <p className="m2-pref-note">暂时无法联网，正在显示上次的设备记录。</p>}
-        <SyncRoster status={status} />
-        {s.draining ? <div className="m2-pref-row"><p>已暂停接单，等待新主机完成验证。</p>
-          <Button size="sm" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button></div>
-          : (s.canAddTv || s.canIssue) && <div className="m2-pref-row">
-            <div><h3>添加设备</h3><p className="m2-pref-note">{full ? `已满 ${s.limit} 台。添加电视时可选择替换一台设备。` : "电视用短码连接。手机可直接扫码加入影院。"}</p></div>
-            <div className="flex flex-wrap gap-2">
-              {s.canAddTv && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("tv")}><TvMinimal size={16} aria-hidden />添加电视</Button>}
-              {s.canIssue && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("quick")}><QrCode size={16} />显示快捷登录二维码</Button>}
-            </div>
-          </div>}
-      </>}
-      {s.holder && status.drives.length > 0 && <DriveSharing status={status} />}
-      {s.holder && !!status.orders?.length && <ServiceBlock name="跨设备获取队列" summary="" collapsible>
-        {status.orders.map(order => <div key={order.key} className="m2-pref-row"><div>{order.title} · {order.op === "replace" ? "换源" : "获取"}
-          <p className="m2-pref-note">{orders[order.state]} {order.message}</p></div>
-          {host && (order.state === "dispatched" || order.state === "waiting_for_device") && <Button variant="ghost" size="sm"
-            aria-label={`取消「${order.title}」的请求`} disabled={disabled} onClick={() => void run({ op: "cancel-order", key: order.key })}>取消</Button>}
-        </div>)}</ServiceBlock>}
+      </div> : !s.fresh && !s.upgradeRequired && <p role="status" className="m2-pref-note">暂时无法联网，正在显示上次的设备记录。</p>}
+      <SyncRoster status={status} />
+      {s.draining && host ? <div className="sync-actions">
+        <p role="status">已暂停接单，等待新主机完成验证。</p>
+        <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button>
+      </div> : s.canAddTv && <div className="sync-actions">
+        <Button size="sm" variant="secondary" disabled={disabled} onClick={e => open("tv", e.currentTarget)}>
+          <Tv size={16} aria-hidden />{full ? "替换电视" : "添加电视"}
+        </Button>
+        {!full && <Button size="sm" variant="secondary" disabled={disabled} onClick={e => open("quick", e.currentTarget)}>
+          <QrCode size={15} aria-hidden />快捷登录
+        </Button>}
+      </div>}
+      {warning === "soon" &&
+        <p className="sync-warning" role="status">同步通行证还剩 {daysLeft} 天，可在「管理影院」中续费。</p>}
+      {s.holder && !!status.orders?.length && <SyncLine name="跨设备获取队列" icon={ListOrdered} disabled={disabled}
+        onClick={e => open("orders", e.currentTarget, status)}><span>{status.orders.length} 项</span></SyncLine>}
     </>;
   }
 
-  if (restricted) return <p role="status">正在更新设备信息…</p>;
+  if (restricted || summary === null) return <p role="status">正在更新设备信息…</p>;
   return <div className="m2-sync-panel" aria-busy={disabled}>
-    {s.upgradeRequired && (!s.enabled || s.expired) && <p role="status" className="m2-pref-note">{CLIENT_UPGRADE_MESSAGE}</p>}
-    {renderSyncContent()}
-    {!solo && !s.legacy && <div className="m2-sync-settings-account">
-      <div className="m2-pref-row">
-        <MonitorSmartphone className="shrink-0" size={21} />
-        <div className="min-w-0 flex-1"><h3>影院持有人账号</h3>
-          <p className="m2-pref-note">{accountNote}</p>
-        </div>
-        {s.mayBill && s.enabled && s.expired && <Button size="sm" variant="primary"
-          disabled={disabled} onClick={() => open("checkout")}>前往续费</Button>}
-        {!s.holder && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => open("email")}>
-          {s.enabled && s.needsEmail ? "验证邮箱" : "用邮箱登录"}
-        </Button>}
-      </div>
-      <div className="m2-sync-actions">
-        <button disabled={disabled} onClick={() => open("leave")}>{leaveLabel(s)}</button>
-        <button disabled={disabled} onClick={() => open("privacy")}>数据与隐私</button>
-      </div>
-      {host && s.holder && <button className="m2-sync-danger" disabled={disabled} onClick={() => open("wipe")}>清空云端数据</button>}
-      {s.holder && <button className="m2-sync-danger" disabled={disabled} onClick={() => open("delete")}>注销账号</button>}
-    </div>}
+    <div className="setting-heading"><h2>多端同步</h2></div>
+    {s.upgradeRequired && <p role="status" className="m2-pref-note">{CLIENT_UPGRADE_MESSAGE}。本机片库和待同步的播放进度已保留。</p>}
     {s.deletionPending && <button className="m2-sync-safe" disabled={disabled} onClick={() => open("receipt")}>查看注销清理进度</button>}
     {status.remoteReleasePending && <p role="status" className="m2-pref-note">本机已退出。尚未确认远端席位释放。</p>}
+    {renderSyncContent()}
+    {!solo && !s.legacy && <section className="sync-section">
+      <h3>共享与隐私</h3>
+      {canManageDrives && <SyncLine name="网盘共享" icon={CloudCheck} hint="组内共用或仅本机登录"
+        disabled={disabled} onClick={e => open("sharing", e.currentTarget, status)} />}
+      <SyncLine name="数据与隐私" icon={LockKeyhole} hint="原始聊天和附件保留在各自设备。"
+        disabled={disabled} onClick={e => open("privacy", e.currentTarget)} />
+      {!manage && s.enabled && s.needsEmail &&
+        <SyncLine name="验证持有人邮箱" icon={Mail} hint="重新验证后可恢复管理权限"
+          disabled={disabled} onClick={e => open("email", e.currentTarget)} />}
+      {manage
+        ? <SyncLine name="管理影院" icon={UserRound} hint={accountHint(s)} disabled={disabled}
+            onClick={e => open("account", e.currentTarget, status)} />
+        : <SyncLine name="退出这座影院" icon={LogOut} disabled={disabled} onClick={e => open("leave", e.currentTarget)} />}
+    </section>}
     {!screen && error && <p role="alert" className="m2-sync-error">{error}</p>}
     {!screen && notice && <p role="status" className="m2-sync-feedback">{notice}</p>}
   </div>;

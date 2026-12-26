@@ -70,6 +70,7 @@ export type SyncOrderViewState =
 
 export interface SyncOrderView {
   key: string;
+  canCancel?: boolean;
   title: string;
   op: "track" | "replace";
   state: SyncOrderViewState;

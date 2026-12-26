@@ -34,7 +34,7 @@ export function describeAcquisitionReceipt(receipt: RemoteAcquisitionReceipt): s
   }
 }
 
-export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 设备与同步」中恢复为本机独立使用或重新加入同步组。";
+export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 多端同步」中恢复为本机独立使用或重新加入同步组。";
 const unavailable: Record<AcquisitionUnavailableCode, string> = {
   no_primary: "同步组里还没有主处理设备，请先将常开的那台电脑或主路由设为「主处理设备」。",
   no_connector_in_group: "同步组的主处理设备尚未配置可用的资源连接器。",
@@ -395,7 +395,7 @@ export function viewOrders(rows: readonly SyncStateRow[], roster: readonly Roste
     const state = ticket.state === "claimed" ? isTicketClaimLive(ticket, now) ? "running" : "waiting_for_device"
       : ticket.state === "queued" ? ticket.targetDeviceId ? "dispatched" : "waiting_for_device" : ticket.state;
     return [{ key: row.logicalKey, title: ticket.target.title, op: ticket.op === "replace" ? "replace" : "track",
-      state, executorLabel: label(ticket.holderDeviceId ?? ticket.targetDeviceId), requestedByLabel: label(ticket.requestedBy),
+      state, canCancel: ticket.state === "queued", executorLabel: label(ticket.holderDeviceId ?? ticket.targetDeviceId), requestedByLabel: label(ticket.requestedBy),
       since: ticket.requestedAt, ...(ticket.outcome?.message ? { message: ticket.outcome.message } : {}) } satisfies SyncOrderView];
   }).sort((a, b) => b.since - a.since);
 }
