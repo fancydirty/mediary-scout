@@ -240,8 +240,12 @@ export async function POST(request: NextRequest) {
       ...(matchEpisodeCode ? { matchEpisodeCode } : {}),
     });
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "";
+    if (rawMsg.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")) {
+      return subtitleError("invalid_file");
+    }
     return NextResponse.json(
-      { ok: false, error: err instanceof Error ? err.message : "导入字幕失败，请稍后重试" },
+      { ok: false, error: rawMsg || "导入字幕失败，请稍后重试" },
       { status: 422, headers: SUBTITLE_NO_STORE },
     );
   }
@@ -255,6 +259,9 @@ export async function POST(request: NextRequest) {
   } catch {
     subtitlesPayload = undefined;
   }
+  const friendlyError = result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")
+    ? "这份字幕没有匹配的剧集或有效台词，请换一份。"
+    : result.error;
   return NextResponse.json(
     {
       ok: result.status === "succeeded",
@@ -265,7 +272,8 @@ export async function POST(request: NextRequest) {
       skippedCount: result.skippedCount,
       episodes: result.episodes,
       ...(result.warning ? { warning: result.warning } : {}),
-      ...(result.error ? { error: result.error } : {}),
+      ...(result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT") ? { code: "invalid_file" } : {}),
+      ...(friendlyError ? { error: friendlyError } : {}),
       ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
     },
     { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },

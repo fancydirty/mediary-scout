@@ -283,10 +283,12 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
   it("ingests assrt whole-package ZIP archives via createLocalSubtitleLandingPort and matches all episodes", async () => {
     const tmpDir = await makeTempDir();
     const repository = new InMemoryWorkflowRepository();
+    const validAss = (line: string) =>
+      `[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,${line}\n`;
     const zip = buildTestZip([
-      { name: "Show.S01E01.chs&eng.ass", data: Buffer.from("[Script Info]\nE01\n"), compress: true },
-      { name: "Show.S01E02.chs&eng.ass", data: Buffer.from("[Script Info]\nE02\n"), compress: true },
-      { name: "Show.S02E01.chs&eng.ass", data: Buffer.from("[Script Info]\nS02\n"), compress: true },
+      { name: "Show.S01E01.chs&eng.ass", data: Buffer.from(validAss("E01")), compress: true },
+      { name: "Show.S01E02.chs&eng.ass", data: Buffer.from(validAss("E02")), compress: true },
+      { name: "Show.S02E01.chs&eng.ass", data: Buffer.from(validAss("S02")), compress: true },
     ]);
 
     const port = createLocalSubtitleLandingPort({
@@ -340,8 +342,10 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
     expect(assrtRes.status).toBe("succeeded");
     expect(assrtRes.landedCount).toBe(2);
 
+    const validAss = (line: string) =>
+      `[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,${line}\n`;
     const zipUpload = buildTestZip([
-      { name: "Show.S01E05.cht.ass", data: Buffer.from("[Script Info]\nE05\n"), compress: true },
+      { name: "Show.S01E05.cht.ass", data: Buffer.from(validAss("E05")), compress: true },
     ]);
     const uploadRes = await ingestUploadedSubtitlePayload({
       repository,
@@ -635,12 +639,14 @@ describe("local-subtitles — persistence, SHA-256 deduplication, assrt & upload
 
     // 1. Two pattern-matched CHS ASS files for E01 -> ambiguous (neither saved!), loose `03.ass` -> unmatched,
     //    while distinct `.sc.ass` + `.tc.ass` for E02 both land cleanly.
+    const validAss = (line: string) =>
+      `[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,${line}\n`;
     const zip = buildTestZip([
-      { name: "SeasonA/[Group][Show][01][CHS].ass", data: Buffer.from("[Script Info]\nA\n"), compress: false },
-      { name: "SeasonB/[Other][Show][01][CHS].ass", data: Buffer.from("[Script Info]\nB\n"), compress: false },
-      { name: "03.ass", data: Buffer.from("[Script Info]\nLoose\n"), compress: false },
-      { name: "[Group][Show][02].sc.ass", data: Buffer.from("[Script Info]\nE02 SC\n"), compress: false },
-      { name: "[Group][Show][02].tc.ass", data: Buffer.from("[Script Info]\nE02 TC\n"), compress: false },
+      { name: "SeasonA/[Group][Show][01][CHS].ass", data: Buffer.from(validAss("A")), compress: false },
+      { name: "SeasonB/[Other][Show][01][CHS].ass", data: Buffer.from(validAss("B")), compress: false },
+      { name: "03.ass", data: Buffer.from(validAss("Loose")), compress: false },
+      { name: "[Group][Show][02].sc.ass", data: Buffer.from(validAss("E02 SC")), compress: false },
+      { name: "[Group][Show][02].tc.ass", data: Buffer.from(validAss("E02 TC")), compress: false },
     ]);
 
     const res = await ingestAssrtSubtitlePackage({
@@ -872,4 +878,59 @@ it("does not rename live subtitle to .del when delete signal is already aborted"
   })).rejects.toThrow();
   const onDisk = await readFile(path.join(rootDir, subtitle.storageKey), "utf8");
   expect(onDisk).toContain("正文");
+});
+
+it("rejects non-timed SRT and stub PGS on upload and Assrt import even without matchEpisodeCodes (B4)", async () => {
+  const rootDir = await makeTempDir();
+  const repository = new InMemoryWorkflowRepository();
+  const fakeSrt = Buffer.from("plain text without any timing cues\n", "utf8");
+  const uploadRes = await ingestUploadedSubtitlePayload({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 93,
+    mediaType: "tv",
+    defaultSeasonNumber: 1,
+    targetSeasonNumber: 1,
+    targetEpisodeCode: "S01E01",
+    fileName: "Show.S01E01.en.srt",
+    data: fakeSrt,
+  });
+  expect(uploadRes.status).toBe("failed");
+  expect(uploadRes.landedCount).toBe(0);
+  expect(await repository.listAllLocalSubtitles!("acct")).toHaveLength(0);
+
+  const assrtRes = await ingestAssrtSubtitlePackage({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 93,
+    mediaType: "tv",
+    candidateId: 55,
+    defaultSeasonNumber: 1,
+    targetSeasonNumber: 1,
+    targetEpisodeCode: "S01E01",
+    files: [{ filename: "Show.S01E01.en.srt", url: "https://assrt.test/fake.srt", inlineText: "not a subtitle" }],
+  });
+  expect(assrtRes.status).toBe("failed");
+  expect(assrtRes.landedCount).toBe(0);
+  expect(await repository.listAllLocalSubtitles!("acct")).toHaveLength(0);
+
+  const validZip = buildTestZip([
+    { name: "Show.S01E01.en.srt", data: Buffer.from("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), compress: true },
+    { name: "Show.S01E02.en.srt", data: fakeSrt, compress: true },
+  ]);
+  const zipRes = await ingestUploadedSubtitlePayload({
+    repository,
+    rootDir,
+    accountId: "acct",
+    tmdbId: 93,
+    mediaType: "tv",
+    defaultSeasonNumber: 1,
+    fileName: "Show.S01.zip",
+    data: validZip,
+  });
+  expect(zipRes.status).toBe("succeeded");
+  expect(zipRes.landedCount).toBe(1);
+  expect(zipRes.skippedCount).toBe(1);
 });

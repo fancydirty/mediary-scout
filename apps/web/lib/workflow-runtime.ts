@@ -3179,6 +3179,30 @@ export async function ensureVirtualEmbyTmdbEnrichment(
   });
 }
 
+/** On-demand person biography & known-works lookup via the protected TMDB access chain.
+ *  Bounded timeout; callers must verify credits membership before invoking. */
+export async function fetchTmdbPersonDetails(
+  accountId: string,
+  personId: number,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<import("@media-track/workflow").TmdbPersonDetail | null> {
+  if (
+    isDemoMode() ||
+    !accountId ||
+    accountId === UNAUTHENTICATED_ACCOUNT_ID ||
+    !Number.isSafeInteger(personId) ||
+    personId <= 0
+  ) {
+    return null;
+  }
+  const repository = getWorkflowRepository();
+  const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId, repository));
+  const provider = createTmdbMetadataProvider(accesses);
+  const timeout = AbortSignal.timeout(options?.timeoutMs ?? 2_500);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return provider.getPersonDetails(personId, { signal });
+}
+
 /** Background progressive warmer for TMDB cinema metadata cache (`genres`, `runtimeMinutes`,
  *  ratings, cast, season posters, episode titles/stills). Powers Spaces mood/runtime curation,
  *  MediaDetailSheet, AND Virtual Emby — so it warms politely regardless of whether Virtual Emby

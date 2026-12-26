@@ -29,6 +29,9 @@ const MIN_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB floor
 const DIRECT_FETCH_TIMEOUT_MS = 1_800;
 const PROXY_FETCH_TIMEOUT_MS = 6_000;
 const DIRECT_UNREACHABLE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+const PROXY_RATE_LIMIT_DEFAULT_MS = 30 * 1000; // 30 seconds default when 429 omits Retry-After
+const MIN_RATE_LIMIT_BACKOFF_MS = 5 * 1000; // 5 seconds
+const MAX_RATE_LIMIT_BACKOFF_MS = 10 * 60 * 1000; // 10 minutes
 const NOT_FOUND_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 const MTIME_TOUCH_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 const DEFAULT_EVICT_EVERY_WRITES = 40;
@@ -190,14 +193,30 @@ async function readBoundedResponseBytes(response: Response, maxBytes: number): P
 type UpstreamFetchAttempt =
   | { kind: "ok"; data: Buffer; contentType: "image/jpeg" | "image/png" | "image/webp" }
   | { kind: "not_found" }
+  | { kind: "rate_limited"; retryAfterMs: number }
   | { kind: "rejected" }
   | { kind: "failed" };
 
 type UpstreamHeadAttempt =
   | { kind: "ok"; contentType: string; contentLength: number | null }
   | { kind: "not_found" }
+  | { kind: "rate_limited"; retryAfterMs: number }
   | { kind: "rejected" }
   | { kind: "failed" };
+
+function parseRetryAfterMs(header: string | null, nowMs: number): number {
+  const raw = header?.trim() ?? "";
+  let ms = PROXY_RATE_LIMIT_DEFAULT_MS;
+  if (/^\d+$/.test(raw)) {
+    ms = Number(raw) * 1000;
+  } else if (raw) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) {
+      ms = parsed - nowMs;
+    }
+  }
+  return Math.max(MIN_RATE_LIMIT_BACKOFF_MS, Math.min(MAX_RATE_LIMIT_BACKOFF_MS, Number.isFinite(ms) ? ms : PROXY_RATE_LIMIT_DEFAULT_MS));
+}
 
 const ABANDONED_TMP_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -219,8 +238,18 @@ export class LocalTmdbImageCache {
   private readonly headInFlight = new Map<string, Promise<LocalTmdbImageHeadResult>>();
   private readonly notFoundUntil = new Map<string, number>();
   private directCooldownUntilMs = 0;
+  private directRateLimitUntilMs = 0;
+  private proxyRateLimitUntilMs = 0;
   private writesSinceEvict = 0;
   private evictionRunning = false;
+
+  private isDirectBlocked(nowMs: number): boolean {
+    return nowMs < this.directCooldownUntilMs || nowMs < this.directRateLimitUntilMs;
+  }
+
+  private isProxyBlocked(nowMs: number): boolean {
+    return nowMs < this.proxyRateLimitUntilMs;
+  }
 
   constructor(options: LocalTmdbImageCacheOptions) {
     this.rootAbs = path.resolve(options.rootDir);
@@ -265,6 +294,11 @@ export class LocalTmdbImageCache {
       if (response.status === 404) {
         await response.body?.cancel().catch(() => undefined);
         return { kind: "not_found" };
+      }
+      if (response.status === 429) {
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), this.now());
+        await response.body?.cancel().catch(() => undefined);
+        return { kind: "rate_limited", retryAfterMs };
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
@@ -387,6 +421,9 @@ export class LocalTmdbImageCache {
       await response.body?.cancel().catch(() => undefined);
       this.signal?.throwIfAborted();
       if (response.status === 404) return { kind: "not_found" };
+      if (response.status === 429) {
+        return { kind: "rate_limited", retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after"), this.now()) };
+      }
       if (!response.ok) return { kind: "failed" };
       const ct = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
       if (ct !== "image/jpeg" && ct !== "image/png" && ct !== "image/webp") {
@@ -434,11 +471,23 @@ export class LocalTmdbImageCache {
       return existingHead;
     }
 
-    const job = (async (): Promise<LocalTmdbImageHeadResult> => {
+    if (this.explicitImageBaseUrl && this.isProxyBlocked(nowMs)) {
+      return { kind: "upstream_error" };
+    }
+    if (!this.explicitImageBaseUrl && this.isDirectBlocked(nowMs) && this.isProxyBlocked(nowMs)) {
+      return { kind: "upstream_error" };
+    }
+
+    let job!: Promise<LocalTmdbImageHeadResult>;
+    job = (async (): Promise<LocalTmdbImageHeadResult> => {
       try {
         if (this.explicitImageBaseUrl) {
           const res = await this.headFromUrl(`${this.explicitImageBaseUrl}/${size}/${fileName}`, this.proxyTimeoutMs);
           if (res.kind === "ok") return { ...res, source: "explicit" };
+          if (res.kind === "rate_limited") {
+            this.proxyRateLimitUntilMs = Math.max(this.proxyRateLimitUntilMs, this.now() + res.retryAfterMs);
+            return { kind: "upstream_error" };
+          }
           if (res.kind === "not_found") {
             this.recordNotFound(key, this.now());
             return { kind: "not_found" };
@@ -448,7 +497,7 @@ export class LocalTmdbImageCache {
 
         let directConfirmedNotFound = false;
         let directAttempted = false;
-        if (this.now() >= this.directCooldownUntilMs) {
+        if (!this.isDirectBlocked(this.now())) {
           directAttempted = true;
           const directRes = await this.headFromUrl(
             `${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`,
@@ -460,28 +509,35 @@ export class LocalTmdbImageCache {
           }
           if (directRes.kind === "not_found") {
             directConfirmedNotFound = true;
+          } else if (directRes.kind === "rate_limited") {
+            this.directRateLimitUntilMs = Math.max(this.directRateLimitUntilMs, this.now() + directRes.retryAfterMs);
           } else if (directRes.kind === "rejected") {
             // Direct upstream responded cleanly with an oversized/empty image; do not enter
             // cooldown and do not waste a proxy request on the same unacceptable image.
             return { kind: "upstream_error" };
           } else if (directRes.kind === "failed") {
-            this.directCooldownUntilMs = this.now() + this.directCooldownMs;
+            this.directCooldownUntilMs = Math.max(this.directCooldownUntilMs, this.now() + this.directCooldownMs);
           }
         }
 
+        if (this.isProxyBlocked(this.now())) return { kind: "upstream_error" };
         const proxySize = mapSizeForTmdbProxy(size);
         const proxyRes = await this.headFromUrl(
           `${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`,
           this.proxyTimeoutMs,
         );
         if (proxyRes.kind === "ok") return { ...proxyRes, source: "proxy" };
+        if (proxyRes.kind === "rate_limited") {
+          this.proxyRateLimitUntilMs = Math.max(this.proxyRateLimitUntilMs, this.now() + proxyRes.retryAfterMs);
+          return { kind: "upstream_error" };
+        }
         if (proxyRes.kind === "not_found" && (directConfirmedNotFound || !directAttempted)) {
           this.recordNotFound(key, this.now());
           return { kind: "not_found" };
         }
         return { kind: "upstream_error" };
       } finally {
-        this.headInFlight.delete(key);
+        if (this.headInFlight.get(key) === job) this.headInFlight.delete(key);
       }
     })();
 
@@ -643,13 +699,25 @@ export class LocalTmdbImageCache {
       return existingJob;
     }
 
-    const job = (async (): Promise<LocalTmdbImageResult> => {
+    if (this.explicitImageBaseUrl && this.isProxyBlocked(nowMs)) {
+      return { kind: "upstream_error" };
+    }
+    if (!this.explicitImageBaseUrl && this.isDirectBlocked(nowMs) && this.isProxyBlocked(nowMs)) {
+      return { kind: "upstream_error" };
+    }
+
+    let job!: Promise<LocalTmdbImageResult>;
+    job = (async (): Promise<LocalTmdbImageResult> => {
       try {
         if (this.explicitImageBaseUrl) {
           const explicitUrl = `${this.explicitImageBaseUrl}/${size}/${fileName}`;
           const res = await this.fetchFromUrl(explicitUrl, this.proxyTimeoutMs);
           if (res.kind === "ok") {
             return await this.finishUpstreamSuccess(filePath, res, "explicit");
+          }
+          if (res.kind === "rate_limited") {
+            this.proxyRateLimitUntilMs = Math.max(this.proxyRateLimitUntilMs, this.now() + res.retryAfterMs);
+            return { kind: "upstream_error" };
           }
           if (res.kind === "not_found") {
             this.recordNotFound(key, this.now());
@@ -663,7 +731,7 @@ export class LocalTmdbImageCache {
         const currentNow = this.now();
         let directConfirmedNotFound = false;
         let directAttempted = false;
-        if (currentNow >= this.directCooldownUntilMs) {
+        if (!this.isDirectBlocked(currentNow)) {
           directAttempted = true;
           const directUrl = `${TMDB_DIRECT_IMAGE_BASE_URL}/${size}/${fileName}`;
           const directRes = await this.fetchFromUrl(directUrl, this.directTimeoutMs);
@@ -673,22 +741,29 @@ export class LocalTmdbImageCache {
           }
           if (directRes.kind === "not_found") {
             directConfirmedNotFound = true;
+          } else if (directRes.kind === "rate_limited") {
+            this.directRateLimitUntilMs = Math.max(this.directRateLimitUntilMs, this.now() + directRes.retryAfterMs);
           } else if (directRes.kind === "rejected") {
             // Per-image rejection (oversized / empty) leaves direct enabled and skips proxy.
             return { kind: "upstream_error" };
           } else if (directRes.kind === "failed") {
             // Timeout, reset, or ISP hijack page → enter cooldown so mainland users skip
             // waiting 1.8s on every subsequent cold poster.
-            this.directCooldownUntilMs = this.now() + this.directCooldownMs;
+            this.directCooldownUntilMs = Math.max(this.directCooldownUntilMs, this.now() + this.directCooldownMs);
           }
         }
 
+        if (this.isProxyBlocked(this.now())) return { kind: "upstream_error" };
         // Proxy fallback: fetch ONCE through tmdb-proxy, then persist permanently to disk.
         const proxySize = mapSizeForTmdbProxy(size);
         const proxyUrl = `${this.proxyBaseOrigin}/img/t/p/${proxySize}/${fileName}`;
         const proxyRes = await this.fetchFromUrl(proxyUrl, this.proxyTimeoutMs);
         if (proxyRes.kind === "ok") {
           return await this.finishUpstreamSuccess(filePath, proxyRes, "proxy");
+        }
+        if (proxyRes.kind === "rate_limited") {
+          this.proxyRateLimitUntilMs = Math.max(this.proxyRateLimitUntilMs, this.now() + proxyRes.retryAfterMs);
+          return { kind: "upstream_error" };
         }
         if (proxyRes.kind === "not_found") {
           // Only treat as authoritative 404 when corroborated by both channels (or when direct
@@ -702,7 +777,7 @@ export class LocalTmdbImageCache {
         }
         return { kind: "upstream_error" };
       } finally {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(key) === job) this.inFlight.delete(key);
       }
     })();
 

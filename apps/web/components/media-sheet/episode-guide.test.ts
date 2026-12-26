@@ -75,10 +75,13 @@ vi.mock("../ui/dialog", () => ({
     return createElement("div", { "data-dialog-size": size ?? "default", className, ...rest }, children);
   },
   DialogTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
+  DialogClose: ({ children }: { children?: ReactNode }) => createElement("span", null, children),
 }));
 
 import { MediaDetailSheet } from "../media-detail-sheet";
 import { EpisodeGuide } from "./episode-guide";
+import { Credits } from "./title-artwork";
+import { ArtworkLruCache, artworkSnapshot } from "./artwork-snapshot";
 import {
   currentShanghaiYear,
   formatMonthDayLabel,
@@ -718,5 +721,247 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("renders 4-column still grid cards, independent stills, neutral missing-still placeholders, and clickable circular cast without demo UI", () => {
+    const fixture = makeDarkSummonerFixture();
+    fixture.credits = [
+      { id: 101, name: "杉田智和", role: "佐佐木", type: "Actor", profilePath: "/a1.jpg" },
+      { id: 102, name: "悠木碧", role: "小哔", type: "Actor", profilePath: "/a2.jpg" },
+      { id: 103, name: "鬼头明里", role: "邻家女孩", type: "Actor", profilePath: null },
+      { id: 104, name: "高桥李依", role: "星崎", type: "Actor", profilePath: "/a4.jpg" },
+      { id: 201, name: "伊部勇志", role: "导演", type: "Director", profilePath: null },
+    ];
+    mockMediaTarget = { tmdbId: 99001, mediaType: "anime" };
+    const html = renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+
+    // Hero places synopsis before launch buttons, and removes split caption-only button.
+    const heroSlice = html.split('data-testid="sheet-episode-guide"')[0]!;
+    expect(heroSlice).toContain("m2-detail-hero");
+    expect(heroSlice.indexOf("m2-synopsis")).toBeGreaterThan(-1);
+    expect(heroSlice.indexOf("m2-synopsis")).toBeLessThan(heroSlice.indexOf("m2-launch"));
+    expect(heroSlice).not.toContain("rounded-l-none");
+
+    // 4-column still grid replaces old single-column rows.
+    expect(html).toContain("m2-episode-grid");
+    expect(html).toContain("m2-chapter-thumb");
+    expect(html).not.toContain("m2-episode-row");
+    expect(html).toContain("/api/tmdb-image/w342/still_1.jpg");
+    expect(html).toContain("/api/tmdb-image/w342/still_2.jpg");
+    expect(html).toContain('class="m2-chapter-placeholder m2-tabular"');
+
+    // 4-column clickable circular cast buttons replace static portrait list.
+    expect(html).toContain("m2-cast-row");
+    expect(html).toContain('data-act="cast-0"');
+    expect(html).toContain('data-person-id="101"');
+    expect(html).toContain('data-act="cast-3"');
+    expect(html).toContain("导演　伊部勇志");
+    expect(html).not.toMatch(/本机影视资料|本机已缓存|用在哪儿|试用示例文件|预演条件/);
+  });
+
+  it("keeps bounded L1 artwork LRU strictly public, separates S0 from title, and purges on scope change", () => {
+    const cache = new ArtworkLruCache(2, 2);
+    const makeItem = (tmdbId: number, kind: "movie" | "tv" = "tv") => {
+      const f = makeDarkSummonerFixture();
+      f.view.tmdbId = tmdbId;
+      if (f.view.kind === "tv" && kind === "tv") {
+        f.view.seasons.unshift({
+          ...f.view.seasons[0]!,
+          seasonNumber: 0,
+          episodes: [{ ...f.view.seasons[0]!.episodes[0]!, episodeCode: "S00E01", stillPath: "/special0.jpg" }],
+        });
+      }
+      f.playbackTokens = { secret_tok: "never-cache" };
+      f.subtitles = [{ ...f.subtitles[0]!, id: "never-cache-sub" }];
+      return f;
+    };
+
+    const s1 = artworkSnapshot(makeItem(1), "scope-A");
+    const s2 = artworkSnapshot(makeItem(2), "scope-A");
+    const s3 = artworkSnapshot(makeItem(3), "scope-A");
+    expect("playbackTokens" in s1).toBe(false);
+    expect("subtitles" in s1).toBe(false);
+    expect(s1.episodes.get("0:S00E01")?.stillPath).toBe("/special0.jpg");
+    expect(s1.episodes.get("1:S01E01")?.stillPath).toBe("/still_1.jpg");
+
+    cache.setTitle(s1);
+    cache.setTitle(s2);
+    // Touch s1 so s2 is LRU evicted when s3 is added.
+    expect(cache.getTitle({ tmdbId: 1, mediaType: "tv" }, "scope-A")?.tmdbId).toBe(1);
+    cache.setTitle(s3);
+    expect(cache.size.titles).toBe(2);
+    expect(cache.getTitle({ tmdbId: 2, mediaType: "tv" }, "scope-A")).toBeNull();
+    expect(cache.getTitle({ tmdbId: 1, mediaType: "tv" }, "scope-A")?.tmdbId).toBe(1);
+
+    // Changing scope wipes all old-scope entries immediately.
+    cache.syncScope("scope-B");
+    expect(cache.size.titles).toBe(0);
+    expect(cache.getTitle({ tmdbId: 1, mediaType: "tv" }, "scope-A")).toBeNull();
+  });
+
+  it("renders Credits standalone with clickable cast buttons and special season S00 label", () => {
+    const html = renderToStaticMarkup(
+      createElement(Credits, {
+        tmdbId: 42,
+        mediaType: "anime",
+        title: "佐佐木与文鸟小哔",
+        people: [
+          { id: 1, name: "杉田智和", role: "佐佐木", type: "Actor", profilePath: "/s.jpg" },
+          { id: 2, name: "悠木碧", role: "小哔", type: "Actor", profilePath: "/y.jpg" },
+        ],
+      }),
+    );
+    expect(html).toContain('data-act="cast-0"');
+    expect(html).toContain('data-act="cast-1"');
+    expect(html).toContain("配音 · 佐佐木");
+
+    const baseSeason = (makeDarkSummonerFixture().view as TitleHubView).seasons[0]!;
+    const specialSeason: TitleHubSeason = { ...baseSeason, seasonNumber: 0, tracked: false, episodes: [] };
+    const s0Html = renderToStaticMarkup(
+      createElement(EpisodeGuide, {
+        showTitle: "测试剧集",
+        seasons: [specialSeason, baseSeason],
+        currentSeason: specialSeason,
+        acquiring: false,
+        busyAction: null,
+        playbackTokens: {},
+        progressByEpisode: {},
+        isDemo: false,
+        playbackEnabled: true,
+        playbackIndexRepairable: false,
+        isIndexingPlayback: false,
+        onSelectSeason: vi.fn(),
+        onAcquireSeason: vi.fn(),
+        onPlayEpisode: vi.fn(),
+      }),
+    );
+    expect(s0Html).toContain("特别篇");
+    expect(s0Html).toContain("获取特别篇");
+  });
+
+  it("peekTitle reads without mutating LRU order or clearing cache across scopes", () => {
+    const cache = new ArtworkLruCache(2, 2);
+    const makeSnap = (tmdbId: number) => {
+      const f = makeDarkSummonerFixture();
+      f.view.tmdbId = tmdbId;
+      return artworkSnapshot(f, "scope-A");
+    };
+    cache.setTitle(makeSnap(1));
+    cache.setTitle(makeSnap(2));
+    // Peeking id=1 must NOT promote id=1 above id=2.
+    expect(cache.peekTitle("scope-A", { tmdbId: 1, mediaType: "tv" })?.tmdbId).toBe(1);
+    // Peeking wrong scope must NOT clear scope-A entries.
+    expect(cache.peekTitle("scope-B", { tmdbId: 1, mediaType: "tv" })).toBeNull();
+    expect(cache.size.titles).toBe(2);
+    // Inserting id=3 must evict id=1 (the true LRU entry), NOT id=2.
+    cache.setTitle(makeSnap(3));
+    expect(cache.peekTitle("scope-A", { tmdbId: 1, mediaType: "tv" })).toBeNull();
+    expect(cache.peekTitle("scope-A", { tmdbId: 2, mediaType: "tv" })?.tmdbId).toBe(2);
+  });
+
+  it("projects only allowlisted public credit fields into ArtworkSnapshot and omits unused revision key segment (M3)", async () => {
+    const { titleArtworkKey, personArtworkKey } = await import("./artwork-snapshot");
+    const fixture = makeDarkSummonerFixture();
+    fixture.credits = [
+      { id: 7, name: "Actor A", role: "Lead", type: "Actor", profilePath: "/a.jpg", privateNote: "leak" } as never,
+    ];
+    const snap = artworkSnapshot(fixture, "scope-A");
+    expect(Object.keys(snap.credits[0]!).sort()).toEqual(["id", "name", "profilePath", "role", "type"]);
+    expect("privateNote" in snap.credits[0]!).toBe(false);
+    expect(titleArtworkKey({ scope: "scope-A", kind: "tv", tmdbId: 42 }).split("\0")).toEqual([
+      "scope-A", "zh-CN", "tv", "42", "title",
+    ]);
+    expect(personArtworkKey({ scope: "scope-A", kind: "tv", tmdbId: 42, personId: 7 }).split("\0")).toEqual([
+      "scope-A", "zh-CN", "tv", "42", "person:7",
+    ]);
+  });
+
+  it("removes aria-pressed from episode play buttons and sets aria-current only for explicit currentEpisodeNumber", () => {
+    const baseSeason = (makeDarkSummonerFixture().view as TitleHubView).seasons[0]!;
+    const season: TitleHubSeason = {
+      ...baseSeason,
+      episodes: [
+        { ...baseSeason.episodes[5]!, episodeCode: "S01E01", embyItemId: "ep_1" },
+        { ...baseSeason.episodes[6]!, episodeCode: "S01E02", embyItemId: "ep_2" },
+      ],
+    };
+    const withoutCurrent = renderToStaticMarkup(
+      createElement(EpisodeGuide, {
+        showTitle: "测试剧集",
+        seasons: [season],
+        currentSeason: season,
+        selectedEpisodeNumber: 1,
+        acquiring: false,
+        busyAction: null,
+        playbackTokens: { ep_1: "t1", ep_2: "t2" },
+        progressByEpisode: {},
+        isDemo: false,
+        playbackEnabled: true,
+        playbackIndexRepairable: false,
+        isIndexingPlayback: false,
+        onSelectSeason: vi.fn(),
+        onAcquireSeason: vi.fn(),
+        onPlayEpisode: vi.fn(),
+      }),
+    );
+    expect(withoutCurrent).not.toContain('aria-pressed="true" aria-label="播放');
+    expect(withoutCurrent).not.toContain('aria-current="true"');
+
+    const withCurrent = renderToStaticMarkup(
+      createElement(EpisodeGuide, {
+        showTitle: "测试剧集",
+        seasons: [season],
+        currentSeason: season,
+        selectedEpisodeNumber: 1,
+        currentEpisodeNumber: 2,
+        acquiring: false,
+        busyAction: null,
+        playbackTokens: { ep_1: "t1", ep_2: "t2" },
+        progressByEpisode: {},
+        isDemo: false,
+        playbackEnabled: true,
+        playbackIndexRepairable: false,
+        isIndexingPlayback: false,
+        onSelectSeason: vi.fn(),
+        onAcquireSeason: vi.fn(),
+        onPlayEpisode: vi.fn(),
+      }),
+    );
+    expect(withCurrent).toContain('aria-current="true" aria-label="播放 02');
+    expect(withCurrent).not.toContain('aria-current="true" aria-label="播放 01');
+  });
+
+  it("renders hero quality pill from the preferred/selected playback source rather than activeSources[0]", () => {
+    const fixture = makeDarkSummonerFixture();
+    mockMediaTarget = { tmdbId: 157336, mediaType: "movie" };
+    const html = renderToStaticMarkup(
+      createElement(MediaDetailSheet, {
+        initialPayload: {
+          ...fixture,
+          view: {
+            kind: "movie",
+            tmdbId: 157336,
+            title: "星际穿越",
+            originalTitle: "Interstellar",
+            year: 2014,
+            overview: "",
+            posterPath: null,
+            backdropPath: null,
+            releaseDate: null,
+            state: "acquired",
+            acquiring: false,
+            obtained: true,
+            embyItemId: "mov_157336",
+            driveBadges: [
+              { storageId: "cs_115", brandLabel: "115", label: "115", sizeBytes: 1024, quality: "1080p", mediaSourceId: "ms_1", playable: false },
+              { storageId: "cs_gy", brandLabel: "光鸭", label: "光鸭", sizeBytes: 2048, quality: "4K", mediaSourceId: "ms_2", playable: true },
+            ],
+          },
+          playbackTokens: { mov_157336: "tok_mov" },
+        },
+      }),
+    );
+    expect(html).toContain('<span class="m2-format-pill">4K</span>');
+    expect(html).not.toContain('<span class="m2-format-pill">HD</span>');
   });
 });

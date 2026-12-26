@@ -74,6 +74,7 @@ export interface MpvQueueTrack {
   subtitleUrls?: string[];
   subtitles?: MpvStructuredSubtitleRef[];
   localSubtitles?: MpvLocalSubtitleFile[];
+  preferredSubtitleId?: string;
   embyItemId?: string;
   tmdbId?: number;
   mediaType?: "movie" | "tv" | "anime";
@@ -94,6 +95,8 @@ export interface MpvLaunchRequest {
   subtitles?: MpvStructuredSubtitleRef[];
   /** Pre-fetched local subtitle files attached via IPC `sub-add` after `file-loaded`. */
   localSubtitles?: MpvLocalSubtitleFile[];
+  /** One-shot explicit external subtitle selection for this launch only; never mutates device preferences. */
+  preferredSubtitleId?: string;
   /** Optional consecutive playable episode queue for seamless in-window auto-advance on EOF. */
   queue?: MpvQueueTrack[];
   embyItemId?: string;
@@ -1381,6 +1384,7 @@ export class MpvPlayerManager {
       ...(request.knownDurationSeconds !== undefined ? { knownDurationSeconds: request.knownDurationSeconds } : {}),
       ...(request.subtitleUrls ? { subtitleUrls: request.subtitleUrls } : {}),
       ...(request.localSubtitles ? { localSubtitles: request.localSubtitles } : {}),
+      ...(request.preferredSubtitleId ? { preferredSubtitleId: request.preferredSubtitleId } : {}),
       ...(request.embyItemId ? { embyItemId: request.embyItemId } : {}),
       ...(request.tmdbId !== undefined ? { tmdbId: request.tmdbId } : {}),
       ...(request.mediaType ? { mediaType: request.mediaType } : {}),
@@ -1553,10 +1557,13 @@ export class MpvPlayerManager {
       if (!current()) return;
       if (osc.enabled && Array.isArray(tracks)) cinema.updateTracks(tracks);
       const locals = track.localSubtitles ?? [];
-      const choices = orderMpvSubtitles([...embeddedSubtitles(tracks), ...locals], subtitlePreference);
+      const choices = orderMpvSubtitles([...embeddedSubtitles(tracks), ...locals], subtitlePreference, track.preferredSubtitleId);
       const identity = (sub: (typeof choices)[number]) => "sid" in sub ? sub.identity : sub.localPath;
+      const explicitPreferred = manualSubtitle === undefined && track.preferredSubtitleId
+        ? choices.find((s): s is MpvLocalSubtitleFile => "localPath" in s && s.id === track.preferredSubtitleId)
+        : undefined;
       const matches = manualSubtitle ? choices.filter(s => identity(s) === manualSubtitle) : [];
-      const restore = matches.length === 1 ? matches[0] : undefined;
+      const restore = matches.length === 1 ? matches[0] : explicitPreferred;
       if (restore) choices.unshift(...choices.splice(choices.indexOf(restore), 1));
       else if (manualSubtitle) manualSubtitle = undefined;
       const retained = manualSubtitle;
@@ -1743,9 +1750,15 @@ export class MpvPlayerManager {
         this.claimItemGeneration(session, session.currentTrack);
         session.clientSessionId = randomBytes(16).toString("hex");
         manualSubtitle = undefined;
-      } else if (manualSubtitle) {
-        const old = previous.localSubtitles?.find(sub => sub.localPath === manualSubtitle);
-        if (old) manualSubtitle = old.id ? activeTrack.localSubtitles?.find(sub => sub.id === old.id)?.localPath : undefined;
+      } else {
+        if (manualSubtitle) {
+          const old = previous.localSubtitles?.find(sub => sub.localPath === manualSubtitle);
+          if (old) manualSubtitle = old.id ? activeTrack.localSubtitles?.find(sub => sub.id === old.id)?.localPath : undefined;
+        }
+        if (previous.preferredSubtitleId && !activeTrack.preferredSubtitleId &&
+            activeTrack.localSubtitles?.some(sub => sub.id === previous.preferredSubtitleId)) {
+          activeTrack.preferredSubtitleId = previous.preferredSubtitleId;
+        }
       }
       try { prevCleanup?.(); } catch { /* best effort */ }
       session.clockSeen = false;

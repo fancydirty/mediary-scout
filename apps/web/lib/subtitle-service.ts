@@ -4,7 +4,7 @@ import {
   type MediaType, type SubtitleProviderConfig, type SubtitleSearchIssue, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  classifyDevicePresence, parseSubtitleDeclaration, SUBTITLE_CAPABILITY_KEY, validSubtitleTarget,
+  classifyDevicePresence, parseSubtitleDeclaration, SUBTITLE_CAPABILITY_KEY, subtitleLogicalKey, validSubtitleTarget,
   type SubtitleDeclaration, type SubtitleFailure, type SubtitleHost, type SubtitleTarget, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import { getCinemaRole } from "./sync/access";
@@ -177,21 +177,52 @@ async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: 
   return results;
 }
 
+export function isConfirmedSubtitleEnvelope(
+  row: { remoteRev?: number | null; localHash?: string | null; pushedHash?: string | null; envelopeJson?: string | null } | null | undefined,
+  expectedLogicalKey: string,
+): boolean {
+  if (!row || !row.remoteRev || row.remoteRev <= 0 || !row.localHash || row.localHash !== row.pushedHash || !row.envelopeJson) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(row.envelopeJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const envelope = parsed as Record<string, unknown>;
+    if (envelope.deleted !== false || envelope.mergeState || envelope.logicalKey !== expectedLogicalKey) return false;
+    const payload = envelope.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    return Object.keys(payload as Record<string, unknown>).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function subtitleTracks(repo: WorkflowRepository, title: { accountId: string; tmdbId: number; mediaType: MediaType },
   capabilities: SubtitleCapabilities, seasonNumber?: number) {
   const service = managedFor(repo);
   const rows = await repo.listLocalSubtitles?.({ ...title, ...(seasonNumber === undefined ? {} : { seasonNumber }) }) ?? [];
   const root = subtitleRoot(repo).rootDir;
-  const origin: SubtitleOrigin = service?.attached ? "cinema" : "local";
   const needsStat = Boolean(root && !capabilities.canRemoveShared);
-  const result: (LocalSubtitle & { origin: SubtitleOrigin; deletable: boolean; availability: SubtitleAvailability })[] =
+  const result: (LocalSubtitle & { origin: SubtitleOrigin; syncPending?: boolean; deletable: boolean; availability: SubtitleAvailability })[] =
     await mapWithConcurrency(rows, SUBTITLE_STAT_CONCURRENCY, async row => {
       let availability: SubtitleAvailability = "available";
       if (needsStat && root) {
         const file = await stat(resolveLocalSubtitleFilePath(root, row.storageKey)).catch(() => null);
         if (!file?.isFile() || file.size !== row.sizeBytes) availability = "needs_network";
       }
-      return { ...row, origin, deletable: capabilities.canRemoveShared, availability };
+      let origin: SubtitleOrigin = "local";
+      let syncPending = false;
+      if (service?.attached) {
+        const logicalKey = subtitleLogicalKey(row.mediaType, row.tmdbId, row.seasonNumber, row.episodeCode, row.sha256);
+        const stateRow = await repo.getSyncStateRecord?.({ accountId: title.accountId, coll: "subtitle", logicalKey }).catch(() => null);
+        if (isConfirmedSubtitleEnvelope(stateRow, logicalKey)) {
+          origin = "cinema";
+        } else {
+          origin = "local";
+          syncPending = true;
+        }
+      }
+      return { ...row, origin, ...(syncPending ? { syncPending: true } : {}), deletable: capabilities.canRemoveShared, availability };
     });
   if (capabilities.uploadMode === "host" || capabilities.uploadMode === "session") {
     for (const row of service?.subtitleSession?.list(title) ?? []) {

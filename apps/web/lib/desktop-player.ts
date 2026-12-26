@@ -48,6 +48,7 @@ interface DesktopMpvBridge extends Partial<DesktopUpdateBridge> {
     knownDurationSeconds?: number;
     subtitleUrls?: string[];
     subtitles?: SubtitleRef[];
+    preferredSubtitleId?: string;
     queue?: Array<{
       url: string;
       title: string;

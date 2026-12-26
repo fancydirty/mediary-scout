@@ -193,11 +193,32 @@ function envelopeFor(body: string, freshTtlSeconds: number, nowMs: number): stri
 const TV_SEASON_PATH_RE = /^tv\/\d+\/season\/\d+(?:\/|$)/;
 const TV_DETAIL_PATH_RE = /^tv\/\d+$/;
 
+const PERSON_DETAIL_PATH_RE = /^person\/[1-9]\d*$/;
+const PERSON_ALLOWED_LANG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$/;
+
+function isAllowedPersonRequest(path: string, searchParams: URLSearchParams): boolean {
+  if (!PERSON_DETAIL_PATH_RE.test(path)) return false;
+  const seen = new Set<string>();
+  for (const [key, value] of searchParams.entries()) {
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (key === "language") {
+      if (!PERSON_ALLOWED_LANG_RE.test(value)) return false;
+    } else if (key === "append_to_response") {
+      if (value !== "combined_credits") return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 function ttlForRequest(path: string, key: string): number {
   if (path.startsWith("movie/")) return MOVIE_TTL_SECONDS;
   if (path.startsWith("genre/") || path === "configuration" || path.startsWith("configuration/")) {
     return TV_CREDITS_TTL_SECONDS;
   }
+  if (PERSON_DETAIL_PATH_RE.test(path)) return TV_CREDITS_TTL_SECONDS;
   if (TV_SEASON_PATH_RE.test(path)) return TV_SEASON_TTL_SECONDS;
   if (TV_DETAIL_PATH_RE.test(path)) {
     const queryIdx = key.indexOf("?");
@@ -306,8 +327,14 @@ function pathOf(request: Request): string {
   return new URL(request.url).pathname.replace(/^\/+/, "");
 }
 
-function isAllowed(path: string): boolean {
-  return ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix));
+function isAllowed(path: string, requestUrl?: URL): boolean {
+  if (ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix))) {
+    return true;
+  }
+  if (requestUrl && isAllowedPersonRequest(path, requestUrl.searchParams)) {
+    return true;
+  }
+  return false;
 }
 
 function buildTokenPool(primary: string, extra?: readonly string[]): string[] {
@@ -678,7 +705,7 @@ export async function handleTmdbProxy(deps: HandleTmdbProxyDeps): Promise<Respon
       deps.waitUntil,
     );
   }
-  if (!isAllowed(path)) {
+  if (!isAllowed(path, new URL(request.url))) {
     return new Response("Not Found", { status: 404, headers: corsHeadersFor(request) });
   }
 

@@ -14,7 +14,7 @@ import {
 } from "@media-track/workflow/sync";
 import { isDemoMode } from "../demo-mode";
 import {
-  confirmedSetting, hostDeclaration, localSubtitleConfig, searchSubtitleSources, supportsSubtitleType, trackedSubtitleTarget,
+  confirmedSetting, hostDeclaration, isConfirmedSubtitleEnvelope, localSubtitleConfig, searchSubtitleSources, supportsSubtitleType, trackedSubtitleTarget,
 } from "../subtitle-service";
 import { ingestViewerFile } from "../subtitle-session";
 import { wireHash } from "./projection";
@@ -523,7 +523,7 @@ export class SubtitleHostBroker {
               for (const hash of hashes) {
                 const logicalKey = subtitleLogicalKey(query.mediaType, query.tmdbId, query.seasonNumber, query.episodeCode, hash);
                 const row = await locked.repo.getSyncStateRecord!({ accountId: locked.accountId, coll: "subtitle", logicalKey });
-                if (!row?.remoteRev || row.localHash !== row.pushedHash || (JSON.parse(row.envelopeJson) as SyncEnvelope).deleted ||
+                if (!isConfirmedSubtitleEnvelope(row, logicalKey) ||
                     !await locked.client.headBlob(await deriveBlobId(locked.grant.keys.kId, hash))) {
                   allPublished = false;
                   break;

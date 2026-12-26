@@ -6,6 +6,7 @@ import { desktopCinema, getDesktopBridge } from "../lib/desktop-player";
 import { useRouter } from "next/navigation";
 import * as Popover from "@radix-ui/react-popover";
 import {
+  ArrowLeft,
   Captions,
   Check,
   ChevronDown,
@@ -28,7 +29,7 @@ import {
 import { copyPlaybackAddress, EXTERNAL_PLAYERS, externalPlayerHref, type ExternalPlayer } from "../lib/player-handoff";
 import { desktopSubtitles, playbackSubtitles } from "../lib/subtitle-selection";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
-import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "./ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { ACTIVITY_CHANGE_EVENT, activityKey, type ActivityChange } from "../lib/activity-observation";
 import { CATALOG_CHANGE_EVENT } from "../lib/activity-poll";
@@ -39,7 +40,11 @@ import { SourceSetupLink } from "./source-setup-link";
 import type { SourceSetup } from "../lib/cue/source-setup";
 import type { SideChatTopic } from "./feed/feed-side-chat";
 import { Synopsis, Credits } from "./media-sheet/title-artwork";
-import { artworkSnapshot, currentArtwork, fillMissingArtwork, type ArtworkSnapshot } from "./media-sheet/artwork-snapshot";
+import {
+  ArtworkLruCache,
+  artworkSnapshot,
+  fillMissingArtwork,
+} from "./media-sheet/artwork-snapshot";
 import { EpisodeGuide } from "./media-sheet/episode-guide";
 import {
   episodeNumFromCode,
@@ -51,8 +56,9 @@ import {
   resolveNextConsecutivePlayableEpisode,
   resolvePrimaryPlaybackTarget,
 } from "./media-sheet/playback-target";
-import { SubtitleManager } from "./media-sheet/subtitle-manager";
+import { SubtitleManager, type SubtitleModalHeader } from "./media-sheet/subtitle-manager";
 import { UntrackFooter } from "./media-sheet/untrack-footer";
+import { resumeSeconds } from "../lib/episode-continuation";
 
 const CinemaWebPlayer = dynamic(
   () => import("./cinema-web-player").then((m) => m.CinemaWebPlayer),
@@ -129,8 +135,15 @@ export function MediaDetailSheet({
   }, [chat]);
   const [loading, setLoading] = useState(Boolean(mediaTarget && !initialPayload));
   const [response, setPayload] = useState<MediaSheetResponse | null>(initialPayload);
-  const artwork = useRef<ArtworkSnapshot | null>(null);
-  const preview = currentArtwork(artwork.current, mediaTarget, viewScope);
+  const artworkCacheRef = useRef<ArtworkLruCache | null>(null);
+  if (!artworkCacheRef.current) artworkCacheRef.current = new ArtworkLruCache();
+  const preview = artworkCacheRef.current.peekTitle(viewScope, mediaTarget);
+  useEffect(() => {
+    const cache = artworkCacheRef.current;
+    if (!cache) return;
+    cache.syncScope(viewScope);
+    if (mediaTarget) cache.getTitle(mediaTarget, viewScope);
+  }, [mediaTarget, viewScope]);
   const requestKey = useMemo(() => ({ mediaTarget, viewScope, storageId }), [mediaTarget, viewScope, storageId]);
   const responseKey = useRef(requestKey);
   const payload = useMemo(() => responseKey.current === requestKey ? withSavedProgress(response, recentPlayback) : null,
@@ -158,7 +171,10 @@ export function MediaDetailSheet({
   const [indexSettledSessionKey, setIndexSettledSessionKey] = useState<string | null>(null);
 
   const [subtitlesOpen, setSubtitlesOpen] = useState(false);
+  const [subtitleEpisodeTarget, setSubtitleEpisodeTarget] = useState<{ seasonNumber: number; episodeNumber: number } | null>(null);
+  const [subtitleHeader, setSubtitleHeader] = useState<SubtitleModalHeader>({ title: "更多字幕" });
   const [preferredSubSelection, setPreferredSubSelection] = useState<{ id: string; seq: number } | null>(null);
+  const subtitleTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const reloadAbortRef = useRef<AbortController | null>(null);
   const initialLoadInFlightRef = useRef(false);
@@ -189,7 +205,7 @@ export function MediaDetailSheet({
           ...(viewScope ? { headers: { "X-Mediary-View": viewScope } } : {}) });
         if (ctrl.signal.aborted) return;
         if ([401, 402, 403, 404].includes(res.status)) {
-          artwork.current = null;
+          artworkCacheRef.current?.clear();
           pendingAutoPlayTargetRef.current = null;
           setWebPlayItem(null);
           setPayload(null);
@@ -200,9 +216,9 @@ export function MediaDetailSheet({
         const data = await res.json() as MediaSheetResponse;
         if (ctrl.signal.aborted) return;
         if (!data.view || !matchesTarget(mediaTarget, data.view)) throw new Error("无法核实这部作品，请重试。");
-        const prior = currentArtwork(artwork.current, mediaTarget, viewScope);
+        const prior = artworkCacheRef.current?.getTitle(mediaTarget, viewScope) ?? null;
         const next = data.enrichmentPending || playbackOnly ? fillMissingArtwork(data, prior) : data;
-        artwork.current = artworkSnapshot(next, viewScope);
+        artworkCacheRef.current?.setTitle(artworkSnapshot(next, viewScope));
         responseKey.current = requestKey;
         setPayload(next);
         setErrorText(null);
@@ -235,7 +251,7 @@ export function MediaDetailSheet({
   useLayoutEffect(() => {
     const clear = (event: Event) => {
       if (!isPlaybackCutoffForView(event, viewScope, viewGeneration)) return;
-      artwork.current = null;
+      artworkCacheRef.current?.clear();
       reloadAbortRef.current?.abort();
       setPayload(null);
       setWebPlayItem(null);
@@ -270,9 +286,6 @@ export function MediaDetailSheet({
 
   useLayoutEffect(() => {
     openSessionSeqRef.current += 1;
-    if (artwork.current?.scope !== viewScope || (mediaTarget && !currentArtwork(artwork.current, mediaTarget, viewScope))) {
-      artwork.current = null;
-    }
     activityChangedDuringLoad.current = false;
     pendingAutoPlayTargetRef.current = null;
     pendingNative.current = null;
@@ -304,6 +317,8 @@ export function MediaDetailSheet({
     setIsIndexingPlayback(false);
     setIndexSettledSessionKey(null);
     setSubtitlesOpen(false);
+    setSubtitleEpisodeTarget(null);
+    setSubtitleHeader({ title: "更多字幕" });
     setPreferredSubSelection(null);
 
     loadMediaSheet(true);
@@ -492,6 +507,8 @@ export function MediaDetailSheet({
         startSeconds?: number;
         mediaSourceId?: string | undefined;
         rememberSource?: boolean | undefined;
+        overrideSubtitleId?: string | undefined;
+        extraSubtitle?: MediaSheetSubtitle | undefined;
         auto?: boolean;
       },
     ) => {
@@ -501,13 +518,18 @@ export function MediaDetailSheet({
       const seasonNumber = meta?.seasonNumber ?? 1;
       const episodeNumber = meta?.episodeNumber ?? 1;
       const startSeconds = meta?.startSeconds ?? 0;
+      const effectiveSubId = meta?.overrideSubtitleId ?? preferredSubSelection?.id;
       const source = resolvePlaybackSource(seasonNumber, episodeNumber, meta?.mediaSourceId);
       const queuePreferredStorage = meta?.rememberSource && source ? source.storageId : preferredStorageId;
       if (meta?.rememberSource && source) rememberPlaybackSource(source, seasonNumber, episodeNumber);
       const url = buildPlayUrl(embyItemId, token, source?.mediaSourceId, desktop);
-      const matchedSubs = view
+      const baseMatchedSubs = view
         ? playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, episodeNumber, source?.mediaSourceId)
         : [];
+      const matchedSubs =
+        meta?.extraSubtitle && !baseMatchedSubs.some((s) => s.id === meta.extraSubtitle!.id)
+          ? [...baseMatchedSubs, meta.extraSubtitle]
+          : baseMatchedSubs;
 
       if (mode === "mpv") {
         const bridge = getDesktopBridge();
@@ -579,7 +601,7 @@ export function MediaDetailSheet({
                   ...(q.knownDurationSeconds !== undefined ? { knownDurationSeconds: q.knownDurationSeconds } : {}),
                   ...(qSubs.length > 0
                     ? {
-                        subtitles: desktopSubtitles(qSubs, preferredSubSelection?.id),
+                        subtitles: desktopSubtitles(qSubs, effectiveSubId),
                       }
                     : {}),
                   embyItemId: q.embyItemId,
@@ -590,13 +612,18 @@ export function MediaDetailSheet({
                 };
               })
             : [];
+        const explicitPreferredSubId =
+          meta?.overrideSubtitleId && matchedSubs.some((s) => s.id === meta.overrideSubtitleId)
+            ? meta.overrideSubtitleId
+            : undefined;
         void bridge
           .playWithMpv({
             url,
             title,
             startSeconds,
             ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
-            subtitles: desktopSubtitles(matchedSubs, preferredSubSelection?.id),
+            subtitles: desktopSubtitles(matchedSubs, effectiveSubId),
+            ...(explicitPreferredSubId ? { preferredSubtitleId: explicitPreferredSubId } : {}),
             ...(cinema ? { cinema } : {}),
             ...(queue.length > 0 ? { queue } : {}),
             embyItemId,
@@ -921,7 +948,46 @@ export function MediaDetailSheet({
     showToast("演示站不连接真实网盘，自部署后可一键呼起 IINA / Infuse / 网页播放");
   }, [showToast]);
 
-  function subtitleManager(seasonNumber: number, episodeNumber: number, tracks: MediaSheetSubtitle[]) {
+  const resolveWatchTarget = useCallback((targetSeason: number, targetEp: number) => {
+    if (!view || !payload) return null;
+    if (view.kind === "movie") {
+      if (!view.obtained || view.allMissingOnDrive) return null;
+      const badges = view.driveBadges ?? [];
+      if (badges.length > 0 && badges.every((b) => b.playable === false)) return null;
+      const token = view.embyItemId ? payload.playbackTokens[view.embyItemId] : undefined;
+      if (!view.embyItemId || !token) return null;
+      return {
+        embyItemId: view.embyItemId,
+        token,
+        title: view.title,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        startSeconds: resumeSeconds(payload.progressByEpisode["1:1"]),
+      };
+    }
+    const targetSeasonObj = view.seasons.find((s) => s.seasonNumber === targetSeason);
+    const targetEpisodeObj = targetSeasonObj?.episodes.find((ep) => episodeNumFromCode(ep.episodeCode) === targetEp);
+    if (!targetEpisodeObj?.obtained || targetEpisodeObj.allMissingOnDrive) return null;
+    const badges = targetEpisodeObj.driveBadges ?? [];
+    if (badges.length > 0 && badges.every((b) => b.playable === false)) return null;
+    const token = targetEpisodeObj.embyItemId ? payload.playbackTokens[targetEpisodeObj.embyItemId] : undefined;
+    if (!targetEpisodeObj.embyItemId || !token) return null;
+    return {
+      embyItemId: targetEpisodeObj.embyItemId,
+      token,
+      title: `${view.title} S${targetSeason}E${targetEp}`,
+      seasonNumber: targetSeason,
+      episodeNumber: targetEp,
+      startSeconds: resumeSeconds(payload.progressByEpisode[`${targetSeason}:${targetEp}`]),
+    };
+  }, [payload, view]);
+
+  function subtitleManager(
+    seasonNumber: number,
+    episodeNumber: number,
+    tracks: MediaSheetSubtitle[],
+    modalHeader = false,
+  ) {
     if (!view) return null;
     const season = view.kind === "tv" ? view.seasons.find(s=>s.seasonNumber === seasonNumber) : null;
     const episodeMap = new Map<number, NonNullable<typeof season>["episodes"][number]>();
@@ -931,71 +997,191 @@ export function MediaDetailSheet({
     }
     const episodeNumbers = Array.from(episodeMap.keys());
     const session = openSessionSeqRef.current;
-    return (
-      <SubtitleManager
-        key={`${viewScope}:${view.tmdbId}:${seasonNumber}:${episodeNumber}`}
-        tmdbId={view.tmdbId}
-        mediaType={mediaType}
-        title={view.title}
-        viewScope={viewScope}
-        capabilities={payload?.subtitleCapabilities}
-        artwork={view.backdropPath ?? view.posterPath}
-        episodeInfo={n => {
-          const episode = episodeMap.get(n);
-          return { name: episode?.realTitle, still: episode?.stillPath };
-        }}
-        onSelect={id => {
-          if (session === openSessionSeqRef.current) {
-            setPreferredSubSelection(old => ({ id, seq: (old?.seq ?? 0) + 1 }));
-          }
-        }}
-        seasonNumber={seasonNumber}
-        episodeNumber={episodeNumber}
-        episodeNumbers={episodeNumbers}
-        subtitles={tracks}
-        tracksForEpisode={n => playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, n,
-          resolvePlaybackSource(seasonNumber, n)?.mediaSourceId)}
-        desktop={desktop}
-        isDemo={Boolean(payload?.isDemo)}
-        storageId={storageId}
-        onCloseSheet={handleCloseSheet}
-        onReload={() => { if (session === openSessionSeqRef.current) reloadMediaSheet(); }}
-        onDefault={(sub, enabled) => {
-          if (session !== openSessionSeqRef.current) return;
-          if (desktop) {
-            setPreferredSubSelection(null);
-          } else if (enabled && sub.ext !== "sup") {
-            setPreferredSubSelection(old => ({ id: sub.id, seq: (old?.seq ?? 0) + 1 }));
-          } else if (!enabled) {
-            setPreferredSubSelection(old => (old && old.id === sub.id ? { id: "", seq: old.seq + 1 } : old));
-          }
-        }}
-      />
-    );
+      return (
+        <SubtitleManager
+          key={`${viewScope}:${view.tmdbId}:${seasonNumber}:${episodeNumber}`}
+          tmdbId={view.tmdbId}
+          mediaType={mediaType}
+          title={view.title}
+          originalTitle={view.originalTitle !== view.title ? view.originalTitle : undefined}
+          viewScope={viewScope}
+          capabilities={payload?.subtitleCapabilities}
+          artwork={view.backdropPath ?? view.posterPath}
+          episodeInfo={n => {
+            const episode = episodeMap.get(n);
+            return { name: episode?.realTitle, still: episode?.stillPath };
+          }}
+          canPlayEpisode={(s, e) => Boolean(resolveWatchTarget(s, e))}
+          onSelect={id => {
+            if (session === openSessionSeqRef.current) {
+              setPreferredSubSelection(old => ({ id, seq: (old?.seq ?? 0) + 1 }));
+            }
+          }}
+          onWatch={({ seasonNumber: targetSeason, episodeNumber: targetEp, subtitleId, selectedTrack }) => {
+            if (session !== openSessionSeqRef.current) return;
+            const watchTarget = resolveWatchTarget(targetSeason, targetEp);
+            if (!watchTarget) {
+              showToast("该集暂不可播放，请先检查片源或等待准备完成。");
+              return;
+            }
+            if (!desktop && selectedTrack?.ext.toLowerCase() === "sup") {
+              showToast("网页端暂不支持 SUP 图形字幕，请先选择其他字幕轨。");
+              return;
+            }
+            setSubtitlesOpen(false);
+            setSubtitleEpisodeTarget(null);
+            if (subtitleId) {
+              setPreferredSubSelection(old => ({ id: subtitleId, seq: (old?.seq ?? 0) + 1 }));
+            }
+            const extraSubtitle: MediaSheetSubtitle | undefined = selectedTrack
+              ? {
+                  id: selectedTrack.id,
+                  displayTitle: selectedTrack.title || selectedTrack.fileName,
+                  language: selectedTrack.language,
+                  ext: selectedTrack.ext,
+                  seasonNumber: selectedTrack.seasonNumber,
+                  episodeCode: selectedTrack.episodeCode,
+                  isDefault: true,
+                  userDefault: true,
+                  isForced: selectedTrack.isForced,
+                  isHearingImpaired: selectedTrack.isHearingImpaired,
+                  source: "local",
+                  ...(selectedTrack.origin ? { origin: selectedTrack.origin } : {}),
+                  ...(selectedTrack.syncPending ? { syncPending: true } : {}),
+                  ...(selectedTrack.availability ? { availability: selectedTrack.availability } : {}),
+                  deletable: Boolean(selectedTrack.deletable),
+                }
+              : undefined;
+            if (extraSubtitle) {
+              setPayload((prev) =>
+                prev && !prev.subtitles.some((s) => s.id === extraSubtitle.id)
+                  ? { ...prev, subtitleCount: prev.subtitleCount + 1, subtitles: [...prev.subtitles, extraSubtitle] }
+                  : prev,
+              );
+            }
+            launchPlayer(watchTarget.embyItemId, watchTarget.token, watchTarget.title, desktop ? "mpv" : "web", {
+              seasonNumber: watchTarget.seasonNumber,
+              episodeNumber: watchTarget.episodeNumber,
+              startSeconds: watchTarget.startSeconds,
+              overrideSubtitleId: subtitleId,
+              extraSubtitle,
+            });
+          }}
+          {...(modalHeader ? { onHeaderChange: setSubtitleHeader } : {})}
+          seasonNumber={seasonNumber}
+          episodeNumber={episodeNumber}
+          episodeNumbers={episodeNumbers}
+          subtitles={tracks}
+          tracksForEpisode={n => playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, n,
+            resolvePlaybackSource(seasonNumber, n)?.mediaSourceId)}
+          desktop={desktop}
+          isDemo={Boolean(payload?.isDemo)}
+          storageId={storageId}
+          onCloseSheet={handleCloseSheet}
+          onReload={() => { if (session === openSessionSeqRef.current) reloadMediaSheet(); }}
+          onDefault={(sub, enabled) => {
+            if (session !== openSessionSeqRef.current) return;
+            if (desktop) {
+              setPreferredSubSelection(null);
+            } else if (enabled && sub.ext !== "sup") {
+              setPreferredSubSelection(old => ({ id: sub.id, seq: (old?.seq ?? 0) + 1 }));
+            } else if (!enabled) {
+              setPreferredSubSelection(old => (old && old.id === sub.id ? { id: "", seq: old.seq + 1 } : old));
+            }
+          }}
+        />
+      );
   }
 
-  const subtitleDialog = primaryPlay && view && !payload?.isDemo ? (
-    <Dialog open={subtitlesOpen} onOpenChange={setSubtitlesOpen}>
-      <DialogTrigger asChild>
-        <Button variant={desktop ? "primary" : "heroGhost"} aria-label="更多字幕" title="更多字幕"
-          className={desktop ? "w-11 rounded-l-none p-0" : "ml-2 w-11 shrink-0 p-0"}>
-          {desktop ? <ChevronDown size={16} aria-hidden /> : <Captions size={18} aria-hidden />}
-        </Button>
-      </DialogTrigger>
-      <DialogContent aria-describedby={undefined} overlayClassName="z-[570]"
-        className="z-[580] max-w-[504px] overflow-y-auto overscroll-contain p-6 text-sm max-sm:p-5">
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <DialogTitle className="text-xl font-semibold tracking-tight">更多字幕</DialogTitle>
-          <DialogClose asChild>
-            <Button aria-label="关闭字幕面板" variant="ghost" size="icon" className="-mr-2"><X size={18} /></Button>
-          </DialogClose>
-        </div>
-        {subtitleManager(primaryPlay.seasonNumber, primaryPlay.episodeNumber, playbackSubtitles(effectiveSubtitles,
-          view.kind, primaryPlay.seasonNumber, primaryPlay.episodeNumber,
-          resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.mediaSourceId))}
-      </DialogContent>
+  const activeSubSeason = subtitleEpisodeTarget?.seasonNumber ?? primaryPlay?.seasonNumber ?? currentSeasonObj?.seasonNumber ?? 1;
+  const activeSubEpisode = subtitleEpisodeTarget?.episodeNumber ?? primaryPlay?.episodeNumber ?? 1;
+  const subtitleTriggerButton = primaryPlay && view && !payload?.isDemo ? (
+    <Button
+      variant="heroGhost"
+      className="m2-launch-btn"
+      onClick={(event) => {
+        subtitleTriggerRef.current = event.currentTarget;
+        setSubtitleEpisodeTarget(null);
+        setSubtitlesOpen(true);
+      }}
+    >
+      <Captions size={18} aria-hidden="true" />
+      更多字幕
+    </Button>
+  ) : null;
+  const subtitleDialog = view && !payload?.isDemo ? (
+    <Dialog
+      open={subtitlesOpen && Boolean(primaryPlay || subtitleEpisodeTarget)}
+      onOpenChange={(open) => {
+        setSubtitlesOpen(open);
+        if (!open) {
+          setSubtitleEpisodeTarget(null);
+          setSubtitleHeader({ title: "更多字幕" });
+        }
+      }}
+    >
+      {subtitlesOpen && Boolean(primaryPlay || subtitleEpisodeTarget) && (
+        <DialogContent
+          aria-describedby={undefined}
+          overlayClassName="z-[570]"
+          className="z-[580] max-w-[505px] overflow-y-auto overscroll-contain p-6 text-sm max-sm:p-5"
+          onCloseAutoFocus={(event) => {
+            const trigger = subtitleTriggerRef.current;
+            if (trigger?.isConnected) {
+              event.preventDefault();
+              trigger.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2">
+              {subtitleHeader.onBack && (
+                <Button
+                  aria-label="返回"
+                  variant="ghost"
+                  size="icon"
+                  disabled={Boolean(subtitleHeader.backDisabled)}
+                  className="-ml-2 h-8 w-8 shrink-0"
+                  onClick={subtitleHeader.onBack}
+                >
+                  <ArrowLeft size={17} aria-hidden="true" />
+                </Button>
+              )}
+              <DialogTitle className="truncate text-[19px] font-semibold tracking-tight">
+                {subtitleHeader.title}
+              </DialogTitle>
+            </div>
+            <DialogClose asChild>
+              <Button aria-label="关闭字幕面板" variant="ghost" size="icon" className="-mr-2 shrink-0">
+                <X size={18} aria-hidden="true" />
+              </Button>
+            </DialogClose>
+          </div>
+          {subtitleManager(
+            activeSubSeason,
+            activeSubEpisode,
+            playbackSubtitles(
+              effectiveSubtitles,
+              view.kind,
+              activeSubSeason,
+              activeSubEpisode,
+              resolvePlaybackSource(activeSubSeason, activeSubEpisode)?.mediaSourceId,
+            ),
+            true,
+          )}
+        </DialogContent>
+      )}
     </Dialog>
   ) : null;
+
+  const qualityBadgeText = (() => {
+    if (!view || !primaryPlay) return null;
+    const quality = (resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.quality ?? "").toLowerCase();
+    if (!quality) return null;
+    if (quality.includes("4k") || quality.includes("2160")) return "4K";
+    if (quality.includes("1080") || quality.includes("720") || quality.includes("hd")) return "HD";
+    return null;
+  })();
 
   const webPlayer = webPlayItem && view ? (() => {
     const sources = sourcesForItem(webPlayItem.seasonNumber, webPlayItem.episodeNumber);
@@ -1083,18 +1269,28 @@ export function MediaDetailSheet({
         {!view && preview && !errorText && !mediaTarget?.autoPlay ? (
           <div className="m2-theater-scroll m2-title-scroll min-w-0 flex-1 overflow-y-auto" aria-busy="true">
             <div className="m2-close-anchor">
-              <button type="button" className="m2-title-close" onClick={handleCloseSheet} aria-label="关闭详情"><X size={21} /></button>
+              <button type="button" className="m2-title-close" onClick={handleCloseSheet} aria-label="关闭详情"><X size={19} /></button>
             </div>
-            <div className="m2-title-panel">
-              <div className="m2-title-art" data-art={backdropUrl ? (preview.backdropPath ? "still" : "poster") : "none"}>
-                {backdropUrl && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={backdropUrl} alt="" fetchPriority="high" />
-                )}
+            <div className="m2-detail-hero" data-art={backdropUrl ? (preview.backdropPath ? "still" : "poster") : "none"}>
+              {backdropUrl && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={backdropUrl} alt="" fetchPriority="high" className="m2-detail-still" />
+              )}
+              <div className="m2-detail-copy">
                 <h2>{preview.title}</h2>
+                {preview.overview && <Synopsis text={preview.overview} />}
               </div>
-              {preview.overview && <Synopsis text={preview.overview} />}
-              <Credits people={preview.credits} viewScope={viewScope} original={preview.originalTitle !== preview.title ? preview.originalTitle : undefined} />
+            </div>
+            <div className="m2-title-body">
+              <Credits
+                people={preview.credits}
+                viewScope={viewScope}
+                tmdbId={preview.tmdbId}
+                mediaType={preview.kind === "movie" ? "movie" : "tv"}
+                title={preview.title}
+                personCache={artworkCacheRef.current}
+                original={preview.originalTitle !== preview.title ? preview.originalTitle : undefined}
+              />
             </div>
           </div>
         ) : loading || (!view && !errorText) ? (
@@ -1116,173 +1312,174 @@ export function MediaDetailSheet({
             {!webPlayItem && (
               <div className="m2-close-anchor">
                 <button type="button" className="m2-title-close" onClick={handleCloseSheet} aria-label="关闭详情">
-                  <X size={21} aria-hidden="true" />
+                  <X size={19} aria-hidden="true" />
                 </button>
               </div>
             )}
-            <div className="m2-title-panel" hidden={Boolean(webPlayItem)}>
-              <div className="m2-title-art" data-art={backdropUrl ? (view.backdropPath ? "still" : "poster") : "none"}>
-                {backdropUrl && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={backdropUrl} alt="" fetchPriority="high" onError={event => { event.currentTarget.hidden = true; }} />
-                )}
+            <div className="m2-detail-hero" hidden={Boolean(webPlayItem)} data-art={backdropUrl ? (view.backdropPath ? "still" : "poster") : "none"}>
+              {backdropUrl && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={backdropUrl} alt="" fetchPriority="high" className="m2-detail-still" onError={event => { event.currentTarget.hidden = true; }} />
+              )}
+              <div className="m2-detail-copy">
                 <h2>{view.title}</h2>
                 {cinemaMetaSummary && (
                   <div className="m2-title-facts m2-tabular">
                     {payload?.voteAverage && payload.voteAverage > 0 ? (
                       <strong aria-label={`TMDB 评分 ${payload.voteAverage.toFixed(1)}`}>
-                        <Star size={15} fill="currentColor" aria-hidden="true" />{payload.voteAverage.toFixed(1)}
+                        <Star size={14} fill="currentColor" aria-hidden="true" />{payload.voteAverage.toFixed(1)}
                       </strong>
                     ) : null}
                     {cinemaMetaSummary.items.map((item, idx) => <span key={idx}>{item}</span>)}
+                    {qualityBadgeText && <span className="m2-format-pill">{qualityBadgeText}</span>}
                     {cinemaMetaSummary.missingAiredCount > 0 && (
                       <span className="text-warn">缺 {cinemaMetaSummary.missingAiredCount} 集待补</span>
                     )}
                     {cinemaMetaSummary.missingOnDrive && <span className="text-danger">盘内文件已移除</span>}
                   </div>
                 )}
-              </div>
-              <div className="m2-title-actions">
-                {primaryPlay && desktop ? (
-                  <div className="flex min-w-0 items-center gap-px">
-                    <Button variant="primary" disabled={openingNative} className="min-w-0 flex-1 rounded-r-none px-2 sm:flex-none sm:px-5" onClick={() => launchPrimaryPlayer("mpv")}>
-                      {openingNative ? <Loader2 size={17} className="animate-spin" aria-hidden="true" />
-                        : <Play size={17} fill="currentColor" aria-hidden="true" />}
-                      {openingNative ? "正在打开…" : primaryPlay.label}
-                    </Button>
-                    {subtitleDialog}
+                {view.overview && <Synopsis text={view.overview} />}
+                {cinemaMetaSummary?.watchProgress && (
+                  <div className="m2-title-progress m2-tabular">
+                    {view.kind === "movie" && !!payload?.progressByEpisode["1:1"]?.progressPercent && (
+                      <progress value={payload.progressByEpisode["1:1"].progressPercent} max={100} aria-label="观看进度" />
+                    )}
+                    {cinemaMetaSummary.watchProgress}
                   </div>
-                ) : primaryPlay ? (
-                  <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
-                    <div className="flex items-center gap-px">
-                      <Button variant="primary" className="min-w-0 flex-1 rounded-r-none px-2 sm:flex-none sm:px-5" onClick={() => launchPrimaryPlayer("web")}>
-                        <Play size={14} fill="currentColor" aria-hidden="true" />
+                )}
+                <div className="m2-launch">
+                  {primaryPlay && desktop ? (
+                    <>
+                      <Button variant="primary" disabled={openingNative} className="m2-launch-btn" onClick={() => launchPrimaryPlayer("mpv")}>
+                        {openingNative ? <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+                          : <Play size={16} fill="currentColor" aria-hidden="true" />}
+                        {openingNative ? "正在打开…" : primaryPlay.label}
+                      </Button>
+                      {subtitleTriggerButton}
+                    </>
+                  ) : primaryPlay ? (
+                    <>
+                      <Button variant="primary" className="m2-launch-btn" onClick={() => launchPrimaryPlayer("web")}>
+                        <Play size={16} fill="currentColor" aria-hidden="true" />
                         {primaryPlay.label}
                       </Button>
-                      <Popover.Trigger asChild>
-                        <Button variant="primary" className="w-11 rounded-l-none p-0" aria-label="其他播放方式">
-                          <ChevronDown size={16} aria-hidden="true" />
-                        </Button>
-                      </Popover.Trigger>
-                      {subtitleDialog}
-                    </div>
-                    <Popover.Portal>
-                      <Popover.Content
-                        side="bottom"
-                        align="start"
-                        sideOffset={8}
-                        collisionPadding={12}
-                        className="z-[580] w-[min(272px,calc(100vw-24px))] overflow-hidden rounded-[16px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]"
-                      >
-                        {EXTERNAL_PLAYERS.map((player) => (
-                          <a
-                            key={player}
-                            href={externalPlayerHref(player, primaryPlayUrl)}
-                            onClick={() => launchPrimaryExternalPlayer(player)}
-                            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] no-underline hover:bg-[var(--m2-paper-3)]"
+                      {subtitleTriggerButton}
+                      <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
+                        <Popover.Trigger asChild>
+                          <Button variant="heroGhost" size="icon" className="m2-launch-more" aria-label="其他播放方式" title="其他播放方式">
+                            <ChevronDown size={16} aria-hidden="true" />
+                          </Button>
+                        </Popover.Trigger>
+                        <Popover.Portal>
+                          <Popover.Content
+                            side="bottom"
+                            align="start"
+                            sideOffset={8}
+                            collisionPadding={12}
+                            className="z-[580] w-[min(272px,calc(100vw-24px))] overflow-hidden rounded-[16px] border border-[var(--m2-rule-strong)] bg-[var(--m2-paper-2)] p-1.5 shadow-[var(--m2-shadow-overlay)]"
                           >
-                            <ExternalLink size={13} aria-hidden="true" />
-                            {`用 ${player} 打开`}
-                          </a>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => launchPrimaryPlayer("copy")}
-                          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
-                        >
-                          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                          {copied ? "已复制地址" : "复制播放地址"}
-                        </button>
-                      </Popover.Content>
-                    </Popover.Portal>
-                  </Popover.Root>
-                ) : primaryTarget?.status === "preparing" ? (
-                  <Button variant="primary" className="w-full justify-center sm:w-auto" disabled>
-                    <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden="true" />
-                    <span>{primaryTarget.preparingLabel}</span>
-                  </Button>
-                ) : primaryTarget?.status === "choose_episode" && hasUsableObtainedMedia && currentSeasonObj ? (
-                  <Button variant="primary" className="w-full sm:w-auto" onClick={() => {
-                    guideRef.current?.focus({ preventScroll: true });
-                    guideRef.current?.scrollIntoView({ block: "start" });
-                  }}>选择分集</Button>
-                ) : view.acquiring ? (
-                  <Button variant="secondary" className="w-full justify-center sm:w-auto" onClick={() => {
-                    dismissMediaSheetForNavigation();
-                    router.push("/feed");
-                  }}>查看动态</Button>
-                ) : view.kind === "movie" && view.state === "reserved" && !view.obtained ? (
-                  <Button variant="secondary" className="w-full justify-center sm:w-auto" disabled>等待上映</Button>
-                ) : primaryTarget?.status === "unplayable_target" ? (
-                  <Button
-                    variant="primary"
-                    className="w-full justify-center sm:w-auto"
-                    disabled={busyAction === `season-${primaryTarget.seasonNumber}`}
-                    onClick={() => void acquireSeason(primaryTarget.seasonNumber)}
-                  >
-                    <span>{primaryTarget.unplayableLabel}</span>
-                  </Button>
-                ) : !hasUsableObtainedMedia ? (
-                  <Button
-                    variant="primary"
-                    className="w-full justify-center sm:w-auto"
-                    disabled={busyAction === "title"}
-                    onClick={() => void acquireTitle()}
-                  >
-                    {view.kind === "movie" && view.canReserve
-                      ? "预约上映"
-                      : allObtainedMissingOnDrive
-                        ? "立即补齐"
-                        : view.kind === "tv" && view.aggregate !== "untracked"
-                          ? "立即补齐剧集"
-                          : "一键获取"}
-                  </Button>
-                ) : payload?.isDemo ? (
-                  <Button variant="primary" className="w-full justify-center sm:w-auto" onClick={notifyDemoPlay}>
-                    <Play size={14} fill="currentColor" aria-hidden="true" />
-                    演示模式暂不可直播
-                  </Button>
-                ) : !playbackEnabled ? (
-                  <Button variant="primary" className="w-full justify-center sm:w-auto" onClick={navigateToEnablePlayback}>
-                    去开启播放直连
-                  </Button>
-                ) : (
-                  <Button variant="secondary" className="w-full justify-center sm:w-auto" disabled>
-                    暂无可播放文件
-                  </Button>
-                )}
+                            {EXTERNAL_PLAYERS.map((player) => (
+                              <a
+                                key={player}
+                                href={externalPlayerHref(player, primaryPlayUrl)}
+                                onClick={() => launchPrimaryExternalPlayer(player)}
+                                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink)] no-underline hover:bg-[var(--m2-paper-3)]"
+                              >
+                                <ExternalLink size={13} aria-hidden="true" />
+                                {`用 ${player} 打开`}
+                              </a>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => launchPrimaryPlayer("copy")}
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-3 py-2 text-left text-[13px] text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                            >
+                              {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                              {copied ? "已复制地址" : "复制播放地址"}
+                            </button>
+                          </Popover.Content>
+                        </Popover.Portal>
+                      </Popover.Root>
+                    </>
+                  ) : primaryTarget?.status === "preparing" ? (
+                    <Button variant="primary" className="m2-launch-btn" disabled>
+                      <Loader2 size={15} className="shrink-0 animate-spin" aria-hidden="true" />
+                      <span>{primaryTarget.preparingLabel}</span>
+                    </Button>
+                  ) : primaryTarget?.status === "choose_episode" && hasUsableObtainedMedia && currentSeasonObj ? (
+                    <Button variant="primary" className="m2-launch-btn" onClick={() => {
+                      guideRef.current?.focus({ preventScroll: true });
+                      guideRef.current?.scrollIntoView({ block: "start" });
+                    }}>选择分集</Button>
+                  ) : view.acquiring ? (
+                    <Button variant="secondary" className="m2-launch-btn" onClick={() => {
+                      dismissMediaSheetForNavigation();
+                      router.push("/feed");
+                    }}>查看动态</Button>
+                  ) : view.kind === "movie" && view.state === "reserved" && !view.obtained ? (
+                    <Button variant="secondary" className="m2-launch-btn" disabled>等待上映</Button>
+                  ) : primaryTarget?.status === "unplayable_target" ? (
+                    <Button
+                      variant="primary"
+                      className="m2-launch-btn"
+                      disabled={busyAction === `season-${primaryTarget.seasonNumber}`}
+                      onClick={() => void acquireSeason(primaryTarget.seasonNumber)}
+                    >
+                      <span>{primaryTarget.unplayableLabel}</span>
+                    </Button>
+                  ) : !hasUsableObtainedMedia ? (
+                    <Button
+                      variant="primary"
+                      className="m2-launch-btn"
+                      disabled={busyAction === "title"}
+                      onClick={() => void acquireTitle()}
+                    >
+                      {view.kind === "movie" && view.canReserve
+                        ? "预约上映"
+                        : allObtainedMissingOnDrive
+                          ? "立即补齐"
+                          : view.kind === "tv" && view.aggregate !== "untracked"
+                            ? "立即补齐剧集"
+                            : "一键获取"}
+                    </Button>
+                  ) : payload?.isDemo ? (
+                    <Button variant="primary" className="m2-launch-btn" onClick={notifyDemoPlay}>
+                      <Play size={15} fill="currentColor" aria-hidden="true" />
+                      演示模式暂不可直播
+                    </Button>
+                  ) : !playbackEnabled ? (
+                    <Button variant="primary" className="m2-launch-btn" onClick={navigateToEnablePlayback}>
+                      去开启播放直连
+                    </Button>
+                  ) : (
+                    <Button variant="secondary" className="m2-launch-btn" disabled>
+                      暂无可播放文件
+                    </Button>
+                  )}
 
-                <Button
-                  variant="secondary"
-                  size="icon"
-                  className="m2-title-cue size-12 shrink-0"
-                  title="聊聊这部"
-                  aria-label="聊聊这部"
-                  aria-expanded={Boolean(chat)}
-                  onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget, timelineEpisode ?? undefined)}
-                >
-                  <CueFace size={30} />
-                </Button>
+                  <Button
+                    variant="secondary"
+                    size="icon"
+                    className="m2-title-cue shrink-0"
+                    title="聊聊这部"
+                    aria-label="聊聊这部"
+                    aria-expanded={Boolean(chat)}
+                    onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget, timelineEpisode ?? undefined)}
+                  >
+                    <CueFace size={26} />
+                  </Button>
+                </div>
               </div>
             </div>
 
             <div className="m2-title-body">
               {setup && (
-                <div role="status" className="mb-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">
+                <div role="status" className="mt-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">
                   <span>{setup.state === "connect_drive" ? setup.message : setup.state === "disabled" ? "片源已停用。" :
                     "还没有适合这个网盘的搜索服务。配置后，Cue 就能帮你找片。"}</span>
                   <SourceSetupLink state={setup.state} storageId={storageId} />
                 </div>
               )}
-              {cinemaMetaSummary?.watchProgress && (
-                <div className="m2-title-progress m2-tabular">
-                  {view.kind === "movie" && !!payload?.progressByEpisode["1:1"]?.progressPercent && (
-                    <progress value={payload.progressByEpisode["1:1"].progressPercent} max={100} aria-label="观看进度" />
-                  )}
-                  {cinemaMetaSummary.watchProgress}
-                </div>
-              )}
-              {view.overview && <Synopsis text={view.overview} />}
 
               {movieBadges?.length === 1 ? (
                 <p className="m2-tabular mt-3.5 mb-0 text-xs text-[var(--m2-ink-2)]">
@@ -1321,6 +1518,16 @@ export function MediaDetailSheet({
                   showTitle={view.title}
                   preferredStorageId={preferredStorageId}
                   episodeSourceOverrides={episodeSourceOverrides}
+                  selectedEpisodeNumber={
+                    primaryTarget && primaryTarget.kind === "tv" && primaryTarget.seasonNumber === currentSeasonObj.seasonNumber
+                      ? primaryTarget.episodeNumber
+                      : null
+                  }
+                  currentEpisodeNumber={
+                    webPlayItem && view.kind === "tv" && webPlayItem.seasonNumber === currentSeasonObj.seasonNumber
+                      ? webPlayItem.episodeNumber
+                      : null
+                  }
                   seasons={view.seasons}
                   currentSeason={currentSeasonObj}
                   acquiring={view.acquiring}
@@ -1341,6 +1548,11 @@ export function MediaDetailSheet({
                     setActiveSeason(seasonNumber);
                   }}
                   onDiscuss={(episodeNumber, trigger) => discuss(trigger, episodeNumber)}
+                  onOpenSubtitles={(episodeNumber, trigger) => {
+                    subtitleTriggerRef.current = trigger;
+                    setSubtitleEpisodeTarget({ seasonNumber: currentSeasonObj.seasonNumber, episodeNumber });
+                    setSubtitlesOpen(true);
+                  }}
                   onAcquireSeason={(seasonNumber) => void acquireSeason(seasonNumber)}
                   onPlayEpisode={(epTarget) => {
                     if (epTarget.rememberSource && epTarget.mediaSourceId && epTarget.embyItemId === webPlayItem?.embyItemId &&
@@ -1358,7 +1570,15 @@ export function MediaDetailSheet({
                 />
               ) : null}
 
-              <Credits viewScope={viewScope} people={payload?.credits} original={view.originalTitle !== view.title ? view.originalTitle : undefined} />
+              <Credits
+                viewScope={viewScope}
+                people={payload?.credits}
+                tmdbId={view.tmdbId}
+                mediaType={mediaType}
+                title={view.title}
+                personCache={artworkCacheRef.current}
+                original={view.originalTitle !== view.title ? view.originalTitle : undefined}
+              />
               {isTracked ? (
                 <>
                   <UntrackFooter
@@ -1400,6 +1620,7 @@ export function MediaDetailSheet({
             />
           </aside>
         ) : null}
+        {subtitleDialog}
       </DialogContent>
     </Dialog>
   );

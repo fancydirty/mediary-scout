@@ -8,6 +8,7 @@ import { MpvPlayerManager } from "./mpv-player.js";
 import {
   embeddedSubtitles,
   orderMpvSubtitles,
+  sanitizePreferredSubtitleId,
   sanitizeSubtitleRefs,
   selectedMpvSubtitle,
   type MpvLocalSubtitleFile,
@@ -102,13 +103,17 @@ type Player = {
 };
 
 async function play(
-  subtitles: MpvLocalSubtitleFile[], tracks: Track[], check: (player: Player) => Promise<void>,
+  subtitles: MpvLocalSubtitleFile[],
+  tracks: Track[],
+  check: (player: Player) => Promise<void>,
+  opts?: { preference?: "hans" | "zh" | "preferred" | "off"; preferredSubtitleId?: string },
 ) {
   const manager = new MpvPlayerManager();
   const child = Object.assign(new EventEmitter(), { exitCode: null as number | null, signalCode: null });
   let conn!: Socket;
+  const pref = opts?.preference ?? "hans";
   const p: Player = {
-    tracks, sid: "auto", commands: [],
+    tracks, sid: pref === "off" ? false : "auto", commands: [],
     event: msg => { if (!conn.writableEnded && !conn.destroyed) conn.write(JSON.stringify(msg) + "\n"); },
   };
   const server = createServer(socket => {
@@ -132,9 +137,10 @@ async function play(
   try {
     const result = await manager.launch({
       url: "http://127.0.0.1/movie", title: "测试片", localSubtitles: subtitles,
+      ...(opts?.preferredSubtitleId ? { preferredSubtitleId: opts.preferredSubtitleId } : {}),
     }, {
       binaryPath: "test-mpv",
-      playbackPreferences: { speed: 1, subtitles: "hans", subtitleSize: "md" },
+      playbackPreferences: { speed: 1, subtitles: pref, subtitleSize: "md" },
       spawnImpl: ((_binary: string, args: readonly string[]) => {
         const prefix = "--input-ipc-server=";
         server.listen(args.find(arg => arg.startsWith(prefix))!.slice(prefix.length));
@@ -214,4 +220,42 @@ it("a URL refresh rematches manual intent by track metadata and never recycles a
     expect(selections(p)).toEqual(["auto", 8, "auto", 9]);
     expect(p.commands.filter(c => c[1] === "secondary-sid").map(c => c[2])).toEqual(["no", "no"]);
   });
+});
+
+it("honors one-shot preferredSubtitleId over Chinese-first and off preferences without mutating preference (B3)", async () => {
+  const enId = "lsub_1111222233334444";
+  const zhId = "lsub_aaaabbbbccccdddd";
+  const enTrack = local({ id: enId, language: "eng", variant: "en", localPath: "en.srt", displayTitle: "English" });
+  const zhTrack = local({ id: zhId, language: "zh-Hans", variant: "hans", localPath: "zh.srt", displayTitle: "简体中文" });
+
+  expect(sanitizePreferredSubtitleId(enId, [{ id: enId, ext: "srt", language: "eng", displayTitle: "English" }])).toBe(enId);
+  expect(sanitizePreferredSubtitleId(zhId, [{ id: enId, ext: "srt", language: "eng", displayTitle: "English" }])).toBeUndefined();
+  expect(sanitizePreferredSubtitleId("../bad", [{ id: enId, ext: "srt", language: "eng", displayTitle: "English" }])).toBeUndefined();
+
+  for (const preference of ["hans", "zh", "bilingual", "embedded", "off"] as const) {
+    expect(orderMpvSubtitles([zhTrack, enTrack], preference, enId)[0]).toBe(enTrack);
+  }
+
+  for (const preference of ["hans", "off"] as const) {
+    await play(
+      [zhTrack, enTrack],
+      [{ type: "sub", id: 1, lang: "zh-Hans", selected: preference !== "off" }],
+      async p => {
+        await waitFor(() => added(p).length === 2);
+        expect(added(p)).toEqual([["en.srt", "select"], ["zh.srt", "auto"]]);
+      },
+      { preference, preferredSubtitleId: enId },
+    );
+  }
+
+  // Without preferredSubtitleId, off preference still keeps subtitles unselected.
+  await play(
+    [zhTrack, enTrack],
+    [],
+    async p => {
+      await waitFor(() => added(p).length === 2);
+      expect(added(p).every(([, flag]) => flag === "auto")).toBe(true);
+    },
+    { preference: "off" },
+  );
 });

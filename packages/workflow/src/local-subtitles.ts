@@ -1342,7 +1342,7 @@ export async function ingestAssrtSubtitlePackage(input: {
           fileName: cleanName,
           rawBytes: data,
           source: effectiveSource,
-          requireTimedDialogue: !!input.matchEpisodeCodes,
+          requireTimedDialogue: true,
           sourceRef: effectiveSourceRef,
         });
         return { kind: "saved" as const, saved };
@@ -1519,6 +1519,7 @@ export async function ingestUploadedSubtitlePayload(input: {
   targetSeasonNumber?: number;
   targetEpisodeCode?: string;
   rootDir?: string;
+  requireTimedDialogue?: boolean;
 }): Promise<LocalSubtitleLandResult> {
   const payloads: Array<{ fileName: string; matchName?: string; data: Buffer }> = [];
   if (isZipFilename(input.fileName)) {
@@ -1570,6 +1571,7 @@ export async function ingestUploadedSubtitlePayload(input: {
     ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
     ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
     ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+    ...(input.requireTimedDialogue !== undefined ? { requireTimedDialogue: input.requireTimedDialogue } : {}),
   });
 }
 
@@ -1591,6 +1593,7 @@ async function persistSubtitlePayloads(input: {
   matchEpisodeCode?: string;
   matchEpisodeCodes?: readonly string[];
   fallbackError?: string;
+  requireTimedDialogue?: boolean;
 }): Promise<LocalSubtitleLandResult> {
   const savedSubtitles: LocalSubtitle[] = [];
   const landedFilenames: string[] = [];
@@ -1639,7 +1642,7 @@ async function persistSubtitlePayloads(input: {
         episodeCode: target.episodeCode,
         fileName: cleanName,
         rawBytes: item.data,
-        requireTimedDialogue: !!input.matchEpisodeCodes,
+        requireTimedDialogue: input.requireTimedDialogue ?? true,
         source: input.source,
         ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
       });

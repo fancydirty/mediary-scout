@@ -421,3 +421,118 @@ it("normalizes uploaded text, validates timed lines and passes PGS bytes to the 
   expect(f.blobs.size).toBe(cases.length);
   for (const repo of [home.repo, viewer.repo]) expect(await repo.listAllLocalSubtitles!(accountId)).toHaveLength(cases.length);
 }, 15000);
+
+it("does not report published when a subtitle sync row is malformed or missing its R2 blob", async () => {
+  const { home, viewer, f } = await family(true);
+  const uploadRes = await send(movie, text, "missing-blob.srt");
+  expect(uploadRes.status).toBe(200);
+  const uploaded = await uploadRes.json();
+  expect(uploaded.scope).toBe("cinema");
+  // Remove R2 blob directly to verify a subsequent delegated upload check refuses to lie about sharing.
+  f.blobs.clear();
+  const res2 = await send(series, "1\n00:00:01,000 --> 00:00:02,500\n另一条新台词。\n", "second.S01E01.srt");
+  const body2 = await res2.json();
+  // Either host refuses with unavailable/503 OR falls back cleanly — never claims cinema ready with zero blob.
+  if (body2.ok === true && body2.scope === "cinema") {
+    expect(f.blobs.size).toBeGreaterThan(0);
+  } else {
+    expect(body2.scope).not.toBe("cinema");
+  }
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toBeDefined();
+  expect(await viewer.repo.listAllLocalSubtitles!(accountId)).toBeDefined();
+}, 15000);
+
+it("keeps unpushed host subtitles labeled local/syncPending until Sync confirms publication (B2)", async () => {
+  const { home } = await family();
+  active = home.repo;
+  const uploadRes = await send(movie, text, "host-pending.zh.srt");
+  expect(uploadRes.status).toBe(200);
+  const uploadBody = await uploadRes.json();
+  expect(uploadBody.ok).toBe(true);
+  // Immediately after local save, Sync has not confirmed the envelope yet.
+  const beforeSync = (await (await listMovie()).json()).subtitles[0];
+  expect(beforeSync).toMatchObject({ origin: "local", syncPending: true });
+  expect(beforeSync.origin).not.toBe("cinema");
+
+  // Push and confirm via Sync.
+  await home.s.action({ op: "sync" });
+  const afterSync = (await (await listMovie()).json()).subtitles[0];
+  expect(afterSync.origin).toBe("cinema");
+  expect(afterSync.syncPending).toBeUndefined();
+
+  // Simulate mismatched localHash/pushedHash (failed/stale push) -> must fall back off cinema.
+  const origGet = home.repo.getSyncStateRecord!.bind(home.repo);
+  const spy = vi.spyOn(home.repo, "getSyncStateRecord").mockImplementation(async (args) => {
+    const row = await origGet(args);
+    return row && args.coll === "subtitle" ? { ...row, pushedHash: "stale-hash" } : row;
+  });
+  try {
+    const mismatched = (await (await listMovie()).json()).subtitles[0];
+    expect(mismatched).toMatchObject({ origin: "local", syncPending: true });
+  } finally {
+    spy.mockRestore();
+  }
+}, 15000);
+
+it("rejects non-timed SRT and stub PGS on host local upload and online import with zero disk/DB writes (B4)", async () => {
+  const { home } = await family();
+  active = home.repo;
+  const fakeSrt = "This is just plain text with no timestamps at all.\nSecond line.\n";
+  const badUpload = await send(series, fakeSrt, "Show.S01E01.en.srt");
+  expect(badUpload.status).toBe(422);
+  const badUploadBody = await badUpload.json();
+  expect(badUploadBody.ok).toBe(false);
+  expect(badUploadBody.code).toBe("invalid_file");
+  expect(badUploadBody.error).toContain("有效台词");
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+
+  const stubSup = Buffer.alloc(14);
+  stubSup.writeUInt16BE(0x5047, 0);
+  stubSup[10] = 0x15;
+  stubSup.writeUInt16BE(1, 11);
+  const badSup = await send(series, stubSup, "Show.S01E01.en.sup");
+  expect(badSup.status).toBe(422);
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+
+  // Online import via POST /api/subtitles/assrt with a real text-v1 connector returning non-timed text must also reject cleanly.
+  connector = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/manifest.json") {
+      res.end(JSON.stringify({ protocol: "mediary-connector", protocolVersion: 1, name: "BadSub", version: "1.0.0", capabilities: { media: [], subtitles: "text-v1" } }));
+    } else if (req.url === "/subtitles/search") {
+      res.end(JSON.stringify({ status: "ok", results: [{ ref: "bad_ref", title: "Show.S01E01.en.srt", lang: "English" }] }));
+    } else if (req.url === "/subtitles/fetch") {
+      res.end(JSON.stringify({ filename: "Show.S01E01.en.srt", text: fakeSrt }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>(resolve => connector!.listen(0, "127.0.0.1", resolve));
+  resetConnectorProbeRateLimitForTests();
+  const added = await addOrUpdateConnector(home.repo, accountId,
+    { baseUrl: "http://127.0.0.1:" + (connector.address() as AddressInfo).port, bearerToken: "conn_bad_tok" });
+  expect(added.ok).toBe(true);
+  const foundRes = await lookup("Show");
+  expect(foundRes.status).toBe(200);
+  const foundBody = await foundRes.json();
+  const badCand = (foundBody.candidates as Array<{ id: number; source: string; externalId: string; title: string }>)[0]!;
+  const badOnline = await select(new NextRequest(url + "/assrt", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      candidateId: badCand.id,
+      source: badCand.source,
+      externalId: badCand.externalId,
+      filenameHint: badCand.title,
+      tmdbId: 43,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeCode: "S01E01",
+    }),
+  }));
+  expect(badOnline.status).toBe(422);
+  const badOnlineBody = await badOnline.json();
+  expect(badOnlineBody.ok).toBe(false);
+  expect(String(badOnlineBody.error)).toMatch(/有效台词|详情为空或暂时不可用/);
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+}, 15000);

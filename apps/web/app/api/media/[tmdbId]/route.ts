@@ -78,6 +78,7 @@ export interface MediaSheetSubtitle {
   mediaSourceId?: string;
   source: "local" | "drive";
   origin?: SubtitleOrigin;
+  syncPending?: boolean;
   availability?: SubtitleAvailability;
   deletable: boolean;
 }
@@ -605,7 +606,7 @@ function isEpisodeAired(airDate: string | null | undefined, today: string, fallb
   return airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? airDate <= today : fallback;
 }
 
-type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };
+type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; syncPending?: boolean; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };
 
 function formatSheetSubtitles(
   subtitles: readonly SheetSubtitleInput[],
@@ -689,6 +690,7 @@ function formatSheetSubtitles(
       ...(sub.mediaSourceId ? { mediaSourceId: sub.mediaSourceId } : {}),
       source: sub.source ?? "local",
       origin: sub.origin,
+      ...(sub.syncPending ? { syncPending: true } : {}),
       availability: sub.availability,
       deletable: sub.deletable,
     };

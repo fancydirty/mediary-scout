@@ -63,7 +63,7 @@ import {
   type MpvStructuredSubtitleRef,
   type MpvUiEvent,
 } from "./mpv-player.js";
-import { sanitizeSubtitleRefs } from "./mpv-subtitles.js";
+import { sanitizePreferredSubtitleId, sanitizeSubtitleRefs } from "./mpv-subtitles.js";
 import { cinemaCatalog, resolveCinemaTrack } from "./cinema-catalog.js";
 
 let serverProc: ChildProcess | null = null;
@@ -388,6 +388,7 @@ function subtitleTempRoot() {
 function prefetchSubtitlesForMpv(
   subs: readonly MpvStructuredSubtitleRef[] | undefined,
   preference: DevicePreferences["subtitles"],
+  preferredSubtitleId?: string,
 ) {
   const files: MpvLocalSubtitleFile[] = [];
   const base = serverBaseUrl;
@@ -413,7 +414,7 @@ function prefetchSubtitlesForMpv(
   // Start the preferred track alongside the video. Queue alternatives behind
   // it so a subtitle pack never buffers twelve downloads at once.
   let previous = Promise.resolve(true);
-  const ordered = orderMpvSubtitles(subs, preference);
+  const ordered = orderMpvSubtitles(subs, preference, preferredSubtitleId);
   for (const [i, sub] of ordered.entries()) {
     const localPath = path.join(dir, `${String(i).padStart(2, "0")}.${sub.ext}`);
     const ready = previous.then(async () => {
@@ -511,7 +512,8 @@ function registerMpvIpcHandlers(): void {
     const authorized = () => !permit.aborted && authority.cutoff.allowed();
     const playbackPreferences = localPreferencesForRuntime();
     const safeSubtitles = sanitizeSubtitleRefs(input.subtitles);
-    const prefetched = prefetchSubtitlesForMpv(safeSubtitles, playbackPreferences.subtitles);
+    const preferredSubtitleId = sanitizePreferredSubtitleId(input.preferredSubtitleId, safeSubtitles);
+    const prefetched = prefetchSubtitlesForMpv(safeSubtitles, playbackPreferences.subtitles, preferredSubtitleId);
     const safeHeaders = authority.cutoff.viewer ? undefined : filterAllowedMpvHeaders(input.headers);
     const startSeconds =
       typeof input.startSeconds === "number" && Number.isFinite(input.startSeconds) && input.startSeconds >= 0
@@ -545,6 +547,7 @@ function registerMpvIpcHandlers(): void {
       ...(knownDurationSeconds !== undefined ? { knownDurationSeconds } : {}),
       ...(safeHeaders ? { headers: safeHeaders } : {}),
       ...(prefetched.files.length > 0 ? { localSubtitles: prefetched.files } : {}),
+      ...(preferredSubtitleId ? { preferredSubtitleId } : {}),
       ...(typeof input.embyItemId === "string" ? { embyItemId: input.embyItemId.slice(0, 128) } : {}),
       ...(tmdbId !== undefined ? { tmdbId } : {}),
       ...(isAllowedMediaType(input.mediaType) ? { mediaType: input.mediaType } : {}),

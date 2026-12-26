@@ -2366,3 +2366,62 @@ describe("QR login completion pre-auth ordering (no unauthenticated upstream dri
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("fetchTmdbPersonDetails account-scoped TMDB key", () => {
+  const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
+  const origFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    vi.unstubAllEnvs();
+    delete process.env.MEDIA_TRACK_SQLITE_PATH;
+    if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
+    vi.resetModules();
+  });
+
+  it("uses the authenticated account's TMDB API key rather than global/default settings", async () => {
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
+    delete process.env.MEDIA_TRACK_POSTGRES_URL;
+    vi.resetModules();
+    const rt = await import("./workflow-runtime");
+    const repo = rt.getWorkflowRepository();
+    await repo.setSetting(TMDB_API_KEY_SETTING_KEY, "global-key-should-not-win");
+    await repo.createAccount({
+      id: "acct_person_owner",
+      username: "person-owner",
+      passwordHash: "not-a-password",
+      groupId: null,
+      isOwner: false,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.setAccountSetting("acct_person_owner", TMDB_API_KEY_SETTING_KEY, "account-personal-key");
+
+    const seenAuth: Array<string | null> = [];
+    globalThis.fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      seenAuth.push(new Headers(init?.headers).get("Authorization"));
+      return Response.json({
+        id: 901,
+        name: "杉田智和",
+        also_known_as: ["nickname"],
+        biography: "简介",
+        birthday: "1980-10-11",
+        place_of_birth: "埼玉县",
+        known_for_department: "Acting",
+        profile_path: "/p.jpg",
+        combined_credits: { cast: [], crew: [] },
+      });
+    });
+
+    const detail = await rt.fetchTmdbPersonDetails("acct_person_owner", 901);
+    expect(detail?.id).toBe(901);
+    expect(detail?.originalName).toBeNull();
+    expect(seenAuth).toEqual(["Bearer account-personal-key"]);
+
+    // Unauthenticated sentinel fails closed without issuing upstream requests.
+    seenAuth.length = 0;
+    expect(await rt.fetchTmdbPersonDetails(rt.UNAUTHENTICATED_ACCOUNT_ID, 901)).toBeNull();
+    expect(seenAuth).toEqual([]);
+  });
+});

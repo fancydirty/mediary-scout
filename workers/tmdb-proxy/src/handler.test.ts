@@ -1067,4 +1067,74 @@ describe("edge cache, multi-token pool, and isolate rate limiting", () => {
     expect(tvRes.headers.get("X-Cache")).toBe("MISS");
     expect(await tvRes.json()).toEqual({ episodes: [1, 2, 3, 4] });
   });
+
+  it("allows numeric person detail paths with minimal safe query params and rejects malformed paths/params (B1)", async () => {
+    const kv = fakeKv();
+    const calls: string[] = [];
+    const originFetch: typeof fetch = async (url, init) => {
+      calls.push(String(url));
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer authorkey");
+      return Response.json({
+        id: 901,
+        name: "杉田智和",
+        biography: "声优简介",
+        combined_credits: { cast: [{ id: 500, media_type: "tv", name: "银魂" }], crew: [] },
+      });
+    };
+
+    const ok = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901?language=zh-CN&append_to_response=combined_credits"),
+      kv,
+      token: "authorkey",
+      originFetch,
+    });
+    expect(ok.status).toBe(200);
+    expect(calls[0]).toBe("https://api.themoviedb.org/3/person/901?append_to_response=combined_credits&language=zh-CN");
+    const payload = await ok.json() as { biography: string; combined_credits: { cast: unknown[] } };
+    expect(payload.biography).toBe("声优简介");
+    expect(payload.combined_credits.cast).toHaveLength(1);
+
+    const hit = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901?append_to_response=combined_credits&language=zh-CN"),
+      kv,
+      token: "authorkey",
+      originFetch: async () => new Response("SHOULD_NOT_CALL", { status: 500 }),
+    });
+    expect(hit.status).toBe(200);
+    expect(hit.headers.get("X-Cache")).toBe("HIT");
+
+    const bare = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901"),
+      kv,
+      token: "authorkey",
+      originFetch,
+    });
+    expect(bare.status).toBe(200);
+
+    const blockedUrls = [
+      "https://w.example/person/abc",
+      "https://w.example/person/0",
+      "https://w.example/person/01",
+      "https://w.example/person/-1",
+      "https://w.example/person/901/images",
+      "https://w.example/person/901/",
+      "https://w.example/person/901/%2e%2e/movie/550",
+      "https://w.example/person/901?api_key=evil",
+      "https://w.example/person/901?append_to_response=images",
+      "https://w.example/person/901?language=zh-CN&language=en-US",
+      "https://w.example/person/901?language=../evil",
+      "https://w.example/3/person/901",
+    ];
+    const beforeCalls = calls.length;
+    for (const blocked of blockedUrls) {
+      const res = await handleTmdbProxy({
+        request: new Request(blocked),
+        kv,
+        token: "authorkey",
+        originFetch,
+      });
+      expect(res.status, blocked).toBe(404);
+    }
+    expect(calls.length).toBe(beforeCalls);
+  });
 });

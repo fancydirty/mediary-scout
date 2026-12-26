@@ -728,6 +728,27 @@ export interface TmdbEnrichedPerson {
   profilePath: string | null;
 }
 
+export interface TmdbPersonKnownWork {
+  tmdbId: number;
+  mediaType: "movie" | "tv";
+  title: string;
+  year: number | null;
+  character: string | null;
+  posterPath: string | null;
+}
+
+export interface TmdbPersonDetail {
+  id: number;
+  name: string;
+  originalName: string | null;
+  biography: string | null;
+  birthday: string | null;
+  placeOfBirth: string | null;
+  knownForDepartment: string | null;
+  profilePath: string | null;
+  knownFor: TmdbPersonKnownWork[];
+}
+
 export interface TmdbTitleEnrichment {
   /** Public season list from the same TV details response as the credits. */
   seasonSummaries?: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;

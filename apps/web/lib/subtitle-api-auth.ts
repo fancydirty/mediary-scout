@@ -17,6 +17,7 @@ export { BodyTooLargeError, readBoundedBodyBytes } from "./bounded-body";
 export interface LocalSubtitleClientItem {
   id: string;
   origin?: SubtitleOrigin;
+  syncPending?: boolean;
   availability?: SubtitleAvailability;
   deletable?: boolean;
   tmdbId: number;
@@ -34,10 +35,11 @@ export interface LocalSubtitleClientItem {
   createdAt: string;
 }
 
-export function serializeLocalSubtitle(sub: LocalSubtitle & Pick<LocalSubtitleClientItem, "origin" | "availability" | "deletable">): LocalSubtitleClientItem {
+export function serializeLocalSubtitle(sub: LocalSubtitle & Pick<LocalSubtitleClientItem, "origin" | "syncPending" | "availability" | "deletable">): LocalSubtitleClientItem {
   return {
     id: sub.id,
     ...(sub.origin ? { origin: sub.origin } : {}),
+    ...(sub.syncPending ? { syncPending: true } : {}),
     ...(sub.availability ? { availability: sub.availability } : {}),
     ...(sub.deletable !== undefined ? { deletable: sub.deletable } : {}),
     tmdbId: sub.tmdbId,

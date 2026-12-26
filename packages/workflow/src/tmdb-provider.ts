@@ -5,6 +5,8 @@ import {
   type MediaType,
   type TmdbEnrichedPerson,
   type TmdbEpisodeEnrichment,
+  type TmdbPersonDetail,
+  type TmdbPersonKnownWork,
   type TmdbSeasonEnrichment,
   type TmdbTitleEnrichment,
   type TrackedSeason,
@@ -376,6 +378,17 @@ export class TmdbMetadataProvider implements MetadataProvider {
       language: this.language,
     }, options);
     return parseSeasonEnrichment(raw, seasonNumber);
+  }
+
+  async getPersonDetails(
+    personId: number,
+    options?: TmdbEnrichmentRequestOptions,
+  ): Promise<TmdbPersonDetail> {
+    const raw = await this.get(`person/${personId}`, {
+      language: this.language,
+      append_to_response: "combined_credits",
+    }, options);
+    return parsePersonDetail(raw, personId);
   }
 
   private async get(
@@ -1405,5 +1418,68 @@ function parseSeasonEnrichment(value: unknown, fallbackSeasonNumber: number): Tm
     airDate,
     posterPath,
     episodes,
+  };
+}
+
+function parsePersonDetail(value: unknown, expectedId: number): TmdbPersonDetail {
+  if (!isRecord(value) || value.adult === true) {
+    throw new Error("Invalid TMDB person response");
+  }
+  const rawId = value["id"];
+  if (typeof rawId !== "number" || !Number.isSafeInteger(rawId) || rawId <= 0 || rawId !== expectedId) {
+    throw new Error("TMDB person id mismatch");
+  }
+  const id = rawId;
+  const name = stringValue(value["name"]).trim();
+  if (!name) {
+    throw new Error("TMDB person name missing");
+  }
+  const rawCredits = isRecord(value["combined_credits"]) ? value["combined_credits"] : {};
+  const castCredits = Array.isArray(rawCredits["cast"]) ? rawCredits["cast"].filter(isRecord) : [];
+  const crewCredits = Array.isArray(rawCredits["crew"]) ? rawCredits["crew"].filter(isRecord) : [];
+  const combined = [...castCredits, ...crewCredits]
+    .filter((entry) => entry["adult"] !== true)
+    .sort((a, b) => (optionalNumberValue(b["popularity"]) ?? 0) - (optionalNumberValue(a["popularity"]) ?? 0));
+  const seenWorks = new Set<string>();
+  const knownFor: TmdbPersonKnownWork[] = [];
+  for (const entry of combined) {
+    const mediaType = entry["media_type"];
+    if (mediaType !== "movie" && mediaType !== "tv") continue;
+    const rawWorkId = entry["id"];
+    if (typeof rawWorkId !== "number" || !Number.isSafeInteger(rawWorkId) || rawWorkId <= 0) continue;
+    const tmdbId = rawWorkId;
+    const key = `${mediaType}:${tmdbId}`;
+    if (seenWorks.has(key)) continue;
+    const title = stringValue(mediaType === "movie" ? entry["title"] : entry["name"]).trim();
+    if (!title) continue;
+    seenWorks.add(key);
+    const dateRaw = stringValue(mediaType === "movie" ? entry["release_date"] : entry["first_air_date"]);
+    const year = yearFromDate(dateRaw);
+    const roleRaw = stringValue(entry["character"] ?? entry["job"]).trim();
+    knownFor.push({
+      tmdbId,
+      mediaType,
+      title: title.slice(0, 120),
+      year: year > 0 ? year : null,
+      character: roleRaw ? roleRaw.slice(0, 80) : null,
+      posterPath: sanitizeTmdbImagePath(entry["poster_path"]),
+    });
+    if (knownFor.length >= 6) break;
+  }
+  const biography = stringValue(value["biography"]).trim();
+  const birthday = stringValue(value["birthday"]).trim();
+  const placeOfBirth = stringValue(value["place_of_birth"]).trim();
+  const department = stringValue(value["known_for_department"]).trim();
+  return {
+    id,
+    name: name.slice(0, 120),
+    // TMDB /person/{id} only exposes unverified aliases in `also_known_as`, not an authoritative original name.
+    originalName: null,
+    biography: biography ? biography.slice(0, 2000) : null,
+    birthday: /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? birthday : null,
+    placeOfBirth: placeOfBirth ? placeOfBirth.slice(0, 160) : null,
+    knownForDepartment: department ? department.slice(0, 80) : null,
+    profilePath: sanitizeTmdbImagePath(value["profile_path"]),
+    knownFor,
   };
 }

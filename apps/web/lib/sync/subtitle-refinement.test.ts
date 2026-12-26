@@ -187,7 +187,11 @@ describe("Stage 2 subtitle refinement regressions", () => {
                 remoteRev: 1,
                 localHash: "b1",
                 pushedHash: "b1",
-                envelopeJson: JSON.stringify({ deleted: false }),
+                envelopeJson: JSON.stringify({
+                  logicalKey,
+                  deleted: false,
+                  payload: { file_name: found.fileName, sha256: found.sha256 },
+                }),
               };
             }
             return stateRecords.get(`${coll}:${logicalKey}`) ?? null;
@@ -377,6 +381,26 @@ describe("Stage 2 subtitle refinement regressions", () => {
       status: "published", hashes: [sha], deduplicatedCount: 0, skippedCount: 0,
     });
     const listSpy = vi.spyOn(viewer.repo, "listLocalSubtitles").mockResolvedValue([fakeSub]);
+    const origGetState = viewer.repo.getSyncStateRecord?.bind(viewer.repo);
+    const stateSpy = vi.spyOn(viewer.repo, "getSyncStateRecord").mockImplementation(async (args) => {
+      if (args.coll === "subtitle" && args.logicalKey.endsWith(sha)) {
+        return {
+          accountId,
+          coll: "subtitle",
+          logicalKey: args.logicalKey,
+          remoteRev: 1,
+          localHash: "h1",
+          pushedHash: "h1",
+          envelopeJson: JSON.stringify({
+            logicalKey: args.logicalKey,
+            deleted: false,
+            payload: { file_name: fakeSub.fileName, sha256: sha },
+          }),
+          updatedAt: fakeSub.createdAt,
+        };
+      }
+      return origGetState ? origGetState(args) : null;
+    });
 
     const importRes = await delegatedSubtitleResponse(
       viewer.repo, accountId, { ...movie, op: "import", ref: "a".repeat(43) }, new AbortController().signal,
@@ -392,6 +416,7 @@ describe("Stage 2 subtitle refinement regressions", () => {
     expect(uploadJson).toMatchObject({ ok: true, scope: "cinema", hydrationPending: true });
     expect(uploadJson.selectedId).toMatch(/^lsub_[a-f0-9]{24}$/);
     expect(uploadJson.subtitles.some((s: { id: string; origin: string }) => s.id === uploadJson.selectedId && s.origin === "session")).toBe(true);
+    stateSpy.mockRestore();
     listSpy.mockRestore();
   });
 
@@ -709,4 +734,130 @@ describe("Stage 2 subtitle refinement regressions", () => {
     });
     expect(providerSawLockDepth).toBe(0);
   });
+
+  it("treats missing deleted field ({}) or null envelopeJson as unconfirmed rather than published", async () => {
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    fixture = await managedFixture();
+    const home = fixture.device();
+    activeRepo = home.repo;
+    await seedLibrary(home.repo);
+    await home.start();
+
+    const server: Server = createServer(async (req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/manifest.json") {
+        res.end(JSON.stringify({
+          protocol: "mediary-connector", protocolVersion: 1,
+          name: "本机", version: "1.0.0", capabilities: { media: [], subtitles: "text-v1" },
+        }));
+      } else if (req.url === "/subtitles/search") {
+        res.end(JSON.stringify({
+          status: "ok",
+          results: [{ ref: "ref_item_env", title: "Show.S01E01.srt", lang: "简体中文" }],
+        }));
+      } else if (req.url === "/subtitles/fetch") {
+        res.end(JSON.stringify({ filename: "Show.S01E01.srt", text: srtText }));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      resetConnectorProbeRateLimitForTests();
+      const added = await addOrUpdateConnector(home.repo, accountId, {
+        baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+        bearerToken: "conn_secret_123",
+      });
+      expect(added.ok).toBe(true);
+
+      const ctx = await (home.s as unknown as { context: () => Promise<{ client: CinemaDataClient & CinemaSubtitleInbox; grant: DeviceGrant; repo: WorkflowRepository; accountId: string }> }).context();
+      const host = { v: 1 as const, hostId: ctx.grant.slot, hostEpoch: ctx.grant.hostEpoch, incarnation: ctx.grant.incarnation };
+      const nowMs = home.s.estimatedServerNow();
+
+      for (const badEnvelope of [
+        "{}",
+        "null",
+        '{"deleted":false}',
+        '{"deleted":false,"logicalKey":"wrong","payload":{"file_name":"x.srt"}}',
+        JSON.stringify({ deleted: false, logicalKey: `subtitle:tv:${series.tmdbId}:${series.seasonNumber}:${series.episodeCode}:deadbeef`, payload: {} }),
+      ]) {
+        const viewerSlot = installationNonce();
+        const answers: Array<Record<string, unknown>> = [];
+        const stateRecords = new Map<string, { remoteRev: number; envelopeJson: string; localHash: string; pushedHash: string }>();
+        const savedSubs: LocalSubtitle[] = [];
+        const broker = new SubtitleHostBroker();
+        const storeQuery = async (query: SubtitleQuery) => {
+          const env = {
+            coll: "setting",
+            logicalKey: subtitleQueryKey(viewerSlot),
+            deviceId: viewerSlot,
+            hlc: advanceHlcLocal(null, nowMs, viewerSlot),
+            deleted: false,
+            payload: { value: canonicalJsonStringify(query) },
+          };
+          stateRecords.set(`setting:${subtitleQueryKey(viewerSlot)}`, {
+            remoteRev: 1, envelopeJson: JSON.stringify(env), localHash: "h1", pushedHash: "h1",
+          });
+        };
+        const fakeClient = {
+          ...ctx.client,
+          headBlob: async () => true,
+          pushBatch: async (items: ReadonlyArray<{ coll: string; ek: string; expectedRev: number; deleted: boolean; ct: string }>) => {
+            const item = items[0]!;
+            const { openSyncRecord } = await import("@media-track/workflow/sync");
+            const opened = await openSyncRecord<{ value?: string }>(ctx.grant.keys, { ...item, rev: item.expectedRev + 1 } as Parameters<typeof openSyncRecord>[1]);
+            if (opened.logicalKey === subtitleAnswerKey(viewerSlot)) {
+              answers.push(JSON.parse(String(opened.payload?.value)));
+            }
+            return { incarnation: ctx.grant.incarnation, serverTime: nowMs, results: [{ ok: true as const, rev: item.expectedRev + 1, seq: 1 }] };
+          },
+        };
+        const fakeRepo = new Proxy(home.repo, {
+          get(target, prop, receiver) {
+            if (prop === "getSyncStateRecord") {
+              return async ({ coll, logicalKey }: { coll: string; logicalKey: string }) => {
+                if (coll === "subtitle") {
+                  const found = savedSubs.find(s => logicalKey.endsWith(s.sha256));
+                  if (!found) return null;
+                  return { remoteRev: 1, localHash: "b1", pushedHash: "b1", envelopeJson: badEnvelope };
+                }
+                return stateRecords.get(`${coll}:${logicalKey}`) ?? null;
+              };
+            }
+            if (prop === "upsertLocalSubtitle") {
+              return async (sub: LocalSubtitle) => {
+                savedSubs.push(sub);
+                return { subtitle: sub, deduplicated: false };
+              };
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        });
+        const runtime = {
+          client: fakeClient as unknown as CinemaDataClient & CinemaSubtitleInbox,
+          grant: ctx.grant, repo: fakeRepo, profile: home.repo, accountId,
+          peers: () => [viewerSlot], signal: new AbortController().signal, now: () => nowMs,
+          authorized: () => true, replicate: async () => {},
+        };
+        await storeQuery({
+          ...host, slot: viewerSlot, op: "search", query: "Show", ...series,
+          requestId: installationNonce(), deadline: nowMs + 30_000,
+        });
+        await broker.serve(runtime);
+        const searchAnswer = answers.shift() as { status: string; candidates: Array<{ ref: string }> };
+        expect(searchAnswer.status).toBe("candidates");
+        await storeQuery({
+          ...host, slot: viewerSlot, op: "import", ref: searchAnswer.candidates[0]!.ref, ...series,
+          requestId: installationNonce(), deadline: nowMs + 30_000,
+        });
+        await broker.serve(runtime);
+        expect(answers).toHaveLength(1);
+        expect(answers[0]).toMatchObject({ status: "error", code: "unavailable" });
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 15_000);
 });

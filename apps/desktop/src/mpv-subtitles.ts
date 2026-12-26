@@ -32,6 +32,15 @@ function isVariant(value: unknown): value is Variant {
   return variants.some(v => v === value);
 }
 
+export function sanitizePreferredSubtitleId(
+  raw: unknown,
+  allowed?: readonly MpvStructuredSubtitleRef[],
+): string | undefined {
+  if (typeof raw !== "string" || !validId.test(raw)) return undefined;
+  if (allowed && !allowed.some((sub) => sub.id === raw)) return undefined;
+  return raw;
+}
+
 export function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: MpvStructuredSubtitleRef[] = [];
@@ -109,7 +118,7 @@ export function embeddedSubtitles(tracks: unknown): EmbeddedSubtitle[] {
   });
 }
 
-type Candidate = Metadata | EmbeddedSubtitle;
+type Candidate = (Metadata & { id?: string }) | EmbeddedSubtitle;
 function rank(track: Candidate, preference: Preference): number[] {
   const variant = variantOf(track);
   const chinese = variant === "hans" || variant === "hant" || variant === "zh" || variant === "bilingual";
@@ -133,8 +142,15 @@ function rank(track: Candidate, preference: Preference): number[] {
   ];
 }
 
-export function orderMpvSubtitles<T extends Candidate>(subtitles: readonly T[], preference: Preference): T[] {
-  return [...subtitles].sort((a, b) => {
+export function orderMpvSubtitles<T extends Candidate>(
+  subtitles: readonly T[],
+  preference: Preference,
+  preferredSubtitleId?: string,
+): T[] {
+  const explicit = preferredSubtitleId
+    ? subtitles.find((sub) => "id" in sub && sub.id === preferredSubtitleId)
+    : undefined;
+  const sorted = [...subtitles].sort((a, b) => {
     const left = rank(a, preference);
     const right = rank(b, preference);
     for (let i = 0; i < left.length; i++) {
@@ -143,4 +159,6 @@ export function orderMpvSubtitles<T extends Candidate>(subtitles: readonly T[], 
     }
     return 0;
   });
+  if (!explicit) return sorted;
+  return [explicit, ...sorted.filter((item) => item !== explicit)];
 }

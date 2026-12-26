@@ -27,6 +27,7 @@ export interface DesktopMpvPlayInput {
   headers?: Record<string, string>;
   subtitleUrls?: string[];
   subtitles?: DesktopMpvSubtitleRef[];
+  preferredSubtitleId?: string;
   queue?: DesktopMpvQueueItem[];
   embyItemId?: string;
   tmdbId?: number;
