@@ -19,6 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as zlib from "node:zlib";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
+  ANTHROPIC_API_VERSION,
   BUILTIN_FALLBACK_CATALOG,
   CLAUDE_CODE_WIRE_USER_AGENT,
   CLAUDE_CODE_WIRE_X_APP,
@@ -1170,7 +1171,7 @@ async function probeAnthropicMessages(params: ProbeBudget & {
     "Content-Type": "application/json",
     "User-Agent": PROBE_USER_AGENT,
     "x-app": CLAUDE_CODE_WIRE_X_APP,
-    "anthropic-version": "2023-06-01",
+    "anthropic-version": ANTHROPIC_API_VERSION,
   };
   if (params.apiKey?.trim()) {
     headers["x-api-key"] = params.apiKey.trim();
@@ -1208,7 +1209,8 @@ async function probeAnthropicMessages(params: ProbeBudget & {
       reason: "no_tool_call",
     };
   }
-  if (calls.length !== 1 || !call.id || call.input.nonce !== params.nonce || call.input.ok !== true) {
+  if (calls.length !== 1 || typeof call.id !== "string" || !call.id.trim() || Object.keys(call.input).length !== 2 ||
+      call.input.nonce !== params.nonce || call.input.ok !== true) {
     return probeSchemaMismatch(params.startedAt);
   }
 
@@ -1382,7 +1384,8 @@ export async function probeModelToolCapability(input: {
         reason: "invalid_tool_json",
       };
     }
-    if (calls.length !== 1 || !call.id || parsedArgs?.nonce !== nonce || parsedArgs.ok !== true) {
+    if (calls.length !== 1 || typeof call.id !== "string" || !call.id.trim() || parsedArgs?.nonce !== nonce ||
+        parsedArgs.ok !== true || Object.keys(parsedArgs).length !== 2) {
       return probeSchemaMismatch(startedAt);
     }
 

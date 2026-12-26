@@ -3,6 +3,7 @@
 
 import {
   FREE_LLM_PRESET,
+  KIMI_CODING_BASE_URL,
   isKiloFreeModelId,
   isKiloPresetGateway,
   isKimiCodingBaseUrl,
@@ -77,7 +78,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     id: "kimi-coding",
     label: "Kimi Coding Plan",
     badge: "包月",
-    baseURL: "https://api.kimi.com/coding/v1",
+    baseURL: KIMI_CODING_BASE_URL,
     defaultModel: "k3.2-flash",
     recommendedModels: ["k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "k3", "kimi-for-coding"],
     keyUrl: "https://www.kimi.com/coding",
@@ -292,6 +293,8 @@ export interface ProviderConnection {
   apiKeyMask: string | null;
   credentialRev: number;
   shareWithMobile: boolean;
+  mobileReviewRequired?: true;
+  mobileKeyIncompatible?: true;
   models: ModelChoice[];
   updatedAt: number;
 }
@@ -299,11 +302,12 @@ export interface ModelCenterView {
   revision: number;
   connections: ProviderConnection[];
   routing: ModelRouting;
-  inherited?: { modelId: string; source: "env" | "synced" | "db" | "free-preset" };
+  inherited?: { modelId: string; presetId?: string; source: "env" | "synced" | "db" | "free-preset" };
   needsConfirmation?: boolean;
 }
 export interface LlmConnectionDraft {
   connectionId?: string;
+  presetId?: string;
   expectedRevision: number;
   baseURL: string;
   protocol: LlmProtocol;
@@ -352,6 +356,11 @@ export function mergeModelChoices<T extends ModelChoiceDraft>(previous: T[], ids
 }
 
 export const MAX_MODELS = 200;
+export const MAX_MOBILE_LLM_API_KEY_LENGTH = 4096;
+
+export function isMobileLlmCredential(apiKey: string): boolean {
+  return apiKey.length >= 1 && apiKey.length <= MAX_MOBILE_LLM_API_KEY_LENGTH && /^[\x21-\x7e]+$/.test(apiKey);
+}
 
 /** Match a saved/draft key against user-facing text without hiding ordinary
  * model IDs (e.g. "llama") when a local server uses a short placeholder key. */

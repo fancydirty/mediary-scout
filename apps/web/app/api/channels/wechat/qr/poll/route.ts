@@ -74,13 +74,18 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  let bindingPersisted = false;
+  let enteredFinalize = false;
+
   try {
     const result = await pollWeixinQrStatus({
       baseUrl: session.currentBaseUrl,
       qrcode: session.qrcode,
       verifyCode: body.verifyCode?.trim() || undefined,
       timeoutMs: 12_000,
+      signal: request.signal,
     });
+    request.signal.throwIfAborted();
 
     if (result.status === "scaned_but_redirect") {
       await updateWeixinQrSessionBaseUrl(sessionId, accountId, result.redirectBaseUrl, repo);
@@ -144,9 +149,9 @@ export async function POST(request: NextRequest) {
 
     const ownerUserIdMask = maskSecretToken(result.credentials.ownerUserId) ?? "";
     let claimedToken: string | null = null;
-    let enteredFinalize = false;
 
     let outcome: ClaimWeixinQrSessionResult | { status: "forbidden" };
+
     try {
       outcome = await withAccountChannelTransition(
         accountId,
@@ -155,6 +160,7 @@ export async function POST(request: NextRequest) {
           if (!(await canManageCinema(accountId, repo))) {
             return { status: "forbidden" as const };
           }
+          request.signal.throwIfAborted();
           const claimRes = await claimAndPersistWeixinBinding({
             sessionId,
             accountId,
@@ -181,6 +187,7 @@ export async function POST(request: NextRequest) {
           });
           if (claimRes.status === "claimed") {
             claimedToken = claimRes.claimToken;
+            bindingPersisted = true;
           }
           return claimRes;
         },
@@ -243,10 +250,12 @@ export async function POST(request: NextRequest) {
       ownerUserIdMask,
       message: "微信影伴绑定成功！现在打开微信给影伴发一句「你好」即可开始对话。",
     });
-  } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "查询微信扫码状态失败，请稍后重试" },
-      { status: 502 },
-    );
+  } catch {
+    const error = enteredFinalize
+      ? "微信通道已启动，但扫码会话状态未能安全完成，请刷新设置页确认绑定状态。"
+      : bindingPersisted
+        ? "微信绑定已保存，但通道未能成功启动，请刷新设置页确认绑定状态。"
+        : "查询微信扫码状态失败，请稍后重试";
+    return NextResponse.json({ error }, { status: 502 });
   }
 }

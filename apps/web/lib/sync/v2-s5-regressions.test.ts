@@ -564,7 +564,8 @@ describe("Stage S5 regressions", () => {
         mayRunCinemaJobs: false, mayWriteLocalDrive: false, mayDispatch: true, mayBill: false, mayRequestOwnDeletion: false,
       }),
     };
-    expect(await readCinemaModel(profile, Object.assign(repo, { [managedSession]: fakeManaged }) as unknown as WorkflowRepository)).toBeNull();
+    expect(await readCinemaModel(profile, Object.assign(repo, { [managedSession]: fakeManaged }) as unknown as WorkflowRepository))
+      .toMatchObject({ host: false, shared: { mode: "kilo_free" } });
 
     await repo.setAccountSetting(profile, DRIVE_MODES_KEY, JSON.stringify({ "115:u1": "local_override" }));
     await repo.upsertConnectedStorage({
@@ -1483,5 +1484,31 @@ describe("Stage S5 regressions", () => {
     });
     expect(viewerRecovered).toMatchObject({ phase: "mounted", role: "host", enabled: true, mayRunCinemaJobs: true });
     expect(ready).toBe(true);
+  });
+
+  it("R2 OCR: preserves needsUpgrade errors even if a concurrent publication signal aborts", async () => {
+    const { SyncHttpError } = await import("@media-track/workflow/sync");
+    const f = await cinemaFixture();
+    cleanups.push(() => f.close());
+    let failUpgrade = false;
+    const transport: typeof fetch = async (url, init) => {
+      if (failUpgrade && new URL(String(url)).pathname === "/v2/devices") {
+        throw new SyncHttpError(426, null, "client_upgrade_required");
+      }
+      return f.transport(url, init);
+    };
+    const { service } = await makeHost({ f, transport });
+    await startHost(service, f);
+    failUpgrade = true;
+    const publication = new AbortController();
+    publication.abort();
+    const internal = service as unknown as {
+      client: (hostPreview?: boolean, publication?: AbortSignal) => Promise<{
+        devices: (identity: unknown) => Promise<unknown>;
+      }>;
+      auth: { member: unknown };
+    };
+    const client = await internal.client(false, publication.signal);
+    await expect(client.devices(internal.auth.member)).rejects.toMatchObject({ status: 426, code: "client_upgrade_required" });
   });
 });

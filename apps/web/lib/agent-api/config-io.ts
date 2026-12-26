@@ -23,7 +23,7 @@ import {
 } from "../workflow-runtime";
 
 import { writeLlmConfig, type LegacyLlmWrite } from "../llm-legacy";
-import { modelCenterView, readModelCenter, updateModelCenter } from "../llm-model-center";
+import { loadModelCenterView, readModelCenter, updateModelCenter } from "../llm-model-center";
 import type { ModelCenterChange, ModelCenterView } from "../llm-providers";
 import { ModelCenterError, conflict, hasModelKeyStore } from "../llm-vault";
 import { listConnectorsForUi, type StoredConnectorItem } from "../connector-registry";
@@ -92,7 +92,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
   }
 
   const center = !followsHost && await canManageCinema(accountId, repository)
-    ? modelCenterView((await readModelCenter(repository, accountId, hasModelKeyStore())).state) : undefined;
+    ? await loadModelCenterView(repository, accountId, (await readModelCenter(repository, accountId, hasModelKeyStore())).state) : undefined;
   return {
     ...(center ? { modelCenter: center } : {}),
     llm: {

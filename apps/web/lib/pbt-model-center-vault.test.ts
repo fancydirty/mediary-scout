@@ -88,7 +88,8 @@ async function select(ref: ModelRef | null) {
 }
 
 describe("credential and connection isolation", () => {
-  it("executes all 15 presets × keep / replace / clear / noApiKey without cross-connection key reuse", async () => {
+  it("executes all 16 presets × keep / replace / clear / noApiKey without cross-connection key reuse", async () => {
+    expect(LLM_PROVIDER_PRESETS).toHaveLength(16);
     const seen = new Set<string>();
     for (const preset of LLM_PROVIDER_PRESETS) {
       const baseURL = preset.baseURL || base;
@@ -188,7 +189,7 @@ describe("credential and connection isolation", () => {
     const { state } = await load();
     const view = modelCenterView(state);
     const markup = renderToStaticMarkup(createElement(LlmConfigForm, {
-      baseURL: base, modelId: model, apiKeySet: true, apiKeyMask: "••••", initialView: view,
+      initialView: view, onBack: () => {},
     }));
     expect(markup).toContain("租户 B");
     expect(JSON.stringify([view, markup])).not.toMatch(/fixture-key-for-tenant|third-connection-key|secretRef|sealedSecret/);
@@ -282,6 +283,7 @@ describe("profile CAS and usage routing", () => {
     expect(Object.isFrozen(task.fallback)).toBe(true);
     expect((await resolveAgentModelConfig(settings(), "acquire")).apiKey).toBe(keyA);
     expect((await resolveAgentModelConfig(settings(), "fast")).apiKey).toBe("fast-api-key");
+    expect((await resolveAgentModelConfig(settings(), "fast", process.env, false)).fallback).toBeUndefined();
     await expect(change({ op: "delete", expectedRevision: view.revision, connectionId: b.connectionId })).rejects.toThrow("请先切换");
     await expect(change({ op: "route", expectedRevision: view.revision, routing: {
       ...routing, defaultRef: { ...a, modelId: "unregistered" },
@@ -694,37 +696,71 @@ describe("Stage 5a polish regressions", () => {
     expect((await load()).state.connections[0]!.connectionId).toBe(first[0]!.connectionId);
   });
 
-  it("defaults migrated legacy public OpenAI-compatible connections to shareWithMobile and revokes on opt-out", async () => {
-    const publicBase = "https://api.example.com/v1";
-    await seed(publicBase, keyA, model);
+  it.each(["migrate", "agent", "migrated-auto"] as const)("requires a deliberate grant for %s and withdraws the old snapshot", async mode => {
+    const baseURL = "https://api.example.com/tenant-A/v1";
+    if (mode === "agent") await writeLlmConfig(repo, account, { baseURL, modelId: model, apiKey: keyA }, "agent");
+    else await seed(baseURL);
+    const { state } = await load();
+    if (mode === "migrated-auto") {
+      state.connections[0]!.shareWithMobile = true;
+      await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+    }
     const migrated = (await load()).state.connections[0]!;
     expect(migrated.legacy).toBe(true);
-    expect(migrated.shareWithMobile).toBe(true);
-    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "synced_primary", baseUrl: publicBase, apiKey: keyA });
-    await change({
+    expect(migrated.shareWithMobile).toBe(false);
+    if (mode === "migrated-auto") expect(modelCenterView((await load()).state).connections[0]).toMatchObject({ mobileReviewRequired: true });
+    const share = async (shareWithMobile: boolean) => change({
       op: "save", expectedRevision: (await load()).state.revision, connectionId: migrated.connectionId,
-      presetId: migrated.presetId, displayName: migrated.displayName, baseURL: migrated.baseURL,
-      protocol: migrated.protocol, credential: "keep", shareWithMobile: false,
+      presetId: migrated.presetId, displayName: migrated.displayName, baseURL,
+      protocol: migrated.protocol, credential: "keep", shareWithMobile,
       models: migrated.models.map(({ modelId, enabled, source }) => ({ modelId, enabled, source })),
     });
-    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    const declined = async () => {
+      const result = await buildMobileLlm(repo, account);
+      expect(result).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+      expect(result).not.toHaveProperty("apiKey");
+      expect(JSON.stringify(result)).not.toContain(baseURL);
+    };
+    await declined();
+    await share(true);
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "synced_primary", baseUrl: baseURL, apiKey: keyA });
+    await share(false);
+    await declined();
   });
 
-  it("rejects legacy 3-key DB slot publication if center settings change during DNS lookup", async () => {
-    const publicBase = "https://api.example.com/v1";
-    await seed(publicBase, keyA, model);
+  it("never treats an unmigrated public DB slot as consent, even without a key store", async () => {
+    const baseURL = "https://api.example.com/v1";
+    await seed(baseURL);
     vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
-    const rawSettings = getAccountScopedSettings(account, repo);
-    const resolved = await resolveAgentModelConfig(rawSettings, "cue", process.env, false);
-    expect(resolved).toMatchObject({ source: "db", shareWithMobile: true, baseURL: publicBase, apiKey: keyA });
-    setLlmEndpointTestHooksForTests({ lookupImpl: async () => {
-      await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
-        v: 1, revision: 1, connections: [],
-        routing: { enabled: false, overrides: {}, defaultRef: null, fallbackRef: null },
-      }));
-      return publicDns();
-    } });
+    const resolved = await resolveAgentModelConfig(settings(), "cue", process.env, false);
+    expect(resolved).toMatchObject({ source: "db", shareWithMobile: false, baseURL, apiKey: keyA });
+    const lookupImpl = vi.fn(publicDns);
+    setLlmEndpointTestHooksForTests({ lookupImpl });
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(lookupImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(["a", "b"])("does not carry consent across rotation or a new tenant %s", async tenant => {
+    const ref = await add("https://api.example.com/a", keyA, "A", true);
+    await select(ref);
+    const draft = { ...ref, expectedRevision: 2, baseURL: "https://api.example.com/" + tenant,
+      protocol: "openai-compatible" as const, credential: "replace" as const, apiKey: keyB };
+    const { modelId: _id, ...command } = draft;
+    const result = await change({ ...command, op: "save", displayName: "A", presetId: "custom", shareWithMobile: true,
+      models: [await verified(command)] });
+    expect(result.connections[0]?.shareWithMobile).toBe(false);
+    expect((await buildMobileLlm(repo, account)).apiKey).toBeUndefined();
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe(keyB);
+  });
+
+  it("withdraws even an explicitly authorized route while public DNS is unverified", async () => {
+    await select(await add("https://api.example.com/shared", keyA, "手机", true));
+    for (const lookupImpl of [async () => { throw new Error("offline"); }, async () => [{ address: "198.18.0.45", family: 4 }]]) {
+      setLlmEndpointTestHooksForTests({ lookupImpl });
+      const result = await buildMobileLlm(repo, account);
+      expect(result.mode).toBe("kilo_free");
+      expect(result.apiKey).toBeUndefined();
+    }
   });
 
   it("preserves explanatory displayLabel for fallbackReason=unconfigured", () => {
@@ -735,5 +771,111 @@ describe("Stage 5a polish regressions", () => {
     expect(parsed).toMatchObject({
       mode: "kilo_free", fallbackReason: "unconfigured", displayLabel: "Kilo 免费池（主机模型暂不可用）",
     });
+  });
+});
+
+describe("R2.03 durable credential lifecycle", () => {
+  it("never regenerates a missing vault key or falls back to the environment", async () => {
+    const ref = await add("https://api.example.com/a", keyA, "A", true);
+    await select(ref);
+    const dir = join(root, ".model-center-keys");
+    const [name] = await readdir(dir);
+    await rm(join(dir, name!));
+    vi.stubEnv("AGENT_MODEL_API_KEY", keyB);
+    await expect(resolveAgentModelConfig(settings(), "cue")).rejects.toThrow(unavailable);
+    await expect(getLlmConfig(settings())).rejects.toThrow(unavailable);
+    expect((await buildMobileLlm(repo, account)).apiKey).toBeUndefined();
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("reconciles an unknown CAS outcome by reading back the exact committed index", async () => {
+    const store = createSqliteWorkflowRepository({ path: join(root, "unknown.sqlite") });
+    repo = store;
+    const persist = store.compareAndSetAccountSettingsBatch.bind(store);
+    vi.spyOn(store, "compareAndSetAccountSettingsBatch").mockImplementationOnce(async (...args) => {
+      expect(await persist(...args)).toBe(true);
+      throw new Error("response lost after commit");
+    });
+    const route = await add(base, keyA, "committed");
+    expect((await load()).state.connections).toHaveLength(1);
+    await select(route);
+    expect((await resolveAgentModelConfig(settings())).apiKey === keyA).toBe(true);
+  });
+
+  it("keeps an existing connection when discovery returns no candidates", async () => {
+    const ref = await add(base, keyA, "original");
+    const before = await load();
+    await expect(change({ op: "save", connectionId: ref.connectionId, expectedRevision: before.state.revision, presetId: "custom",
+      displayName: "original", baseURL: base, protocol: "openai-compatible", credential: "keep", shareWithMobile: false,
+      models: [] })).rejects.toThrow("保留");
+    expect((await load()).raw).toBe(before.raw);
+  });
+});
+
+describe("R2.05 fallback freezes at the task boundary", () => {
+  it("finishes an already started task with the frozen identities and only the following task uses the changed route", async () => {
+    const primary = await add(base, keyA, "primary");
+    const standby = await add(other, keyB, "standby");
+    const initial = await change({ op: "route", expectedRevision: 2,
+      routing: { defaultRef: primary, enabled: true, overrides: {}, fallbackRef: standby } });
+    const origin = await resolveAgentModelConfig(settings(), "cue");
+    const requests: string[] = [];
+    const transport: typeof fetch = async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const main = String(url) === base + "/chat/completions";
+      expect([headers.get("authorization"), headers.get("api-key")]).toEqual(
+        main ? ["Bearer " + keyA, keyA] : ["Bearer " + keyB, keyB]);
+      expect(headers.get("x-api-key")).toBeNull();
+      requests.push(main ? "primary" : "backup");
+      if (requests.length === 1) {
+        await change({ op: "route", expectedRevision: initial.revision,
+          routing: { defaultRef: standby, enabled: false, overrides: {}, fallbackRef: null } });
+        return Response.json({ error: { code: 429, message: "retry" } }, { status: 429 });
+      }
+      return okResponse();
+    };
+    const run = async (config: typeof origin) => generateText({ prompt: "ping", maxRetries: 0,
+      model: createAgentModel({ ...config, fetchImpl: transport, ssrfPolicy: { lookupImpl: publicDns } }) });
+    expect((await run(origin)).text).toBe("ok");
+    const next = await resolveAgentModelConfig(settings(), "cue");
+    expect(next.connectionId).toBe(standby.connectionId);
+    expect(next.fallback).toBeUndefined();
+    expect(origin.connectionId).toBe(primary.connectionId);
+    expect((await run(next)).text).toBe("ok");
+    expect(requests).toEqual(["primary", "backup", "backup"]);
+  });
+
+  it("never switches after a tool stream starts, an approval, an ambiguous network result, or an abort", async () => {
+    const events = [
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "do", type: "function", function: { name: "read", arguments: "{" } }] } }] },
+      { error: { code: 503, message: "busy" } },
+    ];
+    const fetch = vi.fn(async () => new Response(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } }));
+    const result = await routeModel(fetch).doStream(call);
+    const types: string[] = [];
+    await result.stream.pipeTo(new WritableStream({ write: event => { types.push(event.type); } }));
+    expect(types).toContain("tool-input-start");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const rejected = vi.fn(async () => Response.json({ error: { code: 503, message: "busy" } }, { status: 503 }));
+    await expect(routeModel(rejected).doGenerate({ prompt: [...call.prompt, { role: "tool", content: [
+      { type: "tool-approval-response", approvalId: "decision", approved: true },
+    ] }] })).rejects.toThrow();
+    expect(rejected.mock.calls.length).toBeLessThanOrEqual(1);
+    const ambiguous = vi.fn(async () => { throw new TypeError("connection lost"); });
+    await expect(routeModel(ambiguous).doGenerate(call)).rejects.toThrow();
+    expect(ambiguous).toHaveBeenCalledTimes(1);
+    const cancelled = new AbortController();
+    const abort = vi.fn(async () => { cancelled.abort(); return rejected(); });
+    await expect(routeModel(abort).doGenerate({ ...call, abortSignal: cancelled.signal })).rejects.toThrow();
+    expect(abort).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cross from a keyless free pool into a paid route", async () => {
+    const transport = vi.fn(async () => Response.json({ error: { code: 429, message: "busy" } }, { status: 429 }));
+    const free = createAgentModel({ ...FREE_LLM_PRESET, fetch: transport, ssrfPolicy: { lookupImpl: publicDns },
+      fallback: { baseURL: other, apiKey: keyB, modelId: model, protocol: "openai-compatible", scope: "public" } }) as LanguageModelV3;
+    await expect(free.doGenerate(call)).rejects.toThrow();
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 });

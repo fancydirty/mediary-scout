@@ -79,6 +79,7 @@ import { normalizeScope, scopeMatches, type ScopeArg, type WorkflowScope } from 
  * so the SAME title can be tracked independently on multiple drives.
  */
 export const UNSCOPED_STORAGE = "__unscoped__";
+export const CUE_POSTER_PREVIEW_LIMIT = 3;
 
 /** Which queued runs the worker may claim while others are running. */
 export interface QueuedRunDriveFilter {
@@ -602,6 +603,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
+  /** Bounded artwork preview, without episode or drive payloads. */
+  listCuePosterPaths(accountId: string): Promise<string[]>;
+  listAgentMemoryWorks(accountId: string): Promise<Array<{ key: string; title: string | null; count: number }>>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
   /** EVERY account's tracked seasons (cross-account), each carrying its own
    *  accountId — drives the daily sweep, which patrols all users' shows and runs
@@ -2413,6 +2417,50 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       }
     }
     return false;
+  }
+
+  async listCuePosterPaths(accountId: string) {
+    const scope = normalizeScope(accountId);
+    const latestBySeason = new Map<string, { startedAt: string; posterPath: string | null | undefined }>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (!isVisibleTrackedSnapshot(snapshot) || !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId)) {
+        continue;
+      }
+      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
+      const current = latestBySeason.get(key);
+      if (!current || snapshot.workflowRun.startedAt.localeCompare(current.startedAt) > 0) {
+        latestBySeason.set(key, {
+          startedAt: snapshot.workflowRun.startedAt,
+          posterPath: snapshot.title.posterPath,
+        });
+      }
+    }
+    const paths = new Set<string>();
+    for (const { posterPath } of latestBySeason.values()) {
+      if (posterPath) paths.add(posterPath);
+    }
+    return [...paths].sort().slice(0, CUE_POSTER_PREVIEW_LIMIT);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    const byTitle = new Map<string, { count: number; latestUpdatedAt: string }>();
+    for (const row of this.agentMemories.values()) {
+      if (row.accountId !== accountId || row.scope !== "title" || !row.titleKey) continue;
+      const existing = byTitle.get(row.titleKey);
+      if (!existing) {
+        byTitle.set(row.titleKey, { count: 1, latestUpdatedAt: row.updatedAt });
+      } else {
+        existing.count += 1;
+        if (row.updatedAt > existing.latestUpdatedAt) existing.latestUpdatedAt = row.updatedAt;
+      }
+    }
+    const ordered = [...byTitle.entries()].sort(([keyA, a], [keyB, b]) => {
+      if (a.latestUpdatedAt !== b.latestUpdatedAt) {
+        return a.latestUpdatedAt > b.latestUpdatedAt ? -1 : 1;
+      }
+      return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+    });
+    return Promise.all(ordered.map(async ([key, { count }]) => ({ key, count, title: await this.getMediaTitleName(key) })));
   }
 
   async getMediaTitleName(titleKey: string): Promise<string | null> {

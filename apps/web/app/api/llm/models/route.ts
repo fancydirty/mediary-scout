@@ -1,9 +1,10 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
-import { evaluateModelCapability, fetchDistilledModelCatalogFull } from "@media-track/workflow";
+import { evaluateModelCapability, fetchDistilledModelCatalogFull, isFreeLlmPreset } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
 import { getAccountScopedSettings, getCurrentAccountId, getWorkflowRepository, resolveAgentModelConfig } from "../../../../lib/workflow-runtime";
-import { getConnection, modelCenterView, readModelCenter } from "../../../../lib/llm-model-center";
+import { getConnection, loadModelCenterView, readModelCenter } from "../../../../lib/llm-model-center";
+import { detectLlmProviderPreset } from "../../../../lib/llm-providers";
 import { llmRequestError, prepareLlmRequest } from "../../../../lib/llm-request";
 
 const noStore = { headers: { "Cache-Control": "private, no-store" } };
@@ -42,11 +43,20 @@ export async function GET(request: NextRequest) {
         return await catalog(c.baseURL, params.get("modelId") ?? c.models.find(m => m.enabled)?.modelId);
       }
       // The model center opens without calling a provider or the live catalog.
-      const view = modelCenterView(state);
+      const view = await loadModelCenterView(repo, accountId, state);
       const inherited = await resolveAgentModelConfig({
         getSetting: settings.getGlobalSetting, ...(settings.getCinemaModel ? { getCinemaModel: settings.getCinemaModel } : {}),
       });
-      if (inherited.modelId) view.inherited = { modelId: inherited.modelId, source: inherited.source };
+      if (inherited.modelId) {
+        const preset = detectLlmProviderPreset(inherited.baseURL ?? "");
+        const freePreset = preset.noApiKey && isFreeLlmPreset({
+          ...(inherited.baseURL !== undefined ? { baseURL: inherited.baseURL } : {}),
+          modelId: inherited.modelId,
+          ...(inherited.apiKey !== undefined ? { apiKey: inherited.apiKey } : {}),
+        });
+        view.inherited = { modelId: inherited.modelId, source: inherited.source,
+          presetId: preset.noApiKey && !freePreset ? "custom" : preset.id };
+      }
       return NextResponse.json(view, noStore);
     }
     const resolved = await resolveAgentModelConfig(settings, "default", process.env, false);

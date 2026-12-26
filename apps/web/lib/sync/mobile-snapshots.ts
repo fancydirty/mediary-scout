@@ -1,5 +1,5 @@
 import {
-  DEFAULT_ACCOUNT_ID, isAnthropicBaseUrl, isFreeLlmPreset, isKimiCodingBaseUrl, isTransparentProxyFakeIp, llmConfigError,
+  DEFAULT_ACCOUNT_ID, isAnthropicBaseUrl, isFreeLlmPreset, isKimiCodingBaseUrl, llmConfigError,
   type TrackedSeasonState, type ConnectedStorage, type NotificationEvent, type WorkflowRepository, type WorkflowRunActivity,
 } from "@media-track/workflow";
 import {
@@ -16,6 +16,7 @@ import { buildNotificationDriveLookups, hasLandedContent } from "../notification
 import { getAccountScopedSettings, LAST_SWEEP_COMPLETED_AT_SETTING_KEY, resolveAgentModelConfig } from "../workflow-runtime";
 import { resolveAndValidateLlmEndpoint } from "../llm-endpoint-guard";
 import { CENTER_SETTING } from "../llm-vault";
+import { isMobileLlmCredential } from "../llm-providers";
 import { canManageCinema } from "./access";
 import { replacementTarget } from "../replacement-target";
 import { portableDriveKey } from "./drive-policy";
@@ -42,52 +43,49 @@ const optionalText = (value: string | null | undefined, max = 144) => value == n
 const eligibleId = (id: number | null): id is number => id !== null && Number.isSafeInteger(id) && id > 0;
 const validSeason = (season: number | null) => season !== null && Number.isSafeInteger(season) && season >= 0 ? season : null;
 
+const MOBILE_FREE_LLM = { v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: "Kilo 免费池" } as const;
+function declineMobileLlm(fallbackReason: NonNullable<MobileSyncedLlmPayload["fallbackReason"]>, reason: string): MobileSyncedLlmPayload {
+  return { ...MOBILE_FREE_LLM, displayLabel: "Kilo 免费池（" + reason + "）", fallbackReason };
+}
+
+export function mobileSharingOff(reason: string): MobileSyncedLlmPayload {
+  return declineMobileLlm("sharing_disabled", reason);
+}
+
 /** Publish an explicit replacement on every refusal. Omitting the record
  * would leave the previous host credential active on older phones. */
 export async function buildMobileLlm(repo: WorkflowRepository, accountId: string): Promise<MobileSyncedLlmPayload> {
-  const free = { v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: "Kilo 免费池" } as const;
-  const decline = (fallbackReason: NonNullable<MobileSyncedLlmPayload["fallbackReason"]>, reason: string) =>
-    ({ ...free, displayLabel: "Kilo 免费池（" + reason + "）", fallbackReason });
   try {
-    if (!await canManageCinema(accountId, repo)) return decline("sharing_disabled", "仅影院主机可共享");
+    if (!await canManageCinema(accountId, repo)) return mobileSharingOff("仅影院主机可共享");
     const settings = getAccountScopedSettings(accountId, repo);
     const config = await resolveAgentModelConfig(settings, "cue", process.env, false);
-    if (llmConfigError(config) || config.source === "free-preset") return { ...free, fallbackReason: "unconfigured" };
-    if (isFreeLlmPreset(config)) return free;
+    if (llmConfigError(config) || config.source === "free-preset") return { ...MOBILE_FREE_LLM, fallbackReason: "unconfigured" };
+    if (isFreeLlmPreset(config)) return MOBILE_FREE_LLM;
     const baseUrl = normalizeMobileLlmBaseUrl(config.baseURL);
-    if (!baseUrl) return decline("private_primary_endpoint", "主机模型仅限本机或内网");
+    if (!baseUrl) return declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网");
     if ((config.protocol === "anthropic" || isAnthropicBaseUrl(baseUrl)) && !isKimiCodingBaseUrl(baseUrl)) {
-      return decline("incompatible_protocol", "手机需要兼容 Chat Completions 的模型");
+      return declineMobileLlm("incompatible_protocol", "手机需要兼容 Chat Completions 的模型");
     }
-    if (config.source !== "db" || !config.shareWithMobile) {
-      return decline("sharing_disabled", "主机未授权共享此连接");
+    if (config.source !== "db" || !config.connectionId || !config.shareWithMobile) {
+      return mobileSharingOff("主机未授权共享此连接");
     }
     const apiKey = config.apiKey;
-    if (apiKey && (apiKey.length > 4096 || !/^[\x21-\x7e]+$/.test(apiKey))) {
-      return decline("incompatible_credential", "密钥与手机不兼容");
+    if (apiKey && !isMobileLlmCredential(apiKey)) {
+      return declineMobileLlm("incompatible_credential", "密钥与手机不兼容");
     }
     const checked = await resolveAndValidateLlmEndpoint(baseUrl, { requireHttps: true, blockPrivateAndLoopback: true });
-    if (!checked.ok || (checked.scope !== "public" && !isTransparentProxyFakeIp(checked.pinned.address))) {
-      return !checked.ok && checked.reason === "blocked_host" ? decline("private_primary_endpoint", "主机模型仅限本机或内网")
-        : decline("dns_unverified", "暂时无法验证公网地址");
+    if (!checked.ok || checked.scope !== "public") {
+      return !checked.ok && checked.reason === "blocked_host" ? declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网")
+        : declineMobileLlm("dns_unverified", "暂时无法验证公网地址");
     }
     // A role change or revocation during DNS lookup must beat publication.
-    if (!await canManageCinema(accountId, repo)) return decline("sharing_disabled", "影院主机已变更");
-    if (config.connectionId) {
-      const raw = await repo.getAccountSetting(accountId, CENTER_SETTING);
-      if (!raw || JSON.parse(raw).revision !== config.routingRevision) return decline("sharing_disabled", "主机配置已变更");
-    } else {
-      if ((await repo.getAccountSetting(accountId, CENTER_SETTING)) !== null) return decline("sharing_disabled", "主机配置已变更");
-      const after = await resolveAgentModelConfig(settings, "cue", process.env, false);
-      if (after.connectionId || after.source !== "db" || !after.shareWithMobile ||
-          after.baseURL !== config.baseURL || after.modelId !== config.modelId || after.apiKey !== config.apiKey) {
-        return decline("sharing_disabled", "主机配置已变更");
-      }
-    }
+    if (!await canManageCinema(accountId, repo)) return mobileSharingOff("影院主机已变更");
+    const raw = await repo.getAccountSetting(accountId, CENTER_SETTING);
+    if (!raw || JSON.parse(raw).revision !== config.routingRevision) return mobileSharingOff("主机配置已变更");
     const model = config.modelId!.trim();
     return parseMobileSyncedLlm({ v: 1, mode: "synced_primary", baseUrl, model, displayLabel: model, ...(apiKey ? { apiKey } : {}) });
   } catch {
-    return decline("unconfigured", "主机模型暂不可用");
+    return declineMobileLlm("unconfigured", "主机模型暂不可用");
   }
 }
 
@@ -278,13 +276,14 @@ async function buildRuns(repo: WorkflowRepository, accountId: string, storages: 
   return payload;
 }
 
-export async function loadPrimaryMobileSettings(repo: WorkflowRepository, accountId: string, previousActiveRuns: unknown, now = Date.now(), previousFeed?: unknown) {
+export async function loadPrimaryMobileSettings(repo: WorkflowRepository, accountId: string, previousActiveRuns: unknown,
+  now = Date.now(), previousFeed?: unknown, readCue: () => Promise<MobileSyncedLlmPayload> = () => buildMobileLlm(repo, accountId)) {
   const storages = await repo.listConnectedStorages(accountId);
   const [digest, runs] = await Promise.all([buildFeed(repo, accountId, storages, now, previousFeed),
     buildRuns(repo, accountId, storages, now, previousActiveRuns)]);
   // Resolve the credential last. A slow library read must not keep a revoked
   // key waiting to be published after an otherwise successful policy check.
-  const llm = await buildMobileLlm(repo, accountId);
+  const llm = await readCue();
   const boundedLlm = settingSize(llm) < SETTING_BUDGET_BYTES ? llm : parseMobileSyncedLlm(null);
   return new Map([
     [MOBILE_SYNCED_LLM_SETTING_KEY, canonicalJsonStringify(boundedLlm)],

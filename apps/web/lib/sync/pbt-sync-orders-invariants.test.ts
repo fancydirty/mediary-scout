@@ -205,7 +205,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect((await a.s.action({ op: "sync" })).devices).toHaveLength(1);
   });
 
-  it("moves authority once, adopts the host schedule and model and rejects a stale second handoff", async () => {
+  it("moves authority once, adopts the schedule without a legacy credential and rejects a stale second handoff", async () => {
     const { replica } = await replicas();
     const a = replica("甲"), b = replica("乙"), c = replica("丙");
     await configure(a, true);
@@ -219,9 +219,8 @@ describe("Mediary sync group across real SQLite replicas", () => {
     await a.s.schedule(["07:12", "14:05"]);
     await b.join(); await c.join();
     const model = (d: Replica) => resolveAgentModelConfig(getAccountScopedSettings(d.accountId, d.repo), { NODE_ENV: "test" });
-    const shared = { source: "synced", baseURL: "https://model.example.com/v1", modelId: "test-model",
-      apiKey: "group-bound-key", ssrfPolicy: { blockPrivateAndLoopback: true, requireHttps: true } };
-    expect(await model(b)).toEqual(shared);
+    expect(await model(b)).toMatchObject({ source: "free-preset" });
+    expect((await model(b)).apiKey).toBeUndefined();
     expect(await b.repo.getAccountSetting(b.accountId, "llm_api_key")).toBe("stale-local-key");
     await a.s.action({ op: "drain", target: await b.slot() });
     expect(await b.promote("handoff")).toMatchObject({ role: "host", epoch: 2 });
@@ -229,7 +228,8 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect((await a.s.action({ op: "check" })).role).toBe("viewer");
     expect(await b.repo.getSetting("daily_sweep_times")).toBe('["07:12","14:05"]');
     expect(await b.local.getSetting("daily_sweep_times")).toBe('["23:00"]');
-    expect(await model(b)).toEqual(shared);
+    expect((await model(b)).apiKey).toBeUndefined();
+    expect(await b.local.getAccountSetting(b.accountId, "llm_model_center_v1")).toBeNull();
     expect(await b.repo.getAccountSetting(b.accountId, registryKey)).not.toContain("reel-hub");
   });
 

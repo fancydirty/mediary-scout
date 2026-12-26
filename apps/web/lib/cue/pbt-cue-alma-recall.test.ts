@@ -24,6 +24,7 @@ import type { CueUIMessage } from "./shared";
 
 let modelConfigOverride: Record<string, unknown> | undefined;
 let throwOnCreateModel = false;
+const resolveModelCalls: unknown[][] = [];
 vi.mock("@media-track/workflow", async load => {
   const mod = await load<typeof import("@media-track/workflow")>();
   return {
@@ -38,7 +39,11 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => {} }));
 vi.mock("../workflow-runtime", () => ({
   getCurrentAccountId: async () => id, getWorkflowRepository: () => repo, getSessionSecret: async () => secret,
-  getAccountScopedSettings: () => repo, resolveAgentModelConfig: async () => modelConfigOverride ?? { source: "free-preset" },
+  getAccountScopedSettings: () => repo,
+  resolveAgentModelConfig: async (...args: unknown[]) => {
+    resolveModelCalls.push(args);
+    return modelConfigOverride ?? { source: "free-preset" };
+  },
 }));
 
 const now = Date.UTC(2026, 11, 25);
@@ -55,6 +60,7 @@ beforeEach(() => {
   repo = new InMemoryWorkflowRepository();
   modelConfigOverride = undefined;
   throwOnCreateModel = false;
+  resolveModelCalls.length = 0;
 });
 const request = (body: object, method = "POST") => new NextRequest("http://localhost:3300/api/cue/memories/consolidate", {
   method, headers: { "content-type": "application/json", origin: "http://localhost:3300", host: "localhost:3300" },
@@ -576,5 +582,45 @@ describe("host synthesis and erasure", () => {
     }, "PUT"));
     expect(fbErr.status).toBe(503);
     expect(await fbErr.json()).toHaveProperty("error");
+  });
+
+  it("never falls back to an unconsented standby model when sleep synthesis primary returns 429", async () => {
+    await seed();
+    const before = await bodies();
+    const seenUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      seenUrls.push(String(input));
+      return Response.json({ error: { code: 429, message: "rate limited" } }, { status: 429 });
+    };
+    modelConfigOverride = {
+      source: "db",
+      baseURL: "https://fast.example.com/v1",
+      modelId: "fast-model",
+      apiKey: "fast-key",
+      protocol: "openai-compatible",
+      fallback: Object.freeze({
+        baseURL: "https://standby.example.com/v1",
+        modelId: "standby-model",
+        apiKey: "standby-key",
+        protocol: "openai-compatible",
+        scope: "public",
+      }),
+      fetchImpl,
+      ssrfPolicy: { lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }] },
+    };
+
+    const previewRes = await consolidate(request({ mode: "preview" }));
+    expect(previewRes.status).toBe(200);
+    const previewJson = await previewRes.json() as { model?: { consent: string; label: string } };
+    expect(previewJson.model?.label).toBe("fast.example.com · fast-model");
+    expect(seenUrls).toEqual([]);
+    expect(resolveModelCalls.at(-1)?.[1]).toBe("fast");
+    expect(resolveModelCalls.at(-1)?.[3]).toBe(false);
+
+    const runRes = await consolidate(request({ mode: "consolidate", consent: previewJson.model!.consent }));
+    expect(runRes.status).toBe(503);
+    expect(seenUrls).toEqual(["https://fast.example.com/v1/chat/completions"]);
+    expect(seenUrls.some(u => u.includes("standby.example.com"))).toBe(false);
+    expect(await bodies()).toEqual(before);
   });
 });

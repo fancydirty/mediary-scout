@@ -10,6 +10,7 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST } from "../app/api/auth/password/route";
 import { drainQueueOnce, type DrainDeps } from "./background-worker";
+import { canonicalLlmEndpoint } from "./llm-providers";
 import {
   addOrUpdateConnector,
   CONNECTOR_REGISTRY_KEY,
@@ -120,6 +121,7 @@ describe("queue drain properties", () => {
 
 const endpoint = fc.constantFrom("https://alpha.example/v1", "https://alpha.example/alt", "https://beta.example:8443/v1", FREE_LLM_PRESET.baseURL, "");
 const originOf = (url: string | undefined) => url?.trim() ? new URL(url).origin : undefined;
+const endpointOf = (url: string | undefined) => url?.trim() ? canonicalLlmEndpoint(url) ?? undefined : undefined;
 const configStep = fc.record({
   tier: fc.constantFrom("account", "global", "env", "legacy-env"),
   url: endpoint,
@@ -127,18 +129,19 @@ const configStep = fc.record({
 });
 
 describe("origin-bound configuration properties", () => {
-  it("keeps LLM keys at their issuing origin across edits and uses the keyless free preset when unset", async () => {
+  it("keeps LLM keys at their issuing endpoint across edits and uses the keyless free preset when unset", async () => {
     await fc.assert(fc.asyncProperty(fc.array(configStep, { minLength: 1, maxLength: 18 }), async (steps) => {
       const repo = new InMemoryWorkflowRepository();
       const settings = runtime.getAccountScopedSettings(account, repo);
       const env: NodeJS.ProcessEnv = { NODE_ENV: "test" };
-      const issuedAt = new Map<string, { origin: string | undefined; tier: string }>();
+      const issuedAt = new Map<string, { endpoint: string | undefined; tier: string }>();
       const previous = new Map<string, { url: string; key: string }>();
       for (const [i, { tier, url, key }] of steps.entries()) {
         const prior = previous.get(tier);
         const supplied = key === "new" ? `model-secret-${i}` : " ";
         const boundOrigin = originOf(url);
-        if (key === "new") issuedAt.set(supplied, { origin: boundOrigin, tier });
+        const boundEndpoint = endpointOf(url);
+        if (key === "new") issuedAt.set(supplied, { endpoint: boundEndpoint, tier });
         const db = tier === "account" || tier === "global";
         const saved = db ? runtime.resolveLlmRequestApiKey({
           baseURL: url,
@@ -171,18 +174,19 @@ describe("origin-bound configuration properties", () => {
           expect(cfg.baseURL).toBe(expectedUrl);
           if (cfg.apiKey) {
             const issued = issuedAt.get(cfg.apiKey);
-            expect(issued?.origin).toBe(originOf(cfg.baseURL));
+            expect(issued?.endpoint).toBe(endpointOf(cfg.baseURL));
             if (previous.get("account")?.url) expect(issued?.tier).toBe("account");
           }
           // Positive control: healthy DB pairs and a healthy env pair with no
-          // DB override still work (including paired legacy + orphan modern).
+          // DB override still work (including paired legacy + orphan modern at
+          // the same normalized endpoint, never across tenant paths).
           const own = previous.get("account");
           const global = previous.get("global");
           const saved = own?.url ? own : global;
           if (saved?.url && saved.key) expect(cfg.apiKey).toBe(saved.key);
           if (!own?.url && !global?.url) {
             const valid = [previous.get("env"), previous.get("legacy-env")]
-              .find((entry) => entry?.key.trim() && originOf(entry.url) === originOf(expectedUrl));
+              .find((entry) => entry?.key.trim() && endpointOf(entry.url) === endpointOf(expectedUrl));
             expect(cfg.apiKey).toBe(valid?.key);
           }
         }

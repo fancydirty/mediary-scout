@@ -5,6 +5,7 @@ import {
   type ModelCatalogItem,
 } from "@media-track/workflow";
 import {
+  ANTHROPIC_API_VERSION,
   CLAUDE_CODE_WIRE_USER_AGENT,
   CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
@@ -54,7 +55,7 @@ export async function POST(request: NextRequest) {
     "User-Agent": CLAUDE_CODE_WIRE_USER_AGENT,
   };
   if (isAnthropic) {
-    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-version"] = ANTHROPIC_API_VERSION;
     headers["x-app"] = CLAUDE_CODE_WIRE_X_APP;
     if (apiKey) {
       headers["x-api-key"] = apiKey;
@@ -84,9 +85,13 @@ export async function POST(request: NextRequest) {
     }
 
     const payload = (await res.json()) as {
+      error?: unknown;
       data?: ProviderModel[];
       models?: ProviderModel[];
     };
+    if (payload.error !== undefined && payload.error !== null) {
+      return NextResponse.json({ error: "服务商返回错误，未更新模型列表。请检查凭据和账号权限。" }, { status: 502 });
+    }
     const rawItems = Array.isArray(payload.data)
       ? payload.data
       : Array.isArray(payload.models)

@@ -186,7 +186,7 @@ describe("SettingsPage sync slot", () => {
     expect(tabs.props).not.toHaveProperty("services");
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CompanionChannelsSection")).toBeUndefined();
     expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "LlmConfigSection")).toBeUndefined();
-    expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CuePrivacySettings")).toBeDefined();
+    expect(findSettingsElement(tabs.props.cue, el => typeof el.type === "function" && el.type.name === "CompanionSection")?.props.viewer).toBe(true);
     for (const name of ["AccessPasswordSection", "RemoteAccessSection"]) {
       expect(findSettingsElement(tabs.props.update, el => typeof el.type === "function" && el.type.name === name)).toBeUndefined();
     }
@@ -237,7 +237,7 @@ describe("SettingsPage sync slot", () => {
   });
 });
 
-describe("SettingsPage main model form", () => {
+describe("SettingsPage companion entry", () => {
   beforeEach(() => {
     state.demo = false;
     state.isOwner = true;
@@ -245,53 +245,41 @@ describe("SettingsPage main model form", () => {
     state.modelEnv = {};
   });
 
-  async function renderMainModelForm() {
-    const { LlmConfigForm } = await import("../../components/llm-config-form");
-    const page = SettingsPage({ searchParams: Promise.resolve({}) });
-    const section = findSettingsElement(page, (el) => typeof el.type === "function" && el.type.name === "LlmConfigSection");
-    if (!section || typeof section.type !== "function") throw new Error("Expected LlmConfigSection in SettingsTabs");
-    const tree = await (section.type as (props: unknown) => Promise<unknown>)(section.props);
-    const block = findSettingsElement(tree, (el) => el.props.name === "主模型");
-    expect(block).toBeDefined();
-    expect(block?.props.id).toBe("llm");
-    expect(block?.props.collapsible).not.toBe(true);
-    expect(block?.props.headerAction).toBeUndefined();
-    return findSettingsElement(block, (el) => el.type === LlmConfigForm);
+  async function summary() {
+    const page = SettingsPage({ searchParams: Promise.resolve({ w: "sto_1" }) });
+    const tabs = findSettingsElement(page, el => typeof el.type === "function" && el.type.name === "DeviceSettingsTabs");
+    const tree = await (tabs!.type as (props: unknown) => Promise<SettingsElement>)(tabs!.props);
+    const section = findSettingsElement(tree.props.cue, el => typeof el.type === "function" && el.type.name === "CompanionSection")!;
+    const rendered = await (section.type as (props: unknown) => Promise<SettingsElement>)(section.props);
+    expect(rendered.props.chatHref).toBe("/cue?w=sto_1");
+    expect(JSON.stringify(rendered.props)).not.toMatch(/sk-private-test-key|secretRef|llm_vault|apiKeyMask|model-entry|formApiKey/);
+    return (rendered.props.host as { model: { label: string; count: number } }).model;
   }
 
   it.each([
-    ["", "", "kilo-auto/free", false],
-    ["https://api.kilo.ai/api/gateway", "reflection/beam-free", "kilo-auto/free", false],
-    ["https://api.kilo.ai/api/gateway", "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3.5-lightning:free", false],
-    ["https://api.deepseek.com/v1", "deepseek-flash", "deepseek-flash", true],
-  ])("prefills %s / %s and omits the restore button", async (baseURL, storedModel, modelId, apiKeySet) => {
+    ["", "", "kilo-auto/free"],
+    ["https://api.kilo.ai/api/gateway", "reflection/beam-free", "kilo-auto/free"],
+    ["https://api.kilo.ai/api/gateway", "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3.5-lightning:free"],
+    ["https://api.deepseek.com/v1", "deepseek-flash", "deepseek-flash"],
+  ])("renders the real effective model for %s / %s without forwarding the legacy key", async (baseURL, storedModel, modelId) => {
     const repo = state.repo!;
     await repo.setAccountSetting(ACCOUNT_ID, "llm_base_url", baseURL);
     await repo.setAccountSetting(ACCOUNT_ID, "llm_model_id", storedModel);
     await repo.setAccountSetting(ACCOUNT_ID, "llm_api_key", "sk-private-test-key");
-
-    const form = await renderMainModelForm();
-    expect(form?.props).toMatchObject({
-      baseURL: baseURL || "https://api.kilo.ai/api/gateway",
-      modelId,
-      apiKeySet,
-    });
+    expect((await summary()).label).toContain(modelId);
   });
 
-  it("prefills the current inherited free selection without treating it as a DB override", async () => {
-    const baseURL = "https://api.kilo.ai/api/gateway";
-    state.modelEnv = { AGENT_MODEL_BASE_URL: baseURL, AGENT_MODEL_ID: "vendor/one:free" };
-    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "vendor/one:free", apiKeySet: false });
-
+  it("follows environment changes without saving an inherited model", async () => {
+    state.modelEnv = { AGENT_MODEL_BASE_URL: "https://api.kilo.ai/api/gateway", AGENT_MODEL_ID: "vendor/one:free" };
+    expect((await summary()).label).toContain("vendor/one:free");
     state.modelEnv.AGENT_MODEL_ID = "vendor/two:free";
-    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "vendor/two:free", apiKeySet: false });
+    expect((await summary()).label).toContain("vendor/two:free");
     expect(await state.repo!.getAccountSetting(ACCOUNT_ID, "llm_model_id")).toBeNull();
   });
 
-  it("keeps the inherited paid model out of the editable DB field but available for probing", async () => {
-    const baseURL = "https://api.kilo.ai/api/gateway";
-    await state.repo!.setAccountSetting(ACCOUNT_ID, "llm_base_url", baseURL);
+  it("shows the effective paid ID without offering it as an editable DB field", async () => {
+    await state.repo!.setAccountSetting(ACCOUNT_ID, "llm_base_url", "https://api.kilo.ai/api/gateway");
     state.modelEnv = { AGENT_MODEL_ID: "vendor/paid" };
-    expect((await renderMainModelForm())?.props).toMatchObject({ baseURL, modelId: "", hasEffectiveConfig: true });
+    expect((await summary()).label).toContain("vendor/paid");
   });
 });

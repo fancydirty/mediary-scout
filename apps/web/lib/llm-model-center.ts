@@ -5,11 +5,10 @@ import {
   FREE_LLM_PRESET, evaluateModelCapability, isAnthropicBaseUrl, isFreeLlmPreset,
   isKimiCodingBaseUrl, isModelGateBlocked, normalizeKiloModelId, type ModelGateVerdict,
 } from "@media-track/workflow/model-gate-shared";
-import { normalizeMobileLlmBaseUrl } from "@media-track/workflow/sync";
 import { maskLlmApiKey, resolveAndValidateLlmEndpoint, sameLlmOrigin } from "./llm-endpoint-guard";
 import {
   LLM_PROVIDER_PRESETS, MAX_MODELS, canServeAsFallback, canonicalLlmEndpoint, containsApiKey, detectLlmProviderPreset,
-  getKeylessKiloModelError, routedModels, sameLlmEndpoint, type LlmConnectionDraft, type LlmProtocol,
+  getKeylessKiloModelError, isMobileLlmCredential, routedModels, sameLlmEndpoint, type LlmConnectionDraft, type LlmProtocol,
   type ModelCenterChange, type ModelCenterView, type ModelChoice, type ModelProbe, type ModelRef, type ModelRouting,
   type ProviderConnection,
 } from "./llm-providers";
@@ -48,13 +47,14 @@ const common = { presetId: text(64), displayName: text(64), shareWithMobile: z.b
 const stored = z.object({
   ...common, connectionId: id, baseURL: text(2048), protocol, secretRef: id.nullable(), credentialRev: revision,
   hasApiKey: z.boolean(), apiKeyMask: text(24).nullable(), updatedAt: revision, legacy: z.literal(true).optional(),
+  mobileKeyIncompatible: z.literal(true).optional(),
   models: z.array(choice.extend({ probe: probe.optional() }).strict()).max(MAX_MODELS),
 }).strict();
 const index = z.object({
   v: z.literal(1), revision, connections: z.array(stored).max(40), routing, needsConfirmation: z.literal(true).optional(), legacyBackupRef: id.optional(),
 }).strict();
 export const draftSchema = z.object({
-  expectedRevision: revision, connectionId: id.optional(), baseURL: z.string().max(2048), protocol,
+  expectedRevision: revision, connectionId: id.optional(), presetId: text(64).optional(), baseURL: z.string().max(2048), protocol,
   credential: z.enum(["keep", "replace", "clear"]), apiKey: z.string().max(8192).optional(),
   keylessKilo: z.boolean().optional(),
 });
@@ -118,6 +118,9 @@ function parseIndex(raw: string): ModelIndex {
     if (Buffer.byteLength(raw) > MAX_INDEX_BYTES) throw new Error();
     const state = index.parse(JSON.parse(raw)) as ModelIndex;
     checkIndex(state);
+    // The old migrator and slot writer inferred sharing from the URL. Only
+    // an explicit editor save clears the legacy marker and records consent.
+    for (const c of state.connections) if (c.legacy) c.shareWithMobile = false;
     return state;
   } catch { throw new ModelCenterError("本机模型配置损坏，请恢复备份。"); }
 }
@@ -129,10 +132,35 @@ export function modelCenterView(state: ModelIndex): ModelCenterView {
     connections: state.connections.map((c): ProviderConnection => ({
       connectionId: c.connectionId, presetId: c.presetId, displayName: c.displayName,
       baseURL: c.baseURL, protocol: c.protocol, hasApiKey: c.hasApiKey, apiKeyMask: c.apiKeyMask,
+      ...(c.legacy && c.hasApiKey ? { mobileReviewRequired: true } : {}),
+      ...(c.mobileKeyIncompatible && c.hasApiKey ? { mobileKeyIncompatible: true } : {}),
       shareWithMobile: c.shareWithMobile, models: c.models, updatedAt: c.updatedAt, credentialRev: c.credentialRev,
     })),
     ...(state.needsConfirmation ? { needsConfirmation: true } : {}),
   };
+}
+
+/** Annotate saved connections whose persisted key is incompatible with mobile
+ * Cue without exposing the secret or mutating the index on read. */
+export async function loadModelCenterView(
+  repo: ModelRepository,
+  accountId: string,
+  state: ModelIndex,
+): Promise<ModelCenterView> {
+  const view = modelCenterView(state);
+  if (!hasModelKeyStore()) return view;
+  await Promise.all(state.connections.map(async (c, i) => {
+    if (!c.hasApiKey || c.mobileKeyIncompatible) return;
+    try {
+      const secret = await readCredential(repo, accountId, c);
+      if (!isMobileLlmCredential(secret)) {
+        view.connections[i] = { ...view.connections[i]!, mobileKeyIncompatible: true };
+      }
+    } catch {
+      // Leave unknown if the vault cannot be read here; save/sync still gate strictly.
+    }
+  }));
+  return view;
 }
 
 function newConnection(baseURL: string, model: string, apiKey: string, legacy = false,
@@ -141,13 +169,11 @@ function newConnection(baseURL: string, model: string, apiKey: string, legacy = 
   const preset = detected.noApiKey && !isFreeLlmPreset({ baseURL, modelId: model, apiKey })
     ? detectLlmProviderPreset("") : detected;
   const resolvedProtocol = preset.noApiKey ? "openai-compatible" : (requestedProtocol ?? protocolFor(baseURL));
-  const shareWithMobile = legacy && !preset.noApiKey &&
-    ((resolvedProtocol === "openai-compatible" && !isAnthropicBaseUrl(baseURL)) || isKimiCodingBaseUrl(baseURL)) &&
-    Boolean(normalizeMobileLlmBaseUrl(baseURL));
   return {
     connectionId: randomUUID(), presetId: preset.id, displayName: preset.label, baseURL, protocol: resolvedProtocol,
     credentialRev: 1, secretRef: apiKey ? randomUUID() : null, hasApiKey: !!apiKey, apiKeyMask: maskLlmApiKey(apiKey),
-    shareWithMobile, updatedAt: Date.now(), ...(legacy ? { legacy: true } : {}),
+    ...(apiKey && !isMobileLlmCredential(apiKey) ? { mobileKeyIncompatible: true } : {}),
+    shareWithMobile: false, updatedAt: Date.now(), ...(legacy ? { legacy: true } : {}),
     models: model ? [{ modelId: model, enabled: true, source: legacy ? "legacy" : "preset" }] : [],
   };
 }
@@ -251,6 +277,15 @@ export function checkRevision(state: ModelIndex, expected: number) {
   if (state.revision !== expected) throw new ModelCenterError(conflict);
 }
 
+export function checkCodingPlan(baseURL: string, protocol: LlmProtocol, presetId?: string) {
+  const url = new URL(baseURL);
+  const coding = isKimiCodingBaseUrl(baseURL);
+  if ((presetId === "kimi-coding" || url.hostname === "api.kimi.com" && /^\/coding(?:\/|$)/i.test(url.pathname)) &&
+      (!coding || protocol !== "anthropic")) {
+    throw new ModelCenterError("Kimi Coding Plan 仅支持官方订阅地址和 Anthropic Messages 协议。", "llm.baseURL");
+  }
+}
+
 /** Shared by save, discovery and the synthetic tool probe. No account/global
  * fallback when the caller is creating a new connection. */
 export async function resolveConnectionDraft(repo: ModelRepository, accountId: string, draft: LlmConnectionDraft,
@@ -262,6 +297,7 @@ export async function resolveConnectionDraft(repo: ModelRepository, accountId: s
   const baseURL = keyless ? FREE_LLM_PRESET.baseURL : canonicalLlmEndpoint(draft.baseURL);
   if (!baseURL || !validateEndpointUrlStatic(baseURL).ok) throw new ModelCenterError("请填写安全、完整的接口地址，不能包含凭据或查询参数。", "llm.baseURL");
   const protocol = keyless ? "openai-compatible" : draft.protocol;
+  if (!keyless) checkCodingPlan(baseURL, protocol, previous?.presetId ?? draft.presetId);
   const same = !!previous && sameLlmEndpoint(baseURL, previous.baseURL, protocol, previous.protocol);
   let apiKey = "";
   if (!keyless) {
@@ -324,6 +360,7 @@ export async function updateModelCenter(repo: ModelRepository, accountId: string
       if (previous && previous.presetId !== preset.id) {
         throw new ModelCenterError("请新增服务商连接，或直接切换已启用的模型。");
       }
+      if (previous?.models.length && !command.models.length) throw new ModelCenterError("请至少保留一个模型，或单独移除连接。");
       if (state.connections.some(c => c.connectionId !== command.connectionId && c.displayName === command.displayName)) {
         throw new ModelCenterError("这个连接名称已使用，请换一个。");
       }
@@ -343,7 +380,7 @@ export async function updateModelCenter(repo: ModelRepository, accountId: string
             const model = normalizeKiloModelId(baseURL, item.modelId);
             try {
               const result = probe.parse(unseal(key, purpose(probeBinding(command, draft, model)), item.proof)) as ModelProbe;
-              if (Date.now() - result.at > 30 * 60_000) throw new Error();
+              if (result.at > Date.now() || Date.now() - result.at > 30 * 60_000) throw new Error();
               verifiedProofs.set(i, result);
             } catch { throw new ModelCenterError("实测结果已失效，请用本次配置重新实测。"); }
           }
@@ -364,7 +401,7 @@ export async function updateModelCenter(repo: ModelRepository, accountId: string
           if (!existing || !existing.enabled || item.proof) {
             catalog ??= await fetchDistilledModelCatalog({ timeoutMs: 2500 });
             assertCapable(evaluateModelCapability({ baseURL, modelId: model, catalog }));
-            if (!builtIn && (!evidence?.ok || !checked.ok)) throw new ModelCenterError("请先实测连通与工具能力，通过后再启用。");
+            if (!builtIn && (!item.proof || !evidence?.ok || !checked.ok)) throw new ModelCenterError("请先实测连通与工具能力，通过后再启用。");
           }
         }
         models.push({ modelId: model, enabled: item.enabled, source: existing ? existing.source :
@@ -373,9 +410,10 @@ export async function updateModelCenter(repo: ModelRepository, accountId: string
       const c: StoredConnection = {
         connectionId: previous?.connectionId ?? randomUUID(), presetId: preset.id, displayName: command.displayName,
         baseURL, protocol, hasApiKey: !!apiKey, apiKeyMask: maskLlmApiKey(apiKey), models,
+        ...(apiKey && !isMobileLlmCredential(apiKey) ? { mobileKeyIncompatible: true } : {}),
         credentialRev: (previous?.credentialRev ?? 0) + (keep ? 0 : 1),
         secretRef: keep && previous ? previous.secretRef : apiKey ? randomUUID() : null,
-        shareWithMobile: command.shareWithMobile && !command.keylessKilo, updatedAt: Date.now(),
+        shareWithMobile: command.shareWithMobile && !command.keylessKilo && (!previous || keep), updatedAt: Date.now(),
       };
       if (previous) state.connections[state.connections.indexOf(previous)] = c;
       else state.connections.push(c);
@@ -406,6 +444,19 @@ export async function commitLegacyRoute(repo: ModelRepository, accountId: string
     : action.protocol ?? (existing && sameLlmEndpoint(baseURL, existing.baseURL) ? existing.protocol : protocolFor(baseURL));
   const same = existing && sameLlmEndpoint(baseURL, existing.baseURL, requestedProtocol, existing.protocol);
   const keep = same && action.keep;
+  if (!action.keyless) checkCodingPlan(baseURL, requestedProtocol);
+  const isUnchangedKimiCoding =
+    !!keep &&
+    !!existing &&
+    existing.protocol === "anthropic" &&
+    existing.hasApiKey &&
+    existing.models.some(m => m.modelId === model && m.enabled);
+  if (isKimiCodingBaseUrl(baseURL) && !isUnchangedKimiCoding) {
+    throw new ModelCenterError(
+      "Kimi Coding Plan 需在「设置 → 影伴与模型 → 模型中心」填写密钥并完成工具实测后再保存启用。",
+      "llm.baseURL",
+    );
+  }
   let pending: PendingCredential | undefined;
   let target: StoredConnection;
   const matchedKeyless = (action.keyless || (!apiKey && isFreeLlmPreset({ baseURL, modelId: model, apiKey })))

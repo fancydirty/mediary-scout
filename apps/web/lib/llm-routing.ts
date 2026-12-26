@@ -1,7 +1,7 @@
 import { isFreeLlmPreset, type AgentModelOptions, type AgentModelRoute } from "@media-track/workflow";
 import { isDemoMode } from "./demo-mode";
 import { resolveAndValidateLlmEndpoint } from "./llm-endpoint-guard";
-import { getEnabledConnection, readModelCenter, type CenterSnapshot } from "./llm-model-center";
+import { checkCodingPlan, getEnabledConnection, readModelCenter, type CenterSnapshot } from "./llm-model-center";
 import { activeModelRef, canServeAsFallback, type ModelRef, type ModelRole } from "./llm-providers";
 import { CENTER_SETTING, hasModelKeyStore, readCredential, type ModelRepository } from "./llm-vault";
 
@@ -14,6 +14,7 @@ export interface ResolvedAgentModel extends AgentModelOptions {
 
 async function resolveRef(repo: ModelRepository, accountId: string, { state }: CenterSnapshot, ref: ModelRef) {
   const c = getEnabledConnection(state, ref);
+  checkCodingPlan(c.baseURL, c.protocol, c.presetId);
   const apiKey = await readCredential(repo, accountId, c);
   const route: AgentModelRoute = { baseURL: c.baseURL, modelId: ref.modelId, protocol: c.protocol, ...(apiKey ? { apiKey } : {}) };
   return route;

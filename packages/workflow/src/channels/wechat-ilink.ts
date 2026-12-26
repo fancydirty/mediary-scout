@@ -240,6 +240,7 @@ export async function startWeixinQrLogin(opts?: {
   baseUrl?: string | undefined;
   botType?: string | undefined;
   localTokenList?: string[] | undefined;
+  signal?: AbortSignal | undefined;
   routeTag?: string | undefined;
   timeoutMs?: number | undefined;
   fetchImpl?: typeof fetch | undefined;
@@ -248,7 +249,11 @@ export async function startWeixinQrLogin(opts?: {
   const botType = opts?.botType ?? WEIXIN_BOT_TYPE_DEFAULT;
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch;
   const url = `${baseUrl}/ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(botType)}`;
-  const signal = AbortSignal.timeout(opts?.timeoutMs ?? 15_000);
+  const timeoutMs = opts?.timeoutMs ?? 15_000;
+  const attemptSignal = () => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return opts?.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  };
 
   let res = await fetchImpl(url, {
     method: "POST",
@@ -260,14 +265,15 @@ export async function startWeixinQrLogin(opts?: {
       local_token_list: opts?.localTokenList ?? [],
       base_info: buildBaseInfo(),
     }),
-    signal,
+    signal: attemptSignal(),
   });
 
   if (res.status === 405) {
+    void res.body?.cancel?.().catch(() => undefined);
     res = await fetchImpl(url, {
       method: "GET",
       headers: buildWeixinHeaders({ routeTag: opts?.routeTag }),
-      signal: AbortSignal.timeout(opts?.timeoutMs ?? 15_000),
+      signal: attemptSignal(),
     });
   }
 
@@ -302,6 +308,7 @@ export async function pollWeixinQrStatus(opts: {
   baseUrl?: string | undefined;
   qrcode: string;
   verifyCode?: string | undefined;
+  signal?: AbortSignal | undefined;
   routeTag?: string | undefined;
   timeoutMs?: number | undefined;
   fetchImpl?: typeof fetch | undefined;
@@ -318,7 +325,7 @@ export async function pollWeixinQrStatus(opts: {
     const res = await fetchImpl(url, {
       method: "GET",
       headers: buildWeixinHeaders({ routeTag: opts.routeTag }),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+      signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 15_000)]) : AbortSignal.timeout(opts.timeoutMs ?? 15_000),
     });
     const rawText = await res.text();
     if (!res.ok) {
@@ -391,6 +398,7 @@ export async function pollWeixinQrStatus(opts: {
         return { status: "wait" };
     }
   } catch (err) {
+    opts.signal?.throwIfAborted();
     // Long-poll timeout simply means "still waiting for scan"
     if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
       return { status: "wait" };

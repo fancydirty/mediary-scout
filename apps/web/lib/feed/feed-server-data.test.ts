@@ -24,8 +24,8 @@ import {
 it("points both stored and newly reported failures at the current settings", () => {
   expect(formatFeedFailureReason("请检查「设置 → 资源与服务」")).toBe("请检查「设置 → 网盘与片源」");
   expect(formatFeedFailureReason("请前往「网盘连接」")).toBe("请前往「设置 → 网盘与片源」");
-  expect(formatFeedFailureReason("请检查「设置 → AI 与服务」")).toBe("请检查「设置 → 影伴与隐私」");
-  expect(formatFeedFailureReason("HTTP 401")).toContain("设置 → 影伴与隐私 → 主模型");
+  expect(formatFeedFailureReason("请检查「设置 → AI 与服务」")).toBe("请检查「设置 → 影伴与模型」");
+  expect(formatFeedFailureReason("HTTP 401")).toContain("设置 → 影伴与模型 → 模型中心");
 });
 
 function makeSeriesState(input: {

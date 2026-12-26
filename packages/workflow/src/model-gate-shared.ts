@@ -13,6 +13,8 @@ export const DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com/v1";
 export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
 export const CLAUDE_CODE_WIRE_USER_AGENT = "claude-cli/2.1.358 (external, cli)";
 export const CLAUDE_CODE_WIRE_X_APP = "cli";
+export const ANTHROPIC_API_VERSION = "2023-06-01";
+export const KIMI_CODING_BASE_URL = "https://api.kimi.com/coding/v1";
 
 export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
   baseURL: "https://api.kilo.ai/api/gateway",
@@ -132,9 +134,7 @@ export function isKimiCodingBaseUrl(raw: string): boolean {
   if (!norm) return false;
   try {
     const parsed = new URL(norm);
-    const host = parsed.hostname.toLowerCase();
-    const path = parsed.pathname.toLowerCase();
-    return host === "api.kimi.com" && (path === "/coding" || path.startsWith("/coding/"));
+    return parsed.href === KIMI_CODING_BASE_URL && !/[@?#\\]/.test(raw);
   } catch {
     return false;
   }

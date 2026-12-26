@@ -264,4 +264,53 @@ describe("WeChat channel & QR routes cinema-host access enforcement", () => {
     expect(hooks.claimAndPersistWeixinBinding).not.toHaveBeenCalled();
     expect(hooks.completeWeixinQrSession).not.toHaveBeenCalled();
   });
+
+  it("reports distinct failure notices when binding persisted but start fails vs channel started but session finalize fails", async () => {
+    const pendingSession = {
+      sessionId: "sess_2",
+      qrcode: "qr_2",
+      currentBaseUrl: "https://ilinkai.weixin.qq.com",
+      state: "pending",
+    };
+    const confirmedPoll = {
+      status: "confirmed",
+      credentials: {
+        botToken: "NEW_WX_TOKEN_2",
+        accountId: "new_bot_2",
+        ownerUserId: "new_owner_2",
+        baseUrl: "https://ilinkai.weixin.qq.com",
+      },
+    };
+    hooks.getWeixinQrSessionForAccount.mockResolvedValue(pendingSession);
+    hooks.pollWeixinQrStatus.mockResolvedValue(confirmedPoll);
+    hooks.claimAndPersistWeixinBinding.mockResolvedValue({ status: "claimed", claimToken: "claim_tok_1" });
+
+    // Branch 1: binding persisted, but runner reconciliation did not start.
+    hooks.withAccountChannelTransition.mockImplementationOnce(async (_acct, _ch, mutate, options) => {
+      const res = await mutate();
+      if (options?.afterReconcile) await options.afterReconcile(res, "stopped");
+      return res;
+    });
+    const failedStartRes = await wxQrPoll(wxQrPollReq({ sessionId: "sess_2" }));
+    expect(failedStartRes.status).toBe(502);
+    expect((await failedStartRes.json()).error).toBe(
+      "微信绑定已保存，但通道未能成功启动，请刷新设置页确认绑定状态。",
+    );
+    expect(hooks.releaseWeixinQrSessionClaim).toHaveBeenCalledWith(
+      "sess_2",
+      "acct_default",
+      "claim_tok_1",
+      expect.anything(),
+    );
+
+    // Branch 2: channel started, but completeWeixinQrSession failed.
+    hooks.releaseWeixinQrSessionClaim.mockClear();
+    hooks.completeWeixinQrSession.mockResolvedValueOnce(false);
+    const failedFinalizeRes = await wxQrPoll(wxQrPollReq({ sessionId: "sess_2" }));
+    expect(failedFinalizeRes.status).toBe(502);
+    expect((await failedFinalizeRes.json()).error).toBe(
+      "微信通道已启动，但扫码会话状态未能安全完成，请刷新设置页确认绑定状态。",
+    );
+    expect(hooks.releaseWeixinQrSessionClaim).not.toHaveBeenCalled();
+  });
 });

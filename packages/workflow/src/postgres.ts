@@ -2,6 +2,7 @@ import pg from "pg";
 import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
 export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { CUE_POSTER_PREVIEW_LIMIT } from "./repository.js";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -3261,6 +3262,26 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const provider = stored.rows[0]?.provider;
     if (provider && !memoryDriveAllows(provider, input.onlyDrive, input.legacyDrive)) throw memoryOtherDriveError(input.scope, input.name, provider, input.onlyDrive);
     return false;
+  }
+
+  async listCuePosterPaths(accountId: string) {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ path: string }>(`
+      SELECT DISTINCT t.payload->>'posterPath' AS path FROM media_titles t
+      JOIN tracked_seasons s ON s.media_title_id = t.id
+      WHERE s.account_id = $1 AND s.id NOT LIKE 'staging-janitor%' AND t.payload->>'posterPath' <> ''
+      ORDER BY path LIMIT $2`, [accountId, CUE_POSTER_PREVIEW_LIMIT]);
+    return result.rows.map(row => row.path);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ key: string; title: string | null; count: number }>(`
+      SELECT m.title_key AS key, t.payload->>'title' AS title, count(*)::integer AS count
+      FROM agent_memories m LEFT JOIN media_titles t ON t.id = m.title_key
+      WHERE m.account_id = $1 AND m.scope = 'title'
+      GROUP BY m.title_key, t.payload->>'title' ORDER BY max(m.updated_at) DESC, m.title_key`, [accountId]);
+    return result.rows;
   }
 
   async getMediaTitleName(titleKey: string): Promise<string | null> {

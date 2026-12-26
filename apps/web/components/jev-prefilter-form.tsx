@@ -8,14 +8,8 @@ import { runAction } from "../lib/run-action";
 import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
+import { Confirm } from "./settings/companion-ui";
 
-/**
- * Settings → AI 模型 的 Jev 候选预筛表单（字段 + 动作行；块头的状态胶囊由
- * 服务端 ServiceBlock 渲染,保存/清除/开关成功后 router.refresh() 让它跟上）。
- * 保存即探活(见 lib/jev-probe):打不通的 key 不会被存下来,所以「已启用」永远
- * 等于「至少连通过一次」。本地的 hasKey/isHealthy 只用来决定「清除」和「启用」
- * 勾选是否出现,不再自己算「生效中」—— 那是胶囊的事(单一事实源 isJevPrefilterActive)。
- */
 export function JevPrefilterForm({
   baseUrl: initialBaseUrl,
   inheritedBaseUrl,
@@ -43,11 +37,8 @@ export function JevPrefilterForm({
   useEffect(() => setHasKey(apiKeySet), [apiKeySet]);
   useEffect(() => setIsHealthy(healthy), [healthy]);
   useEffect(() => setEnabled(initialEnabled), [initialEnabled]);
-  const [result, setResult] = useState<string | null>(null);
-  const flash = (msg: string) => {
-    setResult(msg);
-    setTimeout(() => setResult(null), 3000);
-  };
+  const [result, flash] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const handleSave = () => {
     startTransition(async () => {
@@ -55,29 +46,30 @@ export function JevPrefilterForm({
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
         () => saveJevConfigAction({ apiKey, baseUrl }),
-        (msg) => flash(`❌ ${msg}`),
+        (msg) => flash(`${msg}`),
       );
       if (!r.ok) return;
       if (r.value.success) {
         // 带上 action 回的模型名:保存成功时用户最想确认的是「到底是谁答的」。
-        flash(`✅ ${r.value.message ?? "已连通并保存"}，预筛已启用`);
+        flash(`${r.value.message ?? "已连通并保存"}，预筛已启用`);
         setApiKey("");
         setHasKey(true);
         setIsHealthy(true);
         setEnabled(true);
         router.refresh();
       } else {
-        flash(`❌ ${r.value.message ?? "保存失败"}`);
+        flash(`${r.value.message ?? "保存失败"}`);
       }
     });
   };
 
   const handleClear = () => {
+    setConfirmClear(false);
     startTransition(async () => {
-      const r = await runAction(() => clearJevConfigAction(), (msg) => flash(`❌ ${msg}`));
+      const r = await runAction(() => clearJevConfigAction(), (msg) => flash(`${msg}`));
       if (!r.ok) return;
       if (r.value.success) {
-        flash("✅ 已清除");
+        flash("已清除");
         // 输入框里还留着刚打的 key 的话,下一次「保存并测试」会把已清除的配置又写回去。
         setApiKey("");
         setHasKey(false);
@@ -86,21 +78,21 @@ export function JevPrefilterForm({
         setBaseUrl("");
         router.refresh();
       } else {
-        flash(`❌ ${r.value.message ?? "清除失败"}`);
+        flash(`${r.value.message ?? "清除失败"}`);
       }
     });
   };
 
   const handleToggle = (next: boolean) => {
     startTransition(async () => {
-      const r = await runAction(() => setJevPrefilterEnabledAction(next), (msg) => flash(`❌ ${msg}`));
+      const r = await runAction(() => setJevPrefilterEnabledAction(next), (msg) => flash(`${msg}`));
       if (!r.ok) return;
       if (r.value.success) {
         setEnabled(next);
-        flash(next ? "✅ 预筛已启用" : "✅ 预筛已关闭");
+        flash(next ? "预筛已启用" : "预筛已关闭");
         router.refresh();
       } else {
-        flash(`❌ ${r.value.message ?? "保存失败"}`);
+        flash(`${r.value.message ?? "保存失败"}`);
       }
     });
   };
@@ -137,7 +129,7 @@ export function JevPrefilterForm({
           保存并测试
         </Button>
         {hasKey ? (
-          <Button type="button" variant="secondary" size="sm" onClick={handleClear} disabled={isPending}>
+          <Button type="button" variant="secondary" size="sm" onClick={() => setConfirmClear(true)} disabled={isPending}>
             <Trash2 size={14} aria-hidden />
             清除
           </Button>
@@ -153,7 +145,9 @@ export function JevPrefilterForm({
             <span className="text-xs font-medium text-[var(--m2-ink)]">启用候选预筛</span>
           </div>
         ) : null}
-        {result ? <span className="text-xs text-[var(--m2-ink-2)]">{result}</span> : null}
+        {result && <span role="status" className="text-xs text-[var(--m2-ink-2)]">{result}</span>}
+        {confirmClear && <Confirm title="清除 Jev 配置？" body="将移除本机填写的密钥和地址，并关闭候选预筛。"
+          yes="确认清除" busy={isPending} onClose={() => setConfirmClear(false)} onConfirm={handleClear} />}
       </div>
     </div>
   );

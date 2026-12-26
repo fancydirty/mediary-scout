@@ -1933,6 +1933,8 @@ export async function resolveLlmProbeApiKey(
 export async function getLlmConfig(
   repository: ScopedSettingsReader,
 ): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
+  const cinema = await repository.getCinemaModel?.();
+  if (cinema && !cinema.host) return { baseURL: undefined, modelId: undefined, apiKey: undefined };
   const route = await repository.getModelRoute?.("default", false);
   if (route) return { baseURL: route.baseURL, apiKey: route.apiKey, modelId: route.modelId };
   return readLegacyLlmConfig(repository);
@@ -4947,14 +4949,13 @@ export async function resolveAgentModelConfig(
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  const shareWithMobile = source === "db" && llm.baseURL !== undefined &&
-    (llm.apiKey !== undefined || apiKey === undefined);
+  // Legacy slots and inherited credentials have no explicit mobile grant.
   return Object.freeze({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
-    ...(source === "db" ? { shareWithMobile } : {}),
+    ...(source === "db" ? { shareWithMobile: false } : {}),
   });
 }
 

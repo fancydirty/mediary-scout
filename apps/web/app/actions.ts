@@ -1402,6 +1402,29 @@ export async function setAgentMemoryEnabledAction(enabled: boolean): Promise<Pus
   }
 }
 
+/** Load the selected scope only, after the owner opens the experience sheet. */
+export async function getAgentMemoryNotesAction(address: MemoryAddressInput) {
+  assertNotDemo();
+  const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  const { listMemoriesForUi, driveLabelerFor, toMemoryItem } = await import("../lib/agent-memory-server");
+  const accountId = await requireAuthenticatedAccountId();
+  const repo = getWorkflowRepository();
+  if (!await canManageCinema(accountId, repo)) return null;
+  const [items, label, works] = await Promise.all([
+    listMemoriesForUi(repo, accountId, address), driveLabelerFor(repo, accountId),
+    address.scope === "global" ? repo.listAgentMemoryWorks(accountId) : [],
+  ]);
+  return {
+    items: items.map(item => toMemoryItem(item, label)),
+    works: works.flatMap(({ key, title, count }) => {
+      const match = /^tmdb_(movie|tv)_([1-9]\d*)$/.exec(key);
+      if (!match || !Number.isSafeInteger(Number(match[2]))) return [];
+      const address: MemoryAddressInput = { scope: "title", mediaType: match[1] === "movie" ? "movie" : "tv", tmdbId: Number(match[2]) };
+      return [{ address, count, title: title || (address.mediaType === "movie" ? "电影 " : "剧集 ") + address.tmdbId }];
+    }),
+  };
+}
+
 export async function deleteAgentMemoryAction(address: MemoryAddressInput, name: string): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {

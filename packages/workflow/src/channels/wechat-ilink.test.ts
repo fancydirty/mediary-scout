@@ -348,4 +348,28 @@ describe("WeixinMuseBot long-polling lifecycle", () => {
     expect(getUpdatesCount).toBe(2);
     await bot.stop();
   });
+
+  it("gives the 405 GET fallback a fresh timeout signal while preserving caller cancellation", async () => {
+    const { startWeixinQrLogin } = await import("./wechat-ilink.js");
+    const signals: AbortSignal[] = [];
+    const controller = new AbortController();
+    const res = await startWeixinQrLogin({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      timeoutMs: 2_000,
+      signal: controller.signal,
+      fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init!.signal!);
+        if (init?.method === "POST") {
+          return new Response("method not allowed", { status: 405 });
+        }
+        return jsonRes({ qrcode: "qr_123", qrcode_img_content: "https://ilinkai.weixin.qq.com/qr.png" });
+      },
+    });
+    expect(res.qrcode).toBe("qr_123");
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).not.toBe(signals[1]);
+    expect(signals[1]!.aborted).toBe(false);
+    controller.abort();
+    expect(signals[1]!.aborted).toBe(true);
+  });
 });

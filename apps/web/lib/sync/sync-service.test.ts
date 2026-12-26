@@ -125,8 +125,8 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     const sync = () => service.runMediarySyncNow(accountId);
     expect(await sync()).toMatchObject({ ok: true });
     expect(await syncMobile()).toMatchObject({ pushed: 0 });
-    expect(await mobileLlm()).toEqual({ v: 1, mode: "synced_primary", baseUrl: "https://token-plan-sgp.xiaomimimo.com/v1",
-      apiKey: "fake-mimo-key", model: "mimo-v2.6-pro", displayLabel: "mimo-v2.6-pro" });
+    expect(await mobileLlm()).toMatchObject({ v: 1, mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(JSON.stringify(await remote(MOBILE_SYNCED_LLM_SETTING_KEY))).not.toContain("fake-mimo-key");
     const digest = parseMobileFeedDigest(await remote(MOBILE_FEED_DIGEST_SETTING_KEY));
     expect(digest).toMatchObject({ generatedAt: iso(-15_000), patrol: { checkedCount: 2, lastCheckedAt: iso(-240_000) },
       attention: [{ id: "drive_frozen:123:home-drive", kind: "drive_frozen", driveLabel: "家里云盘" },

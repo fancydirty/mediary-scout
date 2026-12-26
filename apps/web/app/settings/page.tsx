@@ -2,7 +2,17 @@ import { tailnetAccess } from "../../lib/tailnet-access";
 import { allowsTailnetMedia, tailnetPath } from "../../lib/tailnet-media";
 import { driveConnectionBadge } from "../../lib/settings-badge";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
-import { maskLlmApiKey } from "../../lib/llm-endpoint-guard";
+import { cuePreferences } from "@media-track/workflow/sync";
+import { readModelCenter } from "../../lib/llm-model-center";
+import { activeModelRef, detectLlmProviderPreset } from "../../lib/llm-providers";
+import { hasModelKeyStore } from "../../lib/llm-vault";
+import { cueMemoryScope } from "../../lib/cue/memory-scope";
+import { countCueMemoryPreferences } from "../../lib/cue/shared";
+import { loadCueSleepSnapshot } from "../../lib/cue/cue-workspace";
+import { CHANNEL_TG_BOT_TOKEN_KEY, CHANNEL_TG_ENABLED_KEY, CHANNEL_WX_CREDENTIALS_KEY, CHANNEL_WX_ENABLED_KEY } from "../../lib/cue/channel-store";
+import { managedFor } from "../../lib/sync/v2-access";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
+import { CompanionSettings, type CompanionHost } from "../../components/settings/companion-settings";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { resolveRequestOrigin } from "../../lib/request-origin";
 import { canManageCinema, canManageRemoteAccess, getCinemaRole } from "../../lib/sync/access";
@@ -23,7 +33,6 @@ import {
 import { CinemaShell } from "../../components/cinema-shell";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "../../components/ui/dialog";
-import { CompanionChannelsSection } from "../../components/settings/companion-channels-section";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
@@ -35,7 +44,6 @@ import { composeEmbyEndpoints } from "../../lib/emby-endpoints";
 import { LibraryCalibrationPanel } from "../../components/settings/library-calibration-panel";
 import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
 import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
-import { LlmConfigForm } from "../../components/llm-config-form";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
 import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { SubdlApiKeyForm } from "../../components/subtitle-sources-form";
@@ -45,23 +53,16 @@ import { connectorForUi, installedCapabilities, listConnectorsForUi, missingSour
 import { sourceSetupForDrive, usableCueDrive } from "../../lib/cue/source-setup";
 import { SourceSetup } from "../../components/settings/source-setup";
 import { SourceSetupLink } from "../../components/source-setup-link";
-import { JevPrefilterForm } from "../../components/jev-prefilter-form";
 import { ServiceBlock } from "../../components/service-block";
-import { AgentMemoryNotes, AgentMemoryStats } from "../../components/agent-memory-panel";
 import {
-  driveLabelerFor,
   isAgentMemoryEnabled,
-  listMemoriesForUi,
   memoryStatsForUi,
-  toMemoryItem,
 } from "../../lib/agent-memory-server";
 import {
   assrtPills,
   connectorOverviewPills,
   connectorSubtitlePills,
   isEnvBackedValue,
-  jevPills,
-  llmPills,
   prowlarrPills,
   subdlPills,
   tmdbPills,
@@ -69,7 +70,6 @@ import {
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
-import { CuePrivacySettings } from "../../components/settings/cue-privacy";
 import { PlaybackPreferences } from "../../components/settings/playback-preferences";
 import { DESKTOP_AUTOPLAY_KEY, resolveIsDesktop } from "../../lib/playback-mode";
 import { SettingsTabs } from "../../components/settings-tabs";
@@ -100,7 +100,6 @@ import {
   beijingDateTime,
   getPan115ConnectionStatus,
   getWorkflowRepository,
-  getLlmConfig,
   TMDB_API_KEY_SETTING_KEY,
   getProwlarrConfig,
   resolveAgentModelConfig,
@@ -119,7 +118,6 @@ import {
   COMPAT_SEARCH_DRIVER,
   ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
-  FREE_LLM_PRESET,
   loadVirtualEmbySettingsSummary,
   getStorageBrand,
   isFreeLlmPreset,
@@ -145,7 +143,6 @@ export default function SettingsPage({
 }) {
   const content = (
     <div className="m2-settings-shell">
-      <header><h1>设置</h1></header>
       <SettingsModeContent>
         <Suspense fallback={<SectionSkeleton fullWidth />}>
           <DeviceSettingsTabs
@@ -158,13 +155,6 @@ export default function SettingsPage({
             </>}
             playback={<Suspense fallback={<SectionSkeleton />}><PlaybackSection /></Suspense>}
             sync={<Suspense fallback={<SectionSkeleton />}><SyncSection /></Suspense>}
-            services={<>
-              <Suspense fallback={<SectionSkeleton />}><LlmConfigSection /></Suspense>
-              <ServiceBlock id="companion-channels" name="微信与 Telegram" summary="" collapsible>
-                <CompanionChannelsSection />
-              </ServiceBlock>
-            </>}
-            cue={<CuePrivacySettings />}
             patrol={<>
               <Suspense fallback={<SectionSkeleton />}><DailySweepSection /></Suspense>
               <Suspense fallback={<SectionSkeleton />}><PushNotificationSection /></Suspense>
@@ -189,22 +179,24 @@ export default function SettingsPage({
   );
 }
 
-async function DeviceSettingsTabs({ services, searchParams, ...props }: React.ComponentProps<typeof SettingsTabs> & {
-  services: React.ReactNode;
+async function DeviceSettingsTabs({ searchParams, ...props }: Omit<React.ComponentProps<typeof SettingsTabs>, "cue"> & {
   searchParams: Promise<{ w?: string }>;
 }) {
   await connection();
+  const accountId = await getCurrentAccountId();
   const [role, isOwner] = await Promise.all([
-    getCinemaRole(await getCurrentAccountId(), getWorkflowRepository()),
+    getCinemaRole(accountId, getWorkflowRepository()),
     resolveCurrentIsOwner(),
   ]);
   const viewer = role !== "host" && role !== "standalone";
   const syncAvailable = !isDemoMode() && isOwner;
   // Omit the server sections entirely so hidden forms do not fetch credentials
   // or start their own channel polling on a viewing device.
-  return <SettingsTabs {...props} viewer={viewer} syncAvailable={syncAvailable} attention={loadAttention(searchParams)}
+  return <SettingsTabs key={cueMemoryScope(getWorkflowRepository(), accountId)} {...props} viewer={viewer} syncAvailable={syncAvailable} attention={loadAttention(searchParams)}
     drives={viewer ? null : props.drives} patrol={viewer ? null : props.patrol}
-    cue={<>{props.cue}{viewer ? null : services}</>}
+    cue={<Suspense fallback={<SectionSkeleton fullWidth />}>
+      <CompanionSection viewer={viewer} searchParams={searchParams} />
+    </Suspense>}
     update={<>
       {!viewer && <Suspense fallback={null}><AccessPasswordSection /></Suspense>}
       {!viewer && <Suspense fallback={null}><RemoteAccessSection /></Suspense>}
@@ -216,7 +208,7 @@ async function SettingsModeContent({ children }: { children: React.ReactNode }) 
   await connection();
   if (!isDemoMode()) return children;
   return (
-    <div className="m2-card">
+    <><header><h1>设置</h1></header><div className="m2-card">
       <p className="m-0 text-sm leading-relaxed text-[var(--m2-ink-2)]">
         这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼、配大模型
         Key、自定义画质与通知）请{" "}
@@ -230,7 +222,7 @@ async function SettingsModeContent({ children }: { children: React.ReactNode }) 
         </a>
         。
       </p>
-    </div>
+    </div></>
   );
 }
 
@@ -272,138 +264,65 @@ async function loadAttention(searchParams: Promise<{ w?: string }>) {
   return summary.items;
 }
 
-async function LlmConfigSection() {
+async function CompanionSection({ viewer, searchParams }: { viewer: boolean; searchParams: Promise<{ w?: string }> }) {
   await connection();
   const accountId = await getCurrentAccountId();
-  const repository = getAccountScopedSettings(accountId);
-  const llmDb = await getLlmConfig(repository);
-  const baseURL = llmDb.baseURL ?? "";
-  const modelId = llmDb.modelId ?? "";
-  const rawSavedApiKey = llmDb.apiKey ?? "";
-  const apiKeySet = Boolean(rawSavedApiKey);
-  const apiKeyMask = maskLlmApiKey(rawSavedApiKey);
-  // The form shows the DB values; the pill shows what acquisitions will actually use —
-  // the worker's own resolver (DB → AGENT_MODEL_* → XIAOMI_MIMO_* → 出厂免费预设).
-  const effectiveLlm = await resolveAgentModelConfig(repository);
-  // The DB and environment can also select the keyless Kilo pool explicitly.
-  const fromFreePreset = isFreeLlmPreset(effectiveLlm);
-  // The Kilo pill has its own label; only report env backing for the other providers.
-  const llmFromEnv =
-    !fromFreePreset && effectiveLlm.source !== "synced" &&
-    (isEnvBackedValue(baseURL, effectiveLlm.baseURL) ||
-      isEnvBackedValue(modelId, effectiveLlm.modelId) ||
-      (!apiKeySet && Boolean(effectiveLlm.apiKey?.trim())));
-  const formBaseURL = fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL;
-  const formModelId = fromFreePreset ? (effectiveLlm.modelId ?? FREE_LLM_PRESET.modelId) : modelId;
-  const formApiKeySet = fromFreePreset ? false : apiKeySet;
-  const formApiKeyMask = fromFreePreset ? "" : apiKeyMask;
-  // Jev lives here, not under 资源提供商: it is not a resource SOURCE, it is a second
-  // AI service (with its own key) that assists the main model. One read, one rule:
-  // getJevConfig applies DB→env fallback; isJevPrefilterActive is the same go/no-go
-  // the worker uses, so the pill cannot drift from what actually runs.
-  const jev = await getJevConfig(repository);
-  const jevKeyFromEnv = !(await repository.getSetting(JEV_API_KEY_SETTING_KEY))?.trim() && Boolean(jev.apiKey);
-  // The input shows THIS account's own override — not the resolved default and not a
-  // global value (the facade above would fall back to it). Prefilling either would be
-  // typed straight back on the next 保存, freezing that endpoint into the account row
-  // and shadowing later global / env JEV_BASE_URL changes; the placeholder already
-  // tells the user what blank resolves to.
-  const jevBaseUrlOverride = await getJevBaseUrlOverride(accountId);
-  const jevGlobalBaseUrl = (await getWorkflowRepository().getSetting(JEV_BASE_URL_SETTING_KEY))?.trim() ?? "";
-  const jevBaseUrlFromEnv =
-    !jevBaseUrlOverride && isEnvBackedValue(jevGlobalBaseUrl, process.env.JEV_BASE_URL);
-  const jevFromEnv = jevKeyFromEnv || jevBaseUrlFromEnv;
-  // …and blank resolves to THIS (instance → env → OpenRouter), shown as the placeholder.
-  const jevInheritedBaseUrl = await getJevInheritedBaseUrl();
-  const jevModel = (await repository.getSetting(JEV_MODEL_SETTING_KEY))?.trim() || null;
-  const memoryEnabled = await isAgentMemoryEnabled(getWorkflowRepository(), accountId);
-  const globalMemories = await listMemoriesForUi(getWorkflowRepository(), accountId, { scope: "global" });
-  const memoryDriveLabel = await driveLabelerFor(getWorkflowRepository(), accountId);
-  const memoryNow = new Date();
-  const memoryStats = await memoryStatsForUi(getWorkflowRepository(), accountId, memoryNow);
+  if (!accountId || accountId === "acct_unauthenticated" || isDemoMode()) return null;
+  const repo = getWorkflowRepository();
+  const scope = managedFor(repo)?.mediaScope;
+  const [{ w }, files, paths, host] = await Promise.all([
+    searchParams, loadCueSleepSnapshot(repo, accountId).catch(() => null),
+    repo.listCuePosterPaths(accountId).catch(() => []),
+    !viewer && await canManageCinema(accountId, repo) ? companionHost(accountId) : null,
+  ]);
+  const preferences = files && cuePreferences(files.map(f => ({ ...f, revision: f.readToken })));
+  const counts = preferences && countCueMemoryPreferences(preferences);
+  const posters = paths.flatMap(path => tmdbImageUrl(path, "w342", scope) ?? []);
+  return <CompanionSettings key={scope} host={host} counts={counts} posters={posters}
+    chatHref={w ? "/cue?w=" + encodeURIComponent(w) : "/cue"} />;
+}
 
-  return (
-    <>
-      <ServiceBlock id="llm" name="主模型"
-        pills={llmPills({
-          baseURL: effectiveLlm.baseURL ?? "",
-          modelId: effectiveLlm.modelId ?? "",
-          fromEnv: llmFromEnv,
-          fromFreePreset,
-        })}
-        summary={effectiveLlm.source === "synced" ? "沿用原主机的模型。保存后将改用本机设置。" : "用于影伴对话、找片和追更。"}
-        details={<p>使用公网模型时，模型配置和密钥会加密同步给影院内的设备。内网模型只在主机使用。</p>}
-      >
-        <LlmConfigForm
-          key={`${formBaseURL}|${formModelId}|${formApiKeyMask}`}
-          baseURL={formBaseURL}
-          modelId={formModelId}
-          apiKeySet={formApiKeySet}
-          apiKeyMask={formApiKeyMask}
-          hasEffectiveConfig={Boolean(effectiveLlm.baseURL && effectiveLlm.modelId)}
-        />
-      </ServiceBlock>
-      <ServiceBlock
-        name="Jev 候选预筛"
-        collapsible
-        pills={jevPills({
-          apiKeySet: Boolean(jev.apiKey),
-          healthy: jev.health === "ok",
-          active: isJevPrefilterActive(jev),
-          model: jevModel,
-          fromEnv: jevFromEnv,
-        })}
-        summary="找片时先过滤无关结果。使用你配置的服务，可能产生费用。"
-        details={
-          <>
-            <p className="m-0">
-              搜索结果进入主模型挑选之前，先由 Jev（TypeSafe 决策模型）判断每条候选是否指向目标作品——确定无关的直接剔除，拿不准的标记「相关度存疑」交给主模型复核。
-            </p>
-            <p className="m-0">
-              Jev API Key 两种来源都可以（模型 jev-latest）：{" "}
-              <a href="https://openrouter.ai/typesafe/jev-latest" target="_blank" rel="noopener noreferrer">
-                OpenRouter <ExternalLink size={12} aria-hidden />
-              </a>{" "}
-              或{" "}
-              <a href="https://console.typesafe.ai/keys" target="_blank" rel="noopener noreferrer">
-                TypeSafe 官方 <ExternalLink size={12} aria-hidden />
-              </a>
-              。用官方 Key 时把 Base URL 填为 https://api.typesafe.ai/v1/systemone；留空则沿用实例配置的地址（框内灰字，都未配置时为 OpenRouter 的 decisions 端点）。
-            </p>
-          </>
-        }
-      >
-        <JevPrefilterForm
-          baseUrl={jevBaseUrlOverride}
-          inheritedBaseUrl={jevInheritedBaseUrl}
-          apiKeySet={Boolean(jev.apiKey)}
-          enabled={jev.enabled}
-          healthy={jev.health === "ok"}
-        />
-      </ServiceBlock>
-      <ServiceBlock
-        name="找片经验记忆"
-        collapsible
-        pills={
-          memoryEnabled
-            ? [
-                { label: "开启", tone: "on" },
-                { label: `${memoryStats.titleEntries} 条作品笔记`, tone: "neutral" },
-              ]
-            : [{ label: "已关闭", tone: "off" }]
-        }
-        summary="找片时参考过去的转存结果。与影伴记住的观影偏好分开保存。"
-      >
-        <AgentMemoryStats stats={memoryStats} enabled={memoryEnabled} now={memoryNow.toISOString()} />
-        <AgentMemoryNotes
-          address={{ scope: "global" }}
-          items={globalMemories.map((m) => toMemoryItem(m, memoryDriveLabel))}
-          summaryLabel="通用经验（{n} 条）"
-          now={memoryNow.toISOString()}
-        />
-      </ServiceBlock>
-    </>
-  );
+async function companionHost(accountId: string): Promise<CompanionHost> {
+  const repo = getWorkflowRepository();
+  const settings = getAccountScopedSettings(accountId);
+  const now = new Date();
+  // Send counts and state only. The individual channels, notes and model
+  // credentials are never serialized into the initial settings page.
+  const channel = async (key: string, enabled: string) => {
+    const [configured, on] = await Promise.all([key, enabled].map(name => repo.getAccountSetting(accountId, name)));
+    if (!configured?.trim()) return "未连接";
+    return on === "1" ? "已启用" : "已暂停";
+  };
+  const [model, jev, baseUrl, inheritedBaseUrl, jevModel, jevKey, globalBase, memory, enabled, wechat, telegram] = await Promise.all([
+    companionModel(accountId).catch(() => ({ label: "模型配置暂不可用，请核对本机保险箱", count: null })),
+    getJevConfig(settings), getJevBaseUrlOverride(accountId), getJevInheritedBaseUrl(),
+    settings.getSetting(JEV_MODEL_SETTING_KEY), settings.getSetting(JEV_API_KEY_SETTING_KEY), repo.getSetting(JEV_BASE_URL_SETTING_KEY),
+    memoryStatsForUi(repo, accountId, now), isAgentMemoryEnabled(repo, accountId),
+    channel(CHANNEL_WX_CREDENTIALS_KEY, CHANNEL_WX_ENABLED_KEY), channel(CHANNEL_TG_BOT_TOKEN_KEY, CHANNEL_TG_ENABLED_KEY),
+  ]);
+  return {
+    model, wechat, telegram,
+    jev: { baseUrl, inheritedBaseUrl, enabled: jev.enabled, active: isJevPrefilterActive(jev),
+      apiKeySet: !!jev.apiKey, healthy: jev.health === "ok", model: jevModel,
+      fromEnv: (!jevKey?.trim() && !!jev.apiKey) || (!baseUrl && isEnvBackedValue(globalBase?.trim() ?? "", process.env.JEV_BASE_URL)) },
+    experience: { stats: memory, enabled, now: now.toISOString() },
+  };
+}
+
+async function companionModel(accountId: string) {
+  const repo = getWorkflowRepository();
+  const { state } = await readModelCenter(repo, accountId, hasModelKeyStore());
+  const { defaultRef, enabled } = state.routing;
+  const current = await resolveAgentModelConfig(getAccountScopedSettings(accountId), "default", process.env, false);
+  const provider = state.connections.find(c => c.connectionId === defaultRef?.connectionId);
+  const label = provider?.displayName ?? (isFreeLlmPreset(current) ? "Kilo 免费池" :
+    current.source === "env" ? "环境变量" : detectLlmProviderPreset(current.baseURL ?? "").label);
+  const primary = current.modelId ? label + " · " + current.modelId : "未配置";
+  const details = enabled ? (["cue", "acquire", "fast"] as const).map((role, n) => {
+    const ref = activeModelRef(state.routing, role);
+    return ["Cue", "找片", "快速"][n] + " " + (ref?.modelId ?? current.modelId ?? "未配置");
+  }) : [];
+  return { label: [primary, ...details].join(" · "), count: state.connections.length };
 }
 
 async function TmdbApiKeySection() {

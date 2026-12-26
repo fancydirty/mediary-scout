@@ -6,7 +6,7 @@ import { isSameOriginMutation } from "./subtitle-api-auth";
 import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "./sync/access";
 import { getAccountScopedSettings, getCurrentAccountId, getWorkflowRepository, resolveAgentModelConfig,
   resolveLlmProbeApiKey } from "./workflow-runtime";
-import { draftSchema, getConnection, modelIdSchema, protocolFor, readModelCenter, resolveConnectionDraft } from "./llm-model-center";
+import { checkCodingPlan, draftSchema, getConnection, modelIdSchema, protocolFor, readModelCenter, resolveConnectionDraft } from "./llm-model-center";
 import { canonicalLlmEndpoint, type LlmConnectionDraft } from "./llm-providers";
 import { resolveAndValidateLlmEndpoint } from "./llm-endpoint-guard";
 import { conflict, ModelCenterError } from "./llm-vault";
@@ -40,7 +40,7 @@ export async function prepareLlmRequest(request: NextRequest) {
   const body = parsed.data;
   let keylessKilo = !!body.keylessKilo;
   try {
-    if (body.connectionId !== undefined || body.expectedRevision !== undefined || body.credential !== undefined || body.protocol !== undefined) {
+    if (body.presetId !== undefined || body.connectionId !== undefined || body.expectedRevision !== undefined || body.credential !== undefined || body.protocol !== undefined) {
       if (body.expectedRevision === undefined) return deny("缺少模型配置版本，请刷新后重试。", 409);
       const snapshot = await readModelCenter(repo, accountId);
       const saved = body.connectionId ? getConnection(snapshot.state, body.connectionId) : undefined;
@@ -49,6 +49,7 @@ export async function prepareLlmRequest(request: NextRequest) {
       const inferredIntent = body.apiKey?.trim() ? "replace" : "keep";
       const draft: LlmConnectionDraft = {
         expectedRevision: body.expectedRevision, baseURL, keylessKilo,
+        ...(body.presetId ? { presetId: body.presetId } : {}),
         protocol: body.protocol ?? (saved ? saved.protocol : protocolFor(baseURL)),
         credential: body.clearApiKey ? "clear" : body.credential ?? inferredIntent,
         ...(body.connectionId ? { connectionId: body.connectionId } : {}),
@@ -65,6 +66,7 @@ export async function prepareLlmRequest(request: NextRequest) {
     const resolved = await resolveAgentModelConfig(settings, "default", process.env, false);
     const baseURL = keylessKilo ? FREE_LLM_PRESET.baseURL : canonicalLlmEndpoint(body.baseURL ?? resolved.baseURL);
     if (!baseURL) return deny("请先填写有效的接口地址（Base URL）", 400);
+    checkCodingPlan(baseURL, protocolFor(baseURL));
     const checked = await resolveAndValidateLlmEndpoint(baseURL);
     if (!checked.ok) return deny(checked.error, 400);
     const isDraft = keylessKilo || body.baseURL !== undefined || body.modelId !== undefined;

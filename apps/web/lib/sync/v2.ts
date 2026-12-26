@@ -1,3 +1,4 @@
+import { CENTER_SETTING } from "../llm-vault";
 import { SubtitleSession } from "../subtitle-session";
 import { askForSubtitles, SubtitleHostBroker, type SubtitleCommand } from "./subtitle-delegation";
 import { hostname } from "node:os";
@@ -6,7 +7,7 @@ import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
-  base64UrlToBytes, canonicalJsonStringify, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
+  base64UrlToBytes, canonicalJsonStringify, checkDeviceLease, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   isClientUpgradeRequired as needsUpgrade,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
@@ -76,6 +77,7 @@ const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" |
 const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
 const PROGRESS_SYNC_COALESCE_MS = 100;
 const DEVICE_NAME_ENDPOINTS = new Set(["/v2/devices", "/v2/changes", "/v2/status"]);
+const SYNC_BATCH_PATH = "/v2/records:batch";
 const SYNC_DEFAULT_TIMEOUT_MS = 8_000;
 const SYNC_DATA_TIMEOUT_MS = 25_000;
 const SYNC_BLOB_TIMEOUT_MS = 60_000;
@@ -95,7 +97,7 @@ function syncRequestTimeoutMs(target: RequestInfo | URL): number {
   if (pathname.startsWith("/v2/blobs/") || pathname.startsWith("/v2/subtitle-inbox/")) return SYNC_BLOB_TIMEOUT_MS;
   if (
     pathname === "/v2/changes" ||
-    pathname === "/v2/records:batch" ||
+    pathname === SYNC_BATCH_PATH ||
     pathname.startsWith("/v2/records/") ||
     pathname === "/v2/requests" ||
     pathname === "/v2/push" ||
@@ -188,6 +190,7 @@ export class ManagedCinema {
   private cutoff: ReturnType<typeof setTimeout> | undefined;
   private progressWake: ReturnType<typeof setTimeout> | undefined;
   private bucket = new AbortController();
+  private modelPublication = new AbortController();
   private activeWrites = 0;
   private destructiveInFlight = false;
   private syncProgress: ManagedSummary["syncProgress"];
@@ -261,6 +264,12 @@ export class ManagedCinema {
   get mediaScope() { return this.viewScope(); }
   get role(): Role { return changes(this.disk.phase) ? this.auth?.member?.role ?? "standalone" : "standalone"; }
   get epoch() { return this.auth?.member?.hostEpoch ?? 0; }
+  modelHost(accountId: string) {
+    const member = this.auth?.member;
+    if (this.stopped || this.disk.phase !== "mounted" || accountId !== this.profile || !member?.ready ||
+        this.inspect().decision.access.view !== "cinema") return null;
+    return { slot: member.ownerSlot, epoch: member.hostEpoch, device: member.slot };
+  }
   get writeDeadline() {
     const { decision, now } = this.inspect();
     return this.ticket && decision.mayRunCinemaJobs ? Date.now() + this.ticket.expiresAt - now : undefined;
@@ -434,7 +443,7 @@ export class ManagedCinema {
     }
   }
 
-  private async client(hostPreview = false) {
+  private async client(hostPreview = false, publication?: AbortSignal) {
     const { keys, clock, audience, publicKeys, transport, surface } = this.options;
     if (!this.auth || !this.disk.installId) throw unavailable();
     const key = await keys("get", this.disk.installId);
@@ -445,16 +454,22 @@ export class ManagedCinema {
         timeFloor: () => Math.max(this.auth?.floor ?? 0, this.auth?.member?.evidence.anchor?.floor ?? 0),
         transport: async (target, init) => {
           const timeout = AbortSignal.timeout(syncRequestTimeoutMs(target));
-          const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+          let signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
           const headers = new Headers(init?.headers);
           const path = requestPathname(target);
+          const batchWithPublication = Boolean(publication && path === SYNC_BATCH_PATH);
+          if (batchWithPublication) signal = AbortSignal.any([signal, publication!]);
           if (init?.method === "POST" && path === "/v2/host/switch") headers.set("X-Mediary-Switch-Prepare", "1");
           if (init?.method === "GET" && path && DEVICE_NAME_ENDPOINTS.has(path)) {
             headers.set("X-Mediary-Device-Names", "1");
             if (hostPreview && path === "/v2/devices") headers.set("X-Mediary-Host-Preview", "1");
           }
           try { return await (transport ?? fetch)(target, { ...init, headers, cache: "no-store", signal }); }
-          catch (err) { if (needsUpgrade(err)) throw err; throw new Offline(); }
+          catch (err) {
+            if (needsUpgrade(err)) throw err;
+            if (batchWithPublication && publication?.aborted) throw new SyncLocalRaceError();
+            throw new Offline();
+          }
         },
         ...(this.auth.scope ? { scope: this.auth.scope } : {}),
       });
@@ -475,7 +490,12 @@ export class ManagedCinema {
     this.db = undefined;
     await db?.close();
   }
+  private cancelModelPublication() {
+    this.modelPublication.abort();
+    this.modelPublication = new AbortController();
+  }
   private invalidate() {
+    this.cancelModelPublication();
     clearTimeout(this.progressWake);
     this.progressWake = undefined;
     this.bucket.abort();
@@ -812,13 +832,12 @@ export class ManagedCinema {
     await repo.setAccountSetting(this.profile, CONFIG_KEY, JSON.stringify({ ...prior, enabled: true, managed: true,
       deviceId: slot, configGeneration: hostEpoch, role: role === "host" ? "primary" : "follower", vaultId, incarnation,
       cinema: { hostId: ownerSlot, standbyIds: [], rev: hostEpoch, times: [] },
-      ...(previous && role === "host" && previous.ownerSlot && previous.ownerSlot !== slot
-        ? { inheritedModelFrom: previous.ownerSlot } : {}),
+      inheritedModelFrom: undefined,
       ...(prior.configGeneration !== hostEpoch ? { heldTickets: {} } : {}) }));
     await this.save({ ...this.disk, phase });
   }
 
-  private async context() {
+  private async context(publication?: AbortSignal) {
     const m = this.auth?.member, verifiedLease = this.lease;
     const { decision } = this.inspect();
     if (!m || !verifiedLease || !this.db || !this.partitionId || !this.online || this.auth?.status !== "active" ||
@@ -834,7 +853,7 @@ export class ManagedCinema {
     const grant: DeviceGrant = { ...m, ...secrets, keys, verifiedLease, anchor: m.evidence.anchor,
       deviceId: m.slot, generation: m.incarnation, lease: m.evidence.signed, sessionEnd: verifiedLease.sessionEnd,
       ownerSlot: m.ownerSlot!, serverTime: verifiedLease.iat };
-    const client = (await this.client()).data(grant);
+    const client = (await this.client(false, publication)).data(grant);
     return { grant, client, accountId: this.profile, repo: this.db.repo };
   }
 
@@ -1144,14 +1163,38 @@ export class ManagedCinema {
   }
 
   private async runReplica(pullOnly: boolean) {
-    const { grant, client, repo, accountId } = await this.context();
+    const publication = this.modelPublication.signal;
+    const { grant, client, repo, accountId } = await this.context(publication);
     const scope = this.viewScope();
+    // Inventory is partition-local. Model credentials are profile-local even
+    // before currentRepository() becomes available. Never re-enter exclusive.
+    const guardModel = () => {
+      const member = this.auth?.member;
+      if (publication.aborted || this.stopped || !this.online || !member || this.auth?.status !== "active" ||
+          this.db?.repo !== repo || this.viewScope() !== scope || accountId !== this.profile ||
+          member.accountId !== grant.accountId || member.slot !== grant.slot || member.ownerSlot !== member.slot ||
+          member.role !== "host" || member.hostEpoch !== grant.hostEpoch || member.incarnation !== grant.incarnation ||
+          this.lease !== grant.verifiedLease || checkDeviceLease(this.lease, member.evidence.anchor, this.options.clock()).status !== "allow" ||
+          !(this.preparingHost || this.disk.phase === "mounted" && this.inspect().decision.access.view === "cinema")) {
+        throw new SyncLocalRaceError();
+      }
+    };
+    let publishedIndex: string | undefined;
     const confirmed = await reconcilePendingShares(repo, accountId, { grant, client, guard: () => {
       if (this.stopped || this.viewScope() !== scope || this.db?.repo !== repo || !this.online ||
           (this.disk.phase === "mounted" && this.inspect().decision.access.view !== "cinema")) throw unavailable();
     } });
     if (confirmed.size) this.accountChanges++;
-    const result = await runSyncCycle({ keys: grant.keys, client, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
+    const result = await runSyncCycle({ keys: grant.keys, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
+      client: { ...client, pushBatch: async (items, incarnation) => {
+        // Pulling pages and uploading subtitle blobs can take minutes. The
+        // credential grant must still be current at the actual write.
+        if (publishedIndex !== undefined && items.some(item => item.coll === "setting")) {
+          if (publishedIndex !== await this.options.local.getAccountSetting(accountId, CENTER_SETTING)) throw new SyncLocalRaceError();
+          guardModel();
+        }
+        return client.pushBatch(items, incarnation);
+      } },
       onProgress: ({ pulled, hasMore }) => {
         this.syncProgress = { pulled, hasMore };
         this.bumpRevision();
@@ -1159,10 +1202,23 @@ export class ManagedCinema {
       adapter: new RepositorySyncAdapter(repo, accountId, grant.slot, {
         onAccountChange: () => { this.accountChanges++; },
         rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: this.directory! }), vaultId: grant.vaultId, configGeneration: grant.hostEpoch,
-        ...(grant.role === "host" && !pullOnly && (this.disk.phase === "mounted" || grant.hostEpoch === 1) ? {
+        ...(grant.role === "host" && !pullOnly ? {
           primaryMobileSettings: async (runs: unknown, feed?: unknown) => {
-            const { loadPrimaryMobileSettings } = await import("./mobile-snapshots");
-            return loadPrimaryMobileSettings(this.disk.phase === "mounted" ? this.repository : repo, accountId, runs, Math.max(grant.serverTime, this.inspect().now), feed);
+            const { loadPrimaryMobileSettings, buildMobileLlm, mobileSharingOff } = await import("./mobile-snapshots");
+            const library = this.disk.phase === "mounted" ? this.repository : repo;
+            return loadPrimaryMobileSettings(library, accountId, runs, Math.max(grant.serverTime, this.inspect().now), feed, async () => {
+              guardModel();
+              if (this.auth?.draining) return mobileSharingOff("主机正在移交");
+              const profile = this.options.local;
+              const before = await profile.getAccountSetting(accountId, CENTER_SETTING);
+              const snapshot = await buildMobileLlm(profile, accountId);
+              guardModel();
+              if (snapshot.mode !== "synced_primary") return snapshot;
+              if (!before || before !== await profile.getAccountSetting(accountId, CENTER_SETTING)) throw new SyncLocalRaceError();
+              guardModel();
+              publishedIndex = before;
+              return { ...snapshot, hostEpoch: grant.hostEpoch, authorized: true };
+            });
           },
         } : {}),
         managed: {
@@ -1874,6 +1930,7 @@ export class ManagedCinema {
       if ((request.op !== "leave" && request.op !== "cancel") || this.disk.phase === "standalone") throw err;
     }
     if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
+    if (["leave", "switch", "drain", "wipe", "delete-account", "verify"].includes(request.op)) this.cancelModelPublication();
     if (this.activePreparing && this.preparingHost) {
       if (request.op === "start") throw new CinemaError("busy");
       if (request.op === "sync" || request.op === "check") return this.activePreparing;

@@ -51,7 +51,7 @@ export async function managedFixture() {
   const cleanup: Array<() => Promise<void> | void> = [];
   const transport = vi.fn<typeof fetch>((url, init) => f.transport(url, init));
   let index = 0;
-  function device(surface: "desktop" | "nas" = "desktop", profile = DEFAULT_ACCOUNT_ID, existing?: WorkflowRepository) {
+  function device(surface: "desktop" | "nas" = "desktop", profile = DEFAULT_ACCOUNT_ID, existing?: WorkflowRepository, connectionString?: string) {
     const dataDir = join(directory, "device-" + ++index);
     const database = existing ? undefined : createSqliteWorkflowRepository({ path: join(directory, "local-" + index + ".sqlite") });
     const local = existing ?? database!;
@@ -60,7 +60,7 @@ export async function managedFixture() {
     const keys = process.platform === "win32" ? windowsTestProtectedFiles(keysRoot) : protectedFiles(keysRoot);
     function open() {
       const s = new ManagedCinema({
-        surface, profile, local, dataDir, keys, audience: "sync-test", publicKeys: f.publicKeys,
+        surface, profile, local, dataDir, keys, ...(connectionString ? { connectionString } : {}), audience: "sync-test", publicKeys: f.publicKeys,
         transport: (url, init) => faults.offline ? Promise.reject(new Error("offline")) : transport(url, init),
         clock: () => ({ boot: "s5-test", clock: "test", elapsed: f.clock.now, includesSleep: true, wall: f.clock.now + faults.offset }),
       });

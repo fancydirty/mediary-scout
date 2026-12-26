@@ -1,6 +1,16 @@
 import type { ChannelMediaChoice } from "@media-track/workflow";
+import type { CuePreference } from "@media-track/workflow/sync";
 import type { UIMessage } from "ai";
 import { z } from "zod";
+
+export function countCueMemoryPreferences(
+  preferences: readonly Pick<CuePreference, "kind" | "reminder">[],
+): { taste: number; avoid: number } {
+  return {
+    taste: preferences.filter((item) => item.kind === "taste" && !item.reminder).length,
+    avoid: preferences.filter((item) => item.kind === "avoid").length,
+  };
+}
 
 export type CueActionType =
   | "acquire_movie"

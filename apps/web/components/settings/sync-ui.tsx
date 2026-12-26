@@ -1,42 +1,47 @@
 "use client";
 
 import { useRef, type MouseEventHandler, type ReactNode } from "react";
-import { ChevronRight, X, type LucideIcon } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, X, type LucideIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { useCinemaAccount } from "./sync-client";
 
-export function SyncLine({ name, hint, icon: Icon, graphic, children, onClick, disabled, chevron = true, id, danger }: {
-  name: ReactNode; hint?: ReactNode; icon?: LucideIcon; graphic?: ReactNode; children?: ReactNode;
+export function SyncLine({ name, hint, icon: Icon, graphic, children, onClick, disabled, chevron = true, id, danger, href, chosen }: {
+  name: ReactNode; hint?: ReactNode; icon?: LucideIcon; graphic?: ReactNode; children?: ReactNode; href?: string; chosen?: boolean;
   onClick?: MouseEventHandler<HTMLButtonElement> | undefined; disabled?: boolean; chevron?: boolean; id?: string; danger?: boolean;
 }) {
   const content = <>
     {graphic ?? (Icon && <Icon size={19} aria-hidden />)}
     <span className="sync-line-text"><strong>{name}</strong>{hint && <small>{hint}</small>}</span>
     {children}
-    {onClick && chevron && <ChevronRight size={16} aria-hidden className="sync-chevron" />}
+    {(onClick || href) && chevron && (chosen ? <Check size={18} aria-hidden className="accent" /> : <ChevronRight size={16} aria-hidden className="sync-chevron" />)}
   </>;
+  if (href) return <a href={href} id={id} className="sync-line">{content}</a>;
   return onClick
-    ? <button type="button" id={id} className="sync-line" data-danger={danger || undefined}
+    ? <button type="button" id={id} className="sync-line" aria-pressed={chosen} data-danger={danger || undefined}
         onClick={onClick} disabled={disabled}>{content}</button>
     : <div id={id} className="sync-line">{content}</div>;
 }
 
-export function SyncSheet({ dismiss, restore, children }: {
-  dismiss: () => void; restore: () => HTMLElement | null; children: ReactNode;
+export function SyncSheet({ dismiss, restore, children, className, fallbackId = "settings-tab-sync" }: {
+  dismiss: () => void; restore: () => HTMLElement | null; children: ReactNode; className?: string; fallbackId?: string;
 }) {
   return <Dialog open onOpenChange={open => { if (!open) dismiss(); }}>
-    <DialogContent className="m2-sync-sheet" overlayClassName="m2-sync-overlay"
+    <DialogContent className={className ? "m2-sync-sheet " + className : "m2-sync-sheet"} overlayClassName="m2-sync-overlay"
       onCloseAutoFocus={event => {
         event.preventDefault();
         const origin = restore();
+        if (className && !origin?.closest("[role=dialog]") &&
+            document.querySelector(".m2-companion-sheet[data-state=open]:not([aria-hidden=true])")) return;
         if (origin?.isConnected) origin.focus({ preventScroll: true });
-        else document.getElementById("settings-tab-sync")?.focus({ preventScroll: true });
+        else document.getElementById(fallbackId)?.focus({ preventScroll: true });
       }}
       onOpenAutoFocus={event => {
         const sheet = event.currentTarget as HTMLElement;
-        const focus = sheet.querySelector<HTMLElement>("[data-safe]:not(:disabled), input:not([type=radio]):not([type=checkbox]):enabled")
-          ?? sheet.querySelector<HTMLElement>("h2");
+        const selector = sheet.classList.contains("m2-companion-sheet")
+          ? "[data-safe]:not(:disabled)"
+          : "[data-safe]:not(:disabled), input:not([type=radio]):not([type=checkbox]):enabled";
+        const focus = sheet.querySelector<HTMLElement>(selector) ?? sheet.querySelector<HTMLElement>("h2");
         if (focus) { event.preventDefault(); focus.focus({ preventScroll: true }); }
       }}>
       {children}
@@ -45,11 +50,14 @@ export function SyncSheet({ dismiss, restore, children }: {
   </Dialog>;
 }
 
-export function SyncPage({ title, body, children, footer, size = "normal" }: {
-  title: ReactNode; body?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: "normal" | "large" | "confirm";
+export function SyncPage({ title, body, children, footer, size = "normal", back }: {
+  title: ReactNode; body?: ReactNode; children?: ReactNode; footer?: ReactNode; back?: (() => void) | undefined; size?: "normal" | "large" | "confirm";
 }) {
   return <>
-    <header className="sync-sheet-title" data-size={size}><DialogTitle tabIndex={-1}>{title}</DialogTitle></header>
+    <header className="sync-sheet-title" data-size={size}>
+      {back && <button type="button" className="icon" aria-label="返回" onClick={back}><ArrowLeft size={18} /></button>}
+      <DialogTitle tabIndex={-1}>{title}</DialogTitle>
+    </header>
     <div className="sync-sheet-body">
       <DialogDescription className={body ? "sync-description" : "sr-only"}>{body || "按 Esc 返回"}</DialogDescription>
       {children}

@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { CUE_POSTER_PREVIEW_LIMIT } from "./repository.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
@@ -3451,6 +3452,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         .run(input.accountId, input.scope, titleKey, input.name);
       return result.changes > 0;
     })();
+  }
+
+  async listCuePosterPaths(accountId: string) {
+    const rows = this.db.prepare(`
+      SELECT DISTINCT json_extract(t.payload, '$.posterPath') AS path FROM media_titles t
+      JOIN tracked_seasons s ON s.media_title_id = t.id
+      WHERE s.account_id = ? AND s.id NOT LIKE 'staging-janitor%' AND json_extract(t.payload, '$.posterPath') <> ''
+      ORDER BY path LIMIT ?`).all(accountId, CUE_POSTER_PREVIEW_LIMIT) as { path: string }[];
+    return rows.map(row => row.path);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    return this.db.prepare(`
+      SELECT m.title_key AS key, json_extract(t.payload, '$.title') AS title, count(*) AS count
+      FROM agent_memories m LEFT JOIN media_titles t ON t.id = m.title_key
+      WHERE m.account_id = ? AND m.scope = 'title'
+      GROUP BY m.title_key ORDER BY max(m.updated_at) DESC, m.title_key`).all(accountId) as
+      { key: string; title: string | null; count: number }[];
   }
 
   async getMediaTitleName(titleKey: string): Promise<string | null> {

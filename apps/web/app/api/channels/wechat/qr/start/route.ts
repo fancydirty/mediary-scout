@@ -29,7 +29,8 @@ export async function POST(request: NextRequest) {
     const existing = await getWeixinConfig(repo, accountId);
     const localTokenList = existing.credentials?.botToken ? [existing.credentials.botToken] : [];
 
-    const started = await startWeixinQrLogin({ localTokenList });
+    const started = await startWeixinQrLogin({ localTokenList, signal: request.signal });
+    request.signal.throwIfAborted();
     const postStartForbidden = await requireCinemaChannelHost(accountId, repo);
     if (postStartForbidden) return postStartForbidden;
 
@@ -39,6 +40,7 @@ export async function POST(request: NextRequest) {
       errorCorrectionLevel: "M",
     });
 
+    request.signal.throwIfAborted();
     const session = await createWeixinQrSession({
       accountId,
       qrcode: started.qrcode,
@@ -55,9 +57,9 @@ export async function POST(request: NextRequest) {
       },
       { headers: { "Cache-Control": "no-store" } },
     );
-  } catch (err) {
+  } catch {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "生成微信二维码失败，请稍后重试" },
+      { error: "生成微信二维码失败，请稍后重试" },
       { status: 502 },
     );
   }

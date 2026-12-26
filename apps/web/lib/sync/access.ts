@@ -1,10 +1,11 @@
-import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
+import { SYNC_LOCAL_CONFIG_KEY, isAnthropicBaseUrl, isKimiCodingBaseUrl, type WorkflowRepository } from "@media-track/workflow";
 import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm, type SyncEnvelope } from "@media-track/workflow/sync";
 import type { CinemaRole } from "../sync-types";
 import { readHostTicket } from "./v2-host";
 import { legacyBinding } from "./legacy";
 import { managedFor, permits } from "./v2-access";
 import { credentialMode, DRIVE_MODES_KEY, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
+import { isMobileLlmCredential } from "../llm-providers";
 
 export const CINEMA_MANAGED_MESSAGE = "请在影院主机上更改这项设置。";
 
@@ -13,7 +14,7 @@ export interface CinemaMembership {
   managed?: boolean;
   deviceId: string;
   cinema?: { hostId: string; standbyIds: readonly string[]; times: readonly string[]; rev: number };
-  inheritedModelFrom?: string;
+  configGeneration?: number;
   evictionNotice?: { quarantined: boolean } | null;
 }
 
@@ -105,25 +106,27 @@ export async function canRefreshCinemaDrive(accountId: string, storageId: string
  * local credential may be combined with a URL from the encrypted snapshot. */
 export async function readCinemaModel(accountId: string,
   repo: Pick<WorkflowRepository, "getAccountSetting" | "getSyncStateRecord">) {
-  if (!repo.getSyncStateRecord) return null;
-  const raw = await repo.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY);
-  if (!raw) return null;
-  let config: CinemaMembership | null;
-  try { config = JSON.parse(raw) as CinemaMembership | null; }
-  catch { return null; }
   const service = managedFor(repo);
-  if (!config?.enabled || !config.managed || !service?.attached) return null;
-  const host = service.role === "host";
-  if (host && !config.inheritedModelFrom) return null;
+  await service?.start();
+  if (!service?.attached || service.role === "host") return null;
+  // Returning null here would let a viewer fall through to local/env keys.
+  const refused = { shared: parseMobileSyncedLlm(null), host: false };
+  if (!repo.getSyncStateRecord) return refused;
+  const signal = service.signal;
+  const config = objectValue(await repo.getAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY));
+  if (!config.enabled || !config.managed) return refused;
   const row = await repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: MOBILE_SYNCED_LLM_SETTING_KEY });
-  let record: SyncEnvelope | null = null;
-  if (row?.remoteRev) {
-    try { record = JSON.parse(row.envelopeJson) as SyncEnvelope; }
-    catch { return null; }
-  }
-  const fromHost = record && (record.deviceId === config.cinema?.hostId ||
-    (host && record.deviceId === config.inheritedModelFrom));
-  const shared = parseMobileSyncedLlm(record && fromHost && !record.deleted && row?.pushedHash === row?.localHash
-    ? record.payload : null);
-  return { shared, host };
+  if (!row || row.accountId !== accountId || row.coll !== "setting" || row.logicalKey !== MOBILE_SYNCED_LLM_SETTING_KEY ||
+      !(row.remoteRev > 0) || !row.localHash || row.pushedHash !== row.localHash) return refused;
+  const owner = service.modelHost(accountId);
+  if (!owner?.slot || signal.aborted || owner.device !== config.deviceId || owner.epoch !== config.configGeneration ||
+      owner.slot !== objectValue(config.cinema).hostId) return refused;
+  const envelope = objectValue(row.envelopeJson);
+  const raw = objectValue(objectValue(envelope.payload).value);
+  if (envelope.logicalKey !== MOBILE_SYNCED_LLM_SETTING_KEY || envelope.deviceId !== owner.slot || envelope.deleted !== false ||
+      envelope.mergeState || raw.hostEpoch !== owner.epoch || raw.authorized !== true || raw.fallbackReason !== undefined ||
+      (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || !isMobileLlmCredential(raw.apiKey)))) return refused;
+  const shared = parseMobileSyncedLlm(raw);
+  if (shared.mode !== "synced_primary" || (isAnthropicBaseUrl(shared.baseUrl) && !isKimiCodingBaseUrl(shared.baseUrl))) return refused;
+  return { shared, host: false };
 }

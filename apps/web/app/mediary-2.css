@@ -2,6 +2,7 @@
 @import "./library.css";
 @import "./cue-face.css";
 @import "./theater.css";
+@import "./settings/companion.css";
 @source "../../../node_modules/streamdown/dist/*.js";
 
 /* Emerald Cinema · 翡翠暗绿 */

@@ -1,9 +1,9 @@
 import { evaluateModelCapability, fetchDistilledModelCatalog, sanitizeLlmApiKey, type WorkflowRepository } from "@media-track/workflow";
-import { FREE_LLM_PRESET, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
+import { FREE_LLM_PRESET, isKimiCodingBaseUrl, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import { canonicalLlmEndpoint, getKeylessKiloModelError, sameLlmEndpoint } from "./llm-providers";
 import { resolveAndValidateLlmEndpoint, sameLlmOrigin } from "./llm-endpoint-guard";
 import {
-  assertCapable, checkRevision, commitLegacyRoute, getEnabledConnection, kiloKeyBinding,
+  assertCapable, checkCodingPlan, checkRevision, commitLegacyRoute, getEnabledConnection, kiloKeyBinding,
   modelIdSchema, protocolFor, readModelCenter,
 } from "./llm-model-center";
 import { hasModelKeyStore, ModelCenterError, readCredential } from "./llm-vault";
@@ -99,7 +99,20 @@ export async function writeLlmConfig(repo: WorkflowRepository, accountId: string
   }
   const sameEndpoint = sameLlmEndpoint(baseURL, previousBase);
   const nextProtocol = !input.keylessKilo && sameEndpoint && current ? current.protocol : protocolFor(baseURL);
+  checkCodingPlan(baseURL, nextProtocol);
   const keep = !clear && !supplied && sameEndpoint && (!current || nextProtocol === current.protocol);
+  const isUnchangedKimiCoding =
+    keep &&
+    !!current &&
+    current.protocol === "anthropic" &&
+    current.hasApiKey &&
+    current.models.some(m => m.modelId === modelId && m.enabled);
+  if (isKimiCodingBaseUrl(baseURL) && !isUnchangedKimiCoding) {
+    throw new ModelCenterError(
+      "Kimi Coding Plan 需在「设置 → 影伴与模型 → 模型中心」填写密钥并完成工具实测后再保存启用。",
+      "llm.baseURL",
+    );
+  }
   const apiKey = keep ? current ? await readCredential(repo, accountId, current) : memory?.apiKey ?? "" : supplied;
   const invalid = getKeylessKiloModelError(baseURL, modelId, apiKey);
   if (invalid && !(memory && mode === "agent")) throw new ModelCenterError(invalid, "llm.modelId");

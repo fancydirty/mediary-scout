@@ -32,12 +32,14 @@ async function resolveOptionalModel(accountId: string) {
   try {
     const repo = getWorkflowRepository();
     const settings = getAccountScopedSettings(accountId, repo);
-    const llmCfg = await resolveAgentModelConfig(settings, "fast");
+    const llmCfg = await resolveAgentModelConfig(settings, "fast", process.env, false);
     if (llmConfigError(llmCfg) || llmCfg.source === "free-preset" || !llmCfg.baseURL) return;
+    // Single-shot consent only covers the displayed primary model; never fail over to a standby provider.
+    const { fallback: _disabledFallback, ...singleModelCfg } = llmCfg;
     return {
       label: new URL(llmCfg.baseURL).hostname + " · " + llmCfg.modelId,
       identity: JSON.stringify([llmCfg.baseURL, llmCfg.modelId]),
-      create: () => createAgentModel({ ...llmCfg, providerName: "mediary-cue-memory",
+      create: () => createAgentModel({ ...singleModelCfg, providerName: "mediary-cue-memory",
         ssrfPolicy: llmCfg.ssrfPolicy ?? { blockPrivateAndLoopback: false, requireHttps: false } }),
     };
   } catch {

@@ -40,6 +40,7 @@ export function AgentMemoryNotes(props: NotesProps) {
 
 interface NotesProps {
   address: Address;
+  inline?: boolean;
   items: MemoryItem[];
   /** The collapsed line, e.g. 「查看通用经验（{n} 条）」. */
   summaryLabel: string;
@@ -50,6 +51,7 @@ interface NotesProps {
 function NotesForOneWork({
   address,
   items: initialItems,
+  inline,
   summaryLabel,
   now,
 }: NotesProps) {
@@ -136,8 +138,8 @@ function NotesForOneWork({
     setRemoved(null);
   };
 
-  // General notes already sit inside the settings disclosure. A work's notes stand alone.
-  const standalone = address.scope === "title";
+  // The detail page can collapse work notes. The dedicated sheet already selects a single work.
+  const standalone = address.scope === "title" && !inline;
   const Panel = standalone ? "details" : "section";
   const Heading = standalone ? "summary" : "h4";
   return (
@@ -261,24 +263,13 @@ export function AgentMemoryStats({
   };
 
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
-          <div className="m2-tabular text-2xl font-semibold tracking-tight text-[var(--m2-ink)]">
-            {stats.titleEntries}
-          </div>
-          <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">
-            条作品笔记{stats.titleWorks > 0 ? ` · 覆盖 ${stats.titleWorks} 部` : ""}
-          </div>
-        </div>
-        <div className="rounded-2xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-4 py-3">
-          <div className="m2-tabular text-2xl font-semibold tracking-tight text-[var(--m2-ink)]">
-            {stats.globalEntries}
-          </div>
-          <div className="mt-0.5 text-xs text-[var(--m2-ink-2)]">条通用经验</div>
-        </div>
+    <div className="experience-summary">
+      <div className="between">
+        <label htmlFor={switchId}>参考过去的获取结果</label>
+        <Switch id={switchId} checked={enabled} onCheckedChange={handleToggle}
+          disabled={isPending} aria-label="启用找片经验记忆" />
       </div>
-
+      <p>{stats.globalEntries} 条通用经验　·　{stats.titleEntries} 条作品笔记{stats.titleWorks > 0 ? `，覆盖 ${stats.titleWorks} 部` : ""}</p>
       {stats.latest ? (
         <p className="m-0 text-xs leading-relaxed text-[var(--m2-ink-2)]">
           近 7 天新增 <strong className="m2-tabular font-semibold text-[var(--m2-ink)]">+{stats.recentAdded}</strong> ·
@@ -294,19 +285,6 @@ export function AgentMemoryStats({
           还没有笔记。自动找片或补缺集后，值得参考的经验会记录在这里。
         </p>
       )}
-
-      <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-2)] px-3.5 py-2.5">
-        <label htmlFor={switchId} className="cursor-pointer text-[13px] font-medium text-[var(--m2-ink)]">
-          启用找片经验记忆
-        </label>
-        <Switch
-          id={switchId}
-          checked={enabled}
-          onCheckedChange={handleToggle}
-          disabled={isPending}
-          aria-label="启用找片经验记忆"
-        />
-      </div>
 
       {error ? (
         <p className="m-0 text-xs text-[var(--m2-danger)]" role="alert">

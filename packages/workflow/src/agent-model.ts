@@ -9,6 +9,7 @@ import {
   type LlmDnsLookup,
 } from "./model-gate.js";
 import {
+  ANTHROPIC_API_VERSION,
   CLAUDE_CODE_WIRE_USER_AGENT,
   CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
@@ -20,6 +21,7 @@ import {
 } from "./model-gate-shared.js";
 
 export {
+  ANTHROPIC_API_VERSION,
   CLAUDE_CODE_WIRE_USER_AGENT,
   CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
@@ -227,7 +229,7 @@ function applyClaudeCodeWireHeaders(
   const put = (key: string, value: string) => {
     const lower = key.toLowerCase();
     if (options.stripContentLength && lower === "content-length") return;
-    if (lower === "user-agent" || (options.isAnthropic && lower === "x-app")) return;
+    if (lower === "user-agent" || (options.isAnthropic && (lower === "x-app" || lower === "anthropic-version"))) return;
     out[key] = value;
   };
   if (headers instanceof Headers) {
@@ -242,6 +244,7 @@ function applyClaudeCodeWireHeaders(
   out["User-Agent"] = CLAUDE_CODE_WIRE_USER_AGENT;
   if (options.isAnthropic) {
     out["x-app"] = CLAUDE_CODE_WIRE_X_APP;
+    out["anthropic-version"] = ANTHROPIC_API_VERSION;
   }
   return out;
 }
@@ -325,7 +328,7 @@ export function llmConfigError(cfg: { apiKey?: string; baseURL?: string; modelId
   const baseURL = (cfg.baseURL ?? "").trim();
   const modelId = (cfg.modelId ?? "").trim();
   if (baseURL === "" || modelId === "") {
-    return "未配置 AI 模型。请到「设置 → 影伴与隐私 → 主模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。";
+    return "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。";
   }
   return null;
 }
@@ -553,13 +556,24 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
   return isBlankEnvValue(modern) ? legacy : modern;
 }
 
-function sameEnvOrigin(left: string | undefined, right: string | undefined): boolean {
-  if (isBlankEnvValue(left) || isBlankEnvValue(right)) return false;
-  try {
-    return new URL(left!.trim()).origin === new URL(right!.trim()).origin;
-  } catch {
-    return false;
+function canonicalEnvEndpoint(raw: string | undefined): string | null {
+  if (isBlankEnvValue(raw)) return null;
+  const trimmed = raw!.trim();
+  if (!/^https?:\/\/[^/@?#\\]+(?:\/|$)/i.test(trimmed) || /[\s\x00-\x1f\x7f?#\\]/.test(trimmed)) {
+    return null;
   }
+  try {
+    const url = new URL(normalizeLlmBaseUrl(trimmed));
+    if (url.username || url.password || url.search || url.hash) return null;
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function sameEnvEndpoint(left: string | undefined, right: string | undefined): boolean {
+  const base = canonicalEnvEndpoint(left);
+  return base !== null && base === canonicalEnvEndpoint(right);
 }
 
 export function resolveAgentModelEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
@@ -572,11 +586,12 @@ export function resolveAgentModelEnvApiKey(env: NodeJS.ProcessEnv): string | und
     return isBlankEnvValue(picked) ? undefined : picked;
   }
 
-  // Only consider credentials whose own tier names the selected origin (or inherits
-  // a legacy key when modern and legacy URLs share the same origin). An orphaned
-  // modern key with no modern URL must never be sent to a legacy endpoint.
-  const modernCandidate = sameEnvOrigin(selectedUrl, env.AGENT_MODEL_BASE_URL) ? modernKey : undefined;
-  const legacyCandidate = sameEnvOrigin(selectedUrl, env.XIAOMI_MIMO_BASE_URL) ? legacyKey : undefined;
+  // Only consider credentials whose own tier names the exact normalized endpoint
+  // (protocol, host, port, and case-sensitive path after removing trailing slashes
+  // and /chat/completions or /messages). An orphaned modern key or a legacy key for
+  // a different tenant path on the same origin must never be borrowed.
+  const modernCandidate = sameEnvEndpoint(selectedUrl, env.AGENT_MODEL_BASE_URL) ? modernKey : undefined;
+  const legacyCandidate = sameEnvEndpoint(selectedUrl, env.XIAOMI_MIMO_BASE_URL) ? legacyKey : undefined;
   const picked = pickEnvValue(modernCandidate, legacyCandidate);
   return isBlankEnvValue(picked) ? undefined : picked;
 }

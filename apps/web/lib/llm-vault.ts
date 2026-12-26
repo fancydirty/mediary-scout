@@ -91,6 +91,9 @@ export interface PendingCredential { connection: StoredConnection; apiKey: strin
 export async function commitModelSettings(repo: ModelRepository, accountId: string, expected: string | null,
   entries: { key: string; value: string }[], pending?: PendingCredential) {
   if (!repo.compareAndSetAccountSettingsBatch) throw new ModelCenterError(unavailable);
+  const service = managedFor(repo);
+  const origin = service?.signal;
+  if (service?.attached && service.role !== "host") throw new ModelCenterError("请在影院主机上更改这项设置。");
   let staged: { key: string; value: string } | undefined;
   if (pending?.apiKey) {
     const ref = pending.connection.secretRef;
@@ -101,18 +104,18 @@ export async function commitModelSettings(repo: ModelRepository, accountId: stri
     if (!await repo.compareAndSetAccountSetting(accountId, staged.key, null, value)) throw new ModelCenterError(conflict);
   }
   try {
-    const service = managedFor(repo);
-    if (service?.attached && service.role !== "host") throw new ModelCenterError("请在影院主机上更改这项设置。");
+    if (origin?.aborted || service?.attached && service.role !== "host") throw new ModelCenterError(conflict);
     if (await repo.compareAndSetAccountSettingsBatch(accountId, CENTER_SETTING, expected, entries)) return;
     throw new ModelCenterError(conflict);
   } catch (error) {
-    // A transport/mount exception can occur after commit. Never remove a
-    // published secret, and leave an uncertain result intact if reads fail.
-    if (staged) {
-      const current = await repo.getAccountSetting(accountId, CENTER_SETTING).catch(() => undefined);
-      if (current === expected || error instanceof ModelCenterError && error.message === conflict) {
-        await repo.compareAndSetAccountSetting(accountId, staged.key, staged.value, "");
-      }
+    // A lost CAS response does not imply rollback. Only the exact new
+    // revision on the same mount can confirm success. Never retire a key
+    // whose publication could not be ruled out.
+    const lost = error instanceof ModelCenterError && error.message === conflict;
+    const current = await repo.getAccountSetting(accountId, CENTER_SETTING).catch(() => undefined);
+    if (!lost && !origin?.aborted && current && current === entries.find(item => item.key === CENTER_SETTING)?.value) return;
+    if (staged && (lost || current === expected)) {
+      await repo.compareAndSetAccountSetting(accountId, staged.key, staged.value, "");
     }
     throw error;
   }

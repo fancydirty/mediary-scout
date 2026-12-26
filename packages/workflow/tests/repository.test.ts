@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   episodeCode,
   InMemoryWorkflowRepository,
@@ -662,5 +662,59 @@ describe("listNotifications", () => {
 
     const feed = await repository.listNotifications();
     expect(feed.map((notification) => notification.id)).toEqual(["n2", "n1"]);
+  });
+
+  it("lists up to CUE_POSTER_PREVIEW_LIMIT unique posters from latest visible runs without cloning episodes and orders memory works by latest update", async () => {
+    const { CUE_POSTER_PREVIEW_LIMIT, InMemoryWorkflowRepository } = await import("../src/index.js");
+    const repository = new InMemoryWorkflowRepository();
+    const listSpy = vi.spyOn(repository, "listTrackedSeasonStates");
+    for (let i = 1; i <= 5; i++) {
+      const fx = workflowPersistenceFixture();
+      fx.title = { ...fx.title, id: `title_${i}`, tmdbId: 100 + i, posterPath: `/p${i}.jpg` };
+      fx.season = { ...fx.season, id: `season_${i}`, mediaTitleId: `title_${i}` };
+      fx.workflowRun = { ...fx.workflowRun, id: `run_${i}`, trackedSeasonId: `season_${i}`, startedAt: `2026-06-1${i}T00:00:00.000Z` };
+      fx.episodes = fx.episodes.map(ep => ({ ...ep, trackedSeasonId: `season_${i}` }));
+      fx.resourceSnapshots = fx.resourceSnapshots.map(r => ({ ...r, workflowRunId: `run_${i}`, trackedSeasonId: `season_${i}` }));
+      fx.decisions = fx.decisions.map(d => ({ ...d, workflowRunId: `run_${i}` }));
+      fx.transferAttempts = fx.transferAttempts.map(a => ({ ...a, workflowRunId: `run_${i}` }));
+      fx.notifications = fx.notifications.map(n => ({ ...n, workflowRunId: `run_${i}` }));
+      await repository.saveWorkflowRunSnapshot(fx);
+    }
+    const olderSameSeason = workflowPersistenceFixture();
+    olderSameSeason.title = { ...olderSameSeason.title, id: "title_1", tmdbId: 101, posterPath: "/p1_old.jpg" };
+    olderSameSeason.season = { ...olderSameSeason.season, id: "season_1", mediaTitleId: "title_1" };
+    olderSameSeason.workflowRun = { ...olderSameSeason.workflowRun, id: "run_1_old", trackedSeasonId: "season_1", startedAt: "2026-06-01T00:00:00.000Z" };
+    olderSameSeason.episodes = olderSameSeason.episodes.map(ep => ({ ...ep, trackedSeasonId: "season_1" }));
+    olderSameSeason.resourceSnapshots = olderSameSeason.resourceSnapshots.map(r => ({ ...r, workflowRunId: "run_1_old", trackedSeasonId: "season_1" }));
+    olderSameSeason.decisions = olderSameSeason.decisions.map(d => ({ ...d, workflowRunId: "run_1_old" }));
+    olderSameSeason.transferAttempts = olderSameSeason.transferAttempts.map(a => ({ ...a, workflowRunId: "run_1_old" }));
+    olderSameSeason.notifications = olderSameSeason.notifications.map(n => ({ ...n, workflowRunId: "run_1_old" }));
+    await repository.saveWorkflowRunSnapshot(olderSameSeason);
+
+    const posters = await repository.listCuePosterPaths("acct_default");
+    expect(posters).toEqual(["/p1.jpg", "/p2.jpg", "/p3.jpg"]);
+    expect(posters).toHaveLength(CUE_POSTER_PREVIEW_LIMIT);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    await repository.upsertAgentMemory({
+      accountId: "acct_default",
+      titleKey: "tv:101",
+      now: "2026-06-10T00:00:00.000Z",
+      entry: { scope: "title", name: "a", description: "old", kind: "resource", body: "b" },
+    });
+    await repository.upsertAgentMemory({
+      accountId: "acct_default",
+      titleKey: "tv:102",
+      now: "2026-06-12T00:00:00.000Z",
+      entry: { scope: "title", name: "b", description: "mid", kind: "resource", body: "b" },
+    });
+    await repository.upsertAgentMemory({
+      accountId: "acct_default",
+      titleKey: "tv:101",
+      now: "2026-06-15T00:00:00.000Z",
+      entry: { scope: "title", name: "a", description: "newest", kind: "resource", body: "b" },
+    });
+    const works = await repository.listAgentMemoryWorks("acct_default");
+    expect(works.map(w => w.key)).toEqual(["tv:101", "tv:102"]);
   });
 });

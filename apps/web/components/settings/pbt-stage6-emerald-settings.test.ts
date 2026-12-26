@@ -15,7 +15,7 @@ import { getCinemaRole } from "../../lib/sync/access";
 import { managedSession } from "../../lib/sync/v2-access";
 import type { CinemaRole } from "../../lib/sync-types";
 import { DEFAULT_DAILY_SWEEP_TIME } from "../../lib/daily-sweep";
-import { DEFAULT_DAILY_SWEEP_TIME as RUNTIME_DEFAULT_DAILY_SWEEP_TIME, getDailySweepTimes, getLlmConfig } from "../../lib/workflow-runtime";
+import { DEFAULT_DAILY_SWEEP_TIME as RUNTIME_DEFAULT_DAILY_SWEEP_TIME, getDailySweepTimes, resolveAgentModelConfig } from "../../lib/workflow-runtime";
 import { TestQueryFields } from "../connector-check";
 import { DailySweepForm, sweepPosition } from "../daily-sweep-form";
 import { ServiceBlock } from "../service-block";
@@ -52,7 +52,7 @@ vi.mock("../../lib/workflow-runtime", async load => {
     getPan115ConnectionStatus: async () => ({ connected: false }),
     getAccountConnectedStorages: state.drives,
     getDailySweepTimes: vi.fn(runtime.getDailySweepTimes),
-    getLlmConfig: vi.fn(runtime.getLlmConfig),
+    resolveAgentModelConfig: vi.fn(runtime.resolveAgentModelConfig),
     getJevInheritedBaseUrl: () => runtime.getJevInheritedBaseUrl(state.repo!, { NODE_ENV: "test" }),
     getJevBaseUrlOverride: (id: string) => runtime.getJevBaseUrlOverride(id, state.repo!),
     hasLegacyDiscoveryConfigHint: async () => ({ hasDbLegacy: false, hasEnvLegacy: false }),
@@ -209,22 +209,32 @@ describe("request-time settings surface", () => {
     expect(html).toContain('href="#source-list"');
   });
 
-  it.each(["standalone", "host"] as const)("renders actual %s panels and every target without wrapping the model", async role => {
+  it.each(["standalone", "host"] as const)("renders the %s companion summary without mounting private fields, operational notes or dangerous forms", async role => {
     const tabs = await serverTabs(role);
     expect(tabs.props.viewer).toBe(false);
     const html = await markup(tabs);
     checkDisclosures(html);
-    for (const id of ["sources", "source-list", "subtitle-sources", "drive-stage6", "virtual-emby", "llm",
+    for (const id of ["sources", "source-list", "subtitle-sources", "drive-stage6", "virtual-emby", "model-center-entry",
       "companion-channels", "remote-access"]) {
       expect(html.split(`id="${id}"`), id).toHaveLength(2);
     }
     for (const text of ["添加或重新登录网盘", "自己配置", "TMDB 影视资料", "assrt.net 字幕", "SubDL 字幕",
-      "模型中心", "Jev 候选预筛", "找片笔记样本", "微信与 Telegram", "同时处理", "获取通知"]) {
+      "模型中心", "Jev 候选预筛", "找片经验记忆", "微信影伴", "Telegram 影伴", "清空本机聊天", "清除长期偏好", "同时处理", "获取通知"]) {
       expect(html).toContain(text);
     }
     expect(html).toContain("影伴与模型");
-    expect(html).not.toContain("找片高级设置");
-    for (const read of [state.drives, getDailySweepTimes, getLlmConfig]) expect(read).toHaveBeenCalledTimes(1);
+    for (const read of [state.drives, getDailySweepTimes, resolveAgentModelConfig]) expect(read).toHaveBeenCalledTimes(1);
+    const cue = await markup(tabs.props.cue);
+    expect(cue).toContain('href="#llm"');
+    expect(cue).toContain("和 Cue 聊聊");
+    expect(cue).toContain("Cue 记得你");
+    expect(cue).toContain('data-cue-face="idle"');
+    expect(cue).toContain("0 条口味");
+    expect(cue).toContain("0 条雷区");
+    expect(cue).not.toMatch(/<form|<details|<select|<input|主模型|找片笔记样本|微信与 Telegram|LLM API Key|Bot Token|>保存<|生成绑定二维码|确认清除/);
+    expect(cue.indexOf("模型中心")).toBeLessThan(cue.indexOf("Jev 候选预筛"));
+    expect(cue.indexOf("Jev 候选预筛")).toBeLessThan(cue.indexOf("找片经验记忆"));
+    expect(cue.indexOf("微信影伴")).toBeLessThan(cue.indexOf("Telegram 影伴"));
   });
 
   it.each(["viewer", "standby", "quarantined"] as const)("cuts host slots on the server before %s rendering", async role => {
@@ -232,11 +242,13 @@ describe("request-time settings surface", () => {
     expect(tabs.props).toMatchObject({ viewer: true, drives: null, patrol: null });
     expect(tabs.props).not.toHaveProperty("services");
     const html = await markup(tabs);
-    expect(html).toContain("正在读取偏好");
+    expect(html).toContain("Cue 记得你");
+    expect(html).toContain("清空本机聊天");
+    expect(html).not.toMatch(/清除长期偏好|微信影伴|Telegram 影伴|启用找片经验|Jev 候选预筛/);
     expect(html).toContain("影伴与隐私");
     expect(html).not.toMatch(/id="virtual-emby"|id="remote-access"|id="access-password"|影伴与模型/);
     expect(html).not.toMatch(/settings-panel-(drives|patrol)|id="llm"|companion-channels|模型中心|找片笔记样本|添加或重新登录网盘/);
-    for (const read of [state.drives, getDailySweepTimes, getLlmConfig]) expect(read).not.toHaveBeenCalled();
+    for (const read of [state.drives, getDailySweepTimes, resolveAgentModelConfig]) expect(read).not.toHaveBeenCalled();
   });
 });
 
@@ -559,7 +571,10 @@ describe("repeated same-fragment anchor activation", () => {
       const otherClick = makeAnchorEvent("#llm");
       drawContent().onClick(otherClick);
       expect(otherClick.preventDefault).not.toHaveBeenCalled();
-      expect(drawContent().drivesHidden).toBe(true);
+      cursor = 0;
+      const standalone = SettingsTabs({ drives: null, playback: null, sync: null, cue: null, patrol: null, update: null });
+      expect(elements(standalone).some(el => el.props.role === "tablist" || el.props.role === "tabpanel")).toBe(false);
+      expect(typeof standalone.props.onBack).toBe("function");
 
       // A saved history position owns focus and scroll, even with a valid fragment.
       const savedTabFocus = vi.fn();

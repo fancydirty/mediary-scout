@@ -7,6 +7,7 @@ import {
   isFreeLlmPreset,
   llmConfigError,
   normalizeLlmBaseUrl,
+  resolveAgentModelEnvApiKey,
   sanitizeLlmApiKey,
 } from "../src/agent-model.js";
 
@@ -223,6 +224,48 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
     expect(new Headers(headers()).get("api-key")).toBeNull();
   });
 
+  it("isolates env API keys by normalized full endpoint (protocol, host, port, and case-sensitive path)", () => {
+    // Same origin + same normalized path (trailing slash / /chat/completions / /messages) may inherit legacy key.
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://gw.example.com/tenant-a/v1/chat/completions/",
+        AGENT_MODEL_API_KEY: "",
+        XIAOMI_MIMO_BASE_URL: "https://gw.example.com/tenant-a/v1",
+        XIAOMI_MIMO_API_KEY: "sk-tenant-a",
+      }),
+    ).toBe("sk-tenant-a");
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding",
+        XIAOMI_MIMO_BASE_URL: "https://api.kimi.com/coding/v1/messages/",
+        XIAOMI_MIMO_API_KEY: "sk-kimi-legacy",
+      }),
+    ).toBe("sk-kimi-legacy");
+
+    // Same origin + different tenant path (or path case) MUST NOT borrow legacy key.
+    for (const [modernUrl, legacyUrl] of [
+      ["https://gw.example.com/tenant-b/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com/Tenant-A/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com:8443/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["http://gw.example.com/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://other.example.com/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com/tenant-a/v1?tenant=b", "https://gw.example.com/tenant-a/v1?tenant=a"],
+    ] as const) {
+      const env: NodeJS.ProcessEnv = {
+        AGENT_MODEL_BASE_URL: modernUrl,
+        AGENT_MODEL_ID: "model-x",
+        AGENT_MODEL_API_KEY: "",
+        XIAOMI_MIMO_BASE_URL: legacyUrl,
+        XIAOMI_MIMO_API_KEY: "sk-tenant-a",
+      };
+      expect(resolveAgentModelEnvApiKey(env), `${modernUrl} vs ${legacyUrl}`).toBeUndefined();
+      const model = createAgentModelFromEnv(env);
+      const { headers } = (model as unknown as { config: { headers: () => Record<string, string> } }).config;
+      expect(new Headers(headers()).get("authorization"), `${modernUrl} auth`).toBeNull();
+      expect(new Headers(headers()).get("api-key"), `${modernUrl} api-key`).toBeNull();
+    }
+  });
+
   it.each(["reflection/beam-free", "minimax/minimax-m2.5:free"])("migrates legacy Kilo env model %s", (modelId) => {
     const env = { AGENT_MODEL_ID: ` ${modelId} `, AGENT_MODEL_API_KEY: "sk-test" };
     const preset = createAgentModelFromEnv({ ...env, AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL });
@@ -279,7 +322,7 @@ describe("llmConfigError — agnostic, BYO required-config predicate", () => {
   // C2 (Copilot #51): clean, user-facing wording.
   it("uses the approved cleaned-up wording", () => {
     expect(llmConfigError({})).toBe(
-      "未配置 AI 模型。请到「设置 → 影伴与隐私 → 主模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
+      "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
     );
   });
 });

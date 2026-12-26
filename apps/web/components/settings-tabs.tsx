@@ -3,6 +3,7 @@
 import { createContext, Suspense, useContext, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { Bell, Cloud, MonitorPlay, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import { CueFace } from "./mediary-brand";
+import { LlmConfigForm } from "./llm-config-form";
 import { SectionAttention } from "./settings-action-inbox";
 import type { SettingsAttentionItem } from "../lib/settings-attention";
 import { usePathname, useSearchParams } from "next/navigation";
@@ -121,6 +122,7 @@ export function SettingsTabs(props: {
   const [observedVisible, setObservedVisible] = useState<SettingsTabVisibility>({});
   const [hash, setHash] = useState<string | undefined>(undefined);
   const [revealCount, setRevealCount] = useState(0);
+  const showModels = !props.viewer && hash === "#llm";
   const restore = useRef<{ y: number; focus?: string; focused?: boolean } | null>(null);
 
   useEffect(() => {
@@ -162,7 +164,7 @@ export function SettingsTabs(props: {
       window.removeEventListener("popstate", onBack);
       for (const observer of observers) observer.disconnect();
     };
-  }, []);
+  }, [showModels]);
 
   const requested = searchParams.get("check") === "sources" ? "drives" : searchParams.get("tab");
   const active = resolveSettingsTab(requested, observedVisible, hash, props.viewer);
@@ -171,6 +173,12 @@ export function SettingsTabs(props: {
   const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer);
 
   useEffect(() => {
+    if (showModels) {
+      restore.current = null;
+      document.getElementById("llm")?.focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: "instant" });
+      return;
+    }
     const panel = document.getElementById(`settings-panel-${active}`);
     if (!panel) return;
     const saved = restore.current;
@@ -251,10 +259,10 @@ export function SettingsTabs(props: {
     window.addEventListener("pointerdown", stop, { once: true, passive: true });
     window.addEventListener("keydown", stop, { once: true });
     return stop;
-  }, [active, hash, props.viewer, revealCount, searchParams]);
+  }, [active, hash, props.viewer, revealCount, searchParams, showModels]);
 
-  function rememberPosition() {
-    const id = document.activeElement?.id;
+  function rememberPosition(trigger?: string) {
+    const id = trigger || document.activeElement?.id;
     const focus = id?.startsWith("settings-tab-") ? "settings-tab-" + active : id;
     window.history.replaceState({ ...window.history.state, settingsPosition: { y: window.scrollY, focus } }, "");
     restore.current = null;
@@ -322,6 +330,13 @@ export function SettingsTabs(props: {
     if (targetAttr && targetAttr !== "_self") return;
     const href = anchor.getAttribute("href");
     if (!href) return;
+    if (href === "#llm" && !props.viewer && anchor.id === "model-center-entry") {
+      event.preventDefault();
+      rememberPosition(anchor.id);
+      window.history.pushState({ fromCompanion: true }, "", href);
+      setHash(href);
+      return;
+    }
     if (href.startsWith("/settings") && href.includes("#")) {
       const next = new URL(href, window.location.href);
       if (!canShallowSettingsHashNav(new URL(window.location.href), next, pathname)) return;
@@ -345,8 +360,21 @@ export function SettingsTabs(props: {
     setHash(href);
   };
 
+  if (showModels) return <LlmConfigForm onBack={() => {
+    if (window.history.state?.fromCompanion) {
+      window.history.back();
+      return;
+    }
+    const query = settingsTabQuery(new URLSearchParams(window.location.search), "cue");
+    restore.current = { y: 0, focus: "model-center-entry" };
+    window.history.replaceState(null, "", pathname + "?" + query);
+    setHash(undefined);
+    setRevealCount(count => count + 1);
+  }} />;
+
   const syncAvailable = props.syncAvailable ?? (observedVisible.sync ?? true);
-  return (
+  return (<>
+    <header><h1>设置</h1></header>
     <div className="m2-settings-grid">
       <div
         className="m2-settings-rail"
@@ -403,5 +431,5 @@ export function SettingsTabs(props: {
         ))}
       </div>
     </div>
-  );
+  </>);
 }
