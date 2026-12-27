@@ -72,12 +72,66 @@ describe("getTrackedSeasonStatusView", () => {
     });
   });
 
-  // 123 醒来 bug (2026-09-04): the same season tracked on two drives. The detail
-  // page must show THAT drive's episodes — passing only accountId drops the
-  // storage filter and the unscoped lookup returns an arbitrary drive's copy
-  // (the 115 copy at 0/22) while the library card correctly said 21/22 for 123.
-  // Which copy "wins" unscoped is repository-specific: Postgres takes the first
-  // row, InMemoryWorkflowRepository takes the latest run across drives.
+  it.each([[true, false], [false, true], [true, true]])("merges movie aliases with ownership %s / %s", async (a, b) => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = fixture();
+    for (const [drive, code, obtained] of [["a", "MOVIE", a], ["b", "S01E01", b]] as const) {
+      await repository.saveWorkflowRunSnapshot({
+        connectedStorageId: drive, title: { ...title, type: "movie" },
+        season: { ...season, latestAiredEpisode: 1, totalEpisodes: 1 },
+        workflowRun: { ...workflowRun(season), id: drive },
+        episodes: [{ ...providerAheadEpisode(season.id), episodeCode: code, airStatus: "aired",
+          obtained, metadataStatus: "provider_ahead", verifiedFileIds: obtained ? ["movie"] : [] }],
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+    }
+    const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId: season.id });
+    expect(view?.episodes).toHaveLength(1);
+    expect(view?.missingAiredCount).toBe(0);
+    expect(view?.episodes[0]?.drives?.map(d => d.storageId).sort()).toEqual([a && "a", b && "b"].filter(Boolean));
+    expect(view?.episodes[0]).toMatchObject({ displayState: "obtained", verifiedFileCount: Number(a) + Number(b) });
+  });
+
+  it("counts a file once when both movie anchors are on the same drive", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = fixture();
+    await repository.saveWorkflowRunSnapshot({
+      connectedStorageId: "a", title: { ...title, type: "movie" },
+      season: { ...season, latestAiredEpisode: 1, totalEpisodes: 1 }, workflowRun: workflowRun(season),
+      episodes: ["MOVIE", "S01E01"].map(code => ({
+        ...providerAheadEpisode(season.id), episodeCode: code, airStatus: "aired", verifiedFileIds: ["movie"],
+      })),
+      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+    for (const connectedStorageId of ["a", null]) {
+      const view = await getTrackedSeasonStatusView({
+        repository, trackedSeasonId: season.id, scope: { accountId: "acct_default", connectedStorageId },
+      });
+      expect(view?.episodes).toMatchObject([{ verifiedFileCount: 1, displayState: "obtained",
+        drives: [{ storageId: "a", fileIds: ["movie"] }] }]);
+    }
+  });
+
+  it("retains removed drive evidence but counts only verified files on present drives", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = fixture();
+    for (const drive of ["a", "b"]) {
+      await repository.saveWorkflowRunSnapshot({
+        title, season, connectedStorageId: drive, workflowRun: { ...workflowRun(season), id: drive },
+        episodes: [{ ...providerAheadEpisode(season.id), episodeCode: "S01E01", verifiedFileIds: [drive] }],
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+    }
+    await repository.upsertEpisodeCopies([{
+      storageId: "b", trackedSeasonId: season.id, episodeCode: "S01E01", fileStatus: "missing_on_drive",
+      fileIds: ["b"], runId: "b", recordedAt: "2026-11-01T12:00:00Z", sizeBytes: null, quality: null,
+    }]);
+    const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId: season.id });
+    expect(view?.episodes[0]?.drives).toHaveLength(2);
+    expect(view?.episodes[0]?.verifiedFileCount).toBe(1);
+  });
+
+  // A drive-specific request must never report another drive's ownership.
   it("scopes the view to the requested drive when the season is tracked on multiple drives", async () => {
     const repository = new InMemoryWorkflowRepository();
     const { title, season } = fixture();
@@ -101,9 +155,6 @@ describe("getTrackedSeasonStatusView", () => {
       transferAttempts: [],
       notifications: [],
     });
-    // InMemoryWorkflowRepository picks the latest run across drives when
-    // unscoped; give the drive with NOTHING the more recent run so an unscoped
-    // read would report 0 obtained — the scoped reads below must not.
     await repository.saveWorkflowRunSnapshot(snapshot("cs_pan123", "run_123", "2026-09-01T00:00:00.000Z", true));
     await repository.saveWorkflowRunSnapshot(snapshot("cs_115", "run_115", "2026-09-02T00:00:00.000Z", false));
 

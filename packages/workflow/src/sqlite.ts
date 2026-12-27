@@ -1466,9 +1466,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
     // Tracking survives history pruning and a synced season has no local run.
-    // Preserve the legacy newest-run tie break for a bare multi-drive lookup.
-    const latest = this.trackedSeasonRows(scope, trackedSeasonId)[0];
-    return latest ? this.readTrackedSeasonState(latest) : null;
+    // Unpinned reads prefer the furthest broadcast, even on a drive with no local run.
+    const drives = this.trackedSeasonRows(scope, trackedSeasonId);
+    if (!drives[0]) return null;
+    const state = this.readTrackedSeasonState(drives[0]);
+    const maxTotalEpisodes = Math.max(...drives.map(d => d.totalEpisodes));
+    if (maxTotalEpisodes > state.season.totalEpisodes) state.maxTotalEpisodes = maxTotalEpisodes;
+    return state;
   }
 
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
@@ -1490,11 +1494,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     if (scope?.connectedStorageId != null) { filters.push("s.connected_storage_id = ?"); values.push(scope.connectedStorageId); }
     if (id !== undefined) { filters.push("s.id = ?"); values.push(id); }
     const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-    const order = id === undefined ? "" : `ORDER BY (SELECT MAX(json_extract(w.payload, '$.startedAt')) FROM workflow_runs w
-      WHERE w.tracked_season_id = s.id AND w.connected_storage_id = s.connected_storage_id) DESC, s.connected_storage_id ASC`;
-    const rows = this.db.prepare(`SELECT id, account_id, connected_storage_id FROM tracked_seasons s ${where} ${order}`).all(...values) as
-      Array<{ id: string; account_id: string; connected_storage_id: string }>;
-    return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({ trackedSeasonId: row.id, accountId: row.account_id,
+    const order = id === undefined ? "" : `ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`;
+    const rows = this.db.prepare(`SELECT id, account_id, connected_storage_id, json_extract(payload, '$.totalEpisodes') AS total
+      FROM tracked_seasons s ${where} ${order}`).all(...values) as
+      Array<{ id: string; account_id: string; connected_storage_id: string; total: number }>;
+    return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({ trackedSeasonId: row.id, accountId: row.account_id, totalEpisodes: row.total,
       connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));
   }
 
@@ -3698,7 +3702,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "SELECT e.connected_storage_id AS connected_storage_id, e.payload AS payload " +
           "FROM episode_states e " +
           "JOIN tracked_seasons ts ON e.tracked_season_id = ts.id AND e.connected_storage_id = ts.connected_storage_id " +
-          "WHERE e.tracked_season_id = ? AND ts.account_id = ?",
+          "WHERE e.tracked_season_id = ? AND ts.account_id = ? " +
+          "ORDER BY CAST(json_extract(ts.payload, '$.latestAiredEpisode') AS INTEGER) DESC, e.connected_storage_id",
       )
       .all(trackedSeasonId, accountId) as Array<{
       connected_storage_id: string;

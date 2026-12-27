@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -104,7 +105,7 @@ function makeDarkSummonerFixture(): MediaSheetResponse {
     episodes.push({
       episodeCode: code,
       title: code,
-      airDate: `2026-10-${String(Math.min(31, n * 2)).padStart(2, "0")}`,
+      airDate: n > 10 ? null : `2007-10-${String(n * 2).padStart(2, "0")}`,
       airStatus: n <= 10 ? "aired" : "unaired",
       obtained,
       metadataStatus: "confirmed",
@@ -343,7 +344,89 @@ describe("resolvePrimaryPlaybackTarget & resolveNextConsecutivePlayableEpisode (
 });
 
 describe("EpisodeGuide dates, states and sources", () => {
-  it("renders all 6 episode states, current-year air dates, and compact source labels without account suffixes", () => {
+  it("rejects stale provider ahead flags for dated and undated obtained episodes", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T16:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
+    const fixture = makeDarkSummonerFixture();
+    const season = (fixture.view as TitleHubView).seasons[0]!;
+    season.latestAiredEpisode = 10;
+    season.episodes = [8, 9, 10, 11, 12].map((n, i) => ({
+      ...season.episodes[7]!, episodeCode: `S01E${String(n).padStart(2, "0")}`,
+      airDate: [null, "2026-12-06", "2026-12-13", "2026-12-20", "2026-12-27"][i]!,
+      airStatus: "unaired", metadataStatus: "provider_ahead", sheetState: "provider_ahead", displayState: "provider_ahead",
+    }));
+    const html = renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(html).toContain("已播 11");
+    expect(html.match(/超前入库/g)).toHaveLength(1);
+    expect(html.match(/data-episode-state="playable"/g)).toHaveLength(4);
+  });
+
+  it("keeps partial missing counts and repair actions on the same Shanghai day as the rows", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const fixture = makeDarkSummonerFixture();
+    const season = (fixture.view as TitleHubView).seasons[0]!;
+    season.episodes = season.episodes.slice(7, 11);
+    season.episodes[2]!.obtained = true;
+    season.episodes[3]!.airDate = "2026-12-20";
+    season.obtainedCount = 3;
+    season.missingAiredCount = 0;
+    const render = () => renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    vi.setSystemTime(new Date("2026-12-19T15:59:59Z"));
+    expect(render()).toContain("缺 7 集待补");
+    vi.setSystemTime(new Date("2026-12-19T16:00:00Z"));
+    const html = render();
+    expect(html).toContain("缺 8 集待补");
+    expect(html).toContain("补齐缺集");
+    expect(html).toContain("已播缺集");
+  });
+
+  it("keeps broadcast progress visible even when the future finale is already obtained", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-12-19T15:59:59Z"));
+    const fixture = makeDarkSummonerFixture();
+    const season = (fixture.view as TitleHubView).seasons[0]!;
+    season.episodes = season.episodes.slice(0, 2);
+    season.episodes[1]!.airDate = "2026-12-20";
+    season.totalEpisodes = season.obtainedCount = season.latestAiredEpisode = 2;
+    const render = () => renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(render()).toContain("已入库 2 · 已播 1 · 共 2 集");
+    expect(render()).toContain("追更中");
+    vi.setSystemTime(new Date("2026-12-19T16:00:00Z"));
+    expect(render()).toContain("已收齐");
+    expect(render()).not.toContain("追更中");
+  });
+
+  it("names title buttons by episode and reports removed files even on a different season", () => {
+    const fixture = makeDarkSummonerFixture();
+    const view = fixture.view as TitleHubView;
+    const first = view.seasons[0]!;
+    first.episodes = first.episodes.slice(5, 7).map(ep => ({ ...ep, realTitle: "未命名" }));
+    const render = () => renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(render()).toContain('aria-label="播放第 6 集 未命名"');
+    expect(render()).toContain('aria-label="播放第 7 集 未命名"');
+    const second = { ...first, seasonNumber: 2, episodes: [{ ...first.episodes[0]!, episodeCode: "S02E01", allMissingOnDrive: true }] };
+    first.episodes = [];
+    first.obtainedCount = first.latestAiredEpisode = 0;
+    second.obtainedCount = 0;
+    second.totalEpisodes = second.latestAiredEpisode = 1;
+    view.seasons.push(second);
+    const html = render();
+    expect(html.match(/盘内文件已移除/g)).toHaveLength(1);
+    expect(html).not.toContain("全剧缺");
+    first.episodes = [{ ...second.episodes[0]!, episodeCode: "S01E01", allMissingOnDrive: false }];
+    first.latestAiredEpisode = first.obtainedCount = 1;
+    expect(render()).toContain("其他季有盘内文件已移除");
+    second.tracked = false;
+    expect(render()).not.toContain("其他季有盘内文件已移除");
+  });
+
+  it("renders all 6 episode states, current-year air dates, and compact source labels without account suffixes", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-01T00:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
     const currentYear = currentShanghaiYear();
     const noisyDrive = [
       {
@@ -524,7 +607,8 @@ describe("EpisodeGuide dates, states and sources", () => {
 
     // Honest badges & right actions for all 6 states
     expect(html).toContain("准备播放中…");
-    expect(html).toContain("准备中…");
+    expect(html).not.toContain("准备中…");
+    expect(html).not.toContain(">待播<");
     expect(html).toContain("盘内文件已移除");
     expect(html).toContain("已播缺集");
     expect(html).toContain("超前入库");
@@ -532,8 +616,9 @@ describe("EpisodeGuide dates, states and sources", () => {
     expect(html).toContain(">12月17日<");
     expect(html).toContain("立即补齐");
 
-    // Quiet single source; the multi-source pill uses the preferred drive.
-    expect(html).toContain(">115 · 4K · 1.40 GB<");
+    // The static source keeps its full specification even at compact widths.
+    expect(html).toContain('class="m2-chapter-source" title="115 · 4K · 1.40 GB"');
+    expect(html).toContain('class="m2-source-count" aria-hidden="true">2<span> 版</span>');
     expect(html).toContain('aria-label="选择第 5 集片源：夸克 · 620 MB"');
     expect(html).not.toContain("夸克 (private)");
     expect(html).not.toContain("115隔离测试");
@@ -687,7 +772,7 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain('checked="" value="ms_115"');
     expect(html).toContain("光鸭 · 4K · 10.0 GB");
     expect(html).not.toContain("(private)");
-    const chat = capturedActions.get("聊聊这部");
+    const chat = capturedActions.get("聊聊这部（问 Cue）");
     expect(chat).toBeTypeOf("function");
     chat!();
     expect(closeMediaSheet).not.toHaveBeenCalled();
@@ -741,6 +826,15 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(heroSlice.indexOf("m2-synopsis")).toBeGreaterThan(-1);
     expect(heroSlice.indexOf("m2-synopsis")).toBeLessThan(heroSlice.indexOf("m2-launch"));
     expect(heroSlice).not.toContain("rounded-l-none");
+    expect(heroSlice).not.toMatch(/追更中|集待补/);
+    expect(html.split('data-testid="sheet-episode-guide"')[1]).toContain("追更中");
+    expect(html).not.toMatch(/m2-chapter-meta|m2-chapter-actions|m2-chapter-state-pill/);
+    const playable = html.split('data-episode-code="S01E06"')[1]!.split("</article>")[0]!;
+    const footer = playable.split('class="m2-chapter-footer')[1]!;
+    expect(footer).toContain("m2-chapter-source");
+    expect(footer).toContain("第 1 季第 6 集更多字幕");
+    expect(footer).toContain("和 Cue 聊第 1 季第 6 集");
+    expect(footer).not.toMatch(/<time|<div/);
 
     // 4-column still grid replaces old single-column rows.
     expect(html).toContain("m2-episode-grid");
@@ -757,6 +851,29 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain('data-act="cast-3"');
     expect(html).toContain("导演　伊部勇志");
     expect(html).not.toMatch(/本机影视资料|本机已缓存|本机命中|已保存到本机|本片演职资料|用在哪儿|试用示例文件|预演条件/);
+  });
+
+  it("keeps all five episode tracks aligned and both secondary actions visible at narrow widths", () => {
+    const css = readFileSync(new URL("../../app/theater.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.m2-chapter\s*\{[^}]*grid-template-rows:\s*subgrid;[^}]*grid-row:\s*span 5/);
+    expect(css).toMatch(/\.m2-chapter-footer\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto auto/);
+    expect(css).not.toMatch(/\.m2-chapter-(?:cue|icon-btn|source)\s*\{[^}]*(?:opacity:\s*0|display:\s*none)/);
+    expect(css).not.toMatch(/\.m2-chapter-source-btn\s*\{[^}]*(?:border-radius:\s*999|background:)/);
+    expect(css).toMatch(/\.m2-chapter-icon-btn\s*\{[^}]*height: 44px;[^}]*width: 44px/);
+  });
+
+  it("separates series-wide missing episodes from the selected season's counts", () => {
+    const fixture = makeDarkSummonerFixture();
+    const view = fixture.view as TitleHubView;
+    view.seasons.push({ ...view.seasons[0]!, seasonNumber: 2, latestAiredEpisode: 3, missingAiredCount: 3, episodes: [] });
+    mockMediaTarget = { tmdbId: view.tmdbId, mediaType: "anime" };
+    const html = renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(html).toContain("全剧缺 4 集");
+    view.seasons[1]!.tracked = false;
+    const mixed = renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(mixed).toContain("已追踪季缺 1 集");
+    expect(mixed).not.toContain("全剧缺");
+    expect(html).toContain("已入库 9 · 已播 10 · 共 12 集");
   });
 
   it("keeps bounded L1 artwork LRU strictly public, separates S0 from title, and purges on scope change", () => {

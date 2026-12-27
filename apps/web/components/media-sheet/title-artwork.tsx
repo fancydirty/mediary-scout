@@ -109,7 +109,7 @@ export function Credits({
   personCache,
 }: {
   viewScope?: string | undefined;
-  people?: TmdbEnrichedPerson[] | undefined;
+  people?: Array<TmdbEnrichedPerson & { characterPath?: string | null }> | undefined;
   original?: string | undefined;
   tmdbId?: number | undefined;
   mediaType?: "movie" | "tv" | "anime" | undefined;
@@ -128,6 +128,7 @@ export function Credits({
   const isAnime = mediaType === "anime";
   const kind: "movie" | "tv" = mediaType === "movie" ? "movie" : "tv";
 
+  const castTrigger = useRef<HTMLButtonElement>(null);
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(null);
   const [loadState, setLoadState] = useState<PersonLoadState>({ kind: "loading" });
   const requestSeqRef = useRef(0);
@@ -295,6 +296,10 @@ export function Credits({
     ? tmdbImageUrl(activeDetail?.profilePath ?? activeActor.profilePath, "w342", viewScope)
     : null;
 
+  const characterPhoto = tmdbImageUrl(activeActor?.characterPath, "w342", viewScope);
+  const hasCharacterPhoto = characterPhoto && characterPhoto !== activePhoto &&
+    characterPhoto !== tmdbImageUrl(activeActor?.profilePath, "w342", viewScope);
+
   return (
     <section aria-label="演职员" className="m2-credits">
       <div className="m2-credits-head">
@@ -313,7 +318,7 @@ export function Credits({
                   type="button"
                   data-act={`cast-${index}`}
                   data-person-id={actor.id}
-                  onClick={() => loadActorAt(index)}
+                  onClick={event => { castTrigger.current = event.currentTarget; loadActorAt(index); }}
                   className="m2-cast-item"
                 >
                   <AvatarImage src={photo} alt="" iconSize={24} className="m2-cast-avatar" />
@@ -337,7 +342,13 @@ export function Credits({
             aria-describedby={undefined}
             overlayClassName="z-[570]"
             data-testid="person-detail-modal"
-            className="m2-person-modal z-[580] max-w-[505px] overflow-y-auto overscroll-contain p-6 text-sm max-sm:p-5"
+            onCloseAutoFocus={event => {
+              if (castTrigger.current?.isConnected) {
+                event.preventDefault();
+                castTrigger.current.focus({ preventScroll: true });
+              }
+            }}
+            className="m2-person-modal z-[580] max-w-[505px] overflow-y-auto overscroll-contain p-6 text-sm"
           >
             <div className="m2-person-top">
               <DialogTitle className="text-[19px] font-semibold tracking-tight">演职员资料</DialogTitle>
@@ -376,7 +387,9 @@ export function Credits({
             </div>
 
             <div className="m2-person-character">
-              <AvatarImage src={activePhoto} alt="" iconSize={22} className="m2-person-role-avatar" />
+              {hasCharacterPhoto && (
+                <AvatarImage src={characterPhoto} alt="" iconSize={22} className="m2-person-role-avatar" />
+              )}
               <div className="min-w-0 flex-1">
                 <strong>
                   {title ? `《${title}》` : "本片"} · {activeActor.role || (activeActor.type === "Director" ? "导演" : "演员")}

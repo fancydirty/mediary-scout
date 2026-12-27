@@ -9,7 +9,8 @@ import {
   type WorkflowRepository,
 } from "../src/repository.js";
 import type { Account } from "../src/account-credentials.js";
-import type { TransferAttempt } from "../src/domain.js";
+import { createEpisodeStates, type TransferAttempt } from "../src/domain.js";
+import { getTrackedSeasonStatusView } from "../src/queries.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import { queueReplaceRequest } from "../src/replace-request.js";
 import { handleWorkflowRunFailure } from "../src/worker.js";
@@ -36,6 +37,101 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       opened.push(repo);
       return repo;
     }
+
+    it("uses the freshest airing evidence across drives without mixing pinned inventories", async () => {
+      const repository = await fresh();
+      const base = workflowPersistenceFixture();
+      const trackedSeasonId = "tmdb_tv_283938_s1";
+      const title = { ...base.title, id: "tmdb_tv_283938", tmdbId: 283938, title: "学生会也有洞！" };
+      const scope = { accountId: "acct_default", connectedStorageId: null };
+      for (const [drive, latestAiredEpisode, day, owned] of [
+        ["old-a", 4, 24, []], ["old-b", 4, 23, []],
+        ["current", 11, 20, [1, 2, 3, 4, 5, 6, 7, 11]], ["split", 10, 21, [8, 9, 10]],
+      ] as const) {
+        const season = { ...base.season, id: trackedSeasonId, mediaTitleId: title.id, totalEpisodes: 12, latestAiredEpisode };
+        const episodes = createEpisodeStates({ ...season, trackedSeasonId });
+        for (const n of owned) Object.assign(episodes[n - 1]!, { obtained: true, verifiedFileIds: [drive + n] });
+        if (drive === "split") episodes[7]!.metadataStatus = "provider_ahead";
+        await repository.saveWorkflowRunSnapshot({
+          ...scope, connectedStorageId: drive, title, season, episodes,
+          workflowRun: { ...base.workflowRun, id: drive, trackedSeasonId, startedAt: `2026-12-${day}T00:00:00Z` },
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId, scope });
+      expect(view?.episodes.slice(7, 11).map(e => [e.airStatus, e.metadataStatus, e.displayState, e.drives?.[0]?.storageId]))
+        .toEqual(["split", "split", "split", "current"].map(drive => ["aired", "confirmed", "obtained", drive]));
+      expect(view).toMatchObject({ latestAiredEpisode: 11, obtainedCount: 11, providerAheadEpisodes: [], missingAiredCount: 0 });
+      expect((await repository.getTrackedSeasonState(trackedSeasonId, scope))?.connectedStorageId).toBe("current");
+      const pinned = await getTrackedSeasonStatusView({ repository, trackedSeasonId, scope: { ...scope, connectedStorageId: "old-a" } });
+      expect(pinned).toMatchObject({ latestAiredEpisode: 4, obtainedCount: 0 });
+      expect(pinned?.episodes[7]).toMatchObject({ airStatus: "unaired", obtained: false });
+    });
+
+    it("keeps the longer schedule and dated episodes from a less advanced drive", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = season.id;
+      for (const [drive, totalEpisodes, latestAiredEpisode] of [["a", 10, 10], ["b", 12, 9]] as const) {
+        const episodes = createEpisodeStates({ trackedSeasonId, seasonNumber: 1, totalEpisodes, latestAiredEpisode });
+        if (drive === "b") {
+          Object.assign(episodes[9]!, { airDate: "2099-10-10", title: "远方", obtained: true, verifiedFileIds: ["file"] });
+          Object.assign(episodes[10]!, { airDate: "2099-10-17", title: "下一集" });
+        }
+        await repository.saveWorkflowRunSnapshot({
+          title, connectedStorageId: drive, season: { ...season, totalEpisodes, latestAiredEpisode },
+          workflowRun: { ...workflowRun, id: drive }, episodes,
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId });
+      expect(view?.totalEpisodes).toBe(12);
+      expect(view?.episodes.slice(9)).toMatchObject([
+        { airDate: "2099-10-10", title: "远方", airStatus: "unaired", displayState: "provider_ahead" },
+        { airDate: "2099-10-17", title: "下一集", obtained: false, displayState: "unaired" },
+        { episodeCode: "S01E12", obtained: false, displayState: "unaired" },
+      ]);
+    });
+
+    it("resolves tied drives and conflicting fallback dates independently of insertion order", async () => {
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = season.id;
+      const progress = { a: 10, Z: 10, b: 9, c: 8 };
+      for (const order of [["a", "Z", "b", "c"], ["c", "b", "Z", "a"]] as const) {
+        const repository = await fresh();
+        for (const drive of order) {
+          const latestAiredEpisode = progress[drive];
+          const totalEpisodes = drive === "c" ? 12 : 10;
+          const episodes = createEpisodeStates({ trackedSeasonId, seasonNumber: 1, totalEpisodes: 10, latestAiredEpisode });
+          if (drive !== "Z") episodes[9]!.airDate = drive === "a" ? "2001-01-01" : "2099-01-01";
+          if (drive === "c") episodes.push({ ...episodes[0]!, episodeCode: "S02E20" });
+          await repository.saveWorkflowRunSnapshot({
+            title, connectedStorageId: drive, season: { ...season, totalEpisodes, latestAiredEpisode },
+            workflowRun: { ...workflowRun, id: drive }, episodes,
+            resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+          });
+        }
+        expect((await repository.getTrackedSeasonState(trackedSeasonId))?.connectedStorageId).toBe("Z");
+        const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId });
+        expect(view?.totalEpisodes).toBe(12);
+        expect(view?.episodes).toHaveLength(10);
+        expect(view?.episodes[9]).toMatchObject({ airDate: "2001-01-01", airStatus: "aired" });
+      }
+    });
+
+    it("compares the current drive correction even when two snapshots share the same timestamp", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      for (const [drive, latestAiredEpisode] of [["a", 11], ["a", 4], ["b", 10]] as const) {
+        await repository.saveWorkflowRunSnapshot({
+          title, connectedStorageId: drive, season: { ...season, totalEpisodes: 12, latestAiredEpisode },
+          workflowRun: { ...workflowRun, id: drive + latestAiredEpisode },
+          episodes: createEpisodeStates({ trackedSeasonId: season.id, seasonNumber: 1, totalEpisodes: 12, latestAiredEpisode }),
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      expect((await repository.getTrackedSeasonState(season.id))?.connectedStorageId).toBe("b");
+    });
 
     it("CAS-fills only missing tracked genre IDs, without changing episode/copy evidence or stale-snapshot loss", async () => {
       const repo = await fresh();

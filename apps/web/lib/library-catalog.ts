@@ -59,6 +59,7 @@ import {
 } from "./workflow-runtime";
 
 export type SheetEpisodeDisplayState =
+  | "unavailable"
   | "playable"
   | "preparing"
   | "provider_ahead"
@@ -567,7 +568,7 @@ export async function getTitleHubView(
           ...(progressLabel ? { progressLabel } : {}),
         };
       });
-      const totalEpisodes = tracked.season.totalEpisodes;
+      const totalEpisodes = Math.max(targetSeason?.totalEpisodes ?? 0, view?.totalEpisodes ?? 0, ...seasonGroup.map(s => s.season.totalEpisodes));
       const latestAiredEpisode = tracked.season.latestAiredEpisode;
       const airedCount = Math.min(latestAiredEpisode, totalEpisodes);
       const { count: obtainedCount, missing } = seriesCoverage(episodesWithBadges.filter(ep => !ep.allMissingOnDrive), seasonNumber, airedCount);

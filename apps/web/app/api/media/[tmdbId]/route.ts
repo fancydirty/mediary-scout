@@ -31,6 +31,10 @@ import {
   type TmdbEnrichedPerson,
 } from "@media-track/workflow";
 import { DESKTOP_AUTOPLAY_KEY, playbackMode } from "../../../../lib/playback-mode";
+import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "@media-track/workflow/episode-airing";
+import { episodeSheetState, seasonBroadcastCounts } from "../../../../lib/episode-airing";
+import { aggregateAiring, aggregateStateFromSeasons, type AggregateSeasonInput } from "../../../../lib/title-aggregate";
+import { episodeInSeason } from "../../../../lib/episode-continuation";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import {
   createDetailSourceInventory,
@@ -38,7 +42,6 @@ import {
   getDetailView,
   loadDetailEpisodeCopies,
   type DetailView,
-  type SheetEpisodeDisplayState,
   type TitleHubEpisode,
 } from "../../../../lib/library-catalog";
 import {
@@ -470,9 +473,10 @@ export async function GET(
   ));
   const genres = titleEnrichment?.genres ?? [];
   const runtimeMinutes = titleEnrichment?.runtimeMinutes ?? null;
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format();
+  const today = todayInShanghai();
 
   const backdropPath = view.backdropPath || titleEnrichment?.backdropPath || null;
+  const coverage: AggregateSeasonInput[] = [];
   const enrichedView: DetailView =
     view.kind === "movie"
       ? {
@@ -496,63 +500,42 @@ export async function GET(
               tmdbEpByNum.set(item.episodeNumber, item);
             }
 
-            if (season.episodes.length === 0 && !season.tracked && seasonData && seasonData.episodes.length > 0) {
-              const previewEpisodes: TitleHubEpisode[] = [...seasonData.episodes]
-                .sort((a, b) => a.episodeNumber - b.episodeNumber)
-                .map((tmdbEp) => {
-                  const code = `S${String(season.seasonNumber).padStart(2, "0")}E${String(tmdbEp.episodeNumber).padStart(2, "0")}`;
-                  const isAired = isEpisodeAired(tmdbEp.airDate, today, tmdbEp.episodeNumber <= season.latestAiredEpisode);
-                  return {
-                    episodeCode: code,
-                    title: tmdbEp.name,
-                    airDate: tmdbEp.airDate,
-                    airStatus: isAired ? "aired" : "unaired",
-                    obtained: false,
-                    metadataStatus: "confirmed",
-                    verifiedFileCount: 0,
-                    displayState: isAired ? "missing_aired" : "unaired",
-                    realTitle: normalizeRealEpisodeTitle(tmdbEp.name, tmdbEp.episodeNumber, code),
-                    stillPath: tmdbEp.stillPath,
-                    overview: tmdbEp.overview?.trim() ? tmdbEp.overview.trim() : null,
-                    runtimeMinutes: tmdbEp.runtimeMinutes ?? null,
-                    sheetState: isAired ? "missing_aired" : "unaired",
-                  };
-                });
-              return {
-                ...season,
-                episodes: previewEpisodes,
-              };
+            // A sparse inventory can omit a scheduled episode entirely.
+            // Schedule-only rows never grant file ownership or playback tokens.
+            const rows = new Map<number, TitleHubEpisode>();
+            let totalEpisodes = season.totalEpisodes;
+            for (const ep of season.episodes) {
+              const n = episodeInSeason(ep.episodeCode, season.seasonNumber);
+              if (n === null) continue;
+              rows.set(n, ep);
+              if (airDateParts(ep.airDate)) totalEpisodes = Math.max(totalEpisodes, n);
             }
-
-            const episodes = season.episodes.map<TitleHubEpisode>((ep) => {
-              const epNum = Number(
-                /E(\d+)$/i.exec(ep.episodeCode)?.[1] ?? /(\d+)$/.exec(ep.episodeCode)?.[1] ?? 0,
-              );
-              const tmdbEp = epNum > 0 ? tmdbEpByNum.get(epNum) : undefined;
+            for (const [n, item] of tmdbEpByNum) {
+              if (!Number.isSafeInteger(n) || n < 1) continue;
+              totalEpisodes = Math.max(totalEpisodes, n);
+              if (rows.has(n)) continue;
+              rows.set(n, {
+                episodeCode: `S${String(season.seasonNumber).padStart(2, "0")}E${String(n).padStart(2, "0")}`,
+                title: item.name, airStatus: "unknown", obtained: false, verifiedFileCount: 0,
+                displayState: "unknown", metadataStatus: "confirmed",
+              });
+            }
+            const episodes = [...rows].sort(([a], [b]) => a - b).map<TitleHubEpisode>(([epNum, ep]) => {
+              const tmdbEp = tmdbEpByNum.get(epNum);
               const realTitle =
                 normalizeRealEpisodeTitle(tmdbEp?.name, epNum, ep.episodeCode) ??
                 normalizeRealEpisodeTitle(ep.title, epNum, ep.episodeCode);
-              const airDate = tmdbEp?.airDate ?? ep.airDate ?? null;
+              const airDate = tmdbEp && airDateParts(tmdbEp.airDate) ? tmdbEp.airDate : ep.airDate ?? null;
               const hasPlayToken = Boolean(ep.embyItemId && playbackTokens[ep.embyItemId]);
-              const isAhead = ep.obtained &&
-                (ep.displayState === "provider_ahead" ||
-                  (season.latestAiredEpisode > 0 && epNum > season.latestAiredEpisode) ||
-                  ep.airStatus === "unaired");
-              const isAired = isEpisodeAired(airDate, today, ep.airStatus !== "unknown"
-                ? ep.airStatus === "aired"
-                : ep.displayState !== "unaired" && epNum <= season.latestAiredEpisode);
-              const unobtainedState = isAired ? "missing_aired" : "unaired";
-              const sheetState: SheetEpisodeDisplayState = ep.allMissingOnDrive
-                ? "missing_on_drive"
-                : ep.obtained && !hasPlayToken && repairable
-                  ? "preparing"
-                  : isAhead
-                    ? "provider_ahead"
-                    : ep.obtained ? "playable" : unobtainedState;
+              const isAired = isEpisodeAired(airDate, today, epNum <= season.latestAiredEpisode);
+              const sheetState = episodeSheetState(ep, isAired, hasPlayToken, repairable);
+              let displayState: TitleHubEpisode["displayState"] = isAired ? "missing_aired" : "unaired";
+              if (ep.obtained) displayState = isAired ? "obtained" : "provider_ahead";
               return {
                 ...ep,
-                airStatus: ep.obtained ? ep.airStatus : isAired ? "aired" : "unaired",
-                displayState: ep.obtained ? ep.displayState : unobtainedState,
+                airStatus: isAired ? "aired" : "unaired",
+                metadataStatus: broadcastMetadataStatus(ep.metadataStatus, ep.obtained, isAired),
+                displayState,
                 realTitle,
                 airDate,
                 stillPath: tmdbEp?.stillPath ?? null,
@@ -561,14 +544,23 @@ export async function GET(
                 sheetState,
               };
             });
+            const counts = seasonBroadcastCounts({ ...season, totalEpisodes, episodes }, today);
+            coverage.push(counts.coverage);
             return {
               ...season,
+              totalEpisodes,
               episodes,
-              obtainedCount: episodes.filter((ep) => ep.obtained && !ep.allMissingOnDrive).length,
-              missingAiredCount: episodes.filter((ep) => ep.sheetState === "missing_aired").length,
+              status: counts.coverage.status,
+              obtainedCount: counts.obtainedCount,
+              missingAiredCount: season.tracked ? counts.missing : 0,
             };
           }),
         };
+
+  if (enrichedView.kind === "tv") {
+    enrichedView.aggregate = aggregateStateFromSeasons(coverage);
+    enrichedView.airing = aggregateAiring(coverage);
+  }
 
   const autoplayNext = mode === "desktop" ? await repo.getSetting(DESKTOP_AUTOPLAY_KEY) !== "0" : undefined;
   const lost = await mediaDenial(repo);
@@ -600,10 +592,6 @@ export async function GET(
     },
     { headers: { "Cache-Control": "no-store" } },
   );
-}
-
-function isEpisodeAired(airDate: string | null | undefined, today: string, fallback: boolean): boolean {
-  return airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? airDate <= today : fallback;
 }
 
 type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; syncPending?: boolean; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };

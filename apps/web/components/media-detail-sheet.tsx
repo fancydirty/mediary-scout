@@ -69,6 +69,18 @@ const ENRICHMENT_RECHECK_MS = [350, 900, 1800, 3500, 6000, 10000] as const;
 
 type PlayerMode = "mpv" | "web" | "copy";
 
+function HeroArtwork({ src }: { src: string }) {
+  return (
+    <>
+      {/* Both layers use the same authenticated, cached image URL. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={src} alt="" className="m2-detail-glow" onError={event => { event.currentTarget.hidden = true; }} />
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={src} alt="" fetchPriority="high" className="m2-detail-still" onError={event => { event.currentTarget.hidden = true; }} />
+    </>
+  );
+}
+
 function buildPlayUrl(embyItemId: string, token: string, mediaSourceId?: string, local = false, strictSource = false): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const source = mediaSourceId ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}` : "";
@@ -881,8 +893,8 @@ export function MediaDetailSheet({
 
       const statusText = view.acquiring
         ? view.acquisitionStatus === "queued" ? "排队中" : "正在获取"
-        : view.obtained && !view.allMissingOnDrive
-          ? "已入库"
+        : view.obtained || view.allMissingOnDrive
+          ? null
           : view.state === "reserved"
             ? view.releaseDate
               ? `已预定（${view.releaseDate} 上映）`
@@ -896,11 +908,9 @@ export function MediaDetailSheet({
           view.year > 0 ? String(view.year) : null,
           genres.length > 0 ? `${typeLabel} · ${genres.join(" / ")}` : typeLabel,
           runtimeMins && runtimeMins > 0 ? `${runtimeMins} 分钟` : null,
-          statusText,
         ].filter((v): v is string => Boolean(v)),
+        status: statusText,
         watchProgress: liveWatchLabel ?? null,
-        missingAiredCount: 0,
-        missingOnDrive: Boolean(view.allMissingOnDrive),
       };
     }
 
@@ -908,10 +918,6 @@ export function MediaDetailSheet({
       ? view.seasons.filter((s) => s.tracked)
       : view.seasons;
     const totalEpisodes = relevantSeasons.reduce((sum, s) => sum + s.totalEpisodes, 0);
-    const totalMissingAired = relevantSeasons.reduce((sum, s) => sum + s.missingAiredCount, 0);
-    const statusLine = view.acquiring
-      ? (view.acquisitionStatus === "queued" ? "排队中" : "正在获取新集")
-      : !isTracked ? null : view.airing ? "追更中" : view.aggregate === "complete" ? "已收齐" : null;
     const minutes = primaryTarget && currentSeasonObj?.episodes.find(ep =>
       episodeNumFromCode(ep.episodeCode) === primaryTarget.episodeNumber)?.runtimeMinutes;
 
@@ -921,17 +927,15 @@ export function MediaDetailSheet({
         genres.length > 0 ? `${typeLabel} · ${genres.join(" / ")}` : typeLabel,
         view.seasons.length > 1 ? `共 ${view.seasons.length} 季` : totalEpisodes > 0 ? `共 ${totalEpisodes} 集` : null,
         minutes ? `本集 ${minutes} 分钟` : runtimeMins ? `约 ${runtimeMins} 分钟 / 集` : null,
-        statusLine,
       ].filter((v): v is string => Boolean(v)),
+      status: null,
       watchProgress: primaryTarget?.status === "choose_episode" && primaryTarget.episodeNumber
         ? primaryTarget.fromTimeline
           ? `第 ${primaryTarget.seasonNumber} 季第 ${primaryTarget.episodeNumber} 集暂时不可播放`
           : `${primaryTarget.played ? "已看完" : "上次看到"} · 第 ${primaryTarget.seasonNumber} 季第 ${primaryTarget.episodeNumber} 集`
         : null,
-      missingAiredCount: isTracked ? totalMissingAired : 0,
-      missingOnDrive: allObtainedMissingOnDrive,
     };
-  }, [allObtainedMissingOnDrive, currentSeasonObj, isTracked, payload?.genres, payload?.progressByEpisode, payload?.runtimeMinutes, primaryTarget, view]);
+  }, [currentSeasonObj, payload?.genres, payload?.progressByEpisode, payload?.runtimeMinutes, primaryTarget, view]);
 
   const discuss = (trigger: HTMLButtonElement, episodeNumber?: number) => {
     if (!view) return;
@@ -1197,7 +1201,9 @@ export function MediaDetailSheet({
     const quality = (resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.quality ?? "").toLowerCase();
     if (!quality) return null;
     if (quality.includes("4k") || quality.includes("2160")) return "4K";
-    if (quality.includes("1080") || quality.includes("720") || quality.includes("hd")) return "HD";
+    if (quality.includes("1080")) return "1080P";
+    if (quality.includes("720")) return "720P";
+    if (quality === "hd") return "HD";
     return null;
   })();
 
@@ -1290,10 +1296,7 @@ export function MediaDetailSheet({
               <button type="button" className="m2-title-close" onClick={handleCloseSheet} aria-label="关闭详情"><X size={19} /></button>
             </div>
             <div className="m2-detail-hero" data-art={backdropUrl ? (preview.backdropPath ? "still" : "poster") : "none"}>
-              {backdropUrl && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={backdropUrl} alt="" fetchPriority="high" className="m2-detail-still" />
-              )}
+              {backdropUrl && <HeroArtwork key={backdropUrl} src={backdropUrl} />}
               <div className="m2-detail-copy">
                 <h2>{preview.title}</h2>
                 {preview.overview && <Synopsis text={preview.overview} />}
@@ -1335,10 +1338,7 @@ export function MediaDetailSheet({
               </div>
             )}
             <div className="m2-detail-hero" hidden={Boolean(webPlayItem)} data-art={backdropUrl ? (view.backdropPath ? "still" : "poster") : "none"}>
-              {backdropUrl && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={backdropUrl} alt="" fetchPriority="high" className="m2-detail-still" onError={event => { event.currentTarget.hidden = true; }} />
-              )}
+              {backdropUrl && <HeroArtwork key={backdropUrl} src={backdropUrl} />}
               <div className="m2-detail-copy">
                 <h2>{view.title}</h2>
                 {cinemaMetaSummary && (
@@ -1350,10 +1350,6 @@ export function MediaDetailSheet({
                     ) : null}
                     {cinemaMetaSummary.items.map((item, idx) => <span key={idx}>{item}</span>)}
                     {qualityBadgeText && <span className="m2-format-pill">{qualityBadgeText}</span>}
-                    {cinemaMetaSummary.missingAiredCount > 0 && (
-                      <span className="text-warn">缺 {cinemaMetaSummary.missingAiredCount} 集待补</span>
-                    )}
-                    {cinemaMetaSummary.missingOnDrive && <span className="text-danger">盘内文件已移除</span>}
                   </div>
                 )}
                 {view.overview && <Synopsis text={view.overview} />}
@@ -1384,8 +1380,9 @@ export function MediaDetailSheet({
                       {subtitleTriggerButton}
                       <Popover.Root open={playMenuOpen} onOpenChange={setPlayMenuOpen}>
                         <Popover.Trigger asChild>
-                          <Button variant="heroGhost" size="icon" className="m2-launch-more" aria-label="其他播放方式" title="其他播放方式">
+                          <Button variant="heroGhost" size="icon" className="m2-launch-more" aria-label="其他播放方式（外部播放）" title="其他播放方式">
                             <ChevronDown size={16} aria-hidden="true" />
+                            <span className="m2-launch-label">外部播放</span>
                           </Button>
                         </Popover.Trigger>
                         <Popover.Portal>
@@ -1480,11 +1477,12 @@ export function MediaDetailSheet({
                     size="icon"
                     className="m2-title-cue shrink-0"
                     title="聊聊这部"
-                    aria-label="聊聊这部"
+                    aria-label="聊聊这部（问 Cue）"
                     aria-expanded={Boolean(chat)}
                     onClick={(event) => chat ? setChat(null) : discuss(event.currentTarget, timelineEpisode ?? undefined)}
                   >
                     <CueFace size={26} />
+                    <span className="m2-launch-label">问 Cue</span>
                   </Button>
                 </div>
               </div>
@@ -1499,12 +1497,18 @@ export function MediaDetailSheet({
                 </div>
               )}
 
+              {view.kind === "movie" && (cinemaMetaSummary?.status || view.allMissingOnDrive) && (
+                <p className="mt-4 flex flex-wrap gap-3 text-sm text-[var(--m2-ink-2)]">
+                  {cinemaMetaSummary?.status}
+                  {view.allMissingOnDrive && <span className="text-danger">盘内文件已移除</span>}
+                </p>
+              )}
               {movieBadges?.length === 1 ? (
-                <p className="m2-tabular mt-3.5 mb-0 text-xs text-[var(--m2-ink-2)]">
+                <p className="m2-movie-sources m2-tabular">
                   片源：{formatSourceLabel(movieBadges[0]!, movieBadges)}
                 </p>
               ) : movieBadges && movieBadges.length >= 2 ? (
-                <div role="radiogroup" aria-label="选择播放片源" className="m2-tabular mt-3.5 flex flex-wrap items-center gap-1.5">
+                <div role="radiogroup" aria-label="选择播放片源" className="m2-movie-sources m2-tabular">
                   {movieBadges.map((badge, idx) => (
                     <label key={badge.mediaSourceId ?? `${badge.storageId}:${idx}`} className="relative">
                       <input
@@ -1521,7 +1525,8 @@ export function MediaDetailSheet({
                         }}
                         className="peer sr-only"
                       />
-                      <span className="inline-flex min-h-8 cursor-pointer items-center rounded-full border border-[var(--m2-rule)] px-3 text-xs text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-2)] peer-checked:border-[var(--m2-accent)]/45 peer-checked:bg-[var(--m2-accent-soft)] peer-checked:text-[var(--m2-accent-text)] peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--m2-accent)] peer-disabled:cursor-default peer-disabled:opacity-55">
+                      <span className="m2-movie-source">
+                        <Check size={15} aria-hidden="true" />
                         {formatSourceLabel(badge, movieBadges)}
                       </span>
                     </label>
@@ -1534,6 +1539,7 @@ export function MediaDetailSheet({
                   ref={guideRef}
                   viewScope={viewScope}
                   showTitle={view.title}
+                  queued={view.acquisitionStatus === "queued"}
                   preferredStorageId={preferredStorageId}
                   episodeSourceOverrides={episodeSourceOverrides}
                   selectedEpisodeNumber={

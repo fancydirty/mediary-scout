@@ -37,6 +37,10 @@
       "types": "./dist/media-server-refresh.d.ts",
       "default": "./dist/media-server-refresh.js"
     },
+    "./episode-airing": {
+      "types": "./dist/episode-airing.d.ts",
+      "default": "./dist/episode-airing.js"
+    },
     "./playback-thresholds": {
       "types": "./dist/playback-thresholds.d.ts",
       "default": "./dist/playback-thresholds.js"

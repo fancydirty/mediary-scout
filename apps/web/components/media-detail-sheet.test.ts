@@ -391,7 +391,7 @@ describe("Theater playback and acquisitions", () => {
 
   it("uses a single accessible Cue icon next to the primary action", async () => {
     const details = await open(makePayload("tv"));
-    const cue = find<ComponentProps<typeof Button>>(details, ({ type, props }) => type === Button && props["aria-label"] === "聊聊这部");
+    const cue = find<ComponentProps<typeof Button>>(details, ({ type, props }) => type === Button && props["aria-label"] === "聊聊这部（问 Cue）");
     expect(cue?.props.size).toBe("icon");
     expect(Children.toArray(cue?.props.children).filter(child => typeof child === "string")).toEqual([]);
   });

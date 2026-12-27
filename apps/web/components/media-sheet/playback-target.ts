@@ -9,6 +9,8 @@ import type {
   TitleHubView,
 } from "../../lib/library-catalog";
 import { consecutiveEpisode, continuation, episodeInSeason, finished, resumeSeconds } from "../../lib/episode-continuation";
+import { airDateParts, isEpisodeAired, todayInShanghai } from "@media-track/workflow/episode-airing";
+import { episodeSheetState } from "../../lib/episode-airing";
 import type { MediaSourceOption } from "../cinema-web-player";
 
 export type PrimaryPlaybackTarget =
@@ -63,19 +65,8 @@ export function formatRemainingMinutes(mins: number): string {
   return `${mins} 分钟`;
 }
 
-const shanghaiYearFormatter = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", year: "numeric" });
-
 export function currentShanghaiYear(now = new Date()): number {
-  return Number(shanghaiYearFormatter.format(now));
-}
-
-function airDateParts(airDate: string | null | undefined) {
-  const iso = airDate?.trim() ?? "";
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!match) return null;
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
-  return { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
+  return Number(todayInShanghai(now).slice(0, 4));
 }
 
 export function seasonSpansPastOrMultipleYears(episodes: readonly Pick<TitleHubEpisode, "airDate">[], currentYear: number): boolean {
@@ -112,7 +103,7 @@ export function formatBytesHuman(bytes: number | null | undefined): string | nul
 
 type SourceSpec = Pick<EpisodeDriveBadge, "storageId" | "brandLabel" | "label" | "quality" | "sizeBytes" | "mediaSourceId">;
 
-export function formatSourceLabel(source: SourceSpec, peers: readonly SourceSpec[]): string {
+export function sourceLabelParts(source: SourceSpec, peers: readonly SourceSpec[]) {
   const { brandLabel, label } = source;
   let driveLabel = brandLabel || label.replace(/\s*(?:网盘|云盘)$/, "") || label;
   if (brandLabel) {
@@ -129,8 +120,12 @@ export function formatSourceLabel(source: SourceSpec, peers: readonly SourceSpec
     peer.quality === source.quality && formatBytesHuman(peer.sizeBytes) === size);
   const index = sameSpecs.findIndex((peer) => peer === source ||
     (peer.mediaSourceId && peer.mediaSourceId === source.mediaSourceId));
-  return [driveLabel, source.quality, size, sameSpecs.length > 1 && index >= 0 ? `版本 ${index + 1}` : null]
-    .filter(Boolean).join(" · ");
+  return { driveLabel, quality: source.quality, size, version: sameSpecs.length > 1 && index >= 0 ? `版本 ${index + 1}` : null };
+}
+
+export function formatSourceLabel(source: SourceSpec, peers: readonly SourceSpec[]): string {
+  const { driveLabel, quality, size, version } = sourceLabelParts(source, peers);
+  return [driveLabel, quality, size, version].filter(Boolean).join(" · ");
 }
 
 // These are play-now menus, not form radios: arrows navigate, Enter/Space activates.
@@ -424,6 +419,7 @@ export function resolveConsecutivePlayableQueueAfter(
 }
 
 export function resolveEpisodeRowState(input: {
+  today?: string;
   episode: TitleHubEpisode;
   season: Pick<TitleHubSeason, "latestAiredEpisode">;
   hasPlayToken: boolean;
@@ -442,29 +438,7 @@ export function resolveEpisodeRowState(input: {
     indexAttemptSettled,
   } = input;
   const epNum = episodeNumFromCode(episode.episodeCode);
-  if (episode.allMissingOnDrive) {
-    return "missing_on_drive";
-  }
-  if (episode.obtained) {
-    if (
-      !hasPlayToken &&
-      (isIndexingPlayback || (playbackEnabled && repairable && !indexAttemptSettled))
-    ) {
-      return "preparing";
-    }
-    const isAhead =
-      episode.displayState === "provider_ahead" ||
-      episode.sheetState === "provider_ahead" ||
-      (season.latestAiredEpisode > 0 && epNum > season.latestAiredEpisode) ||
-      episode.airStatus === "unaired";
-    if (isAhead) {
-      return "provider_ahead";
-    }
-    return "playable";
-  }
-  const isUnaired =
-    episode.sheetState === "unaired" ||
-    episode.airStatus === "unaired" ||
-    episode.displayState === "unaired";
-  return isUnaired ? "unaired" : "missing_aired";
+  const aired = isEpisodeAired(episode.airDate, input.today ?? todayInShanghai(), epNum <= season.latestAiredEpisode);
+  return episodeSheetState(episode, aired, hasPlayToken,
+    isIndexingPlayback || (playbackEnabled && repairable && !indexAttemptSettled));
 }

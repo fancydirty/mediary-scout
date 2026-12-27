@@ -1,3 +1,4 @@
+import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
 import { normalizeGenreIds } from "./sync/genres.js";
 import type { MergedSourceHealth } from "./resource-source-health.js";
 import type { DiscoveryObservation, DiscoveryOrigin } from "./discovery-evidence.js";
@@ -469,6 +470,19 @@ export function createEpisodeStates(input: {
   });
 }
 
+/** A confirmed broadcast retires an earlier "ahead" marker even if no
+ * files changed during this scan. Never mutate the persisted drive snapshot. */
+export function reconcileEpisodeAiring(episode: EpisodeState, season: TrackedSeason, today: string): EpisodeState {
+  if (episode.episodeCode === "MOVIE") return episode;
+  const { seasonNumber, episodeNumber } = episodePartsFromCode(episode.episodeCode);
+  if (seasonNumber !== season.seasonNumber) return episode;
+  const aired = isEpisodeAired(episode.airDate, today, episodeNumber <= season.latestAiredEpisode);
+  let airStatus: AirStatus = aired ? "aired" : "unaired";
+  if (!aired && episodeNumber > season.totalEpisodes && !airDateParts(episode.airDate)) airStatus = "unknown";
+  const metadataStatus = broadcastMetadataStatus(episode.metadataStatus, episode.obtained, aired);
+  return { ...episode, airStatus, metadataStatus };
+}
+
 export function reconcileVerifiedFiles(input: {
   season: TrackedSeason;
   episodes: EpisodeState[];
@@ -488,8 +502,6 @@ export function reconcileVerifiedFiles(input: {
 
     const existing = byCode.get(file.episodeCode);
     const episodeNumber = episodeNumberFromCode(file.episodeCode);
-    const metadataStatus: MetadataStatus =
-      existing?.metadataStatus ?? (episodeNumber > input.season.latestAiredEpisode ? "provider_ahead" : "storage_only");
     const next: EpisodeState = existing ?? {
       trackedSeasonId: input.season.id,
       episodeCode: file.episodeCode,
@@ -497,19 +509,19 @@ export function reconcileVerifiedFiles(input: {
       title: file.episodeCode,
       airStatus: episodeNumber <= input.season.latestAiredEpisode ? "aired" : "unknown",
       obtained: false,
-      metadataStatus,
+      metadataStatus: "storage_only",
       verifiedFileIds: [],
     };
 
     byCode.set(file.episodeCode, {
       ...next,
       obtained: true,
-      metadataStatus: episodeNumber > input.season.latestAiredEpisode ? "provider_ahead" : next.metadataStatus,
       verifiedFileIds: Array.from(new Set([...next.verifiedFileIds, file.id])),
     });
   }
 
-  return Array.from(byCode.values()).sort((a, b) => {
+  const today = todayInShanghai();
+  return Array.from(byCode.values(), ep => reconcileEpisodeAiring(ep, input.season, today)).sort((a, b) => {
     const aParts = episodePartsFromCode(a.episodeCode);
     const bParts = episodePartsFromCode(b.episodeCode);
     return aParts.seasonNumber - bParts.seasonNumber || aParts.episodeNumber - bParts.episodeNumber;
@@ -1025,6 +1037,8 @@ export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): v
 
 /** Cross-drive union summary for one episode of a tracked season (C9). */
 export interface CrossDriveEpisodeOwnership {
+  /** A drive can know a scheduled episode without owning a file. */
+  schedule?: Pick<EpisodeState, "airDate" | "title">;
   episodeCode: string;
   obtained: boolean;
   metadataStatus: MetadataStatus;
@@ -1203,6 +1217,13 @@ export function buildCrossDriveEpisodeOwnership(input: {
           drives: [],
         };
         byEpisode.set(ep.episodeCode, entry);
+      }
+      // Buckets are ordered by season progress then storage ID. Retain the
+      // first valid date even if that drive does not own a file.
+      const schedule = entry.schedule ??= { airDate: null, title: ep.title };
+      if (!schedule.airDate && ep.airDate && airDateParts(ep.airDate)) {
+        schedule.airDate = ep.airDate;
+        schedule.title = ep.title;
       }
       if (ep.obtained) {
         entry.obtained = true;

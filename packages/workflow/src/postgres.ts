@@ -1344,8 +1344,10 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const scope = normalizeScope(scopeArg);
     await this.ensureSchema();
     const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
-        "WHERE id = $1 AND account_id = $2 AND ($3::text IS NULL OR connected_storage_id = $3)",
+      `SELECT payload, connected_storage_id, MAX((payload->>'totalEpisodes')::int) OVER () AS max_total
+       FROM tracked_seasons
+       WHERE id = $1 AND account_id = $2 AND ($3::text IS NULL OR connected_storage_id = $3)
+       ORDER BY (payload->>'latestAiredEpisode')::int DESC NULLS LAST, connected_storage_id COLLATE "C" LIMIT 1`,
       [trackedSeasonId, scope.accountId, scope.connectedStorageId],
     );
     const row = result.rows[0];
@@ -1359,6 +1361,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
     const title = await this.requireTitle(this.pool, season);
     return {
+      ...(row.max_total > season.totalEpisodes ? { maxTotalEpisodes: Number(row.max_total) } : {}),
       accountId: scope.accountId,
       connectedStorageId: storageFromColumn(row.connected_storage_id),
       title,
@@ -3616,7 +3619,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       "SELECT e.connected_storage_id AS connected_storage_id, e.payload AS payload " +
         "FROM episode_states e " +
         "JOIN tracked_seasons ts ON e.tracked_season_id = ts.id AND e.connected_storage_id = ts.connected_storage_id " +
-        "WHERE e.tracked_season_id = $1 AND ts.account_id = $2",
+        "WHERE e.tracked_season_id = $1 AND ts.account_id = $2 " +
+        `ORDER BY (ts.payload->>'latestAiredEpisode')::int DESC NULLS LAST, e.connected_storage_id COLLATE "C"`,
       [trackedSeasonId, accountId],
     );
     const byDrive = new Map<string, EpisodeState[]>();

@@ -196,6 +196,20 @@ describe("Credits stale-response race guard", () => {
     expect(find<ComponentProps<"p">>(finalTree, (n) => n.type === "p" && n.props.children === "错误的迟到简介！")).toBeUndefined();
   });
 
+  it("shows a second photo only for distinct character artwork", () => {
+    const render = (characterPath: string | null) => harness.render(() => Credits({
+      people: [{ id: 101, name: "杉田智和", role: "佐佐木", type: "Actor", profilePath: "/actor.jpg", characterPath }],
+    }));
+    const trigger = find<ComponentProps<"button"> & { "data-act"?: string }>(render(null), n => n.props["data-act"] === "cast-0")!;
+    trigger.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    const rolePhoto = (path: string | null) => find<{ className?: string; src?: string }>(
+      render(path), node => node.props.className === "m2-person-role-avatar",
+    );
+    expect(rolePhoto(null)).toBeUndefined();
+    expect(rolePhoto("actor.jpg")).toBeUndefined();
+    expect(rolePhoto("/role.jpg")?.props.src).toBe("/api/tmdb-image/w342/role.jpg");
+  });
+
   it("localizes TMDB knownForDepartment labels to Chinese and omits cache status badges when ready", async () => {
     const cases: Array<[string | null, string]> = [
       ["Acting", "演员"],

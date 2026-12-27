@@ -261,6 +261,9 @@ export type GenreIndexTarget = Pick<MediaTitle, "id" | "type" | "tmdbId">;
 export type GenreIndexFill = GenreIndexTarget & { accountId: string; genres: readonly number[] };
 
 export interface TrackedSeasonState {
+  /** Wider declared schedule on another drive. Keep the selected drive's
+   * persisted season intact for callers that write it back. */
+  maxTotalEpisodes?: number;
   /** Resolved owning account of this tracking record. */
   accountId: string;
   /** Resolved owning connected storage (workspace/drive); null for legacy rows.
@@ -2603,22 +2606,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     accountId: string = DEFAULT_ACCOUNT_ID,
   ): Promise<CrossDriveEpisodeOwnership[]> {
     const copies = await this.listEpisodeCopies(trackedSeasonId);
-    const storages = new Set<string>();
-    for (const snapshot of this.workflowRuns.values()) {
-      if (
-        snapshot.season.id === trackedSeasonId &&
-        (snapshot.accountId ?? DEFAULT_ACCOUNT_ID) === accountId
-      ) {
-        storages.add(snapshot.connectedStorageId ?? UNSCOPED_STORAGE);
-      }
-    }
+    const storages = this.currentSeasonDrives(trackedSeasonId, { accountId, connectedStorageId: null })
+      .map(snapshot => snapshot.connectedStorageId ?? UNSCOPED_STORAGE);
     const ownedStorages = new Set(
       (await this.listConnectedStorages(accountId)).map((s) => s.id),
     );
     for (const sid of storages) {
       if (sid !== UNSCOPED_STORAGE) ownedStorages.add(sid);
     }
-    const driveEpisodeBuckets = [...storages].map((storageId) => ({
+    const driveEpisodeBuckets = storages.map((storageId) => ({
       storageId,
       episodes: this.episodesBySeason.get(seasonScopeKey(trackedSeasonId, storageId)) ?? [],
     }));
@@ -3528,24 +3524,40 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return { status: "retried" };
   }
 
+  private currentSeasonDrives(trackedSeasonId: string, scope: WorkflowScope) {
+    // Compare only the current snapshot of each drive. A superseded run may
+    // have had a higher count before a metadata correction.
+    const current = new Map<string, PersistWorkflowRunSnapshotInput>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (snapshot.season.id !== trackedSeasonId || !isVisibleTrackedSnapshot(snapshot) ||
+          !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId)) continue;
+      const drive = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      const previous = current.get(drive);
+      if (!previous || snapshot.workflowRun.startedAt >= previous.workflowRun.startedAt) current.set(drive, snapshot);
+    }
+    return [...current.values()].sort((a, b) => {
+      const left = a.connectedStorageId ?? UNSCOPED_STORAGE;
+      const right = b.connectedStorageId ?? UNSCOPED_STORAGE;
+      const progress = b.season.latestAiredEpisode - a.season.latestAiredEpisode;
+      if (progress !== 0 || left === right) return progress;
+      return left < right ? -1 : 1;
+    });
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg: ScopeArg = undefined,
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
-    const latestSnapshot = Array.from(this.workflowRuns.values())
-      .filter(
-        (snapshot) =>
-          isVisibleTrackedSnapshot(snapshot) &&
-          snapshot.season.id === trackedSeasonId &&
-          scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId),
-      )
-      .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt))[0];
+    const drives = this.currentSeasonDrives(trackedSeasonId, scope);
+    const latestSnapshot = drives[0];
     if (!latestSnapshot) {
       return null;
     }
 
+    const maxTotalEpisodes = Math.max(...drives.map(d => d.season.totalEpisodes));
     return cloneWorkflowValue({
+      ...(maxTotalEpisodes > latestSnapshot.season.totalEpisodes ? { maxTotalEpisodes } : {}),
       accountId: latestSnapshot.accountId ?? DEFAULT_ACCOUNT_ID,
       connectedStorageId: latestSnapshot.connectedStorageId ?? null,
       title: latestSnapshot.title,

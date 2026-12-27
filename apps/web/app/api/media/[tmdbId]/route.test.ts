@@ -737,6 +737,47 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     expect(remoteProxyOnly.playbackTokens).toEqual({});
   });
 
+  it("trusts the Shanghai broadcast day for obtained episodes despite stale drive flags", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-19T16:00:00Z"));
+      mockVirtualEmbyEnabled = true;
+      mockAccountSettings.set("acct_default::virtual_emby_token", "b".repeat(48));
+      const numbers = [8, 9, 10, 11, 12];
+      mockEnrichments = [{
+        tmdbKind: "tv", tmdbId: 283938, seasonNumber: 1, fetchedAt: new Date().toISOString(),
+        seasonData: { seasonNumber: 1, name: "第 1 季", overview: "", airDate: null, posterPath: null,
+          episodes: numbers.map((episodeNumber, i) => ({
+            episodeNumber, name: String(episodeNumber), overview: "", runtimeMinutes: 24, stillPath: null, voteAverage: null,
+            airDate: ["2026-11-29", "2026-12-06", "2026-12-13", "2026-12-20", "2026-12-27"][i]!,
+          })) },
+      }];
+      for (const latestAiredEpisode of [4, 10, 11, 12]) {
+        mockDetailResult = {
+          kind: "tv", tmdbId: 283938, title: "学生会也有洞！", overview: "", acquiring: false,
+          seasons: [{ seasonNumber: 1, tracked: true, totalEpisodes: 12, latestAiredEpisode,
+            episodes: numbers.map(n => ({
+              episodeCode: `S01E${String(n).padStart(2, "0")}`, obtained: true, embyItemId: `ep_${n}`,
+              airStatus: n === 12 ? "aired" : "unaired", displayState: n === 12 ? "obtained" : "provider_ahead",
+              metadataStatus: n === 12 ? "confirmed" : "provider_ahead",
+            })) }],
+        };
+        const res = await GET(new NextRequest("http://localhost:3300/api/media/283938?t=tv"), {
+          params: Promise.resolve({ tmdbId: "283938" }),
+        });
+        const { view } = await res.json() as MediaSheetResponse;
+        expect(view.kind === "tv" && view.seasons[0]?.episodes).toMatchObject([
+          ...numbers.slice(0, 4).map(() => ({
+            airStatus: "aired", metadataStatus: "confirmed", displayState: "obtained", sheetState: "playable",
+          })),
+          { airStatus: "unaired", displayState: "provider_ahead", sheetState: "provider_ahead" },
+        ]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("builds untracked season preview rows and trusts air dates over the episode count", async () => {
     mockEnrichments = [{
       tmdbKind: "tv", tmdbId: 14223, seasonNumber: 1, fetchedAt: "2026-01-01T00:00:00.000Z",
@@ -775,6 +816,66 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
         { airStatus: "aired", displayState: "missing_aired", sheetState: "missing_aired" },
         { airStatus: "unaired", displayState: "unaired", sheetState: "unaired" },
       ],
+    });
+  });
+
+  it.each([
+    ["2000-01-01", "missing_aired", "partial", 1],
+    ["2099-01-01", "unaired", "tracking", 0],
+  ] as const)("extends completed tracked schedules for a TMDB-only row dated %s", async (airDate, sheetState, aggregate, missingAiredCount) => {
+    mockDetailResult = {
+      kind: "tv", mediaType: "tv", tmdbId: 42, title: "测试", acquiring: false,
+      aggregate: "complete", airing: false,
+      seasons: [{ seasonNumber: 1, status: "completed", totalEpisodes: 1, latestAiredEpisode: 1, tracked: true,
+        episodes: [{ episodeCode: "S01E01", obtained: true, metadataStatus: "confirmed" }] }],
+    };
+    mockEnrichments = [{
+      tmdbKind: "tv", tmdbId: 42, seasonNumber: 1, fetchedAt: new Date().toISOString(),
+      seasonData: { seasonNumber: 1, name: "第一季", overview: "", airDate: null, posterPath: null,
+        episodes: [{ episodeNumber: 2, name: "新集", airDate, overview: "", stillPath: null,
+          runtimeMinutes: 24, voteAverage: null }] },
+    }];
+    const res = await GET(new NextRequest("http://localhost:3300/api/media/42?t=tv"), {
+      params: Promise.resolve({ tmdbId: "42" }),
+    });
+    const { view, playbackTokens } = await res.json() as MediaSheetResponse;
+    expect(view.kind === "tv" && view.seasons[0]).toMatchObject({
+      totalEpisodes: 2, obtainedCount: 1, missingAiredCount,
+      episodes: [{ episodeCode: "S01E01", obtained: true },
+        { episodeCode: "S01E02", airDate, obtained: false, sheetState }],
+    });
+    expect(view).toMatchObject({ aggregate, airing: sheetState === "unaired" });
+    expect(playbackTokens).toEqual({});
+  });
+
+  it("marks a dated and obtained finale complete even before the drive count catches up", async () => {
+    mockDetailResult = {
+      kind: "tv", mediaType: "tv", tmdbId: 42, title: "测试", acquiring: false, aggregate: "tracking", airing: true,
+      seasons: [{ seasonNumber: 1, status: "active", totalEpisodes: 1, latestAiredEpisode: 1, tracked: true,
+        episodes: [1, 2].map(n => ({ episodeCode: `S01E0${n}`, obtained: true, metadataStatus: "confirmed", airDate: "2000-01-01" })) }],
+    };
+    const response = await GET(new NextRequest("http://localhost:3300/api/media/42?t=tv"), {
+      params: Promise.resolve({ tmdbId: "42" }),
+    });
+    expect((await response.json()).view).toMatchObject({ airing: false, aggregate: "complete",
+      seasons: [{ totalEpisodes: 2, obtainedCount: 2, status: "completed" }] });
+  });
+
+  it.each([true, false])("keeps undated provider extras outside the season count (removed %s)", async removed => {
+    mockDetailResult = {
+      kind: "tv", mediaType: "tv", tmdbId: 42, title: "测试", acquiring: false, aggregate: "complete", airing: false,
+      seasons: [{ seasonNumber: 1, status: "completed", totalEpisodes: 3, latestAiredEpisode: 3, tracked: true,
+        episodes: [1, 2, 3, 4].map(n => ({ episodeCode: `S01E0${n}`, obtained: true,
+          allMissingOnDrive: removed && n === 1, metadataStatus: "confirmed", airDate: null })) }],
+    };
+    const response = await GET(new NextRequest("http://localhost:3300/api/media/42?t=tv"), {
+      params: Promise.resolve({ tmdbId: "42" }),
+    });
+    const { view } = await response.json() as MediaSheetResponse;
+    expect(view).toMatchObject({ aggregate: removed ? "partial" : "complete",
+      seasons: [{ totalEpisodes: 3, obtainedCount: removed ? 2 : 3, missingAiredCount: 0 }] });
+    expect(view.kind === "tv" && view.seasons[0]?.episodes[3]).toMatchObject({
+      episodeCode: "S01E04", obtained: true, displayState: "provider_ahead",
     });
   });
 
@@ -826,7 +927,10 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
     expect(await denied.text()).not.toContain("星际穿越");
   });
 
-  it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async () => {
+  it("populates real TMDB episode titles (stripping generic placeholders), stills, airDates, overviews, genres, and 6-state sheetState, warming cold seasons on demand", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-01T00:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
     const prevProvider = process.env.MEDIA_TRACK_SEARCH_PROVIDER;
     process.env.MEDIA_TRACK_SEARCH_PROVIDER = "tmdb";
     try {
