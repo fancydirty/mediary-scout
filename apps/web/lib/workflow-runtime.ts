@@ -182,9 +182,9 @@ import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type Local
 import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
 import { DriveLoginMismatch, settingsDriveId } from "./settings-drive";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
-import { managedFor, subtitleRoot } from "./sync/v2-access";
+import { managedFor, subtitleRoot, wakeProgressSync } from "./sync/v2-access";
 import { createProfile, guardedStorage } from "./sync/v2-runtime";
-import { credentialEpoch, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey } from "./sync/drive-policy";
+import { credentialEpoch, credentialMode, DRIVE_MODES_KEY, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -4044,7 +4044,7 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
     scopeCids,
     env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
     ...(brand?.authKind === "token"
-      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) }) }
       : {}),
   }), repository);
 }
@@ -4092,7 +4092,7 @@ export function createLibraryCleanupExecutorForStorage(storage: ConnectedStorage
       MEDIA_TRACK_115_MAX_API_CALLS: "120",
     },
     ...(brand?.authKind === "token"
-      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) }) }
       : {}),
   }), repository);
 }
@@ -4161,14 +4161,16 @@ function makeTokenPersister(
   storageId: string,
   provider: string,
   guard?: { expectedEpoch: number },
+  targetRepository?: WorkflowRepository,
 ): (creds: unknown) => Promise<void> {
-  const partition = managedFor(repository)?.signal;
+  const boundRepository = targetRepository ?? repository;
+  const partition = managedFor(boundRepository)?.signal;
   return async (creds) => withMediarySyncAccountLock(accountId, async () => {
     try {
       if (partition?.aborted) return;
       const blob = (creds ?? {}) as Record<string, unknown>;
-      const repository = getWorkflowRepository();
-      const drive = (await repository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
+      const activeRepository = targetRepository ?? getWorkflowRepository();
+      const drive = (await activeRepository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
       if (!drive) {
         console.warn(
           `[media-track] ${provider} token refresh: drive vanished, skip persist`,
@@ -4185,7 +4187,7 @@ function makeTokenPersister(
       if (guard && credentialEpoch(drive.payload) !== guard.expectedEpoch) return;
       const payload = refreshedTokenPayload(provider, blob, objectValue(drive.payload));
       if (partition?.aborted) return;
-      await repository.upsertConnectedStorage({
+      await activeRepository.upsertConnectedStorage({
         id: drive.id,
         accountId,
         provider: drive.provider,
@@ -4199,6 +4201,9 @@ function makeTokenPersister(
         createdAt: drive.createdAt,
       });
       if (guard) guard.expectedEpoch = payload.meta.credentialEpoch;
+      // Push rotated rotating-token credentials (GuangYa/Tianyi) immediately so
+      // read-only viewers and TVs never stay stuck on an expired accessToken.
+      wakeProgressSync(activeRepository, accountId);
     } catch {
       console.error(`[media-track] ${provider} token refresh persist failed`);
     }
@@ -4206,11 +4211,187 @@ function makeTokenPersister(
 }
 
 function refreshedTokenPayload(provider: string, blob: TokenCredential, previous: Record<string, unknown>) {
+  const incomingDeviceId = typeof (blob as Record<string, unknown>).deviceId === "string"
+    ? String((blob as Record<string, unknown>).deviceId).trim()
+    : "";
+  const prevDeviceId = typeof previous.deviceId === "string" ? previous.deviceId.trim() : "";
   return {
     ...(provider === "tianyi" && typeof previous.sson === "string" ? { sson: previous.sson } : {}),
     ...blob,
+    ...(provider === "guangya" && !incomingDeviceId && prevDeviceId ? { deviceId: prevDeviceId } : {}),
     meta: { ...objectValue(previous.meta), credentialEpoch: credentialEpoch(previous, 0) + 1 },
   };
+}
+
+const ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000;
+const ROTATING_TOKEN_EXPIRY_SKEW_MS = 10 * 60 * 1000;
+const ROTATING_TOKEN_EXPIRY_SAFETY_MARGIN_MS = 60_000;
+const ROTATING_TOKEN_BACKOFF_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS] as const;
+
+function clampRotatingRetryAt(nowMs: number, expMs: number | null, backoffMs: number): number {
+  const rawNext = nowMs + backoffMs;
+  if (expMs === null || expMs <= nowMs) return rawNext;
+  const ceiling = expMs - ROTATING_TOKEN_EXPIRY_SAFETY_MARGIN_MS;
+  if (ceiling > nowMs) return Math.min(rawNext, ceiling);
+  // Already inside the final safety minute before expiry: retry strictly before `expMs` without spinning.
+  return Math.min(rawNext, Math.max(nowMs + 15_000, expMs - 5_000));
+}
+const rotatingTokenSchedule = new Map<string, { nextCheckAt: number; backoffStep: number; lastAttemptedExpMs: number | null }>();
+
+export function parseJwtExpMs(token: string): number | null {
+  const seg = token.split(".")[1];
+  if (!seg) return null;
+  try {
+    const padded = seg.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(seg.length / 4) * 4, "=");
+    const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) && payload.exp > 0
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi`).
+ * Viewers/TVs are read-only consumers and cannot safely burn single-use refresh tokens,
+ * so the host refreshes expiring access tokens proactively, persists the bumped
+ * `credentialEpoch` (preserving `deviceId`), wakes Sync immediately, and freezes only
+ * on authoritative auth failures so Web and TV report identical login health.
+ */
+export async function keepaliveRotatingDriveTokens(
+  accountId: string = DEFAULT_ACCOUNT_ID,
+  opts?: {
+    force?: boolean;
+    nowMs?: number;
+    repository?: WorkflowRepository;
+    probe?: (
+      drive: ConnectedStorage,
+      credential: TokenCredential | null,
+      onCredentialRefresh: (creds: unknown) => Promise<void>,
+    ) => Promise<void>;
+    onFreeze?: (storageId: string, reason: string, failedEpoch: number, accountId: string) => Promise<boolean>;
+  },
+): Promise<Array<{ storageId: string; provider: string; outcome: "skipped" | "ok" | "transient" | "frozen" }>> {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const repo = opts?.repository ?? getWorkflowRepository();
+  const managed = managedFor(repo);
+  const partition = managed?.signal;
+  if (partition?.aborted) return [];
+  // Only the active cinema host (or a standalone instance) may rotate shared tokens.
+  if (managed?.attached && managed.role !== "host") return [];
+  const rawModes = await repo.getAccountSetting(accountId, DRIVE_MODES_KEY);
+  const modes = objectValue(rawModes) as DriveModes;
+  const drives = await repo.listConnectedStorages(accountId);
+  const results: Array<{ storageId: string; provider: string; outcome: "skipped" | "ok" | "transient" | "frozen" }> = [];
+  for (const drive of drives) {
+    if (partition?.aborted) break;
+    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi")) continue;
+    const driveKey = portableDriveKey(drive.provider, drive.providerUid);
+    if (credentialMode(modes, drive.id, driveKey) === "local_override") {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const { credential } = extractStorageCredential(drive.provider, drive.payload);
+    if (!credential) {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const accessToken = typeof (credential as Record<string, unknown>).accessToken === "string"
+      ? String((credential as Record<string, unknown>).accessToken)
+      : "";
+    const expMs = drive.provider === "guangya" ? parseJwtExpMs(accessToken) : null;
+    const expiringSoon = expMs !== null && expMs - nowMs <= ROTATING_TOKEN_EXPIRY_SKEW_MS;
+    const prevSchedule = rotatingTokenSchedule.get(drive.id);
+    // Allow one proactive refresh per expiring JWT window, then obey nextCheckAt/backoff
+    // so the 10-minute skew window never hammers validateToken every 15s tick.
+    const freshExpiryWindow = expiringSoon && prevSchedule?.lastAttemptedExpMs !== expMs;
+    if (!opts?.force && !freshExpiryWindow && prevSchedule && nowMs < prevSchedule.nextCheckAt) {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const initialEpoch = credentialEpoch(drive.payload);
+    const guard = { expectedEpoch: initialEpoch };
+    const onRefresh = makeTokenPersister(accountId, drive.id, drive.provider, guard, repo);
+    try {
+      if (opts?.probe) {
+        await opts.probe(drive, credential, onRefresh);
+      } else if (drive.provider === "guangya" && expiringSoon) {
+        const blob = credential as { accessToken?: string; refreshToken?: string; deviceId?: string };
+        await new GuangYaClient({
+          accessToken: blob.accessToken ?? "",
+          refreshToken: blob.refreshToken ?? "",
+          ...(blob.deviceId === undefined ? {} : { deviceId: blob.deviceId }),
+          onTokensRefreshed: onRefresh,
+        }).refreshAccessToken();
+      } else {
+        await probeStorageConnection(drive.provider, "", drive.rootCid, credential, onRefresh);
+      }
+      if (partition?.aborted) {
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+        continue;
+      }
+      const rotated = guard.expectedEpoch > initialEpoch;
+      let nextExpMs = expMs;
+      if (rotated && drive.provider === "guangya") {
+        const refreshedRow = (await repo.listConnectedStorages(accountId)).find(d => d.id === drive.id);
+        const refreshedCred = refreshedRow && extractStorageCredential(refreshedRow.provider, refreshedRow.payload).credential;
+        const refreshedToken = refreshedCred && typeof (refreshedCred as Record<string, unknown>).accessToken === "string"
+          ? String((refreshedCred as Record<string, unknown>).accessToken)
+          : "";
+        nextExpMs = refreshedToken ? parseJwtExpMs(refreshedToken) : null;
+      }
+      if (expiringSoon && !rotated) {
+        const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+          backoffStep: step,
+          lastAttemptedExpMs: expMs,
+        });
+      } else {
+        const targetAt = nextExpMs !== null
+          ? Math.min(nowMs + ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS, Math.max(nowMs + 60_000, nextExpMs - ROTATING_TOKEN_EXPIRY_SKEW_MS))
+          : nowMs + ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS;
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: targetAt,
+          backoffStep: 0,
+          lastAttemptedExpMs: rotated ? nextExpMs : expMs,
+        });
+      }
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "ok" });
+    } catch (error) {
+      if (partition?.aborted) {
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+        continue;
+      }
+      const brand = isRegisteredStorageProvider(drive.provider) ? getStorageBrand(drive.provider) : null;
+      if (brand?.isAuthError(error)) {
+        const freezeFn = opts?.onFreeze ?? freezeConnectedStorage;
+        const froze = await freezeFn(drive.id, "网盘登录已失效", guard.expectedEpoch, accountId);
+        if (froze) {
+          rotatingTokenSchedule.delete(drive.id);
+          results.push({ storageId: drive.id, provider: drive.provider, outcome: "frozen" });
+        } else {
+          const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+          rotatingTokenSchedule.set(drive.id, {
+            nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+            backoffStep: step,
+            lastAttemptedExpMs: expMs,
+          });
+          results.push({ storageId: drive.id, provider: drive.provider, outcome: "transient" });
+        }
+      } else {
+        const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+          backoffStep: step,
+          lastAttemptedExpMs: expMs,
+        });
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "transient" });
+      }
+    }
+  }
+  return results;
 }
 
 function hasUsableStorageCredential(storage: { provider: string; payload: unknown }): boolean {
@@ -4580,6 +4761,7 @@ async function freezeConnectedStorage(storageId: string, reason: string, failedE
         const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
         if (!latest || credentialEpoch(latest.payload) > epoch) return false;
         await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
+        wakeProgressSync(repository, owner);
         console.warn("[media-track] 网盘认证失效，已暂停使用。");
         return true;
       });
@@ -4817,7 +4999,7 @@ async function buildWorkerStorageExecutor(
           credential: creds.credential ?? {},
           scopeCids,
           env: process.env,
-          onCredentialRefresh: makeTokenPersister(accountId, creds.id, creds.provider),
+          onCredentialRefresh: makeTokenPersister(accountId, creds.id, creds.provider, { expectedEpoch: creds.epoch }),
         });
       }
       return createExecutorForBrand({
@@ -5425,7 +5607,7 @@ export async function resolveCachedDriveSpace(
               credential: credential ?? {},
               scopeCids,
               env: process.env,
-              onCredentialRefresh: makeTokenPersister(accountId, drive.id, drive.provider),
+              onCredentialRefresh: makeTokenPersister(accountId, drive.id, drive.provider, { expectedEpoch: credentialEpoch(drive.payload) }),
             })
           : createExecutorForBrand({
               provider: drive.provider,

@@ -80,7 +80,7 @@ it("wakes a managed NAS only on authenticated, saved boundaries and ignores stal
   expect((await request(mark, 0, {}, true)).status).toBe(200);
   expect(await current()).toMatchObject({ positionTicks: 0, played: false });
   expect(wake).toHaveBeenCalledTimes(5);
-  const write = vi.spyOn(await service.currentRepository(), "upsertPlaybackProgress").mockRejectedValueOnce(Error("db offline"));
+  const write = vi.spyOn(await service.currentRepository(), "commitPlaybackReport").mockRejectedValueOnce(Error("db offline"));
   await expect(request(progress, 60)).rejects.toThrow("db offline");
   expect(wake).toHaveBeenCalledTimes(5);
   write.mockRestore();
@@ -88,7 +88,7 @@ it("wakes a managed NAS only on authenticated, saved boundaries and ignores stal
   expect(wake).toHaveBeenCalledTimes(6);
 });
 
-it("pushes an Emby finish then a 15s rewatch to another SQLite partition with a fresh reset HLC, and reads a Web edit back", async () => {
+it("pushes an Emby finish then a 30s rewatch to another SQLite partition with a fresh reset HLC, and reads a Web edit back", async () => {
   const host = managedFor(repository)!;
   const viewer = fixture.device();
   await viewer.login();
@@ -113,10 +113,10 @@ it("pushes an Emby finish then a 15s rewatch to another SQLite partition with a 
   expect(await state()).toBeNull();
   await request(stopped, 6480);
   const finished = await pushed(true, 0);
-  await request(progress, 14);
+  await request(progress, 29.99);
   expect(await current()).toMatchObject({ played: true, positionTicks: 0, resetAt: finished });
-  await request(progress, 15);
-  const replay = await pushed(false, 15);
+  await request(progress, 30);
+  const replay = await pushed(false, 30);
   expect(replay > finished).toBe(true);
   const invalidate = vi.spyOn(getVirtualEmbyCatalogCache(), "invalidate");
   const saved = await save(new NextRequest("http://localhost/api/playback/progress", {

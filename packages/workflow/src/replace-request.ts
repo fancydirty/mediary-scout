@@ -1,8 +1,10 @@
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
+import { formatReportPushText } from "./notification-report.js";
 import { currentEpisodeCodes, loadEpisodeCopies } from "./queries.js";
 import { claimNextQueuedRun } from "./repository.js";
-import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
+import type { AuditEvent, EpisodeCopy, EpisodeState, NotificationEvent, NotificationReport, TrackedSeason } from "./domain.js";
+import { shortDriveLabel } from "./storage-brand-labels.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { JevJudge } from "./jev-judge.js";
@@ -249,16 +251,23 @@ export async function runQueuedReplaceRequest(
   let replacement: RunAcquisitionV2Result["replacement"];
   let workflowStatus: WorkflowStatus;
   /** Set once the run succeeded: writes the lock run's terminal record (see HeldLockRun). */
-  let finishLockRun: (() => Promise<void>) | undefined;
+  let finishLockRun:
+    | ((transformNotifications?: (notifications: NotificationEvent[]) => Promise<NotificationEvent[]>) => Promise<void>)
+    | undefined;
   /** A TV message this run carries names no (in-scope) episode: its episodes are read
    *  from the words, so the reply says whether any came out (see UserMessageReply.unidentified). */
   let untaggedTvMessage = false;
+  let replaceContextForFailure: NotificationReport["replaceContext"] | undefined;
+  let originalTargets: OriginalCopyTarget[] = [];
+  let requestedEpisodeCodes: string[] = [];
+  let workStatesSnapshot: TrackedSeasonState[] = [];
   // The config of the model this run ENDED UP using (per-account resolver may
   // override the base) — captured for the failure handler's free-tier copy.
   let resolvedLlmConfig: { baseURL?: string; modelId?: string } | undefined;
   try {
     messages = await repository.claimUserMessages({ ...work, runId, now: now() });
     const states = await workStates(repository, work);
+    workStatesSnapshot = states;
     if (!states.some((s) => s.season.id === claimed.season.id)) {
       throw new Error(`REPLACE_REQUEST_NOT_TRACKED: ${work.titleKey} is no longer tracked on this drive`);
     }
@@ -400,11 +409,37 @@ export async function runQueuedReplaceRequest(
     // message always means the film.
     untaggedTvMessage = !movie && userRequest.prompt.messages.some((m) => m.episodeTags.length === 0);
 
+    // Snapshot exact original target copy identities before execution so post-execution
+    // verification never confuses another drive's copy (e.g. 123) for the original (e.g. 115).
+    requestedEpisodeCodes = movie ? ["MOVIE"] : [...requestedEpisodes];
+    const existingCopies = await loadEpisodeCopies(repository, states.map((s) => s.season.id));
+    const connectedStorages = await repository.listConnectedStorages(work.accountId);
+    const driveLabelById = new Map(connectedStorages.map((s) => [s.id, shortDriveLabel(s.label ?? s.provider)]));
+    originalTargets = buildOriginalCopyTargets({
+      movie,
+      requestedEpisodes,
+      copies: existingCopies,
+      driveLabelById,
+      preferredStorageId: claimed.connectedStorageId,
+    });
+    const distinctMessageIds = [...new Set([
+      ...messages.map((m) => m.id),
+      ...pendingRows.map((p) => p.messageId),
+    ].filter((id) => id.trim().length > 0))];
+    const replaceContext: NonNullable<NotificationReport["replaceContext"]> = {
+      requestId: runId,
+      ...(distinctMessageIds.length === 1 ? { messageId: distinctMessageIds[0]! } : {}),
+      // Never assume the original copy survives until post-execution verification completes.
+      originalStatus: "unverified",
+    };
+    replaceContextForFailure = replaceContext;
+
     // A patrol-queued run reports into the daily digest; a 待换 re-check with no new
     // message that replaced nothing is routine (see stampReplaceNotification).
     const notice = {
       trigger: queuedBy(claimed.workflowRun.auditEvents) === "patrol" ? ("scheduled" as const) : ("user" as const),
       routineIfNothingReplaced: messages.length === 0,
+      replaceContext,
     };
     const deps = await resolveWorkerDeps(input.resolveAccountContext, claimed.accountId, claimed.connectedStorageId, input);
     resolvedLlmConfig = deps.llmConfig;
@@ -486,6 +521,7 @@ export async function runQueuedReplaceRequest(
         // success path (see stampReplaceNotification / the `notice.trigger` above); a user
         // request keeps its individual "user" push.
         notificationTrigger: queuedBy(claimed.workflowRun.auditEvents) === "patrol" ? "scheduled" : "user",
+        ...(replaceContextForFailure ? { replaceContext: replaceContextForFailure } : {}),
         ...(resolvedLlmConfig === undefined ? {} : { llmConfig: resolvedLlmConfig }),
         ...(input.onAuthErrorFreeze === undefined ? {} : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
       });
@@ -578,9 +614,26 @@ export async function runQueuedReplaceRequest(
     }
     return { status: "ran", workflowRunId: runId, workflowStatus };
   } finally {
+    // Reconcile verified original copy state and live DB pending state INSIDE the single
+    // final terminal write so the lock run's terminal record remains the very last write.
+    const transformNotifications = async (notifications: NotificationEvent[]): Promise<NotificationEvent[]> => {
+      try {
+        return await reconcileReplaceNotifications({
+          notifications,
+          repository,
+          work,
+          states: workStatesSnapshot,
+          originalTargets,
+          requestedEpisodeCodes,
+        });
+      } catch (reconcileError) {
+        console.error(`[user-message] run ${runId} could not reconcile replaceContext: ${String(reconcileError)}`);
+        return notifications;
+      }
+    };
     // Retried once like the other writes of this run: a run left `running` holds its work
     // (the patrol, untracking) until crash recovery at the next worker start.
-    await finishLockRun?.().catch(() => finishLockRun?.());
+    await finishLockRun?.(transformNotifications).catch(() => finishLockRun?.(transformNotifications));
   }
 }
 
@@ -675,6 +728,134 @@ async function syncedSeasons(
     out.push(entry);
   }
   return out;
+}
+
+interface OriginalCopyTarget {
+  episodeCode: string;
+  storageId: string;
+  fileIds: string[];
+  driveLabel?: string;
+  sizeBytes?: number;
+}
+
+function buildOriginalCopyTargets(input: {
+  movie: boolean;
+  requestedEpisodes: readonly string[];
+  copies: readonly EpisodeCopy[];
+  driveLabelById: ReadonlyMap<string, string>;
+  preferredStorageId: string | null;
+}): OriginalCopyTarget[] {
+  const targetCodes = input.movie ? ["MOVIE"] : input.requestedEpisodes;
+  const targets: OriginalCopyTarget[] = [];
+  for (const code of targetCodes) {
+    const codeCopies = input.copies.filter((c) => c.episodeCode === code && c.fileIds.length > 0);
+    if (codeCopies.length === 0) continue;
+    let chosen: EpisodeCopy | undefined;
+    if (input.preferredStorageId) {
+      const preferred = codeCopies.filter((c) => c.storageId === input.preferredStorageId);
+      if (preferred.length === 1) chosen = preferred[0];
+    }
+    if (!chosen) {
+      const distinctDrives = [...new Set(codeCopies.map((c) => c.storageId))];
+      if (distinctDrives.length === 1) {
+        const sameDriveCopies = codeCopies.filter((c) => c.storageId === distinctDrives[0]);
+        if (sameDriveCopies.length === 1) chosen = sameDriveCopies[0];
+      }
+    }
+    if (!chosen) continue;
+    const driveLabel = input.driveLabelById.get(chosen.storageId);
+    const sizeBytes =
+      typeof chosen.sizeBytes === "number" && Number.isFinite(chosen.sizeBytes) && chosen.sizeBytes > 0
+        ? chosen.sizeBytes
+        : undefined;
+    targets.push({
+      episodeCode: code,
+      storageId: chosen.storageId,
+      fileIds: [...chosen.fileIds],
+      ...(driveLabel ? { driveLabel } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    });
+  }
+  return targets;
+}
+
+function verifyOriginalCopyTargets(
+  targets: readonly OriginalCopyTarget[],
+  afterCopies: readonly EpisodeCopy[],
+  requestedCodes: readonly string[],
+): Pick<NonNullable<NotificationReport["replaceContext"]>, "originalStatus" | "originalDriveLabel" | "originalSizeBytes"> {
+  if (requestedCodes.length === 0 || targets.length === 0 || targets.length < requestedCodes.length) {
+    return { originalStatus: "unverified" };
+  }
+  let allPresent = true;
+  let allMissing = true;
+  const drives = new Set<string>();
+  const sizes: number[] = [];
+  for (const target of targets) {
+    if (target.driveLabel) drives.add(target.driveLabel);
+    const matching = afterCopies.filter(
+      (c) => c.episodeCode === target.episodeCode && c.storageId === target.storageId,
+    );
+    const liveCopy = matching.find(
+      (c) =>
+        c.fileStatus !== "missing_on_drive" &&
+        c.fileIds.some((id) => target.fileIds.includes(id)),
+    );
+    if (liveCopy) {
+      allMissing = false;
+      const sz = liveCopy.sizeBytes ?? target.sizeBytes;
+      if (typeof sz === "number" && Number.isFinite(sz) && sz > 0) sizes.push(sz);
+    } else {
+      allPresent = false;
+    }
+  }
+  const driveLabel = drives.size === 1 ? [...drives][0] : undefined;
+  if (allPresent) {
+    return {
+      originalStatus: "present",
+      ...(driveLabel ? { originalDriveLabel: driveLabel } : {}),
+      ...(targets.length === 1 && sizes.length === 1 ? { originalSizeBytes: sizes[0]! } : {}),
+    };
+  }
+  if (allMissing) {
+    return {
+      originalStatus: "missing",
+      ...(driveLabel ? { originalDriveLabel: driveLabel } : {}),
+    };
+  }
+  return { originalStatus: "unverified" };
+}
+
+async function reconcileReplaceNotifications(input: {
+  notifications: NotificationEvent[];
+  repository: WorkflowRepository;
+  work: UserMessageScope;
+  states: readonly TrackedSeasonState[];
+  originalTargets: readonly OriginalCopyTarget[];
+  requestedEpisodeCodes: readonly string[];
+}): Promise<NotificationEvent[]> {
+  const { notifications, repository, work, states, originalTargets, requestedEpisodeCodes } = input;
+  if (!notifications.some((n) => n.report?.replaceContext)) return notifications;
+  const afterCopies = await loadEpisodeCopies(repository, states.map((s) => s.season.id));
+  const verifiedOriginal = verifyOriginalCopyTargets(originalTargets, afterCopies, requestedEpisodeCodes);
+  const [livePendingRows, liveMessages] = await Promise.all([
+    repository.listPendingReplacements(work),
+    repository.listUserMessages(work),
+  ]);
+  const hasPending = livePendingRows.length > 0 || liveMessages.some((m) => m.status === "pending");
+  return notifications.map((n) => {
+    if (!n.report?.replaceContext) return n;
+    const { originalDriveLabel: _prevDrive, originalSizeBytes: _prevSize, ...restCtx } = n.report.replaceContext;
+    const nextReport: NotificationReport = {
+      ...n.report,
+      replaceContext: {
+        ...restCtx,
+        ...verifiedOriginal,
+        hasPending,
+      },
+    };
+    return { ...n, report: nextReport, body: formatReportPushText(nextReport) };
+  });
 }
 
 /** Who queued the run (the queued audit event's origin); "user" when unknown. */

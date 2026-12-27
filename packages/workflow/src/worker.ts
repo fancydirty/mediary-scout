@@ -329,6 +329,8 @@ export async function handleWorkflowRunFailure(input: {
    *  A patrol-origin replace run passes "scheduled" so its failure joins the daily digest,
    *  matching the success path (stampReplaceNotification). */
   notificationTrigger?: "user" | "scheduled";
+  /** Optional causal context stamped on replace_request failure notifications. */
+  replaceContext?: NotificationReport["replaceContext"];
   /** The effective config of the model THIS run used. Absent → agnostic failure copy. */
   llmConfig?: { baseURL?: string; modelId?: string };
 }): Promise<{ status: "auto_requeued" | "failed"; workflowRunId: string; errorMessage: string }> {
@@ -373,15 +375,18 @@ export async function handleWorkflowRunFailure(input: {
       summarizeErrorForNotification(errorMessage),
     ]);
   }
+  const finalReport = input.replaceContext
+    ? { ...report, replaceContext: input.replaceContext }
+    : report;
   const notification: NotificationEvent = {
     id: `notification_${claimed.workflowRun.id}_${willRetry ? `retry${priorCount + 1}` : "failed"}`,
     workflowRunId: claimed.workflowRun.id,
     kind: claimed.workflowRun.kind,
     title: claimed.title.title,
-    body: formatReportPushText(report),
+    body: formatReportPushText(finalReport),
     createdAt: nowIso,
     trigger: input.notificationTrigger ?? "user",
-    report,
+    report: finalReport,
   };
   // One stdout line per failure (console.log — stdout, beside the worker's other
   // lines). Without it the only trace is the run row, which a user retry/cancel

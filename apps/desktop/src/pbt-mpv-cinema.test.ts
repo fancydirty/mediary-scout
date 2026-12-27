@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -13,7 +13,7 @@ import { cinemaCatalog, cinemaLabel, resolveCinemaTrack, selectEpisode, sheetRes
 import { loadCinemaFile, loadfileSignature, matchAudioTrack, needsCutChoice } from "./cinema-load.js";
 import { CinemaSession } from "./cinema-session.js";
 import { CinemaOsc, cinemaSnapshot, displayTracks, guardDesktopGeometry, parseOscMessage } from "./mpv-osc.js";
-import { createInitialSessionState, MpvIpcClient, type MpvIpcMessage } from "./mpv-player.js";
+import { createInitialSessionState, MpvIpcClient, postMpvProgress, type MpvIpcMessage } from "./mpv-player.js";
 
 const base = "http://127.0.0.1:3333/";
 const editions = ["115","夸克","123","UC","天翼","光鸭"].map((brandLabel, i) => ({
@@ -367,5 +367,187 @@ describe("cinema protocol", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("enforces R6.03 Lua OSC contract: vector brand badges, direct J/A track cycling, subtitle avoidance, and edition/subtitle metadata", async () => {
+    const lua = readFileSync(path.resolve(__dirname, "../resources/cinema/mediary-osc.lua"), "utf8");
+    // No single-Chinese-character brand placeholder stand-ins.
+    expect(lua).not.toMatch(/\[\s*"夸克网盘"\s*\]\s*=\s*\{[^}]*"夸"/);
+    expect(lua).not.toMatch(/\[\s*"天翼云盘"\s*\]\s*=\s*\{[^}]*"翼"/);
+    expect(lua).not.toMatch(/\[\s*"光鸭云盘"\s*\]\s*=\s*\{[^}]*"鸭"/);
+    expect(lua).not.toMatch(/\{"2B7462"\s*,\s*"盘"\}/);
+    // J/A directly cycle sid/aid instead of merely opening menus.
+    expect(lua).toContain('{"j","cycle-sub"}');
+    expect(lua).toContain('{"a","cycle-audio"}');
+    expect(lua).toContain('mp.set_property("sid",tostring(nextItem.id))');
+    expect(lua).toContain('mp.set_property_number("aid",nextItem.id)');
+    // Subtitle vertical lift + horizontal panel avoidance + restore on release/shutdown.
+    expect(lua).toContain('mp.set_property_number("sub-pos",baseSub)');
+    expect(lua).toContain('mp.set_property_number("sub-margin-x",baseSubMarginR)');
+    // Menu widths & anchors match prototype geometry.
+    expect(lua).toContain("speed=190,audio=270,episode=320,edition=333,confirm=333");
+    expect(lua).toContain("local x=W-w-25");
+    expect(lua).toContain("local y=H-83-h");
+    // M1: UC badge C opens right (35..325, not -145..145) and flash OSD sits at top safe zone (16%).
+    expect(lua).toContain("varc(21.2,16.05,4.15,35,325,white,2.4)");
+    expect(lua).not.toContain("varc(21.2,16.05,4.15,-145,145,white,2.4)");
+    expect(lua).toContain("local cy=floor(H*.16)");
+    expect(lua).not.toContain("H-219");
+    // B4: Subtitle source labels strictly distinguish session/local/syncPending/cinema/sidecar/embedded.
+    const tracks = displayTracks(
+      [
+        { type: "sub", id: 1, codec: "ass", title: "内嵌中字", lang: "chi", external: false },
+        { type: "sub", id: 2, codec: "subrip", title: "随片字幕", lang: "chi", external: true },
+        { type: "sub", id: 3, codec: "subrip", title: "影院共享字幕", lang: "chi", external: true },
+        { type: "sub", id: 4, codec: "subrip", title: "本地待同步", lang: "chi", external: true },
+        { type: "sub", id: 5, codec: "subrip", title: "本地字幕", lang: "chi", external: true },
+        { type: "sub", id: 6, codec: "subrip", title: "离线临时lsub", lang: "chi", external: true },
+        { type: "sub", id: 7, codec: "subrip", title: "未标记来源lsub", lang: "chi", external: true },
+        { type: "sub", id: 8, codec: "webvtt", title: "本机导入", lang: "en", external: true },
+      ],
+      [
+        { id: "dsub_abc123", displayTitle: "随片字幕", language: "chi" },
+        { id: "lsub_cinema01", origin: "cinema", syncPending: false, displayTitle: "影院共享字幕", language: "chi" },
+        { id: "lsub_pending01", origin: "cinema", syncPending: true, displayTitle: "本地待同步", language: "chi" },
+        { id: "lsub_local01", origin: "local", displayTitle: "本地字幕", language: "chi" },
+        { id: "lsub_session01", origin: "session", displayTitle: "离线临时lsub", language: "chi" },
+        { id: "lsub_legacy01", displayTitle: "未标记来源lsub", language: "chi" },
+        { displayTitle: "本机导入", language: "en" },
+      ],
+    );
+    expect(tracks.map(t => (t as { source?: string }).source)).toEqual([
+      "embedded", "sidecar", "shared", "local", "local", "temp", "local", "temp",
+    ]);
+    // Edition metadata passes through real optional fields and omits absent ones.
+    const richCatalog = cinemaCatalog(
+      {
+        title: "Test Film",
+        autoplayNext: false,
+        episodes: [{
+          itemId: "mov_10",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          title: "Test Film",
+          runtimeMinutes: 120,
+          still: null,
+          startSeconds: 0,
+          editions: [
+            {
+              mediaSourceId: "ms_ref",
+              storageId: "cs_ref",
+              brandLabel: "夸克",
+              quality: "4K",
+              sizeBytes: 10 * 1024 * 1024 * 1024,
+              durationSeconds: 6960,
+            },
+            {
+              mediaSourceId: "ms_rich",
+              storageId: "cs_1",
+              brandLabel: "115",
+              quality: "4K",
+              sizeBytes: 12 * 1024 * 1024 * 1024,
+              codec: "HEVC",
+              hdr: "HDR10",
+              durationSeconds: 7200,
+              durationDiffSeconds: 240,
+              cutEvidence: "加长版",
+              audioSummary: "英语原声 · 5.1",
+            },
+          ],
+        }],
+      },
+      {
+        url: "http://127.0.0.1:3000/api/playback/local/mov_10?ticket=pt_1.2&MediaSourceId=ms_ref",
+        title: "Test Film",
+        embyItemId: "mov_10",
+        tmdbId: 10,
+        mediaType: "movie",
+        seasonNumber: 1,
+        episodeNumber: 1,
+      },
+      "http://127.0.0.1:3000/",
+    )!;
+    const snap = cinemaSnapshot(richCatalog, richCatalog.initial, "Test Film", tracks, false);
+    expect(snap.editions[0]?.durationDiffSeconds).toBeUndefined();
+    expect(snap.editions[1]).toMatchObject({
+      brand: "115 网盘",
+      quality: "4K",
+      codec: "HEVC",
+      hdr: "HDR10",
+      durationSeconds: 7200,
+      durationDiffSeconds: 240,
+      cutEvidence: "加长版",
+      audioSummary: "英语原声 · 5.1",
+    });
+    // Zero hardcoded fake macOS stoplights or 390px Lua wrapping; compact breakpoint uses actual window width d.w.
+    expect(lua).not.toMatch(/stoplight|ff625c|390px/i);
+    expect(lua).toContain("d.w <= 1040");
+    expect(lua).not.toContain("local compact = W <= 1040");
+
+    // Rebase durationDiffSeconds relative to selected edition (never report self vs self diff).
+    const twoEditionCatalog = cinemaCatalog(
+      {
+        title: "Cut Film",
+        autoplayNext: false,
+        episodes: [{
+          itemId: "mov_11",
+          seasonNumber: 1,
+          episodeNumber: 1,
+          title: "Cut Film",
+          runtimeMinutes: 120,
+          still: null,
+          startSeconds: 0,
+          editions: [
+            { mediaSourceId: "ms_a", storageId: "cs_1", brandLabel: "115", quality: "4K", sizeBytes: 10, durationSeconds: 7200, durationDiffSeconds: 0 },
+            { mediaSourceId: "ms_b", storageId: "cs_2", brandLabel: "夸克", quality: "4K", sizeBytes: 12, durationSeconds: 7440, durationDiffSeconds: 240 },
+          ],
+        }],
+      },
+      {
+        url: "http://127.0.0.1:3000/api/playback/local/mov_11?ticket=pt_1.2&MediaSourceId=ms_b",
+        title: "Cut Film",
+        embyItemId: "mov_11",
+        tmdbId: 11,
+        mediaType: "movie",
+        seasonNumber: 1,
+        episodeNumber: 1,
+      },
+      "http://127.0.0.1:3000/",
+    )!;
+    const cutSnap = cinemaSnapshot(twoEditionCatalog, twoEditionCatalog.initial, "Cut Film", [], false);
+    expect(cutSnap.editions[0]?.durationDiffSeconds).toBe(-240);
+    expect(cutSnap.editions[1]?.durationDiffSeconds).toBeUndefined();
+
+    // Disambiguate same-title same-language shared vs sidecar subtitles by external-filename/localPath; reject lang conflict.
+    const disambiguated = displayTracks(
+      [
+        { id: 1, type: "sub", title: "中文字幕", lang: "chi", codec: "ass", external: true, "external-filename": "/tmp/sub/lsub_1.ass" },
+        { id: 2, type: "sub", title: "中文字幕", lang: "chi", codec: "ass", external: true, "external-filename": "/tmp/sub/dsub_2.ass" },
+        { id: 3, type: "sub", title: "冲突语言", lang: "eng", codec: "srt", external: true },
+      ],
+      [
+        { id: "lsub_1", origin: "cinema", displayTitle: "中文字幕", language: "chi", localPath: "/tmp/sub/lsub_1.ass" },
+        { id: "dsub_2", displayTitle: "中文字幕", language: "chi", localPath: "/tmp/sub/dsub_2.ass" },
+        { id: "lsub_3", origin: "cinema", displayTitle: "冲突语言", language: "chi" },
+      ],
+    );
+    expect(disambiguated.map(t => t.source)).toEqual(["shared", "sidecar", "sidecar"]);
+
+    // postMpvProgress classifies permanent 400/415/422 separately from retryable 5xx failures.
+    const sample = {
+      type: "progress" as const,
+      track: { url: base, title: "T", tmdbId: 1, mediaType: "movie" as const, seasonNumber: 1, episodeNumber: 1 },
+      clientSessionId: "s1",
+      clientTimestampMs: 100,
+      event: "pause" as const,
+      positionSeconds: 120,
+      durationSeconds: 7200,
+      played: false,
+      ended: false,
+    };
+    expect((await postMpvProgress(sample, async () => new Response(null, { status: 400 }))).kind).toBe("permanent_failed");
+    expect((await postMpvProgress(sample, async () => new Response(null, { status: 422 }))).kind).toBe("permanent_failed");
+    expect((await postMpvProgress(sample, async () => new Response(null, { status: 503 }))).kind).toBe("failed");
+    expect((await postMpvProgress(sample, async () => new Response(null, { status: 403 }))).kind).toBe("denied");
   });
 });

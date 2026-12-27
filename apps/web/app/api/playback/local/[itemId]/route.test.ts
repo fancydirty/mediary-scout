@@ -101,21 +101,36 @@ describe("explicit desktop editions", () => {
   });
 
   it.each([true, false])("preserves the selected copy's error and never tombstones siblings (missing=%s)", async missing => {
-    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValueOnce(
-      missing ? new DriveFileNotFoundError("pan115", "file2") : new Error("upstream"),
-    );
+    if (missing) {
+      vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValue(new DriveFileNotFoundError("pan115", "file2"));
+    } else {
+      vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValueOnce(new Error("upstream"));
+    }
     expect((await open()).status).toBe(missing ? 404 : 502);
-    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(1);
+    // R6.08: host confirms missing via a second fresh non-cached upstream resolution before tombstoning.
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(missing ? 2 : 1);
     expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledTimes(missing ? 1 : 0);
     if (missing) expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledWith(expect.objectContaining({ storageId: "second", fileId: "file2" }));
   });
 
-  it("does not follow proxy failover after an explicitly chosen stream disappears", async () => {
-    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false });
+  it("confirms missing twice before tombstoning an explicitly chosen proxy stream", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink)
+      .mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false })
+      .mockRejectedValueOnce(new DriveFileNotFoundError("pan115", "file2"));
     vi.spyOn(proxy, "streamProxiedDownload").mockRejectedValueOnce(new DriveFileNotFoundError("pan115", "file2"));
     expect((await open()).status).toBe(404);
-    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(1);
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(2);
     expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves copy and returns 502 on transient confirm error after proxy DriveFileNotFoundError", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink)
+      .mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false })
+      .mockRejectedValueOnce(new Error("transient upstream error"));
+    vi.spyOn(proxy, "streamProxiedDownload").mockRejectedValueOnce(new DriveFileNotFoundError("pan115", "file2"));
+    expect((await open()).status).toBe(502);
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledTimes(2);
+    expect(repo.markEpisodeCopyFileMissing).not.toHaveBeenCalled();
   });
 
   it("allows the selected file and preserves ordinary playback failover", async () => {

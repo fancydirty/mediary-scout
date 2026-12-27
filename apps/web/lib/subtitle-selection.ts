@@ -62,12 +62,16 @@ export function playbackSubtitles(
 }
 
 export function desktopSubtitle(s: MediaSheetSubtitle) {
+  const origin =
+    s.origin === "cinema" || s.origin === "local" || s.origin === "session" ? s.origin : undefined;
   return {
     id: s.id,
     ext: s.ext,
     language: s.language,
     displayTitle: subtitleLabel(s),
     isDefault: s.userDefault ?? s.isDefault,
+    ...(origin ? { origin } : {}),
+    ...(typeof s.syncPending === "boolean" ? { syncPending: s.syncPending } : {}),
     ...(s.variant ? { variant: s.variant } : {}),
     ...(s.isForced ? { isForced: true } : {}),
     ...(s.isHearingImpaired ? { isHearingImpaired: true } : {}),

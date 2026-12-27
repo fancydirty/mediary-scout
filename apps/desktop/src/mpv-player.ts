@@ -127,7 +127,7 @@ export interface MpvProgressEvent {
 }
 
 export interface MpvUiEvent {
-  type: "started" | "progress" | "progress-saved" | "ended" | "error";
+  type: "started" | "progress" | "progress-saved" | "progress-save-failed" | "ended" | "error";
   receipt?: PlaybackReceipt;
   clientSessionId?: string;
   title?: string;
@@ -152,9 +152,9 @@ const MIN_TRACKED_DURATION_SECONDS = 60;
 export async function postMpvProgress(
   sample: MpvProgressEvent,
   send: (body: string) => Promise<Response>,
-): Promise<{ kind: "denied" | "failed" | "ignored" } | { kind: "committed"; receipt: PlaybackReceipt }> {
+): Promise<{ kind: "denied" | "failed" | "permanent_failed" | "ignored" } | { kind: "committed"; receipt: PlaybackReceipt }> {
   const { track, clientSessionId, clientTimestampMs, event, positionSeconds, durationSeconds } = sample;
-  if (!track?.tmdbId || !track.mediaType) return { kind: "failed" };
+  if (!track?.tmdbId || !track.mediaType) return { kind: "permanent_failed" };
   const { tmdbId, mediaType } = track;
   const seasonNumber = mediaType === "movie" ? 1 : track.seasonNumber ?? 1;
   const episodeNumber = mediaType === "movie" ? 1 : track.episodeNumber ?? 1;
@@ -163,7 +163,9 @@ export async function postMpvProgress(
       positionSeconds, durationSeconds, event, clientSessionId, clientTimestampMs }));
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      return { kind: [401, 402, 403].includes(response.status) ? "denied" : "failed" };
+      if ([401, 402, 403].includes(response.status)) return { kind: "denied" };
+      if ([400, 415, 422].includes(response.status)) return { kind: "permanent_failed" };
+      return { kind: "failed" };
     }
     const saved = await response.json();
     if (saved?.ok !== true) return { kind: "failed" };
@@ -1814,6 +1816,14 @@ export class MpvPlayerManager {
       signal: abortController.signal, state, live, title: () => activeTrack.title,
       controls: () => ({ speed, off: manualSubtitle === null || subtitlePreference === "off", entry }),
       defaultSubtitlesOff: () => subtitlePreference === "off",
+      subtitleSourceHints: () => (activeTrack.localSubtitles ?? []).map(s => ({
+        ...(s.id ? { id: s.id } : {}),
+        ...(s.origin ? { origin: s.origin } : {}),
+        ...(s.syncPending !== undefined ? { syncPending: s.syncPending } : {}),
+        displayTitle: s.displayTitle,
+        language: s.language,
+        localPath: s.localPath,
+      })),
       savedAudioPreference: (track) => options.audioPreferences?.get(track),
       loadfileIndex: () => hasLoadfileIndex,
       beforeReplace: () => {

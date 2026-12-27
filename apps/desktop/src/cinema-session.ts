@@ -1,7 +1,7 @@
 import { selectEpisode, type CinemaCatalog, type CinemaResolver, type CinemaSelection, type ResolvedCinemaTrack } from "./cinema-catalog.js";
 import { choosePreferredAudioTrack, extractAudioPreference, type AudioPreferenceInput } from "./audio-preferences.js";
 import { loadCinemaFile, matchAudioTrack, needsCutChoice, type LoadedCinemaFile } from "./cinema-load.js";
-import { CinemaOsc, cinemaSnapshot, displayTracks, type OscIntent, type SessionEpisodeProgress } from "./mpv-osc.js";
+import { CinemaOsc, cinemaSnapshot, displayTracks, type OscIntent, type SessionEpisodeProgress, type SubtitleSourceHint } from "./mpv-osc.js";
 import type { MpvIpcClient, MpvSessionState } from "./mpv-player.js";
 import { CinemaStills, type CinemaArt } from "./cinema-stills.js";
 
@@ -18,6 +18,7 @@ type Hooks = {
   live: () => boolean;
   controls: () => Pick<Frozen, "speed" | "off" | "entry">;
   defaultSubtitlesOff?: () => boolean;
+  subtitleSourceHints?: () => readonly SubtitleSourceHint[];
   savedAudioPreference?: (track: ResolvedCinemaTrack["track"]) => AudioPreferenceInput | undefined;
   loadfileIndex?: () => boolean;
   beforeReplace: () => void;
@@ -72,7 +73,7 @@ export class CinemaSession {
   updateTracks(raw: unknown) {
     if (this.loading || this.finished) return;
     this.rawTracks = raw;
-    const tracks = displayTracks(raw);
+    const tracks = displayTracks(raw, this.h.subtitleSourceHints?.());
     if (JSON.stringify(tracks) === JSON.stringify(this.tracks)) return;
     this.tracks = tracks;
     this.publish();
@@ -245,7 +246,7 @@ export class CinemaSession {
         this.adopt(restored ? current : target);
         this.loading = false;
         this.rawTracks = loaded.tracks;
-        this.tracks = displayTracks(loaded.tracks);
+        this.tracks = displayTracks(loaded.tracks, this.h.subtitleSourceHints?.());
         this.publish();
         osc.result(requestId, restored ? { state: "failed", code: "restored" } : { state: "applied" });
       } finally {

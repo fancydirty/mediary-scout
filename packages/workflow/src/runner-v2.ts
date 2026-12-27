@@ -1638,11 +1638,30 @@ export async function runReplaceRequestV2AndPersist(
     ...(lockBindings ? { bindings: lockBindings } : {}),
   });
   allReplaceCopies.push(...lockCopies);
+  const replacedResults = (bridged.replacement?.results ?? []).filter((r) => r.outcome === "replaced");
+  const distinctNewDrives = [...new Set(replacedResults.map((r) => r.driveLabel?.trim()).filter((v): v is string => Boolean(v)))];
+  const singleReplacedSize = replacedResults.length === 1 && typeof replacedResults[0]?.sizeBytes === "number" && replacedResults[0].sizeBytes > 0
+    ? replacedResults[0].sizeBytes
+    : undefined;
   const enrichedReplaceNotifications = appendMultiDriveBreakdownToNotifications(
     stampNotifications(bridged.notifications, input.notice),
     bridged.touchedTargetDrives,
     allReplaceCopies,
-  );
+  ).map((n) => {
+    if (!n.report?.replaceContext) return n;
+    const isReplaced = n.report.status === "replaced" || n.report.status === "partial";
+    return {
+      ...n,
+      report: {
+        ...n.report,
+        replaceContext: {
+          ...n.report.replaceContext,
+          ...(isReplaced && distinctNewDrives.length === 1 ? { newDriveLabel: distinctNewDrives[0]! } : {}),
+          ...(isReplaced && singleReplacedSize !== undefined ? { newSizeBytes: singleReplacedSize } : {}),
+        },
+      },
+    };
+  });
   const held = await saveRunRecord(
     { ...input, now },
     bridged.status,
@@ -1843,7 +1862,9 @@ export async function runStagingRecoveryV2AndPersist(
  * work the user has just untracked.
  */
 export interface HeldLockRun {
-  finishLockRun: () => Promise<void>;
+  finishLockRun: (
+    transformNotifications?: (notifications: NotificationEvent[]) => Promise<NotificationEvent[]> | NotificationEvent[],
+  ) => Promise<void>;
 }
 
 /** The run fields a record builder fills in; the builder adds the run's identity. */
@@ -1864,7 +1885,12 @@ async function saveRunRecord(
   notifications: NotificationEvent[],
   record: (run: RunRecordFields, notifications: NotificationEvent[]) => PersistWorkflowRunSnapshotInput,
 ): Promise<Partial<HeldLockRun>> {
-  const terminal = () => input.repository.saveWorkflowRunSnapshot(record({ status, finishedAt: input.now() }, notifications));
+  const terminal = async (
+    transformNotifications?: (notifications: NotificationEvent[]) => Promise<NotificationEvent[]> | NotificationEvent[],
+  ) => {
+    const finalNotifications = transformNotifications ? await transformNotifications(notifications) : notifications;
+    await input.repository.saveWorkflowRunSnapshot(record({ status, finishedAt: input.now() }, finalNotifications));
+  };
   if (!input.holdLockOpen) {
     await terminal();
     return {};
@@ -2132,11 +2158,21 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       replacedMovieResult.sizeBytes > 0
         ? { fileCount: 1, totalBytes: replacedMovieResult.sizeBytes }
         : {};
+    const nextReplaceContext = n.report.replaceContext
+      ? {
+          ...n.report.replaceContext,
+          ...(n.report.status === "replaced" && movieDriveLabels[0] ? { newDriveLabel: movieDriveLabels[0] } : {}),
+          ...(n.report.status === "replaced" && "totalBytes" in nextSize && nextSize.totalBytes
+            ? { newSizeBytes: nextSize.totalBytes }
+            : {}),
+        }
+      : undefined;
     const nextReport = {
       ...n.report,
       lines: nextLines,
       ...nextSize,
       ...(movieDriveLabels.length > 0 ? { driveLabels: [...new Set(movieDriveLabels)] } : {}),
+      ...(nextReplaceContext ? { replaceContext: nextReplaceContext } : {}),
     };
     return {
       ...n,

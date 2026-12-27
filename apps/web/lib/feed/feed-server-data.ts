@@ -4,6 +4,7 @@ import {
   isUserVisibleWorkflowKind,
   isTmdbEnrichmentFresh,
   landedSize,
+  userMessageDrive,
   type NotificationEvent,
   type TmdbEnrichmentRecord,
   type TmdbEnrichmentTarget,
@@ -17,7 +18,7 @@ import {
 import { readViewerFeedDigest } from "../sync/viewer-activity";
 import { canManageCinema } from "../sync/access";
 import { mergeViewerTimeline } from "./viewer-timeline";
-import { indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
+import { formatReplaceOutcomeCopy, indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import type { CueNotice } from "@media-track/workflow/sync";
 import { readyCueNotice } from "../cue/ready-notice";
 import { legacyBrainDocs } from "../cue/brain-files";
@@ -708,9 +709,13 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       }
 
       const anyAcquired = latestPerDrive.some((it) => it.report?.status === "acquired");
-      const anyReplaced = latestPerDrive.some(
-        (it) => it.report?.status === "replaced" || it.kind === "replacement_done",
-      );
+      const isReplaceResult = (it: NotificationEvent) =>
+        it.report?.status !== "no_coverage" &&
+        it.kind !== "no_coverage" &&
+        (it.report?.status === "replaced" ||
+          it.kind === "replacement_done" ||
+          (it.report?.status === "partial" && Boolean(it.report?.replaceContext)));
+      const anyReplaced = latestPerDrive.some(isReplaceResult);
       const cleanAiringItems = latestPerDrive.filter(
         (it) =>
           it.report?.status === "airing" &&
@@ -830,8 +835,27 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
               (it.report?.newlyObtained?.length ?? 0) > 0,
           )?.report ?? latest.report;
 
+        const arrival = landedRuns[0] ?? latest;
+        const recovery = landedRuns.find(n => history.previous.has(n.id));
+        const earlierMiss = recovery && history.previous.get(recovery.id);
+        const filled = earlierMiss && history.recoveryFor(earlierMiss.id);
+        const closed = !!filled && shanghaiDateKeyFromIso(filled.createdAt) === dateKey && !missingBadge;
+
         if (anyReplaced) {
+          const replaceNotice = latestPerDrive.find(isReplaceResult);
+          const linkedMiss = replaceNotice ? history.previous.get(replaceNotice.id) : undefined;
+          const linkedFilled = linkedMiss ? history.recoveryFor(linkedMiss.id) : undefined;
+          const replaceComplete =
+            replaceNotice?.report?.status === "partial"
+              ? false
+              : linkedMiss
+                ? Boolean(linkedFilled && shanghaiDateKeyFromIso(linkedFilled.createdAt) === dateKey && !missingBadge)
+                : !missingBadge;
+          const replaceCopy = replaceNotice
+            ? formatReplaceOutcomeCopy(replaceNotice, { miss: linkedMiss, complete: replaceComplete })
+            : null;
           const repLine =
+            replaceCopy ||
             primaryRep?.lines.find((l) => l.trim() && !/^跨盘分布[：:]/.test(l.trim()))?.trim() ||
             "已更换片源";
           summary = repLine;
@@ -857,13 +881,11 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           summary = cleanFirstLine || latest.body.trim() || "已同步至最新集数";
         }
 
-        const arrival = landedRuns[0] ?? latest;
-        const recovery = landedRuns.find(n => history.previous.has(n.id));
-        const earlierMiss = recovery && history.previous.get(recovery.id);
-        const filled = earlierMiss && history.recoveryFor(earlierMiss.id);
-        const closed = !!filled && shanghaiDateKeyFromIso(filled.createdAt) === dateKey && !missingBadge;
-        const followUp = earlierMiss && recovery
+        const rawFollowUp = earlierMiss && recovery
           ? recoveryNote(earlierMiss, closed ? filled : recovery, shanghaiDateKeyFromIso, shanghaiTimeLabelFromIso, closed)
+          : null;
+        const followUp = rawFollowUp && rawFollowUp !== summary && !(anyReplaced && resolvedMediaType === "movie")
+          ? rawFollowUp
           : null;
         if (followUp && addedBadge && !anyReplaced) {
           summary = summary.replace(/^新增 /, closed ? "已补齐 " : "补到 ");
@@ -922,7 +944,19 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
               : "partial";
 
       let agentLines = collectProblemLines(latestPerDrive);
-      if (agentLines.length === 0) {
+      const replaceItems = latestPerDrive.filter((it) => formatReplaceOutcomeCopy(it) !== null);
+      if (replaceItems.length > 0) {
+        const otherItems = latestPerDrive.filter((it) => !replaceItems.includes(it));
+        const merged: string[] = [];
+        for (const it of replaceItems) {
+          const line = formatReplaceOutcomeCopy(it)!;
+          if (!merged.includes(line)) merged.push(line);
+        }
+        for (const line of collectProblemLines(otherItems)) {
+          if (!merged.includes(line)) merged.push(line);
+        }
+        agentLines = merged;
+      } else if (agentLines.length === 0) {
         agentLines = [
           attKind === "no_coverage"
             ? "暂未搜到可用片源，后续巡检继续跟进"
@@ -935,12 +969,17 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       const recovered = history.recoveryFor(latest.id);
       const resolved = recovered && latestPerDrive.every(n => n === latest || history.recoveryFor(n.id));
       if (resolved && recovered) {
-        const iso = shanghaiDateKeyFromIso(recovered.createdAt)!;
-        const when = `${Number(iso.slice(5,7))}月${Number(iso.slice(8,10))}日 ${shanghaiTimeLabelFromIso(recovered.createdAt)}`;
-        const reason = attKind === "no_coverage" ? "当时未找到合适片源" : attKind === "transfer_failed" ? "当时转存未成功" : "当时未收齐";
-        const gaps = collapseToRanges(reportedMissingEpisodes(latest.report).map(code=>formatDisplayEpisodeCode(code,seasonNum)));
-        const scope = gaps.length ? gaps.join("、") + " · " : "";
-        agentLines = [`${scope}${reason}，随后已${resolvedMediaType === "movie" ? "入库" : "补齐"} · ${when}`];
+        const replaceResolved = formatReplaceOutcomeCopy(recovered, { miss: latest, complete: true });
+        if (replaceResolved) {
+          agentLines = [replaceResolved];
+        } else {
+          const iso = shanghaiDateKeyFromIso(recovered.createdAt)!;
+          const when = `${Number(iso.slice(5,7))}月${Number(iso.slice(8,10))}日 ${shanghaiTimeLabelFromIso(recovered.createdAt)}`;
+          const reason = attKind === "no_coverage" ? "当时未找到合适片源" : attKind === "transfer_failed" ? "当时转存未成功" : "当时未收齐";
+          const gaps = collapseToRanges(reportedMissingEpisodes(latest.report).map(code=>formatDisplayEpisodeCode(code,seasonNum)));
+          const scope = gaps.length ? gaps.join("、") + " · " : "";
+          agentLines = [`${scope}${reason}，随后已${resolvedMediaType === "movie" ? "入库" : "补齐"} · ${when}`];
+        }
         retriableRunId = undefined;
       }
       const summary = agentLines.join(" · ");
@@ -1177,10 +1216,66 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     activeRunTmdbKeys.add(mediaNamespaceKey(ip.type, ip.tmdbId));
   }
 
+  // Reconcile `replaceContext.hasPending` against live pending_replacements & user_messages
+  // so withdrawn requests stop advertising "下次巡检继续找。".
+  const reconciledNotifications = isAuth && feedNotifications.some((n) => n.report?.replaceContext?.hasPending)
+    ? await (async () => {
+        const titleIdsByMedia = new Map<string, Set<string>>();
+        for (const st of lib.rawTrackedStates) {
+          const mKey = mediaNamespaceKey(st.title.type, st.title.tmdbId);
+          const bucket = titleIdsByMedia.get(mKey) ?? new Set<string>();
+          bucket.add(st.title.id);
+          titleIdsByMedia.set(mKey, bucket);
+        }
+        const scopeCache = new Map<string, boolean>();
+        const checkHasPending = async (n: NotificationEvent): Promise<boolean> => {
+          const rep = n.report;
+          const scopes = new Map<string, { accountId: string; drive: string; titleKey: string }>();
+          const titleIds =
+            rep?.tmdbId && rep.mediaType
+              ? [...(titleIdsByMedia.get(mediaNamespaceKey(rep.mediaType, rep.tmdbId)) ?? [])]
+              : [];
+          for (const titleKey of titleIds) {
+            const drive = userMessageDrive(n.connectedStorageId ?? null);
+            scopes.set(`${drive}\0${titleKey}`, { accountId, drive, titleKey });
+            if (drive !== "") scopes.set(`\0${titleKey}`, { accountId, drive: "", titleKey });
+          }
+          if (scopes.size === 0) return false;
+          for (const [cacheKey, scope] of scopes) {
+            let live = scopeCache.get(cacheKey);
+            if (live === undefined) {
+              const [pendingRows, msgs] = await Promise.all([
+                repo.listPendingReplacements(scope).catch(() => []),
+                repo.listUserMessages(scope).catch(() => []),
+              ]);
+              live = pendingRows.length > 0 || msgs.some((m) => m.status === "pending");
+              scopeCache.set(cacheKey, live);
+            }
+            if (live) return true;
+          }
+          return false;
+        };
+        return Promise.all(
+          feedNotifications.map(async (n) => {
+            if (!n.report?.replaceContext?.hasPending) return n;
+            const livePending = await checkHasPending(n);
+            if (livePending) return n;
+            return {
+              ...n,
+              report: {
+                ...n.report,
+                replaceContext: { ...n.report.replaceContext, hasPending: false },
+              },
+            };
+          }),
+        );
+      })()
+    : feedNotifications;
+
   const timelineDays = buildFeedTimelineDays({
     trackedStates: lib.rawTrackedStates,
     posterEntries: lib.posterEntries,
-    notifications: feedNotifications,
+    notifications: reconciledNotifications,
     retriableRunIds,
     driveLabelById,
     driveBrandById,

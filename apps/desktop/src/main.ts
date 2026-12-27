@@ -619,16 +619,49 @@ function registerMpvIpcHandlers(): void {
         }
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (serverAgentToken) headers.Authorization = `Bearer ${serverAgentToken}`;
-        const result = await postMpvProgress(ev, body => net.fetch(`${serverBaseUrl}api/playback/progress`, {
+        const sendOnce = () => postMpvProgress(ev, body => net.fetch(`${serverBaseUrl}api/playback/progress`, {
           method: "POST", headers, body, redirect: "manual",
           signal: AbortSignal.any([permit, AbortSignal.timeout(3_500)]),
         }));
-        if (applyingUpdate && ev.ended && (result.kind === "failed" || result.kind === "denied")) finalProgressFailed = true;
+        let result = await sendOnce();
+        // Bounded idempotent retry reusing the exact clientSessionId + clientTimestampMs
+        // on transient failures; never retry denial, permanent 4xx, or ignored receipts.
+        const maxAttempts = ev.ended ? 3 : 2;
+        for (let attempt = 1; result.kind === "failed" && attempt < maxAttempts && authorized(); attempt++) {
+          await new Promise<void>(resolve => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              permit.removeEventListener("abort", onAbort);
+              resolve();
+            }, attempt * 600);
+            timer.unref?.();
+            permit.addEventListener("abort", onAbort, { once: true });
+          });
+          if (!authorized()) break;
+          result = await sendOnce();
+        }
+        const isFailure = result.kind === "failed" || result.kind === "permanent_failed";
+        if (applyingUpdate && ev.ended && (isFailure || result.kind === "denied")) finalProgressFailed = true;
         if (!authorized()) return;
         if (result.kind === "denied") {
           authority.cutoff.invalidate();
-        } else if (result.kind === "failed") {
+        } else if (isFailure) {
           console.warn("[desktop] 未收到有效的本机播放进度回执");
+          if (activeSessionSeq === sessionSeq) {
+            sendMpvEventToRenderer({
+              type: "progress-save-failed",
+              ...(ev.track?.tmdbId ? { tmdbId: ev.track.tmdbId } : {}),
+              ...(ev.track?.mediaType ? { mediaType: ev.track.mediaType } : {}),
+              ...(ev.track?.seasonNumber !== undefined ? { seasonNumber: ev.track.seasonNumber } : {}),
+              ...(ev.track?.episodeNumber !== undefined ? { episodeNumber: ev.track.episodeNumber } : {}),
+              clientSessionId: ev.clientSessionId,
+              reason: ev.event,
+              message: "进度保存失败，请检查网络连接",
+            });
+          }
         } else if (result.kind === "committed" && activeSessionSeq === sessionSeq) {
           sendMpvEventToRenderer({ type: "progress-saved", receipt: result.receipt, reason: ev.event });
         }

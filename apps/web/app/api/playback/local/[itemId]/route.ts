@@ -1,9 +1,9 @@
-import { managedFor, mediaDenial, mediaSignal } from "../../../../../lib/sync/v2-access";
+import { managedFor, mediaDenial, mediaSignal, wakeProgressSync } from "../../../../../lib/sync/v2-access";
 import { connection, type NextRequest } from "next/server";
 import { decodeEmbyMediaSourceId, encodeEmbyMediaSourceId, isDriveFileNotFoundError, resolveScopedPlayback } from "@media-track/workflow";
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import { resolveIsDesktop } from "../../../../../lib/playback-mode";
-import { MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../../../lib/playback-response";
+import { confirmDriveFileMissing, MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../../../lib/playback-response";
 import { getDownloadLinkCache, getVirtualEmbyCatalogCache, resolveCachedDriveDownloadLink } from "../../../../../lib/virtual-emby-proxy";
 import { getWorkflowRepository, isRemoteRequest } from "../../../../../lib/workflow-runtime";
 
@@ -45,6 +45,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
       userAgent: request.headers.get("user-agent") ?? undefined, excludeCopyKeys,
     }, {
       repository, catalogCache: getVirtualEmbyCatalogCache(), allowProxyStreams: true,
+      canMutateInventory: !service?.attached || service.role === "host",
+      confirmFileMissing: input => confirmDriveFileMissing({ ...input, cache, signal, repository }),
+      onInventoryChanged: accountId => wakeProgressSync(repository, accountId),
       resolveDownloadLink: async input => {
         if (target && (input.storage.id !== target.storageId || input.fileId !== target.fileId)) {
           // Not a missing-file verdict. Never invalidate an unrequested copy.

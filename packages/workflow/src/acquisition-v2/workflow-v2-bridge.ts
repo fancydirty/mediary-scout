@@ -309,7 +309,16 @@ function buildNotification(input: {
     return {
       id: `notification_${workflowRunId}`,
       workflowRunId,
-      kind: report.status === "failed" ? "transfer_failed" : "replacement_done",
+      kind:
+        report.status === "failed"
+          ? "transfer_failed"
+          : report.status === "no_coverage"
+            ? "no_coverage"
+            : report.status === "partial"
+              ? "partial"
+              : report.status === "airing"
+                ? "episodes_restored"
+                : "replacement_done",
       title: report.titleName,
       body: formatReportPushText(report),
       createdAt: input.now(),

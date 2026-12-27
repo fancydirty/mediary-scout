@@ -6,6 +6,136 @@ import type { EpisodeAirDateLookup, FeedTimelineDay, EnrichedEpisodeAirInfo } fr
 const dateLabel = (iso: string) => `${Number(iso.slice(5, 7))}月${Number(iso.slice(8, 10))}日`;
 const keyFor = (title: string, season: number, episode: number) => `${title}:s${season}:e${episode}`;
 
+function formatGiB(bytes: number | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  const gib = bytes / (1024 ** 3);
+  if (gib >= 1) return `${gib.toFixed(2)} GiB`;
+  const mib = bytes / (1024 ** 2);
+  return `${Math.max(1, Math.round(mib))} MiB`;
+}
+
+function replaceLinkIds(notice: NotificationEvent): Set<string> {
+  const ctx = notice.report?.replaceContext;
+  const ids = new Set<string>();
+  if (ctx?.requestId?.trim()) ids.add(`req:${ctx.requestId.trim()}`);
+  if (ctx?.messageId?.trim()) ids.add(`msg:${ctx.messageId.trim()}`);
+  if (ctx?.originRunId?.trim()) ids.add(`run:${ctx.originRunId.trim()}`);
+  return ids;
+}
+
+function isReplaceNotice(notice: NotificationEvent): boolean {
+  if (notice.report?.status === "no_coverage" || notice.kind === "no_coverage") {
+    return Boolean(notice.report?.replaceContext);
+  }
+  return Boolean(
+    notice.kind === "replacement_done" ||
+      notice.report?.status === "replaced" ||
+      notice.report?.replaceContext,
+  );
+}
+
+function sameReplaceCause(miss: NotificationEvent, landed: NotificationEvent): boolean {
+  const missCtx = miss.report?.replaceContext;
+  const landedCtx = landed.report?.replaceContext;
+  if (landedCtx?.originRunId && landedCtx.originRunId === miss.workflowRunId) return true;
+  if (missCtx?.requestId && landedCtx?.requestId && missCtx.requestId === landedCtx.requestId) return true;
+  if (missCtx?.messageId && landedCtx?.messageId && missCtx.messageId === landedCtx.messageId) return true;
+  const a = replaceLinkIds(miss);
+  const b = replaceLinkIds(landed);
+  for (const id of a) if (b.has(id)) return true;
+  return false;
+}
+
+export function formatReplaceOutcomeCopy(
+  notice: NotificationEvent,
+  opts?: {
+    miss?: NotificationEvent | undefined;
+    complete?: boolean | undefined;
+  },
+): string | null {
+  const ctx = notice.report?.replaceContext;
+  const miss = opts?.miss;
+  const missCtx = miss?.report?.replaceContext;
+  if (!ctx && !missCtx) {
+    return null;
+  }
+  // Never infer that the original copy is still present from an older miss report;
+  // default to "unverified" unless the current notice explicitly verified originalStatus.
+  const mergedOriginalStatus = ctx?.originalStatus ?? "unverified";
+  const mergedOriginalDrive = (
+    ctx?.originalDriveLabel ??
+    (mergedOriginalStatus === "present" ? missCtx?.originalDriveLabel : undefined) ??
+    ""
+  ).trim();
+  const mergedOriginalSize = formatGiB(
+    ctx?.originalSizeBytes ?? (mergedOriginalStatus === "present" ? missCtx?.originalSizeBytes : undefined),
+  );
+  const newDrive = (ctx?.newDriveLabel ?? notice.report?.driveLabels?.[0] ?? "").trim();
+  const newSize = formatGiB(ctx?.newSizeBytes ?? notice.report?.totalBytes);
+  const hasPending = ctx?.hasPending ?? missCtx?.hasPending ?? false;
+  const withdrawn = ctx?.withdrawn ?? missCtx?.withdrawn ?? false;
+
+  if (notice.report?.status === "no_coverage" || notice.kind === "no_coverage") {
+    if (withdrawn) {
+      if (mergedOriginalStatus === "present") {
+        const origLabel = mergedOriginalDrive ? `${mergedOriginalDrive} 原版` : "原版";
+        return `换源请求已撤回，${origLabel}仍可看。`;
+      }
+      return "换源请求已撤回，不会继续查找。";
+    }
+    const retrySuffix = hasPending ? "下次巡检继续找。" : "";
+    if (mergedOriginalStatus === "present") {
+      const origLabel = mergedOriginalDrive ? `${mergedOriginalDrive} 原版` : "原版";
+      return `这次没找到更合适的版本，${origLabel}仍可看。${retrySuffix}`;
+    }
+    if (mergedOriginalStatus === "missing") {
+      return `这次没找到合适版本，且原版当前不可用。${retrySuffix}`;
+    }
+    return `这次没找到更合适的版本，原版状态暂未核实。${retrySuffix}`;
+  }
+
+  if (
+    notice.report?.status === "replaced" ||
+    notice.report?.status === "partial" ||
+    notice.kind === "replacement_done"
+  ) {
+    if (withdrawn) return "换源请求已撤回。";
+    const caused = Boolean(miss && sameReplaceCause(miss, notice));
+    const when = (ctx?.whenLabel?.trim() || (miss ? "上次" : "本次")).replace(/的$/, "");
+    const partial =
+      notice.report?.status === "partial" ||
+      opts?.complete === false ||
+      (notice.report?.realMissing?.length ?? 0) > 0;
+    const actionLabel = partial ? "部分完成" : "已完成";
+    let prefix = partial ? "换源部分完成。" : "换源已完成。";
+    if (caused) {
+      prefix = `${when}的换源请求${actionLabel}。`;
+    } else if (partial) {
+      prefix = "本次换源部分完成。";
+    }
+    const detailLine =
+      partial
+        ? notice.report?.lines?.find((l) => l.trim().includes("换好") || l.trim().includes("还在找") || l.trim().includes("未换"))?.trim()
+        : undefined;
+    const addedPart = detailLine
+      ? detailLine
+      : newDrive
+        ? `${newDrive}新增 ${newSize ? `${newSize} ` : ""}版本`
+        : `已新增 ${newSize ? `${newSize} ` : ""}版本`;
+    if (mergedOriginalStatus === "present") {
+      const origLabel = mergedOriginalDrive ? `${mergedOriginalDrive} 原版` : "原版";
+      const origSize = mergedOriginalSize ? ` ${mergedOriginalSize}` : "";
+      return `${prefix}${addedPart}，${origLabel}${origSize} 仍保留。`;
+    }
+    if (mergedOriginalStatus === "missing") {
+      return `${prefix}${addedPart}，原版已不可用。`;
+    }
+    return `${prefix}${addedPart}，原版状态暂未核实。`;
+  }
+
+  return null;
+}
+
 // Only exact coordinates can reconcile a miss. Display ranges and ambiguous
 // title-only notifications stay visible, but cannot resolve another receipt.
 function position(code: string, season: number | null) {
@@ -27,14 +157,14 @@ export function indexOutcomes(notices: readonly NotificationEvent[], dateOf: (at
   const resolved = new Map<string, NotificationEvent>();
   const previous = new Map<string, NotificationEvent>();
   const missing = new Map<string, string[]>();
-  const pending = new Map<string, Set<string>>();
+  const pendingMisses = new Map<string, NotificationEvent[]>();
   const record = (key: string, date: string) => {
     const item: Outcome = items.get(key) ?? { reported: new Set<string>() };
     item.reported.add(date);
     items.set(key, item);
     return item;
   };
-  // Input is newest first. Consume misses exactly once, in chronological order.
+  // Input is newest first. Consume misses independently per request id in chronological order.
   for (let i = notices.length - 1; i >= 0; i--) {
     const notice = notices[i]!;
     const report = notice.report,
@@ -64,19 +194,42 @@ export function indexOutcomes(notices: readonly NotificationEvent[], dateOf: (at
       if (movie || gaps.length === missed.length) missing.set(notice.id, gaps);
       for (const key of gaps) {
         record(key, date).lastMiss = notice;
-        const waits = pending.get(key) ?? new Set<string>();
-        waits.add(notice.id);
-        pending.set(key, waits);
+        const waits = pendingMisses.get(key) ?? [];
+        waits.push(notice);
+        pendingMisses.set(key, waits);
       }
     }
+    const addedAt = Date.parse(notice.createdAt);
+    const addedIsReplace = isReplaceNotice(notice);
     for (const key of added) {
       const item = record(key, date);
       item.latestArrival = notice;
-      if (item.lastMiss && Date.parse(item.lastMiss.createdAt) < Date.parse(notice.createdAt)) {
-        previous.set(notice.id, item.lastMiss);
-        for (const id of pending.get(key) ?? []) resolved.set(JSON.stringify([id, key]), notice);
-        pending.delete(key);
-        delete item.lastMiss;
+      const waits = pendingMisses.get(key);
+      if (!waits?.length) continue;
+      const matched: NotificationEvent[] = [];
+      const remaining: NotificationEvent[] = [];
+      for (const candidate of waits) {
+        const earlier = Date.parse(candidate.createdAt) < addedAt;
+        const missIsReplace = isReplaceNotice(candidate);
+        // Replace-request continuations require explicit causal linkage (requestId/messageId/originRunId).
+        // Never infer causality across unrelated acquisitions or different requests solely by title/day.
+        const causalOk = !(missIsReplace || addedIsReplace) || sameReplaceCause(candidate, notice);
+        if (earlier && causalOk) {
+          matched.push(candidate);
+        } else {
+          remaining.push(candidate);
+        }
+      }
+      if (matched.length > 0) {
+        previous.set(notice.id, matched[matched.length - 1]!);
+        for (const m of matched) resolved.set(JSON.stringify([m.id, key]), notice);
+        if (remaining.length > 0) {
+          pendingMisses.set(key, remaining);
+          item.lastMiss = remaining[remaining.length - 1]!;
+        } else {
+          pendingMisses.delete(key);
+          delete item.lastMiss;
+        }
       }
     }
   }
@@ -100,6 +253,10 @@ export function recoveryNote(
   timeOf: (at: string) => string | null,
   complete: boolean,
 ) {
+  if (isReplaceNotice(miss) || isReplaceNotice(landed)) {
+    const exact = formatReplaceOutcomeCopy(landed, { miss, complete });
+    if (exact) return exact;
+  }
   const first = dateOf(miss.createdAt),
     last = dateOf(landed.createdAt);
   const prefix = first && first !== last ? dateLabel(first) + " " : "";

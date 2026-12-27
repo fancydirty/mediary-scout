@@ -28,10 +28,24 @@ export function computeResumeFloorSeconds(durationSeconds: number): number {
   );
 }
 
+/** Integer tick equivalent of the >=90% completion threshold (zero floating-point error). */
+export function hasReachedWatchedThresholdTicks(positionTicks: bigint, durationTicks: bigint): boolean {
+  if (durationTicks <= BigInt(PLAYBACK_MIN_TRACKED_DURATION_SECONDS) * BigInt(PLAYBACK_TICKS_PER_SECOND)) {
+    return false;
+  }
+  if (positionTicks < 0n) return false;
+  return positionTicks * 10n >= durationTicks * 9n;
+}
+
 /** True when a watched ratio crosses the >=90% completion threshold (ignoring tiny <=60s clips). */
 export function hasReachedWatchedThreshold(positionSeconds: number, durationSeconds: number): boolean {
   if (!Number.isFinite(positionSeconds) || !Number.isFinite(durationSeconds)) return false;
-  if (durationSeconds <= PLAYBACK_MIN_TRACKED_DURATION_SECONDS) return false;
+  if (positionSeconds < 0 || durationSeconds <= PLAYBACK_MIN_TRACKED_DURATION_SECONDS) return false;
+  const posTicks = Math.round(positionSeconds * PLAYBACK_TICKS_PER_SECOND);
+  const durTicks = Math.round(durationSeconds * PLAYBACK_TICKS_PER_SECOND);
+  if (Number.isSafeInteger(posTicks) && Number.isSafeInteger(durTicks)) {
+    return hasReachedWatchedThresholdTicks(BigInt(posTicks), BigInt(durTicks));
+  }
   return positionSeconds / durationSeconds >= PLAYBACK_WATCHED_PCT;
 }
 
@@ -68,16 +82,13 @@ export function isMeaningfulResumePosition(positionSeconds: number, durationSeco
   return positionSeconds >= PLAYBACK_RESUME_MIN_SECONDS;
 }
 
-/** Already-watched titles can enter a new viewing cycle at 15s. Never
- * lower the initial resume floor for an ordinary first viewing. */
+/** True when an unwatched title has a meaningful resume checkpoint above the
+ * unified floor. Natural rewatches use the exact same floor as ordinary viewing. */
 export function hasPlaybackResume(row: {
   played: boolean; positionTicks: number; durationTicks: number; playCount?: number;
 }): boolean {
   const at = row.positionTicks / PLAYBACK_TICKS_PER_SECOND;
   const duration = row.durationTicks / PLAYBACK_TICKS_PER_SECOND;
   if (row.played) return false;
-  if (isMeaningfulResumePosition(at, duration)) return true;
-  return (row.playCount ?? 0) > 0 && at >= PLAYBACK_RESUME_MIN_SECONDS &&
-    duration > PLAYBACK_MIN_TRACKED_DURATION_SECONDS && !hasReachedWatchedThreshold(at, duration) &&
-    !shouldResetResumeOnStartup(at, duration);
+  return isMeaningfulResumePosition(at, duration);
 }

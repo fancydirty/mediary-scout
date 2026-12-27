@@ -6,6 +6,12 @@ export interface CinemaEdition {
   brandLabel: string;
   quality: string | null;
   sizeBytes: number | null;
+  codec?: string | null;
+  hdr?: string | null;
+  durationSeconds?: number | null;
+  durationDiffSeconds?: number | null;
+  cutEvidence?: string | null;
+  audioSummary?: string | null;
 }
 
 export interface CinemaEpisode {

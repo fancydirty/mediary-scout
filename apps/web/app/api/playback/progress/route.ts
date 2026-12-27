@@ -125,40 +125,17 @@ export async function POST(request: NextRequest) {
   }
 
   // Title-level watched toggle for multi-episode TV/anime (used by Spaces "标为已看 / 标为未看"):
-  // Updates every episode row consistently so unmarking never snaps back on reload.
+  // Updates every episode row consistently and retires writers in ONE atomic transaction so
+  // concurrent playback reports can never overwrite progress between update and invalidation.
   if (applyToTitle && mediaType !== "movie" && parsed.data.played !== undefined) {
     const targetPlayed = parsed.data.played;
     return withPlaybackTitle(signal ?? repo, { accountId, tmdbId, mediaType }, async () => {
       if (signal?.aborted) return changed();
       const nowIso = new Date().toISOString();
-      const existingRows = repo.listPlaybackProgress
-        ? (await repo.listPlaybackProgress(accountId, { tmdbId })).filter((r) => r.mediaType !== "movie")
-        : [];
-
-      let changedRows = false;
-      if (!targetPlayed) {
-        for (const row of existingRows) {
-          if (signal?.aborted) return changed();
-          // Skip timestamp-free Emby runtime placeholders with no viewing history to clear.
-          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
-          changedRows = true;
-          await repo.upsertPlaybackProgress!({
-            accountId,
-            tmdbId,
-            mediaType: row.mediaType,
-            seasonNumber: row.seasonNumber,
-            episodeNumber: row.episodeNumber,
-            positionTicks: 0,
-            durationTicks: row.durationTicks,
-            played: false,
-            playCount: row.playCount,
-            lastPlayedAt: nowIso,
-          });
-        }
-      } else {
+      let targets: Array<{ seasonNumber: number; episodeNumber: number }> = [];
+      if (targetPlayed) {
         const states = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
         const matchingStates = states.filter((s) => s.title.tmdbId === tmdbId && s.title.type !== "movie");
-        const targets: Array<{ seasonNumber: number; episodeNumber: number }> = [];
         const seenTargets = new Set<string>();
         for (const st of matchingStates) {
           for (const ep of st.episodes) {
@@ -178,28 +155,67 @@ export async function POST(request: NextRequest) {
           }
         }
         if (targets.length === 0) {
-          targets.push({ seasonNumber: 1, episodeNumber: 1 });
-        }
-        const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
-        for (const t of targets) {
-          if (signal?.aborted) return changed();
-          const prev = existingMap.get(`${t.seasonNumber}:${t.episodeNumber}`);
-          changedRows = true;
-          await repo.upsertPlaybackProgress!({
-            accountId,
-            tmdbId,
-            mediaType,
-            seasonNumber: t.seasonNumber,
-            episodeNumber: t.episodeNumber,
-            positionTicks: 0,
-            durationTicks: prev?.durationTicks ?? 0,
-            played: true,
-            playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
-            lastPlayedAt: nowIso,
-          });
+          targets = [{ seasonNumber: 1, episodeNumber: 1 }];
         }
       }
+      if (signal?.aborted) return changed();
 
+      let changedRows = false;
+      if (repo.markTitlePlaybackProgress) {
+        const marked = await repo.markTitlePlaybackProgress({
+          accountId,
+          mediaType,
+          tmdbId,
+          played: targetPlayed,
+          ...(targetPlayed ? { targets } : {}),
+          now: nowIso,
+        });
+        changedRows = marked.changed;
+      } else {
+        const existingRows = repo.listPlaybackProgress
+          ? (await repo.listPlaybackProgress(accountId, { tmdbId })).filter((r) => r.mediaType !== "movie")
+          : [];
+        if (!targetPlayed) {
+          for (const row of existingRows) {
+            if (signal?.aborted) return changed();
+            if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+            changedRows = true;
+            await repo.upsertPlaybackProgress!({
+              accountId,
+              tmdbId,
+              mediaType: row.mediaType,
+              seasonNumber: row.seasonNumber,
+              episodeNumber: row.episodeNumber,
+              positionTicks: 0,
+              durationTicks: row.durationTicks,
+              played: false,
+              playCount: row.playCount,
+              lastPlayedAt: nowIso,
+            });
+          }
+        } else {
+          const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+          for (const t of targets) {
+            if (signal?.aborted) return changed();
+            const prev = existingMap.get(`${t.seasonNumber}:${t.episodeNumber}`);
+            changedRows = true;
+            await repo.upsertPlaybackProgress!({
+              accountId,
+              tmdbId,
+              mediaType,
+              seasonNumber: t.seasonNumber,
+              episodeNumber: t.episodeNumber,
+              positionTicks: 0,
+              durationTicks: prev?.durationTicks ?? 0,
+              played: true,
+              playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
+              lastPlayedAt: nowIso,
+            });
+          }
+        }
+        if (signal?.aborted) return changed();
+        await repo.invalidatePlaybackWriters?.({ accountId, mediaType, tmdbId, now: nowIso });
+      }
       if (signal?.aborted) return changed();
       if (changedRows) {
         getVirtualEmbyCatalogCache().invalidate(accountId);
@@ -224,8 +240,9 @@ export async function POST(request: NextRequest) {
     seasonNumber: mediaType === "movie" ? 1 : seasonNumber,
     episodeNumber: mediaType === "movie" ? 1 : episodeNumber,
   };
-  const session = parsed.data.clientSessionId?.trim() || request.headers.get("x-mediary-session")?.trim().slice(0, 64)
-    || request.headers.get("user-agent")?.trim().slice(0, 64) || "default";
+  // Legacy clients omitting clientSessionId stay unsessioned (`undefined`); never
+  // synthesize a shared User-Agent/"default" session id that would permanently retire peers.
+  const session = parsed.data.clientSessionId?.trim() || request.headers.get("x-mediary-session")?.trim().slice(0, 64) || undefined;
   // Legacy watched toggles omit the event or send pause at zero. A player's
   // ordinary `played: false` sample is not an explicit request to clear history.
   const mark = parsed.data.played !== undefined && positionSeconds === 0 && (!event || event === "pause");

@@ -78,6 +78,13 @@ export interface CinemaWebPlayerNextEpisode {
   onPlay: () => void;
 }
 
+const SAVE_STATUS_STYLES: Record<"saved" | "retrying" | "failed", { className: string; label: string }> = {
+  failed: { className: "bg-[rgba(220,76,76,0.22)] text-[#ffd1d1]", label: "进度保存失败" },
+  retrying: { className: "bg-[rgba(245,180,65,0.2)] text-[#ffe3ad]", label: "正在重试保存…" },
+  saved: { className: "bg-[rgba(68,228,138,0.18)] text-[#87ffb5]", label: "已保存" },
+};
+const PROGRESS_POST_TIMEOUT_MS = 10_000;
+
 export interface MediaSourceOption {
   mediaSourceId: string;
   storageId: string;
@@ -85,6 +92,12 @@ export interface MediaSourceOption {
   brandLabel: string;
   quality: string | null;
   sizeBytes: number | null;
+  codec?: string | null;
+  hdr?: string | null;
+  durationSeconds?: number | null;
+  durationDiffSeconds?: number | null;
+  cutEvidence?: string | null;
+  audioSummary?: string | null;
 }
 
 export interface CinemaWebPlayerHandle {
@@ -253,6 +266,14 @@ export function CinemaWebPlayer({
   const [subtitleOpen, setSubtitleOpen] = useState(false);
   const [moreSubtitles, setMoreSubtitles] = useState(false);
   const [failedTracks, setFailedTracks] = useState<string[]>([]);
+  const [saveState, setSaveState] = useState<"idle" | "saved" | "retrying" | "failed">("idle");
+  const saveRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveReqSeqRef = useRef<number>(0);
+  const bgSaveTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const mountedRef = useRef<boolean>(true);
+  const onPlaybackRef = useRef(onPlayback);
+  onPlaybackRef.current = onPlayback;
   const [plainTrack, setPlainTrack] = useState<string>();
   const embedded = useEmbeddedTracks(videoRef, url);
   const playableSubs = useMemo(() => rankPlaybackSubtitles([...embedded, ...subtitles], prefs.subtitleLanguage),
@@ -365,6 +386,14 @@ export function CinemaWebPlayer({
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
+    if (saveRetryTimerRef.current) {
+      clearTimeout(saveRetryTimerRef.current);
+      saveRetryTimerRef.current = null;
+    }
+    if (saveStatusTimerRef.current) {
+      clearTimeout(saveStatusTimerRef.current);
+      saveStatusTimerRef.current = null;
+    }
   }, []);
 
   // Reset a new stream before its first media event, but retain position and captions on a source switch.
@@ -407,6 +436,8 @@ export function CinemaWebPlayer({
     setErrorBanner(null);
     setResumeBannerSeconds(null);
     setAutoAdvanceCountdown(null);
+    setSaveState("idle");
+    saveReqSeqRef.current += 1;
 
     if (isSourceSwitch) {
       setSubOffsetSec(loadSubOffsetForId(offsetKey(selectedSubId)));
@@ -488,44 +519,134 @@ export function CinemaWebPlayer({
       lastSyncAtRef.current = now;
       lastSentPositionRef.current = positionSeconds;
 
+      if (saveRetryTimerRef.current) {
+        clearTimeout(saveRetryTimerRef.current);
+        saveRetryTimerRef.current = null;
+      }
+      const reqSeq = ++saveReqSeqRef.current;
       const requestViewScope = viewScope;
       const requestViewGeneration = viewGeneration;
       const body = JSON.stringify({ ...item, positionSeconds, durationSeconds, event, clientTimestampMs: now, viewScope: requestViewScope });
-      // Keepalive requests still have a real response while the shell is mounted.
-      // Never promote a raw video clock or an ignored POST to a saved checkpoint.
-      void fetch("/api/playback/progress", {
-        method: "POST", headers: { "content-type": "application/json" }, body, keepalive,
-      }).then(async response => {
-        if (revokedRef.current) return;
-        const activeView = activeViewRef.current;
-        const sameView = activeView.viewScope === requestViewScope &&
-          activeView.viewGeneration === requestViewGeneration;
-        if (!response.ok) {
-          if (sameView && [401, 402, 403].includes(response.status)) {
-            window.dispatchEvent(new CustomEvent(PLAYBACK_CUTOFF_EVENT, {
-              detail: {
-                viewScope: requestViewScope,
-                ...(requestViewGeneration !== undefined ? { viewGeneration: requestViewGeneration } : {}),
-              },
-            }));
-          }
-          return;
-        }
-        const saved = await response.json().catch(() => null) as (PlaybackReceipt & { ok: boolean; ignored?: string }) | null;
-        if (saved?.ok !== true || saved.ignored || revokedRef.current || saved.clientSessionId !== clientSessionId ||
-            saved.clientTimestampMs !== now || saved.tmdbId !== tmdbId || saved.mediaType !== mediaType ||
-            saved.seasonNumber !== seasonNumber || saved.episodeNumber !== episodeNumber ||
-            typeof saved.played !== "boolean" || !Number.isFinite(Date.parse(saved.lastPlayedAt)) ||
-            ![saved.positionTicks, saved.durationTicks, saved.playCount, saved.progressPercent, saved.remainingMinutes]
-              .every(n => Number.isSafeInteger(n) && n >= 0)) return;
-        onPlayback?.({ kind: "saved", receipt: saved, event });
-      }).catch(() => {
-        if (keepalive && !revokedRef.current && typeof navigator !== "undefined") {
+      // Separate receipt delivery (still valid after switching episodes within the same view)
+      // from active-session UI state & retry timer ownership.
+      const isSameView = () => activeViewRef.current.viewScope === requestViewScope &&
+        activeViewRef.current.viewGeneration === requestViewGeneration;
+      const canDeliverReceipt = () => !revokedRef.current && isSameView();
+      const isActiveUi = () => mountedRef.current && !revokedRef.current &&
+        sessionRef.current === clientSessionId && saveReqSeqRef.current === reqSeq;
+      const sendBeaconFallback = () => {
+        if (keepalive && canDeliverReceipt() && typeof navigator !== "undefined") {
           navigator.sendBeacon?.("/api/playback/progress", new Blob([body], { type: "application/json" }));
         }
-      });
+      };
+      const scheduleRetry = (attempt: number) => {
+        if (attempt > 2) {
+          if (isActiveUi()) setSaveState("failed");
+          return;
+        }
+        if (!mountedRef.current) {
+          sendBeaconFallback();
+          return;
+        }
+        if (!keepalive && !isActiveUi()) return;
+        if (keepalive && !canDeliverReceipt()) return;
+        if (isActiveUi()) {
+          setSaveState("retrying");
+          if (saveRetryTimerRef.current) clearTimeout(saveRetryTimerRef.current);
+          saveRetryTimerRef.current = setTimeout(() => {
+            saveRetryTimerRef.current = null;
+            void attemptPost(attempt);
+          }, attempt * 1_500);
+          return;
+        }
+        const timer = setTimeout(() => {
+          bgSaveTimersRef.current.delete(timer);
+          void attemptPost(attempt);
+        }, attempt * 1_500);
+        bgSaveTimersRef.current.add(timer);
+      };
+      const attemptPost = async (attempt: number): Promise<void> => {
+        if (!keepalive && !isActiveUi()) return;
+        if (keepalive && !canDeliverReceipt()) return;
+        const timeoutController = new AbortController();
+        const timeoutTimer = setTimeout(() => timeoutController.abort(), PROGRESS_POST_TIMEOUT_MS);
+        try {
+          const response = await fetch("/api/playback/progress", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+            keepalive,
+            signal: timeoutController.signal,
+          });
+          if (!response.ok) {
+            if (isSameView() && [401, 402, 403].includes(response.status)) {
+              if (isActiveUi()) setSaveState("failed");
+              window.dispatchEvent(new CustomEvent(PLAYBACK_CUTOFF_EVENT, {
+                detail: {
+                  viewScope: requestViewScope,
+                  ...(requestViewGeneration !== undefined ? { viewGeneration: requestViewGeneration } : {}),
+                },
+              }));
+              return;
+            }
+            if (response.status === 409) {
+              if (isActiveUi()) setSaveState("failed");
+              return;
+            }
+            if (response.status === 408 || response.status === 429 || response.status >= 500) {
+              scheduleRetry(attempt + 1);
+              return;
+            }
+            if (isActiveUi()) setSaveState("failed");
+            return;
+          }
+          const saved = await response.json().catch(() => null) as (PlaybackReceipt & { ok: boolean; ignored?: string }) | null;
+          if (!saved || saved.ok !== true) {
+            scheduleRetry(attempt + 1);
+            return;
+          }
+          if (saved.ignored) {
+            // Never surface "已保存" for ignored writes, and clear any retrying spinner.
+            if (isActiveUi()) setSaveState("idle");
+            return;
+          }
+          if (saved.clientSessionId !== clientSessionId ||
+              saved.clientTimestampMs !== now || saved.tmdbId !== tmdbId || saved.mediaType !== mediaType ||
+              saved.seasonNumber !== seasonNumber || saved.episodeNumber !== episodeNumber ||
+              typeof saved.played !== "boolean" || typeof saved.lastPlayedAt !== "string" ||
+              !Number.isFinite(Date.parse(saved.lastPlayedAt)) ||
+              ![saved.positionTicks, saved.durationTicks, saved.playCount, saved.progressPercent, saved.remainingMinutes]
+                .every(n => Number.isSafeInteger(n) && n >= 0) ||
+              saved.progressPercent > 100 ||
+              (durationSeconds > 0 && saved.durationTicks <= 0) ||
+              (saved.durationTicks > 0 && saved.positionTicks > saved.durationTicks)) {
+            if (isActiveUi()) setSaveState("failed");
+            return;
+          }
+          if (canDeliverReceipt()) {
+            onPlaybackRef.current?.({ kind: "saved", receipt: saved, event });
+          }
+          if (isActiveUi()) {
+            setSaveState("saved");
+            if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
+            saveStatusTimerRef.current = setTimeout(() => {
+              saveStatusTimerRef.current = null;
+              if (isActiveUi()) setSaveState(prev => (prev === "saved" ? "idle" : prev));
+            }, 2_200);
+          }
+        } catch {
+          if (!mountedRef.current) {
+            sendBeaconFallback();
+            return;
+          }
+          scheduleRetry(attempt + 1);
+        } finally {
+          clearTimeout(timeoutTimer);
+        }
+      };
+      void attemptPost(0);
     },
-    [episodeNumber, isDemo, mediaType, onPlayback, seasonNumber, tmdbId, viewGeneration, viewScope],
+    [episodeNumber, isDemo, mediaType, seasonNumber, tmdbId, viewGeneration, viewScope],
   );
 
   useImperativeHandle(ref, () => ({
@@ -539,6 +660,7 @@ export function CinemaWebPlayer({
   // Navigation in the sheet flushes the previous item before changing src. Global event
   // listeners read the current item instead of flushing stale closures on episode changes.
   useLayoutEffect(() => {
+    mountedRef.current = true;
     const onPageHide = (e: PageTransitionEvent) => {
       if (!e.persisted) {
         flushLatestProgress();
@@ -552,6 +674,9 @@ export function CinemaWebPlayer({
     window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", onVisChange);
     return () => {
+      mountedRef.current = false;
+      for (const timer of bgSaveTimersRef.current) clearTimeout(timer);
+      bgSaveTimersRef.current.clear();
       window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onVisChange);
       flushLatestProgress();
@@ -1170,6 +1295,16 @@ export function CinemaWebPlayer({
                 <span className="hidden max-w-44 truncate text-xs text-white/75 sm:block">
                   {subtitleLabel(selectedSub)}
                   {subOffsetSec !== 0 ? ` (${subOffsetSec > 0 ? "+" : ""}${subOffsetSec.toFixed(2)}s)` : ""}
+                </span>
+              ) : null}
+              {saveState !== "idle" ? (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  data-save-status={saveState}
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${SAVE_STATUS_STYLES[saveState].className}`}
+                >
+                  {SAVE_STATUS_STYLES[saveState].label}
                 </span>
               ) : null}
             </div>

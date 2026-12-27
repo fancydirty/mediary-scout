@@ -3,6 +3,47 @@ import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
 export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
+import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
+
+function playbackTitleLockKey(accountId: string, mediaNamespace: "movie" | "tv", tmdbId: number): string {
+  return JSON.stringify([accountId, mediaNamespace, Math.trunc(tmdbId)]);
+}
+
+function playbackItemLockKey(
+  accountId: string,
+  mediaNamespace: "movie" | "tv",
+  tmdbId: number,
+  seasonNumber: number,
+  episodeNumber: number,
+): string {
+  return JSON.stringify([accountId, mediaNamespace, Math.trunc(tmdbId), Math.trunc(seasonNumber), Math.trunc(episodeNumber)]);
+}
+
+async function acquirePlaybackLocks(
+  client: PoolClient,
+  titleLocks: ReadonlyMap<string, "shared" | "exclusive">,
+  itemKeys: readonly string[],
+): Promise<void> {
+  // Always acquire title locks first (sorted), then item locks (deduped & sorted),
+  // so commitPlaybackReport, invalidatePlaybackWriters, markTitlePlaybackProgress,
+  // and commitSyncProjection share one deadlock-free lock hierarchy.
+  const sortedTitles = [...titleLocks.entries()].sort(([a], [b]) => a.localeCompare(b));
+  for (const [key, mode] of sortedTitles) {
+    const fn = mode === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
+    await client.query(`SELECT ${fn}(hashtextextended($1, 0))`, [key]);
+  }
+  const uniqueItems = [...new Set(itemKeys)].sort((a, b) => a.localeCompare(b));
+  for (const key of uniqueItems) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+  }
+}
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -353,6 +394,38 @@ const SCHEMA = `
     PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
   );
   ALTER TABLE playback_progress ADD COLUMN IF NOT EXISTS reset_at TEXT;
+  CREATE TABLE IF NOT EXISTS playback_writers (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    episode_number int NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    last_order bigint,
+    terminal boolean NOT NULL DEFAULT false,
+    resumed boolean NOT NULL DEFAULT false,
+    last_receipt_json text,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writer_sessions (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    episode_number int NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    last_order bigint,
+    terminal boolean NOT NULL DEFAULT false,
+    resumed boolean NOT NULL DEFAULT false,
+    retired boolean NOT NULL DEFAULT false,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id)
+  );
   CREATE TABLE IF NOT EXISTS sync_state (
     account_id TEXT NOT NULL, coll TEXT NOT NULL, logical_key TEXT NOT NULL,
     remote_rev INTEGER NOT NULL DEFAULT 0, local_hash TEXT NOT NULL, pushed_hash TEXT,
@@ -1518,6 +1591,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      const progressTargets = new Map<string, { ns: "movie" | "tv"; tmdbId: number; seasonNum: number; episodeNum: number }>();
+      const preservedWriterKeys = new Set(batch.preservePlaybackWriterKeys ?? []);
+      const titleLocks = new Map<string, "shared" | "exclusive">();
+      for (const change of batch.changes) {
+        if (change.table !== "playback_progress") continue;
+        for (const row of [change.before, change.after]) {
+          if (!row) continue;
+          const ns: "movie" | "tv" = row.media_type === "movie" ? "movie" : "tv";
+          const tmdbId = Math.trunc(Number(row.tmdb_id));
+          const seasonNum = ns === "movie" ? 1 : Math.trunc(Number(row.season_number));
+          const episodeNum = ns === "movie" ? 1 : Math.trunc(Number(row.episode_number));
+          const writerTargetKey = JSON.stringify([batch.accountId, ns, tmdbId, seasonNum, episodeNum]);
+          if (preservedWriterKeys.has(writerTargetKey)) continue;
+          const tKey = playbackTitleLockKey(batch.accountId, ns, tmdbId);
+          if (!titleLocks.has(tKey)) titleLocks.set(tKey, "shared");
+          const iKey = playbackItemLockKey(batch.accountId, ns, tmdbId, seasonNum, episodeNum);
+          progressTargets.set(iKey, { ns, tmdbId, seasonNum, episodeNum });
+        }
+      }
+      if (progressTargets.size > 0) {
+        await acquirePlaybackLocks(client, titleLocks, [...progressTargets.keys()]);
+      }
       if (batch.guard) {
         const lease = await client.query(
           "SELECT 1 FROM account_settings WHERE account_id = $1 AND key = $2 AND value = $3 FOR SHARE",
@@ -1547,6 +1642,24 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         if (statement.guardEmpty && result.rows.length) {
           await client.query("ROLLBACK");
           return null;
+        }
+      }
+      if (progressTargets.size > 0) {
+        const now = new Date().toISOString();
+        const sortedTargets = [...progressTargets.entries()].sort(([a], [b]) => a.localeCompare(b));
+        for (const [, target] of sortedTargets) {
+          await client.query(
+            "UPDATE playback_writer_sessions SET retired = true, updated_at = $6 " +
+              "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND retired = false",
+            [batch.accountId, target.ns, target.tmdbId, target.seasonNum, target.episodeNum, now],
+          );
+          await client.query(
+            "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+              "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+              "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+              "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+            [batch.accountId, target.ns, target.tmdbId, target.seasonNum, target.episodeNum, now],
+          );
         }
       }
       const next = { ...batch.expected };
@@ -2335,8 +2448,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     await this.ensureSchema();
+    let changed = false;
     await this.withTransaction(async (client) => {
       const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
       const state = await client.query<{payload: EpisodeState}>(
@@ -2346,6 +2460,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3 FOR UPDATE", params);
       const next = pruneMissingFile(rows[0], state.rows[0]?.payload, input.fileId);
       if (!next) return;
+      changed = true;
       const values = [...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt];
       if (rows.length) {
         await client.query("UPDATE episode_copies SET file_ids=$4::jsonb,file_status=$5,verified_at=$6 " +
@@ -2356,6 +2471,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           "VALUES ($1,$2,$3,$4::jsonb,$5,$6,$6,'') ON CONFLICT DO NOTHING", values);
       }
     });
+    return changed;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -2427,6 +2543,308 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         entry.resetAt !== undefined,
       ],
     );
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    await this.ensureSchema();
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const session = report.session?.trim() ? report.session.trim() : undefined;
+    return this.withTransaction(async (client) => {
+      // Lock/serialize writer state per canonical item key even before the first row exists.
+      // Shared title lock + exclusive item lock avoids deadlocks with title-level invalidation and sync projection.
+      const titleKey = playbackTitleLockKey(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId);
+      const itemKey = playbackItemLockKey(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber);
+      await acquirePlaybackLocks(client, new Map([[titleKey, "shared"]]), [itemKey]);
+      const writerRes = await client.query<{
+        account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+        source: "web" | "emby"; session_id: string; generation: string | number; last_order: string | number | null;
+        terminal: boolean; resumed: boolean; last_receipt_json: string | null; updated_at: string;
+      }>(
+        "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at " +
+          "FROM playback_writers WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 FOR UPDATE",
+        [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber],
+      );
+      const wRow = writerRes.rows[0];
+      const writer: PlaybackWriterRecord | null = wRow
+        ? {
+            accountId: wRow.account_id,
+            mediaNamespace: wRow.media_namespace,
+            tmdbId: Number(wRow.tmdb_id),
+            seasonNumber: Number(wRow.season_number),
+            episodeNumber: Number(wRow.episode_number),
+            source: wRow.source,
+            sessionId: wRow.session_id,
+            generation: Number(wRow.generation),
+            lastOrder: wRow.last_order === null ? null : Number(wRow.last_order),
+            terminal: Boolean(wRow.terminal),
+            resumed: Boolean(wRow.resumed),
+            lastReceiptJson: wRow.last_receipt_json,
+            updatedAt: wRow.updated_at,
+          }
+        : null;
+      let sessionState: PlaybackWriterSessionRecord | null = null;
+      if (session) {
+        const sRes = await client.query<{
+          account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+          source: "web" | "emby"; session_id: string; generation: string | number; last_order: string | number | null;
+          terminal: boolean; resumed: boolean; retired: boolean; updated_at: string;
+        }>(
+          "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at " +
+            "FROM playback_writer_sessions WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND source = $6 AND session_id = $7 FOR UPDATE",
+          [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, report.source, session],
+        );
+        const sRow = sRes.rows[0];
+        if (sRow) {
+          sessionState = {
+            accountId: sRow.account_id,
+            mediaNamespace: sRow.media_namespace,
+            tmdbId: Number(sRow.tmdb_id),
+            seasonNumber: Number(sRow.season_number),
+            episodeNumber: Number(sRow.episode_number),
+            source: sRow.source,
+            sessionId: sRow.session_id,
+            generation: Number(sRow.generation),
+            lastOrder: sRow.last_order === null ? null : Number(sRow.last_order),
+            terminal: Boolean(sRow.terminal),
+            resumed: Boolean(sRow.resumed),
+            retired: Boolean(sRow.retired),
+            updatedAt: sRow.updated_at,
+          };
+        }
+      }
+      const pRes = await client.query<PgPlaybackProgressRow>(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          "FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5 FOR UPDATE",
+        [report.item.accountId, wkey.tmdbId, report.item.mediaType, wkey.seasonNumber, wkey.episodeNumber],
+      );
+      const existing = pRes.rows[0] ? mapPgPlaybackProgressRow(pRes.rows[0]) : null;
+      const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+      if (decision.upsertRow) {
+        const entry = decision.upsertRow;
+        await client.query(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = EXCLUDED.position_ticks, duration_ticks = EXCLUDED.duration_ticks, " +
+            "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at, reset_at = " +
+            "CASE WHEN $12::boolean THEN EXCLUDED.reset_at ELSE playback_progress.reset_at END",
+          [
+            entry.accountId,
+            Math.trunc(entry.tmdbId),
+            entry.mediaType,
+            Math.trunc(entry.seasonNumber),
+            Math.trunc(entry.episodeNumber),
+            Math.max(0, Math.trunc(entry.positionTicks)),
+            Math.max(0, Math.trunc(entry.durationTicks)),
+            Boolean(entry.played),
+            Math.max(0, Math.trunc(entry.playCount)),
+            entry.lastPlayedAt,
+            entry.resetAt ?? null,
+            entry.resetAt !== undefined,
+          ],
+        );
+      }
+      if (decision.retirePreviousSession && writer?.sessionId) {
+        await client.query(
+          "UPDATE playback_writer_sessions SET retired = true, updated_at = $8 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND source = $6 AND session_id = $7",
+          [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, writer.source, writer.sessionId, report.now],
+        );
+      }
+      if (decision.retirePendingSessions) {
+        await client.query(
+          "UPDATE playback_writer_sessions SET retired = true, updated_at = $6 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 " +
+            "AND retired = false AND generation = 0 AND NOT (source = $7 AND session_id = $8)",
+          [
+            wkey.accountId,
+            wkey.mediaNamespace,
+            wkey.tmdbId,
+            wkey.seasonNumber,
+            wkey.episodeNumber,
+            report.now,
+            decision.nextWriter?.source ?? report.source,
+            decision.nextWriter?.sessionId ?? "",
+          ],
+        );
+      }
+      if (decision.nextSession) {
+        const s = decision.nextSession;
+        await client.query(
+          "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id) DO UPDATE SET " +
+            "generation = EXCLUDED.generation, last_order = EXCLUDED.last_order, terminal = EXCLUDED.terminal, resumed = EXCLUDED.resumed, retired = EXCLUDED.retired, updated_at = EXCLUDED.updated_at",
+          [s.accountId, s.mediaNamespace, s.tmdbId, s.seasonNumber, s.episodeNumber, s.source, s.sessionId, s.generation, s.lastOrder, s.terminal, s.resumed, s.retired, s.updatedAt],
+        );
+      }
+      if (decision.nextWriter) {
+        const w = decision.nextWriter;
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "source = EXCLUDED.source, session_id = EXCLUDED.session_id, generation = EXCLUDED.generation, last_order = EXCLUDED.last_order, " +
+            "terminal = EXCLUDED.terminal, resumed = EXCLUDED.resumed, last_receipt_json = EXCLUDED.last_receipt_json, updated_at = EXCLUDED.updated_at",
+          [w.accountId, w.mediaNamespace, w.tmdbId, w.seasonNumber, w.episodeNumber, w.source, w.sessionId, w.generation, w.lastOrder, w.terminal, w.resumed, w.lastReceiptJson, w.updatedAt],
+        );
+      }
+      return decision.result;
+    });
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    await this.ensureSchema();
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const hasExactItem = sNum !== undefined && eNum !== undefined;
+    const titleKey = playbackTitleLockKey(input.accountId, ns, tmdbId);
+    const clauses = ["account_id = $1", "media_namespace = $2", "tmdb_id = $3"];
+    const filterParams: Array<string | number> = [input.accountId, ns, tmdbId];
+    if (sNum !== undefined) {
+      filterParams.push(sNum);
+      clauses.push(`season_number = $${filterParams.length}`);
+    }
+    if (eNum !== undefined) {
+      filterParams.push(eNum);
+      clauses.push(`episode_number = $${filterParams.length}`);
+    }
+    const whereSql = clauses.join(" AND ");
+    const nowParam = `$${filterParams.length + 1}`;
+    await this.withTransaction(async (client) => {
+      if (hasExactItem) {
+        const itemKey = playbackItemLockKey(input.accountId, ns, tmdbId, sNum, eNum);
+        await acquirePlaybackLocks(client, new Map([[titleKey, "shared"]]), [itemKey]);
+        await client.query(
+          `UPDATE playback_writer_sessions SET retired = true, updated_at = ${nowParam} WHERE ${whereSql} AND retired = false`,
+          [...filterParams, input.now],
+        );
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+      } else {
+        await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+        await client.query(
+          `UPDATE playback_writer_sessions SET retired = true, updated_at = ${nowParam} WHERE ${whereSql} AND retired = false`,
+          [...filterParams, input.now],
+        );
+        await client.query(
+          `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = ${nowParam} WHERE ${whereSql}`,
+          [...filterParams, input.now],
+        );
+      }
+    });
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    await this.ensureSchema();
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const titleKey = playbackTitleLockKey(input.accountId, ns, tmdbId);
+    let changed = false;
+    await this.withTransaction(async (client) => {
+      await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+      const existingRes = await client.query<PgPlaybackProgressRow>(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          `FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND ${isMovie ? "media_type = 'movie'" : "media_type != 'movie'"} FOR UPDATE`,
+        [input.accountId, tmdbId],
+      );
+      const existingRows = existingRes.rows.map(mapPgPlaybackProgressRow);
+
+      if (!input.played) {
+        for (const row of existingRows) {
+          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+          changed = true;
+          await client.query(
+            "UPDATE playback_progress SET position_ticks = 0, played = false, last_played_at = $6 " +
+              "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5",
+            [input.accountId, tmdbId, row.mediaType, row.seasonNumber, row.episodeNumber, input.now],
+          );
+        }
+        await client.query(
+          "UPDATE playback_writer_sessions SET retired = true, updated_at = $4 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND retired = false",
+          [input.accountId, ns, tmdbId, input.now],
+        );
+        await client.query(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = $4 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3",
+          [input.accountId, ns, tmdbId, input.now],
+        );
+        return;
+      }
+
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      const touched = new Set<string>();
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        await client.query(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 0, $6, true, $7, $8, NULL) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = 0, duration_ticks = EXCLUDED.duration_ticks, played = true, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at",
+          [input.accountId, tmdbId, input.mediaType, sNum, eNum, prev?.durationTicks ?? 0, prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1, input.now],
+        );
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+        touched.add(`${sNum}:${eNum}`);
+      }
+      await client.query(
+        "UPDATE playback_writer_sessions SET retired = true, updated_at = $4 " +
+          "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND retired = false",
+        [input.accountId, ns, tmdbId, input.now],
+      );
+      const otherWriters = await client.query<{ season_number: number | string; episode_number: number | string }>(
+        "SELECT season_number, episode_number FROM playback_writers WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3",
+        [input.accountId, ns, tmdbId],
+      );
+      for (const w of otherWriters.rows) {
+        const sNum = Number(w.season_number);
+        const eNum = Number(w.episode_number);
+        if (touched.has(`${sNum}:${eNum}`)) continue;
+        await client.query(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = $6 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+      }
+    });
+    return { changed };
   }
 
   async getPlaybackProgress(input: {

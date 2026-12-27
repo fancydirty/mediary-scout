@@ -6,10 +6,12 @@ import { normalizePlayableSource } from "../components/media-sheet/playback-targ
 import type { WebPlaybackPreferences } from "./web-playback-preferences";
 
 type SubtitleRef = Pick<MediaSheetSubtitle, "id" | "ext" | "displayTitle" | "language" | "isDefault"
-  | "isForced" | "isHearingImpaired" | "variant">;
+  | "isForced" | "isHearingImpaired" | "variant" | "syncPending"> & {
+    origin?: "cinema" | "local" | "session";
+  };
 
 export interface DesktopMpvEvent {
-  type: "started" | "progress" | "progress-saved" | "ended" | "error";
+  type: "started" | "progress" | "progress-saved" | "progress-save-failed" | "ended" | "error";
   tmdbId?: number;
   mediaType?: "movie" | "tv" | "anime";
   seasonNumber?: number;
@@ -98,6 +100,12 @@ export function desktopCinema(
           brandLabel: normalized.brandLabel,
           quality: normalized.quality,
           sizeBytes: normalized.sizeBytes,
+          ...(normalized.codec ? { codec: normalized.codec } : {}),
+          ...(normalized.hdr ? { hdr: normalized.hdr } : {}),
+          ...(normalized.durationSeconds !== undefined ? { durationSeconds: normalized.durationSeconds } : {}),
+          ...(normalized.durationDiffSeconds !== undefined ? { durationDiffSeconds: normalized.durationDiffSeconds } : {}),
+          ...(normalized.cutEvidence ? { cutEvidence: normalized.cutEvidence } : {}),
+          ...(normalized.audioSummary ? { audioSummary: normalized.audioSummary } : {}),
         }];
       });
       const key = `${seasonNumber}:${episodeNumber}`;

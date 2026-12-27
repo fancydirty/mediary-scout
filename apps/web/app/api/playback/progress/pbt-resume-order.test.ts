@@ -81,7 +81,7 @@ it("a short E02 and startup noise never change the household E01 position, recen
     }), { numRuns: 32, examples: [[1440, 2 / 29.999], [7200, 1], [400, 1]] });
 });
 
-it("retains completion until an active 15s rewatch and wakes only for meaningful boundaries", async () => {
+it("retains completion until an active 30s rewatch, blocks isolated close, and wakes only for meaningful boundaries", async () => {
   await report("timeupdate", 29.999, 1);
   expect(wakeProgressSync).not.toHaveBeenCalled();
   await report("timeupdate", 30, 2);
@@ -93,28 +93,50 @@ it("retains completion until an active 15s rewatch and wakes only for meaningful
   }
   const watched = await current();
   expect(watched).toMatchObject({ played: true, playCount: 1, positionTicks: 0 });
-  await report("timeupdate", 14.999, 70);
+  for (const trial of [0, 2, 3, 5, 14.99, 15, 20, 29.99]) {
+    const res = await report("timeupdate", trial, 70 + Math.round(trial * 10), { clientSessionId: "probe_" + trial });
+    expect(res.ignored).toBe("below_floor");
+    expect(await current()).toEqual(watched);
+  }
+  // Isolated close on an already-played film must never open a rewatch even >= 30s.
+  expect((await report("close", 120, 400, { clientSessionId: "orphan_close" })).ignored).toBe("stale");
   expect(await current()).toEqual(watched);
   expect(wakeProgressSync).toHaveBeenCalledTimes(5);
-  const response = await report("timeupdate", 15, 71);
-  expect(response).toMatchObject({ played: false, playCount: 1, positionTicks: 15 * TICKS, progressPercent: 1 });
-  expect(continuation([response], [])).toMatchObject({ mode: "resume", startSeconds: 15 });
+  const response = await report("timeupdate", 30, 500, { clientSessionId: "rewatch_ok" });
+  expect(response).toMatchObject({ played: false, playCount: 1, positionTicks: 30 * TICKS, progressPercent: 2 });
+  expect(continuation([response], [])).toMatchObject({ mode: "resume", startSeconds: 30 });
   expect(wakeProgressSync).toHaveBeenCalledTimes(6);
-  await report("timeupdate", 16, 72);
-  expect((await current())?.positionTicks).toBe(16 * TICKS);
+  await report("timeupdate", 31, 501, { clientSessionId: "rewatch_ok" });
+  expect((await current())?.positionTicks).toBe(31 * TICKS);
   for (const [i, played] of [true, false, true, false].entries()) {
-    await report("pause", 0, 80 + i, { played, applyToTitle: i >= 2 });
+    await report("pause", 0, 520 + i, { played, applyToTitle: i >= 2, clientSessionId: "rewatch_ok" });
     expect(wakeProgressSync).toHaveBeenCalledTimes(i + 7);
   }
 });
 
+it("blocks late close/timeupdate/ended from retired session A even after >1,000 sessions replace it", async () => {
+  await report("timeupdate", 120, 1, { clientSessionId: "sessionA" });
+  for (let i = 1; i <= 1050; i++) {
+    await report("timeupdate", 150 + (i % 60), 10 + i, { clientSessionId: `session_${i}` });
+  }
+  await report("timeupdate", 320, 2000, { clientSessionId: "sessionB" });
+  expect((await current())?.positionTicks).toBe(320 * TICKS);
+  for (const [ev, pos, ts] of [["close", 75, 9999], ["timeupdate", 500, 10000], ["ended", 1440, 10001]] as const) {
+    expect((await report(ev, pos, ts, { clientSessionId: "sessionA" })).ignored).toBe("stale");
+    expect(await current()).toMatchObject({ positionTicks: 320 * TICKS, played: false, playCount: 0 });
+  }
+  // Active session B CAN actively seek backward to 75s.
+  await report("seek", 75, 2001, { clientSessionId: "sessionB" });
+  expect(await current()).toMatchObject({ positionTicks: 75 * TICKS, played: false });
+});
+
 it("serializes the database write itself, releases after failure and never acknowledges a failed write", async () => {
-  const write = repo.upsertPlaybackProgress.bind(repo);
+  const write = repo.commitPlaybackReport.bind(repo);
   let release!: () => void;
   const blocker = new Promise<void>(resolve => { release = resolve; });
-  const spy = vi.spyOn(repo, "upsertPlaybackProgress").mockImplementationOnce(async entry => {
+  const spy = vi.spyOn(repo, "commitPlaybackReport").mockImplementationOnce(async entry => {
     await blocker;
-    await write(entry);
+    return write(entry);
   });
   const first = report("pause", 75, 1);
   await vi.waitFor(() => expect(spy).toHaveBeenCalled());
@@ -152,11 +174,11 @@ it("does not interpret an ordinary false sample as a manual reset or accept a pr
   expect(wakeProgressSync).toHaveBeenCalledTimes(2);
 });
 
-it("keeps 20s on a backward web seek during a rewatch instead of restarting to zero", async () => {
+it("keeps 30s on a backward web seek during a long-film rewatch and restarts to zero below floor", async () => {
   await report("ended", 1440, 1);
-  await report("timeupdate", 45, 2);
-  await report("seek", 20, 3);
-  expect(await current()).toMatchObject({ played: false, playCount: 1, positionTicks: 20 * TICKS });
-  await report("seek", 10, 4);
+  await report("timeupdate", 45, 2, { clientSessionId: "rewatch" });
+  await report("seek", 30, 3, { clientSessionId: "rewatch" });
+  expect(await current()).toMatchObject({ played: false, playCount: 1, positionTicks: 30 * TICKS });
+  await report("seek", 20, 4, { clientSessionId: "rewatch" });
   expect(await current()).toMatchObject({ played: false, playCount: 1, positionTicks: 0 });
 });

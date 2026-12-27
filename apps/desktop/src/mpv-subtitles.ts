@@ -11,14 +11,20 @@ interface Metadata {
   isHearingImpaired?: boolean;
 }
 
+export type MpvSubtitleOrigin = "cinema" | "local" | "session";
+
 export interface MpvStructuredSubtitleRef extends Metadata {
   id: string;
   ext: string;
   displayTitle: string;
+  origin?: MpvSubtitleOrigin;
+  syncPending?: boolean;
 }
 
 export interface MpvLocalSubtitleFile extends Metadata {
   id?: string;
+  origin?: MpvSubtitleOrigin;
+  syncPending?: boolean;
   localPath: string;
   /** Main process only. A missing track must never hold up playback. */
   ready?: Promise<boolean>;
@@ -30,6 +36,10 @@ const validId = /^(?:lsub_[a-fA-F0-9]{16,64}|dsub_[A-Za-z0-9_-]{16,512})$/;
 
 function isVariant(value: unknown): value is Variant {
   return variants.some(v => v === value);
+}
+
+function isSubtitleOrigin(value: unknown): value is MpvSubtitleOrigin {
+  return value === "cinema" || value === "local" || value === "session";
 }
 
 export function sanitizePreferredSubtitleId(
@@ -56,6 +66,8 @@ export function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] |
       displayTitle: typeof rec.displayTitle === "string" ? rec.displayTitle.slice(0, 120) : "",
       language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "und",
       ...(isVariant(rec.variant) ? { variant: rec.variant } : {}),
+      ...(isSubtitleOrigin(rec.origin) ? { origin: rec.origin } : {}),
+      ...(typeof rec.syncPending === "boolean" ? { syncPending: rec.syncPending } : {}),
       ...(typeof rec.isDefault === "boolean" ? { isDefault: rec.isDefault } : {}),
       ...(typeof rec.isForced === "boolean" ? { isForced: rec.isForced } : {}),
       ...(typeof rec.isHearingImpaired === "boolean" ? { isHearingImpaired: rec.isHearingImpaired } : {}),

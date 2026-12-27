@@ -21,14 +21,21 @@ const local = (metadata: Partial<MpvLocalSubtitleFile> = {}): MpvLocalSubtitleFi
 it("the IPC boundary keeps known metadata, drops duplicate downloads and rejects untrusted fields", () => {
   const valid = {
     id: "lsub_0123456789abcdef", ext: "ass", language: "zh", variant: "bilingual",
-    displayTitle: "中英双语", isDefault: true, isForced: false, isHearingImpaired: true,
+    displayTitle: "中英双语", origin: "cinema", syncPending: true, isDefault: true, isForced: false, isHearingImpaired: true,
   };
   const id = "dsub_0123456789abcdef";
   expect(sanitizeSubtitleRefs([
     { ...valid, ext: "../bad" }, { ...valid, id: "../bad" }, null, [], false,
     { ...valid, ext: ".ASS", localPath: "/ignore", sid: 1, ready: false }, valid,
-    { id, variant: "zh-hant", isDefault: 1, isForced: "no", isHearingImpaired: {}, language: [] },
-  ])).toEqual([valid, { id, ext: "srt", language: "und", displayTitle: "" }]);
+    { id, variant: "zh-hant", origin: "drive", syncPending: "yes", isDefault: 1, isForced: "no", isHearingImpaired: {}, language: [] },
+    { id: "lsub_fedcba9876543210", origin: "session", syncPending: false },
+    { id: "lsub_1111222233334444", origin: "local" },
+  ])).toEqual([
+    valid,
+    { id, ext: "srt", language: "und", displayTitle: "" },
+    { id: "lsub_fedcba9876543210", ext: "srt", language: "und", displayTitle: "", origin: "session", syncPending: false },
+    { id: "lsub_1111222233334444", ext: "srt", language: "und", displayTitle: "", origin: "local" },
+  ]);
   expect(sanitizeSubtitleRefs(Array.from({ length: 20 }, (_, i) => ({ id: id + i })))).toHaveLength(12);
 });
 

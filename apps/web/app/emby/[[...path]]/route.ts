@@ -17,7 +17,7 @@ import {
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
 import { resolveIsDesktop } from "../../../lib/playback-mode";
-import { MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../lib/playback-response";
+import { confirmDriveFileMissing, MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../lib/playback-response";
 import { isDemoMode } from "../../../lib/demo-mode";
 import {
   ensureVirtualEmbyTmdbEnrichment,
@@ -244,6 +244,9 @@ async function dispatch(
         ensureTmdbEnrichment: ensureVirtualEmbyTmdbEnrichment,
         catalogCache,
         playbackSignal: managed?.signal,
+        canMutateInventory: !managedViewer,
+        confirmFileMissing: (input) => confirmDriveFileMissing({ ...input, cache, signal, repository }),
+        onInventoryChanged: accountId => wakeProgressSync(repository, accountId),
         onProgressBoundary: accountId => wakeProgressSync(repository, accountId),
       },
     ).catch((error: unknown) => {
@@ -358,6 +361,12 @@ async function dispatch(
         if (response) {
           if (allowsTailnetMedia(request.headers)) response.headers.set("x-mediary-video", "1");
           return response;
+        }
+        if (request.nextUrl.searchParams.get("strictSource") === "1") {
+          return NextResponse.json(
+            { error: "Selected media source is unavailable" },
+            { status: 404, headers: corsHeaders },
+          );
         }
         continue;
       }

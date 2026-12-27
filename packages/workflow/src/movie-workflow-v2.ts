@@ -272,7 +272,16 @@ function buildResult(input: {
     const notification: NotificationEvent = {
       id: `notification_${input.request.workflowRunId}`,
       workflowRunId: input.request.workflowRunId,
-      kind: report.status === "failed" ? "transfer_failed" : "replacement_done",
+      kind:
+        report.status === "failed"
+          ? "transfer_failed"
+          : report.status === "no_coverage"
+            ? "no_coverage"
+            : report.status === "partial"
+              ? "partial"
+              : report.status === "airing"
+                ? "episodes_restored"
+                : "replacement_done",
       title: t.title,
       body: formatReportPushText(report),
       createdAt: input.now(),

@@ -76,6 +76,12 @@ export interface EpisodeDriveBadge {
   fileId?: string;
   mediaSourceId?: string;
   playable?: boolean;
+  codec?: string | null;
+  hdr?: string | null;
+  durationSeconds?: number | null;
+  durationDiffSeconds?: number | null;
+  cutEvidence?: string | null;
+  audioSummary?: string | null;
 }
 
 export interface TitleHubEpisode extends EpisodeStatusCell {
@@ -298,7 +304,8 @@ function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | 
   return provider ?? "网盘";
 }
 
-type CopyFields = Pick<EpisodeCopy, "storageId" | "fileIds" | "sizeBytes" | "quality" | "fileStatus">;
+type CopyMetadata = Partial<Pick<EpisodeDriveBadge, "codec" | "hdr" | "durationSeconds" | "audioSummary">>;
+type CopyFields = Pick<EpisodeCopy, "storageId" | "fileIds" | "sizeBytes" | "quality" | "fileStatus"> & CopyMetadata;
 type RankedCopy = CopyFields & Pick<EpisodeCopy, "recordedAt">;
 type DetailSource = { source: RankedCopy; badge: EpisodeDriveBadge; copy?: EpisodeCopy };
 
@@ -338,12 +345,22 @@ export function createDetailSourceInventory(input: {
   const badgeFor = (copy: CopyFields, fileId?: string): EpisodeDriveBadge => {
     const storage = byId.get(copy.storageId)?.drive;
     const brandLabel = driveBrandShortLabel(storage?.provider);
+    const codec = typeof copy.codec === "string" && copy.codec.trim() ? copy.codec.trim() : undefined;
+    const hdr = typeof copy.hdr === "string" && copy.hdr.trim() ? copy.hdr.trim() : undefined;
+    const durationSeconds = typeof copy.durationSeconds === "number" && Number.isFinite(copy.durationSeconds) && copy.durationSeconds > 0
+      ? copy.durationSeconds
+      : undefined;
+    const audioSummary = typeof copy.audioSummary === "string" && copy.audioSummary.trim() ? copy.audioSummary.trim() : undefined;
     return {
       storageId: copy.storageId,
       ...(brandLabel ? { brandLabel } : {}),
       label: driveBadgeLabel(storage?.provider, storage?.label),
       sizeBytes: copy.sizeBytes,
       quality: copy.quality,
+      ...(codec ? { codec } : {}),
+      ...(hdr ? { hdr } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      ...(audioSummary ? { audioSummary } : {}),
       ...(copy.fileStatus ? { fileStatus: copy.fileStatus } : {}),
       ...(fileId ? { fileId, mediaSourceId: encodeEmbyMediaSourceId(copy.storageId, fileId) } : {}),
       playable: Boolean(fileId && copy.fileStatus !== "missing_on_drive" && isStoragePlayable(copy.storageId)),

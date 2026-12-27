@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
-  deleteLocalSubtitleFileAndRecord, type WorkflowRepository,
+  deleteLocalSubtitleFileAndRecord, writePlaybackReport, PLAYBACK_TICKS_PER_SECOND, type WorkflowRepository,
 } from "@media-track/workflow";
 import { advanceHlcLocal, runSyncCycle } from "@media-track/workflow/sync";
 import { Projection, entity } from "./projection";
@@ -740,5 +740,36 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     expect(await a.repo.getAccountSetting(accountId, "patrol_paused_tv_ids")).toBe("3");
     expect(JSON.parse((await a.repo.getAccountSetting(accountId, configKey))!).cursor).toBe(0);
     expect(await a.repo.getSyncStateRecord({ accountId, coll: "setting", logicalKey: "patrol_paused_tv_ids" })).toMatchObject({ remoteRev: 0 });
+  });
+
+  it("B1: RepositorySyncAdapter.loadCheckpoint backfilling resetAt after rewatch 30s does not retire the active playback writer", async () => {
+    const { a } = await setupSync();
+    await a.repo.setAccountSetting(accountId, configKey, JSON.stringify({ enabled: true, cursor: 0, hlc: null, incarnation: null }));
+    const movie = { accountId, tmdbId: 902211, mediaType: "movie" as const, seasonNumber: 1, episodeNumber: 1 };
+    await writePlaybackReport(a.repo, {
+      item: movie, source: "web", event: "ended", positionSeconds: 7200, durationSeconds: 7200,
+      session: "first", order: 1, now: "2026-12-26T00:01:00.000Z",
+    });
+    const adapter = new RepositorySyncAdapter(a.repo, accountId, "device-a");
+    await adapter.loadCheckpoint();
+    // Now rewatch to 30s and let loadCheckpoint() backfill local resetAt metadata.
+    const rewatch30 = await writePlaybackReport(a.repo, {
+      item: movie, source: "web", event: "timeupdate", positionSeconds: 30, durationSeconds: 7200,
+      session: "rewatch", order: 1, now: "2026-12-26T00:02:00.000Z",
+    });
+    expect(rewatch30.ignored).toBeUndefined();
+    await adapter.loadCheckpoint();
+    const rowAfterBackfill = await a.repo.getPlaybackProgress(movie);
+    expect(rowAfterBackfill?.resetAt).toBeTruthy();
+    // Same active session continues to 90s — must NOT be rejected as stale!
+    const rewatch90 = await writePlaybackReport(a.repo, {
+      item: movie, source: "web", event: "timeupdate", positionSeconds: 90, durationSeconds: 7200,
+      session: "rewatch", order: 2, now: "2026-12-26T00:03:00.000Z",
+    });
+    expect(rewatch90.ignored).toBeUndefined();
+    expect(await a.repo.getPlaybackProgress(movie)).toMatchObject({
+      positionTicks: 90 * PLAYBACK_TICKS_PER_SECOND,
+      played: false,
+    });
   });
 });

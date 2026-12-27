@@ -168,6 +168,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       }
     }
     const changedEpisodes = new Map<SyncStateWrite, string>();
+    const preservePlaybackWriterKeys: string[] = [];
     const household = this.household();
     const imports = new Map(this.origins.filter(r => r.origin === "local" && personal(r.coll, r.key))
       .map(r => [r.coll + "\0" + r.key, r.sourceRevision]));
@@ -212,6 +213,13 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           payload = { ...current, resetAt };
           projectionHash = payloadHash(payload);
           this.projection.apply("progress", { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload }, data);
+          if (data.row) {
+            const ns = data.row.media_type === "movie" ? "movie" : "tv";
+            const tmdbId = Math.trunc(Number(data.row.tmdb_id));
+            const seasonNumber = ns === "movie" ? 1 : Math.trunc(Number(data.row.season_number));
+            const episodeNumber = ns === "movie" ? 1 : Math.trunc(Number(data.row.episode_number));
+            preservePlaybackWriterKeys.push(JSON.stringify([this.accountId, ns, tmdbId, seasonNumber, episodeNumber]));
+          }
         }
       } else if (data.coll === "season" && prev?.payload) {
         // A later acquisition can replace the whole season record. Its folder
@@ -254,7 +262,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       writes.push(this.state(prior.coll, { logicalKey: prior.logicalKey, hlc: nextClock(), deviceId: this.deviceId, deleted: true, payload: null }, null,
         prior, prior.remoteRev, prior.pushedHash));
     }
-    if (writes.length || this.projection.changes().length) await this.commit(writes, { cursor, hlc, incarnation });
+    if (writes.length || this.projection.changes().length) {
+      await this.commit(writes, { cursor, hlc, incarnation }, undefined, preservePlaybackWriterKeys);
+    }
     return this.checkpoint;
   }
 
@@ -564,14 +574,24 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       ? [this.unlinkSubtitle(String(change.before.storage_key))] : []));
   }
 
-  private async commit(states: readonly SyncStateWrite[], checkpoint: SyncCheckpoint, configUpdate?: object) {
+  private async commit(
+    states: readonly SyncStateWrite[],
+    checkpoint: SyncCheckpoint,
+    configUpdate?: object,
+    preservePlaybackWriterKeys?: readonly string[],
+  ) {
     const config = this.config();
     // `before.account_settings` includes the config row, so the repository also
     // checks it in the same transaction as projections and the checkpoint.
     this.projection.settings.set(CONFIG_KEY, JSON.stringify({ ...config, ...checkpoint, incarnation: checkpoint.incarnation ?? null, ...configUpdate }));
     const refs = this.options?.managed ? sourceWrites(this.accountId, this.deviceId, states, this.projection, this.origins) : [];
-    const next = await this.repo.commitSyncProjection!({ accountId: this.accountId, expected: this.projection.before,
-      changes: this.projection.changes(), states: [...states, ...refs] });
+    const next = await this.repo.commitSyncProjection!({
+      accountId: this.accountId,
+      expected: this.projection.before,
+      changes: this.projection.changes(),
+      states: [...states, ...refs],
+      ...(preservePlaybackWriterKeys?.length ? { preservePlaybackWriterKeys } : {}),
+    });
     if (!next) {
       throw new SyncLocalRaceError();
     }

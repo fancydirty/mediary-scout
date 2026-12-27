@@ -18,16 +18,23 @@ local tick, hideTimer, telemetryTimer, noticeTimer, lastShade
 local invalidate, wake, render, setMenu, act, mouse, bindMouse, setNotice
 local active, stopped = false, false
 local white, muted, green, ink = "F6FCF9", "ADBFBA", "62F6AB", "0B1512"
-local brands = {
-    ["115 网盘"] = {"3162EF", "115"}, ["夸克网盘"] = {"7851EE", "夸"},
-    ["123 云盘"] = {"0D9867", "123"}, ["UC 网盘"] = {"058E9E", "UC"},
-    ["天翼云盘"] = {"CD304A", "翼"}, ["光鸭云盘"] = {"EA8114", "鸭"},
+local brandColors = {
+    ["115 网盘"] = "316CFF", ["夸克网盘"] = "6E56F5",
+    ["123 云盘"] = "1EB874", ["UC 网盘"] = "0FA8B8",
+    ["天翼云盘"] = "E54352", ["光鸭云盘"] = "F29B1D",
 }
 local speeds = {0.75, 1, 1.25, 1.5, 1.75, 2}
 local labels = {episode="选集", edition="版本", sub="字幕", audio="音轨", speed="倍速",
     confirm="版本", stats="播放信息", keys="快捷键"}
 local chinese = ({darwin="Hiragino Sans GB", windows="Microsoft YaHei", win32="Microsoft YaHei"})[mp.get_property("platform")] or "sans-serif"
 local function clamp(n, lo, hi) return max(lo, min(hi, n)) end
+local function approxWidth(s, size)
+    local total = 0
+    for c in tostring(s or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        total = total + size * (#c > 2 and 1.02 or c == " " and .32 or .62)
+    end
+    return total
+end
 local function stop(timer) if timer then timer:kill() end end
 local function current(list, id)
     for _, row in ipairs(list) do if row.choiceId == id then return row end end
@@ -189,12 +196,84 @@ local function icon(name,x,y,fg)
     end
 end
 
+-- Pure vector ASS geometric brand badges (derived from apps/web/public/brands/*.svg).
+-- Zero single-Chinese-character placeholders ("夸"/"翼"/"鸭"/"盘").
 local function brand(x,y,ed,r)
-    local b = brands[ed.brand] or {"2B7462","盘"}
-    box(x-r,y-r,2*r,2*r,r*.52,b[1])
-    box(x-r+1,y-r+1,2*r-2,r*.78,r*.45,"FFFFFF",.11,1.5)
-    outline(x-r,y-r,2*r,2*r,r*.52,"FFFFFF",.2,.7)
-    text(x,y,b[2],r*(#b[2] < 3 and .86 or .7),white,true,5)
+    local name = ed and ed.brand or ""
+    local bg = brandColors[name] or "2B7462"
+    local s = r / 16
+    local function px(vx) return x + (vx - 16) * s end
+    local function py(vy) return y + (vy - 16) * s end
+    local function vstroke(pts, fg, w, a)
+        local scaled = {}
+        for i=1,#pts,2 do
+            scaled[i] = (pts[i] - 16) * s
+            scaled[i+1] = (pts[i+1] - 16) * s
+        end
+        local d, half = assdraw.ass_new(), max(.65, (w or 2) * s / 2)
+        d:draw_start()
+        for i=1,#scaled,2 do
+            local sx, sy = x+scaled[i], y+scaled[i+1]
+            if i > 1 then
+                local qx, qy = x+scaled[i-2], y+scaled[i-1]
+                local dx, dy = sx-qx, sy-qy
+                local k = half / max(.001, math.sqrt(dx*dx + dy*dy))
+                dx, dy = -dy*k, dx*k
+                d:move_to(qx-dx,qy-dy); d:line_to(sx-dx,sy-dy)
+                d:line_to(sx+dx,sy+dy); d:line_to(qx+dx,qy+dy)
+            end
+            d:round_rect_cw(sx-half, sy-half, sx+half, sy+half, half)
+        end
+        d:draw_stop()
+        paint(d.text, fg or white, a or 1)
+    end
+    local function varc(cx, cy, rad, fromDeg, toDeg, fg, w, a)
+        local pts = {}
+        for i=0,20 do
+            local ang = math.rad(fromDeg + (toDeg - fromDeg) * i / 20)
+            pts[#pts+1] = cx + math.cos(ang) * rad
+            pts[#pts+1] = cy + math.sin(ang) * rad
+        end
+        vstroke(pts, fg or white, w or 2, a or 1)
+    end
+
+    box(x-r,y-r,2*r,2*r,r*.52,bg)
+    box(x-r+1,y-r+1,2*r-2,r*.78,r*.45,"FFFFFF",.14,1.2)
+    outline(x-r,y-r,2*r,2*r,r*.52,"FFFFFF",.24,.8)
+
+    if name == "115 网盘" then
+        text(x,y,"115",r*.78,white,true,5)
+    elseif name == "123 云盘" then
+        text(x,y,"123",r*.76,white,true,5)
+    elseif name == "UC 网盘" then
+        varc(10.75,16.8,3.6,0,180,white,2.4)
+        vstroke({7.15,11.6,7.15,16.8},white,2.4)
+        vstroke({14.35,11.6,14.35,16.8},white,2.4)
+        varc(21.2,16.05,4.15,35,325,white,2.4)
+    elseif name == "夸克网盘" then
+        varc(15.5,16.2,6.35,0,360,white,2.3)
+        vstroke({8.2,21.2,11.2,15.6,16.8,11.8,23.8,11.2},white,1.8,.9)
+        dot(px(15.5),py(16.2),2.1*s,white)
+        dot(px(23.8),py(10.8),1.6*s,"DDD6FE")
+    elseif name == "天翼云盘" then
+        dot(px(19.6),py(13.8),5.2*s,white,.46)
+        dot(px(11.1),py(18.3),3.9*s,white)
+        dot(px(16.0),py(15.8),5.2*s,white)
+        dot(px(21.1),py(18.4),3.7*s,white)
+        box(px(10.8),py(16.9),10.5*s,5.3*s,2.1*s,white)
+    elseif name == "光鸭云盘" then
+        dot(px(18.2),py(11.3),3.4*s,white)
+        dot(px(15.9),py(16.3),4.2*s,white)
+        dot(px(19.2),py(16.1),4.0*s,white)
+        dot(px(11.7),py(16.6),3.1*s,white)
+        box(px(12.2),py(15.4),7.2*s,4.6*s,2.2*s,white)
+        polygon(x,y,{(21.2-16)*s,(10.2-16)*s,(24.8-16)*s,(11.4-16)*s,(21.2-16)*s,(12.7-16)*s},white)
+        dot(px(18.8),py(10.7),0.95*s,"B84708")
+        vstroke({9.4,22.8,13.5,23.7,18.2,23.0,22.8,23.7},white,1.6,.82)
+    else
+        outline(x-r*.48,y-r*.34,r*.96,r*.68,r*.18,white,.9,1.2)
+        dot(x,y,r*.16,white,.9)
+    end
 end
 
 local function addHit(id,x,y,w,h,action,arg)
@@ -277,12 +356,12 @@ local function timeline(x1,x2,y,position,duration)
     local preview = (drag and drag.action=="timeline") or (not drag and hover=="timeline")
     local at=preview and clamp((props.mx-x1)/(x2-x1),0,1) or 0
     local play = (x2-x1)*clamp((drag and preview and duration*at or position)/max(1,duration),0,1)
-    local height = preview and 6 or 4
+    local height = preview and 7 or 4
     local function rail(w,fg,a) box(x1,y-height/2,w,height,height/2,fg,a) end
     rail(x2-x1,"FFFFFF",.22)
     if props.buffer and duration>0 then rail((x2-x1)*min(1,(position+props.buffer)/duration),"FFFFFF",.28) end
     if play>0 then box(x1,y-2,play,5,2,"23DB82",.25,5); rail(play,"43DC8A",1) end
-    dot(x1+play,y,10,white,.15); dot(x1+play,y,preview and 7 or 6,white)
+    dot(x1+play,y,10.5,white,.15); dot(x1+play,y,preview and 7.6 or 6.5,white)
     text(37,y,clock(position),13.5,white,true)
     text(W-37,y,duration>0 and "-"..clock(duration-position) or "—",13.5,white,true,6)
     if duration>0 then
@@ -308,20 +387,30 @@ local function mainControls()
     local s = scene.selection
     local ep = current(scene.episodes,s.episode)
     local ed = current(scene.editions,s.edition)
-    local top = props.fullscreen and 32 or 44
+    local top = props.fullscreen and 31.5 or 36
     local y = H-46
     local title = s.title
     if ep and not s.movie then title=title .. fmt("   ·   S%02d E%02d",ep.season,ep.episode) end
-    text(96,top,title,13.5,white,true,4,W-410)
+    text(37,top,title,13.5,white,true,4,W-310)
     if not menu then
-        local x=W-251
-        box(x,top-16,188,32,16,"0C1D1A",hover=="stats" and .97 or .84)
-        icon("signal",x+20,top,green)
-        text(x+68,top,rateText(),12,white,false,5)
-        dot(x+108,top,1.4,muted)
-        text(x+145,top,bufferText(),12,white,false,5)
+        local hasRate = props.rate and props.rate>0 and not props.pause
+        local hasBuf = props.buffer and props.buffer>=0
+        if hasRate or hasBuf then
+            local x=W-251
+            box(x,top-15.5,188,31,15.5,"0C1D1A",hover=="stats" and .97 or .84)
+            icon("signal",x+20,top,green)
+            text(x+68,top,rateText(),12,white,false,5)
+            dot(x+108,top,1.4,muted)
+            text(x+145,top,bufferText(),12,white,false,5)
+            addHit("stats",x,top-18,188,36,"menu","stats")
+        else
+            local x=W-145
+            box(x,top-15.5,82,31,15.5,"0C1D1A",hover=="stats" and .97 or .84)
+            icon("signal",x+20,top,green)
+            text(x+52,top,"信息",12,white,false,5)
+            addHit("stats",x,top-18,82,36,"menu","stats")
+        end
         icon("keys",W-37,top,hover=="keys" and green or white)
-        addHit("stats",x,top-18,188,36,"menu","stats")
         addHit("keys",W-57,top-18,40,36,"menu","keys")
     end
 
@@ -346,7 +435,8 @@ local function mainControls()
         end
         if ed then
             text(right-3,H-131,ed.brand,13.5,white,true,6)
-            local bx=right-3-71
+            local labelW = max(46, approxWidth(ed.brand, 13.5))
+            local bx=right-3-labelW-18
             brand(bx,H-131,ed,10.5)
             if #scene.editions>1 then addHit("source",bx-16,H-150,W-bx-10,38,"menu","edition") end
         end
@@ -355,6 +445,8 @@ local function mainControls()
         timeline(x1,x2,H-90,props["time-pos"] or 0,duration)
     end
 
+    local d = props["osd-dimensions"]
+    local compact = d ~= nil and d.w ~= nil and d.w <= 1040
     local function roundButton(id,name,x)
         if hover==id then dot(x,y,19,"FFFFFF",.12) end
         icon(name,x,y,white)
@@ -364,33 +456,35 @@ local function mainControls()
     dot(58,y,hover=="play" and 23 or 22,white)
     icon(s.finished and "replay" or props.pause and "play" or "pause",58,y,ink)
     addHit("play",34,y-24,48,48)
-    roundButton("back","back",115)
-    roundButton("forward","forward",163)
-    local vx=215
-    if s.next then roundButton("next","next",211); vx=259 end
+    local stepGap = compact and 40 or 48
+    roundButton("back","back",58+stepGap+9)
+    roundButton("forward","forward",58+stepGap*2+9)
+    local vx=58+stepGap*2+57
+    if s.next then roundButton("next","next",58+stepGap*3+9); vx=58+stepGap*3+57 end
     roundButton("mute",(props.mute or props.volume==0) and "mute" or "volume",vx)
     local volume=clamp((props.volume or 0)/100,0,1)
-    local slider=vx+24
-    box(slider,y-1.5,72,3,1.5,white,.35)
-    box(slider,y-1.5,volume*72,3,1.5,props.mute and muted or "ACECC9")
-    dot(slider+volume*72,y,hover=="volume" and 8 or 7,props.mute and muted or "35D57F")
-    addHit("volume",slider-4,y-14,80,28,"volume",{start=slider,width=72})
-    if hover=="volume" or drag and drag.action=="volume" then text(slider+36,y-24,fmt("%d%%",floor(volume*100+.5)),12,white,true,5) end
+    local sliderW = compact and 52 or 72
+    local slider=vx+22
+    box(slider,y-1.5,sliderW,3,1.5,white,.35)
+    box(slider,y-1.5,volume*sliderW,3,1.5,props.mute and muted or "ACECC9")
+    dot(slider+volume*sliderW,y,hover=="volume" and 8 or 7,props.mute and muted or "35D57F")
+    addHit("volume",slider-4,y-14,sliderW+8,28,"volume",{start=slider,width=sliderW})
+    if hover=="volume" or drag and drag.action=="volume" then text(slider+sliderW/2,y-24,fmt("%d%%",floor(volume*100+.5)),12,white,true,5) end
 
-    roundButton("full","full",W-55)
-    local edge=W-88
+    roundButton("full","full",W-(compact and 44 or 55))
+    local edge=W-(compact and 72 or 88)
     for _,name in ipairs({"speed","audio","sub","edition","episode"}) do
         if (name~="episode" or #scene.episodes>1) and (name~="edition" or #scene.editions>1) then
             local label=name=="speed" and speedLabel(props.speed) or labels[name]
-            local w=name=="speed" and (#label>4 and 84 or 65) or 77
+            local w=name=="speed" and (#label>4 and (compact and 74 or 84) or (compact and 58 or 65)) or (compact and 66 or 77)
             local left=edge-w
             local on=menu and (menu.name==name or menu.name=="confirm" and name=="edition")
             local fg=on and green or white
             box(left,y-18.5,w,37,18.5,"F2FFF9",on and .16 or hover==name and .14 or .088)
-            icon(name,left+21,y,fg)
-            text(left+34,y,label,13,fg,true)
+            icon(name,left+(compact and 17 or 21),y,fg)
+            text(left+(compact and 29 or 34),y,label,compact and 12 or 13,fg,true)
             addHit(name,left,y-20,w,40,"menu",name)
-            edge=left-5
+            edge=left-(compact and 4 or 5)
         end
     end
 end
@@ -440,16 +534,30 @@ local function rowsFor(name)
         end
     elseif name=="edition" then
         for _,ed in ipairs(scene.editions) do
-            rows[#rows+1]={label=ed.label.."   "..ed.quality,detail=ed.size,selected=ed.choiceId==s.edition,id=ed.choiceId,ed=ed}
+            local head = {}
+            if ed.quality and ed.quality~="" then head[#head+1]=ed.quality end
+            if ed.codec and ed.codec~="" then head[#head+1]=ed.codec end
+            if ed.hdr and ed.hdr~="" then head[#head+1]=ed.hdr end
+            local meta = {}
+            if ed.cutEvidence and ed.cutEvidence~="" then meta[#meta+1]=ed.cutEvidence
+            elseif ed.durationDiffSeconds and ed.durationDiffSeconds~=0 then
+                local m = max(1, floor(math.abs(ed.durationDiffSeconds)/60+.5))
+                meta[#meta+1]="与当前版本相差 "..m.." 分钟"
+            end
+            if ed.audioSummary and ed.audioSummary~="" then meta[#meta+1]=ed.audioSummary end
+            if ed.size and ed.size~="" then meta[#meta+1]=ed.size end
+            local label = ed.label..(#head>0 and ("   "..table.concat(head," · ")) or "")
+            rows[#rows+1]={label=label,detail=table.concat(meta," · "),selected=ed.choiceId==s.edition,id=ed.choiceId,ed=ed}
         end
     elseif name=="sub" or name=="audio" then
         local sub=name=="sub"
         local selected=props[sub and "sid" or "aid"]
+        local subSourceLabels={embedded="内嵌",sidecar="随片",shared="影院共享",["local"]="本地字幕",temp="本机临时"}
         for _,t in ipairs(scene.tracks) do
             if t.choiceId:sub(1,1)==(sub and "s" or "a") then
                 local id=tonumber(t.choiceId:sub(2))
                 local codec=t.codec:upper()
-                local detail=sub and (t.external and "外挂" or "内嵌") or codec
+                local detail=sub and (subSourceLabels[t.source] or (t.external and "随片" or "内嵌")) or codec
                 local more=sub and codec or t.channels
                 if more~="" then detail=detail..(detail=="" and "" or " · ")..more end
                 rows[#rows+1]={label=trackName(t),detail=detail,selected=id==selected,id=id}
@@ -508,8 +616,8 @@ local function menuPanel()
     local seasonEps=isEpisode and (episodesBySeason[menu.season] or {}) or nil
     local rows=isEpisode and nil or rowsFor(name)
     local rowCount=isEpisode and #seasonEps or #rows
-    local w=({speed=190,audio=280,episode=328,edition=336,confirm=335})[name] or 320
-    local x=W-w-26
+    local w=({speed=190,audio=270,episode=320,edition=333,confirm=333})[name] or 320
+    local x=W-w-25
     local rowH=(name=="speed" or name=="confirm") and 41 or 58
     local header=isEpisode and 88 or name=="confirm" and 105 or 50
     local footer=name=="sub" and 96 or 14
@@ -572,7 +680,7 @@ local function menuPanel()
             brand(tx+12,cy,row.ed,13)
             tx=tx+38
         elseif row.ep and row.ep.hasStill and wantedArt and (not thumbs or thumbs[row.id]) then
-            tx=tx+86
+            tx=tx+84
         end
         local detail=row.detail and row.detail~=""
         text(tx,cy-(detail and 10 or 0),row.label,13.5,fg,name~="speed" or on,4,x+w-tx-53)
@@ -602,15 +710,25 @@ local function menuPanel()
     end
 end
 
-local function subtitles(up)
+local baseSubMarginR = nil
+local function subtitles(up, avoidRight)
     if not up then
         if baseSub then mp.set_property_number("sub-pos",baseSub); baseSub=nil end
+        if baseSubMarginR then mp.set_property_number("sub-margin-x",baseSubMarginR); baseSubMarginR=nil end
         return
     end
     if not baseSub then baseSub=mp.get_property_number("sub-pos",100) end
     -- Keep dialogue just above the title. mpv still owns subtitle styling.
     local target=min(baseSub,clamp(100-18800/H,63,87))
     if math.abs(mp.get_property_number("sub-pos",100)-target)>.1 then mp.set_property_number("sub-pos",target) end
+    if avoidRight then
+        if not baseSubMarginR then baseSubMarginR=mp.get_property_number("sub-margin-x",22) end
+        local margin=max(baseSubMarginR,floor(min(220,W*.18)))
+        if math.abs(mp.get_property_number("sub-margin-x",22)-margin)>.5 then mp.set_property_number("sub-margin-x",margin) end
+    elseif baseSubMarginR then
+        mp.set_property_number("sub-margin-x",baseSubMarginR)
+        baseSubMarginR=nil
+    end
 end
 local function release()
     visible=false
@@ -667,7 +785,7 @@ render=function()
     if not d or not d.w or not d.h or d.w<=0 or d.h<=0 then return end
     scale=min(d.w/1188,d.h/622)
     W,H=floor(d.w/scale+.5),floor(d.h/scale+.5)
-    subtitles(true)
+    subtitles(true, menu ~= nil and menu.name ~= "stats" and menu.name ~= "keys")
     drawShade()
     buf,hitboxes,wantedArt={},{},nil
     mainControls()
@@ -677,8 +795,9 @@ render=function()
     if msg then
         local x=(W-(menu and 300 or 0))/2
         local w=min(450,#msg*5.4+44)
-        box(x-w/2,H-219,w,37,18.5,"0C201A",.96)
-        text(x,H-200,msg,13.5,white,true,5,w-20)
+        local cy=floor(H*.16)
+        box(x-w/2,cy-18.5,w,37,18.5,"0C201A",.96)
+        text(x,cy,msg,13.5,white,true,5,w-20)
     end
     hud.res_x,hud.res_y,hud.data=W,H,table.concat(buf,"\n")
     hud:update()
@@ -833,9 +952,42 @@ local function changeSeason(n)
     local map=episodeIndexBySeason[n]
     menu.focus=(map and map[scene.selection.episode]) or 1
 end
+local function cycleSub()
+    local list={}
+    for _,t in ipairs(scene.tracks or {}) do
+        if t.choiceId:sub(1,1)=="s" then
+            list[#list+1]={id=tonumber(t.choiceId:sub(2)),label=trackName(t)}
+        end
+    end
+    list[#list+1]={id="no",label="关闭字幕"}
+    local currentId=tonumber(props.sid) or "no"
+    local idx=1
+    for i,item in ipairs(list) do if item.id==currentId then idx=i; break end end
+    local nextItem=list[(idx % #list)+1]
+    mp.set_property("sid",tostring(nextItem.id))
+    if nextItem.id~="no" then mp.set_property_bool("sub-visibility",true) end
+    setNotice(nextItem.label)
+end
+local function cycleAudio()
+    local list={}
+    for _,t in ipairs(scene.tracks or {}) do
+        if t.choiceId:sub(1,1)=="a" then
+            list[#list+1]={id=tonumber(t.choiceId:sub(2)),label=trackName(t)}
+        end
+    end
+    if #list==0 then setNotice("暂无可选音轨"); return end
+    local currentId=tonumber(props.aid)
+    local idx=0
+    for i,item in ipairs(list) do if item.id==currentId then idx=i; break end end
+    local nextItem=list[(idx % #list)+1]
+    mp.set_property_number("aid",nextItem.id)
+    setNotice(nextItem.label)
+end
 act=function(action,arg,keyboard)
     if not active or stopped then return end
     if action=="menu" then setMenu(arg,keyboard)
+    elseif action=="cycle-sub" then cycleSub()
+    elseif action=="cycle-audio" then cycleAudio()
     elseif action=="close" then
         if menu then closeMenu() elseif props.fullscreen then mp.set_property_bool("fullscreen",false) end
     elseif action=="row" then applyRow(arg)
@@ -923,7 +1075,7 @@ end
 local function bind()
     local map={
         {"SPACE","play"},{"LEFT","back"},{"RIGHT","forward"},{"m","mute"},{"f","full"},
-        {"e","menu","episode"},{"v","menu","edition"},{"j","menu","sub"},{"a","menu","audio"},
+        {"e","menu","episode"},{"v","menu","edition"},{"j","cycle-sub"},{"a","cycle-audio"},
         {"z","delay",-.5},{"x","delay",.5},{"[","speed",-1},{"]","speed",1},
         {"UP","move",-1},{"DOWN","move",1},{"ENTER","enter"},{"KP_ENTER","enter"},{"ESC","close"},
         {"?","menu","keys"},
@@ -1039,5 +1191,8 @@ mp.register_script_message("mediary.result",guarded(function(json)
     end
     wake()
 end))
-mp.register_event("shutdown",function() if baseSub then mp.set_property_number("sub-pos",baseSub) end end)
+mp.register_event("shutdown",function()
+    if baseSub then mp.set_property_number("sub-pos",baseSub) end
+    if baseSubMarginR then mp.set_property_number("sub-margin-x",baseSubMarginR) end
+end)
 ready()

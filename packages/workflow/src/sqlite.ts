@@ -3,6 +3,14 @@ import type Database from "better-sqlite3";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
+import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
@@ -365,6 +373,38 @@ export const SQLITE_SCHEMA = `
     play_count integer NOT NULL DEFAULT 0,
     last_played_at text NOT NULL,
     PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writers (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    episode_number integer NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation integer NOT NULL DEFAULT 0,
+    last_order integer,
+    terminal integer NOT NULL DEFAULT 0,
+    resumed integer NOT NULL DEFAULT 0,
+    last_receipt_json text,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writer_sessions (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    episode_number integer NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation integer NOT NULL DEFAULT 0,
+    last_order integer,
+    terminal integer NOT NULL DEFAULT 0,
+    resumed integer NOT NULL DEFAULT 0,
+    retired integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id)
   );
   CREATE TABLE IF NOT EXISTS sync_state (
     account_id TEXT NOT NULL, coll TEXT NOT NULL, logical_key TEXT NOT NULL,
@@ -1702,6 +1742,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         const refresh = new Set<SyncProjectionTable>();
         const inserts = new Map<SyncProjectionTable, SyncProjectionRow[]>();
         let incremental = fast;
+        let extraWrites = 0;
+        const preservedWriterKeys = new Set(batch.preservePlaybackWriterKeys ?? []);
         for (const state of batch.states) {
           const { sql, values } = syncStateWriteStatement(state, true);
           if (this.runSyncProjectionStatement(sql, values) !== 1) throw raced;
@@ -1732,10 +1774,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
               inserts.get(table)!.push(row);
             } else this.runSyncProjectionStatement(sql, values);
           }
+          if (table === "playback_progress") {
+            const row = after ?? before;
+            if (row) {
+              const ns = row.media_type === "movie" ? "movie" : "tv";
+              const tmdbId = Number(row.tmdb_id);
+              const seasonNum = ns === "movie" ? 1 : Number(row.season_number);
+              const episodeNum = ns === "movie" ? 1 : Number(row.episode_number);
+              const writerTargetKey = JSON.stringify([batch.accountId, ns, Math.trunc(tmdbId), Math.trunc(seasonNum), Math.trunc(episodeNum)]);
+              if (!preservedWriterKeys.has(writerTargetKey)) {
+                const now = new Date().toISOString();
+                const retired = this.db.prepare(
+                  "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+                    "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND retired = 0",
+                ).run(now, batch.accountId, ns, tmdbId, seasonNum, episodeNum);
+                const bumped = this.db.prepare(
+                  "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+                    "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+                    "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+                ).run(batch.accountId, ns, tmdbId, seasonNum, episodeNum, now);
+                extraWrites += Number(retired.changes ?? 0) + Number(bumped.changes ?? 0);
+              }
+            }
+          }
         }
         const end = this.generation(batch.accountId);
         // Triggers or cascades can affect tables outside the explicit diff.
-        if (end.writes - start.writes !== batch.states.length + batch.changes.length) incremental = false;
+        if (end.writes - start.writes !== batch.states.length + batch.changes.length + extraWrites) incremental = false;
         if (!incremental) {
           const rows = this.readSyncProjectionRows(batch.accountId);
           return nested ? rows : this.stamp(rows, end);
@@ -2503,7 +2569,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
+    let changed = false;
     this.db.transaction(() => {
       const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
       const state = this.db.prepare("SELECT payload FROM episode_states WHERE tracked_season_id=? AND episode_code=? AND connected_storage_id=?")
@@ -2513,11 +2580,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       const next = pruneMissingFile(row && { fileIds: JSON.parse(row.file_ids), fileStatus: row.file_status, verifiedAt: row.verified_at },
         state && JSON.parse(state.payload), input.fileId);
       if (!next) return;
+      changed = true;
       this.db.prepare("INSERT INTO episode_copies (tracked_season_id,episode_code,storage_id,file_ids,file_status,verified_at,recorded_at,run_id) " +
         "VALUES (?,?,?,?,?,?,?,'') ON CONFLICT (tracked_season_id,episode_code,storage_id) DO UPDATE SET " +
         "file_ids=excluded.file_ids,file_status=excluded.file_status,verified_at=excluded.verified_at")
         .run(...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt, input.verifiedAt);
     }).immediate();
+    return changed;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -2612,6 +2681,265 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         entry.resetAt ?? null,
         entry.resetAt !== undefined ? 1 : 0,
       );
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const session = report.session?.trim() ? report.session.trim() : undefined;
+    return this.db.transaction(() => {
+      const wRow = this.db.prepare(
+        "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at " +
+          "FROM playback_writers WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ?",
+      ).get(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber) as {
+        account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+        source: "web" | "emby"; session_id: string; generation: number; last_order: number | null;
+        terminal: number; resumed: number; last_receipt_json: string | null; updated_at: string;
+      } | undefined;
+      const writer: PlaybackWriterRecord | null = wRow
+        ? {
+            accountId: wRow.account_id,
+            mediaNamespace: wRow.media_namespace,
+            tmdbId: wRow.tmdb_id,
+            seasonNumber: wRow.season_number,
+            episodeNumber: wRow.episode_number,
+            source: wRow.source,
+            sessionId: wRow.session_id,
+            generation: wRow.generation,
+            lastOrder: wRow.last_order,
+            terminal: Boolean(wRow.terminal),
+            resumed: Boolean(wRow.resumed),
+            lastReceiptJson: wRow.last_receipt_json,
+            updatedAt: wRow.updated_at,
+          }
+        : null;
+      const sRow = session
+        ? (this.db.prepare(
+            "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at " +
+              "FROM playback_writer_sessions WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND source = ? AND session_id = ?",
+          ).get(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, report.source, session) as {
+            account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+            source: "web" | "emby"; session_id: string; generation: number; last_order: number | null;
+            terminal: number; resumed: number; retired: number; updated_at: string;
+          } | undefined)
+        : undefined;
+      const sessionState: PlaybackWriterSessionRecord | null = sRow
+        ? {
+            accountId: sRow.account_id,
+            mediaNamespace: sRow.media_namespace,
+            tmdbId: sRow.tmdb_id,
+            seasonNumber: sRow.season_number,
+            episodeNumber: sRow.episode_number,
+            source: sRow.source,
+            sessionId: sRow.session_id,
+            generation: sRow.generation,
+            lastOrder: sRow.last_order,
+            terminal: Boolean(sRow.terminal),
+            resumed: Boolean(sRow.resumed),
+            retired: Boolean(sRow.retired),
+            updatedAt: sRow.updated_at,
+          }
+        : null;
+      const pRow = this.db.prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          "FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
+      ).get(report.item.accountId, wkey.tmdbId, report.item.mediaType, wkey.seasonNumber, wkey.episodeNumber) as SqlitePlaybackProgressRow | undefined;
+      const existing = pRow ? mapSqlitePlaybackProgressRow(pRow) : null;
+      const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+      if (decision.upsertRow) {
+        const entry = decision.upsertRow;
+        this.db.prepare(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = excluded.position_ticks, duration_ticks = excluded.duration_ticks, " +
+            "played = excluded.played, play_count = excluded.play_count, last_played_at = excluded.last_played_at, reset_at = " +
+            "CASE WHEN ? THEN excluded.reset_at ELSE playback_progress.reset_at END",
+        ).run(
+          entry.accountId,
+          Math.trunc(entry.tmdbId),
+          entry.mediaType,
+          Math.trunc(entry.seasonNumber),
+          Math.trunc(entry.episodeNumber),
+          Math.max(0, Math.trunc(entry.positionTicks)),
+          Math.max(0, Math.trunc(entry.durationTicks)),
+          entry.played ? 1 : 0,
+          Math.max(0, Math.trunc(entry.playCount)),
+          entry.lastPlayedAt,
+          entry.resetAt ?? null,
+          entry.resetAt !== undefined ? 1 : 0,
+        );
+      }
+      if (decision.retirePreviousSession && writer?.sessionId) {
+        this.db.prepare(
+          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND source = ? AND session_id = ?",
+        ).run(report.now, wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, writer.source, writer.sessionId);
+      }
+      if (decision.retirePendingSessions) {
+        this.db.prepare(
+          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? " +
+            "AND retired = 0 AND generation = 0 AND NOT (source = ? AND session_id = ?)",
+        ).run(
+          report.now,
+          wkey.accountId,
+          wkey.mediaNamespace,
+          wkey.tmdbId,
+          wkey.seasonNumber,
+          wkey.episodeNumber,
+          decision.nextWriter?.source ?? report.source,
+          decision.nextWriter?.sessionId ?? "",
+        );
+      }
+      if (decision.nextSession) {
+        const s = decision.nextSession;
+        this.db.prepare(
+          "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id) DO UPDATE SET " +
+            "generation = excluded.generation, last_order = excluded.last_order, terminal = excluded.terminal, resumed = excluded.resumed, retired = excluded.retired, updated_at = excluded.updated_at",
+        ).run(s.accountId, s.mediaNamespace, s.tmdbId, s.seasonNumber, s.episodeNumber, s.source, s.sessionId, s.generation, s.lastOrder, s.terminal ? 1 : 0, s.resumed ? 1 : 0, s.retired ? 1 : 0, s.updatedAt);
+      }
+      if (decision.nextWriter) {
+        const w = decision.nextWriter;
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "source = excluded.source, session_id = excluded.session_id, generation = excluded.generation, last_order = excluded.last_order, " +
+            "terminal = excluded.terminal, resumed = excluded.resumed, last_receipt_json = excluded.last_receipt_json, updated_at = excluded.updated_at",
+        ).run(w.accountId, w.mediaNamespace, w.tmdbId, w.seasonNumber, w.episodeNumber, w.source, w.sessionId, w.generation, w.lastOrder, w.terminal ? 1 : 0, w.resumed ? 1 : 0, w.lastReceiptJson, w.updatedAt);
+      }
+      return decision.result;
+    }).immediate();
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    const isMovie = input.mediaType === "movie";
+    const ns = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const clauses = ["account_id = ?", "media_namespace = ?", "tmdb_id = ?"];
+    const filterParams: Array<string | number> = [input.accountId, ns, tmdbId];
+    if (sNum !== undefined) {
+      clauses.push("season_number = ?");
+      filterParams.push(sNum);
+    }
+    if (eNum !== undefined) {
+      clauses.push("episode_number = ?");
+      filterParams.push(eNum);
+    }
+    const whereSql = clauses.join(" AND ");
+    this.db.transaction(() => {
+      if (sNum !== undefined && eNum !== undefined) {
+        this.db.prepare(
+          `UPDATE playback_writer_sessions SET retired = 1, updated_at = ? WHERE ${whereSql} AND retired = 0`,
+        ).run(input.now, ...filterParams);
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+        ).run(input.accountId, ns, tmdbId, sNum, eNum, input.now);
+      } else {
+        this.db.prepare(
+          `UPDATE playback_writer_sessions SET retired = 1, updated_at = ? WHERE ${whereSql} AND retired = 0`,
+        ).run(input.now, ...filterParams);
+        this.db.prepare(
+          `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? WHERE ${whereSql}`,
+        ).run(input.now, ...filterParams);
+      }
+    }).immediate();
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns = isMovie ? "movie" : "tv";
+    let changed = false;
+    this.db.transaction(() => {
+      const existingRows = (this.db.prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          `FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND ${isMovie ? "media_type = 'movie'" : "media_type != 'movie'"}`,
+      ).all(input.accountId, tmdbId) as SqlitePlaybackProgressRow[]).map(mapSqlitePlaybackProgressRow);
+
+      if (!input.played) {
+        for (const row of existingRows) {
+          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+          changed = true;
+          this.db.prepare(
+            "UPDATE playback_progress SET position_ticks = 0, played = 0, last_played_at = ? " +
+              "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
+          ).run(input.now, input.accountId, tmdbId, row.mediaType, row.seasonNumber, row.episodeNumber);
+        }
+        this.db.prepare(
+          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND retired = 0",
+        ).run(input.now, input.accountId, ns, tmdbId);
+        this.db.prepare(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ?",
+        ).run(input.now, input.accountId, ns, tmdbId);
+        return;
+      }
+
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      const touched = new Set<string>();
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        this.db.prepare(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?, NULL) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = 0, duration_ticks = excluded.duration_ticks, played = 1, play_count = excluded.play_count, last_played_at = excluded.last_played_at",
+        ).run(input.accountId, tmdbId, input.mediaType, sNum, eNum, prev?.durationTicks ?? 0, prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1, input.now);
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+        ).run(input.accountId, ns, tmdbId, sNum, eNum, input.now);
+        touched.add(`${sNum}:${eNum}`);
+      }
+      this.db.prepare(
+        "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+          "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND retired = 0",
+      ).run(input.now, input.accountId, ns, tmdbId);
+      const otherWriters = this.db.prepare(
+        "SELECT season_number, episode_number FROM playback_writers WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ?",
+      ).all(input.accountId, ns, tmdbId) as Array<{ season_number: number; episode_number: number }>;
+      for (const w of otherWriters) {
+        if (touched.has(`${w.season_number}:${w.episode_number}`)) continue;
+        this.db.prepare(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ?",
+        ).run(input.now, input.accountId, ns, tmdbId, w.season_number, w.episode_number);
+      }
+    }).immediate();
+    return { changed };
   }
 
   async getPlaybackProgress(input: {

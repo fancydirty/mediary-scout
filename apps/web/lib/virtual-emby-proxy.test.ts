@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { DriveDownloadLinkCache } from "@media-track/workflow";
-import { streamProxiedDownload, streamProxiedSubtitle } from "./virtual-emby-proxy";
+import {
+  parseStreamConcurrencyLimit,
+  streamProxiedDownload,
+  streamProxiedSubtitle,
+  UpstreamConcurrencyLimiter,
+} from "./virtual-emby-proxy";
 import { getVirtualEmbyTmdbImageBaseUrl } from "./workflow-runtime";
 
 describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
@@ -834,5 +839,239 @@ describe("streamProxiedSubtitle", () => {
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  it("enforces R6.06 c=2/c=1 concurrency budget strictly across full response body lifetime and duplicate/missing params", async () => {
+    expect(parseStreamConcurrencyLimit("https://cdn.115cdn.net/f?c=2")).toBe(2);
+    expect(parseStreamConcurrencyLimit("https://cdn.115cdn.net/f?c=3&c=1&c=2")).toBe(1);
+    expect(parseStreamConcurrencyLimit("https://cdn.115cdn.net/f", { provider: "pan115" })).toBe(2);
+    expect(parseStreamConcurrencyLimit("https://cdn.example/f", { userAgentBound: true })).toBe(2);
+    expect(parseStreamConcurrencyLimit("https://cdn.example/f")).toBeNull();
+
+    const limiter = new UpstreamConcurrencyLimiter();
+    let active = 0;
+    let peak = 0;
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const fetchImpl = vi.fn(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controllers.push(c);
+          c.enqueue(new Uint8Array([1]));
+        },
+      });
+      return new Response(body, { status: 206, headers: { "content-range": "bytes 0-1/10", "content-length": "2" } });
+    });
+
+    const link = { url: "https://cdn.115cdn.net/video.mkv?c=2", headers: {}, supportsRedirect: true, userAgentBound: true };
+    const startReq = () =>
+      streamProxiedDownload({
+        method: "GET",
+        rangeHeader: "bytes=0-1",
+        link,
+        storageId: "cs_115",
+        provider: "pan115",
+        fileId: "fid_115",
+        limiter,
+        resolveFreshLink: vi.fn(),
+        cache: new DriveDownloadLinkCache(),
+        fetchImpl,
+      });
+
+    const p1 = startReq();
+    const p2 = startReq();
+    const p3 = startReq();
+    const r1 = await p1;
+    const r2 = await p2;
+    await new Promise(r => setTimeout(r, 20));
+    // Headers arrived for r1 and r2, bodies still open -> r3 MUST still wait (active === 2, peak === 2).
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(active).toBe(2);
+    expect(peak).toBe(2);
+    expect(limiter.activeCount("cs_115::fid_115")).toBe(2);
+
+    // Closing r1's body releases 1 slot and lets r3 start.
+    const rd1 = r1.body!.getReader();
+    await rd1.read();
+    active -= 1;
+    controllers[0]!.close();
+    await rd1.read();
+    const r3 = await p3;
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(peak).toBe(2);
+
+    // Cancel r2 and close r3 -> zero leaked slots.
+    active -= 1;
+    await r2.body!.cancel();
+    const rd3 = r3.body!.getReader();
+    await rd3.read();
+    active -= 1;
+    controllers[2]!.close();
+    await rd3.read();
+    expect(limiter.activeCount("cs_115::fid_115")).toBe(0);
+    expect(peak).toBe(2);
+    expect(active).toBe(0);
+
+    // Tightening c=1 drains existing active=2 down to 0 before starting new request above 1.
+    const tightFetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(c) { controllers.push(c); },
+    }), { status: 206, headers: { "content-range": "bytes 0-1/10", "content-length": "2" } }));
+    const tightKey = "cs_115::tight";
+    const s1 = await limiter.acquire(tightKey, 2);
+    const s2 = await limiter.acquire(tightKey, 2);
+    let s3Acquired = false;
+    const s3Promise = limiter.acquire(tightKey, 1).then(rel => { s3Acquired = true; return rel; });
+    await new Promise(r => setTimeout(r, 10));
+    expect(s3Acquired).toBe(false);
+    s1();
+    await new Promise(r => setTimeout(r, 10));
+    // Still active=1 which equals new limit=1, so s3 must wait until active < 1!
+    expect(s3Acquired).toBe(false);
+    s2();
+    const s3 = await s3Promise;
+    expect(s3Acquired).toBe(true);
+    s3();
+    expect(limiter.activeCount(tightKey)).toBe(0);
+    expect(tightFetch).not.toHaveBeenCalled();
+
+    // 1) Aborted c=1 waiter does NOT permanently throttle subsequent c=2 waiters.
+    const wKey = "cs_115::waiter_abort";
+    const h1 = await limiter.acquire(wKey, 2);
+    const ac1 = new AbortController();
+    const w1 = limiter.acquire(wKey, 1, ac1.signal);
+    const w2 = limiter.acquire(wKey, 2);
+    await new Promise(r => setTimeout(r, 10));
+    expect(limiter.activeCount(wKey)).toBe(1);
+    ac1.abort(new Error("timed out"));
+    await expect(w1).rejects.toThrow("timed out");
+    const h2 = await w2;
+    expect(limiter.activeCount(wKey)).toBe(2);
+    h1();
+    h2();
+    expect(limiter.activeCount(wKey)).toBe(0);
+
+    // 2) Parent AbortSignal holds held c=1 slot until the upstream body's cancel() settles, then releases cleanly.
+    const bpAc = new AbortController();
+    let releaseBpCancel!: () => void;
+    const bpCancelGate = new Promise<void>((resolve) => { releaseBpCancel = resolve; });
+    let bpCancelStarted = false;
+    const bpRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-1",
+      signal: bpAc.signal,
+      link: { url: "https://cdn.115cdn.net/bp.mkv?c=1", headers: {}, supportsRedirect: true },
+      storageId: "cs_115",
+      provider: "pan115",
+      fileId: "fid_bp",
+      limiter,
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new Uint8Array([1, 2])); },
+        cancel() {
+          bpCancelStarted = true;
+          return bpCancelGate;
+        },
+      }), { status: 206, headers: { "content-range": "bytes 0-1/10", "content-length": "2" } })),
+    });
+    expect(limiter.activeCount("cs_115::fid_bp")).toBe(1);
+    bpAc.abort(new Error("client gone"));
+    expect(bpCancelStarted).toBe(true);
+    // Slot must remain held while upstream cancel() has not yet settled.
+    expect(limiter.activeCount("cs_115::fid_bp")).toBe(1);
+    releaseBpCancel();
+    await vi.waitFor(() => expect(limiter.activeCount("cs_115::fid_bp")).toBe(0));
+    expect(bpRes.status).toBe(206);
+
+    // 2b) B5: c=02&c=4 parses to 2, and under c=2 a 3rd upstream request never fires while an aborted body is still closing.
+    expect(parseStreamConcurrencyLimit("https://cdn.115cdn.net/v.mkv?c=02&c=4")).toBe(2);
+    expect(parseStreamConcurrencyLimit("https://cdn.115cdn.net/v.mkv?c=0&c=03")).toBe(3);
+    expect(parseStreamConcurrencyLimit("https://cdn.example.org/v.mkv?c=99999999999999999999")).toBeNull();
+
+    const c2Limiter = new UpstreamConcurrencyLimiter();
+    let unclosedBodies = 0;
+    let peakUnclosedBodies = 0;
+    let fetchCalls = 0;
+    const cancelGates: Array<() => void> = [];
+    const openStream = (ac: AbortController) =>
+      streamProxiedDownload({
+        method: "GET",
+        rangeHeader: "bytes=0-1",
+        signal: ac.signal,
+        link: { url: "https://cdn.115cdn.net/cap.mkv?c=02&c=4", headers: {}, supportsRedirect: true },
+        storageId: "cs_115",
+        provider: "pan115",
+        fileId: "fid_c2",
+        limiter: c2Limiter,
+        resolveFreshLink: vi.fn(),
+        cache: new DriveDownloadLinkCache(),
+        fetchImpl: vi.fn(async () => {
+          fetchCalls += 1;
+          unclosedBodies += 1;
+          peakUnclosedBodies = Math.max(peakUnclosedBodies, unclosedBodies);
+          let finishCancel!: () => void;
+          const gate = new Promise<void>((resolve) => { finishCancel = resolve; });
+          cancelGates.push(() => {
+            unclosedBodies -= 1;
+            finishCancel();
+          });
+          return new Response(new ReadableStream<Uint8Array>({
+            start(c) { c.enqueue(new Uint8Array([1, 2])); },
+            cancel() { return gate; },
+          }), { status: 206, headers: { "content-range": "bytes 0-1/10", "content-length": "2" } });
+        }),
+      });
+    const c2a = new AbortController();
+    const c2b = new AbortController();
+    const c2c = new AbortController();
+    await openStream(c2a);
+    await openStream(c2b);
+    const thirdPromise = openStream(c2c);
+    // Abort stream 1, keep its upstream cancel() blocked — stream 3 MUST stay queued (peak <= 2).
+    c2a.abort(new Error("abort 1"));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(fetchCalls).toBe(2);
+    expect(peakUnclosedBodies).toBe(2);
+    expect(c2Limiter.activeCount("cs_115::fid_c2")).toBe(2);
+    // Now settle stream 1's close -> stream 3 is allowed to start!
+    cancelGates[0]!();
+    const c2cRes = await thirdPromise;
+    expect(fetchCalls).toBe(3);
+    expect(peakUnclosedBodies).toBe(2);
+    expect(c2cRes.status).toBe(206);
+    c2b.abort(new Error("done b"));
+    c2c.abort(new Error("done c"));
+    cancelGates[1]!();
+    cancelGates[2]!();
+    await vi.waitFor(() => expect(c2Limiter.activeCount("cs_115::fid_c2")).toBe(0));
+
+    // 3) Redirect from c=2 to stricter c=1 releases old slot first (no self-deadlock) and enforces c=1.
+    const rdLimiter = new UpstreamConcurrencyLimiter();
+    let rdHops = 0;
+    const rdRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-1",
+      link: { url: "https://cdn.115cdn.net/start.mkv?c=2", headers: {}, supportsRedirect: true },
+      storageId: "cs_115",
+      provider: "pan115",
+      fileId: "fid_redir",
+      limiter: rdLimiter,
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async (url: string) => {
+        rdHops += 1;
+        if (String(url).includes("start.mkv")) {
+          return new Response(null, { status: 302, headers: { location: "https://cdn.115cdn.net/final.mkv?c=1" } });
+        }
+        return new Response(new ReadableStream<Uint8Array>({
+          start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); },
+        }), { status: 206, headers: { "content-range": "bytes 0-1/10", "content-length": "2" } });
+      }),
+    });
+    expect(rdHops).toBe(2);
+    expect(rdRes.status).toBe(206);
+    await rdRes.arrayBuffer();
+    expect(rdLimiter.activeCount("cs_115::fid_redir")).toBe(0);
   });
 });

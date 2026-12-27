@@ -324,7 +324,13 @@ export function buildReplacementReport(input: {
     return { ...base, status: "airing", lines: [added!, ...(stillLooking ? [stillLooking] : [])] };
   }
   const line = `换好 ${replaced.length} 集（${label(replaced)}）` + (stillLooking ? `，${stillLooking}` : "");
-  return { ...base, status: "replaced", lines: [line, ...(added ? [added] : [])] };
+  const status: NotificationReportStatus = pending.length > 0 ? "partial" : "replaced";
+  return {
+    ...base,
+    status,
+    realMissing: pending,
+    lines: [line, ...(added ? [added] : [])],
+  };
 }
 
 /**
@@ -338,12 +344,30 @@ export function buildReplacementReport(input: {
  */
 export function stampReplaceNotification(
   notification: NotificationEvent,
-  notice: { trigger: NotificationTrigger; routineIfNothingReplaced: boolean },
+  notice: {
+    trigger: NotificationTrigger;
+    routineIfNothingReplaced: boolean;
+    replaceContext?: NotificationReport["replaceContext"];
+  },
 ): NotificationEvent {
   const report = notification.report;
   const routine =
     notice.routineIfNothingReplaced && report?.status === "no_coverage" && report.newlyObtained.length === 0;
-  return { ...notification, trigger: notice.trigger, ...(routine ? { kind: "already_current" } : {}) };
+  const nextReport = report && notice.replaceContext
+    ? {
+        ...report,
+        replaceContext: {
+          ...notice.replaceContext,
+          ...report.replaceContext,
+        },
+      }
+    : report;
+  return {
+    ...notification,
+    trigger: notice.trigger,
+    ...(routine ? { kind: "already_current" } : {}),
+    ...(nextReport ? { report: nextReport } : {}),
+  };
 }
 
 /**

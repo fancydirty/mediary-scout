@@ -85,14 +85,87 @@ function channelLabel(rawChannels: unknown, rawCount: unknown): string {
   return channels;
 }
 
-export function displayTracks(raw: unknown) {
+export type SubtitleTrackSource = "embedded" | "sidecar" | "shared" | "local" | "temp";
+export type SubtitleSourceHint = {
+  id?: string;
+  origin?: "cinema" | "local" | "session";
+  syncPending?: boolean;
+  displayTitle: string;
+  language: string;
+  localPath?: string;
+};
+
+function sourceFromHint(hint: SubtitleSourceHint | undefined): SubtitleTrackSource {
+  if (!hint) return "sidecar";
+  if (hint.id?.startsWith("dsub_")) return "sidecar";
+  if (hint.origin === "session") return "temp";
+  if (hint.origin === "local" || hint.syncPending === true) return "local";
+  if (hint.origin === "cinema") return "shared";
+  if (!hint.id) return "temp";
+  // Never infer "shared" from the `lsub_` prefix alone; unclassified local files stay "local".
+  if (hint.id.startsWith("lsub_")) return "local";
+  return "sidecar";
+}
+
+function hintMatchesLanguage(hintLangRaw: string, trackLang: string): boolean {
+  const hintLang = cinemaLabel(hintLangRaw, 24);
+  if (!hintLang && !trackLang) return true;
+  if (!hintLang || !trackLang) return false;
+  return hintLang.toLowerCase() === trackLang.toLowerCase();
+}
+
+function inferSubtitleSource(
+  external: boolean,
+  title: string,
+  lang: string,
+  externalFilename: string,
+  sourceHints?: readonly SubtitleSourceHint[],
+): SubtitleTrackSource {
+  if (!external) return "embedded";
+  if (sourceHints?.length) {
+    if (externalFilename) {
+      const normalizedExternal = path.normalize(externalFilename);
+      const exactPathMatches = sourceHints.filter(h =>
+        h.localPath && path.normalize(h.localPath) === normalizedExternal,
+      );
+      if (exactPathMatches.length === 1) return sourceFromHint(exactPathMatches[0]);
+      const baseName = path.basename(normalizedExternal);
+      const baseMatches = sourceHints.filter(h =>
+        h.localPath && path.basename(h.localPath) === baseName,
+      );
+      if (baseMatches.length === 1) return sourceFromHint(baseMatches[0]);
+    }
+    if (title) {
+      const titleAndLangMatches = sourceHints.filter(h =>
+        cinemaLabel(h.displayTitle, 52) === title && hintMatchesLanguage(h.language, lang),
+      );
+      if (titleAndLangMatches.length === 1) return sourceFromHint(titleAndLangMatches[0]);
+      if (titleAndLangMatches.length > 1) {
+        const distinctSources = new Set(titleAndLangMatches.map(sourceFromHint));
+        if (distinctSources.size === 1) return [...distinctSources][0]!;
+      }
+    }
+  }
+  return "sidecar";
+}
+
+export function displayTracks(raw: unknown, sourceHints?: readonly SubtitleSourceHint[]) {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap(t => {
     if (!t || (t.type !== "sub" && t.type !== "audio") || !Number.isSafeInteger(t.id) || t.id <= 0) return [];
-    return [{ choiceId: (t.type === "sub" ? "s" : "a") + t.id, title: cinemaLabel(t.title, 52),
-      lang: cinemaLabel(t.lang, 24), codec: codecLabel(t.codec),
+    const title = cinemaLabel(t.title, 52);
+    const lang = cinemaLabel(t.lang, 24);
+    const external = t.external === true;
+    const externalFilename = typeof t["external-filename"] === "string" ? t["external-filename"] : "";
+    return [{
+      choiceId: (t.type === "sub" ? "s" : "a") + t.id,
+      title,
+      lang,
+      codec: codecLabel(t.codec),
       channels: channelLabel(t["demux-channels"], t["demux-channel-count"]),
-      external: t.external === true }];
+      external,
+      ...(t.type === "sub" ? { source: inferSubtitleSource(external, title, lang, externalFilename, sourceHints) } : {}),
+    }];
   }).slice(0, 128);
 }
 
@@ -115,11 +188,37 @@ export function cinemaSnapshot(catalog: CinemaCatalog | undefined, selection: Ci
       ...(saved?.watched ? { watched: true } : {}),
     };
   });
+  const selectedEdition = current && selection ? selection.edition : undefined;
   const editions = (current?.editions ?? []).map((ed, i, all) => {
     const copies = all.filter(other => other.brandLabel === ed.brandLabel);
     const suffix = copies.length > 1 ? " #" + (copies.indexOf(ed) + 1) : "";
-    return { choiceId: "v" + (i + 1), brand: ed.brandLabel, label: ed.brandLabel + suffix,
-      quality: ed.quality ?? "", size: sizeLabel(ed.sizeBytes) };
+    let durationDiffSeconds: number | undefined;
+    if (ed !== selectedEdition) {
+      if (
+        selectedEdition?.durationSeconds && selectedEdition.durationSeconds > 0 &&
+        ed.durationSeconds && ed.durationSeconds > 0
+      ) {
+        const diff = Math.round(ed.durationSeconds - selectedEdition.durationSeconds);
+        if (diff !== 0) durationDiffSeconds = diff;
+      } else if (ed.durationDiffSeconds !== undefined && ed.durationDiffSeconds !== null) {
+        const baseDiff = selectedEdition?.durationDiffSeconds ?? 0;
+        const diff = Math.round(ed.durationDiffSeconds - baseDiff);
+        if (diff !== 0) durationDiffSeconds = diff;
+      }
+    }
+    return {
+      choiceId: "v" + (i + 1),
+      brand: ed.brandLabel,
+      label: ed.brandLabel + suffix,
+      quality: ed.quality ?? "",
+      size: sizeLabel(ed.sizeBytes),
+      ...(ed.codec ? { codec: ed.codec } : {}),
+      ...(ed.hdr ? { hdr: ed.hdr } : {}),
+      ...(ed.durationSeconds ? { durationSeconds: ed.durationSeconds } : {}),
+      ...(durationDiffSeconds !== undefined ? { durationDiffSeconds } : {}),
+      ...(ed.cutEvidence ? { cutEvidence: ed.cutEvidence } : {}),
+      ...(ed.audioSummary ? { audioSummary: ed.audioSummary } : {}),
+    };
   });
   const selected = current && catalog ? catalog.episodes.indexOf(current) : -1;
   const next = catalog?.episodes.findIndex(e => e.itemId === current?.nextItemId) ?? -1;

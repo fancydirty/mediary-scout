@@ -69,11 +69,12 @@ const ENRICHMENT_RECHECK_MS = [350, 900, 1800, 3500, 6000, 10000] as const;
 
 type PlayerMode = "mpv" | "web" | "copy";
 
-function buildPlayUrl(embyItemId: string, token: string, mediaSourceId?: string, local = false): string {
+function buildPlayUrl(embyItemId: string, token: string, mediaSourceId?: string, local = false, strictSource = false): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const source = mediaSourceId ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}` : "";
-  if (local) return `${origin}/api/playback/local/${encodeURIComponent(embyItemId)}?ticket=${encodeURIComponent(token)}${source}`;
-  return `${origin}/emby/Videos/${encodeURIComponent(embyItemId)}/stream?Static=true&api_key=${encodeURIComponent(token)}${source}`;
+  const strict = mediaSourceId && strictSource ? "&strictSource=1" : "";
+  if (local) return `${origin}/api/playback/local/${encodeURIComponent(embyItemId)}?ticket=${encodeURIComponent(token)}${source}${strict}`;
+  return `${origin}/emby/Videos/${encodeURIComponent(embyItemId)}/stream?Static=true&api_key=${encodeURIComponent(token)}${source}${strict}`;
 }
 
 function pickInitialSeasonNumber(response: MediaSheetResponse): number {
@@ -491,8 +492,19 @@ export function MediaDetailSheet({
         sources, preferredStorageId, episodeSourceOverrides[`${seasonNumber}:${episodeNumber}`],
       ));
   }, [activeMovieSource, episodeSourceOverrides, preferredStorageId, sourcesForItem, view?.kind]);
+  const primaryStrictSource = primaryPlay
+    ? Boolean(
+        view?.kind === "movie"
+          ? selectedMovieSource
+          : episodeSourceOverrides[`${primaryPlay.seasonNumber}:${primaryPlay.episodeNumber}`],
+      )
+    : false;
   const primaryPlayUrl = primaryPlay && !desktop ? buildPlayUrl(
-    primaryPlay.embyItemId, primaryPlay.token, resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.mediaSourceId,
+    primaryPlay.embyItemId,
+    primaryPlay.token,
+    resolvePlaybackSource(primaryPlay.seasonNumber, primaryPlay.episodeNumber)?.mediaSourceId,
+    false,
+    primaryStrictSource,
   ) : "";
 
   const launchPlayer = useCallback(
@@ -520,9 +532,15 @@ export function MediaDetailSheet({
       const startSeconds = meta?.startSeconds ?? 0;
       const effectiveSubId = meta?.overrideSubtitleId ?? preferredSubSelection?.id;
       const source = resolvePlaybackSource(seasonNumber, episodeNumber, meta?.mediaSourceId);
+      const isStrictSource = Boolean(
+        meta?.mediaSourceId ||
+          (view?.kind === "movie"
+            ? selectedMovieSource
+            : episodeSourceOverrides[`${seasonNumber}:${episodeNumber}`]),
+      );
       const queuePreferredStorage = meta?.rememberSource && source ? source.storageId : preferredStorageId;
       if (meta?.rememberSource && source) rememberPlaybackSource(source, seasonNumber, episodeNumber);
-      const url = buildPlayUrl(embyItemId, token, source?.mediaSourceId, desktop);
+      const url = buildPlayUrl(embyItemId, token, source?.mediaSourceId, desktop, isStrictSource);
       const baseMatchedSubs = view
         ? playbackSubtitles(effectiveSubtitles, view.kind, seasonNumber, episodeNumber, source?.mediaSourceId)
         : [];
@@ -1228,7 +1246,7 @@ export function MediaDetailSheet({
             if (!source) return;
             rememberPlaybackSource(source, webPlayItem.seasonNumber, webPlayItem.episodeNumber);
             setWebPlayItem((prev) => prev && prev.embyItemId === webPlayItem.embyItemId ? {
-              ...prev, mediaSourceId, url: buildPlayUrl(prev.embyItemId, prev.token, mediaSourceId),
+              ...prev, mediaSourceId, url: buildPlayUrl(prev.embyItemId, prev.token, mediaSourceId, false, true),
             } : prev);
           }}
           preferredSubSelection={preferredSubSelection}

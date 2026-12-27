@@ -281,7 +281,7 @@ export class TianyiClient {
       throwIfAborted(signal);
       return retry();
     }
-    if (res.status === 404 || res.status === 429 || res.status >= 500) {
+    if (res.status === 403 || res.status === 404 || res.status === 429 || res.status >= 500) {
       throw new Error(`TIANYI_HTTP_FAILED: status=${res.status} ${message || res.text.slice(0, 120)}`);
     }
     // 非 2xx 且无可识别成功 envelope(code 仍 undefined/null)→ 失败 loud,
@@ -292,7 +292,8 @@ export class TianyiClient {
       );
     }
     if (code !== 0 && code !== undefined && code !== "0") {
-      throw new TianyiApiError(path, String(code), message);
+      const inBlack = typeof data["inBlack"] === "boolean" ? data["inBlack"] : undefined;
+      throw new TianyiApiError(path, String(code), message, inBlack);
     }
     return data;
   }
@@ -507,6 +508,7 @@ export class TianyiClient {
       if (error instanceof TianyiApiError && !/频繁|TooMany|rate\s*limit|throttl|busy|系统繁忙/i.test(error.apiMessage) && !/TooMany|RateLimit/i.test(error.resCode)) {
         return "unknown";
       }
+      if (error instanceof Error && /^TIANYI_HTTP_FAILED: status=403\b/.test(error.message)) return "unknown";
       if (error instanceof Error && error.message.startsWith("TIANYI_DOWNLOAD_FAILED:")) return "unknown";
       throw error;
     }
@@ -767,18 +769,30 @@ export class TianyiClient {
 }
 
 class TianyiApiError extends Error {
-  constructor(path: string, readonly resCode: string, readonly apiMessage: string) {
+  constructor(path: string, readonly resCode: string, readonly apiMessage: string, readonly inBlack?: boolean) {
     super(`TIANYI_${path.replace(/[^a-z]/gi, "_")}_FAILED: res_code=${resCode} ${apiMessage}`);
     this.name = "TianyiApiError";
   }
 }
 
+const TIANYI_NON_MISSING_CODES = /^(?:403|404|429|ShareNotFound|FolderNotFound|UserNotFound|FileTooLarge|InvalidArgument|BadRequest|NoPermission|AccessDenied)$/i;
+const TIANYI_NON_FILE_SCOPE = /(?:^|[^A-Za-z])(?:share|folder|dir(?:ectory)?)(?:_?id)?(?![A-Za-z])|分享|目录|文件夹/i;
+const TIANYI_BLACKLIST = /(?:^|[^A-Za-z])(?:inBlack=true|in\s+black\s+list)(?![A-Za-z])/i;
+const TIANYI_BLACKLIST_NEGATION = /(?:^|[^A-Za-z])(?:not|no|never|isn't|aren't|wasn't|weren't|non)(?:\s+(?:currently|actually|really|longer|yet|be|being|in|the|a|on))*\s+(?:inBlack=true|in\s+(?:the\s+)?black\s*list|black\s*listed)(?![A-Za-z])/i;
+
+function isTianyiBlacklistMessage(msg: string): boolean {
+  return TIANYI_BLACKLIST.test(msg) && !TIANYI_BLACKLIST_NEGATION.test(msg);
+}
+
 function isTianyiFileNotFoundError(error: unknown): error is TianyiApiError {
   if (!(error instanceof TianyiApiError)) return false;
-  if (/^(?:404|429|ShareNotFound|FolderNotFound|UserNotFound|FileTooLarge|InvalidArgument|BadRequest|NoPermission|AccessDenied)$/i.test(error.resCode)) return false;
+  if (TIANYI_NON_MISSING_CODES.test(error.resCode)) return false;
+  if (/^InfoSecurityError(?:Code)?$/i.test(error.resCode)) {
+    if (error.inBlack === false) return false;
+    return error.inBlack === true || isTianyiBlacklistMessage(error.apiMessage);
+  }
   if (confirmsFileAbsence(error.apiMessage)) return true;
-  if (/^(?:FileNotFound|FileNotExist)$/i.test(error.resCode) && !/\b(?:share|folder|dir(?:ectory)?)(?:_?id)?\b|分享|目录|文件夹/i.test(error.apiMessage)) return true;
-  if (/^InfoSecurityError(?:Code)?$/i.test(error.resCode) && /\binBlack=true\b|\bin\s+black\s+list\b/i.test(error.apiMessage)) return true;
+  if (/^(?:FileNotFound|FileNotExist)$/i.test(error.resCode) && !TIANYI_NON_FILE_SCOPE.test(error.apiMessage)) return true;
   return false;
 }
 

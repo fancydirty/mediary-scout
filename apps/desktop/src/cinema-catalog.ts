@@ -81,9 +81,21 @@ export function cinemaCatalog(raw: CinemaInput | undefined, launch: MpvQueueTrac
       if (!source || !validSource(source.mediaSourceId) || typeof source.storageId !== "string" ||
           !source.storageId || source.storageId.length > 256 ||
           editions.some(e => e.mediaSourceId === source.mediaSourceId)) continue;
-      editions.push({ mediaSourceId: source.mediaSourceId, storageId: source.storageId,
-        brandLabel: drives.get(source.brandLabel) ?? "网盘", quality: cinemaLabel(source.quality, 28) || null,
-        sizeBytes: positive(source.sizeBytes) && Number.isSafeInteger(source.sizeBytes) ? source.sizeBytes : null });
+      editions.push({
+        mediaSourceId: source.mediaSourceId,
+        storageId: source.storageId,
+        brandLabel: drives.get(source.brandLabel) ?? "网盘",
+        quality: cinemaLabel(source.quality, 28) || null,
+        sizeBytes: positive(source.sizeBytes) && Number.isSafeInteger(source.sizeBytes) ? source.sizeBytes : null,
+        ...(cinemaLabel(source.codec, 20) ? { codec: cinemaLabel(source.codec, 20) } : {}),
+        ...(cinemaLabel(source.hdr, 20) ? { hdr: cinemaLabel(source.hdr, 20) } : {}),
+        ...(positive(source.durationSeconds) && source.durationSeconds < 864000 ? { durationSeconds: source.durationSeconds } : {}),
+        ...(typeof source.durationDiffSeconds === "number" && Number.isFinite(source.durationDiffSeconds) && Math.abs(source.durationDiffSeconds) < 864000
+          ? { durationDiffSeconds: Math.round(source.durationDiffSeconds) }
+          : {}),
+        ...(cinemaLabel(source.cutEvidence, 40) ? { cutEvidence: cinemaLabel(source.cutEvidence, 40) } : {}),
+        ...(cinemaLabel(source.audioSummary, 40) ? { audioSummary: cinemaLabel(source.audioSummary, 40) } : {}),
+      });
     }
     if (!editions.length) continue;
     seen.add(itemId);

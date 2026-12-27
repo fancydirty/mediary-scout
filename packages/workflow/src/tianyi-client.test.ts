@@ -620,4 +620,84 @@ describe("TianyiClient getDownloadUrl & probeInventoryFile file-absence classifi
     expect((err as Error).name).toBe("TianyiApiError");
     await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
   });
+
+  it("supports boolean inBlack=true envelope field and rejects inBlack=false, HTTP 403/404/429, AccessDenied, and ShareNotFound", async () => {
+    const blackBool = makeDownloadClient({
+      res_code: "InfoSecurityErrorCode",
+      res_message: "checkInfoSecu4FileDownload()",
+      inBlack: true,
+    });
+    await expect(blackBool.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.toBeInstanceOf(
+      DriveFileNotFoundError,
+    );
+
+    const notBlackCases = [
+      { res_code: "InfoSecurityErrorCode", res_message: "inBlack=true", inBlack: false },
+      { res_code: "InfoSecurityError", res_message: "risk check", inBlack: false },
+      { res_code: "403", res_message: "forbidden" },
+      { res_code: "404", res_message: "not found" },
+      { res_code: "429", res_message: "too many requests" },
+      { res_code: "ShareNotFound", res_message: "share not found" },
+      { res_code: "FolderNotFound", res_message: "folder not found" },
+      { res_code: "AccessDenied", res_message: "access denied" },
+    ];
+    for (const body of notBlackCases) {
+      const c = makeDownloadClient(body);
+      const err = await c.getDownloadUrl({ fileId: BLACKLIST_FILE_ID }).catch((e: unknown) => e);
+      expect(err).not.toBeInstanceOf(DriveFileNotFoundError);
+      await expect(c.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
+    }
+
+    const http404 = new TianyiClient({
+      sessionKey: "SK",
+      sessionSecret: "SECRET",
+      accessToken: "AT",
+      refreshToken: "RT",
+      fetchImpl: fetchStub(() => ({ status: 404, body: { res_code: "FileNotFound", res_message: "not found" } })),
+    });
+    await expect(http404.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.not.toBeInstanceOf(
+      DriveFileNotFoundError,
+    );
+
+    const http403Blacklist = new TianyiClient({
+      sessionKey: "SK",
+      sessionSecret: "SECRET",
+      accessToken: "AT",
+      refreshToken: "RT",
+      fetchImpl: fetchStub(() => ({
+        status: 403,
+        body: { errorCode: "InfoSecurityErrorCode", errorMsg: "forbidden", inBlack: true },
+      })),
+    });
+    await expect(http403Blacklist.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.not.toBeInstanceOf(
+      DriveFileNotFoundError,
+    );
+    await expect(http403Blacklist.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
+
+    // inBlack: false must ONLY veto InfoSecurityError, never explicit FileNotFound/FileNotExist.
+    const explicitFileNotFoundWithFalseInBlack = makeDownloadClient({
+      res_code: "FileNotFound",
+      res_message: "file does not exist",
+      inBlack: false,
+    });
+    await expect(explicitFileNotFoundWithFalseInBlack.getDownloadUrl({ fileId: BLACKLIST_FILE_ID })).rejects.toBeInstanceOf(
+      DriveFileNotFoundError,
+    );
+  });
+
+  it.each([
+    "file not in black list",
+    "file is not in the black list",
+    "file not blacklisted",
+    "blocked, not  in  black  list",
+    "inBlack=true, file not in black list",
+    "not inBlack=true",
+  ])("B6: does NOT misclassify negated InfoSecurityError blacklist phrase (%s)", async (res_message) => {
+    const client = makeDownloadClient({ res_code: "InfoSecurityError", res_message });
+    const err = await client.getDownloadUrl({ fileId: BLACKLIST_FILE_ID }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DriveFileNotFoundError);
+    expect((err as Error).name).toBe("TianyiApiError");
+    await expect(client.probeInventoryFile({ fileId: BLACKLIST_FILE_ID })).resolves.toBe("unknown");
+  });
 });

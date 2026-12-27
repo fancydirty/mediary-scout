@@ -57,6 +57,8 @@ export interface CalibrationInput {
   mapper?: PlaybackIndexDirectoryMapper | null;
   scope?: VirtualEmbyBackfillScope;
   rotation?: { day: number; limit: number };
+  /** Max directory-visible Tianyi files probed per sweep for blacklist convergence (oldest verified first). */
+  visibleProbeLimitPerDrive?: number;
   busy?: ReadonlySet<string>;
   signal?: AbortSignal;
   now: string;
@@ -398,6 +400,7 @@ async function inspect(input: {
   eligible: Set<string>;
   protectedFiles: Set<string>;
   lost: Set<string>;
+  visibleProbeTargets?: Set<string>;
   judge: Judge;
   now: string;
   signal?: AbortSignal;
@@ -469,10 +472,35 @@ async function inspect(input: {
     }
     const retained: string[] = [];
     let removed = 0,
-      unknown = false;
+      unknown = false,
+      visibleRefreshed = false;
     for (const id of c.fileIds) {
       if (!id) continue;
       if (found.has(id)) {
+        // Directory-visible Tianyi files can still be download-blacklisted (`InfoSecurityError` / `inBlack=true`).
+        // Re-verify a bounded rotating batch (oldest verifiedAt first) and require TWO non-cached "missing" verdicts.
+        const probeKey = `${c.trackedSeasonId}\0${id}`;
+        if (source.storage.provider === "tianyi" && input.visibleProbeTargets?.has(probeKey)) {
+          const first = await source.probe(id);
+          input.signal?.throwIfAborted();
+          if (first === "missing") {
+            const second = await source.probe(id);
+            input.signal?.throwIfAborted();
+            if (second === "missing") {
+              removed++;
+              continue;
+            }
+            if (second === "unknown") {
+              unknown = true;
+              warn("部分文件暂时无法核实");
+            }
+          } else if (first === "present") {
+            visibleRefreshed = true;
+          } else {
+            unknown = true;
+            warn("部分文件暂时无法核实");
+          }
+        }
         retained.push(id);
         verified = true;
         continue;
@@ -491,6 +519,11 @@ async function inspect(input: {
     if (removed) {
       update(c, retained, retained.length ? { quality: qualityFor(retained) } : {});
       removedFiles += removed;
+    } else if (visibleRefreshed) {
+      const inferred = qualityFor(retained);
+      const priorQuality = knownCopyQuality(prior) ?? knownCopyQuality(c);
+      const quality = prior && sameFileIdSet(retained, prior.fileIds) ? priorQuality ?? inferred : inferred;
+      update(c, retained, { quality });
     } else if (!unknown && c !== prior) {
       const inferred = qualityFor(retained);
       const priorQuality = knownCopyQuality(prior);
@@ -612,6 +645,8 @@ export async function planLibraryCalibration(input: CalibrationInput) {
   const sources = drives.map((s) => sourcesFor(input, s, titles));
   const copiesBySeason = new Map<string, EpisodeCopy[]>();
   const claims = new Map<string, Map<string, string>>();
+  const visibleProbeLimit = Math.max(0, Math.trunc(input.visibleProbeLimitPerDrive ?? 8));
+  const tianyiCandidatesByDrive = new Map<string, Array<{ key: string; age: string }>>();
   for (const c of input.copies)
     if (allowed.has(c.storageId)) {
       if (!copiesBySeason.has(c.trackedSeasonId)) copiesBySeason.set(c.trackedSeasonId, []);
@@ -619,7 +654,26 @@ export async function planLibraryCalibration(input: CalibrationInput) {
       if (!claims.has(c.storageId)) claims.set(c.storageId, new Map());
       const onDrive = claims.get(c.storageId)!;
       for (const file of c.fileIds) onDrive.set(file, onDrive.has(file) ? "" : c.trackedSeasonId);
+      const drive = drives.find((d) => d.id === c.storageId);
+      if (visibleProbeLimit > 0 && drive?.provider === "tianyi" && c.fileStatus !== "missing_on_drive") {
+        const age = c.verifiedAt ?? c.recordedAt ?? "";
+        const bucket = tianyiCandidatesByDrive.get(c.storageId) ?? [];
+        for (const file of c.fileIds) {
+          if (file) bucket.push({ key: `${c.trackedSeasonId}\0${file}`, age });
+        }
+        tianyiCandidatesByDrive.set(c.storageId, bucket);
+      }
     }
+  const visibleProbeTargetsByDrive = new Map<string, Set<string>>();
+  for (const [storageId, bucket] of tianyiCandidatesByDrive) {
+    bucket.sort((a, b) => a.age.localeCompare(b.age) || a.key.localeCompare(b.key));
+    const selected = new Set<string>();
+    for (const item of bucket) {
+      if (selected.size >= visibleProbeLimit) break;
+      selected.add(item.key);
+    }
+    visibleProbeTargetsByDrive.set(storageId, selected);
+  }
 
   for (const row of known) {
     const drive = row.connectedStorageId!;
@@ -706,6 +760,9 @@ export async function planLibraryCalibration(input: CalibrationInput) {
                   eligible,
                   lost,
                   protectedFiles,
+                  ...(visibleProbeTargetsByDrive.get(storage.id)
+                    ? { visibleProbeTargets: visibleProbeTargetsByDrive.get(storage.id)! }
+                    : {}),
                   judge,
                   now,
                   warn,

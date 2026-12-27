@@ -186,6 +186,12 @@ export class GuangYaClient {
     return sub;
   }
 
+  /** Explicitly rotate the token pair via peer check + `/v1/auth/token`. */
+  async refreshAccessToken(): Promise<GuangYaTokens> {
+    await this.refreshTokens(true);
+    return { accessToken: this.accessToken, refreshToken: this.refreshToken, deviceId: this.deviceId };
+  }
+
   private async getMeSub(attempt: GuangYaAttempt): Promise<string> {
     const response = await this.fetchImpl(`${AUTH_HOST}/v1/user/me`, {
       method: "GET",
@@ -195,7 +201,20 @@ export class GuangYaClient {
       if (attempt === "rotated") throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
       return this.getMeSub(await this.refreshTokens(attempt === "initial"));
     }
-    const body = (await response.json()) as unknown;
+    if (response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_HTTP_FAILED: /v1/user/me status=${response.status}`);
+    }
+    let parseFailed = false;
+    const body = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) { parseFailed = true; return null; }
+      throw error;
+    })) as unknown;
+    if (!response.ok) {
+      throw new Error(`GUANGYA_HTTP_FAILED: /v1/user/me status=${response.status}`);
+    }
+    if (parseFailed || !isRecord(body)) {
+      throw new Error("GUANGYA_HTTP_FAILED: /v1/user/me invalid JSON response");
+    }
     const sub = recordValue(body, "sub");
     return typeof sub === "string" ? sub : "";
   }
@@ -502,11 +521,27 @@ export class GuangYaClient {
         refresh_token: this.refreshToken,
       }),
     });
-    const json = (await response.json()) as unknown;
+    if (response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_REFRESH_TRANSIENT: status=${response.status}`);
+    }
+    let parseFailed = false;
+    const json = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) { parseFailed = true; return {}; }
+      throw error;
+    })) as unknown;
+    if (parseFailed && !response.ok && response.status !== 400 && response.status !== 401) {
+      throw new Error(`GUANGYA_REFRESH_TRANSIENT: status=${response.status} non-JSON response`);
+    }
+    if (parseFailed && response.ok) {
+      throw new Error("GUANGYA_REFRESH_TRANSIENT: invalid JSON response");
+    }
     const accessToken = stringValue(recordValue(json, "access_token")).trim();
     if (!response.ok || !accessToken) {
       const error = stringValue(recordValue(json, "error"));
       const description = stringValue(recordValue(json, "error_description"));
+      if (response.status !== 400 && response.status !== 401 && response.status !== 200) {
+        throw new Error(`GUANGYA_REFRESH_TRANSIENT: ${error || response.status} ${description}`.trim());
+      }
       throw new GuangYaAuthError(
         `GUANGYA_REFRESH_FAILED: ${error || response.status} ${description}`.trim(),
       );

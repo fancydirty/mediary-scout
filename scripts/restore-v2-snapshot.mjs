@@ -20,7 +20,7 @@ const workflowTables = [
   "agent_decisions", "agent_steps", "transfer_attempts", "notifications", "app_settings",
   "dead_links", "accounts", "sessions", "connected_storages", "agent_memories", "user_messages",
   "pending_replacements", "rejected_resources", "episode_sources", "account_settings", "drive_space_cache",
-  "episode_copies", "playback_progress", "sync_state", "local_subtitles", "tmdb_enrichment_cache", "tmdb_search_cache",
+  "episode_copies", "playback_progress", "playback_writers", "playback_writer_sessions", "sync_state", "local_subtitles", "tmdb_enrichment_cache", "tmdb_search_cache",
   "muse_messages", "muse_threads", "muse_spaces", "user_memories",
 ];
 const workflowTableSet = new Set(workflowTables);

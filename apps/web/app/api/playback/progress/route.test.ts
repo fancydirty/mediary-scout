@@ -424,7 +424,7 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
       positionTicks: 45 * 10_000_000,
     });
 
-    // Re-marking played then active `timeupdate` at 20s (>= PLAYBACK_RESUME_MIN_SECONDS) also resumes tracking
+    // Re-marking played: 29.99s stays played=true; active `timeupdate` at 30s resumes tracking
     await POST(
       sameOriginReq({
         tmdbId: 27205,
@@ -434,19 +434,36 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
         played: true,
       }),
     );
+    const rTooShort = await POST(
+      sameOriginReq({
+        tmdbId: 27205,
+        mediaType: "movie",
+        positionSeconds: 29.99,
+        durationSeconds: 8880,
+        event: "timeupdate",
+        clientSessionId: "rewatch_after_mark",
+      }),
+    );
+    expect(await rTooShort.json()).toMatchObject({
+      ok: true,
+      ignored: "below_floor",
+      played: true,
+      positionTicks: 0,
+    });
     const rTimeupdate = await POST(
       sameOriginReq({
         tmdbId: 27205,
         mediaType: "movie",
-        positionSeconds: 20,
+        positionSeconds: 30,
         durationSeconds: 8880,
         event: "timeupdate",
+        clientSessionId: "rewatch_after_mark",
       }),
     );
     expect(await rTimeupdate.json()).toMatchObject({
       ok: true,
       played: false,
-      positionTicks: 20 * 10_000_000,
+      positionTicks: 30 * 10_000_000,
     });
   });
 
@@ -617,5 +634,51 @@ describe("POST /api/playback/progress (M1 hardened)", () => {
       episodeNumber: 1,
     });
     expect(row?.lastPlayedAt).toBe("");
+  });
+
+  it("keeps omitted clientSessionId unsessioned instead of synthesizing a shared User-Agent session id", async () => {
+    const res1 = await POST(
+      sameOriginReq(
+        { tmdbId: 88833, mediaType: "movie", positionSeconds: 120, durationSeconds: 7200, event: "timeupdate" },
+        { "user-agent": "SharedBrowser/1.0" },
+      ),
+    );
+    expect(res1.status).toBe(200);
+    // A second tab with the same User-Agent and no clientSessionId must NOT be permanently retired by the first.
+    const res2 = await POST(
+      sameOriginReq(
+        { tmdbId: 88833, mediaType: "movie", positionSeconds: 300, durationSeconds: 7200, event: "timeupdate" },
+        { "user-agent": "SharedBrowser/1.0" },
+      ),
+    );
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toMatchObject({ positionTicks: 300 * 10_000_000 });
+    const res3 = await POST(
+      sameOriginReq(
+        { tmdbId: 88833, mediaType: "movie", positionSeconds: 420, durationSeconds: 7200, event: "pause" },
+        { "user-agent": "SharedBrowser/1.0" },
+      ),
+    );
+    expect(res3.status).toBe(200);
+    expect((await res3.json()).ignored).toBeUndefined();
+  });
+
+  it("uses atomic markTitlePlaybackProgress when applyToTitle is set", async () => {
+    const markSpy = vi.spyOn(repo, "markTitlePlaybackProgress");
+    const invSpy = vi.spyOn(repo, "invalidatePlaybackWriters");
+    const res = await POST(
+      sameOriginReq({
+        tmdbId: 99944,
+        mediaType: "tv",
+        positionSeconds: 0,
+        durationSeconds: 0,
+        played: true,
+        applyToTitle: true,
+        event: "pause",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(markSpy).toHaveBeenCalledTimes(1);
+    expect(invSpy).not.toHaveBeenCalled();
   });
 });

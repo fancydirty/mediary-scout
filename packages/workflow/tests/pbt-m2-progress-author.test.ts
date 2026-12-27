@@ -178,10 +178,10 @@ it("distinguishes restart, startup noise, explicit rewind and forward checkpoint
   expect(ended.envelope.payload).toMatchObject({ played: true, positionTicks: "0", playCount: 1, resetAt: ended.envelope.hlc });
   expect(await author({ intent: "ended" })).toBeNull();
   expect(await author({ intent: "restart", positionSeconds: 0 })).toBeNull();
-  expect(await author({ positionSeconds: 14.999_999_99 })).toBeNull();
+  expect(await author({ positionSeconds: 29.999_999_99 })).toBeNull();
   expect(writes).toEqual({ rows: 5, checkpoints: 5 });
-  const rewatch = (await author({ positionSeconds: 15 }))!;
-  expect(rewatch.envelope.payload).toMatchObject({ played: false, positionTicks: String(ticks(15)), playCount: 1, resetAt: rewatch.envelope.hlc });
+  const rewatch = (await author({ positionSeconds: 30 }))!;
+  expect(rewatch.envelope.payload).toMatchObject({ played: false, positionTicks: String(ticks(30)), playCount: 1, resetAt: rewatch.envelope.hlc });
 });
 
 it("never auto-completes explicit restart or rewind intents in the watched tail", () => {
@@ -204,7 +204,12 @@ it("rounds fractional seconds, clamps known-duration offsets, rejects invalid id
   expect(plan({ positionSeconds: 35.123456789, lastPlayedAt: "2026-12-09T00:00:00.000Z" })).toMatchObject({
     positionTicks: "351234568", lastPlayedAt: "2026-12-09T00:00:00.000Z",
   });
-  expect(plan({ positionSeconds: 600, durationSeconds: 60 })).toMatchObject({ durationTicks: "600000000", positionTicks: "600000000" });
+  // Clips <= 60s never create a resume checkpoint; known durations > 60s still clamp position to duration.
+  expect(plan({ positionSeconds: 600, durationSeconds: 60 })).toBeNull();
+  expect(plan({ intent: "rewind", positionSeconds: 600, durationSeconds: 120 })).toMatchObject({
+    durationTicks: "1200000000",
+    positionTicks: "1200000000",
+  });
   const unknownDuration = plan({ positionSeconds: 800, durationSeconds: 0 });
   expect(unknownDuration?.positionTicks).toBe("8000000000");
   expect(planProgress({ ...sample, durationSeconds: 600 }, hlc, unknownDuration)).toBeNull();

@@ -1,5 +1,6 @@
 import {
-  computeResumeFloorSeconds, hasReachedWatchedThreshold, PLAYBACK_RESUME_MIN_SECONDS, PLAYBACK_TICKS_PER_SECOND,
+  computeResumeFloorSeconds, hasReachedWatchedThresholdTicks, PLAYBACK_MIN_TRACKED_DURATION_SECONDS,
+  PLAYBACK_TICKS_PER_SECOND,
 } from "../playback-thresholds.js";
 import { progressLogicalKey, toMediaNamespace, type Hlc, type SyncMediaType } from "./identity.js";
 import { cinemaProgressKey } from "./cinema-records.js";
@@ -10,7 +11,7 @@ export {
   PLAYBACK_TICKS_PER_SECOND, PLAYBACK_RESUME_MIN_SECONDS, PLAYBACK_RESUME_MAX_FLOOR_SECONDS,
   PLAYBACK_RESUME_MIN_PCT, PLAYBACK_WATCHED_PCT, PLAYBACK_MIN_TRACKED_DURATION_SECONDS,
   PLAYBACK_STARTUP_TAIL_RESET_SECONDS, computeResumeFloorSeconds, hasReachedWatchedThreshold,
-  shouldResetResumeOnStartup, isMeaningfulResumePosition,
+  hasReachedWatchedThresholdTicks, shouldResetResumeOnStartup, isMeaningfulResumePosition,
 } from "../playback-thresholds.js";
 
 const MAX_TICKS = 9_223_372_036_854_775_807n; // signed int64 on both SQL backends
@@ -91,22 +92,22 @@ export function planProgress(input: PlaybackProgressInput & { nowMs: number }, h
   if (input.intent === "restart") {
     return prev?.positionTicks === "0" ? null : emit(0n, Boolean(prev?.played), playCount, hlc);
   }
-  if (input.intent === "ended" || (input.intent === "checkpoint" && hasReachedWatchedThreshold(posSec, durSec))) {
+  if (input.intent === "ended" || (input.intent === "checkpoint" && hasReachedWatchedThresholdTicks(position, duration))) {
     if (prev?.played && prev.positionTicks === "0" && duration === prevDurTicks) return null;
     return emit(0n, true, prev?.played ? playCount : playCount + 1, hlc);
   }
-  if (prev?.played) {
-    // Ignore opening noise, but keep a real rewatch position even below the ordinary resume floor.
-    return posSec < PLAYBACK_RESUME_MIN_SECONDS ? null : emit(position, false, playCount, hlc);
-  }
-
   const floor = computeResumeFloorSeconds(durSec);
+  const shortClip = durSec > 0 && durSec <= PLAYBACK_MIN_TRACKED_DURATION_SECONDS;
+  if (prev?.played) {
+    // Ignore opening noise and short clips; a natural rewatch must reach the same resume floor.
+    return shortClip || posSec < floor ? null : emit(position, false, playCount, hlc);
+  }
   if (input.intent === "rewind" && prev) {
     const stored = posSec < floor ? 0n : position;
     if (stored < prevPosTicks) return emit(stored, false, playCount, hlc);
     if (stored === prevPosTicks && duration === prevDurTicks) return null;
   }
-  if (posSec < floor || (prev && position <= prevPosTicks && duration === prevDurTicks)) return null;
+  if (shortClip || posSec < floor || (prev && position <= prevPosTicks && duration === prevDurTicks)) return null;
   // A checkpoint may add duration metadata but must never rewind the high-water position.
   // If the first known duration ends before an old resume point, wait for a seek/reset.
   const highWater = position < prevPosTicks ? prevPosTicks : position;

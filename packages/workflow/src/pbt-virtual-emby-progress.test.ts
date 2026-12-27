@@ -41,21 +41,26 @@ it("preserves the original resume time and recency on short Emby probes, includi
   }), { numRuns: 60, examples: [[1440, 50], [400, 999], [61, 0]] });
 });
 
-it("uses the 90% finish and exact 15s rewatch boundary, counts each viewing once and honors PlayedItems", async () => {
-  await fc.assert(fc.asyncProperty(fc.integer({ min: 100, max: 8000 }), fc.integer({ min: 0, max: 14999 }), async (duration, ms) => {
+it("uses the 90% finish and unified resume floor (30s for long films), counts each viewing once, ignores isolated close/stopped, and honors PlayedItems", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 100, max: 8000 }), fc.integer({ min: 0, max: 999 }), async (duration, part) => {
     const { sample, mark } = await player();
+    const floor = computeResumeFloorSeconds(duration);
+    const belowFloor = Math.max(0, floor * part / 1000 - 0.001);
     const completed = await sample(duration * 0.9, duration);
     expect(completed).toMatchObject({ played: true, positionTicks: 0, playCount: 1 });
-    expect(await sample(ms / 1000, duration)).toEqual(completed);
-    expect(await sample(15, duration)).toMatchObject({ played: false, positionTicks: 15 * TICKS, playCount: 1 });
-    expect(await sample(16, duration)).toMatchObject({ played: false, positionTicks: 16 * TICKS, playCount: 1 });
+    expect(await sample(belowFloor, duration)).toEqual(completed);
+    expect(await sample(floor - 0.01, duration)).toEqual(completed);
+    // Isolated Stopped on an already-played item never opens a rewatch cycle.
+    expect(await sample(Math.max(floor, duration / 2), duration, {}, "Stopped")).toEqual(completed);
+    expect(await sample(floor, duration)).toMatchObject({ played: false, positionTicks: floor * TICKS, playCount: 1 });
+    expect(await sample(floor + 1, duration)).toMatchObject({ played: false, positionTicks: (floor + 1) * TICKS, playCount: 1 });
     expect(await sample(duration, duration, {}, "Stopped")).toMatchObject({ played: true, positionTicks: 0, playCount: 2 });
     expect(await mark(true)).toMatchObject({ played: true, positionTicks: 0, playCount: 2 });
     expect(await mark(false)).toMatchObject({ played: false, positionTicks: 0 });
-  }), { numRuns: 50, examples: [[7200, 14999], [1440, 0], [1042, 0]] });
+  }), { numRuns: 50, examples: [[7200, 999], [1440, 0], [400, 999], [1042, 0]] });
 });
 
-it("rejects late and duplicate reports only for the same ordered play session", async () => {
+it("rejects late and duplicate reports both within the same session and from retired sessions after another session takes over", async () => {
   await fc.assert(fc.asyncProperty(fc.constantFrom("SequenceNumber", "ClientTimestampMs"), fc.integer({ min: 1, max: 99 }),
     async (field, old) => {
       const { sample } = await player();
@@ -68,8 +73,28 @@ it("rejects late and duplicate reports only for the same ordered play session", 
       expect(await sample(0, 0, event(103), "Stopped")).toEqual(complete);
       expect(await sample(340, 7200, event(101))).toEqual(complete);
       expect(await sample(390, 7200, event(104))).toEqual(complete);
-      expect(await sample(45, 7200, event(1, "infuse"))).toMatchObject({ played: false, positionTicks: 45 * TICKS });
+      // Brand new session takes over on a qualified >=30s rewatch sample.
+      const infuse = await sample(45, 7200, event(1, "infuse"));
+      expect(infuse).toMatchObject({ played: false, positionTicks: 45 * TICKS });
+      // Retired session "filmly" cannot rewind, jump forward, or mark ended even with higher sequence numbers.
+      expect(await sample(75, 7200, event(999, "filmly"), "Stopped")).toEqual(infuse);
+      expect(await sample(500, 7200, event(1000, "filmly"))).toEqual(infuse);
+      expect(await sample(7200, 7200, event(1001, "filmly"), "Stopped")).toEqual(infuse);
+      // Active session "infuse" can still actively seek backward above floor.
+      expect(await sample(35, 7200, event(2, "infuse"))).toMatchObject({ played: false, positionTicks: 35 * TICKS });
     }), { numRuns: 24 });
+});
+
+it("handles exact 90% boundary minus/plus 1 tick on long films", async () => {
+  const { sample } = await player();
+  const duration = 1440;
+  const exact90Ticks = Math.round(duration * 0.9 * TICKS);
+  expect(await sample((exact90Ticks - 1) / TICKS, duration, { PlaySessionId: "s1", SequenceNumber: 1 }))
+    .toMatchObject({ played: false, playCount: 0 });
+  expect(await sample(exact90Ticks / TICKS, duration, { PlaySessionId: "s1", SequenceNumber: 2 }))
+    .toMatchObject({ played: true, positionTicks: 0, playCount: 1 });
+  expect(await sample((exact90Ticks + 1) / TICKS, duration, { PlaySessionId: "s1", SequenceNumber: 3 }))
+    .toMatchObject({ played: true, positionTicks: 0, playCount: 1 });
 });
 
 it("does not turn clips of up to one minute into continue-watching records", async () => {
@@ -88,14 +113,17 @@ it("does not confuse an existing mid-film rewatch with permission to rewind on a
   expect(await sample(31, 7200, { PlaySessionId: "probe" })).toMatchObject({ positionTicks: 31 * TICKS });
 });
 
-it("keeps the 15s rewatch floor when seeking backward in the same rewatch session", async () => {
+it("enforces the unified 30s floor when seeking backward during a rewatch of a long film", async () => {
   const { sample, mark } = await player();
   await mark(true);
   expect(await sample(45, 7200, { PlaySessionId: "rewatch", SequenceNumber: 1 })).toMatchObject({
     played: false, playCount: 1, positionTicks: 45 * TICKS,
   });
-  expect(await sample(20, 7200, { PlaySessionId: "rewatch", SequenceNumber: 2, EventName: "Seek" })).toMatchObject({
-    played: false, playCount: 1, positionTicks: 20 * TICKS,
+  expect(await sample(29.99, 7200, { PlaySessionId: "rewatch", SequenceNumber: 2, EventName: "Seek" })).toMatchObject({
+    played: false, playCount: 1, positionTicks: 45 * TICKS,
+  });
+  expect(await sample(30, 7200, { PlaySessionId: "rewatch", SequenceNumber: 3, EventName: "Seek" })).toMatchObject({
+    played: false, playCount: 1, positionTicks: 30 * TICKS,
   });
 });
 

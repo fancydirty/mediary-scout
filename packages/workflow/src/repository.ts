@@ -38,6 +38,14 @@ import {
   type WorkflowStatus,
 } from "./domain.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
+import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
 import type { DeadLink, DeadLinkStore } from "./acquisition-v2/dead-links.js";
 import {
   memoryDriveAllows,
@@ -384,6 +392,8 @@ export interface SyncProjectionCommit {
   expected: SyncProjection;
   /** Optional local operation lease, checked in the same transaction. Never replicated. */
   guard?: { key: string; value: string };
+  /** Canonical playback writer target keys whose active local writers must NOT be retired (e.g. local `resetAt` metadata backfill). */
+  preservePlaybackWriterKeys?: readonly string[];
   changes: readonly { table: SyncProjectionTable; before?: SyncProjectionRow; after?: SyncProjectionRow }[];
   states: readonly SyncStateWrite[];
 }
@@ -788,7 +798,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void>;
+  }): Promise<boolean | void>;
   /** List recorded episode copies for a tracked season (`episode_copies`, C8). */
   listEpisodeCopies?(trackedSeasonId: string): Promise<EpisodeCopy[]>;
   /** Batch-list episode copies for multiple tracked seasons (used by Virtual Emby). */
@@ -800,6 +810,26 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   ): Promise<CrossDriveEpisodeOwnership[]>;
   /** Upsert per-account watch progress / played state (`playback_progress`). */
   upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
+  /** Atomically lock/validate the durable local playback writer and persist progress + session state. */
+  commitPlaybackReport?(report: PlaybackReportWriteInput): Promise<PlaybackReportResult>;
+  /** Retire active local playback writer sessions for one item (or entire TV/anime title) after external sync/manual bulk updates. */
+  invalidatePlaybackWriters?(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void>;
+  /** Atomically apply a title-level watched/unwatched change and retire all writer sessions for the title. */
+  markTitlePlaybackProgress?(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }>;
   /** Read one episode/movie's playback progress for an account, or null if unseen. */
   getPlaybackProgress?(input: {
     accountId: string;
@@ -1267,6 +1297,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly playbackWriters = new Map<string, PlaybackWriterRecord>();
+  private readonly playbackWriterSessions = new Map<string, PlaybackWriterSessionRecord>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
   private readonly syncStates = new Map<string, SyncStateRow>();
 
@@ -1840,16 +1872,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
     const existing = this.episodeCopies.get(key);
     const ep = this.episodesBySeason.get(seasonScopeKey(input.trackedSeasonId, input.storageId))
       ?.find(e => e.episodeCode === input.episodeCode);
     const next = pruneMissingFile(existing, ep, input.fileId);
-    if (!next) return;
+    if (!next) return false;
     const base = existing ?? { trackedSeasonId: input.trackedSeasonId, episodeCode: input.episodeCode,
       storageId: input.storageId, fileIds: [], quality: null, sizeBytes: null, runId: "", recordedAt: input.verifiedAt };
     this.episodeCopies.set(key, this.normalizeEpisodeCopy({ ...base, ...next }, next.fileStatus, input.verifiedAt));
+    return true;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -1915,6 +1948,225 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       lastPlayedAt: entry.lastPlayedAt,
       ...(resetAt == null ? {} : { resetAt }),
     });
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const writerKey = JSON.stringify([wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber]);
+    const session = report.session?.trim() ? report.session.trim() : undefined;
+    const sessionKey = session ? JSON.stringify([writerKey, report.source, session]) : null;
+    const progressKey = playbackProgressKey({
+      ...report.item,
+      seasonNumber: wkey.seasonNumber,
+      episodeNumber: wkey.episodeNumber,
+    });
+    const prevProgress = this.playbackProgress.get(progressKey);
+    const existing = prevProgress ? { ...prevProgress } : null;
+    const writer = this.playbackWriters.get(writerKey) ?? null;
+    const sessionState = sessionKey ? this.playbackWriterSessions.get(sessionKey) ?? null : null;
+    const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+    if (decision.upsertRow) {
+      const entry = decision.upsertRow;
+      const upsertKey = playbackProgressKey(entry);
+      const resetAt = entry.resetAt === undefined ? this.playbackProgress.get(upsertKey)?.resetAt : entry.resetAt;
+      this.playbackProgress.set(upsertKey, {
+        accountId: entry.accountId,
+        tmdbId: Math.trunc(entry.tmdbId),
+        mediaType: entry.mediaType,
+        seasonNumber: Math.trunc(entry.seasonNumber),
+        episodeNumber: Math.trunc(entry.episodeNumber),
+        positionTicks: Math.max(0, Math.trunc(entry.positionTicks)),
+        durationTicks: Math.max(0, Math.trunc(entry.durationTicks)),
+        played: Boolean(entry.played),
+        playCount: Math.max(0, Math.trunc(entry.playCount)),
+        lastPlayedAt: entry.lastPlayedAt,
+        ...(resetAt == null ? {} : { resetAt }),
+      });
+    }
+    if (decision.retirePreviousSession && writer?.sessionId) {
+      const prevKey = JSON.stringify([writerKey, writer.source, writer.sessionId]);
+      const prev = this.playbackWriterSessions.get(prevKey);
+      if (prev) this.playbackWriterSessions.set(prevKey, { ...prev, retired: true, updatedAt: report.now });
+    }
+    if (decision.retirePendingSessions) {
+      const incomingSource = decision.nextWriter?.source ?? report.source;
+      const incomingSessionId = decision.nextWriter?.sessionId ?? "";
+      for (const [k, s] of this.playbackWriterSessions) {
+        if (
+          s.accountId === wkey.accountId &&
+          s.mediaNamespace === wkey.mediaNamespace &&
+          s.tmdbId === wkey.tmdbId &&
+          s.seasonNumber === wkey.seasonNumber &&
+          s.episodeNumber === wkey.episodeNumber &&
+          !s.retired &&
+          s.generation === 0 &&
+          !(s.source === incomingSource && s.sessionId === incomingSessionId)
+        ) {
+          this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: report.now });
+        }
+      }
+    }
+    if (decision.nextSession && sessionKey) {
+      this.playbackWriterSessions.set(sessionKey, { ...decision.nextSession });
+    }
+    if (decision.nextWriter) {
+      this.playbackWriters.set(writerKey, { ...decision.nextWriter });
+    }
+    return decision.result;
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const matches = (w: { accountId: string; mediaNamespace: "movie" | "tv"; tmdbId: number; seasonNumber: number; episodeNumber: number }) =>
+      w.accountId === input.accountId &&
+      w.mediaNamespace === ns &&
+      w.tmdbId === tmdbId &&
+      (sNum === undefined || w.seasonNumber === sNum) &&
+      (eNum === undefined || w.episodeNumber === eNum);
+    for (const [k, s] of this.playbackWriterSessions) {
+      if (matches(s) && !s.retired) {
+        this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: input.now });
+      }
+    }
+    for (const [k, w] of this.playbackWriters) {
+      if (matches(w)) {
+        this.playbackWriters.set(k, {
+          ...w,
+          sessionId: "",
+          generation: w.generation + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          updatedAt: input.now,
+        });
+      }
+    }
+    if (sNum !== undefined && eNum !== undefined) {
+      const exactKey = JSON.stringify([input.accountId, ns, tmdbId, sNum, eNum]);
+      if (!this.playbackWriters.has(exactKey)) {
+        this.playbackWriters.set(exactKey, {
+          accountId: input.accountId,
+          mediaNamespace: ns,
+          tmdbId,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          source: "web",
+          sessionId: "",
+          generation: 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          lastReceiptJson: null,
+          updatedAt: input.now,
+        });
+      }
+    }
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const existingRows = [...this.playbackProgress.values()].filter((row) =>
+      row.accountId === input.accountId &&
+      row.tmdbId === tmdbId &&
+      (isMovie ? row.mediaType === "movie" : row.mediaType !== "movie"),
+    );
+    let changed = false;
+    if (!input.played) {
+      for (const row of existingRows) {
+        if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+        changed = true;
+        const key = playbackProgressKey(row);
+        this.playbackProgress.set(key, {
+          ...row,
+          positionTicks: 0,
+          played: false,
+          lastPlayedAt: input.now,
+        });
+      }
+    } else {
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        const nextRow: PlaybackProgress = {
+          accountId: input.accountId,
+          tmdbId,
+          mediaType: input.mediaType,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          positionTicks: 0,
+          durationTicks: prev?.durationTicks ?? 0,
+          played: true,
+          playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
+          lastPlayedAt: input.now,
+          ...(prev?.resetAt == null ? {} : { resetAt: prev.resetAt }),
+        };
+        this.playbackProgress.set(playbackProgressKey(nextRow), nextRow);
+        const exactKey = JSON.stringify([input.accountId, ns, tmdbId, sNum, eNum]);
+        const prevWriter = this.playbackWriters.get(exactKey);
+        this.playbackWriters.set(exactKey, {
+          accountId: input.accountId,
+          mediaNamespace: ns,
+          tmdbId,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          source: "web",
+          sessionId: "",
+          generation: (prevWriter?.generation ?? 0) + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          lastReceiptJson: null,
+          updatedAt: input.now,
+        });
+      }
+    }
+    for (const [k, s] of this.playbackWriterSessions) {
+      if (s.accountId === input.accountId && s.mediaNamespace === ns && s.tmdbId === tmdbId && !s.retired) {
+        this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: input.now });
+      }
+    }
+    for (const [k, w] of this.playbackWriters) {
+      if (w.accountId === input.accountId && w.mediaNamespace === ns && w.tmdbId === tmdbId && w.updatedAt !== input.now) {
+        this.playbackWriters.set(k, {
+          ...w,
+          sessionId: "",
+          generation: w.generation + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          updatedAt: input.now,
+        });
+      }
+    }
+    return { changed };
   }
 
   async getPlaybackProgress(input: {

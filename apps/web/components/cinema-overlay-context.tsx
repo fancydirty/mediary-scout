@@ -202,9 +202,26 @@ export function CinemaOverlayProvider({ children, viewScope }: { children: React
     return () => clearTimeout(timer);
   }, [recentPlayback]);
 
+  useEffect(() => () => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+  }, []);
+
+  const showToast = useCallback((message: string) => {
+    setToastMsg(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => {
+      toastTimer.current = null;
+      setToastMsg(null);
+    }, 3000);
+  }, []);
+
   useEffect(() => {
     const bridge = getDesktopBridge();
     const unsubscribe = bridge?.onMpvEvent?.(event => {
+      if (event.type === "progress-save-failed") {
+        showToast(event.message ?? "进度保存失败，请检查网络连接");
+        return;
+      }
       const update = desktopPlaybackUpdate(event);
       if (update) publishPlayback(update);
     });
@@ -220,7 +237,7 @@ export function CinemaOverlayProvider({ children, viewScope }: { children: React
       unsubscribe?.();
       window.removeEventListener(PLAYBACK_CUTOFF_EVENT, clear);
     };
-  }, [closeOpenFromUrl, publishPlayback, viewGeneration, viewScope]);
+  }, [closeOpenFromUrl, publishPlayback, showToast, viewGeneration, viewScope]);
 
   const openMediaSheet = useCallback((target: MediaSheetTarget) => {
     // A result opens above its search. Keep the list and query alive for Back.
@@ -270,19 +287,6 @@ export function CinemaOverlayProvider({ children, viewScope }: { children: React
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchInitialQuery("");
-  }, []);
-
-  useEffect(() => () => {
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-  }, []);
-
-  const showToast = useCallback((message: string) => {
-    setToastMsg(message);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => {
-      toastTimer.current = null;
-      setToastMsg(null);
-    }, 3000);
   }, []);
 
   useEffect(() => {

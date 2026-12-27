@@ -166,6 +166,8 @@ export async function runMediarySyncNow(accountId?: string, options?: { primaryO
   } catch { return { ok: false, code: "sync_failed", message: "同步未完成，请稍后重试。" }; }
 }
 
+let keepaliveInFlight: Promise<unknown> | undefined;
+
 export async function runMediarySyncTickIfDue(): Promise<void> {
   if (isDemoMode()) return;
   if (tickInFlight) return tickInFlight;
@@ -173,7 +175,20 @@ export async function runMediarySyncTickIfDue(): Promise<void> {
   tickCheckedAt = Date.now();
   const task = (async () => {
     const service = await serviceFor(await context(DEFAULT_ACCOUNT_ID));
-    if (service?.attached && service.role !== "standalone") await service.action({ op: "sync" });
+    if (service?.attached && service.role !== "standalone") {
+      if (service.role === "host" && !keepaliveInFlight) {
+        // Keep rotating-token probes off the critical sync path so slow/flaky
+        // cloud APIs never delay regular progress/library synchronization.
+        const keepaliveTask = import("../workflow-runtime")
+          .then(({ keepaliveRotatingDriveTokens }) => keepaliveRotatingDriveTokens(DEFAULT_ACCOUNT_ID))
+          .catch(() => undefined);
+        keepaliveInFlight = keepaliveTask;
+        void keepaliveTask.finally(() => {
+          if (keepaliveInFlight === keepaliveTask) keepaliveInFlight = undefined;
+        });
+      }
+      await service.action({ op: "sync" });
+    }
   })();
   tickInFlight = task;
   try { await task; } finally { if (tickInFlight === task) tickInFlight = undefined; }

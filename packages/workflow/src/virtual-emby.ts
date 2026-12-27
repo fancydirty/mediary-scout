@@ -391,6 +391,12 @@ export interface VirtualEmbyContext {
   /** Lifetime of the mounted library, independent of an individual HTTP connection. */
   playbackSignal?: AbortSignal | undefined;
   onProgressBoundary?: (accountId: string) => void;
+  /** False for cinema viewers/standbys so they isolate failing copies without deleting household inventory. */
+  canMutateInventory?: boolean;
+  /** Optional non-cached upstream confirmation before a host tombstones a copy as missing_on_drive. */
+  confirmFileMissing?: (input: VirtualEmbyDownloadResolverInput) => Promise<boolean>;
+  /** Notify sync/caches when the host confirms and persists a missing-file tombstone. */
+  onInventoryChanged?: (accountId: string) => void;
 }
 
 export interface VirtualEmbyTmdbImageRef {
@@ -2158,6 +2164,7 @@ export async function resolveScopedPlayback(
     itemId: string;
     ticket: string;
     mediaSourceId?: string | undefined;
+    strictSource?: boolean | undefined;
     userAgent?: string | undefined;
     excludeCopyKeys?: ReadonlySet<string>;
   },
@@ -2170,7 +2177,7 @@ export async function resolveScopedPlayback(
   if (!account) return { kind: "json" as const, status: 401, body: { error: "Invalid playback ticket" } };
   const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, input.itemId);
   return handleVideoStream(copies, input.itemId, input.mediaSourceId, input.userAgent, ctx, now,
-    input.excludeCopyKeys, ctx.allowProxyStreams);
+    input.excludeCopyKeys, ctx.allowProxyStreams, input.strictSource);
 }
 
 export async function handleVirtualEmbyRequest(
@@ -2331,6 +2338,7 @@ export async function handleVirtualEmbyRequest(
   if (isStreamRoute && segments[1]) {
     const itemId = segments[1];
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
+    const strictSource = req.query.get("strictSource") === "1";
     const userAgent = req.headers.get("user-agent") ?? undefined;
     const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
     // A resume offset belongs to one physical file. When connectivity changes,
@@ -2354,6 +2362,7 @@ export async function handleVirtualEmbyRequest(
       nowIso,
       req.excludeCopyKeys,
       allowProxyStreams,
+      strictSource,
     );
   }
 
@@ -3491,12 +3500,31 @@ async function handleVideoStream(
   nowIso: string,
   excludeCopyKeys?: ReadonlySet<string>,
   allowProxyStreams = true,
+  strictSource = false,
 ): Promise<Extract<VirtualEmbyResult, { kind: "json" | "redirect" | "proxy" }>> {
-  const filteredCopies = excludeCopyKeys?.size
+  const strictTarget = strictSource ? (mediaSourceId ? decodeEmbyMediaSourceId(mediaSourceId) : null) : null;
+  if (
+    strictSource &&
+    (!strictTarget?.storageId ||
+      !strictTarget.fileId ||
+      encodeEmbyMediaSourceId(strictTarget.storageId, strictTarget.fileId) !== mediaSourceId)
+  ) {
+    return { kind: "json", status: 400, body: { error: "Invalid MediaSourceId" } };
+  }
+  const filteredByExclusion = excludeCopyKeys?.size
     ? baseCopies.filter((c) => !excludeCopyKeys.has(`${c.storage.id}::${c.fileId}`))
     : [...baseCopies];
+  const filteredCopies = strictTarget
+    ? filteredByExclusion.filter(
+        (c) => c.storage.id === strictTarget.storageId && c.fileId === strictTarget.fileId,
+      )
+    : filteredByExclusion;
   if (filteredCopies.length === 0) {
-    return { kind: "json", status: 404, body: { error: `Playable item not found: ${itemId}` } };
+    return {
+      kind: "json",
+      status: 404,
+      body: { error: strictTarget ? `Media source not found: ${mediaSourceId}` : `Playable item not found: ${itemId}` },
+    };
   }
 
   const eligibleCopies = allowProxyStreams
@@ -3511,9 +3539,10 @@ async function handleVideoStream(
     };
   }
 
-  // Order candidates: requested MediaSourceId first (if valid), then remaining healthy copies for automatic failover.
+  // Order candidates: requested MediaSourceId first (if valid), then remaining healthy copies for automatic failover
+  // unless `strictSource=1` locked the playback to the exact selected copy.
   let candidates = [...eligibleCopies];
-  if (mediaSourceId) {
+  if (mediaSourceId && !strictTarget) {
     const decoded = decodeEmbyMediaSourceId(mediaSourceId);
     if (decoded) {
       const idx = candidates.findIndex(
@@ -3531,6 +3560,33 @@ async function handleVideoStream(
   let proxyBlocked = skippedProxyCopy;
   let hadNonMissingError = false;
 
+  const toStreamResult = (
+    copy: PlayableCopy,
+    link: DriveDownloadLink,
+  ): Extract<VirtualEmbyResult, { kind: "json" | "redirect" | "proxy" }> | null => {
+    if (link.supportsRedirect) {
+      return {
+        kind: "redirect",
+        status: 302,
+        location: link.url,
+        headers: { "Cache-Control": "no-store" },
+      };
+    }
+    if (!allowProxyStreams) {
+      allMissingOnDrive = false;
+      proxyBlocked = true;
+      return null;
+    }
+    return {
+      kind: "proxy",
+      link,
+      storage: copy.storage,
+      fileId: copy.fileId,
+      trackedSeasonId: copy.trackedSeasonId,
+      episodeCode: copy.episodeCode,
+    };
+  };
+
   for (const copy of candidates) {
     try {
       const link = await ctx.resolveDownloadLink({
@@ -3538,51 +3594,79 @@ async function handleVideoStream(
         fileId: copy.fileId,
         ...(userAgent ? { userAgent } : {}),
       });
-      if (link.supportsRedirect) {
-        return {
-          kind: "redirect",
-          status: 302,
-          location: link.url,
-          headers: { "Cache-Control": "no-store" },
-        };
-      }
-      if (!allowProxyStreams) {
-        allMissingOnDrive = false;
-        proxyBlocked = true;
-        continue;
-      }
-      return {
-        kind: "proxy",
-        link,
-        storage: copy.storage,
-        fileId: copy.fileId,
-        trackedSeasonId: copy.trackedSeasonId,
-        episodeCode: copy.episodeCode,
-      };
+      const resolved = toStreamResult(copy, link);
+      if (resolved) return resolved;
+      continue;
     } catch (error) {
       lastError = error;
       if (isDriveFileNotFoundError(error)) {
-        // Lazy invalidation: prune ONLY this missing fileId (or tombstone the row if it
-        // was the last fileId on this drive; never flips episode_states.obtained so patrol
-        // won't re-download user-deleted files), then automatically fail over to sibling copies!
-        if (ctx.repository.markEpisodeCopyFileMissing) {
-          await ctx.repository.markEpisodeCopyFileMissing({
-            trackedSeasonId: copy.trackedSeasonId,
-            episodeCode: copy.episodeCode,
-            storageId: copy.storage.id,
-            fileId: copy.fileId,
-            verifiedAt: nowIso,
-          });
-        } else if (ctx.repository.setEpisodeCopyFileStatus) {
-          await ctx.repository.setEpisodeCopyFileStatus({
-            trackedSeasonId: copy.trackedSeasonId,
-            episodeCode: copy.episodeCode,
-            storageId: copy.storage.id,
-            fileStatus: "missing_on_drive",
-            verifiedAt: nowIso,
-          });
+        // Viewers/standbys must NEVER delete household inventory; they only isolate this bad candidate.
+        if (ctx.canMutateInventory !== false) {
+          let confirmed: boolean;
+          if (ctx.confirmFileMissing) {
+            try {
+              confirmed = await ctx.confirmFileMissing({
+                storage: copy.storage,
+                fileId: copy.fileId,
+                ...(userAgent ? { userAgent } : {}),
+              });
+            } catch (confirmError) {
+              // Uncertain or upstream error during confirmation: never mark copy missing.
+              lastError = confirmError;
+              allMissingOnDrive = false;
+              hadNonMissingError = true;
+              continue;
+            }
+          } else {
+            confirmed = true;
+          }
+          if (!confirmed) {
+            // Re-check recovered a fresh link (or saw non-missing state): retry resolution once
+            // so a single-copy title does not falsely 404.
+            try {
+              const recovered = await ctx.resolveDownloadLink({
+                storage: copy.storage,
+                fileId: copy.fileId,
+                ...(userAgent ? { userAgent } : {}),
+              });
+              const resolved = toStreamResult(copy, recovered);
+              if (resolved) return resolved;
+              continue;
+            } catch (retryError) {
+              lastError = retryError;
+              allMissingOnDrive = false;
+              hadNonMissingError = true;
+              continue;
+            }
+          }
+          // Lazy invalidation: prune ONLY this missing fileId (or tombstone the row if it
+          // was the last fileId on this drive; never flips episode_states.obtained so patrol
+          // won't re-download user-deleted files), then automatically fail over to sibling copies!
+          let mutated = false;
+          if (ctx.repository.markEpisodeCopyFileMissing) {
+            const res = await ctx.repository.markEpisodeCopyFileMissing({
+              trackedSeasonId: copy.trackedSeasonId,
+              episodeCode: copy.episodeCode,
+              storageId: copy.storage.id,
+              fileId: copy.fileId,
+              verifiedAt: nowIso,
+            });
+            mutated = res !== false;
+          } else if (ctx.repository.setEpisodeCopyFileStatus) {
+            await ctx.repository.setEpisodeCopyFileStatus({
+              trackedSeasonId: copy.trackedSeasonId,
+              episodeCode: copy.episodeCode,
+              storageId: copy.storage.id,
+              fileStatus: "missing_on_drive",
+              verifiedAt: nowIso,
+            });
+            mutated = true;
+          }
+          if (mutated) {
+            ctx.catalogCache?.invalidate(copy.storage.accountId);
+            ctx.onInventoryChanged?.(copy.storage.accountId);
+          }
         }
-        ctx.catalogCache?.invalidate(copy.storage.accountId);
         continue;
       }
       allMissingOnDrive = false;

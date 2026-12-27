@@ -456,7 +456,11 @@ describe("buildReplacementReport — a user-requested replace run", () => {
         { episode: "S01E24", outcome: "not_found" },
       ],
     });
-    expect(report).toMatchObject({ status: "replaced", lines: ["换好 1 集（E13），1 集还在找（E24）"] });
+    expect(report).toMatchObject({
+      status: "partial",
+      realMissing: ["S01E24"],
+      lines: ["换好 1 集（E13），1 集还在找（E24）"],
+    });
     expect(report.fileCount).toBeUndefined();
     expect(formatReportPushText(report)).not.toMatch(/入库|获取完成/);
   });

@@ -45,6 +45,142 @@ const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_PAN115_MAX_CONCURRENT_STREAMS = 2;
+
+export function parseStreamConcurrencyLimit(
+  rawUrl: string,
+  opts?: { provider?: string | undefined; userAgentBound?: boolean | undefined },
+): number | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return opts?.provider === "pan115" || opts?.userAgentBound ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : null;
+  }
+  const limits: number[] = [];
+  for (const val of url.searchParams.getAll("c")) {
+    const trimmed = val.trim();
+    if (!/^\d+$/.test(trimmed)) continue;
+    const parsed = Number(trimmed);
+    if (Number.isSafeInteger(parsed) && parsed > 0) limits.push(parsed);
+  }
+  if (limits.length > 0) return Math.min(...limits);
+  const host = url.hostname.toLowerCase();
+  const is115 =
+    opts?.provider === "pan115" ||
+    opts?.userAgentBound === true ||
+    host.endsWith(".115cdn.net") ||
+    host.endsWith(".115cdn.com") ||
+    host.endsWith(".anxia.com") ||
+    host === "115.com" ||
+    host.endsWith(".115.com");
+  return is115 ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : null;
+}
+
+interface ConcurrencyHolder {
+  limit: number;
+}
+interface ConcurrencyWaiter {
+  limit: number;
+  resolve: (release: () => void) => void;
+  reject: (reason: unknown) => void;
+  signal: AbortSignal | undefined;
+  onAbort: (() => void) | undefined;
+}
+interface ConcurrencyBucket {
+  active: Set<ConcurrencyHolder>;
+  waiters: ConcurrencyWaiter[];
+}
+
+export class UpstreamConcurrencyLimiter {
+  private readonly buckets = new Map<string, ConcurrencyBucket>();
+
+  private effectiveLimit(bucket: ConcurrencyBucket, extraLimit?: number): number {
+    let cap = extraLimit ?? Infinity;
+    for (const holder of bucket.active) {
+      if (holder.limit < cap) cap = holder.limit;
+    }
+    for (const waiter of bucket.waiters) {
+      if (waiter.limit < cap) cap = waiter.limit;
+    }
+    return cap;
+  }
+
+  private createRelease(key: string, bucket: ConcurrencyBucket, holder: ConcurrencyHolder): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      bucket.active.delete(holder);
+      this.pump(key, bucket);
+    };
+  }
+
+  private pump(key: string, bucket: ConcurrencyBucket) {
+    while (bucket.waiters.length > 0) {
+      const next = bucket.waiters[0]!;
+      if (next.signal?.aborted) {
+        bucket.waiters.shift();
+        if (next.onAbort && next.signal) {
+          next.signal.removeEventListener("abort", next.onAbort);
+        }
+        next.reject(next.signal.reason ?? new Error("Playback aborted"));
+        continue;
+      }
+      if (bucket.active.size >= this.effectiveLimit(bucket)) {
+        break;
+      }
+      bucket.waiters.shift();
+      if (next.onAbort && next.signal) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      const holder: ConcurrencyHolder = { limit: next.limit };
+      bucket.active.add(holder);
+      next.resolve(this.createRelease(key, bucket, holder));
+    }
+    if (bucket.active.size === 0 && bucket.waiters.length === 0) {
+      this.buckets.delete(key);
+    }
+  }
+
+  acquire(key: string, limit: number | null, signal?: AbortSignal): Promise<() => void> {
+    if (limit === null || limit <= 0) {
+      return Promise.resolve(() => {});
+    }
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new Error("Playback aborted"));
+    }
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { active: new Set(), waiters: [] };
+      this.buckets.set(key, bucket);
+    }
+    if (bucket.waiters.length === 0 && bucket.active.size < this.effectiveLimit(bucket, limit)) {
+      const holder: ConcurrencyHolder = { limit };
+      bucket.active.add(holder);
+      return Promise.resolve(this.createRelease(key, bucket, holder));
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: ConcurrencyWaiter = { limit, resolve, reject, signal, onAbort: undefined };
+      if (signal) {
+        const onAbort = () => {
+          const idx = bucket!.waiters.indexOf(waiter);
+          if (idx >= 0) bucket!.waiters.splice(idx, 1);
+          // Recompute effective limit from remaining holders/waiters and wake eligible callers.
+          this.pump(key, bucket!);
+          reject(signal.reason ?? new Error("Playback aborted"));
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      bucket!.waiters.push(waiter);
+    });
+  }
+
+  activeCount(key: string): number {
+    return this.buckets.get(key)?.active.size ?? 0;
+  }
+}
 
 const UNSAFE_INLINE_CONTENT_TYPE_RE =
   /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript|application\/ecmascript|text\/xml|application\/xml)\b/i;
@@ -60,7 +196,15 @@ const globalForVirtualEmby = globalThis as typeof globalThis & {
   __mediaryActiveTreeListsByStorage?: Map<string, number>;
   __mediaryActiveBufferedSubtitles?: number;
   __mediaryGuardedProxyAgent?: Agent;
+  __mediaryUpstreamConcurrencyLimiter?: UpstreamConcurrencyLimiter;
 };
+
+export function getUpstreamConcurrencyLimiter(): UpstreamConcurrencyLimiter {
+  if (!globalForVirtualEmby.__mediaryUpstreamConcurrencyLimiter) {
+    globalForVirtualEmby.__mediaryUpstreamConcurrencyLimiter = new UpstreamConcurrencyLimiter();
+  }
+  return globalForVirtualEmby.__mediaryUpstreamConcurrencyLimiter;
+}
 
 export function getDownloadLinkCache(): DriveDownloadLinkCache {
   if (!globalForVirtualEmby.__mediaryDownloadLinkCache) {
@@ -286,6 +430,26 @@ function stripCredentialsOnCrossOrigin(headers: Record<string, string>): Record<
  * Used by both video Range proxy and external subtitle proxy so security invariants
  * never drift between them.
  */
+const CANCEL_RELEASE_TIMEOUT_MS = 10_000;
+
+async function cancelReaderSafely(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  reason?: unknown,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      reader.cancel(reason).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CANCEL_RELEASE_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function guardedUpstreamGet(input: {
   targetLink: DriveDownloadLink;
   upstreamRange: string | null;
@@ -294,6 +458,9 @@ async function guardedUpstreamGet(input: {
   timeoutMessage: string;
   fetchImpl: ProxyFetchFn;
   parentSignal?: AbortSignal;
+  concurrencyKey?: string;
+  provider?: string;
+  limiter?: UpstreamConcurrencyLimiter;
 }): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> {
   const remainingMs = input.deadlineMs - Date.now();
   if (remainingMs <= 0) {
@@ -302,12 +469,26 @@ async function guardedUpstreamGet(input: {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(input.parentSignal?.reason);
   let cleaned = false;
+  let releaseSlot: () => void = () => {};
+  const bindSlotRelease = (release: () => void) => {
+    releaseSlot = release;
+    if (controller.signal.aborted) {
+      releaseSlot();
+      releaseSlot = () => {};
+      throw controller.signal.reason ?? new Error("Playback aborted");
+    }
+  };
+  const releaseHeldSlot = () => {
+    releaseSlot();
+    releaseSlot = () => {};
+  };
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     if (input.parentSignal) {
       input.parentSignal.removeEventListener("abort", onParentAbort);
     }
+    releaseHeldSlot();
   };
   if (input.parentSignal) {
     if (input.parentSignal.aborted) {
@@ -327,6 +508,20 @@ async function guardedUpstreamGet(input: {
     }
     let currentUrl = assertSafeExternalHttpUrl(input.targetLink.url, input.errorPrefix);
     let currentOrigin = new URL(currentUrl).origin;
+    const limiter = input.concurrencyKey ? (input.limiter ?? getUpstreamConcurrencyLimiter()) : undefined;
+    let heldLimit: number | null = null;
+    if (input.concurrencyKey && limiter) {
+      const limit = parseStreamConcurrencyLimit(currentUrl, {
+        provider: input.provider,
+        userAgentBound: input.targetLink.userAgentBound,
+      });
+      // Slot is acquired ONLY right before sending upstream HTTP and held until
+      // cleanup() runs at response body EOF / cancel / error / abort (never at headers).
+      if (limit !== null) {
+        heldLimit = limit;
+        bindSlotRelease(await limiter.acquire(input.concurrencyKey, limit, controller.signal));
+      }
+    }
     let upstream: Response | null = null;
     for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
       const res = await input.fetchImpl(currentUrl, {
@@ -355,6 +550,18 @@ async function guardedUpstreamGet(input: {
         if (nextOrigin !== currentOrigin) {
           headers = stripCredentialsOnCrossOrigin(headers);
           currentOrigin = nextOrigin;
+        }
+        if (input.concurrencyKey && limiter) {
+          const nextLimit = parseStreamConcurrencyLimit(nextUrl, {
+            provider: input.provider,
+            userAgentBound: input.targetLink.userAgentBound,
+          });
+          if (nextLimit !== null && (heldLimit === null || nextLimit < heldLimit)) {
+            // Release old hop slot before acquiring the stricter cap to avoid self-deadlock.
+            releaseHeldSlot();
+            heldLimit = nextLimit;
+            bindSlotRelease(await limiter.acquire(input.concurrencyKey, nextLimit, controller.signal));
+          }
         }
         currentUrl = nextUrl;
         continue;
@@ -433,10 +640,12 @@ export async function streamProxiedDownload(input: {
   signal?: AbortSignal;
   link: DriveDownloadLink;
   storageId: string;
+  provider?: string;
   fileId: string;
   resolveFreshLink: (signal: AbortSignal) => Promise<DriveDownloadLink>;
   cache?: DriveDownloadLinkCache;
   fetchImpl?: ProxyFetchFn;
+  limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
   /** Override the upstream sub-range chunk size (defaults to 16 MiB). */
   chunkSizeBytes?: number;
@@ -445,6 +654,7 @@ export async function streamProxiedDownload(input: {
   const cache = input.cache ?? getDownloadLinkCache();
   const isHead = input.method.toUpperCase() === "HEAD";
   const chunkSizeBytes = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
+  const concurrencyKey = `${input.storageId}::${input.fileId}`;
 
   const attemptFetch = (
     targetLink: DriveDownloadLink,
@@ -459,6 +669,9 @@ export async function streamProxiedDownload(input: {
       errorPrefix: "VIRTUAL_EMBY_PROXY",
       timeoutMessage: "Upstream CDN response headers timed out",
       fetchImpl,
+      concurrencyKey,
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.limiter ? { limiter: input.limiter } : {}),
       ...(parentSignal ? { parentSignal } : {}),
     });
 
@@ -679,12 +892,15 @@ export async function streamProxiedDownload(input: {
         currentReader = null;
         currentController = null;
         currentCleanup = null;
-        if (abortReason !== undefined) {
-          c?.abort(abortReason);
-        }
-        fn?.();
-        if (r) {
-          await r.cancel(abortReason).catch(() => undefined);
+        try {
+          if (abortReason !== undefined) {
+            c?.abort(abortReason);
+          }
+          if (r) {
+            await cancelReaderSafely(r, abortReason);
+          }
+        } finally {
+          fn?.();
         }
       };
 
@@ -881,27 +1097,81 @@ export async function streamProxiedDownload(input: {
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
   // suffix/multi-ranges, or upstreams returning 200 without Content-Range).
   const reader = initialBody.getReader();
+  let closing: Promise<void> | null = null;
+  let closed = false;
+  let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const finishPassthrough = (abortReason?: unknown): Promise<void> => {
+    if (!closing) {
+      closed = true;
+      if (input.signal) {
+        input.signal.removeEventListener("abort", onPassthroughAbort);
+      }
+      closing = (async () => {
+        try {
+          if (abortReason !== undefined) {
+            controller.abort(abortReason);
+          }
+          await cancelReaderSafely(reader, abortReason);
+        } finally {
+          cleanup();
+        }
+      })();
+    }
+    return closing;
+  };
+  const onPassthroughAbort = () => {
+    if (closed) return;
+    const reason = input.signal?.reason ?? new Error("Playback aborted");
+    void finishPassthrough(reason);
+    const ctrl = streamControllerRef;
+    streamControllerRef = null;
+    try {
+      ctrl?.error(reason);
+    } catch {
+      // Stream may already be closed or errored.
+    }
+  };
+  if (input.signal?.aborted) {
+    const reason = input.signal.reason ?? new Error("Playback aborted");
+    await finishPassthrough(reason);
+    throw reason;
+  }
+  if (input.signal) {
+    input.signal.addEventListener("abort", onPassthroughAbort, { once: true });
+  }
   const passthrough = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      streamControllerRef = streamController;
+    },
     async pull(streamController) {
+      if (closed) return;
       try {
         const { done, value } = await reader.read();
+        if (closed) return;
         if (done) {
+          closed = true;
+          streamControllerRef = null;
+          if (input.signal) {
+            input.signal.removeEventListener("abort", onPassthroughAbort);
+          }
           cleanup();
           streamController.close();
           return;
         }
         streamController.enqueue(value);
       } catch (error) {
-        controller.abort(error);
-        await reader.cancel(error).catch(() => undefined);
-        cleanup();
-        streamController.error(error);
+        streamControllerRef = null;
+        await finishPassthrough(error);
+        try {
+          streamController.error(error);
+        } catch {
+          // Stream may already be errored by abort.
+        }
       }
     },
     async cancel(reason) {
-      controller.abort(reason);
-      cleanup();
-      await reader.cancel(reason).catch(() => undefined);
+      streamControllerRef = null;
+      await finishPassthrough(reason);
     },
   });
 
@@ -962,6 +1232,7 @@ export async function streamProxiedSubtitle(input: {
   signal?: AbortSignal;
   link: DriveDownloadLink;
   storageId: string;
+  provider?: string;
   fileId: string;
   fileName: string;
   isText: boolean;
@@ -969,6 +1240,7 @@ export async function streamProxiedSubtitle(input: {
   resolveFreshLink: (signal: AbortSignal) => Promise<DriveDownloadLink>;
   cache?: DriveDownloadLinkCache;
   fetchImpl?: ProxyFetchFn;
+  limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
   cacheControl?: string;
   maxBytes?: number;
@@ -978,6 +1250,7 @@ export async function streamProxiedSubtitle(input: {
   const isHead = input.method.toUpperCase() === "HEAD";
   const maxBytes = input.maxBytes ?? MAX_VIRTUAL_EMBY_SUBTITLE_BYTES;
   const deadlineMs = Date.now() + SUBTITLE_FETCH_TIMEOUT_MS;
+  const concurrencyKey = `${input.storageId}::${input.fileId}`;
 
   const attemptFetch = (targetLink: DriveDownloadLink) =>
     guardedUpstreamGet({
@@ -987,6 +1260,9 @@ export async function streamProxiedSubtitle(input: {
       errorPrefix: "VIRTUAL_EMBY_SUBTITLE",
       timeoutMessage: "Upstream subtitle download timed out",
       fetchImpl,
+      concurrencyKey,
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.limiter ? { limiter: input.limiter } : {}),
       ...(input.signal ? { parentSignal: input.signal } : {}),
     });
 

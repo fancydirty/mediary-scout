@@ -354,6 +354,21 @@ export interface NotificationReport {
   driveLabels?: string[];
   /** Standing selection preference text that was active when the agent searched/picked for this run. */
   selectionPreference?: string;
+  /** Explicit causal metadata for replace-request continuations (R6.10).
+   *  Never guess causality by title/day alone when linking a failed replace to a later copy. */
+  replaceContext?: {
+    requestId?: string;
+    messageId?: string;
+    originRunId?: string;
+    originalDriveLabel?: string;
+    originalSizeBytes?: number;
+    originalStatus?: "present" | "missing" | "unverified";
+    newDriveLabel?: string;
+    newSizeBytes?: number;
+    hasPending?: boolean;
+    withdrawn?: boolean;
+    whenLabel?: string;
+  };
 }
 
 export interface NotificationEvent {

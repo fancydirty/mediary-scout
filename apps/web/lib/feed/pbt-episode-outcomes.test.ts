@@ -282,3 +282,219 @@ it("does not call a two-episode miss resolved when only one arrives", () => {
   expect(today.landed[0]?.summary).not.toContain("已补齐");
   expect(today.scheduled[0]).toMatchObject({ episodeNumber: 5, playable: false });
 });
+
+it("renders exact R6.10 replace-request continuation copy and never merges unrelated requests or uses legacy template", async () => {
+  const { formatReplaceOutcomeCopy, indexOutcomes } = await import("./episode-outcomes");
+  const missPending: NotificationEvent = {
+    id: "n_miss",
+    workflowRunId: "run_miss",
+    kind: "no_coverage",
+    title: "测试电影",
+    body: "",
+    createdAt: "2026-12-25T15:32:12Z",
+    report: {
+      tmdbId: 550,
+      mediaType: "movie",
+      titleName: "测试电影",
+      seasonLabel: null,
+      status: "no_coverage",
+      lines: [],
+      newlyObtained: [],
+      realMissing: [],
+      replaceContext: {
+        requestId: "req_1",
+        originalDriveLabel: "115",
+        originalSizeBytes: Math.round(46.05 * 1024 ** 3),
+        originalStatus: "present",
+        hasPending: true,
+      },
+    },
+  };
+  expect(formatReplaceOutcomeCopy(missPending)).toBe(
+    "这次没找到更合适的版本，115 原版仍可看。下次巡检继续找。",
+  );
+
+  // Unrelated acquisition (no causal link) must NOT resolve missPending.
+  const unrelated: NotificationEvent = {
+    id: "n_other",
+    workflowRunId: "run_other",
+    kind: "episodes_restored",
+    title: "测试电影",
+    body: "",
+    createdAt: "2026-12-26T00:00:00Z",
+    report: {
+      tmdbId: 550,
+      mediaType: "movie",
+      titleName: "测试电影",
+      seasonLabel: null,
+      status: "acquired",
+      lines: [],
+      newlyObtained: [],
+      realMissing: [],
+    },
+  };
+  const idxUnrelated = indexOutcomes([unrelated, missPending], (iso) => iso.slice(0, 10));
+  expect(idxUnrelated.recoveryFor("n_miss")).toBeUndefined();
+
+  // Same-request continuation with both copies verified present emits exact copy (never "未找到合适片源，已入库").
+  const continued: NotificationEvent = {
+    id: "n_done",
+    workflowRunId: "run_done",
+    kind: "replacement_done",
+    title: "测试电影",
+    body: "",
+    createdAt: "2026-12-25T22:08:26Z",
+    report: {
+      tmdbId: 550,
+      mediaType: "movie",
+      titleName: "测试电影",
+      seasonLabel: null,
+      status: "replaced",
+      lines: [],
+      newlyObtained: [],
+      realMissing: [],
+      replaceContext: {
+        requestId: "req_1",
+        originRunId: "run_miss",
+        originalDriveLabel: "115",
+        originalSizeBytes: Math.round(46.05 * 1024 ** 3),
+        originalStatus: "present",
+        newDriveLabel: "123 网盘",
+        newSizeBytes: Math.round(22.56 * 1024 ** 3),
+        whenLabel: "昨晚",
+      },
+    },
+  };
+  const idxLinked = indexOutcomes([continued, missPending], (iso) => iso.slice(0, 10));
+  expect(idxLinked.recoveryFor("n_miss")?.id).toBe("n_done");
+  const copy = formatReplaceOutcomeCopy(continued, { miss: missPending, complete: true });
+  expect(copy).toBe("昨晚的换源请求已完成。123 网盘新增 22.56 GiB 版本，115 原版 46.05 GiB 仍保留。");
+  expect(copy).not.toContain("未找到合适片源，已入库");
+
+  // Withdrawn / original missing / unverified never claim "原版仍保留" or "下次巡检继续找".
+  expect(formatReplaceOutcomeCopy({
+    ...missPending,
+    report: { ...missPending.report!, replaceContext: { ...missPending.report!.replaceContext!, withdrawn: true, hasPending: false } },
+  })).not.toContain("下次巡检继续找");
+  expect(formatReplaceOutcomeCopy({
+    ...continued,
+    report: { ...continued.report!, replaceContext: { ...continued.report!.replaceContext!, originalStatus: "missing" } },
+  })).not.toContain("仍保留");
+
+  // Missing current originalStatus must default to "unverified" even if linked miss said "present".
+  const unverifiedContinuation = formatReplaceOutcomeCopy({
+    ...continued,
+    report: {
+      ...continued.report!,
+      replaceContext: {
+        requestId: "req_1",
+        originRunId: "run_miss",
+        newDriveLabel: "123 网盘",
+        newSizeBytes: Math.round(10 * 1024 ** 3),
+      },
+    },
+  }, { miss: missPending, complete: true });
+  expect(unverifiedContinuation).toContain("原版状态暂未核实");
+  expect(unverifiedContinuation).not.toContain("仍保留");
+
+  // Independent pending replace IDs (A and B pending on the same movie): resolving A leaves B pending and vice versa.
+  const missA: NotificationEvent = {
+    ...missPending, id: "n_miss_a", workflowRunId: "run_a", createdAt: "2026-12-25T10:00:00Z",
+    report: { ...missPending.report!, replaceContext: { requestId: "req_a", originalStatus: "present", originalDriveLabel: "115", hasPending: true } },
+  };
+  const missB: NotificationEvent = {
+    ...missPending, id: "n_miss_b", workflowRunId: "run_b", createdAt: "2026-12-25T11:00:00Z",
+    report: { ...missPending.report!, replaceContext: { requestId: "req_b", originalStatus: "present", originalDriveLabel: "115", hasPending: true } },
+  };
+  const doneA: NotificationEvent = {
+    ...continued, id: "n_done_a", workflowRunId: "run_a2", createdAt: "2026-12-25T12:00:00Z",
+    report: { ...continued.report!, replaceContext: { requestId: "req_a", originRunId: "run_a", originalStatus: "present", originalDriveLabel: "115", newDriveLabel: "夸克" } },
+  };
+  const idxAOnly = indexOutcomes([doneA, missB, missA], (iso) => iso.slice(0, 10));
+  expect(idxAOnly.recoveryFor("n_miss_a")?.id).toBe("n_done_a");
+  expect(idxAOnly.recoveryFor("n_miss_b")).toBeUndefined();
+
+  const doneB: NotificationEvent = {
+    ...continued, id: "n_done_b", workflowRunId: "run_b2", createdAt: "2026-12-25T13:00:00Z",
+    report: { ...continued.report!, replaceContext: { requestId: "req_b", originRunId: "run_b", originalStatus: "present", originalDriveLabel: "115", newDriveLabel: "UC" } },
+  };
+  const idxBFirst = indexOutcomes([doneB, missB, missA], (iso) => iso.slice(0, 10));
+  expect(idxBFirst.recoveryFor("n_miss_b")?.id).toBe("n_done_b");
+  expect(idxBFirst.recoveryFor("n_miss_a")).toBeUndefined();
+
+  // Feed server data: linked movie replace does NOT duplicate summary and followUp, and preserves concurrent other-drive failure.
+  const movieDays = buildFeedTimelineDays({
+    trackedStates: [],
+    notifications: [continued, missPending],
+    nowMs: Date.parse("2026-12-26T06:00:00Z"),
+  });
+  const landedMovie = movieDays.flatMap((d) => d.landed).find((x) => x.tmdbId === 550);
+  expect(landedMovie?.summary).toBe("昨晚的换源请求已完成。123 网盘新增 22.56 GiB 版本，115 原版 46.05 GiB 仍保留。");
+  expect(landedMovie?.followUp).toBeUndefined();
+
+  const concurrentFail: NotificationEvent = {
+    id: "n_other_fail",
+    workflowRunId: "run_other_fail",
+    connectedStorageId: "cs_quark",
+    kind: "transfer_failed",
+    title: "测试电影",
+    body: "夸克空间不足",
+    createdAt: "2026-12-25T15:35:00Z",
+    report: {
+      tmdbId: 550,
+      mediaType: "movie",
+      titleName: "测试电影",
+      seasonLabel: null,
+      status: "failed",
+      lines: ["夸克空间不足"],
+      newlyObtained: [],
+      realMissing: [],
+    },
+  };
+  const attDays = buildFeedTimelineDays({
+    trackedStates: [],
+    notifications: [concurrentFail, missPending],
+    nowMs: Date.parse("2026-12-26T06:00:00Z"),
+  });
+  const att = attDays.flatMap((d) => d.attention).find((x) => x.tmdbId === 550);
+  expect(att?.agentLines.some((l) => l.includes("这次没找到更合适的版本"))).toBe(true);
+  expect(att?.agentLines.some((l) => l.includes("夸克空间不足"))).toBe(true);
+
+  // B8: Legacy no_coverage wrongly carrying kind:"replacement_done" MUST NOT land as replaced.
+  const badLegacyNoCov: NotificationEvent = {
+    id: "n_legacy_nocov", workflowRunId: "run_legacy_nocov", kind: "replacement_done",
+    title: "测试电影", body: "暂无", createdAt: "2026-12-26T02:00:00Z",
+    report: {
+      tmdbId: 551, mediaType: "movie", titleName: "测试电影", seasonLabel: null,
+      status: "no_coverage", lines: ["还没找到可以换的版本"], newlyObtained: [], realMissing: [],
+      replaceContext: { requestId: "req_nc", originalStatus: "missing", originalDriveLabel: "115", hasPending: false },
+    },
+  };
+  const ncDays = buildFeedTimelineDays({
+    trackedStates: [], notifications: [badLegacyNoCov], nowMs: Date.parse("2026-12-26T06:00:00Z"),
+  });
+  expect(ncDays.flatMap((d) => d.landed).some((x) => x.tmdbId === 551)).toBe(false);
+  const ncAtt = ncDays.flatMap((d) => d.attention).find((x) => x.tmdbId === 551);
+  expect(ncAtt?.summary).toContain("原版当前不可用");
+  expect(ncAtt?.summary).not.toContain("下次巡检继续找");
+
+  // B8: Partial replacement report says 部分完成 (never 已完成) and keeps replaced + pending episodes.
+  const partialReplace: NotificationEvent = {
+    id: "n_partial_rep", workflowRunId: "run_partial_rep", kind: "partial",
+    title: "测试剧", body: "换好 1 集", createdAt: "2026-12-26T03:00:00Z",
+    report: {
+      tmdbId: 552, mediaType: "tv", titleName: "测试剧", seasonLabel: null,
+      status: "partial", lines: ["换好 1 集（S01E01），1 集还在找（S01E02）"],
+      newlyObtained: [], realMissing: ["S01E02"],
+      replaceContext: { requestId: "req_p", originalStatus: "present", originalDriveLabel: "115", newDriveLabel: "夸克" },
+    },
+  };
+  const pDays = buildFeedTimelineDays({
+    trackedStates: [], notifications: [partialReplace], nowMs: Date.parse("2026-12-26T06:00:00Z"),
+  });
+  const pLanded = pDays.flatMap((d) => d.landed).find((x) => x.tmdbId === 552);
+  expect(pLanded?.summary).toContain("部分完成");
+  expect(pLanded?.summary).not.toContain("已完成");
+  expect(pLanded?.summary).toContain("S01E01");
+  expect(pLanded?.summary).toContain("S01E02");
+});

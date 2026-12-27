@@ -150,9 +150,25 @@ export function handleSourceMenuNavigation(event: KeyboardEvent<HTMLDivElement>)
 }
 
 export function normalizePlayableSource(badge: EpisodeDriveBadge): MediaSourceOption | null {
-  const { playable, mediaSourceId, storageId, label, brandLabel, quality, sizeBytes } = badge;
+  const {
+    playable, mediaSourceId, storageId, label, brandLabel, quality, sizeBytes,
+    codec, hdr, durationSeconds, durationDiffSeconds, cutEvidence, audioSummary,
+  } = badge;
   if (!playable || !mediaSourceId) return null;
-  return { mediaSourceId, storageId, label, brandLabel: brandLabel || label, quality, sizeBytes };
+  return {
+    mediaSourceId,
+    storageId,
+    label,
+    brandLabel: brandLabel || label,
+    quality,
+    sizeBytes,
+    ...(codec ? { codec } : {}),
+    ...(hdr ? { hdr } : {}),
+    ...(typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0 ? { durationSeconds } : {}),
+    ...(typeof durationDiffSeconds === "number" && Number.isFinite(durationDiffSeconds) ? { durationDiffSeconds } : {}),
+    ...(cutEvidence ? { cutEvidence } : {}),
+    ...(audioSummary ? { audioSummary } : {}),
+  };
 }
 
 export function playableMediaSources(badges?: readonly EpisodeDriveBadge[]): MediaSourceOption[] {

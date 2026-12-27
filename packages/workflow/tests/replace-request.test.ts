@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import {
+  buildReplacementReport,
   createEpisodeStates,
   deadLinkKey,
   enqueueUrgentReplaceRequests,
@@ -536,8 +537,8 @@ describe("runQueuedReplaceRequest", () => {
     expect(run?.workflowRun.auditEvents.map((e) => e.type)).toEqual(expect.arrayContaining(["replace_request_queued", "workflow_claimed"]));
     expect(run?.notifications).toHaveLength(1);
     const notification = run!.notifications[0]!;
-    expect(notification).toMatchObject({ kind: "replacement_done", trigger: "user", workflowRunId: "run_rr" });
-    expect(notification.report).toMatchObject({ status: "replaced" });
+    expect(notification).toMatchObject({ kind: "partial", trigger: "user", workflowRunId: "run_rr" });
+    expect(notification.report).toMatchObject({ status: "partial", realMissing: ["S01E02"] });
     expect(notification.report?.lines[0]).toBe("换好 1 集（E01），1 集还在找（E02）");
     // No landed size: old + new files would double-count.
     expect(notification.report?.fileCount).toBeUndefined();
@@ -626,7 +627,7 @@ describe("runQueuedReplaceRequest", () => {
     const scope = { accountId: "acct_1", connectedStorageId: DRIVE };
     const lock = await repository.getWorkflowRunSnapshot("run_rr_ms", scope);
     expect(lock?.season.seasonNumber).toBe(1);
-    expect(lock?.notifications.map((n) => n.kind)).toEqual(["replacement_done"]);
+    expect(lock?.notifications.map((n) => n.kind)).toEqual(["no_coverage"]);
     const s2 = await repository.getWorkflowRunSnapshot("run_rr_ms_s2", scope);
     expect(s2?.workflowRun).toMatchObject({ kind: "replace_request", status: "succeeded" });
     expect(s2?.notifications).toEqual([]);
@@ -1831,7 +1832,7 @@ describe("runQueuedReplaceRequest — the run stays active until its last write"
       "save run_rr_last terminal notifications=1",
     ]);
     const run = await repository.getWorkflowRunSnapshot("run_rr_last", SCOPE);
-    expect(run?.notifications.map((n) => n.kind)).toEqual(["replacement_done"]);
+    expect(run?.notifications.map((n) => n.kind)).toEqual(["no_coverage"]);
     expect(run?.workflowRun.finishedAt).toBe(NOW);
     expect((await repository.listUserMessages(WORK))[0]).toMatchObject({ status: "done", runId: "run_rr_last" });
     expect(await repository.listActiveWorkflowRuns(SCOPE)).toEqual([]);
@@ -2047,7 +2048,7 @@ describe("replace_request notifications — patrol vs user", () => {
     await runQueuedReplaceRequest(baseRun(repository, storage, reportingModel(["S01E01"])));
 
     const run = await repository.getWorkflowRunSnapshot("run_rr_p1", SCOPE);
-    expect(run?.notifications.map((n) => [n.kind, n.trigger])).toEqual([["replacement_done", "scheduled"]]);
+    expect(run?.notifications.map((n) => [n.kind, n.trigger])).toEqual([["no_coverage", "scheduled"]]);
   });
 
   it("a patrol-queued run for 待换 episodes only that replaced nothing is routine (no push of its own)", async () => {
@@ -2103,7 +2104,7 @@ describe("replace_request notifications — patrol vs user", () => {
     expect(state?.episodes.find((e) => e.episodeCode === "S01E03")?.obtained).toBe(true);
     const run = await repository.getWorkflowRunSnapshot("run_rr_grow", SCOPE);
     const [notification] = run!.notifications;
-    expect(notification).toMatchObject({ kind: "replacement_done", trigger: "scheduled" });
+    expect(notification).toMatchObject({ kind: "episodes_restored", trigger: "scheduled" });
     expect(notification!.report).toMatchObject({ newlyObtained: ["S01E03"] });
     expect(notification!.report!.status).not.toBe("no_coverage");
     expect(notification!.report!.lines[0]).toContain("新增 E03");
@@ -2543,5 +2544,133 @@ describe("replace_request — a rejection carries the link of the transfer that 
 
       expect(await rejectTheFake(repository)).toEqual([expect.objectContaining({ label: FILE, linkKey: null })]);
     }
+  });
+
+  it("populates report.replaceContext with verified original copy state and causal messageId/requestId", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await repository.upsertConnectedStorage({
+      id: DRIVE,
+      accountId: "acct_1",
+      provider: "pan115",
+      providerUid: "u1",
+      label: "115网盘",
+      payload: { cookie: "UID=1" },
+      rootCid: "0",
+      moviesCid: "movies_root",
+      tvCid: "tv_root",
+      animeCid: "anime_root",
+      createdAt: NOW,
+    });
+    const base = landingRun("run_landed_rc", DRIVE, "2026-09-14T00:00:00.000Z", YTS_URL);
+    await repository.saveWorkflowRunSnapshot(base);
+    await repository.upsertEpisodeCopies([{
+      trackedSeasonId: base.season.id,
+      episodeCode: "MOVIE",
+      storageId: DRIVE,
+      fileIds: ["odyssey_yts"],
+      sizeBytes: SIZE,
+      quality: "4K",
+      runId: "run_landed_rc",
+      recordedAt: NOW,
+      fileStatus: "present",
+      verifiedAt: NOW,
+    }]);
+    await repository.createUserMessage({ ...work, id: "msg_rc_1", body: "换一个", episodeTags: [], now: NOW });
+    await queueReplaceRequest({ repository, work, now: fixedNow, createWorkflowRunId: () => "run_rr_rc" });
+    const storage = new FakeStorageExecutor();
+    const movieDir = await storage.createDirectory({ name: "奥德赛 (2026) {tmdb-7007}", parentId: "movies_root" });
+    storage.seedDirectoryFiles(movieDir, [
+      { id: "odyssey_yts", storageDirectoryId: movieDir, name: FILE, sizeBytes: SIZE, episodeCode: null, providerFileId: "odyssey_yts" },
+    ]);
+    let i = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        i += 1;
+        if (i === 1) return tool("reportReplacement", { results: [{ episode: "MOVIE", outcome: "not_found", note: "暂无" }] }, i);
+        return text("done");
+      },
+    });
+    await runQueuedReplaceRequest(baseRun(repository, storage, model));
+    const snap = await repository.getWorkflowRunSnapshot("run_rr_rc", "acct_1");
+    const notice = snap?.notifications[0];
+    expect(notice?.kind).toBe("no_coverage");
+    expect(notice?.report?.status).toBe("no_coverage");
+    expect(notice?.report?.replaceContext).toMatchObject({
+      requestId: "run_rr_rc",
+      messageId: "msg_rc_1",
+      originalStatus: "present",
+      originalDriveLabel: "115",
+      originalSizeBytes: SIZE,
+      hasPending: true,
+    });
+  });
+
+  it("B8: marks partial replace reports as partial (never replaced/completed), distinguishes missing 115 from unrelated 123, and clears hasPending after withdrawal", async () => {
+    const partialReport = buildReplacementReport({
+      titleName: "测试剧",
+      movie: false,
+      results: [
+        { episode: "S01E01", outcome: "replaced" },
+        { episode: "S01E02", outcome: "not_found" },
+      ],
+    });
+    expect(partialReport.status).toBe("partial");
+    expect(partialReport.realMissing).toEqual(["S01E02"]);
+    expect(partialReport.lines[0]).toContain("换好 1 集");
+    expect(partialReport.lines[0]).toContain("1 集还在找");
+
+    const repository = new InMemoryWorkflowRepository();
+    const work = { accountId: "acct_1", drive: DRIVE, titleKey: "title_7008" };
+    await repository.upsertConnectedStorage({
+      id: DRIVE, accountId: "acct_1", provider: "115", providerUid: "u1", label: "115网盘",
+      payload: { cookie: "UID=1" }, rootCid: "0", moviesCid: "movies_root", tvCid: "tv_root", animeCid: "anime_root", createdAt: NOW,
+    });
+    await repository.upsertConnectedStorage({
+      id: "cs_123_other", accountId: "acct_1", provider: "pan123", providerUid: "u2", label: "123云盘",
+      payload: { accessToken: "t" }, rootCid: "0", moviesCid: "m2", tvCid: "t2", animeCid: "a2", createdAt: NOW,
+    });
+    const base = landingRun("run_landed_missing115", DRIVE, "2026-09-14T00:00:00.000Z", YTS_URL);
+    const title7008 = { ...base.title, id: "title_7008", tmdbId: 7008 };
+    const season7008 = { ...base.season, id: "season_7008", mediaTitleId: "title_7008" };
+    await repository.saveWorkflowRunSnapshot({
+      ...base,
+      title: title7008,
+      season: season7008,
+      workflowRun: { ...base.workflowRun, trackedSeasonId: "season_7008" },
+      episodes: base.episodes.map((e) => ({ ...e, trackedSeasonId: "season_7008" })),
+    });
+    await repository.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "season_7008", episodeCode: "MOVIE", storageId: DRIVE,
+        fileIds: ["missing_115_fid"], sizeBytes: SIZE, quality: "4K", runId: "run_landed_missing115",
+        recordedAt: NOW, fileStatus: "missing_on_drive", verifiedAt: NOW,
+      },
+      {
+        trackedSeasonId: "season_7008", episodeCode: "MOVIE", storageId: "cs_123_other",
+        fileIds: ["healthy_123_fid"], sizeBytes: SIZE, quality: "1080p", runId: "run_other_123",
+        recordedAt: NOW, fileStatus: "present", verifiedAt: NOW,
+      },
+    ]);
+    await repository.createUserMessage({ ...work, id: "msg_rc_miss", body: "换一个", episodeTags: [], now: NOW });
+    await queueReplaceRequest({ repository, work, now: fixedNow, createWorkflowRunId: () => "run_rr_miss" });
+    const storage = new FakeStorageExecutor();
+    let i = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        i += 1;
+        if (i === 1) return tool("reportReplacement", { results: [{ episode: "MOVIE", outcome: "not_found", note: "暂无" }] }, i);
+        return text("done");
+      },
+    });
+    await runQueuedReplaceRequest(baseRun(repository, storage, model));
+    const snap = await repository.getWorkflowRunSnapshot("run_rr_miss", "acct_1");
+    expect(snap?.notifications[0]?.kind).toBe("no_coverage");
+    expect(snap?.notifications[0]?.report?.replaceContext).toMatchObject({
+      originalStatus: "missing",
+      originalDriveLabel: "115",
+      hasPending: true,
+    });
+    await repository.removePendingReplacements({ ...work, episodes: ["MOVIE"] });
+    expect((await repository.listPendingReplacements(work)).length).toBe(0);
   });
 });

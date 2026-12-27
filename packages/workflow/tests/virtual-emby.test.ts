@@ -534,8 +534,12 @@ describe("Virtual Emby Server", () => {
     await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
       token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 150_000_000 },
     }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [] } });
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 300_000_000 },
+    }), ctx);
     expect(await resumeMovies()).toMatchObject({ body: { Items: [{
-      Id: "mov_550", UserData: { Played: false, PlaybackPositionTicks: 150_000_000, PlayCount: 1 },
+      Id: "mov_550", UserData: { Played: false, PlaybackPositionTicks: 300_000_000, PlayCount: 1 },
     }] } });
 
     // Mark S01E01 played → NextUp returns S01E02!
