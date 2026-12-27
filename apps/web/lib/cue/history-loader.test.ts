@@ -275,3 +275,28 @@ describe("loadCueHistoryData attentionItems + skills SSR payload (§2.3, §2.6)"
     expect(expandedBeforeFresh.messages.map((m) => m.id)).toEqual(["arch_u1", "arch_a1"]);
   });
 });
+
+it("withholds the token of a header-only route from host Cue labels", async () => {
+  const runtime = await import("../workflow-runtime");
+  const route = vi.spyOn(runtime, "resolveAgentModelConfig").mockResolvedValue({
+    source: "db", modelId: "model-abc123", baseURL: "https://example.com/v1", customHeaders: { "x-auth": "Bearer abc123" },
+  });
+  try { expect(await resolveCueModelLabel(ACCOUNT_ID)).toBe("模型状态暂不可用"); }
+  finally { route.mockRestore(); }
+});
+
+it("does not claim an incomplete inherited model is configured", async () => {
+  const runtime = await import("../workflow-runtime");
+  const route = vi.spyOn(runtime, "resolveAgentModelConfig").mockResolvedValue({ source: "env", modelId: "missing-url" });
+  try { expect(await resolveCueModelLabel(ACCOUNT_ID)).toBe("未配置模型"); }
+  finally { route.mockRestore(); }
+});
+
+it("withholds exact metadata header echoes in host Cue history", async () => {
+  const runtime = await import("../workflow-runtime");
+  const route = vi.spyOn(runtime, "resolveAgentModelConfig").mockResolvedValue({
+    source: "db", modelId: "tenant-private", baseURL: "https://example.com/v1", customHeaders: { "X-Title": "tenant-private" },
+  });
+  try { expect(await resolveCueModelLabel(ACCOUNT_ID)).toBe("模型状态暂不可用"); }
+  finally { route.mockRestore(); }
+});

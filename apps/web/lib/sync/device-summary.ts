@@ -5,6 +5,7 @@ export interface DeviceSource {
   scope: string;
   revision: number;
   detailsRevision?: string;
+  viewerModelLabel?: string;
   surface: "nas" | "desktop" | "mobile";
   phase: string;
   enabled: boolean;
@@ -153,6 +154,8 @@ export function deviceSummary(source: DeviceSource) {
   return {
     scope: source.scope, revision: source.revision, phase, enabled, surface, localLabel, role,
     ...(source.detailsRevision && { detailsRevision: source.detailsRevision }),
+    ...(active && (role === "viewer" || role === "standby") && source.viewerModelLabel &&
+      { viewerModelLabel: source.viewerModelLabel }),
     access, lastSuccessAt, observedAt, serverNow, fresh, active, expired, roster, used, limit: MAX_GROUP_DEVICES,
     passEnd: source.passEnd, purgeAt: source.purgeAt ?? null, accountState: source.accountState,
     deletionPending: !!source.deletionPending, legacy: !!source.legacy, hasCinema: !!source.hasCinema, hasLocalLibrary: !!source.hasLocalLibrary,

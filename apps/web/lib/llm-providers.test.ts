@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { LLM_PROVIDER_PRESETS, detectLlmProviderPreset, sameLlmEndpoint, mergeModelChoices } from "./llm-providers";
+import { describe, expect, it, vi } from "vitest";
+import { readModelStatus, LLM_PROVIDER_PRESETS, detectLlmProviderPreset, sameLlmEndpoint, mergeModelChoices } from "./llm-providers";
 import { resolveLlmRequestApiKey } from "./workflow-runtime";
 
 describe("model center provider boundaries", () => {
@@ -40,4 +40,19 @@ describe("model center provider boundaries", () => {
       manual, { modelId: "other", enabled: false, source: "discovered" },
     ]);
   });
+});
+
+it("bounds optional model status at 800 ms and cancels the deadline on early completion", async () => {
+  vi.useFakeTimers();
+  try {
+    const done = vi.fn();
+    const status = readModelStatus(new Promise<string>(() => {})).then(done);
+    await vi.advanceTimersByTimeAsync(799);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await status;
+    expect(done).toHaveBeenCalledWith(null);
+    expect(await readModelStatus(Promise.resolve("ready"))).toBe("ready");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
 });

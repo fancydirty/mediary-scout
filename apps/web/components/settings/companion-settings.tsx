@@ -10,6 +10,7 @@ import { Button } from "../ui/button";
 import { useRouter } from "../../lib/use-router";
 import { CompanionDialog, Row } from "./companion-ui";
 import { CompanionChannel } from "./companion-channels-section";
+import { useCinemaAccount } from "./sync-client";
 import { Memory, MemoryArt, PrivacyConfirmation, type MemoryCounts } from "./cue-privacy";
 
 export type CompanionHost = {
@@ -67,6 +68,8 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
   host: CompanionHost | null; counts: MemoryCounts | null; posters: string[]; chatHref: string;
 }) {
   const [panel, setPanel] = useState<Panel>();
+  const cinema = useCinemaAccount()?.summary;
+  const viewerModel = cinema?.active ? cinema.viewerModelLabel : undefined;
   const [counts, setCounts] = useState(initial);
   const [receipt, setReceipt] = useState("");
   const [memoryBusy, setMemoryBusy] = useState(false);
@@ -89,6 +92,9 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
         <small>{counts ? `${counts.taste} 条口味　·　${counts.avoid} 条雷区` : "暂时无法读取，点击重试"}</small></span>
       <MemoryArt posters={posters} /><ChevronRight size={18} />
     </button>
+    {!host && viewerModel && <section className="companion-section">
+      <Row icon={Boxes} name="影伴模型" hint={viewerModel} />
+    </section>}
     {host && <>
       <section className="companion-section"><h3>模型与找片</h3>
         <Row id="model-center-entry" href="#llm" icon={Boxes} name="模型中心" hint={host.model.label}>

@@ -3702,12 +3702,13 @@ function resolveEmbyPlaybackEvent(
   completed: boolean,
   isPaused: boolean,
   eventName: unknown,
-): "mark" | "ended" | "stopped" | "pause" | "seek" | "timeupdate" {
+): "mark" | "ended" | "stopped" | "pause" | "seek" | "start" | "timeupdate" {
   if (phase === "mark") return "mark";
+  if (phase === "start") return "start";
   if (completed) return "ended";
   if (phase === "stopped") return "stopped";
-  if (isPaused) return "pause";
   if (eventName === "Seek") return "seek";
+  if (isPaused) return "pause";
   return "timeupdate";
 }
 
@@ -3751,16 +3752,15 @@ async function handlePlaybackReport(
       : NaN;
   const order = Number.isSafeInteger(parsedSequence) && parsedSequence >= 0 ? parsedSequence : undefined;
   const completed = flag("Played") || flag("PlaybackCompleted");
-  const event = resolveEmbyPlaybackEvent(phase, completed, flag("IsPaused"), field("EventName"));
-  const { row, ignored, wake } = await writePlaybackReport(repo, {
-    item, source: "emby", event, session, order, now: nowIso, signal: ctx.playbackSignal,
+  const paused = flag("IsPaused");
+  const event = resolveEmbyPlaybackEvent(phase, completed, paused, field("EventName"));
+  const { row, ignored, wake, runtimeUpdated } = await writePlaybackReport(repo, {
+    item, source: "emby", event, session, order, paused, now: nowIso, signal: ctx.playbackSignal,
     positionSeconds: seconds("PositionTicks"), durationSeconds: seconds("RunTimeTicks"),
     ...(manual ? { played: req.method.toUpperCase() === "POST" } : {}),
   });
-  if (!ignored) {
-    ctx.catalogCache?.invalidate(accountId);
-    if (wake) ctx.onProgressBoundary?.(accountId);
-  }
+  if (!ignored || runtimeUpdated) ctx.catalogCache?.invalidate(accountId);
+  if (!ignored && wake) ctx.onProgressBoundary?.(accountId);
   return manual ? { kind: "json", status: 200, body: buildUserDataDto(row) } : empty;
 }
 

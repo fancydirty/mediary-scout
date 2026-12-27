@@ -1,10 +1,9 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
-import { evaluateModelCapability, fetchDistilledModelCatalogFull, isFreeLlmPreset } from "@media-track/workflow";
+import { evaluateModelCapability, fetchDistilledModelCatalogFull } from "@media-track/workflow";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { canManageCinema, CINEMA_MANAGED_MESSAGE } from "../../../../lib/sync/access";
-import { getAccountScopedSettings, getCurrentAccountId, getWorkflowRepository, resolveAgentModelConfig } from "../../../../lib/workflow-runtime";
-import { getConnection, loadModelCenterView, readModelCenter } from "../../../../lib/llm-model-center";
-import { detectLlmProviderPreset } from "../../../../lib/llm-providers";
+import { getAccountScopedSettings, getCurrentAccountId, getWorkflowRepository, resolveAgentModelConfig, withInheritedModel } from "../../../../lib/workflow-runtime";
+import { getConnection, loadModelCenterView, readEditorModelCenter } from "../../../../lib/llm-model-center";
 import { llmRequestError, prepareLlmRequest } from "../../../../lib/llm-request";
 
 const noStore = { headers: { "Cache-Control": "private, no-store" } };
@@ -37,27 +36,14 @@ export async function GET(request: NextRequest) {
   try {
     if (center || connectionId) {
       if (!await canManageCinema(accountId, repo)) return NextResponse.json({ error: CINEMA_MANAGED_MESSAGE }, { status: 403 });
-      const { state } = await readModelCenter(repo, accountId);
+      const { state } = await readEditorModelCenter(repo, accountId);
       if (connectionId) {
         const c = getConnection(state, connectionId);
         return await catalog(c.baseURL, params.get("modelId") ?? c.models.find(m => m.enabled)?.modelId);
       }
       // The model center opens without calling a provider or the live catalog.
       const view = await loadModelCenterView(repo, accountId, state);
-      const inherited = await resolveAgentModelConfig({
-        getSetting: settings.getGlobalSetting, ...(settings.getCinemaModel ? { getCinemaModel: settings.getCinemaModel } : {}),
-      });
-      if (inherited.modelId) {
-        const preset = detectLlmProviderPreset(inherited.baseURL ?? "");
-        const freePreset = preset.noApiKey && isFreeLlmPreset({
-          ...(inherited.baseURL !== undefined ? { baseURL: inherited.baseURL } : {}),
-          modelId: inherited.modelId,
-          ...(inherited.apiKey !== undefined ? { apiKey: inherited.apiKey } : {}),
-        });
-        view.inherited = { modelId: inherited.modelId, source: inherited.source,
-          presetId: preset.noApiKey && !freePreset ? "custom" : preset.id };
-      }
-      return NextResponse.json(view, noStore);
+      return NextResponse.json(await withInheritedModel(view, settings), noStore);
     }
     const resolved = await resolveAgentModelConfig(settings, "default", process.env, false);
     return await catalog(resolved.baseURL, resolved.modelId);

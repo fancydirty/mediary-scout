@@ -7,8 +7,8 @@ import { SourceSettings } from "../../components/settings/source-settings";
 import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { cuePreferences } from "@media-track/workflow/sync";
 import { readModelCenter } from "../../lib/llm-model-center";
-import { activeModelRef, detectLlmProviderPreset } from "../../lib/llm-providers";
-import { hasModelKeyStore } from "../../lib/llm-vault";
+import { echoesCredential, echoesHeader, sensitiveModelId, detectLlmProviderPreset } from "../../lib/llm-providers";
+import { CENTER_SETTING, hasModelKeyStore } from "../../lib/llm-vault";
 import { cueMemoryScope } from "../../lib/cue/memory-scope";
 import { countCueMemoryPreferences } from "../../lib/cue/shared";
 import { loadCueSleepSnapshot } from "../../lib/cue/cue-workspace";
@@ -99,6 +99,7 @@ import {
   COMPAT_SEARCH_DRIVER,
   loadVirtualEmbySettingsSummary,
   isFreeLlmPreset,
+  llmConfigError,
   isRegisteredStorageProvider,
   isVirtualEmbyEnabled,
 } from "@media-track/workflow";
@@ -286,19 +287,40 @@ async function companionHost(accountId: string): Promise<CompanionHost> {
   };
 }
 
-async function companionModel(accountId: string) {
+async function companionModel(accountId: string, retry = true): Promise<{ label: string; count: number | null }> {
   const repo = getWorkflowRepository();
-  const { state } = await readModelCenter(repo, accountId, hasModelKeyStore());
+  const { state, raw } = await readModelCenter(repo, accountId, hasModelKeyStore());
   const { defaultRef, enabled } = state.routing;
-  const current = await resolveAgentModelConfig(getAccountScopedSettings(accountId), "default", process.env, false);
-  const provider = state.connections.find(c => c.connectionId === defaultRef?.connectionId);
-  const label = provider?.displayName ?? (isFreeLlmPreset(current) ? "Kilo 免费池" :
-    current.source === "env" ? "环境变量" : detectLlmProviderPreset(current.baseURL ?? "").label);
-  const primary = current.modelId ? label + " · " + current.modelId : "未配置";
-  const details = enabled ? (["cue", "acquire", "fast"] as const).map((role, n) => {
-    const ref = activeModelRef(state.routing, role);
-    return ["Cue", "找片", "快速"][n] + " " + (ref?.modelId ?? current.modelId ?? "未配置");
-  }) : [];
+  const settings = getAccountScopedSettings(accountId, repo);
+  const readRole = async (role: "default" | "cue" | "acquire" | "fast") => {
+    const selected = await resolveAgentModelConfig(settings, role, process.env, false).catch(() => null);
+    if (!selected?.modelId || llmConfigError(selected) ||
+        sensitiveModelId(selected.modelId, selected.baseURL, selected.apiKey, selected.customHeaders)) return null;
+    return selected;
+  };
+  const current = await readRole("default");
+  const unavailable = "模型状态暂不可用";
+  let primary = unavailable;
+  if (current) {
+    let label = detectLlmProviderPreset(current.baseURL ?? "").label;
+    if (current.source === "env") label = "环境变量";
+    if (isFreeLlmPreset(current)) label = "Kilo 免费池";
+    if (current.routingRevision === state.revision && current.connectionId === defaultRef?.connectionId) {
+      const name = state.connections.find(c => c.connectionId === current.connectionId)?.displayName;
+      if (name && !echoesCredential(name, current.apiKey ?? "") && !echoesHeader(name, current.customHeaders ?? {})) label = name;
+    }
+    primary = label + " · " + current.modelId;
+  }
+  const details = enabled ? await Promise.all((["cue", "acquire", "fast"] as const).map(async (role, n) => {
+    const selected = state.routing.overrides[role] ? await readRole(role) : current;
+    return ["Cue", "找片", "快速"][n] + " " + (selected?.modelId ?? unavailable);
+  })) : [];
+  // A concurrent routing edit can change which roles inherit the default.
+  // Never combine labels from different revisions.
+  if (raw !== await repo.getAccountSetting(accountId, CENTER_SETTING)) {
+    if (retry) return companionModel(accountId, false);
+    return { label: unavailable, count: null };
+  }
   return { label: [primary, ...details].join(" · "), count: state.connections.length };
 }
 

@@ -7,7 +7,7 @@ import {
 import { FREE_LLM_PRESET } from "@media-track/workflow/model-gate-shared";
 import { updateModelCenterAction } from "../app/actions";
 import {
-  canServeAsFallback, LLM_PROVIDER_PRESETS, routedModels,
+  activeModelRef, canServeAsFallback, LLM_PROVIDER_PRESETS, routedModels,
   type LlmProviderPreset, type ModelCenterChange, type ModelCenterView, type ModelRef, type ModelRouting,
   type ProviderConnection,
 } from "../lib/llm-providers";
@@ -17,7 +17,7 @@ import { settingsNoAutofill } from "../lib/settings-inputs";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
 import { CompanionDialog, Row } from "./settings/companion-ui";
-import { Logo, isLocalOnlyEndpoint } from "./model-brand";
+import { Logo, isUnsupportedMobileAddress } from "./model-brand";
 import { ModelCenterEditor, type SafeProviderDraft } from "./model-center-editor";
 
 const aliases: Record<string, string> = {
@@ -165,30 +165,63 @@ function effectiveRoutedModels(routing: ModelRouting): ModelRef[] {
   return routedModels(routing);
 }
 
-function resolveBannerHint(active: ProviderConnection | undefined, currentModelId: string | undefined): string {
-  if (!active) return "";
-  if (active.mobileKeyIncompatible) return "密钥超出多端同步限制，仅本机可用";
-  if (active.models.some(m => m.modelId === currentModelId && m.probe && !m.probe.ok)) {
-    return "最近测试未通过，建议重新测试";
+function resolveBannerName(center: ModelCenterView | undefined, error: string): string {
+  if (!center) return error ? "读取失败" : "读取中…";
+  if (center.routing.defaultRef) return center.routing.defaultRef.modelId;
+  if (center.inherited?.source === "free-preset") return "Kilo 免费池";
+  if (center.inherited) return center.inherited.modelId;
+  return center.inheritedUnavailable ? "模型状态暂不可用" : "尚未选择";
+}
+
+function resolveBannerHint(active: ProviderConnection | undefined, center: ModelCenterView | undefined): string {
+  if (!center) return "";
+  const hints: string[] = [];
+  if (active?.mobileKeyIncompatible) hints.push("密钥超出多端同步限制，仅本机可用");
+  if (active?.models.some(m => m.modelId === center.routing.defaultRef?.modelId && m.probe && !m.probe.ok)) {
+    hints.push("最近测试未通过，建议重新测试");
   }
-  if (active.presetId !== "kilo-free" && isLocalOnlyEndpoint(active.baseURL)) return "仅本机可用";
-  return "";
+  const cue = activeModelRef(center.routing, "cue");
+  const provider = center.connections.find(c => c.connectionId === cue?.connectionId);
+  const scope = center.cueEndpointScope;
+  if (cue && refKey(cue) !== refKey(center.routing.defaultRef) &&
+      provider?.models.some(m => m.modelId === cue.modelId && m.probe?.ok === false)) {
+    hints.push("Cue 最近测试未通过，建议重新测试");
+  }
+  if (active && provider !== active && isUnsupportedMobileAddress(active.baseURL)) hints.push("此地址不支持共享");
+  if (provider?.mobileKeyIncompatible && provider !== active) hints.push("Cue 密钥超出多端同步限制");
+  if (scope === "unavailable") {
+    hints.push("影伴模型状态暂不可用");
+  } else if (scope === "private") {
+    hints.push((provider === active ? "" : "Cue ") + "仅本机 · 其他设备自动使用 Kilo 免费池");
+  } else if (scope === "unsupported" || (!scope && provider && isUnsupportedMobileAddress(provider.baseURL))) {
+    hints.push("影伴模型地址不支持共享 · 其他设备自动使用 Kilo 免费池");
+  } else if (!cue && center.inheritedUnavailable) {
+    hints.push("暂时无法读取继承的模型设置");
+  } else if (!cue && center.inherited && center.inherited.source !== "free-preset" && center.inherited.presetId !== "kilo-free") {
+    if (scope === "unknown") hints.push("暂时无法验证影伴模型地址");
+    hints.push(center.incomplete ? "其他设备暂时使用 Kilo 免费池" : "请在模型中心保存此连接，其他设备暂时使用 Kilo 免费池");
+  } else if (scope === "unknown") {
+    hints.push("暂时无法验证影伴模型地址 · 其他设备使用 Kilo 免费池");
+  }
+  return hints.join(" · ");
 }
 
 function providerStatus(p: ProviderConnection, routing: ModelRouting): { label: string; tone: "ok" | "warn" | "dim" } {
+  if (p.modelsUnavailable) return { label: "需检查", tone: "warn" };
   const routed = effectiveRoutedModels(routing).some(r => r.connectionId === p.connectionId);
   if (routed) return { label: "使用中", tone: "ok" };
   if (!p.models.some(m => m.enabled)) return { label: "未启用模型", tone: "dim" };
   if (p.models.some(m => m.enabled && m.probe && !m.probe.ok) || p.mobileKeyIncompatible) {
     return { label: "需检查", tone: "warn" };
   }
-  if (p.presetId !== "kilo-free" && isLocalOnlyEndpoint(p.baseURL)) {
-    return { label: "仅本机", tone: "dim" };
+  if (p.presetId !== "kilo-free" && isUnsupportedMobileAddress(p.baseURL)) {
+    return { label: "不支持共享", tone: "dim" };
   }
   return { label: "可选", tone: "dim" };
 }
 
 function primaryModelForProvider(p: ProviderConnection, routing: ModelRouting): { modelId: string; extra: number } {
+  if (p.modelsUnavailable) return { modelId: "模型状态暂不可用", extra: 0 };
   const enabled = p.models.filter(m => m.enabled);
   const direct = routing.defaultRef?.connectionId === p.connectionId ? routing.defaultRef.modelId : undefined;
   const anyRouted = effectiveRoutedModels(routing).find(r => r.connectionId === p.connectionId)?.modelId;
@@ -354,7 +387,7 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
   const restore = () => trigger.current?.isConnected
     ? trigger.current
     : document.querySelector<HTMLElement>(".model-wrap .provider-add") ?? document.querySelector<HTMLElement>(".model-wrap h1");
-  const busy = pending || stale || !center;
+  const busy = pending || stale || !center || !!center.incomplete;
   const revision = center?.revision ?? -1;
 
   useEffect(() => {
@@ -412,9 +445,9 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
           setStale(!!response.value.conflict);
           return;
         }
-        setCenter({ ...response.value.center, ...(center?.inherited ? { inherited: center.inherited } : {}) });
+        setCenter(response.value.center);
         drafts.current.clear();
-        setPanel(nextPanel);
+        setPanel(response.value.center.incomplete ? undefined : nextPanel);
         setMessage(
           command.op === "save" && command.activate ? "已测试并切换为当前模型。" :
           command.op === "save" ? "已保存。" :
@@ -434,16 +467,14 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
   const active = connections.find(c => c.connectionId === current?.connectionId);
   const inherited = center?.inherited;
   const isFreeOnly = !!center && !current && inherited?.source === "free-preset" && connections.length === 0;
-  const isActiveFreePool = active?.presetId === "kilo-free" || (!current && inherited?.source === "free-preset");
-  const activeName = isFreeOnly
-    ? "Kilo 免费池"
-    : current?.modelId ?? (isActiveFreePool ? "Kilo 免费池" : inherited?.modelId ?? (center ? "尚未选择" : error ? "读取失败" : "读取中…"));
+  const activeName = resolveBannerName(center, error);
   const activeSource = isFreeOnly
     ? "内置免费体验"
     : active?.displayName ?? (inherited ? sources[inherited.source] : "模型中心");
   const brand = active?.presetId ?? inherited?.presetId ?? (inherited?.source === "free-preset" ? "kilo-free" : "custom");
-  const bannerHint = resolveBannerHint(active, current?.modelId);
+  const bannerHint = resolveBannerHint(active, center);
   const cueCount = routing ? customRoleCount(routing) : 0;
+  const roleSummary = cueCount > 0 ? `已单独设置 ${cueCount} 项` : "全部使用当前模型";
   const feedback = error && <div role="alert" className="model-error">
     {error}
     {(stale || !center) && <Button size="sm" variant="secondary" onClick={() => {
@@ -473,7 +504,11 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
         {isFreeOnly ? <><Plus size={15} />添加自己的模型</> : <><ArrowDownUp size={15} />切换模型</>}
       </button>
     </div>
-    {center?.needsConfirmation && <p className="notice warn" role="status">旧配置的地址或密钥不完整，请核对后重新保存。</p>}
+    {center?.incomplete && <div className="notice warn" role="status">
+      部分模型无法安全显示，已暂停编辑。请检查本机密钥和模型配置。
+      <Button size="sm" variant="secondary" onClick={() => setReload(n => n + 1)}>重新读取</Button>
+    </div>}
+    {center?.needsConfirmation && !center.incomplete && <p className="notice warn" role="status">旧配置的地址或密钥不完整，请核对后重新保存。</p>}
     {!panel && feedback}
     {message && <p role="status" className="model-saved">{message}</p>}
     {center && routing && <section className="provider-section" aria-label="我的服务商">
@@ -492,7 +527,7 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
     </section>}
     {center && routing && <div className="role-entry">
       <Row icon={Route} name="按用途选择模型"
-        hint={cueCount > 0 ? `已单独设置 ${cueCount} 项` : "全部使用当前模型"}
+        disabled={busy} hint={center.incomplete ? "用途设置暂不可用" : roleSummary}
         onClick={() => open({ kind: "roles" })} />
     </div>}
     {panel?.kind === "providers" && <ProviderList connections={connections} onChoose={edit} onClose={close} restore={restore} />}
@@ -504,6 +539,7 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
       key={panel.connection?.connectionId ?? panel.preset.id}
       preset={panel.preset}
       connection={panel.connection}
+      endpointScope={activeModelRef(routing, "cue")?.connectionId === panel.connection?.connectionId ? center?.cueEndpointScope : undefined}
       defaultModelId={panel.connection && routing.defaultRef?.connectionId === panel.connection.connectionId ? routing.defaultRef.modelId : undefined}
       revision={revision}
       busy={busy}

@@ -5,6 +5,7 @@ import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey,
 import {
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
+  playbackReportSessionId,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -2689,7 +2690,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
     const wkey = normalizePlaybackWriterKey(report.item);
-    const session = report.session?.trim() ? report.session.trim() : undefined;
+    const session = playbackReportSessionId(report);
     return this.db.transaction(() => {
       const wRow = this.db.prepare(
         "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at " +
@@ -2716,7 +2717,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
             updatedAt: wRow.updated_at,
           }
         : null;
-      const sRow = session
+      const sRow = session !== undefined
         ? (this.db.prepare(
             "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at " +
               "FROM playback_writer_sessions WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND source = ? AND session_id = ?",
@@ -2773,17 +2774,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           entry.resetAt !== undefined ? 1 : 0,
         );
       }
-      if (decision.retirePreviousSession && writer?.sessionId) {
-        this.db.prepare(
-          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
-            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND source = ? AND session_id = ?",
-        ).run(report.now, wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, writer.source, writer.sessionId);
-      }
       if (decision.retirePendingSessions) {
         this.db.prepare(
           "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
             "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? " +
-            "AND retired = 0 AND generation = 0 AND NOT (source = ? AND session_id = ?)",
+            "AND retired = 0 AND generation = 0",
         ).run(
           report.now,
           wkey.accountId,
@@ -2791,12 +2786,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           wkey.tmdbId,
           wkey.seasonNumber,
           wkey.episodeNumber,
-          decision.nextWriter?.source ?? report.source,
-          decision.nextWriter?.sessionId ?? "",
         );
       }
-      if (decision.nextSession) {
-        const s = decision.nextSession;
+      for (const s of [decision.retiredSession, decision.nextSession]) {
+        if (!s) continue;
         this.db.prepare(
           "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +

@@ -14,7 +14,7 @@ import { settingsNoAutofill } from "../lib/settings-inputs";
 import {
   MAX_MODELS, canonicalLlmEndpoint, getKeylessKiloModelError, isMobileLlmCredential,
   mergeModelChoices, sameLlmEndpoint, type CredentialIntent, type CustomHeadersIntent,
-  type LlmConnectionDraft, type LlmProviderPreset, type ModelCenterChange,
+  type LlmConnectionDraft, type LlmProviderPreset, type ModelCenterChange, type ModelCenterView,
   type ModelChoice, type ProviderConnection,
 } from "../lib/llm-providers";
 import { Button } from "./ui/button";
@@ -33,6 +33,7 @@ export type SafeProviderDraft = {
 type Props = {
   preset: LlmProviderPreset;
   connection?: ProviderConnection | undefined;
+  endpointScope?: ModelCenterView["cueEndpointScope"];
   defaultModelId?: string | undefined;
   revision: number;
   routedModelIds: readonly string[];
@@ -97,7 +98,7 @@ function validateHeaderRows(rows: readonly HeaderRow[]):
 }
 
 export function ModelCenterEditor({
-  preset, connection: saved, defaultModelId, initialDraft, names = [], revision, routedModelIds,
+  preset, connection: saved, endpointScope, defaultModelId, initialDraft, names = [], revision, routedModelIds,
   busy, feedback, onChange, onConflict, onClearFeedback, onClose, onBack, restore,
 }: Props) {
   const nextRowId = useRef(0);
@@ -172,14 +173,13 @@ export function ModelCenterEditor({
     ((saved?.hasApiKey && credential === "keep") || (hasSavedHeaders && headersIntent === "keep"));
   const newKey = credential === "replace";
   const invalidHeaders = custom && headersIntent === "replace" && !headerValidation.ok;
-  const blocked = !canonicalLlmEndpoint(baseURL) || !!needsChoice || (newKey && !keyLength) ||
+  const endpoint = canonicalLlmEndpoint(baseURL);
+  const blocked = !endpoint || !!needsChoice || (newKey && !keyLength) ||
     (!preset.keyOptional && !custom && !saved && !keyLength) || invalidHeaders;
   const savedKeyIncompatible = same && credential === "keep" && !!saved?.mobileKeyIncompatible;
-  const limitation = keyless
-    ? ""
-    : (newKey ? keyInvalidForMobile : savedKeyIncompatible)
-      ? "密钥超过多端同步支持的长度或包含不兼容字符，仅在这台主机上使用。"
-      : mobileLimit(baseURL);
+  const draftScope = same ? endpointScope : undefined;
+  const limitation = !keyless && endpoint ? mobileLimit(endpoint, draftScope) : "";
+  const keyWarning = !keyless && (newKey ? keyInvalidForMobile : savedKeyIncompatible);
   const locked = busy || !!operation;
   const isSavedEnabled = (m: Choice) =>
     !changedBinding && !!saved?.models.some(old => old.enabled && old.modelId === m.modelId);
@@ -525,6 +525,9 @@ export function ModelCenterEditor({
             value={baseURL}
             onChange={e => changeEndpoint(e.target.value)} />
         </label>}
+        {(limitation || keyWarning) && <div className="notice"><LockKeyhole size={17} /><span>
+          {limitation}{keyWarning && "密钥超过多端同步支持的长度或包含不兼容字符，仅在这台主机上使用。"}
+        </span></div>}
         <div className="credential"><KeyRound size={17} /><div>
           <b>{credential === "clear" ? "保存后清除密钥" : newKey ? "使用新密钥" : same && saved?.hasApiKey ? "••••　••••　已保存" :
             preset.keyOptional || custom ? "可不填密钥" : "尚未设置密钥"}</b>
@@ -658,7 +661,6 @@ export function ModelCenterEditor({
           </>}
         </div>}
       </section>}
-      {limitation && <div className="notice"><LockKeyhole size={17} /><span>{limitation}</span></div>}
       {used && <small>使用中的连接和模型需先切换当前模型或对应用途才能移除。</small>}
     </fieldset>
     {confirm && <Confirm

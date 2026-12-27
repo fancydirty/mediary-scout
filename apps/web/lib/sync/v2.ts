@@ -27,6 +27,8 @@ import { acceptRequests, checkOrder, dispatchRequest, hostOrders, hostTicket, re
 import { legacyBinding, retainLegacyLibrary } from "./legacy";
 import { clearReceipt, keepReceipt, receiptStatus } from "./v2-deletion";
 import { safeDeviceName } from "./device-summary";
+import { readCinemaModel, viewerModelLabel } from "./access";
+import { readModelStatus } from "../llm-providers";
 import { buildRoster } from "./roster";
 import { cancelOrder, viewOrders, routeOrder, type AcquisitionOrder, type LocalAcquisitionResult } from "./acquisition-router";
 
@@ -609,6 +611,14 @@ export class ManagedCinema {
   }
 
   async summary(): Promise<ManagedSummary> {
+    await this.start();
+    const signal = this.signal;
+    const scope = this.viewScope();
+    const revision = this.revision;
+    // Status, activity and sync replies share one read-only projection.
+    // The optional label cannot block the shell or survive a role change.
+    const cinema = (this.role === "viewer" || this.role === "standby") && this.modelHost(this.profile)
+      ? await readModelStatus(readCinemaModel(this.profile, this.repository)) : null;
     const { decision, now: trustedNow, hostExpired } = await this.currentAccess();
     const { access } = decision;
     const auth = this.auth, m = auth?.member;
@@ -620,6 +630,8 @@ export class ManagedCinema {
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
+      ...(cinema && !signal.aborted && revision === this.revision && scope === this.viewScope() && access.view === "cinema" &&
+        { viewerModelLabel: viewerModelLabel(cinema) }),
       // The shell observes the lease clock on every tick. Only changes to
       // visible rows or their actions need a full settings read.
       detailsRevision: wireHash(JSON.stringify([this.accountChanges, this.disk.phase, holder,
@@ -1186,7 +1198,7 @@ export class ManagedCinema {
         throw new SyncLocalRaceError();
       }
     };
-    let publishedIndex: string | undefined;
+    let publishedIndex: string | null | undefined;
     const confirmed = await reconcilePendingShares(repo, accountId, { grant, client, guard: () => {
       if (this.stopped || this.viewScope() !== scope || this.db?.repo !== repo || !this.online ||
           (this.disk.phase === "mounted" && this.inspect().decision.access.view !== "cinema")) throw unavailable();
@@ -1220,10 +1232,13 @@ export class ManagedCinema {
               const before = await profile.getAccountSetting(accountId, CENTER_SETTING);
               const snapshot = await buildMobileLlm(profile, accountId);
               guardModel();
-              if (snapshot.mode !== "synced_primary") return snapshot;
-              if (!before || before !== await profile.getAccountSetting(accountId, CENTER_SETTING)) throw new SyncLocalRaceError();
+              // A LAN replacement revokes the previous credential. Fence it
+              // against route changes just like a public credential grant.
+              if (before !== await profile.getAccountSetting(accountId, CENTER_SETTING)) throw new SyncLocalRaceError();
               guardModel();
               publishedIndex = before;
+              if (snapshot.mode === "kilo_free") return { ...snapshot, hostEpoch: grant.hostEpoch };
+              if (!before) throw new SyncLocalRaceError();
               return { ...snapshot, hostEpoch: grant.hostEpoch, authorized: true };
             });
           },

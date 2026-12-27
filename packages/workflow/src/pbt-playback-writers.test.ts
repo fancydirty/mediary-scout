@@ -411,3 +411,174 @@ describe("persistent playback writer & unified rewatch floor (R6.01 / R6.02)", (
     }
   });
 });
+
+it("keeps web receipts across anonymous Emby probes and ignored unnumbered web samples", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const base = { item, durationSeconds: 1200, now: "2026-12-27T12:00:00Z" };
+  await repo.commitPlaybackReport({ ...base, source: "emby", event: "start", order: 100, positionSeconds: 0 });
+  const web = { ...base, source: "web" as const, event: "timeupdate" as const, order: 1, positionSeconds: 320 };
+  expect((await repo.commitPlaybackReport(web)).row?.positionTicks).toBe(320 * TICKS);
+  const numbered = { ...web, order: 10, session: "player" };
+  const saved = await repo.commitPlaybackReport(numbered);
+  expect((await repo.commitPlaybackReport({ ...numbered, order: undefined, positionSeconds: 0 })).ignored).toBe("below_floor");
+  expect(await repo.commitPlaybackReport(numbered)).toEqual({ row: saved.row, wake: false });
+});
+
+it("restores a pre-session-table anonymous terminal receipt without allowing a late tick to reset watched", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 0, durationTicks: 1200 * TICKS, played: true, playCount: 1, lastPlayedAt: now };
+  const result = evaluatePlaybackReportDecision({
+    report: { item, source: "emby", event: "timeupdate", positionSeconds: 60, durationSeconds: 1200, now },
+    existing, sessionState: null,
+    writer: { ...item, mediaNamespace: "movie", source: "emby", sessionId: "", generation: 5, lastOrder: null,
+      terminal: true, resumed: false, updatedAt: now, lastReceiptJson: JSON.stringify({ ...existing, event: "stopped" }) },
+  });
+  expect(result.result).toMatchObject({ ignored: "stale", wake: false, row: existing });
+  expect(result.upsertRow).toBeUndefined();
+});
+
+it("restores a legacy anonymous threshold crossing as live until stop, unlike a manual mark", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 0, durationTicks: 1200 * TICKS, played: true, playCount: 1, lastPlayedAt: now };
+  const report = { item, source: "emby" as const, event: "seek" as const, positionSeconds: 75, durationSeconds: 1200, now };
+  const writer = { ...item, mediaNamespace: "movie" as const, source: "emby" as const, sessionId: "", generation: 5, lastOrder: null,
+    terminal: false, resumed: false, updatedAt: now, lastReceiptJson: JSON.stringify({ ...existing, event: "timeupdate" }) };
+  const current = { existing, sessionState: null, writer };
+  expect(evaluatePlaybackReportDecision({ ...current, report }).upsertRow?.positionTicks).toBe(75 * TICKS);
+  const stop = evaluatePlaybackReportDecision({ ...current, report: { ...report, event: "stopped", positionSeconds: 0 } });
+  expect(stop.nextWriter?.terminal).toBe(true);
+  expect(stop.nextSession?.terminal).toBe(true);
+  const mark = { ...writer, terminal: true, lastReceiptJson: JSON.stringify({ ...existing, event: "mark" }) };
+  expect(evaluatePlaybackReportDecision({ ...current, writer: mark, report }).upsertRow).toBeUndefined();
+});
+
+it("scopes an anonymous Web close sequence independently from Emby", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const base = { item, durationSeconds: 1200, now: "2026-12-27T12:00:00Z" };
+  await repo.commitPlaybackReport({ ...base, source: "emby", event: "timeupdate", order: 100, positionSeconds: 320 });
+  const close = await repo.commitPlaybackReport({ ...base, source: "web", event: "close", order: 1, positionSeconds: 420 });
+  expect(close.row?.positionTicks).toBe(420 * TICKS);
+});
+
+it("replays a legacy ordered Emby receipt without confusing it with an explicitly unnumbered receipt", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 320 * TICKS, durationTicks: 1200 * TICKS, played: false, playCount: 0, lastPlayedAt: now };
+  const report = { item, source: "emby" as const, event: "timeupdate" as const, positionSeconds: 320,
+    durationSeconds: 1200, session: "named", order: 10, now };
+  const sessionState = { ...item, mediaNamespace: "movie" as const, source: "emby" as const, sessionId: "named",
+    generation: 5, lastOrder: 10, terminal: false, resumed: true, retired: false, updatedAt: now };
+  const retry = (fields: object) => evaluatePlaybackReportDecision({ existing, report, sessionState,
+    writer: { ...sessionState, lastReceiptJson: JSON.stringify({ ...existing, event: report.event, ...fields }) } });
+  expect(retry({})).toEqual({ result: { row: existing, wake: false } });
+  expect(retry({ order: 10 })).toEqual({ result: { row: existing, wake: false } });
+  for (const fields of [{ order: null }, { order: 9 }, { positionTicks: 75 * TICKS }]) {
+    expect(retry(fields).result).toMatchObject({ ignored: "stale", wake: false });
+  }
+});
+
+it("preserves a legacy terminal watch after a named Playing supplies its missing runtime", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 0, durationTicks: 0, played: true, playCount: 1, lastPlayedAt: now };
+  const writer = { ...item, mediaNamespace: "movie" as const, source: "emby" as const, sessionId: "", generation: 5,
+    lastOrder: null, terminal: true, resumed: false, updatedAt: now, lastReceiptJson: JSON.stringify({ ...existing, event: "ended" }) };
+  const report = { item, source: "emby" as const, durationSeconds: 1200, now: "2026-12-27T12:01:00Z" };
+  const probe = evaluatePlaybackReportDecision({ existing, writer, sessionState: null,
+    report: { ...report, event: "start", positionSeconds: 0, session: "B" } });
+  expect(probe.upsertRow).toEqual({ ...existing, durationTicks: 1200 * TICKS });
+  const late = evaluatePlaybackReportDecision({ existing: probe.upsertRow!, writer, sessionState: null,
+    report: { ...report, event: "timeupdate", positionSeconds: 60 } });
+  expect(late.result).toEqual({ ignored: "stale", wake: false, row: probe.upsertRow });
+  expect(late.upsertRow).toBeUndefined();
+});
+
+it("ignores a sessionless unordered web completion over a live anonymous Emby stream", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const report = { item, durationSeconds: 1200, now: "2026-12-27T12:00:00Z" };
+  const saved = await repo.commitPlaybackReport({ ...report, source: "emby", event: "timeupdate", positionSeconds: 320 });
+  const close = await repo.commitPlaybackReport({ ...report, source: "web", event: "ended", positionSeconds: 0 });
+  expect(close).toEqual({ row: saved.row, wake: false, ignored: "stale" });
+});
+
+it("preserves a positive imported resume without a local writer from an isolated Emby EOF", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 320 * TICKS, durationTicks: 1200 * TICKS, played: false, playCount: 0, lastPlayedAt: now };
+  const result = evaluatePlaybackReportDecision({ writer: null, sessionState: null, existing,
+    report: { item, source: "emby", event: "ended", positionSeconds: 0, durationSeconds: 0, session: "late", now } });
+  expect(result.result).toEqual({ row: existing, wake: false, ignored: "stale" });
+  expect(result.upsertRow).toBeUndefined();
+});
+
+it("blocks a sessionless Web restart of someone else's progress but allows the owning session", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const report = { item, durationSeconds: 1200, source: "web" as const, now: "2026-12-27T12:00:00Z" };
+  const saved = await repo.commitPlaybackReport({ ...report, session: "A", order: 1, event: "timeupdate", positionSeconds: 320 });
+  const seek = { ...report, event: "seek" as const, positionSeconds: 0 };
+  for (const positionSeconds of [0, 75, 1100]) {
+    expect(await repo.commitPlaybackReport({ ...seek, positionSeconds })).toEqual({ row: saved.row, wake: false, ignored: "stale" });
+  }
+  expect((await repo.commitPlaybackReport({ ...seek, session: "A", order: 2 })).row?.positionTicks).toBe(0);
+});
+
+it("protects a stopped Emby resume from a legacy Web seek without a writer identity", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const base = { item, durationSeconds: 1200, now: "2026-12-27T12:00:00Z" };
+  const saved = await repo.commitPlaybackReport({ ...base, source: "emby", session: "A", event: "stopped", positionSeconds: 320 });
+  const reset = await repo.commitPlaybackReport({ ...base, source: "web", event: "seek", positionSeconds: 0 });
+  expect(reset).toEqual({ row: saved.row, wake: false, ignored: "stale" });
+});
+
+it("an unowned seek cannot rewind an imported resume with or without an Emby start", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 320 * TICKS, durationTicks: 1200 * TICKS, played: false, playCount: 0, lastPlayedAt: now };
+  for (const source of ["web", "emby"] as const) {
+    const report = { item, source, session: source === "emby" ? "new" : undefined,
+      event: "seek" as const, positionSeconds: source === "emby" ? 75 : 0, durationSeconds: 1200, now };
+    const probe = evaluatePlaybackReportDecision({ existing, sessionState: null, writer: null,
+      report: { ...report, event: "start", positionSeconds: 0 } });
+    for (const sessionState of [null, probe.nextSession ?? null]) {
+      const result = evaluatePlaybackReportDecision({ existing, sessionState, writer: null, report });
+      expect(result.result).toEqual({ row: existing, ignored: "stale", wake: false });
+      expect(result.upsertRow).toBeUndefined();
+    }
+  }
+});
+
+it("an empty writer left by sync invalidation cannot authorize a sessionless Web restart", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const now = "2026-12-27T12:00:00Z";
+  const saved = { ...item, positionTicks: 320 * TICKS, durationTicks: 1200 * TICKS, played: false, playCount: 0, lastPlayedAt: now };
+  await repo.upsertPlaybackProgress(saved);
+  await repo.invalidatePlaybackWriters({ ...item, now });
+  const result = await repo.commitPlaybackReport({ item, now, event: "seek", source: "web", positionSeconds: 0, durationSeconds: 1200 });
+  expect(result).toEqual({ row: saved, wake: false, ignored: "stale" });
+  expect(await repo.getPlaybackProgress(item)).toEqual(saved);
+});
+
+it("compares a foreign Web restart using the zero it would save, even for a short imported resume", () => {
+  const now = "2026-12-27T12:00:00Z";
+  const existing = { ...item, positionTicks: 10 * TICKS, durationTicks: 1200 * TICKS, played: false, playCount: 0, lastPlayedAt: now };
+  const seek = evaluatePlaybackReportDecision({ existing, writer: null, sessionState: null,
+    report: { item, source: "web", event: "seek", positionSeconds: 15, durationSeconds: 1200, now } });
+  expect(seek.result).toEqual({ row: existing, ignored: "stale", wake: false });
+  expect(seek.upsertRow).toBeUndefined();
+});
+
+it("an unowned Web seek cannot start a rewatch over a completed Emby writer", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const base = { item, durationSeconds: 1200, now: "2026-12-27T12:00:00Z" };
+  const saved = await repo.commitPlaybackReport({ ...base, source: "emby", session: "A", event: "stopped", positionSeconds: 1200 });
+  const reset = await repo.commitPlaybackReport({ ...base, source: "web", event: "seek", positionSeconds: 75 });
+  expect(reset).toEqual({ row: saved.row, wake: false, ignored: "stale" });
+});
+
+it("rejects sessionless Web seeks over imported watched rows before and after invalidation", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const now = "2026-12-27T12:00:00Z";
+  const saved = { ...item, positionTicks: 0, durationTicks: 1200 * TICKS, played: true, playCount: 1, lastPlayedAt: now };
+  await repo.upsertPlaybackProgress(saved);
+  for (const invalidate of [false, true]) {
+    if (invalidate) await repo.invalidatePlaybackWriters({ ...item, now });
+    const result = await repo.commitPlaybackReport({ item, now, event: "seek", source: "web", positionSeconds: 75, durationSeconds: 1200 });
+    expect(result).toEqual({ row: saved, wake: false, ignored: "stale" });
+  }
+});

@@ -84,8 +84,17 @@ it("wakes a managed NAS only on authenticated, saved boundaries and ignores stal
   await expect(request(progress, 60)).rejects.toThrow("db offline");
   expect(wake).toHaveBeenCalledTimes(5);
   write.mockRestore();
+  // The original anonymous probe was retired by the named session and
+  // subsequent manual mark. A late pause must not undo that mark.
   await request("Users/me/PlayingItems/mov_550/Progress?isPaused=true", 65);
+  expect(wake).toHaveBeenCalledTimes(5);
+  expect(await current()).toMatchObject({ positionTicks: 0, played: false });
+  await request("Users/me/PlayingItems/mov_550", 0);
+  await request("Users/me/PlayingItems/mov_550/Progress", 60);
   expect(wake).toHaveBeenCalledTimes(6);
+  await request("Users/me/PlayingItems/mov_550/Progress?isPaused=true", 65);
+  expect(wake).toHaveBeenCalledTimes(7);
+  expect((await current())?.positionTicks).toBe(65 * TICKS);
 });
 
 it("pushes an Emby finish then a 30s rewatch to another SQLite partition with a fresh reset HLC, and reads a Web edit back", async () => {

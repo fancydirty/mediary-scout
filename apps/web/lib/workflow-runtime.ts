@@ -9,8 +9,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
-import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
-import { sameLlmEndpoint, type ModelRole } from "./llm-providers";
+import { createPinnedEndpointFetch, cueEndpointScope, sameLlmOrigin } from "./llm-endpoint-guard";
+import { activeModelRef, echoesCredential, sensitiveModelId, detectLlmProviderPreset, readModelStatus, sameLlmEndpoint, type ModelCenterView, type ModelRole } from "./llm-providers";
 import { resolveCenterRoute, type ResolvedAgentModel } from "./llm-routing";
 import { LLM_API_KEY_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY,
   LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding } from "./llm-model-center";
@@ -1943,7 +1943,11 @@ export async function getLlmConfig(
   const cinema = await repository.getCinemaModel?.();
   if (cinema && !cinema.host) return { baseURL: undefined, modelId: undefined, apiKey: undefined };
   const route = await repository.getModelRoute?.("default", false);
-  if (route) return { baseURL: route.baseURL, apiKey: route.apiKey, modelId: route.modelId };
+  if (route) {
+    // Check this exact read before the legacy API drops custom headers.
+    const hidden = sensitiveModelId(route.modelId ?? "", route.baseURL, route.apiKey, route.customHeaders);
+    return { baseURL: route.baseURL, apiKey: route.apiKey, modelId: hidden ? undefined : route.modelId };
+  }
   return readLegacyLlmConfig(repository);
 }
 
@@ -1955,13 +1959,16 @@ async function readLegacyLlmConfig(repository: ScopedSettingsReader) {
     const value = (await fn(key))?.trim();
     return value ? value : undefined;
   };
-  const readKey = async (read: (key: string) => Promise<string | null>, baseURL: string | undefined) => {
-    if (!baseURL) return undefined; // A key with no saved endpoint cannot follow a new env URL.
+  const invalidModel = { apiKey: undefined, modelId: undefined, invalidModel: true } as const;
+  const pair = async (read: (key: string) => Promise<string | null>, baseURL?: string, modelId?: string) => {
     const apiKey = await readFrom(read, LLM_API_KEY_SETTING_KEY);
-    if (!apiKey) return undefined;
+    // Do not carry an unsafe ID into the environment or free-preset tier.
+    if (apiKey && modelId && echoesCredential(modelId, apiKey)) return { baseURL, ...invalidModel };
+    if (!baseURL || !apiKey) return { baseURL, apiKey: undefined, modelId };
     const binding = await read(LLM_KILO_KEY_BINDING_SETTING_KEY);
     const boundToKilo = Boolean(binding && binding === kiloKeyBinding(apiKey));
-    return boundToKilo === sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL) ? apiKey : undefined;
+    const bound = boundToKilo === sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
+    return { baseURL, apiKey: bound ? apiKey : undefined, modelId };
   };
   if (repository.getOwnSetting) {
     const readOwn = (key: string) => repository.getOwnSetting!(key);
@@ -1969,22 +1976,23 @@ async function readLegacyLlmConfig(repository: ScopedSettingsReader) {
       readFrom(readOwn, LLM_BASE_URL_SETTING_KEY),
       readFrom(readOwn, LLM_MODEL_ID_SETTING_KEY),
     ]);
-    const modelId = ownModelId ?? (await readFrom((k) => repository.getSetting(k), LLM_MODEL_ID_SETTING_KEY));
-    if (ownBaseURL) return { baseURL: ownBaseURL, apiKey: await readKey(readOwn, ownBaseURL), modelId };
-
     const readGlobal = (key: string) => repository.getGlobalSetting
       ? repository.getGlobalSetting(key)
       : repository.getSetting(key);
-    const baseURL = await readFrom(readGlobal, LLM_BASE_URL_SETTING_KEY);
-    return { baseURL, apiKey: await readKey(readGlobal, baseURL), modelId };
+    const baseURL = ownBaseURL ?? await readFrom(readGlobal, LLM_BASE_URL_SETTING_KEY);
+    const modelId = ownModelId ?? await readFrom(readGlobal, LLM_MODEL_ID_SETTING_KEY);
+    // An ID may be inherited independently of the endpoint. Validate its
+    // original tier before checking the credential bound to the actual URL.
+    if (modelId && Boolean(ownBaseURL) !== Boolean(ownModelId)) {
+      const source = ownModelId ? readOwn : readGlobal;
+      const key = await readFrom(source, LLM_API_KEY_SETTING_KEY);
+      if (echoesCredential(modelId, key ?? "")) return { baseURL, ...invalidModel };
+    }
+    return pair(ownBaseURL ? readOwn : readGlobal, baseURL, modelId);
   }
   const read = (key: string) => repository.getSetting(key);
   const baseURL = await readFrom(read, LLM_BASE_URL_SETTING_KEY);
-  return {
-    baseURL,
-    apiKey: await readKey(read, baseURL),
-    modelId: await readFrom(read, LLM_MODEL_ID_SETTING_KEY),
-  };
+  return pair(read, baseURL, await readFrom(read, LLM_MODEL_ID_SETTING_KEY));
 }
 
 /**
@@ -5128,7 +5136,7 @@ export async function resolveAgentModelConfig(
   };
   const envBaseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
   const envApiKey = resolveAgentModelEnvApiKey(env);
-  const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
+  const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID)?.trim();
 
   // Ownership-tier isolation: an account-owned `llm_base_url` NEVER borrows the operator's
   // env key (`AGENT_MODEL_API_KEY` / `XIAOMI_MIMO_API_KEY`); even a global/unscoped DB
@@ -5141,7 +5149,13 @@ export async function resolveAgentModelConfig(
     (!llm.baseURL || Boolean(envBaseURL && sameLlmEndpoint(llm.baseURL, envBaseURL)));
 
   const baseURL = llm.baseURL ?? envBaseURL;
+  if ("invalidModel" in llm) return Object.freeze({ source: "db" as const, ...(baseURL ? { baseURL } : {}) });
   const rawModelId = llm.modelId ?? envModelId;
+  const sourceKey = isBlankEnvValue(env.AGENT_MODEL_ID) ? env.XIAOMI_MIMO_API_KEY : env.AGENT_MODEL_API_KEY;
+  if (!llm.modelId && envModelId && (echoesCredential(envModelId, sourceKey?.trim() ?? "") ||
+      echoesCredential(envModelId, envApiKey?.trim() ?? ""))) {
+    return Object.freeze({ source: "env" as const, ...(baseURL ? { baseURL } : {}) });
+  }
   const modelId = rawModelId === undefined ? undefined : normalizeKiloModelId(baseURL ?? "", rawModelId);
   const useKiloEnvKey = !sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL) ||
     (sameLlmOrigin(baseURL, envBaseURL) && !isFreeLlmPreset({
@@ -5156,12 +5170,46 @@ export async function resolveAgentModelConfig(
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
+  // The effective model and key may come from different ownership tiers.
+  // Reject an echo after normalization without changing the selected source.
+  if (modelId && apiKey && echoesCredential(modelId, apiKey)) {
+    return Object.freeze({ source, ...(baseURL ? { baseURL } : {}) });
+  }
   return Object.freeze({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
   });
+}
+
+/** GET and successful edits return one consistent model-center projection.
+ * Never send an inherited endpoint or its credential to the browser. */
+export async function withInheritedModel(view: ModelCenterView, settings: ReturnType<typeof getAccountScopedSettings>): Promise<ModelCenterView> {
+  if (view.inheritedUnavailable) return view;
+  // With a saved default the account fields are its display aliases.
+  // Otherwise the account may still own an unmigrated legacy connection.
+  const { getModelRoute: _route, ...scoped } = settings;
+  const inherited = await readModelStatus(resolveAgentModelConfig(view.routing.defaultRef ? {
+    getSetting: settings.getGlobalSetting, ...(settings.getCinemaModel ? { getCinemaModel: settings.getCinemaModel } : {}),
+  } : scoped));
+  if (!inherited || inherited.source === "synced") {
+    return { ...view, inheritedUnavailable: true };
+  }
+  const preset = detectLlmProviderPreset(inherited.baseURL ?? "");
+  const free = preset.noApiKey && isFreeLlmPreset(inherited);
+  // Scope belongs to the effective Cue route even if its ID is unsafe to display.
+  if (inherited.baseURL && !free && view.cueEndpointScope !== "unavailable" && !activeModelRef(view.routing, "cue")) {
+    const scope = await cueEndpointScope(inherited.baseURL);
+    if (scope !== "public") view = { ...view, cueEndpointScope: scope };
+  }
+  if (!inherited.modelId || llmConfigError(inherited) ||
+      sensitiveModelId(inherited.modelId, inherited.baseURL, inherited.apiKey, inherited.customHeaders)) {
+    return { ...view, inheritedUnavailable: true };
+  }
+  return { ...view, inherited: {
+    modelId: inherited.modelId, source: inherited.source, presetId: preset.noApiKey && !free ? "custom" : preset.id,
+  } };
 }
 
 /** Acquire-time LLM pre-check (issue #52)，随出厂免费预设收窄：对**生效配置**

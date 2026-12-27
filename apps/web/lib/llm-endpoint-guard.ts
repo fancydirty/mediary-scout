@@ -1,3 +1,5 @@
+import { normalizeMobileLlmBaseUrl } from "@media-track/workflow/sync";
+import { canonicalLlmEndpoint, readModelStatus } from "./llm-providers";
 import {
   FREE_LLM_PRESET,
   fetchWithPinnedAddress,
@@ -6,6 +8,7 @@ import {
   normalizeLlmBaseUrl,
   normalizeTelegramApiRoot,
   resolveAndValidateEndpointUrl,
+  validateEndpointUrlStatic,
   sanitizeLlmApiKey,
   type LlmDnsLookup,
   type PinnedEndpointAddress,
@@ -191,6 +194,30 @@ export async function resolveAndValidateLlmEndpoint(
     ...(options?.blockPrivateAndLoopback ? { blockPrivateAndLoopback: true } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
   });
+}
+
+export function validModelEndpoint(raw: string) {
+  const canonical = canonicalLlmEndpoint(raw);
+  return canonical && validateEndpointUrlStatic(canonical).ok ? canonical : null;
+}
+
+/** DNS classification only, with no connection or credential. A public
+ * hostname still needs a device-compatible HTTPS URL before publication. */
+export async function cueEndpointScope(raw: string, validated?: Awaited<ReturnType<typeof resolveAndValidateLlmEndpoint>>) {
+  const canonical = validModelEndpoint(raw);
+  if (!canonical || (validated && !validated.ok && validated.reason === "invalid_url")) return "unsupported";
+  const endpoint = normalizeMobileLlmBaseUrl(canonical);
+  if (!endpoint) {
+    const check = validateEndpointUrlStatic(canonical, { blockPrivateAndLoopback: true });
+    if (!check.ok) return check.reason === "blocked_host" ? "private" : "unsupported";
+  }
+  // A slow resolver must not hold the previous credential on peers. Timeout
+  // produces a keyless replacement. A late answer can never authorize a push.
+  const checked = validated ?? await readModelStatus(resolveAndValidateLlmEndpoint(endpoint ?? canonical, { requireHttps: !!endpoint }));
+  if (!endpoint) return checked?.ok && checked.scope === "private" ? "private" : "unsupported";
+  if (!checked) return "unknown";
+  if (!checked.ok) return checked.reason === "dns_failed" ? "unknown" : "unsupported";
+  return checked.scope;
 }
 
 function limitResponseBody(res: Response, maxResponseBytes?: number, signal?: AbortSignal): Response {

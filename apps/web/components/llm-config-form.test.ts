@@ -43,6 +43,74 @@ const initialView: ModelCenterView = {
 };
 
 describe("minimal model center", () => {
+  it("explains automatic Kilo use only when Cue actually routes to the local connection", () => {
+    const local = connection("ollama");
+    const localRef = { connectionId: local.connectionId, modelId: local.models[0]!.modelId };
+    const publicRef = initialView.routing.defaultRef!;
+    const banner = (defaultRef: typeof localRef, cue = defaultRef) => renderToStaticMarkup(createElement(LlmConfigForm, {
+      onBack: noop, initialView: { ...initialView, ...(cue === localRef ? { cueEndpointScope: "private" as const } : {}),
+        routing: { enabled: true, defaultRef, fallbackRef: null, overrides: { cue } } },
+    }));
+    expect(banner(localRef)).toContain("仅本机 · 其他设备自动使用 Kilo 免费池");
+    expect(banner(publicRef, localRef)).toContain("Cue 仅本机 · 其他设备自动使用 Kilo 免费池");
+    expect(banner(localRef, publicRef)).not.toContain("自动使用 Kilo 免费池");
+    const warning = renderToStaticMarkup(createElement(LlmConfigForm, { onBack: noop, initialView: {
+      ...initialView, routing: { ...initialView.routing, overrides: { cue: localRef } }, cueEndpointScope: "private",
+      connections: connections.map(c => c.connectionId === publicRef.connectionId ? { ...c, mobileKeyIncompatible: true as const } : c),
+    } }));
+    expect(warning).toContain("密钥超出多端同步限制");
+    expect(warning).toContain("Cue 仅本机 · 其他设备自动使用 Kilo 免费池");
+    const unknown = renderToStaticMarkup(createElement(LlmConfigForm, { onBack: noop, initialView: {
+      ...initialView, routing: { ...initialView.routing, overrides: { cue: localRef } }, cueEndpointScope: "unknown",
+    } }));
+    expect(unknown).toContain("暂时无法验证影伴模型地址");
+    expect(unknown).not.toContain("Cue 仅本机");
+    const inverse = renderToStaticMarkup(createElement(LlmConfigForm, { onBack: noop, initialView: {
+      ...initialView, routing: { ...initialView.routing, defaultRef: localRef, overrides: { cue: publicRef } },
+      connections: connections.map(c => c.connectionId === publicRef.connectionId ? { ...c, mobileKeyIncompatible: true as const } : c),
+    } }));
+    expect(inverse).toContain("Cue 密钥超出多端同步限制");
+    const editor = renderToStaticMarkup(createElement(ModelCenterEditor, {
+      preset: LLM_PROVIDER_PRESETS.find(p => p.id === "ollama")!, revision: 0, routedModelIds: [], busy: false,
+      onChange: noop, onClose: noop, onConflict: noop, feedback: null,
+    }));
+    expect(editor).toContain("手机和其他设备自动使用 Kilo 免费池");
+  });
+
+  it.each(["http://models.example.com/v1", "https://93.184.216.34/v1"])(
+    "separates unsupported default endpoints from a private Cue route for %s", baseURL => {
+      const active = { ...connection("custom"), baseURL };
+      const cue = connection("deepseek");
+      const ref = (c: ProviderConnection) => ({ connectionId: c.connectionId, modelId: c.models[0]!.modelId });
+      const view: ModelCenterView = { revision: 1, connections: [active, cue], routing: {
+        enabled: true, defaultRef: ref(active), overrides: { cue: ref(cue) }, fallbackRef: null,
+      } };
+      const banner = renderToStaticMarkup(createElement(LlmConfigForm, { initialView: view, onBack: noop }));
+      expect(banner).toContain("此地址不支持共享");
+      expect(banner).not.toMatch(/仅本机|自动使用 Kilo 免费池/);
+    },
+  );
+
+  it("shows failed Cue probes independently of the default model and handles a private inherited route", () => {
+    const primary = connection("deepseek");
+    const fallback = connection("custom");
+    const show = (initialView: ModelCenterView) => renderToStaticMarkup(createElement(LlmConfigForm, { initialView, onBack: noop }));
+    for (const target of [primary, fallback]) {
+      const choice = { ...target.models[0]!, modelId: "failed", probe: { ok: false, at: 1, latencyMs: 3 } };
+      const view = show({ ...initialView, connections: [primary, fallback].map(c => c === target
+        ? { ...c, models: [...c.models, choice] } : c), routing: { ...initialView.routing,
+        overrides: { cue: { connectionId: target.connectionId, modelId: choice.modelId } } } });
+      expect(view).toContain("Cue 最近测试未通过");
+    }
+    expect(show({ revision: 0, connections: [], routing: { enabled: false, defaultRef: null, fallbackRef: null, overrides: {} },
+      inherited: { source: "env", modelId: "inherited", presetId: "custom" }, cueEndpointScope: "private" }))
+      .toContain("仅本机 · 其他设备自动使用 Kilo 免费池");
+    const unverified = show({ revision: 0, connections: [], routing: { enabled: false, defaultRef: null, fallbackRef: null, overrides: {} },
+      inherited: { source: "env", modelId: "inherited", presetId: "custom" }, cueEndpointScope: "unknown" });
+    expect(unverified).toContain("在模型中心保存此连接");
+    expect(unverified).toContain("暂时无法验证影伴模型地址");
+  });
+
   it("keeps the banner, real brand art, 3-column table, and single routing row with zero legacy jargon", () => {
     const html = renderToStaticMarkup(createElement(LlmConfigForm, { initialView, onBack: noop }));
     expect(html).toContain('class="model-banner"');
@@ -254,4 +322,18 @@ describe("editor safeguards", () => {
     expect(html).not.toContain("disabled-model");
     expect(html.match(/未启用模型/g)?.length).toBeGreaterThanOrEqual(2);
   });
+});
+
+it("makes no sharing claim for a route whose status is unavailable", async () => {
+  const { mobileLimit } = await import("./model-brand");
+  expect(mobileLimit("https://models.example.com/v1", "unavailable")).toBe("影伴模型状态暂不可用。");
+});
+
+it("distinguishes a literal LAN draft from a public HTTP endpoint before saving", async () => {
+  const { mobileLimit } = await import("./model-brand");
+  for (const host of ["192.168.1.10", "127.0.0.1", "[::1]", "localhost", "10.1.2.3", "172.19.1.1"]) {
+    expect(mobileLimit("http://" + host + ":11434/v1")).toContain("仅本机");
+  }
+  expect(mobileLimit("http://192.168.2.3.example.com/v1")).toContain("不支持共享");
+  expect(mobileLimit("http://8.8.8.8/v1")).toContain("不支持共享");
 });

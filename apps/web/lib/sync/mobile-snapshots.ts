@@ -15,9 +15,9 @@ import { feedTitleKey, indexBackdrops, readFeedEnrichment, tmdbArtworkPath } fro
 import { buildEpisodeAirDateLookup, buildFeedTimelineDays, shanghaiDateKeyFromIso, shanghaiDateIso } from "../feed/feed-server-data";
 import { buildNotificationDriveLookups, hasLandedContent } from "../notification-drive-labels";
 import { getAccountScopedSettings, LAST_SWEEP_COMPLETED_AT_SETTING_KEY, resolveAgentModelConfig } from "../workflow-runtime";
-import { resolveAndValidateLlmEndpoint } from "../llm-endpoint-guard";
+import { cueEndpointScope, validModelEndpoint } from "../llm-endpoint-guard";
 import { CENTER_SETTING } from "../llm-vault";
-import { isMobileLlmCredential } from "../llm-providers";
+import { echoesCredential, echoesHeader, isMobileLlmCredential, sensitiveModelId } from "../llm-providers";
 import { canManageCinema } from "./access";
 import { replacementTarget } from "../replacement-target";
 import { portableDriveKey } from "./drive-policy";
@@ -60,15 +60,22 @@ export async function buildMobileLlm(repo: WorkflowRepository, accountId: string
     if (!await canManageCinema(accountId, repo)) return mobileSharingOff("仅影院主机可共享");
     const settings = getAccountScopedSettings(accountId, repo);
     const config = await resolveAgentModelConfig(settings, "cue", process.env, false);
-    if (llmConfigError(config) || config.source === "free-preset") return { ...MOBILE_FREE_LLM, fallbackReason: "unconfigured" };
+    if (!config.baseURL || config.source === "free-preset" || llmConfigError(config) || !validModelEndpoint(config.baseURL)) {
+      return { ...MOBILE_FREE_LLM, fallbackReason: "unconfigured" };
+    }
     if (isFreeLlmPreset(config)) return MOBILE_FREE_LLM;
     const baseUrl = normalizeMobileLlmBaseUrl(config.baseURL);
-    if (!baseUrl) return declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网");
-    if (config.source !== "db" || !config.connectionId) {
-      return mobileSharingOff("请先在模型中心保存连接");
-    }
+    const saved = config.source === "db" && !!config.connectionId;
+    // Unsaved HTTPS names may resolve entirely to LAN addresses too. A
+    // bounded DNS classification can explain that refusal, never grant access.
+    const scope = await cueEndpointScope(config.baseURL);
+    if (scope === "private") return declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网");
+    if (!saved && baseUrl) return mobileSharingOff("请先在模型中心保存连接");
+    if (scope === "unknown") return declineMobileLlm("dns_unverified", "暂时无法验证公网地址");
+    if (!baseUrl || scope !== "public") return declineMobileLlm("incompatible_protocol", "主机模型地址不支持共享");
     const apiKey = config.apiKey;
-    if (apiKey && !isMobileLlmCredential(apiKey)) {
+    if ((apiKey && !isMobileLlmCredential(apiKey)) || echoesCredential(config.modelId!, apiKey ?? "") ||
+        echoesHeader(config.modelId!, config.customHeaders ?? {}) || Object.values(config.customHeaders ?? {}).includes(config.modelId!)) {
       return declineMobileLlm("incompatible_credential", "密钥与手机不兼容");
     }
     const normalizedHeaders = normalizeCustomHeaders(config.customHeaders);
@@ -76,11 +83,6 @@ export async function buildMobileLlm(repo: WorkflowRepository, accountId: string
       return declineMobileLlm("incompatible_credential", "请求头与手机不兼容");
     }
     const hasHeaders = Object.keys(normalizedHeaders.headers).length > 0;
-    const checked = await resolveAndValidateLlmEndpoint(baseUrl, { requireHttps: true, blockPrivateAndLoopback: true });
-    if (!checked.ok || checked.scope !== "public") {
-      return !checked.ok && checked.reason === "blocked_host" ? declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网")
-        : declineMobileLlm("dns_unverified", "暂时无法验证公网地址");
-    }
     // A role change or revocation during DNS lookup must beat publication.
     if (!await canManageCinema(accountId, repo)) return mobileSharingOff("影院主机已变更");
     const raw = await repo.getAccountSetting(accountId, CENTER_SETTING);
@@ -91,7 +93,7 @@ export async function buildMobileLlm(repo: WorkflowRepository, accountId: string
       mode: "synced_primary",
       baseUrl,
       model,
-      displayLabel: model,
+      displayLabel: sensitiveModelId(model, baseUrl) ? "主机共享模型" : model,
       ...(apiKey ? { apiKey } : {}),
       ...(hasHeaders ? { headers: normalizedHeaders.headers } : {}),
     });

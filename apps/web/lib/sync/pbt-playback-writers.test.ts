@@ -33,6 +33,8 @@ type Repo = SqliteWorkflowRepository | PostgresWorkflowRepository;
 let repo: Repo;
 let writer: () => Promise<unknown>;
 let reopen: () => Repo;
+let removeAnonymousRow: () => Promise<number>;
+const legacySql = "DELETE FROM playback_writer_sessions WHERE source = 'emby' AND session_id = ''";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); });
 
@@ -88,6 +90,7 @@ for (const backend of ["SQLite", "PostgreSQL"] as const) describe.runIf(backend 
           const db = new Database(join(dir, "cinema.db"));
           cleanups.push(() => { db.close(); });
           writer = async () => db.prepare(writerSql).get();
+          removeAnonymousRow = async () => db.prepare(legacySql).run().changes;
           return new SqliteWorkflowRepository(db);
         };
       } else {
@@ -100,11 +103,74 @@ for (const backend of ["SQLite", "PostgreSQL"] as const) describe.runIf(backend 
           const pool = new pg.Pool({ connectionString, options: `-c search_path=${schema}` });
           cleanups.push(() => pool.end());
           writer = async () => (await pool.query(writerSql)).rows[0];
+          removeAnonymousRow = async () => (await pool.query(legacySql)).rowCount ?? 0;
           return new PostgresWorkflowRepository(pool);
         };
       }
       repo = reopen();
       expect(await report("timeupdate", 3159, 1)).toMatchObject({ kind: "committed" });
+    });
+
+    it("retires a pre-upgrade anonymous writer even when its session row is missing", async () => {
+      const tick = (positionSeconds: number, session?: string) => repo.commitPlaybackReport({
+        item: { ...item, tmdbId: 78 }, source: "emby", event: "timeupdate", positionSeconds, durationSeconds: 1200,
+        session, now: new Date().toISOString(),
+      });
+      await tick(100);
+      expect(await removeAnonymousRow()).toBe(1);
+      expect(await tick(320, "B")).toMatchObject({ row: { positionTicks: 320 * TICKS } });
+      repo = reopen();
+      expect(await tick(420)).toMatchObject({ ignored: "stale", wake: false, row: { positionTicks: 320 * TICKS } });
+      expect(await tick(425, "B")).toMatchObject({ row: { positionTicks: 425 * TICKS } });
+    });
+
+    it("keeps the pending anonymous Emby watermark separate from an active web writer", async () => {
+      const sample = (event: "start" | "timeupdate", positionSeconds: number, order?: number) =>
+        repo.commitPlaybackReport({ item, source: "emby", event, order, positionSeconds, durationSeconds: 10144,
+          now: new Date().toISOString() });
+      await sample("start", 0, 100);
+      expect(await report("timeupdate", 3200, 2)).toMatchObject({ kind: "committed" });
+      repo = reopen();
+      expect((await sample("timeupdate", 4200)).row?.positionTicks).toBe(4200 * TICKS);
+      repo = reopen();
+      expect(await sample("timeupdate", 75, 99)).toMatchObject({ ignored: "stale", wake: false });
+      expect((await repo.getPlaybackProgress(item))?.positionTicks).toBe(4200 * TICKS);
+      expect((await sample("timeupdate", 4250, 101)).row?.positionTicks).toBe(4250 * TICKS);
+    });
+
+    it("retires pending anonymous Emby probes across a manual mark and restart", async () => {
+      const emby = (event: "start" | "stopped" | "mark", positionSeconds: number) =>
+        repo.commitPlaybackReport({ item: { ...item, tmdbId: 77 }, source: "emby", event, positionSeconds, durationSeconds: 1200,
+          ...(event === "mark" ? { played: false } : {}), now: new Date().toISOString() });
+      await emby("start", 0);
+      await emby("mark", 0);
+      repo = reopen();
+      expect(await emby("stopped", 320)).toMatchObject({ ignored: "stale", wake: false, row: { positionTicks: 0 } });
+      await emby("start", 0);
+      expect(await emby("stopped", 320)).toMatchObject({ wake: true, row: { positionTicks: 320 * TICKS } });
+    });
+
+    it("persists Filmly's reused session across reopen and rejects its late packets after takeover", async () => {
+      const emby = (session: string, event: "stopped" | "timeupdate" | "seek", positionSeconds: number) =>
+        repo.commitPlaybackReport({ item, source: "emby", session, event, positionSeconds, durationSeconds: 10800,
+          now: new Date().toISOString() });
+      await emby("filmly", "stopped", 4683);
+      repo = reopen();
+      for (const [event, at] of [["stopped", 4834], ["timeupdate", 4890], ["timeupdate", 4920], ["stopped", 4930]] as const) {
+        expect(await emby("filmly", event, at)).toMatchObject({ wake: true, row: { positionTicks: at * TICKS } });
+        expect(await repo.getPlaybackProgress(item)).toMatchObject({ positionTicks: at * TICKS });
+      }
+      const sync = adapter(true);
+      const { envelope, pull } = await push(sync, true);
+      expect(envelope.payload!.positionTicks).toBe(String(4930 * TICKS));
+      await pull(envelope);
+      await emby("other", "timeupdate", 320);
+      repo = reopen();
+      for (const at of [75, 500, 10800]) {
+        expect(await emby("filmly", "stopped", at)).toMatchObject({ ignored: "stale", wake: false });
+      }
+      expect(await repo.getPlaybackProgress(item)).toMatchObject({ positionTicks: 320 * TICKS });
+      expect((await emby("other", "seek", 75)).row?.positionTicks).toBe(75 * TICKS);
     });
 
     it.each([true, false])("keeps S1 across push, self-echo, seek and close (managed=%s)", async managed => {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPinnedEndpointFetch,
+  cueEndpointScope,
   setLlmEndpointTestHooksForTests,
   validatePushChannelInput,
 } from "./llm-endpoint-guard";
@@ -173,4 +174,25 @@ describe("createPinnedEndpointFetch Request preservation", () => {
       if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower;
     }
   });
+});
+
+it("classifies malformed model URLs as unsupported without confusing them with LAN endpoints", async () => {
+  for (const raw of ["", "invalid", "http://", "ftp://models.example.com", "https://example.com:invalid/v1", "http:127.0.0.1/v1", "http://0.0.0.0/v1", "http://169.254.169.254/v1"]) {
+    expect(await cueEndpointScope(raw)).toBe("unsupported");
+  }
+  expect(await cueEndpointScope("http://192.168.1.12:11434/v1")).toBe("private");
+});
+
+it("distinguishes permanently blocked DNS addresses from transient lookup failures", async () => {
+  try {
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }] });
+    expect(await cueEndpointScope("https://relay.example.com/v1")).toBe("unsupported");
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [] });
+    expect(await cueEndpointScope("https://relay.example.com/v1")).toBe("unknown");
+    expect(await cueEndpointScope("http://relay.example.com/v1")).toBe("unsupported");
+  } finally { setLlmEndpointTestHooksForTests(null); }
+});
+
+it("preserves a prevalidated invalid_url result even for a LAN literal", async () => {
+  expect(await cueEndpointScope("http://192.168.1.12/v1", { ok: false, reason: "invalid_url", error: "invalid" })).toBe("unsupported");
 });

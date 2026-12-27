@@ -23,9 +23,9 @@ import {
 } from "../workflow-runtime";
 
 import { writeLlmConfig, type LegacyLlmWrite } from "../llm-legacy";
-import { loadModelCenterView, readModelCenter, updateModelCenter } from "../llm-model-center";
-import type { ModelCenterChange, ModelCenterView } from "../llm-providers";
-import { ModelCenterError, conflict, hasModelKeyStore } from "../llm-vault";
+import { loadModelCenterView, readEditorModelCenter, updateModelCenter } from "../llm-model-center";
+import { sensitiveModelId, type ModelCenterChange, type ModelCenterView } from "../llm-providers";
+import { ModelCenterError, conflict } from "../llm-vault";
 import { listConnectorsForUi, type StoredConnectorItem } from "../connector-registry";
 import { canManageCinema, getCinemaAccess, CINEMA_MANAGED_MESSAGE } from "../sync/access";
 
@@ -92,12 +92,13 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
   }
 
   const center = !followsHost && await canManageCinema(accountId, repository)
-    ? await loadModelCenterView(repository, accountId, (await readModelCenter(repository, accountId, hasModelKeyStore())).state) : undefined;
+    ? await loadModelCenterView(repository, accountId, (await readEditorModelCenter(repository, accountId)).state) : undefined;
   return {
     ...(center ? { modelCenter: center } : {}),
     llm: {
       baseURL: llm.baseURL ?? null,
-      modelId: llm.modelId ?? null,
+      modelId: center?.inheritedUnavailable || sensitiveModelId(llm.modelId ?? "", llm.baseURL, llm.apiKey,
+        "customHeaders" in llm ? llm.customHeaders : undefined) ? null : llm.modelId ?? null,
       apiKey: maskSecret(llm.apiKey),
     },
     qualityPreference: quality,

@@ -5,7 +5,7 @@ import { readHostTicket } from "./v2-host";
 import { legacyBinding } from "./legacy";
 import { managedFor, permits } from "./v2-access";
 import { credentialMode, DRIVE_MODES_KEY, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
-import { isMobileLlmCredential } from "../llm-providers";
+import { sensitiveModelId, isMobileLlmCredential } from "../llm-providers";
 
 export const CINEMA_MANAGED_MESSAGE = "请在影院主机上更改这项设置。";
 
@@ -124,9 +124,23 @@ export async function readCinemaModel(accountId: string,
   const envelope = objectValue(row.envelopeJson);
   const raw = objectValue(objectValue(envelope.payload).value);
   if (envelope.logicalKey !== MOBILE_SYNCED_LLM_SETTING_KEY || envelope.deviceId !== owner.slot || envelope.deleted !== false ||
-      envelope.mergeState || raw.hostEpoch !== owner.epoch || raw.authorized !== true || raw.fallbackReason !== undefined ||
-      (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || !isMobileLlmCredential(raw.apiKey)))) return refused;
+      envelope.mergeState || raw.v !== 1 || raw.hostEpoch !== owner.epoch) return refused;
   const shared = parseMobileSyncedLlm(raw);
-  if (shared.mode !== "synced_primary") return refused;
+  if (shared.mode === "kilo_free") {
+    if (raw.mode !== "kilo_free" || raw.apiKey !== undefined || raw.headers !== undefined || raw.authorized !== undefined) return refused;
+  } else if (raw.authorized !== true || raw.fallbackReason !== undefined ||
+      (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || !isMobileLlmCredential(raw.apiKey)))) return refused;
   return { shared, host: false };
+}
+
+/** Never forward a provider URL, custom header or a host-supplied fallback label. */
+export function viewerModelLabel({ shared }: NonNullable<Awaited<ReturnType<typeof readCinemaModel>>>) {
+  if (shared.mode === "synced_primary") {
+    const sensitive = sensitiveModelId(shared.model, shared.baseUrl, shared.apiKey, shared.headers);
+    return sensitive ? "主机共享模型" : shared.model + " · 主机共享";
+  }
+  if (shared.fallbackReason === "incompatible_credential") return "Kilo 免费池 · 主机凭据不支持共享";
+  if (shared.fallbackReason === "dns_unverified") return "Kilo 免费池 · 暂时无法验证主机模型地址";
+  if (shared.fallbackReason === "incompatible_protocol") return "Kilo 免费池 · 主机模型地址不支持共享";
+  return shared.fallbackReason === "private_primary_endpoint" ? "Kilo 免费池 · 主机模型仅本机可用" : "Kilo 免费池";
 }

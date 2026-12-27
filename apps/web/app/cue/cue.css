@@ -66,6 +66,16 @@
   letter-spacing: 0;
 }
 
+.cue-viewer-model {
+  color: var(--quiet);
+  font-size: 13px;
+  min-width: 0;
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cue-title .flow {
   display: flex;
   align-items: center;
@@ -972,6 +982,12 @@
   }
   .cue-title {
     gap: 4px;
+    flex-wrap: wrap;
+  }
+  .cue-viewer-model {
+    order: 1;
+    flex-basis: 100%;
+    font-size: 12px;
   }
   .cue-title h1 {
     font-size: 23px;

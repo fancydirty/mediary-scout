@@ -867,13 +867,13 @@ export async function updateModelCenterAction(input: ModelCenterChange): Promise
   assertNotDemo();
   const { ModelCenterError, conflict } = await import("../lib/llm-vault");
   try {
-    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getAccountScopedSettings, getWorkflowRepository, requireAuthenticatedAccountId, withInheritedModel } = await import("../lib/workflow-runtime");
     const accountId = await requireAuthenticatedAccountId();
     const repo = getWorkflowRepository();
     if (!await canManageCinema(accountId, repo)) return cinemaManagedFailure;
     const { updateModelCenter } = await import("../lib/llm-model-center");
     const center = await updateModelCenter(repo, accountId, input);
-    return { success: true, center };
+    return { success: true, center: await withInheritedModel(center, getAccountScopedSettings(accountId, repo)) };
   } catch (error) {
     return { success: false, message: error instanceof ModelCenterError ? error.message : "模型配置保存失败，请稍后重试。",
       conflict: error instanceof ModelCenterError && error.message === conflict };

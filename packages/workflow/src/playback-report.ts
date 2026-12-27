@@ -14,7 +14,7 @@ export type PlaybackReceipt = Omit<PlaybackProgress, "accountId" | "resetAt"> & 
   progressPercent: number;
   remainingMinutes: number;
 };
-export type PlaybackReportEvent = "timeupdate" | "pause" | "seek" | "close" | "ended" | "stopped" | "mark";
+export type PlaybackReportEvent = "start" | "timeupdate" | "pause" | "seek" | "close" | "ended" | "stopped" | "mark";
 export type PlaybackReportSource = "web" | "emby";
 export type PlaybackReportWriteInput = {
   item: Item;
@@ -23,6 +23,7 @@ export type PlaybackReportWriteInput = {
   positionSeconds: number;
   durationSeconds: number;
   played?: boolean | undefined;
+  paused?: boolean | undefined;
   session?: string | undefined;
   order?: number | undefined;
   now: string;
@@ -64,6 +65,7 @@ export type PlaybackWriterSessionRecord = {
 export type PlaybackReportResult = {
   row: PlaybackProgress | null;
   ignored?: "stale" | "below_floor";
+  runtimeUpdated?: true;
   wake: boolean;
 };
 export type PlaybackReportDecision = {
@@ -71,8 +73,9 @@ export type PlaybackReportDecision = {
   upsertRow?: PlaybackProgress;
   nextWriter?: PlaybackWriterRecord;
   nextSession?: PlaybackWriterSessionRecord;
-  retirePreviousSession?: boolean;
-  /** Retire unclaimed generation=0 candidate sessions registered before this takeover. */
+  retiredSession?: PlaybackWriterSessionRecord;
+  /** Retire all generation-zero candidates before upserting nextSession.
+   * A mark has no successor, even when the previous probe was anonymous. */
   retirePendingSessions?: boolean;
 };
 
@@ -109,17 +112,41 @@ export function normalizePlaybackWriterKey(item: Item): {
   };
 }
 
+/** Empty is the anonymous Emby stream, distinct from an untracked Web
+ * beacon. The session table already scopes it by account, item and source. */
+export function playbackReportSessionId(report: PlaybackReportWriteInput): string | undefined {
+  return report.session?.trim() || (report.source === "emby" ? "" : undefined);
+}
+
+type SavedPlayback = Pick<PlaybackProgress, "played" | "positionTicks" | "durationTicks" | "lastPlayedAt"> & {
+  event?: PlaybackReportEvent;
+  order?: number | null;
+};
+
+function savedPlayback(writer: PlaybackWriterRecord): SavedPlayback | null {
+  if (!writer.lastReceiptJson) return null;
+  try { return JSON.parse(writer.lastReceiptJson) as SavedPlayback; }
+  catch { return null; }
+}
+
+// Anonymous writers created before session persistence do not have a row
+// to update. Record their retirement in the same transaction as the takeover.
+function retireWriter(writer: PlaybackWriterRecord, now: string): PlaybackWriterSessionRecord {
+  const { lastReceiptJson: _receipt, ...session } = writer;
+  return { ...session, retired: true, updatedAt: now };
+}
+
 export function evaluatePlaybackReportDecision(input: {
   report: PlaybackReportWriteInput;
   existing: PlaybackProgress | null;
   writer: PlaybackWriterRecord | null;
   sessionState: PlaybackWriterSessionRecord | null;
 }): PlaybackReportDecision {
-  const { report, existing, writer, sessionState } = input;
-  const { source, event, session, order, now } = report;
+  const { report, existing, writer } = input;
+  const { source, event, order, now } = report;
   const item = report.item;
   const wkey = normalizePlaybackWriterKey(item);
-  const effectiveSession = session?.trim() ? session.trim() : undefined;
+  const session = playbackReportSessionId(report);
   const isClosingEvent = event === "close" || event === "stopped";
   const isStopped = source === "emby" && event === "stopped";
   const isManualMark = event === "mark";
@@ -128,11 +155,11 @@ export function evaluatePlaybackReportDecision(input: {
   const duration = durationTicks / TICKS;
   const position = duration > 0 ? Math.min(report.positionSeconds, duration) : report.positionSeconds;
   const positionTicksCandidate = Number.isFinite(position) && position >= 0 ? Math.round(position * TICKS) : NaN;
-  const reachedEnd =
-    event === "ended" ||
-    (durationTicks > 0 && Number.isSafeInteger(positionTicksCandidate) && Number.isSafeInteger(durationTicks)
+  const reachedThreshold =
+    durationTicks > 0 && Number.isSafeInteger(positionTicksCandidate) && Number.isSafeInteger(durationTicks)
       ? hasReachedWatchedThresholdTicks(BigInt(positionTicksCandidate), BigInt(durationTicks))
-      : hasReachedWatchedThreshold(position, duration));
+      : hasReachedWatchedThreshold(position, duration);
+  const reachedEnd = event === "ended" || reachedThreshold;
   const played = report.played ?? reachedEnd;
   const shortClip = duration > 0 && duration <= PLAYBACK_MIN_TRACKED_DURATION_SECONDS;
   // Unified floor across first viewing and natural rewatch (no 15s playCount>0 exception).
@@ -165,7 +192,7 @@ export function evaluatePlaybackReportDecision(input: {
     return {
       result: { row, wake: true },
       upsertRow: row,
-      retirePreviousSession: Boolean(writer?.sessionId),
+      ...(writer?.sessionId ? { retiredSession: retireWriter(writer, now) } : {}),
       retirePendingSessions: true,
       nextWriter: {
         ...wkey,
@@ -188,263 +215,233 @@ export function evaluatePlaybackReportDecision(input: {
     };
   }
 
-  if (effectiveSession) {
-    if (sessionState?.retired) return stale();
-    const isCurrentWriter = Boolean(writer && writer.source === source && writer.sessionId === effectiveSession);
-    // M2: Replay the persisted receipt idempotently for an exact duplicate retry of the current writer.
+  const emby = source === "emby";
+  const anonymous = emby && session === "";
+  const sessionId = session ?? "";
+  const sameSlot = writer?.source === source && writer.sessionId === sessionId;
+  const previous = input.sessionState;
+  const start = emby && event === "start";
+  const replaced = previous && (previous.retired || (previous.generation > 0 &&
+    (!sameSlot || previous.generation !== writer.generation)));
+  // Anonymous clients reuse a slot. A new Playing can register a candidate
+  // there. A named retired id can never return.
+  // A manual mark can supersede a formerly active anonymous stream. Its
+  // next unnumbered running clock must start below the floor. A retired
+  // candidate, by contrast, always needs a new Playing.
+  const newClock = sameSlot && !previous?.retired && event === "timeupdate" && order === undefined &&
+    position > 0 && position < floor && !shortClip;
+  if (replaced && !(anonymous && (start || newClock))) return stale();
+  const sessionState = replaced ? null : previous;
+  // Before anonymous sessions were persisted, completed streams and manual
+  // marks shared a slot. Match the receipt even if Progress itself crossed
+  // the watched threshold, preserving whether that stream was still live.
+  const saved = sameSlot && (order !== undefined || (anonymous && !previous)) ? savedPlayback(writer) : null;
+  const legacyWatched = saved?.played && existing?.played && saved.lastPlayedAt === writer?.updatedAt &&
+    saved.lastPlayedAt === existing.lastPlayedAt && saved.positionTicks === existing.positionTicks &&
+    (saved.durationTicks === existing.durationTicks || (saved.durationTicks === 0 && existing.durationTicks > 0)) &&
+    saved.event && saved.event !== "mark";
+  const legacy = anonymous && sameSlot && !previous && (writer.resumed || writer.lastOrder !== null || legacyWatched)
+    ? writer : null;
+  const stream = sessionState ?? legacy;
+  const isCurrentWriter = sameSlot && (!anonymous || stream?.generation === writer.generation);
+  const competing = !!writer && writer.generation > 0 && !isCurrentWriter;
+  const active = isCurrentWriter && writer.generation > 0 && !writer.terminal;
+  if (isCurrentWriter && session && order !== undefined && order === sessionState?.lastOrder &&
+      sessionState.terminal === isTerminalEvent && saved && existing) {
+    const incomingPosTicks = played || restart ? 0 : Math.round(position * TICKS);
     if (
-      isCurrentWriter &&
-      order !== undefined &&
-      sessionState?.lastOrder !== null &&
-      sessionState?.lastOrder !== undefined &&
-      order === sessionState.lastOrder &&
-      Boolean(sessionState.terminal) === isTerminalEvent &&
-      writer?.lastReceiptJson &&
-      existing
+      // Legacy receipts omitted the field. New unnumbered receipts store null.
+      (saved.order === order || saved.order === undefined) &&
+      (saved.event === undefined || saved.event === event) &&
+      saved.played === Boolean(played) &&
+      saved.positionTicks === incomingPosTicks &&
+      saved.durationTicks === durationTicks &&
+      existing.played === Boolean(played) &&
+      existing.positionTicks === incomingPosTicks &&
+      existing.durationTicks === durationTicks
     ) {
-      let saved: {
-        played?: boolean;
-        positionTicks?: number;
-        durationTicks?: number;
-        event?: PlaybackReportEvent;
-      } | null = null;
-      try {
-        saved = JSON.parse(writer.lastReceiptJson) as {
-          played?: boolean;
-          positionTicks?: number;
-          durationTicks?: number;
-          event?: PlaybackReportEvent;
-        };
-      } catch {
-        saved = null;
-      }
-      const incomingPosTicks = played || restart ? 0 : Math.round(position * TICKS);
-      if (
-        saved &&
-        (saved.event === undefined || saved.event === event) &&
-        saved.played === Boolean(played) &&
-        saved.positionTicks === incomingPosTicks &&
-        saved.durationTicks === durationTicks &&
-        existing.played === Boolean(played) &&
-        existing.positionTicks === incomingPosTicks &&
-        existing.durationTicks === durationTicks
-      ) {
-        return { result: { row: existing, wake: false } };
-      }
+      return { result: { row: existing, wake: false } };
     }
-    if (sessionState?.terminal) return stale();
-    if (order !== undefined && sessionState?.lastOrder !== null && sessionState?.lastOrder !== undefined && order <= sessionState.lastOrder) {
-      return stale();
-    }
-    if (sessionState && sessionState.generation > 0 && writer && !isCurrentWriter) {
-      return stale();
-    }
-    if (writer && !isCurrentWriter) {
-      // An unregistered or non-owning close beacon must never alter an active, marked, or invalidated item.
-      if (event === "close") return stale();
-      // An unregistered/non-owning no-sequence Emby Stopped packet that would rewind or unwatch a protected writer is stale.
-      if (
-        isStopped &&
-        order === undefined &&
-        existing &&
-        ((!reachedEnd && position * TICKS < existing.positionTicks) || existing.played)
-      ) {
-        return stale();
-      }
-    }
+  }
+  const freshAnonymousStart = anonymous && start && stream?.terminal;
+  const lastOrder = freshAnonymousStart ? null : stream?.lastOrder ?? (isCurrentWriter ? writer.lastOrder : null);
+  if (order !== undefined && lastOrder !== null && order <= lastOrder) return stale();
+  if (session && writer && !isCurrentWriter && event === "close") return stale();
+  // At generation zero, resumed records evidence of playback (Playing
+  // or a moving clock). A zero tick records order only, never a stop.
+  const pendingAnonymous = anonymous && sessionState?.generation === 0 && sessionState.resumed && !sessionState.terminal;
+  const protectedMark = anonymous && isTerminalEvent && sameSlot && writer.terminal &&
+    !isCurrentWriter && !pendingAnonymous;
 
-    if (belowFloor) {
-      const isEmptyPlaceholder = Boolean(
-        existing && !existing.lastPlayedAt && !existing.played && existing.positionTicks === 0 && existing.durationTicks === 0,
-      );
-      const placeholderRow =
-        source === "emby" && durationTicks > 0 && (!existing || isEmptyPlaceholder)
-          ? {
-              ...item,
-              seasonNumber: wkey.seasonNumber,
-              episodeNumber: wkey.episodeNumber,
-              positionTicks: 0,
-              durationTicks,
-              played: false,
-              playCount: 0,
-              lastPlayedAt: "",
-            }
-          : undefined;
-      // Always register a below-floor candidate session (generation=0) so a subsequent writer takeover
-      // retires it and prevents a late pause/close sample from hijacking progress later.
-      const nextSession: PlaybackWriterSessionRecord = {
-        ...wkey,
-        source,
-        sessionId: effectiveSession,
-        generation: sessionState?.generation ?? 0,
-        lastOrder: order ?? sessionState?.lastOrder ?? null,
-        terminal: Boolean(sessionState?.terminal || isStopped),
-        resumed: sessionState?.resumed ?? false,
-        retired: false,
-        updatedAt: now,
-      };
-      const nextWriter: PlaybackWriterRecord | undefined = isCurrentWriter && writer
-        ? {
-            ...writer,
-            lastOrder: order ?? writer.lastOrder,
-            terminal: Boolean(writer.terminal || isStopped),
-            updatedAt: now,
-          }
-        : undefined;
-      return {
-        result: { row: existing, ignored: "below_floor", wake: false },
-        ...(placeholderRow ? { upsertRow: placeholderRow } : {}),
-        nextSession,
-        ...(nextWriter ? { nextWriter } : {}),
-      };
-    }
+  // A legacy beacon cannot take another writer's checkpoint. For Emby,
+  // persist rejected probes in the session table so takeover retires them.
+  const forwardCandidate = pendingAnonymous && !existing?.played && !belowFloor &&
+    positionTicksCandidate > (existing?.positionTicks ?? 0);
+  // An Emby sequence orders packets inside its own stream only. It cannot
+  // grant an anonymous sender authority over a named writer.
+  const unbound = !session && (emby || order === undefined);
+  const blockedClose = unbound && writer && writer.generation > 0 && !forwardCandidate &&
+    (isClosingEvent || event === "ended") && (!sameSlot || writer.terminal) &&
+    !(anonymous && sameSlot && stream);
+  const anonymousRewatch = pendingAnonymous && existing?.played && event === "timeupdate" && !played;
+  // A sessionless, unordered Web seek to zero is not the owning writer's
+  // explicit restart. It must not erase a named writer's checkpoint.
+  // Sync invalidation can leave an empty terminal writer instead of no row.
+  const importedResume = !!existing?.positionTicks &&
+    (!writer || (!writer.sessionId && writer.terminal && !writer.resumed));
+  // A watched mark or synced row can occupy the empty slot without a
+  // live player. Only an armed clock may rewatch it anonymously.
+  const protectedWatch = !!existing?.played && (!isCurrentWriter || (!emby && writer.terminal));
+  const foreignCheckpoint = importedResume || protectedWatch || (writer && !sameSlot && (!writer.terminal || writer.resumed));
+  const blockedRewind = unbound && foreignCheckpoint && existing &&
+    !anonymousRewatch && !start && !isClosingEvent && !belowFloor &&
+    (restart || (existing.played && !played) ||
+      (existing.positionTicks > 0 && ((!emby && event === "seek" && played) ||
+        (!reachedEnd && positionTicksCandidate < existing.positionTicks))));
+  if (!emby && (blockedClose || blockedRewind)) return stale();
 
-    const row: PlaybackProgress = {
-      ...item,
-      seasonNumber: wkey.seasonNumber,
-      episodeNumber: wkey.episodeNumber,
-      durationTicks,
-      played,
-      positionTicks: played || restart ? 0 : Math.round(position * TICKS),
-      playCount: (existing?.playCount ?? 0) + Number(played && !existing?.played),
-      lastPlayedAt: now,
+  const running = event === "timeupdate";
+  const advances = emby && !start && !belowFloor && !existing?.played &&
+    positionTicksCandidate > (existing?.positionTicks ?? 0);
+  const newer = isCurrentWriter && order !== undefined && lastOrder !== null;
+  const closedResume = emby && isCurrentWriter && writer.terminal && writer.resumed;
+  const rewind = existing && positionTicksCandidate < existing.positionTicks;
+  const regressingStop = isStopped && !newer && rewind && (!belowFloor || (active && positionTicksCandidate > 0));
+  // The saved writer still has a resume point, but a seek below the floor
+  // starts a new run of the clock. Only its first qualified tick may rewind.
+  // An explicit later seek on the closed writer can replace a missing
+  // Playing. An unordered packet still needs a live session.
+  const orderedSeek = closedResume && newer && event === "seek" && !played && stream?.resumed;
+  const openResume = emby && isCurrentWriter && writer.resumed && (!stream?.terminal || orderedSeek);
+  const afterSeek = openResume && sessionState?.resumed === false;
+  const closingSeek = afterSeek && isStopped && rewind;
+  const regressingTick = emby && isCurrentWriter && !newer && !belowFloor &&
+    ((running && !afterSeek) || event === "pause") && rewind;
+  // A stop after an unconfirmed restart closes that probe, even if it
+  // cannot replace the checkpoint. Only active writers ignore late stops.
+  const closeProbe = closedResume && !stream?.terminal && isStopped;
+  if (isCurrentWriter && order === undefined && !closingSeek && !closeProbe && (regressingStop || regressingTick)) return stale();
+
+  // A stopped stream can advance without Playing. A watched one first
+  // needs a running clock or explicit start, then a qualified running tick.
+  const arm = start || orderedSeek || (emby && isCurrentWriter && !!existing?.played && running &&
+    !shortClip && position > 0 && position < floor);
+  // A live player may report explicit EOF without a position. A closed
+  // checkpoint requires a forward clock or actual threshold evidence.
+  const confirmedEnd = newer && !existing?.played && (running || isTerminalEvent) && reachedThreshold &&
+    positionTicksCandidate === existing?.positionTicks && (!existing.durationTicks || existing.durationTicks === durationTicks);
+  // A short first trial may leave a terminal candidate but no checkpoint.
+  // No writer can be displaced in this case.
+  const unclaimed = !writer && !existing?.positionTicks && !existing?.played;
+  const continuation = (isCurrentWriter || unclaimed) && advances && (running || isTerminalEvent);
+  const keepTerminal = emby && stream?.terminal && !arm && !continuation && !confirmedEnd;
+  const movingProbe = running && belowFloor && position > 0 && !shortClip;
+  const learnedRuntime = durationTicks > 0 && !existing?.durationTicks && movingProbe;
+  if (keepTerminal && order === undefined && !learnedRuntime) return stale();
+  // A delayed clock still in the credits must not grant seek authority.
+  const rejectedRewatch = emby && existing?.played &&
+    (event === "pause" || (!active && played) || (!played && !running && !(active && event === "seek")));
+  const rejectedPause = emby && event === "pause" && !active &&
+    (stream?.terminal || competing || existing?.played || existing?.positionTicks);
+  const protectedResume = competing || importedResume;
+  const movingSeek = openResume && report.paused === false && advances;
+  const rejectedSeek = emby && event === "seek" &&
+    (protectedResume || (!active && (existing?.played || (played && !movingSeek))));
+  const qualifiesAfterSeek = afterSeek && !belowFloor && (running || (isStopped && position > 0));
+  const awaitingResume = closedResume && !qualifiesAfterSeek && (running || isTerminalEvent) && !advances && !confirmedEnd;
+  const afterStopOrReset = writer?.terminal && (writer.resumed || (!existing?.positionTicks && !existing?.played));
+  const registeredAfterStop = !!session && sessionState?.generation === 0 && sessionState.resumed &&
+    !sessionState.terminal && afterStopOrReset;
+  const conflictingEnd = emby && event === "ended" && protectedResume && !advances && !registeredAfterStop;
+  const recordStopOnly = isStopped && !advances && !closingSeek && (!isCurrentWriter || regressingStop);
+
+  if (start || belowFloor || keepTerminal || protectedMark || rejectedRewatch || rejectedPause || rejectedSeek ||
+      awaitingResume || conflictingEnd || recordStopOnly || regressingTick || blockedClose || blockedRewind) {
+    // Register candidates but keep the checkpoint and its recency intact.
+    // A newly supplied runtime is useful even before the first running tick.
+    let upsertRow: PlaybackProgress | undefined;
+    if (emby && durationTicks > 0 && !existing?.durationTicks) {
+      if (!existing) {
+        upsertRow = { ...item, seasonNumber: wkey.seasonNumber, episodeNumber: wkey.episodeNumber,
+          positionTicks: 0, durationTicks, played: false, playCount: 0, lastPlayedAt: "" };
+      } else if ((!existing.lastPlayedAt || start || movingProbe) && existing.positionTicks <= durationTicks) {
+        upsertRow = { ...existing, durationTicks };
+      }
+    }
+    const nextOrder = order ?? lastOrder;
+    const staleStop = isCurrentWriter && !closingSeek && !closeProbe && regressingStop;
+    const clockProbe = movingProbe && !stream?.terminal;
+    const terminal = !!keepTerminal || (isTerminalEvent && !staleStop);
+    let resumed = stream?.resumed ?? false;
+    if (emby && !isCurrentWriter) {
+      // A named candidate receives EOF authority only at registration after
+      // an unfinished stop or reset. A later stop cannot promote an old probe.
+      const registered = start ? anonymous || afterStopOrReset
+        : sessionState?.resumed && !sessionState.terminal;
+      resumed = !terminal && (!!registered || (anonymous && clockProbe));
+    }
+    // Closing a probe denies unordered seeks. Keep eligibility for a newer
+    // ordered seek to the unfinished item, independent of retry receipts.
+    if (terminal && isCurrentWriter) {
+      // A pause can supply missing duration evidence about the saved
+      // position. Its own (possibly delayed) position is not that evidence.
+      const atEnd = event === "pause" && !existing?.durationTicks && !!existing?.positionTicks &&
+        hasReachedWatchedThreshold(existing.positionTicks / TICKS, duration);
+      resumed = writer.resumed && !atEnd && (isTerminalEvent || resumed);
+    }
+    if (start && stream?.terminal && isCurrentWriter) resumed = writer.resumed;
+    if (openResume && event === "seek" && belowFloor) resumed = false;
+    const nextSession: PlaybackWriterSessionRecord | undefined = session === undefined ? undefined : {
+      ...wkey, source, sessionId, generation: stream?.generation ?? 0,
+      lastOrder: nextOrder, terminal, resumed, retired: false, updatedAt: now,
     };
-    const isTakingOver = !writer || !isCurrentWriter;
-    const generation = isTakingOver ? (writer?.generation ?? 0) + 1 : writer.generation;
-    const resumed = !row.played && row.positionTicks > 0;
-    const terminal = isTerminalEvent;
-    const firstResume = resumed && (!existing?.positionTicks || existing.played || !sessionState?.resumed);
-    const nextOrder = order ?? sessionState?.lastOrder ?? null;
-    return {
-      result: { row, wake: firstResume || event !== "timeupdate" || Boolean(existing?.played) !== played },
-      upsertRow: row,
-      retirePreviousSession: Boolean(isTakingOver && writer?.sessionId),
-      retirePendingSessions: isTakingOver,
-      nextSession: {
-        ...wkey,
-        source,
-        sessionId: effectiveSession,
-        generation,
-        lastOrder: nextOrder,
-        terminal,
-        resumed,
-        retired: false,
-        updatedAt: now,
-      },
-      nextWriter: {
-        ...wkey,
-        source,
-        sessionId: effectiveSession,
-        generation,
-        lastOrder: nextOrder,
-        terminal,
-        resumed,
-        lastReceiptJson: JSON.stringify({
-          played: row.played,
-          positionTicks: row.positionTicks,
-          durationTicks: row.durationTicks,
-          playCount: row.playCount,
-          lastPlayedAt: row.lastPlayedAt,
-          event,
-        }),
-        updatedAt: now,
-      },
-    };
-  }
-
-  // Unsessioned legacy client (no PlaySessionId / clientSessionId).
-  // Enforce monotonic order when the previous writer was also unsessioned and supplied order.
-  if (
-    writer &&
-    writer.sessionId === "" &&
-    order !== undefined &&
-    writer.lastOrder !== null &&
-    order <= writer.lastOrder
-  ) {
-    return stale();
-  }
-  // B2: Never allow a sequence-less, unsessioned terminal packet (close/stopped/ended)
-  // to overwrite progress or retire a protected writer (active session or explicit mark).
-  if (
-    order === undefined &&
-    writer &&
-    writer.generation > 0 &&
-    (writer.sessionId !== "" || writer.terminal) &&
-    (isClosingEvent || event === "ended")
-  ) {
-    return stale();
-  }
-  // Protect an active writer against sequence-less regressing legacy packets.
-  if (writer && writer.sessionId !== "" && !writer.terminal && order === undefined && existing) {
-    const wouldRewind = !reachedEnd && position * TICKS < existing.positionTicks;
-    const wouldUnwatch = existing.played && !played;
-    if ((!isClosingEvent && wouldUnwatch && !belowFloor && !restart)) {
-      return stale();
+    let nextWriter: PlaybackWriterRecord | undefined;
+    if (isCurrentWriter && nextSession) {
+      // Keep writer authority separate from retry deduplication. An ignored
+      // pause can move the watermark but cannot revoke an active seek.
+      const closed = writer.terminal || terminal || (arm && !!existing?.played);
+      if (closed !== writer.terminal || nextOrder !== writer.lastOrder || upsertRow) {
+        nextWriter = { ...writer, lastOrder: nextOrder, terminal: closed, lastReceiptJson: null, updatedAt: now };
+      }
     }
-    if (!isClosingEvent && !belowFloor && wouldRewind && !restart && !existing.played) {
-      return stale();
-    }
-  }
-
-  if (belowFloor) {
-    const isEmptyPlaceholder = Boolean(
-      existing && !existing.lastPlayedAt && !existing.played && existing.positionTicks === 0 && existing.durationTicks === 0,
-    );
-    const placeholderRow =
-      source === "emby" && durationTicks > 0 && (!existing || isEmptyPlaceholder)
-        ? {
-            ...item,
-            seasonNumber: wkey.seasonNumber,
-            episodeNumber: wkey.episodeNumber,
-            positionTicks: 0,
-            durationTicks,
-            played: false,
-            playCount: 0,
-            lastPlayedAt: "",
-          }
-        : undefined;
     return {
-      result: { row: existing, ignored: "below_floor", wake: false },
-      ...(placeholderRow ? { upsertRow: placeholderRow } : {}),
+      result: { row: existing, ignored: belowFloor ? "below_floor" : "stale", wake: false,
+        ...(upsertRow ? { runtimeUpdated: true } : {}) },
+      ...(upsertRow ? { upsertRow } : {}),
+      ...(nextSession ? { nextSession } : {}),
+      ...(nextWriter ? { nextWriter } : {}),
     };
   }
 
   const row: PlaybackProgress = {
-    ...item,
-    seasonNumber: wkey.seasonNumber,
-    episodeNumber: wkey.episodeNumber,
-    durationTicks,
-    played,
-    positionTicks: played || restart ? 0 : Math.round(position * TICKS),
+    ...item, seasonNumber: wkey.seasonNumber, episodeNumber: wkey.episodeNumber,
+    durationTicks, played, positionTicks: played || restart ? 0 : positionTicksCandidate,
     playCount: (existing?.playCount ?? 0) + Number(played && !existing?.played),
     lastPlayedAt: now,
   };
-  const generation = (writer?.generation ?? 0) + 1;
+  const takeover = !isCurrentWriter || session === undefined;
+  const generation = takeover ? (writer?.generation ?? 0) + 1 : writer.generation;
   const resumed = !row.played && row.positionTicks > 0;
-  const terminal = isTerminalEvent;
-  const firstResume = resumed && (!existing?.positionTicks || existing.played);
+  const firstResume = resumed && (!existing?.positionTicks || existing.played ||
+    (session !== undefined && (takeover || !stream?.resumed || stream.terminal || (emby && isCurrentWriter && writer.terminal))));
+  const checkpoint = {
+    ...wkey, source, sessionId, generation, lastOrder: order ?? (session === undefined ? null : lastOrder),
+    terminal: isTerminalEvent, resumed, updatedAt: now,
+  };
   return {
-    result: { row, wake: firstResume || event !== "timeupdate" || Boolean(existing?.played) !== played },
+    result: { row, wake: firstResume || (advances && order === undefined) || event !== "timeupdate" || Boolean(existing?.played) !== played },
     upsertRow: row,
-    retirePreviousSession: Boolean(writer?.sessionId),
-    retirePendingSessions: true,
+    ...(takeover && writer && !sameSlot && (writer.sessionId ||
+      (writer.source === "emby" && savedPlayback(writer)?.event !== "mark"))
+      ? { retiredSession: retireWriter(writer, now) } : {}),
+    retirePendingSessions: takeover || !!closedResume,
+    ...(session !== undefined ? { nextSession: { ...checkpoint, retired: false } } : {}),
     nextWriter: {
-      ...wkey,
-      source,
-      sessionId: "",
-      generation,
-      lastOrder: order ?? null,
-      terminal,
-      resumed,
+      ...checkpoint,
       lastReceiptJson: JSON.stringify({
-        played: row.played,
-        positionTicks: row.positionTicks,
-        durationTicks: row.durationTicks,
-        playCount: row.playCount,
-        lastPlayedAt: row.lastPlayedAt,
-        event,
+        played: row.played, positionTicks: row.positionTicks, durationTicks: row.durationTicks,
+        playCount: row.playCount, lastPlayedAt: row.lastPlayedAt, event, order: order ?? null,
       }),
-      updatedAt: now,
     },
   };
 }
@@ -491,6 +488,7 @@ export function writePlaybackReport(repo: WorkflowRepository, report: Report): P
       positionSeconds: report.positionSeconds,
       durationSeconds: report.durationSeconds,
       played: report.played,
+      paused: report.paused,
       session: report.session,
       order: report.order,
       now: report.now ?? new Date().toISOString(),
@@ -507,8 +505,8 @@ export function writePlaybackReport(repo: WorkflowRepository, report: Report): P
     }
     const wkey = normalizePlaybackWriterKey(item);
     const writerKey = JSON.stringify([wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber]);
-    const session = fullReport.session?.trim() ? fullReport.session.trim() : undefined;
-    const sessionKey = session ? JSON.stringify([writerKey, fullReport.source, session]) : null;
+    const session = playbackReportSessionId(fullReport);
+    const sessionKey = session === undefined ? null : JSON.stringify([writerKey, fullReport.source, session]);
     const existing = repo.getPlaybackProgress ? await repo.getPlaybackProgress(item)
       : (await repo.listPlaybackProgress?.(item.accountId, { tmdbId: item.tmdbId, mediaType: item.mediaType }))?.find(row =>
         row.seasonNumber === item.seasonNumber && row.episodeNumber === item.episodeNumber) ?? null;
@@ -520,14 +518,7 @@ export function writePlaybackReport(repo: WorkflowRepository, report: Report): P
       await repo.upsertPlaybackProgress!(decision.upsertRow);
     }
     signal?.throwIfAborted();
-    if (decision.retirePreviousSession && writer?.sessionId) {
-      const prevKey = JSON.stringify([writerKey, writer.source, writer.sessionId]);
-      const prev = state.sessions.get(prevKey);
-      if (prev) state.sessions.set(prevKey, { ...prev, retired: true, updatedAt: fullReport.now });
-    }
     if (decision.retirePendingSessions) {
-      const incomingSource = decision.nextWriter?.source ?? fullReport.source;
-      const incomingSessionId = decision.nextWriter?.sessionId ?? "";
       for (const [k, s] of state.sessions) {
         if (
           s.accountId === wkey.accountId &&
@@ -536,14 +527,15 @@ export function writePlaybackReport(repo: WorkflowRepository, report: Report): P
           s.seasonNumber === wkey.seasonNumber &&
           s.episodeNumber === wkey.episodeNumber &&
           !s.retired &&
-          s.generation === 0 &&
-          !(s.source === incomingSource && s.sessionId === incomingSessionId)
+          s.generation === 0
         ) {
           state.sessions.set(k, { ...s, retired: true, updatedAt: fullReport.now });
         }
       }
     }
-    if (decision.nextSession && sessionKey) state.sessions.set(sessionKey, decision.nextSession);
+    for (const s of [decision.retiredSession, decision.nextSession]) {
+      if (s) state.sessions.set(JSON.stringify([writerKey, s.source, s.sessionId]), { ...s });
+    }
     if (decision.nextWriter) state.writers.set(writerKey, decision.nextWriter);
     return decision.result;
   });

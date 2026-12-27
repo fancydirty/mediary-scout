@@ -470,3 +470,208 @@ it("counts memory preferences consistently", async () => {
     { kind: "profile" },
   ])).toEqual({ taste: 1, avoid: 1 });
 });
+
+it("projects only the sharing status of an inherited private Cue model", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "https://lan.example.com/v1");
+  vi.stubEnv("AGENT_MODEL_ID", "inherited");
+  vi.stubEnv("AGENT_MODEL_API_KEY", token);
+  setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "192.168.1.2", family: 4 }] });
+  const view = await read();
+  expect(view).toMatchObject({ inherited: { source: "env", modelId: "inherited" }, cueEndpointScope: "private" });
+  const saved = await updateModelCenterAction({ op: "route", expectedRevision: view.revision, routing: view.routing });
+  expect(saved).toMatchObject({ success: true, center: { inherited: view.inherited, cueEndpointScope: "private" } });
+  expect(JSON.stringify(saved)).not.toMatch(/lan\.example\.com|192\.168|fixture-auth/);
+  expect(JSON.stringify(view)).not.toMatch(/lan\.example\.com|192\.168/);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+it("withholds an inherited key pasted into the model ID on both read and successful edit", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "https://lan.example.com/v1");
+  vi.stubEnv("AGENT_MODEL_ID", "bad/" + token);
+  vi.stubEnv("AGENT_MODEL_API_KEY", token);
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  const view = await read();
+  expect(view.inheritedUnavailable).toBe(true);
+  expect(view.inherited).toBeUndefined();
+  const saved = await updateModelCenterAction({ op: "route", expectedRevision: view.revision, routing: view.routing });
+  expect(saved).toMatchObject({ success: true, center: { inheritedUnavailable: true } });
+  expect(JSON.stringify(saved)).not.toContain(token);
+  vi.stubEnv("AGENT_MODEL_API_KEY", "a");
+  vi.stubEnv("AGENT_MODEL_ID", "llama");
+  expect((await read()).inherited?.modelId).toBe("llama");
+});
+
+it("resolves an unmigrated private account endpoint without borrowing the global identity", async () => {
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+  await fixture.repo!.setSetting("llm_base_url", "https://global.example.com/v1");
+  await fixture.repo!.setSetting("llm_model_id", "global");
+  await fixture.repo!.setSetting("llm_api_key", token);
+  await fixture.repo!.setAccountSetting(user, "llm_base_url", "https://local.example.com/v1");
+  await fixture.repo!.setAccountSetting(user, "llm_model_id", "local");
+  await fixture.repo!.setAccountSetting(user, "llm_api_key", "account-only-secret");
+  setLlmEndpointTestHooksForTests({ lookupImpl: async name => name === "local.example.com"
+    ? [{ address: "192.168.1.2", family: 4 }] : publicDns() });
+  const view = await read();
+  expect(view).toMatchObject({ inherited: { source: "db", modelId: "local" }, cueEndpointScope: "private" });
+  expect(JSON.stringify(view)).not.toMatch(/example\.com|global|192\.168|account-only-secret/);
+});
+
+it("redacts a short key at punctuation boundaries in the inherited display", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "https://models.example.com/v1");
+  vi.stubEnv("AGENT_MODEL_ID", "model-abc123");
+  vi.stubEnv("AGENT_MODEL_API_KEY", "abc123");
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  const view = await read();
+  expect(view.inheritedUnavailable).toBe(true);
+  expect(view.inherited).toBeUndefined();
+});
+
+it("migrates a keyless legacy model consistently before the first edit without a vault", async () => {
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+  await fixture.repo!.setAccountSetting(user, "llm_base_url", "http://127.0.0.1:11434/v1");
+  await fixture.repo!.setAccountSetting(user, "llm_model_id", "local");
+  const view = await read();
+  expect(view.routing.defaultRef?.modelId).toBe("local");
+  const saved = await updateModelCenterAction({ op: "route", expectedRevision: view.revision, routing: view.routing });
+  expect(saved).toMatchObject({ success: true, center: { revision: view.revision + 1, routing: view.routing } });
+});
+
+it("does not expose an inherited URL as a model or advertise an incomplete model configuration", async () => {
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "https://models.internal/v1");
+  vi.stubEnv("AGENT_MODEL_ID", "models.internal/v1");
+  expect(await read()).toMatchObject({ inheritedUnavailable: true });
+  vi.stubEnv("AGENT_MODEL_ID", "https://models.internal/v1");
+  expect(await read()).toMatchObject({ inheritedUnavailable: true });
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "");
+  vi.stubEnv("XIAOMI_MIMO_BASE_URL", "");
+  vi.stubEnv("AGENT_MODEL_ID", "model-only");
+  expect(await read()).toMatchObject({ inheritedUnavailable: true });
+});
+
+it("keeps an inherited LAN classification independent of whether its model ID can be shown", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "http://llm:8000/v1");
+  vi.stubEnv("AGENT_MODEL_API_KEY", token);
+  setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "192.168.1.2", family: 4 }] });
+  vi.stubEnv("AGENT_MODEL_ID", "my-llm-model");
+  expect(await read()).toMatchObject({ cueEndpointScope: "private", inherited: { modelId: "my-llm-model" } });
+  vi.stubEnv("AGENT_MODEL_ID", "llm:8000/v1");
+  const hidden = await read();
+  expect(hidden).toMatchObject({ inheritedUnavailable: true, cueEndpointScope: "private" });
+  expect(hidden.inherited).toBeUndefined();
+});
+
+it("does not mistake the LAN server name for a model tag or share credentials for a missing model", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "http://llama:8080/v1");
+  vi.stubEnv("AGENT_MODEL_API_KEY", token);
+  vi.stubEnv("AGENT_MODEL_ID", "meta/llama:8b");
+  vi.stubEnv("XIAOMI_MIMO_MODEL_ID", "");
+  setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "192.168.1.2", family: 4 }] });
+  expect(await read()).toMatchObject({ cueEndpointScope: "private", inherited: { modelId: "meta/llama:8b" } });
+  vi.stubEnv("AGENT_MODEL_ID", "  ");
+  const view = await read();
+  expect(view).toMatchObject({ inheritedUnavailable: true, cueEndpointScope: "private" });
+  expect(view.inherited).toBeUndefined();
+  const snapshot = await buildMobileLlm(fixture.repo!, user);
+  expect(snapshot).toMatchObject({ mode: "kilo_free", fallbackReason: "unconfigured" });
+  expect(JSON.stringify(snapshot)).not.toMatch(/llama|apiKey|headers|fixture-auth/);
+});
+
+it("withholds a previously persisted short key in the active ID from both model center and agent views", async () => {
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  const repo = fixture.repo!;
+  await repo.setAccountSetting(user, "llm_base_url", url);
+  await repo.setAccountSetting(user, "llm_api_key", "abc123");
+  await repo.setAccountSetting(user, "llm_model_id", "safe");
+  await read();
+  const state = JSON.parse((await repo.getAccountSetting(user, CENTER_SETTING))!);
+  state.connections[0].models[0].modelId = state.routing.defaultRef.modelId = "model-abc123";
+  await repo.setAccountSetting(user, CENTER_SETTING, JSON.stringify(state));
+  const view = await read();
+  expect(view.needsConfirmation).toBe(true);
+  expect(JSON.stringify(view)).not.toContain("abc123");
+  expect(view.inherited).toBeUndefined();
+  expect(JSON.stringify(await readAgentConfig(user))).not.toContain("abc123");
+  const wire = await buildMobileLlm(repo, user);
+  expect(wire.mode).toBe("kilo_free");
+  expect(JSON.stringify(wire)).not.toContain("abc123");
+});
+
+it("does not expose an unbound legacy key pasted into an ID through any inherited projection", async () => {
+  const repo = fixture.repo!;
+  await repo.setAccountSetting(user, "llm_base_url", "https://api.kilo.ai/api/gateway");
+  await repo.setAccountSetting(user, "llm_api_key", "abc123");
+  await repo.setAccountSetting(user, "llm_model_id", "model-abc123");
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  const view = await read();
+  expect(view).toMatchObject({ needsConfirmation: true, inheritedUnavailable: true });
+  expect(JSON.stringify(view)).not.toContain("abc123");
+  expect(JSON.stringify(await readAgentConfig(user))).not.toContain("abc123");
+  expect((await resolveAgentModelConfig(getAccountScopedSettings(user, repo))).apiKey).toBeUndefined();
+});
+
+it("never substitutes Kilo or borrows an endpoint for an account ID echoing its detached key", async () => {
+  const repo = fixture.repo!;
+  for (const name of ["AGENT_MODEL_ID", "AGENT_MODEL_BASE_URL", "XIAOMI_MIMO_MODEL_ID", "XIAOMI_MIMO_BASE_URL"]) vi.stubEnv(name, "");
+  await repo.setAccountSetting(user, "llm_api_key", "abc123");
+  await repo.setAccountSetting(user, "llm_model_id", "echo-abc123");
+  for (const endpoint of ["", url]) {
+    await repo.setSetting("llm_base_url", endpoint);
+    const config = await resolveAgentModelConfig(getAccountScopedSettings(user, repo));
+    expect(config.source).not.toBe("free-preset");
+    expect(config.modelId).toBeFalsy();
+    expect(config.apiKey).toBeUndefined();
+    const view = await read();
+    expect(view.inheritedUnavailable).toBe(true);
+    expect(JSON.stringify(view)).not.toContain("abc123");
+  }
+});
+
+it("does not expose a global model echoing its original credential through an account-owned endpoint", async () => {
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+  const repo = fixture.repo!;
+  await repo.setSetting("llm_api_key", "abc123");
+  await repo.setSetting("llm_model_id", "model-abc123");
+  await repo.setAccountSetting(user, "llm_base_url", url);
+  await repo.setAccountSetting(user, "llm_api_key", "private-local-key");
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  expect(JSON.stringify(await read())).not.toContain("abc123");
+  expect((await resolveAgentModelConfig(getAccountScopedSettings(user, repo))).modelId).toBeFalsy();
+});
+
+it("the agent sees the migrated keyless revision before its first edit without a key store", async () => {
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+  await fixture.repo!.setAccountSetting(user, "llm_base_url", "http://127.0.0.1:11434/v1");
+  await fixture.repo!.setAccountSetting(user, "llm_model_id", "local");
+  const agent = await readAgentConfig(user);
+  expect(agent.modelCenter?.revision).toBe(1);
+  expect(agent.modelCenter?.routing.defaultRef?.modelId).toBe("local");
+  const edit = await writeAgentConfig(user, { modelCenter: { op: "route",
+    expectedRevision: agent.modelCenter!.revision, routing: agent.modelCenter!.routing } });
+  expect(edit).toMatchObject({ ok: true });
+});
+
+it("retains the global LAN scope when an unsafe account ID must be hidden", async () => {
+  const repo = fixture.repo!;
+  await repo.setAccountSetting(user, "llm_api_key", "abc123");
+  await repo.setAccountSetting(user, "llm_model_id", "model-abc123");
+  await repo.setSetting("llm_base_url", "http://127.0.0.1:11434/v1");
+  expect(await read()).toMatchObject({ inheritedUnavailable: true, cueEndpointScope: "private" });
+});
+
+it("explains an inherited LAN route even while a different vault entry is unavailable", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "http://127.0.0.1:11434/v1");
+  vi.stubEnv("AGENT_MODEL_ID", "inherited-lan");
+  setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+  const repo = fixture.repo!;
+  await repo.setAccountSetting(user, "llm_base_url", url);
+  await repo.setAccountSetting(user, "llm_api_key", token);
+  await repo.setAccountSetting(user, "llm_model_id", "stored");
+  const initial = await read();
+  const edit = await updateModelCenterAction({ op: "route", expectedRevision: initial.revision,
+    routing: { ...initial.routing, defaultRef: null } });
+  expect(edit.success).toBe(true);
+  const { connections } = JSON.parse((await repo.getAccountSetting(user, CENTER_SETTING))!);
+  await repo.setAccountSetting(user, SECRET_PREFIX + connections[0].secretRef, "");
+  expect(await read()).toMatchObject({ incomplete: true, cueEndpointScope: "private", inherited: { modelId: "inherited-lan" } });
+});

@@ -13,10 +13,10 @@ import {
 } from "@media-track/workflow";
 import { setLlmEndpointTestHooksForTests } from "./llm-endpoint-guard";
 import {
-  LLM_PROVIDER_PRESETS, type LlmConnectionDraft, type ModelCenterChange, type ModelRef,
+  LLM_PROVIDER_PRESETS, sensitiveModelId, type LlmConnectionDraft, type ModelCenterChange, type ModelRef,
 } from "./llm-providers";
 import {
-  LEGACY_MINIMAX_ANTHROPIC_BASE_URL, MINIMAX_CHAT_BASE_URL, getConnection, issueProbeProof, modelCenterView,
+  LEGACY_MINIMAX_ANTHROPIC_BASE_URL, MINIMAX_CHAT_BASE_URL, getConnection, issueProbeProof, loadModelCenterView, modelCenterView,
   readModelCenter, resolveConnectionDraft, updateModelCenter,
 } from "./llm-model-center";
 import { CENTER_SETTING, LEGACY_BACKUP, SECRET_PREFIX, conflict, readCredential, unavailable } from "./llm-vault";
@@ -419,6 +419,19 @@ describe("default cinema-wide sharing for public HTTPS models", () => {
     expect(JSON.stringify(result)).not.toContain(url);
   });
 
+  it("classifies LAN DNS before key limits, and refuses public IP literals without labeling them private", async () => {
+    await select(await add("https://lan.example.com/v1", "x".repeat(4097), "局域网"));
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "192.168.2.10", family: 4 }] });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+    await select(await add("https://93.184.216.34/v1", keyA, "仅地址"));
+    const denied = await buildMobileLlm(repo, account);
+    expect(denied).toMatchObject({ mode: "kilo_free", fallbackReason: "incompatible_protocol" });
+    expect(denied.apiKey).toBeUndefined();
+    setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
+    await select(await add("http://models.example.com/v1", keyB, "非加密地址"));
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "incompatible_protocol" });
+  });
+
   it("shares official Anthropic HTTPS endpoint by default over Chat Completions", async () => {
     await select(await add("https://api.anthropic.com/v1", keyA, "Claude", "claude-sonnet-5-5"));
     const result = await buildMobileLlm(repo, account);
@@ -434,13 +447,28 @@ describe("default cinema-wide sharing for public HTTPS models", () => {
     expect((await resolveAgentModelConfig(settings())).source).toBe("env");
     expect((await buildMobileLlm(repo, account)).apiKey).toBeUndefined();
     expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "192.168.2.10", family: 4 }] });
+    const local = await buildMobileLlm(repo, account);
+    expect(local).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+    expect(local.apiKey).toBeUndefined();
+    setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
     await repo.setAccountSetting(account, "llm_api_key", "unpaired");
     expect((await load()).state.needsConfirmation).toBe(true);
     expect((await resolveAgentModelConfig(settings())).apiKey).toBe("environment-only");
     await select(await add("https://relay.example.com/v1", "k".repeat(4096), "边界"));
     expect((await buildMobileLlm(repo, account)).apiKey).toHaveLength(4096);
-    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [...await publicDns(), { address: "10.1.1.1", family: 4 }] });
+    const view = async () => loadModelCenterView(repo, account, (await load()).state);
+    const privateDns = async () => [{ address: "10.1.1.1", family: 4 }];
+    setLlmEndpointTestHooksForTests({ lookupImpl: privateDns });
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+    expect(await view()).toMatchObject({ cueEndpointScope: "private" });
+    for (const lookupImpl of [async () => [...await publicDns(), ...await privateDns()], async () => []]) {
+      setLlmEndpointTestHooksForTests({ lookupImpl });
+      const result = await buildMobileLlm(repo, account);
+      expect(result).toMatchObject({ mode: "kilo_free", fallbackReason: "dns_unverified" });
+      expect(result.apiKey).toBeUndefined();
+      expect(await view()).toMatchObject({ cueEndpointScope: "unknown" });
+    }
   });
 });
 
@@ -752,7 +780,11 @@ describe("Stage 5a polish regressions", () => {
     const lookupImpl = vi.fn(publicDns);
     setLlmEndpointTestHooksForTests({ lookupImpl });
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
-    expect(lookupImpl).not.toHaveBeenCalled();
+    setLlmEndpointTestHooksForTests({ lookupImpl: async () => [{ address: "10.2.3.4", family: 4 }] });
+    const lan = await buildMobileLlm(repo, account);
+    expect(lan).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
+    expect(lan.apiKey).toBeUndefined();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it("publishes rotated key for the active public HTTPS route by default", async () => {
@@ -1032,4 +1064,474 @@ describe("OCR hardening regressions", () => {
     expect(saved.connections[0]!.customHeaderNames).toEqual(["x-only-auth"]);
     await expect(writeLlmConfig(repo, account, { modelId: "model-two" }, "agent")).rejects.toThrow("模型中心");
   });
+});
+
+it("withdraws the previous credential promptly when DNS stalls during replacement", async () => {
+  await select(await add("https://models.example.com/v1", keyA, "未验证"));
+  let begin!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  setLlmEndpointTestHooksForTests({ lookupImpl: () => { begin(); return new Promise(() => {}); } });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const result = vi.fn();
+    const pending = buildMobileLlm(repo, account).then(result);
+    await started;
+    await vi.advanceTimersByTimeAsync(800);
+    expect(result).toHaveBeenCalledWith(expect.objectContaining({ mode: "kilo_free", fallbackReason: "dns_unverified" }));
+    expect(result.mock.calls[0]![0].apiKey).toBeUndefined();
+    await pending;
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps an older vault's compatibility warning on a route-only edit", async () => {
+  const ref = await add("https://relay.example.com/v1", "k".repeat(4097), "旧网关");
+  const { state } = await load();
+  delete state.connections[0]!.mobileKeyIncompatible;
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  const before = await loadModelCenterView(repo, account, state);
+  expect(before.connections[0]?.mobileKeyIncompatible).toBe(true);
+  const after = await change({ op: "route", expectedRevision: state.revision, routing: { ...state.routing, defaultRef: ref } });
+  expect(after.connections[0]?.mobileKeyIncompatible).toBe(true);
+});
+
+it("does not accept a model id echoing its connection's short key as a token", async () => {
+  await expect(add("https://api.example.com/v1", "abc123", "短密钥连接", "chat-abc123")).rejects.toThrow("密钥");
+  expect((await load()).state.connections).toHaveLength(0);
+});
+
+it("rejects short custom-header credential echoes without rejecting ordinary one-character placeholders", async () => {
+  const draft: LlmConnectionDraft = { baseURL: base, expectedRevision: 0, credential: "clear",
+    customHeaders: { "x-tenant": "abc123" }, customHeadersIntent: "replace" };
+  await expect(change({ ...draft, op: "save", displayName: "网关", presetId: "custom",
+    models: [await verified(draft, "model-abc123")] })).rejects.toThrow("请求头");
+  const safe: LlmConnectionDraft = { ...draft, customHeaders: { "x-tenant": "1" } };
+  expect((await change({ ...safe, op: "save", displayName: "网关", presetId: "custom",
+    models: [await verified(safe, "gpt-4.1")] })).revision).toBe(1);
+});
+
+it("saves a provider-prefixed model without misidentifying it as a custom header", async () => {
+  const id = "@cf/meta/llama-3.1-8b-instruct";
+  const ref = await add(base, keyA, "Worker", id);
+  expect((await select(ref)).routing.defaultRef?.modelId).toBe(id);
+});
+
+it("matches complete short header echoes without rejecting a longer version tag", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Version": "1" } };
+  const save = async (id: string) => change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway",
+    models: [await verified(draft, id)] });
+  await expect(save("X-Version:1")).rejects.toThrow("请求头");
+  expect((await save("model-x-version:10")).connections[0]?.models[0]?.modelId).toBe("model-x-version:10");
+});
+
+it("keeps legacy key echoes out of the public index and requests confirmation", async () => {
+  await seed(base, "abc123", "chat-abc123");
+  const snapshot = await load();
+  expect(snapshot).toMatchObject({ raw: null, state: { needsConfirmation: true, connections: [] } });
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+  expect(await repo.getAccountSetting(account, "llm_api_key")).toBe("abc123");
+});
+
+it("does not accept a short credential as a model token on legacy writes", async () => {
+  await expect(writeLlmConfig(repo, account, { baseURL: base, apiKey: "abc123", modelId: "chat-abc123" }, "agent"))
+    .rejects.toThrow("密钥");
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+});
+
+it("permits ordinary multi-word headers and dotted version tags when saving", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base,
+    customHeaders: { "X-Title": "Media Chat", "X-Version": "1" } };
+  const models = await Promise.all(["provider/Chat", "model-x-version:1.5"].map(id => verified(draft, id)));
+  expect((await change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway", models })).connections[0]?.models).toHaveLength(2);
+});
+
+it("allows a placeholder matching a namespace and a version header matching a model version", async () => {
+  const draft = { expectedRevision: 0, credential: "replace" as const, baseURL: base,
+    apiKey: "local", customHeaders: { "X-Version": "4.1" } };
+  const ids = ["local/llama", "gpt-4.1"];
+  const models = await Promise.all(ids.map(id => verified(draft, id)));
+  const view = await change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway", models });
+  expect(view.connections[0]?.models.map(m => m.modelId)).toEqual(ids);
+});
+
+it("rechecks old model ids and all routes for saved credential echoes on reads and unrelated writes", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Auth": "Bearer abc123" } };
+  await change({ ...draft, op: "save", presetId: "custom", displayName: "test", models: [await verified(draft, "normal")] });
+  const { state } = await load();
+  const c = state.connections[0]!;
+  const id = "chat-abc123";
+  c.models.push({ modelId: id, enabled: true, source: "manual" });
+  const ref = { connectionId: c.connectionId, modelId: id };
+  state.routing = { defaultRef: ref, enabled: true, overrides: { cue: ref }, fallbackRef: null };
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  const before = await loadModelCenterView(repo, account, state);
+  expect(JSON.stringify(before)).not.toContain("abc123");
+  expect(before.connections[0]?.models.map(m => m.modelId)).toEqual(["normal"]);
+  expect(before.needsConfirmation).toBe(true);
+  expect(state.routing.defaultRef).toEqual(ref);
+  expect(c.models).toHaveLength(2);
+  await expect(change({ op: "route", expectedRevision: state.revision, routing: before.routing })).rejects.toThrow("配置");
+  expect((await load()).state.revision).toBe(state.revision);
+  expect((await load()).state.routing.defaultRef).toEqual(ref);
+});
+
+it("reuses the active connection validation on save but checks again at publication", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base };
+  const models = [await verified(draft, "local")];
+  const lookupImpl = vi.fn(async () => [{ address: "192.168.1.2", family: 4 }]);
+  setLlmEndpointTestHooksForTests({ lookupImpl });
+  const view = await change({ ...draft, op: "save", presetId: "custom", displayName: "test", activate: true, models });
+  expect(view.cueEndpointScope).toBe("private");
+  expect(lookupImpl).toHaveBeenCalledTimes(1);
+  expect((await buildMobileLlm(repo, account)).fallbackReason).toBe("private_primary_endpoint");
+  expect(lookupImpl).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a missing Cue secret from silently selecting the public default or allowing partial edits", async () => {
+  const primary = await add(base, keyA, "primary");
+  const cue = await add(other, keyB, "override");
+  const { state } = await load();
+  state.routing = { enabled: true, defaultRef: primary, overrides: { cue }, fallbackRef: null };
+  const c = getConnection(state, cue.connectionId);
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  const secret = SECRET_PREFIX + c.secretRef;
+  const ciphertext = await repo.getAccountSetting(account, secret);
+  await repo.setAccountSetting(account, secret, "");
+  const view = await loadModelCenterView(repo, account, state);
+  expect(view).toMatchObject({ incomplete: true, cueEndpointScope: "unavailable" });
+  const html = renderToStaticMarkup(createElement(LlmConfigForm, { initialView: view, onBack() {} }));
+  expect(html).toContain("重新读取");
+  expect(html).toContain("影伴模型状态暂不可用");
+  expect(html).not.toContain("全部使用当前模型");
+  expect(html).toMatch(/class="model-focal" disabled/);
+  expect(state.routing.overrides.cue).toEqual(cue);
+  await repo.setAccountSetting(account, secret, ciphertext!);
+  expect((await loadModelCenterView(repo, account, state)).routing.overrides.cue).toEqual(cue);
+  await expect(change({ op: "route", expectedRevision: view.revision, routing: view.routing })).rejects.toThrow();
+  expect((await load()).state.routing.overrides.cue).toEqual(cue);
+});
+
+it("separates a version header from the model tag on save and reload", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Version": "v1" } };
+  const models = [await verified(draft, "provider/model-v1")];
+  const saved = await change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway", models });
+  const reloaded = await loadModelCenterView(repo, account, (await load()).state);
+  expect(reloaded).toEqual(saved);
+  expect(reloaded.connections[0]?.models[0]?.modelId).toBe("provider/model-v1");
+});
+
+it("withholds provider names echoing a short key on save and when reopening existing rows", async () => {
+  await expect(add(base, "abc123", "Gateway-abc123")).rejects.toThrow("密钥");
+  await add(base, "abc123", "Gateway");
+  const { state } = await load();
+  state.connections[0]!.displayName = "Gateway-abc123";
+  expect(JSON.stringify(await loadModelCenterView(repo, account, state))).not.toContain("abc123");
+});
+
+it("masks an address echo on an old keyless route without hiding an unrelated domain", async () => {
+  const endpoint = "https://ai.com/v1";
+  await select(await add(endpoint, "", "Gateway", "openai.com/model@123"));
+  const { state } = await load();
+  const active = state.routing.defaultRef!;
+  expect((await loadModelCenterView(repo, account, state)).routing.defaultRef).toEqual(active);
+  const id = "ai.com/v1";
+  state.connections[0]!.models[0]!.modelId = id;
+  active.modelId = id;
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  const view = await loadModelCenterView(repo, account, state);
+  expect(view.routing.defaultRef).toBeNull();
+  expect(view.connections[0]?.models).toEqual([]);
+  expect((await buildMobileLlm(repo, account)).displayLabel).not.toContain(id);
+});
+
+it("accepts ordinary descriptive headers, dated revisions and LAN namespaces on save and read", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: "http://ollama:11434/v1",
+    customHeaders: { "X-Title": "Chat", "X-Version": "20240620" } };
+  const models = await Promise.all(["ollama/llama3", "claude-3-5-sonnet@20240620"].map(id => verified(draft, id)));
+  const saved = await change({ ...draft, op: "save", presetId: "custom", displayName: "Chat", models });
+  const view = await loadModelCenterView(repo, account, (await load()).state);
+  expect(view).toEqual(saved);
+  expect(view.connections[0]?.models).toHaveLength(2);
+  expect(view.incomplete).toBeUndefined();
+});
+
+it("requires confirmation for an address in a legacy ID and prevents it from becoming a saved connection", async () => {
+  const modelId = "models.example.com/chat";
+  const baseURL = "https://models.example.com/v1";
+  await seed(baseURL, "", modelId);
+  expect(await load()).toMatchObject({ raw: null, state: { needsConfirmation: true } });
+  await expect(writeLlmConfig(repo, account, { baseURL, modelId }, "agent")).rejects.toThrow("模型 ID");
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+});
+
+it("rejects legacy free and inherit operations against an incomplete vault without changing the revision", async () => {
+  await select(await add(base, keyA, "Gateway"));
+  const { state, raw } = await load();
+  const ref = state.connections[0]!.secretRef!;
+  await repo.setAccountSetting(account, SECRET_PREFIX + ref, "");
+  for (const action of ["free", "agent"] as const) {
+    await expect(writeLlmConfig(repo, account, { baseURL: "" }, action)).rejects.toThrow("配置");
+    expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBe(raw);
+  }
+});
+
+it("accepts nonnumeric model revisions and common version placeholders on save and reload", async () => {
+  const draft = { expectedRevision: 0, credential: "replace" as const, baseURL: base, apiKey: "v1" };
+  const models = await Promise.all(["publisher/model@latest", "model@v2", "publisher/model-v1"].map(id => verified(draft, id)));
+  const saved = await change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway", models });
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+  expect(saved.connections[0]?.models).toHaveLength(3);
+});
+
+it("keeps the generated legacy provider name distinct from a matching placeholder key", async () => {
+  await seed("https://api.moonshot.cn/v1", "Kimi", "moonshot-v1-8k");
+  const { state } = await load();
+  const view = await loadModelCenterView(repo, account, state);
+  expect(view.incomplete).toBeUndefined();
+  expect(view.connections[0]?.displayName).not.toBe("Kimi");
+  expect(state.connections[0]?.displayName).toBe(view.connections[0]?.displayName);
+});
+
+it("rejects legacy rotation when the new key would expose a retained model or name", async () => {
+  await seed("https://api.moonshot.cn/v1", keyA, "before-abc123");
+  const { raw } = await load();
+  for (const apiKey of ["abc123", "Kimi"]) {
+    await expect(writeLlmConfig(repo, account, { apiKey, modelId: "moonshot-v1-8k" }, "agent")).rejects.toThrow("密钥");
+    expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBe(raw);
+  }
+});
+
+it("retains scoped prerelease tags and version keys without allowing exact credential echoes", async () => {
+  const draft = { expectedRevision: 0, credential: "replace" as const, baseURL: base, apiKey: "v1.2.0" };
+  const save = async (ids: string[]) => change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway",
+    models: await Promise.all(ids.map(id => verified(draft, id))) });
+  await expect(save([draft.apiKey])).rejects.toThrow("密钥");
+  const saved = await save(["publisher/model@v1.2-rc1", "publisher/model-v1.2.0"]);
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+  expect(saved.connections[0]?.models).toHaveLength(2);
+});
+
+it("allows registry paths, dotted model revisions and descriptive provider headers without unlocking explicit echoes", async () => {
+  const modelId = "anthropic/claude-sonnet-4";
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: "https://hf.co/v1",
+    customHeaders: { "X-Provider": "anthropic", "X-Model": "claude-sonnet-4" } };
+  const ids = [modelId, "publisher/model@release-1.2", "publisher/model@rc.1", "hf.co/owner/model"];
+  const save = async (names: string[]) => change({ ...draft, op: "save", presetId: "custom", displayName: "Gateway",
+    models: await Promise.all(names.map(id => verified(draft, id))) });
+  await expect(save(["X-Provider:anthropic"])).rejects.toThrow("请求头");
+  await expect(save(["claude-sonnet-4"])).rejects.toThrow("凭据");
+  const view = await save(ids);
+  expect((await loadModelCenterView(repo, account, (await load()).state))).toEqual(view);
+  expect(view.connections[0]?.models.map(m => m.modelId)).toEqual(ids);
+});
+
+it("rejects a long key beginning with a version prefix and normalized aliases echoing a secret", async () => {
+  const long = "v1234567890123456";
+  await expect(add(base, long, "test", "chat-" + long)).rejects.toThrow("密钥");
+  await expect(change({ op: "save", expectedRevision: 0, credential: "replace", apiKey: FREE_LLM_PRESET.modelId,
+    baseURL: FREE_LLM_PRESET.baseURL, presetId: "custom", displayName: "Gateway",
+    models: [{ modelId: "reflection/beam-free", enabled: false, source: "manual" }] })).rejects.toThrow("密钥");
+  expect(await repo.getAccountSetting(account, CENTER_SETTING)).toBeNull();
+});
+
+it("keeps region metadata and dotted channel names separate from model credentials", async () => {
+  const draft = { expectedRevision: 0, baseURL: base, credential: "clear" as const, customHeaders: { "X-Region": "us-east-1" } };
+  const ids = ["us-east-1/llama", "publisher/model@release.candidate"];
+  const models = await Promise.all(ids.map(id => verified(draft, id)));
+  const saved = await change({ ...draft, op: "save", presetId: "custom", displayName: "test", models });
+  expect((await loadModelCenterView(repo, account, (await load()).state))).toEqual(saved);
+  expect(saved.connections[0]?.models).toHaveLength(2);
+});
+
+it("distinguishes locale and prerelease tags from complete headers in a scoped provider namespace", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base,
+    customHeaders: { "X-Locale": "en-US", "X-Version": "1" } };
+  const save = async (ids: string[]) => change({ ...draft, op: "save", presetId: "custom", displayName: "gateway",
+    models: await Promise.all(ids.map(id => verified(draft, id))) });
+  await expect(save(["X-Version:1"])).rejects.toThrow("请求头");
+  const saved = await save(["provider/voice-en-US", "model-x-version:1-rc1", "@publisher/model@release.candidate"]);
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+  expect(saved.connections[0]?.models).toHaveLength(3);
+});
+
+it("guards the final legacy model ID against the effective credential from a different tier", async () => {
+  const secret = "synthetic-cross-tier-key";
+  const id = "model-" + secret;
+  for (const envOwnsKey of [true, false]) {
+    vi.stubEnv("AGENT_MODEL_BASE_URL", base);
+    vi.stubEnv("AGENT_MODEL_ID", envOwnsKey ? "unused" : id);
+    vi.stubEnv("AGENT_MODEL_API_KEY", envOwnsKey ? secret : "unrelated");
+    const fields = new Map([["llm_base_url", base], [envOwnsKey ? "llm_model_id" : "llm_api_key", envOwnsKey ? id : secret]]);
+    const config = await resolveAgentModelConfig({ getSetting: async k => fields.get(k) ?? null });
+    expect(config.source).not.toBe("free-preset");
+    expect(config.baseURL).toBe(base);
+    expect(config.modelId).toBeUndefined();
+    expect(config.apiKey).toBeUndefined();
+  }
+});
+
+it("accepts a script-qualified locale and a registry owner with an API path prefix", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: "https://hf.co/v1",
+    customHeaders: { "X-Locale": "zh-Hant-TW" } };
+  const models = await Promise.all(["provider/voice-zh-Hant-TW", "hf.co/v1labs/model"].map(id => verified(draft, id)));
+  const saved = await change({ ...draft, op: "save", presetId: "custom", displayName: "gateway", models });
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+  expect(saved.connections[0]?.models).toHaveLength(2);
+});
+
+it("checks header-only model IDs before dropping the headers from the legacy owner projection", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Auth": "Bearer abc123" } };
+  await change({ ...draft, op: "save", presetId: "custom", displayName: "test", activate: true,
+    models: [await verified(draft, "normal")] });
+  const { state } = await load();
+  state.connections[0]!.models[0]!.modelId = state.routing.defaultRef!.modelId = "chat-abc123";
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  expect((await getLlmConfig(settings())).modelId).toBeUndefined();
+});
+
+it("validates the full metadata tag independently of the preceding separator", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base,
+    customHeaders: { "X-Region": "us-central1", "X-Version": "1" } };
+  const save = async (ids: string[]) => change({ ...draft, op: "save", presetId: "custom", displayName: "gateway",
+    models: await Promise.all(ids.map(id => verified(draft, id))) });
+  for (const id of ["model-x-version:1", "X-Region:us-central1"]) await expect(save([id])).rejects.toThrow("请求头");
+  const saved = await save(["us-central1/llama", "model-x-version:1-rc1", "model@v1.2.beta", "model@release.candidate"]);
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+});
+
+it.each(["europe-west1", "asia-east1"])("distinguishes a region namespace from a complete %s header", async region => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Region": region } };
+  const save = async (id: string) => change({ ...draft, op: "save", presetId: "custom", displayName: "gateway",
+    models: [await verified(draft, id)] });
+  await expect(save("X-Region:" + region)).rejects.toThrow("请求头");
+  const saved = await save(region + "/llama");
+  expect(await loadModelCenterView(repo, account, (await load()).state)).toEqual(saved);
+});
+
+it.each(["publisher/model@refs/pr/42", "model@stable.latest", "publisher/model-v1beta"])(
+  "preserves repository revisions and short version namespaces for %s", async id => {
+    const ref = await add(base, "v1beta", "versioned", id);
+    expect((await loadModelCenterView(repo, account, (await load()).state)).connections[0]?.models[0]?.modelId).toBe(id);
+    expect((await select(ref)).routing.defaultRef).toEqual(ref);
+  },
+);
+
+it("filters detached legacy and mixed environment credentials while retaining a private environment endpoint", async () => {
+  const env = "http://127.0.0.1:11434/v1";
+  vi.stubEnv("AGENT_MODEL_BASE_URL", env);
+  vi.stubEnv("AGENT_MODEL_API_KEY", "modern-token");
+  vi.stubEnv("XIAOMI_MIMO_BASE_URL", "https://legacy.example.com/v1");
+  vi.stubEnv("XIAOMI_MIMO_MODEL_ID", "legacy-token");
+  vi.stubEnv("XIAOMI_MIMO_API_KEY", "legacy-token");
+  const expectIncomplete = async () => {
+    const effective = await resolveAgentModelConfig(settings());
+    expect(effective.baseURL).toBe(env);
+    expect(effective.source).not.toBe("free-preset");
+    expect(effective.apiKey).toBeUndefined();
+    expect(effective.modelId).toBeUndefined();
+    expect((await buildMobileLlm(repo, account)).fallbackReason).toBe("unconfigured");
+  };
+  await expectIncomplete();
+  await seed("", "detached-token", "detached-token");
+  await expectIncomplete();
+});
+
+it("publishes invalid configuration separately from a valid unsupported HTTP endpoint", async () => {
+  vi.stubEnv("AGENT_MODEL_ID", "model");
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "not-a-url");
+  expect((await buildMobileLlm(repo, account)).fallbackReason).toBe("unconfigured");
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "http://8.8.8.8/v1");
+  expect((await buildMobileLlm(repo, account)).fallbackReason).toBe("incompatible_protocol");
+});
+
+it("rejects explicit credential labels, spaced headers and exact single-label endpoint echoes", async () => {
+  const draft = { baseURL: "http://llm/v1", expectedRevision: 0, credential: "replace" as const, apiKey: "local",
+    customHeaders: { "X-Tenant": "local", "X-Version": "1" } };
+  const save = async (modelId: string, displayName = "gateway") => change({ ...draft, op: "save",
+    presetId: "custom", displayName, models: [await verified(draft, modelId)] });
+  for (const id of ["model_X-Version:1", "model.X-Version:1", "api-key:local", "llm/v1"]) {
+    await expect(save(id)).rejects.toThrow();
+  }
+  await expect(save("local/llama", "X-Tenant: local")).rejects.toThrow();
+  expect((await save("local/llama")).connections).toHaveLength(1);
+});
+
+it.each([["https://models.example.com/v1", "unknown"], [base, "unsupported"]] as const)(
+  "bounds the save-time DNS wait for %s without a second lookup or a public grant", async (baseURL, scope) => {
+    const ref = await add(baseURL, keyA, "initial");
+    const active = await select(ref);
+    let begin!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const lookupImpl = vi.fn(() => { begin(); return new Promise<never>(() => {}); });
+    setLlmEndpointTestHooksForTests({ lookupImpl });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const saved = vi.fn();
+      const pending = change({ connectionId: ref.connectionId, expectedRevision: active.revision, baseURL,
+        credential: "keep", op: "save", presetId: "custom", displayName: "renamed",
+        models: [{ modelId: ref.modelId, source: "manual", enabled: true }] }).then(saved);
+      await started;
+      await vi.advanceTimersByTimeAsync(799);
+      expect(saved).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(saved).toHaveBeenCalledWith(expect.objectContaining({ cueEndpointScope: scope }));
+      expect(lookupImpl).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+it("checks whole header values before redacting any owner or viewer projection", async () => {
+  const draft = { expectedRevision: 0, credential: "clear" as const, baseURL: base, customHeaders: { "X-Title": "tenant-private" } };
+  await change({ ...draft, op: "save", presetId: "custom", displayName: "gateway", activate: true, models: [await verified(draft)] });
+  const { state } = await load();
+  state.connections[0]!.models[0]!.modelId = state.routing.defaultRef!.modelId = "tenant-private";
+  await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+  expect((await getLlmConfig(settings())).modelId).toBeUndefined();
+  expect(JSON.stringify(await loadModelCenterView(repo, account, state))).not.toContain("tenant-private");
+  expect(JSON.stringify(await buildMobileLlm(repo, account))).not.toContain("tenant-private");
+});
+
+it("redacts a whole metadata value as an ID while preserving incidental words", () => {
+  expect(sensitiveModelId("tenant-private", base, undefined, { "X-Title": "tenant-private" })).toBe(true);
+  expect(sensitiveModelId("provider/Chat", base, undefined, { "X-Title": "Media Chat" })).toBe(false);
+});
+
+it.each(["v1.10.0", "v123.456.789"])("does not exempt a long version-like key (%s)", async key => {
+  await expect(add(base, key, "Gateway", "provider/chat-" + key)).rejects.toThrow("密钥");
+});
+
+it("rejects a standalone Bearer credential before saving the connection name", async () => {
+  await expect(add(base, "secret", "Bearer secret", "provider/chat")).rejects.toThrow("密钥");
+  expect((await load()).state.connections).toHaveLength(0);
+});
+
+it("trims the source environment ID before combining it with a different legacy key", async () => {
+  await seed(base, keyA, "");
+  vi.stubEnv("AGENT_MODEL_ID", " dummy ");
+  vi.stubEnv("AGENT_MODEL_API_KEY", "dummy");
+  const config = await resolveAgentModelConfig(settings());
+  expect(config.modelId).toBeUndefined();
+  expect(config.apiKey).toBeUndefined();
+  expect(config.source).not.toBe("free-preset");
+});
+
+it("labels an incomplete LAN route as unconfigured without issuing a DNS request or sharing any secrets", async () => {
+  vi.stubEnv("AGENT_MODEL_BASE_URL", "http://192.168.1.10:11434/v1");
+  vi.stubEnv("AGENT_MODEL_API_KEY", keyA);
+  const lookupImpl = vi.fn(publicDns);
+  setLlmEndpointTestHooksForTests({ lookupImpl });
+  const missing = await buildMobileLlm(repo, account);
+  expect(missing).toMatchObject({ mode: "kilo_free", fallbackReason: "unconfigured" });
+  expect(JSON.stringify(missing)).not.toMatch(/192\.168|apiKey|headers/);
+  expect(lookupImpl).not.toHaveBeenCalled();
+  vi.stubEnv("AGENT_MODEL_ID", "llama");
+  expect((await buildMobileLlm(repo, account)).fallbackReason).toBe("private_primary_endpoint");
+});
+
+it("never returns a short Bearer credential in a stored display name", async () => {
+  await add(base, "secret", "gateway");
+  const { state } = await load();
+  state.connections[0]!.displayName = "Bearer secret";
+  const view = await loadModelCenterView(repo, account, state);
+  expect(JSON.stringify(view)).not.toContain("Bearer secret");
+  expect(view.incomplete).toBe(true);
 });

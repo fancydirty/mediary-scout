@@ -2,20 +2,29 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import pg from "pg";
+import { NextRequest } from "next/server";
+import { generateText } from "ai";
+import * as runtime from "../workflow-runtime";
+import { POST as chat } from "../../app/api/cue/chat/route";
+import { resolveCueModelLabel } from "../cue/history-loader";
+import { shellSummary } from "./shell-summary";
+import { viewerModelLabel } from "./access";
+import { deviceSummary } from "./device-summary";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  clearModelCatalogCache, createPostgresWorkflowRepositorySync, DEFAULT_ACCOUNT_ID as account, type WorkflowRepository,
+  createAgentModel, FREE_LLM_PRESET, clearModelCatalogCache, createPostgresWorkflowRepositorySync, DEFAULT_ACCOUNT_ID as account, type WorkflowRepository,
 } from "@media-track/workflow";
 import { MOBILE_SYNCED_LLM_SETTING_KEY as mobileKey, parseMobileSyncedLlm } from "@media-track/workflow/sync";
 import { getAccountScopedSettings, getLlmConfig, resolveAgentModelConfig } from "../workflow-runtime";
 import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
 import { issueProbeProof, modelCenterView, readModelCenter, resolveConnectionDraft, updateModelCenter } from "../llm-model-center";
 import { CENTER_SETTING, SECRET_PREFIX, LEGACY_BACKUP, conflict } from "../llm-vault";
-import type { ModelRole, ModelRouting } from "../llm-providers";
+import type { LlmConnectionDraft, ModelRole, ModelRouting } from "../llm-providers";
 import { managedFixture } from "./test-worker";
 
 vi.mock("server-only", () => ({}));
+vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), connection: async () => {} }));
 function signal() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -244,6 +253,15 @@ it("consumes only the current acknowledged host's exact authorized Cue record, n
     const row = (await partition.getSyncStateRecord!({ accountId: account, coll: "setting", logicalKey: mobileKey }))!;
     const envelope = JSON.parse(row.envelopeJson);
     const data = JSON.parse(envelope.payload.value);
+    const urlModel = { ...data, model: "https://example.com/path?token=synthetic" };
+    await partition.upsertSyncStateRecord!({ ...row, envelopeJson: JSON.stringify({ ...envelope,
+      payload: { value: JSON.stringify(urlModel) } }) });
+    expect(await shellSummary(viewer.repo, account)).toMatchObject({ viewerModelLabel: "主机共享模型" });
+    expect((await read()).modelId).toBe(urlModel.model);
+    const headerModel = { ...data, model: "X-Tenant: private-value", headers: { "x-tenant": "private-value" } };
+    await partition.upsertSyncStateRecord!({ ...row, envelopeJson: JSON.stringify({ ...envelope,
+      payload: { value: JSON.stringify(headerModel) } }) });
+    expect(await shellSummary(viewer.repo, account)).toMatchObject({ viewerModelLabel: "主机共享模型" });
     for (const patch of [
       { deviceId: "not-the-host" }, { deleted: true }, { logicalKey: "other-setting" },
       ...[{ hostEpoch: 0 }, { authorized: false }, { authorized: undefined },
@@ -267,7 +285,9 @@ it("cancels a publication still in DNS when the host leaves", async () => {
   try {
     const host = site.device();
     await host.start();
-    await install(host.repo);
+    // Seed the profile without scheduling a second background sync. The DNS
+    // barrier below must belong to the explicit publication being cancelled.
+    await install(host.local);
     const prior = site.f.box.records.size;
     setLlmEndpointTestHooksForTests({ lookupImpl: async () => {
       pending.resolve();
@@ -285,4 +305,182 @@ it("cancels a publication still in DNS when the host leaves", async () => {
     allow.resolve();
     await site.close();
   }
+});
+
+it("replaces Kimi credentials on LAN activation, streams viewer Cue keylessly and republishes the public Cue override", async () => {
+  const site = await managedFixture();
+  try {
+    const host = site.device(), viewer = site.device();
+    await install(viewer.repo); // A viewer must not borrow its own paid route.
+    const save = async (draft: LlmConnectionDraft, modelId: string) => {
+      const resolved = await resolveConnectionDraft(host.repo, account, draft);
+      const proof = await issueProbeProof(host.repo, account, draft, resolved, modelId, { ok: true, latencyMs: 5, at: Date.now() });
+      return updateModelCenter(host.repo, account, { ...draft, op: "save", presetId: "custom", displayName: modelId,
+        activate: true, models: [{ enabled: true, modelId, source: "manual", proof }] });
+    };
+    const baseURL = "https://models.example.com/v1";
+    const apiKey = "synthetic-primary-key";
+    const customHeaders = { "x-tenant": "synthetic-tenant-secret" };
+    const kimi = await save({ baseURL, expectedRevision: 0, credential: "replace", apiKey, customHeaders }, "kimi-k2");
+    await host.start();
+    await viewer.joinCinema();
+    const viewerSettings = getAccountScopedSettings(account, viewer.repo);
+    const primary = { source: "synced", baseURL, modelId: "kimi-k2", apiKey, customHeaders };
+    expect(await resolveAgentModelConfig(viewerSettings, "cue")).toMatchObject(primary);
+    const wire = async (repo: WorkflowRepository) => {
+      const row = await repo.getSyncStateRecord!({ accountId: account, coll: "setting", logicalKey: mobileKey });
+      expect(row?.remoteRev).toBeGreaterThan(0);
+      expect(row?.pushedHash).toBeTruthy();
+      expect(row?.localHash).toBe(row!.pushedHash);
+      const envelope = JSON.parse(row!.envelopeJson);
+      expect(envelope.deviceId).toBe(await host.slot());
+      return JSON.parse(envelope.payload.value);
+    };
+    const lan = "http://192.168.100.217:11434/v1";
+    const local = await save({ baseURL: lan, credential: "clear", expectedRevision: kimi.revision }, "ollama-local");
+    // No manual host sync. Persist must wake the serial replica queue.
+    await vi.waitFor(async () => expect(await wire(host.repo)).toMatchObject({ mode: "kilo_free",
+      fallbackReason: "private_primary_endpoint" }), { timeout: 4000 });
+    await viewer.s.action({ op: "check" });
+    const replacement = await wire(viewer.repo);
+    expect(replacement).toEqual(await wire(host.repo));
+    expect(replacement).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint", hostEpoch: 1 });
+    expect(JSON.stringify(replacement)).not.toMatch(/synthetic|apiKey|headers|192\.168|ollama|kimi/i);
+    expect(await resolveAgentModelConfig(viewerSettings, "cue")).toEqual({ ...FREE_LLM_PRESET, source: "free-preset" });
+    const label = "Kilo 免费池 · 主机模型仅本机可用";
+    expect(await shellSummary(viewer.repo, account)).toMatchObject({ viewerModelLabel: label });
+    expect(deviceSummary(await viewer.s.accountView())).toMatchObject({ viewerModelLabel: label });
+    expect(deviceSummary(await viewer.s.action({ op: "sync" }))).toMatchObject({ viewerModelLabel: label });
+    expect(deviceSummary(await host.s.summary())).not.toHaveProperty("viewerModelLabel");
+    const db = await viewer.s.currentRepository();
+    const row = (await db.getSyncStateRecord!({ accountId: account, coll: "setting", logicalKey: mobileKey }))!;
+    const envelope = JSON.parse(row.envelopeJson);
+    for (const change of [{ hostEpoch: 0 }, { hostEpoch: undefined }, { apiKey }, { headers: customHeaders },
+      { authorized: true }, { baseUrl: baseURL }, { model: "other" }]) {
+      const payload = { value: JSON.stringify({ ...replacement, ...change }) };
+      await db.upsertSyncStateRecord!({ ...row, envelopeJson: JSON.stringify({ ...envelope, payload }) });
+      expect(await shellSummary(viewer.repo, account)).toMatchObject({ viewerModelLabel: "Kilo 免费池" });
+      expect(await resolveAgentModelConfig(viewerSettings, "cue")).toEqual({ ...FREE_LLM_PRESET, source: "free-preset" });
+    }
+    await db.upsertSyncStateRecord!(row);
+    const stall = signal();
+    const reads = vi.spyOn(db, "getSyncStateRecord");
+    reads.mockImplementationOnce(async () => { await stall.promise; return null; });
+    try {
+      expect((await shellSummary(viewer.repo, account))?.active).toBe(true);
+    } finally { stall.resolve(); }
+    reads.mockRejectedValueOnce(Error("temporary model read error"));
+    expect((await shellSummary(viewer.repo, account))?.active).toBe(true);
+    expect(await resolveAgentModelConfig(getAccountScopedSettings(account, host.repo), "cue"))
+      .toMatchObject({ source: "db", baseURL: lan, modelId: "ollama-local" });
+
+    const scope = runtime.getAccountScopedSettings;
+    vi.spyOn(runtime, "getWorkflowRepository").mockReturnValue(viewer.repo);
+    vi.spyOn(runtime, "getAccountScopedSettings").mockImplementation((id, repo) => scope(id, repo ?? viewer.repo));
+    vi.spyOn(runtime, "getCurrentAccountId").mockResolvedValue(account);
+    vi.spyOn(runtime, "getSessionSecret").mockResolvedValue("fixture-session");
+    vi.spyOn(runtime, "getActiveWorkspaceScope").mockResolvedValue({ accountId: account, connectedStorageId: null });
+    expect(await resolveCueModelLabel(account)).toBe(label);
+    reads.mockRejectedValueOnce(Error("temporary model read error"));
+    expect(await resolveCueModelLabel(account)).toBe("模型状态暂不可用");
+    const blocked = signal();
+    reads.mockImplementationOnce(async () => { await blocked.promise; return null; });
+    try {
+      expect(await resolveCueModelLabel(account)).toBe("模型状态暂不可用");
+    } finally { blocked.resolve(); }
+    const transport = vi.fn<typeof fetch>(async () => {
+      const frame = { id: "chat", choices: [{ index: 0, delta: { role: "assistant", content: "film-ready" }, finish_reason: "stop" }] };
+      return new Response("data: " + JSON.stringify(frame) + "\n\ndata: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    });
+    const resolve = runtime.resolveAgentModelConfig;
+    const inject = vi.spyOn(runtime, "resolveAgentModelConfig").mockImplementation(async (...args) => ({
+      ...await resolve(...args), fetchImpl: transport,
+    }));
+    const response = await chat(new NextRequest("http://localhost/api/cue/chat", { method: "POST",
+      headers: { origin: "http://localhost", host: "localhost", "content-type": "application/json" },
+      body: JSON.stringify({ message: { id: "user-viewer", role: "user", parts: [{ type: "text", text: "你好" }] } }) }));
+    expect(response.status).toBe(200);
+    const frames = (await response.text()).split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(frames.filter(frame => frame.type === "text-delta").map(frame => frame.delta).join("")).toBe("film-ready");
+    expect(frames.at(-1)?.type).toBe("finish");
+    inject.mockRestore();
+    expect(transport).toHaveBeenCalledTimes(1);
+    const [url, init] = transport.mock.calls[0]!;
+    expect(String(url)).toBe(FREE_LLM_PRESET.baseURL + "/chat/completions");
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model: FREE_LLM_PRESET.modelId, stream: true });
+    for (const name of ["authorization", "api-key", "x-tenant"]) expect(new Headers(init?.headers).has(name)).toBe(false);
+
+    await updateModelCenter(host.repo, account, { op: "route", expectedRevision: local.revision,
+      routing: { ...local.routing, enabled: true, overrides: { cue: kimi.routing.defaultRef! } } });
+    await vi.waitFor(async () => expect(await wire(host.repo)).toMatchObject({
+      mode: "synced_primary", model: "kimi-k2", authorized: true, hostEpoch: 1,
+    }), { timeout: 4000 });
+    // A replica commit can advance the revision without revoking the scope
+    // between the model read and the final access check.
+    const signalBefore = viewer.s.signal;
+    const stable = await viewer.s.summary();
+    expect(stable.viewerModelLabel).toBe(label);
+    const previousRevision = stable.revision;
+    const readAccess = viewer.s["currentAccess"].bind(viewer.s);
+    const refresh = vi.spyOn(viewer.s as unknown as { currentAccess: typeof readAccess }, "currentAccess");
+    refresh.mockImplementationOnce(async () => {
+      const current = await readAccess();
+      viewer.s["bumpRevision"]();
+      return current;
+    });
+    const overlapping = await viewer.s.summary();
+    refresh.mockRestore();
+    expect(overlapping.revision).toBeGreaterThan(previousRevision);
+    expect(signalBefore.aborted).toBe(false);
+    expect(overlapping).not.toHaveProperty("viewerModelLabel");
+    await viewer.s.action({ op: "check" });
+    expect(await resolveAgentModelConfig(viewerSettings, "cue")).toMatchObject(primary);
+    expect(await shellSummary(viewer.repo, account)).toMatchObject({ viewerModelLabel: "kimi-k2 · 主机共享" });
+    const failed = vi.fn<typeof fetch>(async () => Response.json({ error: { message: "provider unavailable" } }, { status: 503 }));
+    const route = await resolveAgentModelConfig(getAccountScopedSettings(account, host.repo), "cue");
+    await expect(generateText({ model: createAgentModel({ ...route, fetchImpl: failed }), prompt: "test", maxRetries: 0 }))
+      .rejects.toThrow("provider unavailable");
+    expect(failed.mock.calls.map(([target]) => String(target))).toEqual([baseURL + "/chat/completions"]);
+  } finally { await site.close(); }
+}, 15000);
+
+it("viewer labels distinguish short placeholders from credential echoes", () => {
+  const label = (model: string, apiKey: string, header: string) => viewerModelLabel({ host: false, shared: {
+    v: 1, mode: "synced_primary", baseUrl: "https://models.example.com/v1", model, displayLabel: model,
+    apiKey, headers: { "x-tenant": header },
+  } });
+  expect(label("claude-3-5-sonnet@20240620", "a", "1")).toBe("claude-3-5-sonnet@20240620 · 主机共享");
+  expect(label("token@some.example", "a", "1")).toBe("主机共享模型");
+  expect(label("@cf/meta/llama", "a", "1")).toBe("@cf/meta/llama · 主机共享");
+  expect(label("@org/claude-3-5-sonnet@20240620", "a", "1")).toBe("@org/claude-3-5-sonnet@20240620 · 主机共享");
+  expect(label("model-x-tenant:1.5", "a", "1")).toBe("model-x-tenant:1.5 · 主机共享");
+  expect(label("provider/Chat", "a", "Media Chat")).toBe("provider/Chat · 主机共享");
+  expect(label("model-x-tenant:10", "a", "1")).toBe("model-x-tenant:10 · 主机共享");
+  expect(label("a/llama", "a", "1")).toBe("a/llama · 主机共享");
+  expect(label("X-Tenant:1", "a", "1")).toBe("主机共享模型");
+  expect(label("qwen:1", "a", "1")).toBe("qwen:1 · 主机共享");
+  expect(label("key=a", "a", "1")).toBe("主机共享模型");
+  expect(label("llama", "a", "1")).toBe("llama · 主机共享");
+  expect(label("gpt-4.1", "a", "1")).toBe("gpt-4.1 · 主机共享");
+  expect(label("models.example.com/v1", "a", "1")).toBe("主机共享模型");
+  expect(label("synthetic-token", "a", "Bearer synthetic-token")).toBe("主机共享模型");
+  expect(label("chat/ab-12", "a", "Token ab-12")).toBe("主机共享模型");
+  expect(label("chat-ab-12", "ab-12", "1")).toBe("主机共享模型");
+  expect(label("chat-ab-12", "a", "ab-12")).toBe("主机共享模型");
+  expect(label("chat-abc123", "abc123", "1")).toBe("主机共享模型");
+  expect(label("chat-abc123", "a", "abc123")).toBe("主机共享模型");
+  expect(label("chat/abc123", "abc123", "1")).toBe("主机共享模型");
+  expect(label("chat/abc123", "a", "abc123")).toBe("主机共享模型");
+  for (const model of ["a", "1"]) expect(label(model, "a", "1")).toBe("主机共享模型");
+  for (const model of ["chat/secret-key", "custom-tenant-private", "X-Tenant: 1", "https://example.org/key"]) {
+    expect(label(model, "secret-key", "tenant-private")).toBe("主机共享模型");
+  }
+});
+
+it("never displays a complete header value as the viewer model label", () => {
+  const label = viewerModelLabel({ host: false, shared: {
+    v: 1, mode: "synced_primary", baseUrl: "https://models.example.com/v1",
+    model: "tenant-private", displayLabel: "test", headers: { "X-Title": "tenant-private" },
+  } });
+  expect(label).toBe("主机共享模型");
 });

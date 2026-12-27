@@ -41,6 +41,7 @@ import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
 import {
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
+  playbackReportSessionId,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -1956,8 +1957,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
     const wkey = normalizePlaybackWriterKey(report.item);
     const writerKey = JSON.stringify([wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber]);
-    const session = report.session?.trim() ? report.session.trim() : undefined;
-    const sessionKey = session ? JSON.stringify([writerKey, report.source, session]) : null;
+    const session = playbackReportSessionId(report);
+    const sessionKey = session === undefined ? null : JSON.stringify([writerKey, report.source, session]);
     const progressKey = playbackProgressKey({
       ...report.item,
       seasonNumber: wkey.seasonNumber,
@@ -1986,14 +1987,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         ...(resetAt == null ? {} : { resetAt }),
       });
     }
-    if (decision.retirePreviousSession && writer?.sessionId) {
-      const prevKey = JSON.stringify([writerKey, writer.source, writer.sessionId]);
-      const prev = this.playbackWriterSessions.get(prevKey);
-      if (prev) this.playbackWriterSessions.set(prevKey, { ...prev, retired: true, updatedAt: report.now });
-    }
     if (decision.retirePendingSessions) {
-      const incomingSource = decision.nextWriter?.source ?? report.source;
-      const incomingSessionId = decision.nextWriter?.sessionId ?? "";
       for (const [k, s] of this.playbackWriterSessions) {
         if (
           s.accountId === wkey.accountId &&
@@ -2002,15 +1996,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
           s.seasonNumber === wkey.seasonNumber &&
           s.episodeNumber === wkey.episodeNumber &&
           !s.retired &&
-          s.generation === 0 &&
-          !(s.source === incomingSource && s.sessionId === incomingSessionId)
+          s.generation === 0
         ) {
           this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: report.now });
         }
       }
     }
-    if (decision.nextSession && sessionKey) {
-      this.playbackWriterSessions.set(sessionKey, { ...decision.nextSession });
+    for (const s of [decision.retiredSession, decision.nextSession]) {
+      if (s) this.playbackWriterSessions.set(JSON.stringify([writerKey, s.source, s.sessionId]), { ...s });
     }
     if (decision.nextWriter) {
       this.playbackWriters.set(writerKey, { ...decision.nextWriter });

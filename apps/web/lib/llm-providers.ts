@@ -275,13 +275,17 @@ export interface ProviderConnection {
   customHeaderNames?: string[];
   credentialRev: number;
   mobileKeyIncompatible?: true;
+  modelsUnavailable?: true;
   models: ModelChoice[];
   updatedAt: number;
 }
 export interface ModelCenterView {
   revision: number;
+  incomplete?: true;
+  cueEndpointScope?: "private" | "unknown" | "unsupported" | "unavailable";
   connections: ProviderConnection[];
   routing: ModelRouting;
+  inheritedUnavailable?: true;
   inherited?: { modelId: string; presetId?: string; source: "env" | "synced" | "db" | "free-preset" };
   needsConfirmation?: boolean;
 }
@@ -339,15 +343,102 @@ export function mergeModelChoices<T extends ModelChoiceDraft>(previous: T[], ids
 
 export const MAX_MODELS = 200;
 export const MAX_MOBILE_LLM_API_KEY_LENGTH = 4096;
+const MODEL_STATUS_TIMEOUT_MS = 800;
 
 export function isMobileLlmCredential(apiKey: string): boolean {
   return apiKey.length >= 1 && apiKey.length <= MAX_MOBILE_LLM_API_KEY_LENGTH && /^[\x21-\x7e]+$/.test(apiKey);
+}
+
+/** A timeout omits optional status and never grants sharing permission. */
+export async function readModelStatus<T>(read: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read.catch(() => null),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), MODEL_STATUS_TIMEOUT_MS); })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Match a saved/draft key against user-facing text without hiding ordinary
  * model IDs (e.g. "llama") when a local server uses a short placeholder key. */
 export function containsApiKey(text: string, apiKey: string): boolean {
   return Boolean(apiKey) && (text === apiKey || (apiKey.length > 6 && text.includes(apiKey)));
+}
+
+export function echoesCredential(model: string, value: string): boolean {
+  if (containsApiKey(model, value)) return true;
+  if (!value || value.length > 6) return false;
+  const labelled = /(?:^|[^a-z0-9])(?:(?:api[_-]?key|key|token|authorization)\s*[:=]\s*(?:bearer\s+)?|bearer\s+)/ig;
+  for (const match of model.matchAll(labelled)) {
+    if (model.startsWith(value, match.index + match[0].length)) return true;
+  }
+  if (/^v\d+(?:(?:\.\d+)+|[a-z]+\d*)?$/i.test(value)) return false;
+  // Short placeholder words and version numbers are normal model components.
+  // Require a complete field or a distinct mixed token such as abc123.
+  return /[a-z]/i.test(value) && /\d/.test(value) && containsToken(model, value);
+}
+
+function containsToken(model: string, value: string, left = /[\p{L}\p{N}]/u, right = left): boolean {
+  if (!value) return false;
+  for (let i = model.indexOf(value); i >= 0; i = model.indexOf(value, i + 1)) {
+    if (!left.test(model.charAt(i - 1)) && !right.test(model.charAt(i + value.length))) return true;
+  }
+  return false;
+}
+
+export function echoesHeader(model: string, headers: Record<string, string>): boolean {
+  return Object.entries(headers).some(([name, value]) => {
+    // A version field must match the entire tag. Ordinary header values
+    // (e.g. a multi-word title) are not lists of individual secrets.
+    const metadata = /(?:^|-)version$/i.test(name) || /^x-(?:title|provider|model)$/i.test(name) ||
+      (name.toLowerCase() === "x-locale" && /^[a-z]{2,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?$/i.test(value)) ||
+      (name.toLowerCase() === "x-region" && /^[a-z]+(?:-[a-z]+)+-?\d+$/i.test(value));
+    const credential = /^(?:Bearer|Basic|Token)\s+(\S+)$/i.exec(value.trim())?.[1];
+    const tag = (name + ":" + value).toLowerCase();
+    const boundary = metadata ? /[\p{L}\p{N}._+-]/u : /[\p{L}\p{N}._]/u;
+    return containsToken(model.toLowerCase().replace(/:\s+/g, ":"), tag, /[\p{L}\p{N}]/u, boundary) ||
+      (!metadata && echoesCredential(model, value)) || (!!credential && (echoesCredential(model, credential) ||
+        (credential.length > 1 && containsToken(model, credential))));
+  });
+}
+
+/** Model IDs are also rendered outside the credential editor. Apply the
+ * same address and credential checks to every display projection. */
+export function sensitiveModelId(model: string, baseURL?: string, apiKey?: string, headers?: Record<string, string>): boolean {
+  const lower = model.toLowerCase();
+  // A scoped provider and a revision tag can both use @. Do not expose an email-like address.
+  const id = model.replace(/^@[^@/]+\//, "");
+  const revision = id.lastIndexOf("@");
+  if (revision >= 0) {
+    const suffix = id.slice(revision + 1);
+    const namespaced = model.slice(0, model.lastIndexOf("@")).includes("/");
+    const version = /^(?:v?\d+(?:\.\d+)+|release|rc|alpha|beta|stable|latest)(?:[.+-]|$)/i.test(suffix);
+    if (revision !== id.indexOf("@") || !/^[\w.+-]+(?:\/[\w.+-]+)*$/.test(suffix)) return true;
+    if (!namespaced && !version && /\.[a-z]{2,}(?:\/|$)/i.test(suffix)) return true;
+  }
+  if (/:\/\/|:\s|[?#=]/.test(model)) return true;
+  if (baseURL) {
+    try {
+      const { hostname, host, pathname } = new URL(baseURL);
+      if (hostname.includes(".") || hostname.includes(":")) {
+        // A public registry can also prefix an owner/model namespace.
+        const root = hostname + pathname.toLowerCase().replace(/\/+$/, "");
+        const registry = hostname === "hf.co" && /^hf\.co\/[^/]+\/[^/]+$/.test(lower) &&
+          (root === hostname || (lower !== root && !lower.startsWith(root + "/")));
+        if (!registry && containsToken(lower, hostname, /[\p{L}\p{N}._-]/u)) return true;
+      } else {
+        const full = host + pathname.toLowerCase().replace(/\/+$/, "");
+        if ((host !== hostname && containsToken(lower, host)) ||
+            (full !== host && (lower === full || lower.startsWith(full + "/")))) return true;
+      }
+    }
+    catch { return true; }
+  }
+  // A complete match against a saved header is never a safe model label,
+  // even if the header can also carry descriptive metadata.
+  return Object.values(headers ?? {}).includes(model) || echoesCredential(model, apiKey ?? "") ||
+    echoesHeader(model, headers ?? {});
 }
 
 export function canServeAsFallback(connection: ProviderConnection, model: ModelChoice) {

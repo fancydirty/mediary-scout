@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import type { CueLookupResult } from "@media-track/workflow/sync";
 import { Memory } from "../settings/cue-privacy";
+import { useCinemaAccount } from "../settings/sync-client";
 import { CueChoiceCard } from "./cue-picks";
 import { CueWhisper } from "./cue-whisper";
 import type { SourceSetup } from "../../lib/cue/source-setup";
@@ -260,6 +261,8 @@ export function CueChatClient({
   }, [initialNowIso]);
   const searchParams = useSearchParams();
   const { refreshActivity, showToast } = useCinemaOverlay();
+  const cinema = useCinemaAccount()?.summary;
+  const viewerModel = cinema?.active ? cinema.viewerModelLabel : undefined;
   const isDemo = initialHistory.isDemo || isDemoModeClient();
   const [attachedMediaContext, setAttachedMediaContext] = useState(() => readAttachedMediaContext(searchParams));
   const [input, setInput] = useState(attachedMediaContext ? "" : initialInput);
@@ -1089,6 +1092,7 @@ export function CueChatClient({
               <CueFace size={32} expression={isBusy ? "working" : "idle"} />
               Cue <span>影伴</span>
             </h1>
+            {viewerModel && <small className="cue-viewer-model" title={viewerModel}>{viewerModel}</small>}
             <div className="flow">
               <button
                 ref={memoryToggleRef}

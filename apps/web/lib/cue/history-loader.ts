@@ -1,8 +1,8 @@
 import {
-  FREE_LLM_PRESET,
   MUSE_THREAD_EPOCH_SETTING_KEY,
   getStorageBrand,
   isFreeLlmPreset,
+  llmConfigError,
   isQueueClaimableKind,
   isRegisteredStorageProvider,
   isUserVisibleWorkflowKind,
@@ -16,6 +16,8 @@ import { expiredCueApproval } from "./approval-intent";
 import { refreshCueSetupLink } from "./source-setup";
 import { isSpaceAttentionNotice } from "../cinema-library";
 import { isDemoMode } from "../demo-mode";
+import { viewerModelLabel } from "../sync/access";
+import { sensitiveModelId, readModelStatus } from "../llm-providers";
 import {
   ensureDemoSeeded,
   getAccountScopedSettings,
@@ -149,15 +151,22 @@ async function lookupWorkflowRunSnapshot(
 export async function resolveCueModelLabel(accountId: string, demo = isDemoMode()): Promise<string> {
   if (demo) return "演示模式";
   if (!accountId || accountId === "acct_unauthenticated") return "未配置模型";
+  return await readModelStatus(currentModelLabel(accountId)) ?? "模型状态暂不可用";
+}
+
+async function currentModelLabel(accountId: string) {
   const settings = getAccountScopedSettings(accountId);
-  const resolved = await resolveAgentModelConfig(settings, "cue");
+  const cinema = await settings.getCinemaModel?.();
+  if (cinema && !cinema.host) return viewerModelLabel(cinema);
+  const resolved = await resolveAgentModelConfig({ ...settings, getCinemaModel: async () => cinema ?? null }, "cue", process.env, false);
+  if (!resolved.modelId || llmConfigError(resolved)) return "未配置模型";
+  if (sensitiveModelId(resolved.modelId, resolved.baseURL, resolved.apiKey, resolved.customHeaders)) {
+    return "模型状态暂不可用";
+  }
   if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) {
-    return `内置免费体验（${resolved.modelId ?? FREE_LLM_PRESET.modelId}）`;
+    return `内置免费体验（${resolved.modelId}）`;
   }
-  if (resolved.modelId) {
-    return resolved.modelId;
-  }
-  return "未配置模型";
+  return resolved.modelId;
 }
 
 export async function loadCueHistoryData(options?: {

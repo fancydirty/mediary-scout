@@ -65,6 +65,7 @@ vi.mock("./cue-approval-deck", () => ({
   CueApprovalDeck: () => createElement("div", { "data-testid": "approval" }, "approval-card"),
 }));
 import { CueChatClient, CueMessageBubble } from "./cue-chat-client";
+import * as syncClient from "../settings/sync-client";
 
 const noop = () => undefined;
 
@@ -686,4 +687,20 @@ describe("CueMessageBubble & CueChatClient", () => {
     expect(cueWhisperLine([{ id: "2", label: "影视资料", detail: null, status: "error" }], false))
       .toBe("影视资料 · 查询失败");
   });
+});
+
+it("drops the model label at local lease cutoff without waiting for a server refresh", async () => {
+  vi.useFakeTimers();
+  const summary = { active: true, viewerModelLabel: "Kilo 免费池 · 主机模型仅本机可用" };
+  const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({ summary } as ReturnType<typeof syncClient.useCinemaAccount>);
+  const render = () => renderToStaticMarkup(createElement(CueChatClient, { initialHistory: emptyCueHistory }));
+  try {
+    expect(render()).toContain(summary.viewerModelLabel);
+    setTimeout(() => { summary.active = false; }, 1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(render()).not.toContain(summary.viewerModelLabel);
+  } finally {
+    hook.mockRestore();
+    vi.useRealTimers();
+  }
 });

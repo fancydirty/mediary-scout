@@ -6,6 +6,7 @@ import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey,
 import {
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
+  playbackReportSessionId,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -2551,7 +2552,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
     await this.ensureSchema();
     const wkey = normalizePlaybackWriterKey(report.item);
-    const session = report.session?.trim() ? report.session.trim() : undefined;
+    const session = playbackReportSessionId(report);
     return this.withTransaction(async (client) => {
       // Lock/serialize writer state per canonical item key even before the first row exists.
       // Shared title lock + exclusive item lock avoids deadlocks with title-level invalidation and sync projection.
@@ -2586,7 +2587,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           }
         : null;
       let sessionState: PlaybackWriterSessionRecord | null = null;
-      if (session) {
+      if (session !== undefined) {
         const sRes = await client.query<{
           account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
           source: "web" | "emby"; session_id: string; generation: string | number; last_order: string | number | null;
@@ -2647,18 +2648,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           ],
         );
       }
-      if (decision.retirePreviousSession && writer?.sessionId) {
-        await client.query(
-          "UPDATE playback_writer_sessions SET retired = true, updated_at = $8 " +
-            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND source = $6 AND session_id = $7",
-          [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, writer.source, writer.sessionId, report.now],
-        );
-      }
       if (decision.retirePendingSessions) {
         await client.query(
           "UPDATE playback_writer_sessions SET retired = true, updated_at = $6 " +
             "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 " +
-            "AND retired = false AND generation = 0 AND NOT (source = $7 AND session_id = $8)",
+            "AND retired = false AND generation = 0",
           [
             wkey.accountId,
             wkey.mediaNamespace,
@@ -2666,13 +2660,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             wkey.seasonNumber,
             wkey.episodeNumber,
             report.now,
-            decision.nextWriter?.source ?? report.source,
-            decision.nextWriter?.sessionId ?? "",
           ],
         );
       }
-      if (decision.nextSession) {
-        const s = decision.nextSession;
+      for (const s of [decision.retiredSession, decision.nextSession]) {
+        if (!s) continue;
         await client.query(
           "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
