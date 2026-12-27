@@ -41,14 +41,12 @@ async function CueSurface({
   const matched = requested
     ? storages.find(d => d.id === requested || settingsDriveId(d.id, d.providerUid) === requested)
     : undefined;
-  const storageId = matched?.id ?? (requested && !requested.startsWith("ref_") ? requested : undefined);
-  const publicStorageRef = matched
-    ? settingsDriveId(matched.id, matched.providerUid)
-    : (requested && !requested.startsWith("ref_") ? requested : undefined);
+  const storageId = matched?.id;
+  const publicStorageRef = matched ? settingsDriveId(matched.id, matched.providerUid) : undefined;
   const mediaHeaders = await headers();
   const allowProxyStreams = !isRemoteRequest(mediaHeaders) || allowsTailnetMedia(mediaHeaders);
   const [hasSpaceAttention, initialHistory] = await Promise.all([
-    getHasSpaceAttention(storageId),
+    getHasSpaceAttention(storageId).catch(() => false),
     loadCueHistoryData({ storageId, daily: true, allowProxyStreams }),
   ]);
   const initialNowIso = new Date().toISOString();

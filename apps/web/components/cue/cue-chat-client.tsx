@@ -99,7 +99,7 @@ const TOOL_LABELS: Record<string, { running: string; done: string }> = {
   searchPastConversations: { running: "正在回想之前聊过的片子…", done: "本机对话" },
   webSearchMedia: { running: "正在检索公开线索…", done: "公开报道与片目" },
   readWebPage: { running: "正在对照原文…", done: "网页原文" },
-  inspectDrivesAndQueue: { running: "正在看影院里的进展…", done: "网盘与队列" },
+  inspectDrivesAndQueue: { running: "正在看影院里的进展…", done: "网盘与进度" },
   proposeCollection: { running: "正在为你编排专属片单…", done: "起草专属片单提案" },
   saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
   deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },

@@ -184,9 +184,75 @@ describe("Credits stale-response race guard", () => {
       (n) => n.props["data-testid"] === "person-modal-name",
     );
     expect(modalName?.props.children).toBe("悠木碧");
+    const subtitleNode = find<ComponentProps<"p">>(finalTree, (n) => n.type === "p" && n.props.children === "悠木 碧 · 演员");
+    expect(subtitleNode).toBeDefined();
+    expect(
+      find<ComponentProps<"span">>(finalTree, (n) =>
+        n.type === "span" && typeof n.props.className === "string" && n.props.className.includes("m2-person-state"),
+      ),
+    ).toBeUndefined();
     const bioNode = find<ComponentProps<"p">>(finalTree, (n) => n.type === "p" && n.props.children === "悠木碧的真实简介。");
     expect(bioNode).toBeDefined();
     expect(find<ComponentProps<"p">>(finalTree, (n) => n.type === "p" && n.props.children === "错误的迟到简介！")).toBeUndefined();
+  });
+
+  it("localizes TMDB knownForDepartment labels to Chinese and omits cache status badges when ready", async () => {
+    const cases: Array<[string | null, string]> = [
+      ["Acting", "演员"],
+      ["Directing", "导演"],
+      ["Writing", "编剧"],
+      ["Production", "制片"],
+      ["Sound", "音效"],
+      ["Camera", "摄影"],
+      ["Editing", "剪辑"],
+      ["Visual Effects", "视效"],
+      ["UnknownDepartment", "演员"],
+      [null, "演员"],
+    ];
+
+    for (const [index, [knownForDepartment, expectedLabel]] of cases.entries()) {
+      const personId = 500 + index;
+      const localHarness = hookHarness();
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          source: index % 2 === 0 ? "fetched" : "cached",
+          person: {
+            id: personId,
+            name: "测试演职员",
+            originalName: null,
+            role: "角色",
+            type: "Actor",
+            profilePath: null,
+            biography: "简介",
+            birthday: null,
+            placeOfBirth: null,
+            knownForDepartment,
+            knownFor: [],
+          },
+        }),
+      );
+      const render = () =>
+        localHarness.render(() =>
+          Credits({
+            tmdbId: 42,
+            mediaType: "tv",
+            title: "测试作品",
+            viewScope: "scope-A",
+            people: [{ id: personId, name: "测试演职员", role: "角色", type: "Actor", profilePath: null }],
+          }),
+        );
+      const tree = render();
+      const castBtn = find<ComponentProps<"button"> & { "data-act"?: string }>(tree, (n) => n.props["data-act"] === "cast-0")!;
+      castBtn.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+      let readyTree = render();
+      await vi.waitFor(() => {
+        readyTree = render();
+        expect(find<ComponentProps<"p">>(readyTree, (n) => n.type === "p" && n.props.children === "简介")).toBeDefined();
+      });
+      expect(find<ComponentProps<"p">>(readyTree, (n) => n.type === "p" && n.props.children === expectedLabel)).toBeDefined();
+      expect(find<ComponentProps<"span">>(readyTree, (n) => n.props.role === "status")).toBeUndefined();
+      localHarness.unmount();
+    }
   });
 
   it("tracks selectedPersonId across actor reordering and cancels/closes when the selected actor disappears", async () => {

@@ -35,6 +35,18 @@ describe("mobile Primary snapshot parsing", () => {
     expect(parseMobileSyncedLlm({ ...miMo, apiKey: "bad\r\nheader" })).toMatchObject({ mode: "kilo_free" });
     expect(parseMobileSyncedLlm({ ...miMo, mode: "kilo_free", ...FREE_LLM_PRESET, fallbackReason: "private_primary_endpoint" }))
       .toEqual({ v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: miMo.displayLabel, fallbackReason: "private_primary_endpoint" });
+    for (const badHeaders of [
+      { "x-cn": "中文" },
+      { "x-emoji": "🎬" },
+      { "Accept-Encoding": "gzip" },
+      JSON.parse('{"__proto__":"evil"}'),
+      { constructor: "evil" },
+      { prototype: "evil" },
+    ]) {
+      expect(parseMobileSyncedLlm({ ...miMo, headers: badHeaders })).toEqual({
+        v: 1, mode: "kilo_free", ...FREE_LLM_PRESET, displayLabel: "Kilo 免费池", fallbackReason: "unconfigured",
+      });
+    }
   });
 
   it("does not retain a credential or endpoint in the fallback for any private or ambiguous URL", () => {

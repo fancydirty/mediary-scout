@@ -11,10 +11,143 @@ export const MODEL_GATE_MIN_CONTEXT = 128_000;
 export const DEFAULT_MODELS_CATALOG_URL = "https://tmdb-proxy.mediaryscout.app/models";
 export const DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com/v1";
 export const DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash";
-export const CLAUDE_CODE_WIRE_USER_AGENT = "claude-cli/2.1.358 (external, cli)";
-export const CLAUDE_CODE_WIRE_X_APP = "cli";
-export const ANTHROPIC_API_VERSION = "2023-06-01";
-export const KIMI_CODING_BASE_URL = "https://api.kimi.com/coding/v1";
+
+export const MAX_CUSTOM_HEADERS = 12;
+export const MAX_CUSTOM_HEADER_NAME_LENGTH = 64;
+export const MAX_CUSTOM_HEADER_VALUE_LENGTH = 1024;
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const INVALID_HEADER_VALUE_RE = /[\x00-\x1f\x7f]|[^\x00-\xff]/;
+const FORBIDDEN_CUSTOM_HEADER_NAMES = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "forwarded",
+  "te",
+  "upgrade",
+  "authorization",
+  "content-type",
+  "accept",
+  "accept-encoding",
+  "content-encoding",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const FORBIDDEN_PROTO_HEADER_NAMES = new Set(
+  Object.getOwnPropertyNames(Object.prototype).map((key) => key.toLowerCase()),
+);
+const FORBIDDEN_CUSTOM_HEADER_PREFIXES = ["proxy-", "x-forwarded-"] as const;
+
+export function isForbiddenCustomHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  return (
+    FORBIDDEN_CUSTOM_HEADER_NAMES.has(lower) ||
+    FORBIDDEN_PROTO_HEADER_NAMES.has(lower) ||
+    FORBIDDEN_CUSTOM_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  );
+}
+
+function setHeaderEntry(target: Record<string, string>, name: string, value: string): void {
+  Object.defineProperty(target, name, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Validate and normalize user-supplied gateway headers (shared between browser, server,
+ * and portable mobile sync). Blocks routing/security headers while explicitly allowing
+ * user-defined `User-Agent`, `x-*`, and other custom headers.
+ */
+export function normalizeCustomHeaders(
+  input: unknown,
+): { ok: true; headers: Record<string, string> } | { ok: false; error: string } {
+  if (input === undefined || input === null) {
+    return { ok: true, headers: {} };
+  }
+  if (typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, error: "自定义请求头格式无效" };
+  }
+  const entries = Object.entries(input as Record<string, unknown>);
+  if (entries.length > MAX_CUSTOM_HEADERS) {
+    return { ok: false, error: `自定义请求头最多 ${MAX_CUSTOM_HEADERS} 项` };
+  }
+  const out: Record<string, string> = {};
+  const seenLower = new Set<string>();
+  for (const [rawKey, rawValue] of entries) {
+    const name = rawKey.trim();
+    if (!name || name.length > MAX_CUSTOM_HEADER_NAME_LENGTH || !HTTP_HEADER_NAME_RE.test(name)) {
+      return { ok: false, error: `请求头名称无效：${name.slice(0, 32) || "（空）"}` };
+    }
+    const lower = name.toLowerCase();
+    if (isForbiddenCustomHeaderName(lower)) {
+      return { ok: false, error: `出于安全考虑，不允许自定义请求头：${name}` };
+    }
+    if (seenLower.has(lower)) {
+      return { ok: false, error: `存在重复的请求头名称：${name}` };
+    }
+    if (typeof rawValue !== "string" || INVALID_HEADER_VALUE_RE.test(rawValue)) {
+      return { ok: false, error: `请求头 ${name} 的值不能包含换行、控制字符或非 Latin-1 字符` };
+    }
+    const value = rawValue.trim();
+    if (!value || value.length > MAX_CUSTOM_HEADER_VALUE_LENGTH) {
+      return { ok: false, error: `请求头 ${name} 的值长度需在 1–${MAX_CUSTOM_HEADER_VALUE_LENGTH} 字符之间` };
+    }
+    seenLower.add(lower);
+    setHeaderEntry(out, name, value);
+  }
+  return { ok: true, headers: out };
+}
+
+/**
+ * Return only valid, non-forbidden custom headers for outbound HTTP requests.
+ */
+export function sanitizeCustomHeaders(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!headers) return {};
+  const out: Record<string, string> = {};
+  const seenLower = new Set<string>();
+  for (const [rawKey, rawValue] of Object.entries(headers)) {
+    if (Object.keys(out).length >= MAX_CUSTOM_HEADERS) break;
+    const name = rawKey.trim();
+    const lower = name.toLowerCase();
+    if (
+      !name ||
+      name.length > MAX_CUSTOM_HEADER_NAME_LENGTH ||
+      !HTTP_HEADER_NAME_RE.test(name) ||
+      isForbiddenCustomHeaderName(lower) ||
+      seenLower.has(lower) ||
+      typeof rawValue !== "string" ||
+      INVALID_HEADER_VALUE_RE.test(rawValue)
+    ) {
+      continue;
+    }
+    const value = rawValue.trim();
+    if (!value || value.length > MAX_CUSTOM_HEADER_VALUE_LENGTH) continue;
+    seenLower.add(lower);
+    setHeaderEntry(out, name, value);
+  }
+  return out;
+}
+
+/** Deterministic sorted tuples used for binding probe proofs to custom headers. */
+export function canonicalCustomHeadersEntries(
+  headers: Record<string, string> | undefined,
+): Array<[string, string]> {
+  const clean = sanitizeCustomHeaders(headers);
+  return Object.entries(clean).sort(([a], [b]) => {
+    const la = a.toLowerCase();
+    const lb = b.toLowerCase();
+    if (la !== lb) return la < lb ? -1 : 1;
+    if (a !== b) return a < b ? -1 : 1;
+    return 0;
+  });
+}
 
 export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
   baseURL: "https://api.kilo.ai/api/gateway",
@@ -98,8 +231,7 @@ export function isModelGateBlocked(verdict: ModelGateVerdict): boolean {
 }
 
 /**
- * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`,
- * and normalizes bare `https://api.kimi.com/coding` to `https://api.kimi.com/coding/v1`).
+ * Normalize a user-entered LLM base URL (strips trailing slashes, `/chat/completions`, and `/messages`).
  */
 export function normalizeLlmBaseUrl(raw: string): string {
   let s = raw.trim();
@@ -108,54 +240,7 @@ export function normalizeLlmBaseUrl(raw: string): string {
   s = s.replace(/\/chat\/completions$/i, "");
   s = s.replace(/\/messages$/i, "");
   s = s.replace(/\/+$/, "");
-  try {
-    const parsed = new URL(s);
-    if (
-      parsed.hostname.toLowerCase() === "api.kimi.com" &&
-      parsed.pathname.toLowerCase() === "/coding" &&
-      !parsed.search &&
-      !parsed.hash
-    ) {
-      return `${parsed.origin}/coding/v1`;
-    }
-  } catch {
-    // Keep non-URL inputs as-is for downstream validation.
-  }
   return s;
-}
-
-/**
- * Detect whether a base URL targets Kimi Coding Plan (`https://api.kimi.com/coding` or `/coding/v1`),
- * which natively speaks Anthropic Messages on Host and also supports Chat Completions on mobile
- * when `CLAUDE_CODE_WIRE_USER_AGENT` headers are present.
- */
-export function isKimiCodingBaseUrl(raw: string): boolean {
-  const norm = normalizeLlmBaseUrl(raw);
-  if (!norm) return false;
-  try {
-    const parsed = new URL(norm);
-    return parsed.href === KIMI_CODING_BASE_URL && !/[@?#\\]/.test(raw);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Detect whether a base URL targets Anthropic's native Messages API
- * (e.g. `https://api.anthropic.com/v1`, `https://api.kimi.com/coding/v1`, or `https://api.minimax.cn/anthropic/v1`).
- */
-export function isAnthropicBaseUrl(raw: string): boolean {
-  const norm = normalizeLlmBaseUrl(raw);
-  if (!norm) return false;
-  if (isKimiCodingBaseUrl(norm)) return true;
-  try {
-    const parsed = new URL(norm);
-    const host = parsed.hostname.toLowerCase();
-    const path = parsed.pathname.toLowerCase();
-    return host === "api.anthropic.com" || path === "/anthropic" || path.includes("/anthropic/");
-  } catch {
-    return false;
-  }
 }
 
 export function isKiloPresetGateway(baseURL: string, { allowModelsPath = false } = {}): boolean {

@@ -4,7 +4,7 @@ import {
   fetchDistilledModelCatalog,
   probeModelToolCapability,
 } from "@media-track/workflow";
-import { normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
+import { normalizeKiloModelId, sanitizeCustomHeaders } from "@media-track/workflow/model-gate-shared";
 import { getLlmPinnedFetchForTests } from "../../../../lib/llm-endpoint-guard";
 import { getKeylessKiloModelError } from "../../../../lib/llm-providers";
 import { withModelKey } from "../../../../lib/llm-vault";
@@ -15,7 +15,7 @@ export async function POST(request: NextRequest) {
   await connection();
   const prepared = await prepareLlmRequest(request);
   if (prepared instanceof Response) return prepared;
-  const { checked: urlCheck, apiKey, protocol, isDraft } = prepared;
+  const { checked: urlCheck, apiKey, customHeaders, isDraft } = prepared;
   if (!prepared.modelId) return NextResponse.json({ error: "请先填写接口地址与模型名称" }, { status: 400 });
   const modelId = normalizeKiloModelId(urlCheck.url, prepared.modelId);
   const kiloError = getKeylessKiloModelError(urlCheck.url, modelId, apiKey);
@@ -31,11 +31,13 @@ export async function POST(request: NextRequest) {
     try { await withModelKey(prepared.repo, prepared.accountId, true, () => undefined); }
     catch (error) { return llmRequestError(error); }
   }
+  const safeCustomHeaders = sanitizeCustomHeaders(customHeaders);
   const testFetch = getLlmPinnedFetchForTests();
   const probe = await probeModelToolCapability({
     baseURL: urlCheck.url,
     modelId,
-    apiKey, protocol,
+    apiKey,
+    ...(Object.keys(safeCustomHeaders).length ? { customHeaders: safeCustomHeaders } : {}),
     pinnedAddress: urlCheck.pinned,
     ...(testFetch ? { fetchImpl: testFetch } : {}),
     timeoutMs: 30_000,

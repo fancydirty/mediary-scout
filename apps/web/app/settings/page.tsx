@@ -412,7 +412,7 @@ async function PlaybackSection() {
   return <>
     <PlaybackPreferences desktop={desktop} autoplayNext={autoplay} />
     {manager && isOwner && !isDemo && <section className="setting-group">
-      <h3>本机资料</h3>
+      <h3>片库与直连</h3>
       <Suspense fallback={<SectionSkeleton />}><CalibrationSection accountId={accountId} /></Suspense>
       {!desktop && <Suspense fallback={<SectionSkeleton />}>
         <VirtualEmbySection accountId={accountId} />

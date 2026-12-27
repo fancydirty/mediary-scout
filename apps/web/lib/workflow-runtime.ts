@@ -13,7 +13,7 @@ import { createPinnedEndpointFetch, sameLlmOrigin } from "./llm-endpoint-guard";
 import { sameLlmEndpoint, type ModelRole } from "./llm-providers";
 import { resolveCenterRoute, type ResolvedAgentModel } from "./llm-routing";
 import { LLM_API_KEY_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY,
-  LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding, protocolFor } from "./llm-model-center";
+  LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding } from "./llm-model-center";
 import { cache } from "react";
 import {
   checkLoginAllowed,
@@ -1904,7 +1904,7 @@ export function resolveLlmRequestApiKey(input: {
 
 export async function resolveLlmProbeApiKey(
   repository: ScopedSettingsReader,
-  resolved: { baseURL?: string; apiKey?: string; protocol?: "anthropic" | "openai-compatible" },
+  resolved: { baseURL?: string; apiKey?: string },
   baseURL: string,
   draft: { baseURL?: string; apiKey?: string; clearApiKey?: boolean; keylessKilo?: boolean },
 ): Promise<string> {
@@ -1918,7 +1918,6 @@ export async function resolveLlmProbeApiKey(
   if (draft.baseURL?.trim()) {
     const ownBaseURL = (await repository.getOwnSetting?.(LLM_BASE_URL_SETTING_KEY))?.trim();
     if (!sameLlmEndpoint(baseURL, ownBaseURL)) return "";
-    if (resolved.protocol && resolved.protocol !== protocolFor(baseURL)) return "";
     const db = await getLlmConfig(repository);
     saved = {
       ...(db.baseURL ? { baseURL: db.baseURL } : {}),
@@ -5107,7 +5106,9 @@ export async function resolveAgentModelConfig(
   const cinema = await repository.getCinemaModel?.();
   const shared = cinema?.shared;
   const inherited = shared?.mode === "synced_primary" ? {
-    baseURL: shared.baseUrl, modelId: shared.model, ...(shared.apiKey ? { apiKey: shared.apiKey } : {}),
+    baseURL: shared.baseUrl, modelId: shared.model,
+    ...(shared.apiKey ? { apiKey: shared.apiKey } : {}),
+    ...(shared.headers ? { customHeaders: shared.headers } : {}),
     source: "synced" as const, ssrfPolicy: Object.freeze({ requireHttps: true, blockPrivateAndLoopback: true }),
   } : null;
   if (cinema && !cinema.host) return Object.freeze(inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" as const });
@@ -5155,13 +5156,11 @@ export async function resolveAgentModelConfig(
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  // Legacy slots and inherited credentials have no explicit mobile grant.
   return Object.freeze({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
-    ...(source === "db" ? { shareWithMobile: false } : {}),
   });
 }
 

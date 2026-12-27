@@ -39,22 +39,37 @@ export function Synopsis({ text, className }: { text: string; className?: string
 
 type PersonLoadState =
   | { kind: "loading" }
-  | { kind: "ready"; source: "warm" | "saved" | "credit_only"; detail: CachedPersonSnapshot }
+  | { kind: "ready"; detail: CachedPersonSnapshot }
   | { kind: "error"; message: string };
 
-const PERSON_SOURCE_MAP: Record<
-  MediaPersonResponse["source"],
-  Extract<PersonLoadState, { kind: "ready" }>["source"]
-> = {
-  cached: "warm",
-  fetched: "saved",
-  credit_only: "credit_only",
+const TMDB_DEPARTMENT_LABELS: Readonly<Record<string, string>> = {
+  acting: "演员",
+  directing: "导演",
+  writing: "编剧",
+  production: "制片",
+  sound: "音效",
+  camera: "摄影",
+  editing: "剪辑",
+  "visual effects": "视效",
+  art: "美术",
+  "costume & make-up": "服化",
+  crew: "制作",
+  creator: "主创",
+  lighting: "灯光",
 };
 
+function actorTypeLabel(type: TmdbEnrichedPerson["type"]): string {
+  if (type === "Director") return "导演";
+  if (type === "Writer") return "编剧";
+  return "演员";
+}
+
 function personSubtitle(detail: CachedPersonSnapshot | null, actor: TmdbEnrichedPerson): string {
+  const department = detail?.knownForDepartment?.trim().toLowerCase();
   const roleKind =
-    detail?.knownForDepartment?.trim() ||
-    (actor.type === "Director" ? "导演" : actor.type === "Writer" ? "编剧" : "演员");
+    (department && Object.hasOwn(TMDB_DEPARTMENT_LABELS, department)
+      ? TMDB_DEPARTMENT_LABELS[department]
+      : undefined) ?? actorTypeLabel(actor.type);
   const parts = [detail?.originalName && detail.originalName !== actor.name ? detail.originalName : null, roleKind];
   return parts.filter(Boolean).join(" · ");
 }
@@ -161,7 +176,6 @@ export function Credits({
       if (!tmdbId || tmdbId <= 0) {
         setLoadState({
           kind: "ready",
-          source: "credit_only",
           detail: {
             scope: initiatedScope,
             locale: DEFAULT_ARTWORK_LOCALE,
@@ -191,7 +205,7 @@ export function Credits({
         personId: actor.id,
       });
       if (cached) {
-        setLoadState({ kind: "ready", source: "warm", detail: cached });
+        setLoadState({ kind: "ready", detail: cached });
         return;
       }
 
@@ -249,7 +263,6 @@ export function Credits({
           }
           setLoadState({
             kind: "ready",
-            source: PERSON_SOURCE_MAP[data.source],
             detail: snapshot,
           });
         })
@@ -340,21 +353,13 @@ export function Credits({
               <div className="min-w-0 flex-1">
                 <h2 data-testid="person-modal-name">{activeDetail?.name ?? activeActor.name}</h2>
                 <p>{personSubtitle(activeDetail, activeActor)}</p>
-                {loadState.kind === "loading" ? (
+                {loadState.kind === "loading" && (
                   <span className="m2-person-state is-busy" role="status">
                     <Loader2 size={12} className="animate-spin" aria-hidden="true" />
                     首次读取资料…
                   </span>
-                ) : loadState.kind === "ready" ? (
-                  <span className={`m2-person-state${loadState.source === "credit_only" ? " is-dim" : " is-ok"}`} role="status">
-                    <span className="m2-person-dot" aria-hidden="true" />
-                    {loadState.source === "warm"
-                      ? "本机命中 · 无需重取"
-                      : loadState.source === "saved"
-                        ? "已保存到本机"
-                        : "本片演职资料"}
-                  </span>
-                ) : (
+                )}
+                {loadState.kind === "error" && (
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="m2-person-state is-warn" role="status">{loadState.message}</span>
                     <button

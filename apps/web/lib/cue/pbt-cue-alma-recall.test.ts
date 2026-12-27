@@ -597,12 +597,10 @@ describe("host synthesis and erasure", () => {
       baseURL: "https://fast.example.com/v1",
       modelId: "fast-model",
       apiKey: "fast-key",
-      protocol: "openai-compatible",
       fallback: Object.freeze({
         baseURL: "https://standby.example.com/v1",
         modelId: "standby-model",
         apiKey: "standby-key",
-        protocol: "openai-compatible",
         scope: "public",
       }),
       fetchImpl,

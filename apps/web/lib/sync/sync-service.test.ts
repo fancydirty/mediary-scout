@@ -125,7 +125,7 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     const sync = () => service.runMediarySyncNow(accountId);
     expect(await sync()).toMatchObject({ ok: true });
     expect(await syncMobile()).toMatchObject({ pushed: 0 });
-    expect(await mobileLlm()).toMatchObject({ v: 1, mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(await mobileLlm()).toMatchObject({ v: 1, mode: "kilo_free", fallbackReason: "sharing_disabled", displayLabel: "Kilo 免费池（请先在模型中心保存连接）" });
     expect(JSON.stringify(await remote(MOBILE_SYNCED_LLM_SETTING_KEY))).not.toContain("fake-mimo-key");
     const digest = parseMobileFeedDigest(await remote(MOBILE_FEED_DIGEST_SETTING_KEY));
     expect(digest).toMatchObject({ generatedAt: iso(-15_000), patrol: { checkedCount: 2, lastCheckedAt: iso(-240_000) },

@@ -3,12 +3,10 @@
  *
  * Re-exports browser-safe gate predicates from `./model-gate-shared.js`, adds
  * cached Worker `/models` catalog fetching (`models` + `providerModels`), and
- * runs a live tool-call + dialogue probe with a shared 30-second budget, supporting BOTH:
- *  - OpenAI-Compatible endpoints (`tool_choice: "auto"`, `max_tokens: 8192` with
- *    automatic `max_completion_tokens` fallback, dual `Authorization` + `api-key`
- *    headers, HTTP 200 `{ error }` envelope unwrapping)
- *  - Native Anthropic Messages API (`x-api-key` + `anthropic-version: 2023-06-01`,
- *    `tool_choice: { type: "auto" }`, avoiding forced-tool 400 on Claude 5.x!)
+ * runs a live tool-call + dialogue probe with a shared 30-second budget via
+ * OpenAI-Compatible Chat Completions (`tool_choice: "auto"`, `max_tokens: 8192` with
+ * automatic `max_completion_tokens` fallback, dual `Authorization` + `api-key`
+ * headers, optional validated `customHeaders`, and HTTP 200 `{ error }` envelope unwrapping).
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -19,21 +17,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as zlib from "node:zlib";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
-  ANTHROPIC_API_VERSION,
   BUILTIN_FALLBACK_CATALOG,
-  CLAUDE_CODE_WIRE_USER_AGENT,
-  CLAUDE_CODE_WIRE_X_APP,
   DEEPSEEK_OFFICIAL_BASE_URL,
   DEEPSEEK_OFFICIAL_MODEL_ID,
   DEFAULT_MODELS_CATALOG_URL,
   MODEL_GATE_MIN_CONTEXT,
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
-  isAnthropicBaseUrl,
-  isKimiCodingBaseUrl,
   isModelGateBlocked,
   lookupModelInCatalog,
   normalizeLlmBaseUrl,
+  sanitizeCustomHeaders,
   type ModelCatalogItem,
   type ModelCatalogPayload,
   type ModelGateDecision,
@@ -42,16 +36,12 @@ import {
 
 export {
   BUILTIN_FALLBACK_CATALOG,
-  CLAUDE_CODE_WIRE_USER_AGENT,
-  CLAUDE_CODE_WIRE_X_APP,
   DEEPSEEK_OFFICIAL_BASE_URL,
   DEEPSEEK_OFFICIAL_MODEL_ID,
   DEFAULT_MODELS_CATALOG_URL,
   MODEL_GATE_MIN_CONTEXT,
   MODEL_GATE_MIN_RELEASE_DATE,
   evaluateModelCapability,
-  isAnthropicBaseUrl,
-  isKimiCodingBaseUrl,
   isModelGateBlocked,
   lookupModelInCatalog,
   type ModelCatalogItem,
@@ -1016,12 +1006,31 @@ function readProbeThrottle(errText: string) {
   return { detail, hardQuota, quotaHint };
 }
 
-function compactProbeDetail(text: string, apiKey?: string | null): string {
-  if (apiKey) text = text.replaceAll(apiKey, "[已隐藏]");
+function collectProbeSecrets(
+  apiKey?: string | null,
+  customHeaders?: Record<string, string> | undefined,
+): string[] {
+  const unique = new Set<string>();
+  const cleanKey = apiKey?.trim();
+  if (cleanKey) unique.add(cleanKey);
+  if (customHeaders) {
+    for (const value of Object.values(customHeaders)) {
+      const trimmed = value.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+  }
+  return [...unique].sort((a, b) => b.length - a.length);
+}
+
+function compactProbeDetail(text: string, secrets?: string | readonly string[] | null): string {
+  const list = typeof secrets === "string" ? (secrets ? [secrets] : []) : (secrets ?? []);
+  for (const secret of list) {
+    if (secret) text = text.replaceAll(secret, "[已隐藏]");
+  }
   return text.replace(/\s+/g, " ").trim().slice(0, 140);
 }
 
-function diagnoseHttpError(status: number, errText: string, apiKey?: string): string {
+function diagnoseHttpError(status: number, errText: string, secrets?: readonly string[]): string {
   if (status === 401) {
     return "API Key 无效或已过期（HTTP 401），请核对密钥后重试。";
   }
@@ -1032,19 +1041,18 @@ function diagnoseHttpError(status: number, errText: string, apiKey?: string): st
     const { detail, quotaHint } = readProbeThrottle(errText);
     if (!detail) return "触发服务商限流或余额/配额不足（HTTP 429），请检查配额或稍后重试。";
     const label = quotaHint ? "服务商余额或配额不足" : "触发服务商限流";
-    return `${label}（HTTP 429）：${compactProbeDetail(detail, apiKey)}`;
+    return `${label}（HTTP 429）：${compactProbeDetail(detail, secrets)}`;
   }
   if (status >= 500) {
     return `模型服务商网关暂时异常（HTTP ${status}），请稍后重试。`;
   }
-  const compact = compactProbeDetail(errText, apiKey);
+  const compact = compactProbeDetail(errText, secrets);
   if (status === 404) {
     return `模型名称或接口地址不存在（HTTP 404），请确认 Model ID 与 Base URL 是否匹配${compact ? `：${compact}` : ""}。`;
   }
   return `接口返回 HTTP ${status}${compact ? `：${compact}` : ""}`;
 }
 
-const PROBE_USER_AGENT = CLAUDE_CODE_WIRE_USER_AGENT;
 const PROBE_RETRY_DELAYS_MS = [1_200, 2_800] as const;
 const PROBE_MAX_RETRY_DELAY_MS = 5_000;
 
@@ -1101,11 +1109,11 @@ async function postProbe<T extends { error?: { message?: string; type?: string; 
   fetchImpl: typeof fetch,
   endpoint: string,
   headers: Record<string, string>,
+  secrets: readonly string[],
   { signal, startedAt, deadlineAt }: ProbeBudget,
   payload: object,
   retry?: (errorText: string) => object | undefined,
 ): Promise<{ body: T } | { failure: LiveToolProbeResult }> {
-  const apiKey = headers["api-key"] ?? headers["x-api-key"];
   let requestBody = payload;
   let rateLimitRetries = 0;
   let retryBadRequest = retry;
@@ -1154,93 +1162,23 @@ async function postProbe<T extends { error?: { message?: string; type?: string; 
         if (!signal.aborted) continue;
       }
     }
-    const summary = status ? diagnoseHttpError(status, errText, apiKey) : `接口返回错误：${compactProbeDetail(errText, apiKey)}`;
+    const summary = status ? diagnoseHttpError(status, errText, secrets) : `接口返回错误：${compactProbeDetail(errText, secrets)}`;
     return { failure: { ok: false, latencyMs: Date.now() - startedAt, summary, reason } };
   }
-}
-
-async function probeAnthropicMessages(params: ProbeBudget & {
-  base: string;
-  modelId: string;
-  apiKey?: string | null | undefined;
-  nonce: string;
-  fetchImpl: typeof fetch;
-}): Promise<LiveToolProbeResult> {
-  const endpoint = params.base.endsWith("/messages") ? params.base : `${params.base}/messages`;
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "User-Agent": PROBE_USER_AGENT,
-    "x-app": CLAUDE_CODE_WIRE_X_APP,
-    "anthropic-version": ANTHROPIC_API_VERSION,
-  };
-  if (params.apiKey?.trim()) {
-    headers["x-api-key"] = params.apiKey.trim();
-  }
-
-  type AnthropicReply = {
-    error?: { message?: string; type?: string };
-    stop_reason?: string;
-    content?: Array<{ type?: string; id?: string; name?: string; text?: string; input?: { nonce?: unknown; ok?: unknown } }>;
-  };
-  const request = {
-    model: params.modelId.trim(),
-    max_tokens: 8192,
-    system: PROBE_SYSTEM,
-    tools: [{ name: PROBE_TOOL_NAME, description: "Echo nonce to verify JSON tool calling capability.", input_schema: PROBE_INPUT_SCHEMA }],
-    tool_choice: { type: "auto" },
-  };
-  const userMessage = {
-    role: "user",
-    content: `Call the tool ${PROBE_TOOL_NAME} once with nonce="${params.nonce}" and ok=true. Do not reply with plain text yet.`,
-  };
-  const post = (messages: object[]) => postProbe<AnthropicReply>(
-    params.fetchImpl, endpoint, headers, params, { ...request, messages },
-  );
-  const phase1 = await post([userMessage]);
-  if ("failure" in phase1) return phase1.failure;
-  const blocks = phase1.body.content ?? [];
-  const calls = blocks.filter((c) => c.type === "tool_use");
-  const call = calls.find((c) => c.name === PROBE_TOOL_NAME);
-  if (!call?.input) {
-    return {
-      ok: false,
-      latencyMs: Date.now() - params.startedAt,
-      summary: "模型未按 Schema 返回工具调用（不支持可靠 function calling）",
-      reason: "no_tool_call",
-    };
-  }
-  if (calls.length !== 1 || typeof call.id !== "string" || !call.id.trim() || Object.keys(call.input).length !== 2 ||
-      call.input.nonce !== params.nonce || call.input.ok !== true) {
-    return probeSchemaMismatch(params.startedAt);
-  }
-
-  const phase2 = await post([
-    userMessage,
-    { role: "assistant", content: blocks },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: PROBE_RESULT }] },
-  ]);
-  if ("failure" in phase2) return phase2.failure;
-  const reply = phase2.body;
-  const content = reply.content ?? [];
-  return probeTextResult(
-    !probeFinishedWithTools(reply.stop_reason) && !content.some((c) => c.type === "tool_use") &&
-      content.some((c) => c.type === "text" && typeof c.text === "string" && c.text.trim().length > 0),
-    params.startedAt,
-  );
 }
 
 /**
  * Verify the tool call's JSON arguments, replay its result, and require a plain
  * dialogue reply. Both requests (and any token-parameter retry) share one deadline.
- * Uses `tool_choice: "auto"` + `max_tokens: 8192` (with automatic `max_completion_tokens`
- * retry on reasoning models), dual `Authorization` + `api-key` headers, HTTP 200 `{ error }`
- * envelope detection, and native Anthropic Messages support.
+ * Uses OpenAI-compatible Chat Completions with `tool_choice: "auto"` + `max_tokens: 8192`
+ * (automatic `max_completion_tokens` retry on reasoning models), dual `Authorization` +
+ * `api-key` headers, optional validated `customHeaders`, and HTTP 200 `{ error }` detection.
  */
 export async function probeModelToolCapability(input: {
   baseURL: string;
   modelId: string;
   apiKey?: string | null;
-  protocol?: "openai-compatible" | "anthropic";
+  customHeaders?: Record<string, string> | undefined;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   pinnedAddress?: PinnedEndpointAddress;
@@ -1260,6 +1198,8 @@ export async function probeModelToolCapability(input: {
     deadlineAt: startedAt + timeoutMs,
   };
   const nonce = `m2_${(startedAt % 100_000).toString(36)}`;
+  const customHeaders = sanitizeCustomHeaders(input.customHeaders);
+  const probeSecrets = collectProbeSecrets(input.apiKey, customHeaders);
 
   let fetchImpl: typeof fetch;
   if (input.fetchImpl) {
@@ -1308,20 +1248,21 @@ export async function probeModelToolCapability(input: {
       };
     }
   }
-  const protocol = input.protocol ?? (isAnthropicBaseUrl(base) ? "anthropic" : "openai-compatible");
-
   try {
-    if (protocol === "anthropic") {
-      return await probeAnthropicMessages({ ...budget, base, modelId: input.modelId, apiKey: input.apiKey, nonce, fetchImpl });
-    }
-
     const endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
-    const headers: Record<string, string> = { "Content-Type": "application/json", "User-Agent": PROBE_USER_AGENT };
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
     const cleanKey = input.apiKey?.trim();
     if (cleanKey) {
       headers.Authorization = `Bearer ${cleanKey}`;
       // Match `agent-model.ts`: MiMo / Azure-OpenAI read `api-key` header!
       headers["api-key"] = cleanKey;
+    }
+    for (const [key, value] of Object.entries(customHeaders)) {
+      const lower = key.toLowerCase();
+      for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === lower) delete headers[existing];
+      }
+      headers[key] = value;
     }
 
     type OpenAiReply = {
@@ -1352,7 +1293,7 @@ export async function probeModelToolCapability(input: {
         // Avoid forced-tool 400s on Claude 5.x and reasoning models.
         tool_choice: "auto",
       });
-      return postProbe<OpenAiReply>(fetchImpl, endpoint, headers, budget, buildBody(), (errText) => {
+      return postProbe<OpenAiReply>(fetchImpl, endpoint, headers, probeSecrets, budget, buildBody(), (errText) => {
         if (useMaxCompletionTokens || !/max_tokens|max_completion_tokens/i.test(errText)) return;
         useMaxCompletionTokens = true;
         return buildBody();
@@ -1413,7 +1354,7 @@ export async function probeModelToolCapability(input: {
       latencyMs,
       summary: isTimeout
         ? `能力探针超时（>${Math.round(timeoutMs / 1000)} 秒），模型响应过慢或网络/代理不通`
-        : `连接失败（请检查网络、代理或接口地址）：${compactProbeDetail(error instanceof Error ? error.message : String(error), input.apiKey?.trim())}`,
+        : `连接失败（请检查网络、代理或接口地址）：${compactProbeDetail(error instanceof Error ? error.message : String(error), probeSecrets)}`,
       reason: isTimeout ? "timeout" : "network",
     };
   }

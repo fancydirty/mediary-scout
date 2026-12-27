@@ -236,11 +236,19 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
     ).toBe("sk-tenant-a");
     expect(
       resolveAgentModelEnvApiKey({
-        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding",
+        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding/v1",
         XIAOMI_MIMO_BASE_URL: "https://api.kimi.com/coding/v1/messages/",
         XIAOMI_MIMO_API_KEY: "sk-kimi-legacy",
       }),
     ).toBe("sk-kimi-legacy");
+    // Bare `/coding` is no longer rewritten via a vendor-specific special case.
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding",
+        XIAOMI_MIMO_BASE_URL: "https://api.kimi.com/coding/v1/messages/",
+        XIAOMI_MIMO_API_KEY: "sk-kimi-legacy",
+      }),
+    ).toBeUndefined();
 
     // Same origin + different tenant path (or path case) MUST NOT borrow legacy key.
     for (const [modernUrl, legacyUrl] of [
@@ -322,7 +330,7 @@ describe("llmConfigError — agnostic, BYO required-config predicate", () => {
   // C2 (Copilot #51): clean, user-facing wording.
   it("uses the approved cleaned-up wording", () => {
     expect(llmConfigError({})).toBe(
-      "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
+      "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」选择服务商或填写服务地址和模型名；云端服务还需填写密钥，本地模型可留空。",
     );
   });
 });
@@ -704,7 +712,6 @@ describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible 
           baseURL: "https://standby.example/v1",
           apiKey: "key-b",
           modelId: "standby-model",
-          protocol: "openai-compatible",
           scope: "public",
         },
         fetchImpl: mockFetch,
@@ -731,15 +738,15 @@ describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible 
     },
   );
 
-  it("injects exact Claude Code wire headers across OpenAI-compatible and Kimi Coding Plan Anthropic requests", async () => {
-    const seen: Array<{ url: string; ua: string | null; xApp: string | null }> = [];
-    const openaiModel = createAgentModel({
+  it("never hardcodes client User-Agent spoofing and forwards validated customHeaders verbatim", async () => {
+    const seen: Array<{ url: string; ua: string | null; xApp: string | null; host: string | null }> = [];
+    const plainModel = createAgentModel({
       baseURL: "https://api.deepseek.com/v1",
       apiKey: "sk-openai",
       modelId: "deepseek-flash",
       fetchImpl: async (url, init) => {
         const h = new Headers(init?.headers);
-        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app") });
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app"), host: h.get("host") });
         return Response.json({
           id: "1",
           model: "deepseek-flash",
@@ -748,40 +755,35 @@ describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible 
         });
       },
     }) as import("@ai-sdk/provider").LanguageModelV3;
-    await openaiModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+    await plainModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
 
-    const kimiModel = createAgentModel({
-      baseURL: "https://api.kimi.com/coding",
+    const customModel = createAgentModel({
+      baseURL: "https://api.kimi.com/coding/v1",
       apiKey: "sk-kimi",
       modelId: "k3.2-flash",
+      customHeaders: { "User-Agent": "MyCustomApp/1.0", "x-app": "home", Host: "evil.example", "X-Forwarded-For": "1.2.3.4" },
       fetchImpl: async (url, init) => {
         const h = new Headers(init?.headers);
-        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app") });
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app"), host: h.get("host") });
         return Response.json({
-          id: "msg_1",
-          type: "message",
-          role: "assistant",
+          id: "2",
           model: "k3.2-flash",
-          stop_reason: "end_turn",
-          content: [{ type: "text", text: "ok" }],
-          usage: { input_tokens: 1, output_tokens: 1 },
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         });
       },
     }) as import("@ai-sdk/provider").LanguageModelV3;
-    await kimiModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+    await customModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
 
-    expect(seen).toEqual([
-      {
-        url: "https://api.deepseek.com/v1/chat/completions",
-        ua: "claude-cli/2.1.358 (external, cli)",
-        xApp: null,
-      },
-      {
-        url: "https://api.kimi.com/coding/v1/messages",
-        ua: "claude-cli/2.1.358 (external, cli)",
-        xApp: "cli",
-      },
-    ]);
+    expect(seen[0]!.url).toBe("https://api.deepseek.com/v1/chat/completions");
+    expect(seen[0]!.ua ?? "").not.toContain("claude-cli");
+    expect(seen[0]!.xApp).toBeNull();
+    expect(seen[1]).toEqual({
+      url: "https://api.kimi.com/coding/v1/chat/completions",
+      ua: "MyCustomApp/1.0",
+      xApp: "home",
+      host: null,
+    });
   });
 });
 

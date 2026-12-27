@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { WorkflowRepository } from "@media-track/workflow";
+import { normalizeCustomHeaders } from "@media-track/workflow/model-gate-shared";
 import { managedFor } from "./sync/v2-access";
 import { desktopKeys, protectedFiles, seal, unseal, type ProtectedKeys } from "./sync/v2-protection";
 import type { ProviderConnection } from "./llm-providers";
@@ -21,7 +22,19 @@ export class ModelCenterError extends Error {
 
 export type ModelRepository = Pick<WorkflowRepository,
   "getAccountSetting" | "compareAndSetAccountSetting" | "compareAndSetAccountSettingsBatch">;
-export type StoredConnection = ProviderConnection & { secretRef: string | null; legacy?: boolean };
+export type StoredConnection = ProviderConnection & {
+  secretRef: string | null;
+  legacy?: boolean;
+  /** Preserved strictly for lossless AAD decryption of secrets sealed prior to Chat Completions unification. */
+  legacyProtocol?: "anthropic";
+  /** Preserved strictly for lossless AAD decryption when MiniMax's legacy Anthropic URL migrated. */
+  legacyBaseURL?: string;
+};
+
+export interface SealedCredentialPayload {
+  apiKey: string;
+  customHeaders: Record<string, string>;
+}
 
 export function modelKeyStore(): ProtectedKeys {
   if (process.env.MEDIA_TRACK_DESKTOP === "1") return desktopKeys;
@@ -37,8 +50,8 @@ export function keyDigest(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export function credentialPurpose(c: StoredConnection, ref: string) {
-  return ["credential", c.connectionId, c.credentialRev, c.protocol, c.baseURL, ref];
+export function credentialPurpose(c: StoredConnection, ref: string, override?: { protocol?: string; baseURL?: string }) {
+  return ["credential", c.connectionId, c.credentialRev, override?.protocol ?? c.protocol, override?.baseURL ?? c.baseURL, ref];
 }
 
 /** Only a name is kept in SQL. Never recreate a lost file for an existing name. */
@@ -70,21 +83,61 @@ export async function withModelKey<T>(repo: ModelRepository, accountId: string, 
   } finally { key.fill(0); }
 }
 
-export async function readCredential(repo: ModelRepository, accountId: string, c: StoredConnection): Promise<string> {
-  if (!c.secretRef) return "";
+function parseUnsealedPayload(raw: unknown): SealedCredentialPayload {
+  if (typeof raw === "string") {
+    if (!raw) throw new Error();
+    return { apiKey: raw, customHeaders: {} };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error();
+  const obj = raw as { apiKey?: unknown; customHeaders?: unknown };
+  const apiKey = obj.apiKey === undefined ? "" : obj.apiKey;
+  if (typeof apiKey !== "string") throw new Error();
+  const normalizedHeaders = normalizeCustomHeaders(obj.customHeaders);
+  if (!normalizedHeaders.ok) throw new Error();
+  if (!apiKey && Object.keys(normalizedHeaders.headers).length === 0) throw new Error();
+  return { apiKey, customHeaders: normalizedHeaders.headers };
+}
+
+export async function readCredentialPayload(
+  repo: ModelRepository,
+  accountId: string,
+  c: StoredConnection,
+): Promise<SealedCredentialPayload> {
+  if (!c.secretRef) return { apiKey: "", customHeaders: {} };
   const ref = c.secretRef;
   const sealed = await repo.getAccountSetting(accountId, SECRET_PREFIX + ref);
   if (!sealed) throw new ModelCenterError(unavailable);
   return withModelKey(repo, accountId, false, (key, purpose) => {
     try {
-      const secret = unseal<string>(key, purpose(credentialPurpose(c, ref)), sealed);
-      if (!secret || typeof secret !== "string") throw new Error();
-      return secret;
-    } catch { throw new ModelCenterError(unavailable); }
+      return parseUnsealedPayload(unseal<unknown>(key, purpose(credentialPurpose(c, ref)), sealed));
+    } catch {
+      if (c.legacyProtocol === "anthropic") {
+        try {
+          return parseUnsealedPayload(
+            unseal<unknown>(
+              key,
+              purpose(credentialPurpose(c, ref, { protocol: "anthropic", baseURL: c.legacyBaseURL ?? c.baseURL })),
+              sealed,
+            ),
+          );
+        } catch {
+          // Fall through to unavailable error below.
+        }
+      }
+      throw new ModelCenterError(unavailable);
+    }
   });
 }
 
-export interface PendingCredential { connection: StoredConnection; apiKey: string }
+export async function readCredential(repo: ModelRepository, accountId: string, c: StoredConnection): Promise<string> {
+  return (await readCredentialPayload(repo, accountId, c)).apiKey;
+}
+
+export interface PendingCredential {
+  connection: StoredConnection;
+  apiKey: string;
+  customHeaders?: Record<string, string>;
+}
 
 /** Stage a new immutable ciphertext, then publish the reference and retire
  * replaced ciphertext in the same profile CAS. A loser cannot erase a winner. */
@@ -95,11 +148,18 @@ export async function commitModelSettings(repo: ModelRepository, accountId: stri
   const origin = service?.signal;
   if (service?.attached && service.role !== "host") throw new ModelCenterError("请在影院主机上更改这项设置。");
   let staged: { key: string; value: string } | undefined;
-  if (pending?.apiKey) {
+  const normalizedHeaders = normalizeCustomHeaders(pending?.customHeaders);
+  if (!normalizedHeaders.ok) throw new ModelCenterError(normalizedHeaders.error, "llm.customHeaders");
+  const hasHeaders = Object.keys(normalizedHeaders.headers).length > 0;
+  if (pending && (pending.apiKey || hasHeaders)) {
     const ref = pending.connection.secretRef;
     if (!ref) throw new ModelCenterError(unavailable);
+    const payload = {
+      ...(pending.apiKey ? { apiKey: pending.apiKey } : {}),
+      ...(hasHeaders ? { customHeaders: normalizedHeaders.headers } : {}),
+    };
     const value = await withModelKey(repo, accountId, true, (key, purpose) =>
-      seal(key, purpose(credentialPurpose(pending.connection, ref)), pending.apiKey));
+      seal(key, purpose(credentialPurpose(pending.connection, ref)), payload));
     staged = { key: SECRET_PREFIX + ref, value };
     if (!await repo.compareAndSetAccountSetting(accountId, staged.key, null, value)) throw new ModelCenterError(conflict);
   }

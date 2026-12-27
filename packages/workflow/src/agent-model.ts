@@ -1,4 +1,3 @@
-import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -9,25 +8,16 @@ import {
   type LlmDnsLookup,
 } from "./model-gate.js";
 import {
-  ANTHROPIC_API_VERSION,
-  CLAUDE_CODE_WIRE_USER_AGENT,
-  CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
-  isAnthropicBaseUrl,
   isFreeLlmPreset,
-  isKimiCodingBaseUrl,
   normalizeKiloModelId,
   normalizeLlmBaseUrl,
+  sanitizeCustomHeaders,
 } from "./model-gate-shared.js";
 
 export {
-  ANTHROPIC_API_VERSION,
-  CLAUDE_CODE_WIRE_USER_AGENT,
-  CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
-  isAnthropicBaseUrl,
   isFreeLlmPreset,
-  isKimiCodingBaseUrl,
   normalizeLlmBaseUrl,
 };
 
@@ -69,15 +59,15 @@ export interface AgentModelSsrfPolicy {
 export interface AgentModelRoute {
   baseURL: string;
   modelId: string;
-  protocol: "anthropic" | "openai-compatible";
   apiKey?: string;
+  customHeaders?: Record<string, string>;
 }
 export interface AgentModelOptions {
-  protocol?: AgentModelRoute["protocol"];
   fallback?: Readonly<AgentModelRoute & { scope: "private" | "public" }>;
   apiKey?: string;
   baseURL?: string;
   modelId?: string;
+  customHeaders?: Record<string, string>;
   providerName?: string;
   fetch?: typeof fetch;
   fetchImpl?: typeof fetch;
@@ -221,15 +211,17 @@ function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
   return mutated ? JSON.stringify(parsed) : rawBody;
 }
 
-function applyClaudeCodeWireHeaders(
+function mergeOutboundHeaders(
   headers: HeadersInit | undefined,
-  options: { stripContentLength?: boolean; isAnthropic?: boolean } = {},
+  options: { stripContentLength?: boolean; customHeaders?: Record<string, string> } = {},
 ): Record<string, string> {
   const out: Record<string, string> = {};
+  const custom = sanitizeCustomHeaders(options.customHeaders);
+  const customLower = new Set(Object.keys(custom).map((key) => key.toLowerCase()));
   const put = (key: string, value: string) => {
     const lower = key.toLowerCase();
     if (options.stripContentLength && lower === "content-length") return;
-    if (lower === "user-agent" || (options.isAnthropic && (lower === "x-app" || lower === "anthropic-version"))) return;
+    if (customLower.has(lower)) return;
     out[key] = value;
   };
   if (headers instanceof Headers) {
@@ -241,17 +233,15 @@ function applyClaudeCodeWireHeaders(
       if (value !== undefined) put(key, String(value));
     }
   }
-  out["User-Agent"] = CLAUDE_CODE_WIRE_USER_AGENT;
-  if (options.isAnthropic) {
-    out["x-app"] = CLAUDE_CODE_WIRE_X_APP;
-    out["anthropic-version"] = ANTHROPIC_API_VERSION;
+  for (const [key, value] of Object.entries(custom)) {
+    out[key] = value;
   }
   return out;
 }
 
 function createErrorEnvelopeNormalizingFetch(
   baseFetch: typeof fetch = globalThis.fetch,
-  options: { backfillGeminiThoughtSignatures?: boolean; isAnthropic?: boolean } = {},
+  options: { backfillGeminiThoughtSignatures?: boolean; customHeaders?: Record<string, string> } = {},
 ): typeof fetch {
   return async (input, init) => {
     let stripContentLength = false;
@@ -269,12 +259,17 @@ function createErrorEnvelopeNormalizingFetch(
       }
     }
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    const hasCustomHeaders = !!options.customHeaders && Object.keys(options.customHeaders).length > 0;
     const effectiveInit: RequestInit = {
       ...(init ?? {}),
-      headers: applyClaudeCodeWireHeaders(baseHeaders, {
-        stripContentLength,
-        ...(options.isAnthropic ? { isAnthropic: true } : {}),
-      }),
+      ...(stripContentLength || hasCustomHeaders
+        ? {
+            headers: mergeOutboundHeaders(baseHeaders, {
+              stripContentLength,
+              ...(hasCustomHeaders ? { customHeaders: options.customHeaders } : {}),
+            }),
+          }
+        : {}),
       ...(body !== undefined ? { body } : {}),
     };
     const response = await baseFetch(input, effectiveInit);
@@ -328,7 +323,7 @@ export function llmConfigError(cfg: { apiKey?: string; baseURL?: string; modelId
   const baseURL = (cfg.baseURL ?? "").trim();
   const modelId = (cfg.modelId ?? "").trim();
   if (baseURL === "" || modelId === "") {
-    return "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。";
+    return "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」选择服务商或填写服务地址和模型名；云端服务还需填写密钥，本地模型可留空。";
   }
   return null;
 }
@@ -396,39 +391,28 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
     }) as typeof fetch;
   }
 
-  const isAnthropic =
-    options.protocol === "anthropic" || (!options.protocol && isAnthropicBaseUrl(trimmedBaseURL));
+  const safeCustomHeaders = sanitizeCustomHeaders(options.customHeaders);
+  const providerHeaders = {
+    ...(key ? { "api-key": key } : {}),
+    ...safeCustomHeaders,
+  };
   const providerSettings: OpenAICompatibleProviderSettings = {
     name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
     baseURL: trimmedBaseURL,
     fetch: createErrorEnvelopeNormalizingFetch(guardedBaseFetch, {
       backfillGeminiThoughtSignatures: isGemini,
-      isAnthropic,
+      customHeaders: safeCustomHeaders,
     }),
-    ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),
+    ...(key ? { apiKey: key } : {}),
+    ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
   };
   return { providerSettings, modelId: trimmedModelId };
 }
 
-/** Build the live LanguageModel from explicit options (DB settings). Honors the
- *  user's Settings → AI 模型 config (BYO self-host), automatically routing Anthropic
- *  endpoints (`api.anthropic.com` / `api.kimi.com/coding` / `.../anthropic/...`) to native `@ai-sdk/anthropic`
- *  while keeping all OpenAI-compatible endpoints on `@ai-sdk/openai-compatible`. */
+/** Build the live LanguageModel from explicit options (DB settings). All
+ *  providers use standard OpenAI-compatible Chat Completions. */
 function singleModel(options: AgentModelOptions): LanguageModelV3 {
   const { providerSettings, modelId } = createAgentProviderConfig(options);
-  if (options.protocol === "anthropic" || (!options.protocol && isAnthropicBaseUrl(providerSettings.baseURL))) {
-    const anthropic = createAnthropic({
-      baseURL: normalizeLlmBaseUrl(providerSettings.baseURL),
-      // Do not let the SDK attach ANTHROPIC_API_KEY to a user-supplied relay.
-      apiKey: providerSettings.apiKey ?? "",
-      headers: {
-        "User-Agent": CLAUDE_CODE_WIRE_USER_AGENT,
-        "x-app": CLAUDE_CODE_WIRE_X_APP,
-      },
-      ...(providerSettings.fetch ? { fetch: providerSettings.fetch } : {}),
-    });
-    return anthropic(modelId);
-  }
   return createOpenAICompatible(providerSettings)(modelId);
 }
 
@@ -642,12 +626,11 @@ export type ReasoningProviderOptions = Record<
  * run at full thinking depth (never throttled to 512 tokens or `low`!) while avoiding
  * HTTP 400 on legacy non-reasoning models or third-party relays that reject unknown vendor fields.
  *
- * - Official `api.anthropic.com` (Claude 4.6+ / 5+): `{ anthropic: { thinking: { type: "adaptive" }, effort } }`
  * - Official Google AI Studio / Vertex AI (Gemini 2.5+ / 3+ / 4+):
  *   `{ openaiCompatible: { reasoningEffort: effort } }`
  * - Official `api.openai.com` (GPT-5+ / GPT-6+ / o1 / o3 / o4):
  *   `{ openaiCompatible: { reasoningEffort: effort } }`
- * - Relays / MiniMax / Ollama / Kilo / legacy non-reasoning models: `undefined` (model runs at native default).
+ * - Relays / Anthropic / MiniMax / Ollama / Kilo / legacy non-reasoning models: `undefined` (model runs at native default).
  */
 export function buildReasoningProviderOptions(
   cfg: { baseURL?: string | undefined; modelId?: string | undefined },
@@ -662,19 +645,6 @@ export function buildReasoningProviderOptions(
     return undefined;
   }
   const modelId = (cfg.modelId ?? "").trim().toLowerCase();
-  if (host === "api.anthropic.com") {
-    // Adaptive thinking is supported on Claude Sonnet/Opus 4.6+ and Claude 5+ (Fable/Sonnet/Opus).
-    const supportsAdaptive =
-      /claude-(?:opus|sonnet|fable)-(?:[5-9]|4[.-][6-9])/.test(modelId) ||
-      /claude-(?:[5-9])/.test(modelId);
-    if (!supportsAdaptive) return undefined;
-    return {
-      anthropic: {
-        thinking: { type: "adaptive" },
-        effort,
-      },
-    };
-  }
   if (isGoogleGeminiBaseUrl(norm)) {
     const supportsReasoningEffort =
       !modelId || /gemini-(?:2\.5|3|4|5)/.test(modelId);

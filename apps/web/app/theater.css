@@ -717,27 +717,12 @@
   font-weight: 500;
 }
 
-.m2-person-state.is-ok {
-  color: var(--m2-accent-text);
-}
-
-.m2-person-state.is-dim {
-  color: var(--m2-ink-3);
-}
-
 .m2-person-state.is-busy {
   color: var(--m2-ink-2);
 }
 
 .m2-person-state.is-warn {
   color: var(--m2-warn);
-}
-
-.m2-person-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
 }
 
 .m2-person-retry {

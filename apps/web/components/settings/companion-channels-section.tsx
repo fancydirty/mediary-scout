@@ -238,7 +238,7 @@ export function CompanionChannel({ channel, onClose }: { channel: Channel; onClo
         onCheckedChange={enabled => void act({ action: "toggle", enabled })} />}
     </Row>}
     {wx && <>
-      {wx.bound && !qr && <Row name="已绑定微信主人" hint={wx.hasContextToken ? "仅允许本人微信号对话。" : "请先在微信里发一句「你好」，建立会话。"}>
+      {wx.bound && !qr && <Row name="已绑定微信账号" hint={wx.hasContextToken ? "仅允许本人微信号对话。" : "请先在微信里发一句「你好」，建立会话。"}>
         <small>{wx.ownerUserIdMask || "已授权"}</small>
       </Row>}
       {qr ? <div className="wechat-qr">
@@ -303,7 +303,7 @@ export function CompanionChannel({ channel, onClose }: { channel: Channel; onClo
           <Button size="sm" variant="secondary" disabled={busy || !code.trim()}
             onClick={() => void act({ action: "approve_pairing", code: code.trim() })}>批准</Button>
         </div>
-        {tg.allowFrom.map(userId => <Row key={userId} name="已授权主人账号" hint={userId}>
+        {tg.allowFrom.map(userId => <Row key={userId} name="已授权账号" hint={userId}>
           <button type="button" className="icon" disabled={busy} aria-label={"移除授权用户 " + userId}
             onClick={() => confirm({ userId })}><X size={16} /></button>
         </Row>)}

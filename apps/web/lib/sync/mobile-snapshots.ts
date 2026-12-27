@@ -1,7 +1,8 @@
 import {
-  DEFAULT_ACCOUNT_ID, isAnthropicBaseUrl, isFreeLlmPreset, isKimiCodingBaseUrl, llmConfigError,
+  DEFAULT_ACCOUNT_ID, isFreeLlmPreset, llmConfigError,
   type TrackedSeasonState, type ConnectedStorage, type NotificationEvent, type WorkflowRepository, type WorkflowRunActivity,
 } from "@media-track/workflow";
+import { normalizeCustomHeaders } from "@media-track/workflow/model-gate-shared";
 import {
   canonicalJsonStringify, FREE_LLM_PRESET, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY,
   MOBILE_SYNCED_LLM_SETTING_KEY, normalizeMobileLlmBaseUrl, parseMobileActiveRuns, parseMobileFeedDigest, parseMobileSyncedLlm,
@@ -63,16 +64,18 @@ export async function buildMobileLlm(repo: WorkflowRepository, accountId: string
     if (isFreeLlmPreset(config)) return MOBILE_FREE_LLM;
     const baseUrl = normalizeMobileLlmBaseUrl(config.baseURL);
     if (!baseUrl) return declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网");
-    if ((config.protocol === "anthropic" || isAnthropicBaseUrl(baseUrl)) && !isKimiCodingBaseUrl(baseUrl)) {
-      return declineMobileLlm("incompatible_protocol", "手机需要兼容 Chat Completions 的模型");
-    }
-    if (config.source !== "db" || !config.connectionId || !config.shareWithMobile) {
-      return mobileSharingOff("主机未授权共享此连接");
+    if (config.source !== "db" || !config.connectionId) {
+      return mobileSharingOff("请先在模型中心保存连接");
     }
     const apiKey = config.apiKey;
     if (apiKey && !isMobileLlmCredential(apiKey)) {
       return declineMobileLlm("incompatible_credential", "密钥与手机不兼容");
     }
+    const normalizedHeaders = normalizeCustomHeaders(config.customHeaders);
+    if (!normalizedHeaders.ok) {
+      return declineMobileLlm("incompatible_credential", "请求头与手机不兼容");
+    }
+    const hasHeaders = Object.keys(normalizedHeaders.headers).length > 0;
     const checked = await resolveAndValidateLlmEndpoint(baseUrl, { requireHttps: true, blockPrivateAndLoopback: true });
     if (!checked.ok || checked.scope !== "public") {
       return !checked.ok && checked.reason === "blocked_host" ? declineMobileLlm("private_primary_endpoint", "主机模型仅限本机或内网")
@@ -83,7 +86,15 @@ export async function buildMobileLlm(repo: WorkflowRepository, accountId: string
     const raw = await repo.getAccountSetting(accountId, CENTER_SETTING);
     if (!raw || JSON.parse(raw).revision !== config.routingRevision) return mobileSharingOff("主机配置已变更");
     const model = config.modelId!.trim();
-    return parseMobileSyncedLlm({ v: 1, mode: "synced_primary", baseUrl, model, displayLabel: model, ...(apiKey ? { apiKey } : {}) });
+    return parseMobileSyncedLlm({
+      v: 1,
+      mode: "synced_primary",
+      baseUrl,
+      model,
+      displayLabel: model,
+      ...(apiKey ? { apiKey } : {}),
+      ...(hasHeaders ? { headers: normalizedHeaders.headers } : {}),
+    });
   } catch {
     return declineMobileLlm("unconfigured", "主机模型暂不可用");
   }

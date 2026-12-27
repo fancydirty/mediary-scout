@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { CloudCheck, ListOrdered, LockKeyhole, LogOut, Mail, QrCode, RefreshCw, Tv, UserRound } from "lucide-react";
+import { CloudCheck, LockKeyhole, LogOut, Mail, QrCode, RefreshCw, Tv, UserRound } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
@@ -161,8 +161,6 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       </div>}
       {warning === "soon" &&
         <p className="sync-warning" role="status">同步通行证还剩 {daysLeft} 天，可在「管理影院」中续费。</p>}
-      {s.holder && !!status.orders?.length && <SyncLine name="跨设备获取队列" icon={ListOrdered} disabled={disabled}
-        onClick={e => open("orders", e.currentTarget, status)}><span>{status.orders.length} 项</span></SyncLine>}
     </>;
   }
 

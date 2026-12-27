@@ -1,22 +1,26 @@
 import { isFreeLlmPreset, type AgentModelOptions, type AgentModelRoute } from "@media-track/workflow";
 import { isDemoMode } from "./demo-mode";
 import { resolveAndValidateLlmEndpoint } from "./llm-endpoint-guard";
-import { checkCodingPlan, getEnabledConnection, readModelCenter, type CenterSnapshot } from "./llm-model-center";
+import { getEnabledConnection, readModelCenter, type CenterSnapshot } from "./llm-model-center";
 import { activeModelRef, canServeAsFallback, type ModelRef, type ModelRole } from "./llm-providers";
-import { CENTER_SETTING, hasModelKeyStore, readCredential, type ModelRepository } from "./llm-vault";
+import { CENTER_SETTING, hasModelKeyStore, readCredentialPayload, type ModelRepository } from "./llm-vault";
 
 export interface ResolvedAgentModel extends AgentModelOptions {
   source: "db" | "env" | "free-preset" | "synced";
   connectionId?: string;
   routingRevision?: number;
-  shareWithMobile?: boolean;
 }
 
 async function resolveRef(repo: ModelRepository, accountId: string, { state }: CenterSnapshot, ref: ModelRef) {
   const c = getEnabledConnection(state, ref);
-  checkCodingPlan(c.baseURL, c.protocol, c.presetId);
-  const apiKey = await readCredential(repo, accountId, c);
-  const route: AgentModelRoute = { baseURL: c.baseURL, modelId: ref.modelId, protocol: c.protocol, ...(apiKey ? { apiKey } : {}) };
+  const { apiKey, customHeaders } = await readCredentialPayload(repo, accountId, c);
+  const hasHeaders = Object.keys(customHeaders).length > 0;
+  const route: AgentModelRoute = {
+    baseURL: c.baseURL,
+    modelId: ref.modelId,
+    ...(apiKey ? { apiKey } : {}),
+    ...(hasHeaders ? { customHeaders } : {}),
+  };
   return route;
 }
 
@@ -45,7 +49,6 @@ export async function resolveCenterRoute(repo: ModelRepository, accountId: strin
     const ref = activeModelRef(state.routing, role);
     if (!ref) return null;
     try {
-      const c = getEnabledConnection(state, ref);
       const primary = await resolveRef(repo, accountId, snapshot, ref);
       let fallback: AgentModelOptions["fallback"] | undefined;
       if (includeFallback) {
@@ -59,7 +62,7 @@ export async function resolveCenterRoute(repo: ModelRepository, accountId: strin
       }
       const result: ResolvedAgentModel = {
         ...primary, source: "db", connectionId: ref.connectionId, routingRevision: state.revision,
-        shareWithMobile: c.shareWithMobile, ...(fallback ? { fallback } : {}),
+        ...(fallback ? { fallback } : {}),
       };
       return Object.freeze(result);
     } catch (error) {

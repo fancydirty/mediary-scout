@@ -5,14 +5,11 @@ import {
   type ModelCatalogItem,
 } from "@media-track/workflow";
 import {
-  ANTHROPIC_API_VERSION,
-  CLAUDE_CODE_WIRE_USER_AGENT,
-  CLAUDE_CODE_WIRE_X_APP,
   FREE_LLM_PRESET,
   isKiloFreeModelId,
   isKiloPresetGateway,
-  isKimiCodingBaseUrl,
   isLegacyKiloFreeModelId,
+  sanitizeCustomHeaders,
 } from "@media-track/workflow/model-gate-shared";
 import { containsApiKey } from "../../../../lib/llm-providers";
 import { fetchPinnedLlmEndpoint } from "../../../../lib/llm-endpoint-guard";
@@ -36,35 +33,58 @@ function isZeroPrice(price: unknown): boolean {
     Number(price) === 0;
 }
 
+function isOfficialAnthropicV1Endpoint(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "api.anthropic.com" &&
+      (!parsed.port || parsed.port === "443") &&
+      (path === "/v1" || path === "/v1/models")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function containsAnySecret(text: string, secrets: readonly string[]): boolean {
+  return secrets.some((secret) => containsApiKey(text, secret));
+}
+
 /**
- * Live `/models` discovery endpoint (Cherry Studio / Open WebUI pattern):
- * lets Ollama, LM Studio, Volcengine Ark endpoints, and private OpenAI/Anthropic relays
+ * Live `/models` discovery endpoint:
+ * lets Ollama, LM Studio, Volcengine Ark endpoints, and private OpenAI-compatible relays
  * populate the searchable Model Center Combobox without hand-typing model IDs.
  */
 export async function POST(request: NextRequest) {
   await connection();
   const prepared = await prepareLlmRequest(request);
   if (prepared instanceof Response) return prepared;
-  const { checked: urlCheck, apiKey, keylessKilo, protocol } = prepared;
+  const { checked: urlCheck, apiKey, customHeaders, keylessKilo } = prepared;
   const isKiloGateway = isKiloPresetGateway(urlCheck.url, { allowModelsPath: true });
   const kiloFreeOnly = isKiloGateway && !apiKey;
-  const isAnthropic = protocol === "anthropic";
   const modelsEndpoint = urlCheck.url.endsWith("/models") ? urlCheck.url : `${urlCheck.url}/models`;
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "User-Agent": CLAUDE_CODE_WIRE_USER_AGENT,
   };
-  if (isAnthropic) {
-    headers["anthropic-version"] = ANTHROPIC_API_VERSION;
-    headers["x-app"] = CLAUDE_CODE_WIRE_X_APP;
-    if (apiKey) {
-      headers["x-api-key"] = apiKey;
-      if (isKimiCodingBaseUrl(urlCheck.url)) headers.Authorization = `Bearer ${apiKey}`;
-    }
-  } else if (apiKey) {
+  if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
     headers["api-key"] = apiKey;
   }
+  if (isOfficialAnthropicV1Endpoint(urlCheck.url)) {
+    headers["anthropic-version"] = "2023-06-01";
+    if (apiKey) headers["x-api-key"] = apiKey;
+  }
+  const safeCustomHeaders = sanitizeCustomHeaders(customHeaders);
+  for (const [key, value] of Object.entries(safeCustomHeaders)) {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === lower) delete headers[existing];
+    }
+    headers[key] = value;
+  }
+  const redactedSecrets = [apiKey, ...Object.values(safeCustomHeaders)].filter(Boolean);
 
   try {
     const res = await fetchPinnedLlmEndpoint(modelsEndpoint, urlCheck.pinned, {
@@ -105,7 +125,7 @@ export async function POST(request: NextRequest) {
       const rawId = item?.id ?? item?.name;
       if (typeof rawId !== "string") continue;
       const id = rawId.trim();
-      if (id.length > 256 || /[\x00-\x1f\x7f]/.test(id) || containsApiKey(id, apiKey)) continue;
+      if (id.length > 256 || /[\x00-\x1f\x7f]/.test(id) || containsAnySecret(id, redactedSecrets)) continue;
       if (!id || seen.has(id) || (isKiloGateway && isLegacyKiloFreeModelId(id))) continue;
       if (kiloFreeOnly && !isKiloFreeModelId(id)) {
         // Zero prices alone do not make an ID eligible on the keyless tab.
@@ -116,7 +136,7 @@ export async function POST(request: NextRequest) {
       const name = catalogMeta?.name || item.display_name || item.name || id;
       discovered.push({
         id,
-        name: typeof name === "string" && !containsApiKey(name, apiKey) ? name.slice(0, 256) : id,
+        name: typeof name === "string" && !containsAnySecret(name, redactedSecrets) ? name.slice(0, 256) : id,
         catalogMeta,
       });
       if (!kiloFreeOnly && discovered.length >= 200) break;

@@ -16,7 +16,8 @@ import {
   LLM_PROVIDER_PRESETS, type LlmConnectionDraft, type ModelCenterChange, type ModelRef,
 } from "./llm-providers";
 import {
-  getConnection, issueProbeProof, modelCenterView, protocolFor, readModelCenter, resolveConnectionDraft, updateModelCenter,
+  LEGACY_MINIMAX_ANTHROPIC_BASE_URL, MINIMAX_CHAT_BASE_URL, getConnection, issueProbeProof, modelCenterView,
+  readModelCenter, resolveConnectionDraft, updateModelCenter,
 } from "./llm-model-center";
 import { CENTER_SETTING, LEGACY_BACKUP, SECRET_PREFIX, conflict, readCredential, unavailable } from "./llm-vault";
 import { getAccountScopedSettings, getLlmConfig, resolveAgentModelConfig } from "./workflow-runtime";
@@ -72,12 +73,12 @@ async function verified(draft: LlmConnectionDraft, modelId = model) {
   return { modelId, enabled: true, source: "manual" as const, proof };
 }
 
-async function add(baseURL: string, apiKey: string, displayName: string, shareWithMobile = false, modelId = model) {
+async function add(baseURL: string, apiKey: string, displayName: string, modelId = model) {
   const draft: LlmConnectionDraft = {
-    expectedRevision: (await load()).state.revision, baseURL, protocol: protocolFor(baseURL),
+    expectedRevision: (await load()).state.revision, baseURL,
     credential: apiKey ? "replace" : "clear", apiKey,
   };
-  const view = await change({ ...draft, op: "save", presetId: "custom", displayName, shareWithMobile,
+  const view = await change({ ...draft, op: "save", presetId: "custom", displayName,
     models: [await verified(draft, modelId)] });
   return { connectionId: view.connections.at(-1)!.connectionId, modelId };
 }
@@ -88,18 +89,18 @@ async function select(ref: ModelRef | null) {
 }
 
 describe("credential and connection isolation", () => {
-  it("executes all 16 presets × keep / replace / clear / noApiKey without cross-connection key reuse", async () => {
-    expect(LLM_PROVIDER_PRESETS).toHaveLength(16);
+  it("executes all 15 presets × keep / replace / clear / noApiKey without cross-connection key reuse", async () => {
+    expect(LLM_PROVIDER_PRESETS).toHaveLength(15);
     const seen = new Set<string>();
     for (const preset of LLM_PROVIDER_PRESETS) {
       const baseURL = preset.baseURL || base;
       const modelId = preset.defaultModel || model;
       const keylessKilo = !!preset.noApiKey;
       const saved: LlmConnectionDraft = {
-        expectedRevision: (await load()).state.revision, baseURL, protocol: protocolFor(baseURL),
+        expectedRevision: (await load()).state.revision, baseURL,
         credential: "replace", apiKey: keyA, keylessKilo,
       };
-      const details = { op: "save" as const, presetId: preset.id, displayName: preset.label, shareWithMobile: false };
+      const details = { op: "save" as const, presetId: preset.id, displayName: preset.label };
       const view = await change({ ...details, ...saved, models: [await verified(saved, modelId)] });
       const connectionId = view.connections.at(-1)!.connectionId;
       for (const mode of ["keep", "replace", "noApiKey", "clear"] as const) {
@@ -144,7 +145,7 @@ describe("credential and connection isolation", () => {
       expect(value).toBeTruthy();
       expect(value).not.toContain(keyA);
     }
-    for (const name of ["baseURL", "connectionId", "protocol", "credentialRev"] as const) {
+    for (const name of ["baseURL", "connectionId", "credentialRev"] as const) {
       await expect(readCredential(repo, account, { ...c, [name]: name === "credentialRev" ? 2 : "changed" })).rejects.toThrow(unavailable);
     }
     await expect(readCredential(repo, "other-account", c)).rejects.toThrow(unavailable);
@@ -195,21 +196,20 @@ describe("credential and connection isolation", () => {
     expect(JSON.stringify([view, markup])).not.toMatch(/fixture-key-for-tenant|third-connection-key|secretRef|sealedSecret/);
   });
 
-  it("rejects a kept credential or replayed probe across path, port, protocol, key and model changes", async () => {
+  it("rejects a kept credential or replayed probe across path, port, key and model changes", async () => {
     await seed();
     const { state } = await load();
-    const draft: LlmConnectionDraft = { baseURL: base, protocol: "openai-compatible", credential: "keep",
+    const draft: LlmConnectionDraft = { baseURL: base, credential: "keep",
       connectionId: state.connections[0]!.connectionId, expectedRevision: state.revision };
     const item = await verified(draft);
     for (const patch of [{ baseURL: other }, { baseURL: base.replace("https:", "http:") },
-      { baseURL: base.replace(".test/", ".test:8443/") }, { baseURL: "https://unrelated.test/v1" }, { protocol: "anthropic" as const }]) {
-      await expect(resolveConnectionDraft(repo, account, { ...draft, ...patch })).rejects.toThrow("地址或协议");
+      { baseURL: base.replace(".test/", ".test:8443/") }, { baseURL: "https://unrelated.test/v1" }]) {
+      await expect(resolveConnectionDraft(repo, account, { ...draft, ...patch })).rejects.toThrow("地址已改变");
       expect((await resolveConnectionDraft(repo, account, { ...draft, ...patch, credential: "clear" })).apiKey).toBe("");
       await expect(change({ ...draft, ...patch, op: "save", displayName: "测试", presetId: "custom", models: [item],
-        shareWithMobile: false, credential: "replace", apiKey: keyB })).rejects.toThrow("失效");
+        credential: "replace", apiKey: keyB })).rejects.toThrow("失效");
     }
-    await expect(change({ ...draft, op: "save", displayName: "测试", presetId: "custom", models: [{ ...item, modelId: "other" }],
-      shareWithMobile: false })).rejects.toThrow("失效");
+    await expect(change({ ...draft, op: "save", displayName: "测试", presetId: "custom", models: [{ ...item, modelId: "other" }] })).rejects.toThrow("失效");
     await expect(change({ op: "delete", expectedRevision: 1, connectionId: draft.connectionId! })).rejects.toThrow("请先切换");
   });
 });
@@ -221,10 +221,10 @@ describe("profile CAS and usage routing", () => {
     const c = state.connections[0]!;
     const update = async (apiKey: string) => {
       const draft: LlmConnectionDraft = { expectedRevision: state.revision, connectionId: c.connectionId,
-        baseURL: c.baseURL, protocol: c.protocol, credential: "replace", apiKey };
+        baseURL: c.baseURL, credential: "replace", apiKey };
       const item = await verified(draft);
       return { ...draft, op: "save" as const, presetId: c.presetId, displayName: c.displayName,
-        shareWithMobile: false, models: [item] };
+        models: [item] };
     };
     const commands = await Promise.all([update("first-replacement"), update("second-replacement")]);
     const set = repo.compareAndSetAccountSettingsBatch!.bind(repo);
@@ -303,8 +303,8 @@ describe("profile CAS and usage routing", () => {
   it("never enables an unprobed model, and a retained or failed proof cannot survive a key rotation", async () => {
     const ref = await add(base, keyA, "A");
     const command = { op: "save" as const, connectionId: ref.connectionId, expectedRevision: 1, presetId: "custom",
-      baseURL: base, protocol: "openai-compatible" as const, credential: "replace" as const, apiKey: keyB,
-      displayName: "A", shareWithMobile: false, models: [{ modelId: model, source: "manual" as const, enabled: true }] };
+      baseURL: base, credential: "replace" as const, apiKey: keyB,
+      displayName: "A", models: [{ modelId: model, source: "manual" as const, enabled: true }] };
     await expect(change(command)).rejects.toThrow("先实测");
     const cleared = await change({ ...command, credential: "clear", models: [{ ...command.models[0]!, enabled: false }] });
     expect(cleared.connections[0]).toMatchObject({ hasApiKey: false, credentialRev: 2, apiKeyMask: null });
@@ -321,7 +321,7 @@ const okResponse = () => Response.json({ id: "fixture", model: "success",
 const call: LanguageModelV3CallOptions = { prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }] };
 const routeModel = (fetch: typeof globalThis.fetch) => createAgentModel({
   baseURL: base, apiKey: keyA, modelId: model,
-  fallback: { baseURL: other, apiKey: keyB, modelId: "standby", protocol: "openai-compatible", scope: "public" },
+  fallback: { baseURL: other, apiKey: keyB, modelId: "standby", scope: "public" },
   ssrfPolicy: { lookupImpl: publicDns }, fetch,
 }) as LanguageModelV3;
 
@@ -383,43 +383,48 @@ describe("one fallback before task output", () => {
   });
 });
 
-describe("authorized Cue mobile snapshot", () => {
-  it("publishes exactly one credential and replaces it on revocation, including a DNS-time race", async () => {
-    const a = await add("https://api.example.com/a", keyA, "默认", true);
-    const b = await add("https://api.example.com/b", keyB, "Cue", true);
-    const standby = await add("https://api.example.com/fallback", "backup-only-key", "备用", true);
-    const acquire = await add("https://api.example.com/patrol", "patrol-only-key", "找片", true);
-    const disabled = await add("https://api.example.com/private", "not-authorized", "未共享");
+describe("default cinema-wide sharing for public HTTPS models", () => {
+  it("publishes exactly the active Cue public HTTPS credential by default and swaps/revokes on route change", async () => {
+    const a = await add("https://api.example.com/a", keyA, "默认");
+    const b = await add("https://api.example.com/b", keyB, "Cue");
+    const standby = await add("https://api.example.com/fallback", "backup-only-key", "备用");
+    const acquire = await add("https://api.example.com/patrol", "patrol-only-key", "找片");
+    const localOnly = await add("http://127.0.0.1:11434/v1", "not-for-mobile", "本机");
     const routing = { defaultRef: a, overrides: { cue: b, acquire }, fallbackRef: standby, enabled: true };
     await change({ op: "route", expectedRevision: 5, routing });
     const values = await loadPrimaryMobileSettings(repo, account, null);
     const exported = values.get(MOBILE_SYNCED_LLM_SETTING_KEY)!;
     expect(parseMobileSyncedLlm(exported)).toMatchObject({ mode: "synced_primary", baseUrl: "https://api.example.com/b", apiKey: keyB });
-    expect(exported).not.toMatch(/fixture-key-for-tenant-A|backup-only|patrol-only|not-authorized|connectionId|secretRef/);
+    expect(exported).not.toMatch(/fixture-key-for-tenant-A|backup-only|patrol-only|not-for-mobile|connectionId|secretRef/);
     expect(exported.split(keyB)).toHaveLength(2);
     setLlmEndpointTestHooksForTests({ lookupImpl: async () => {
-      await change({ op: "route", expectedRevision: 6, routing: { ...routing, overrides: { cue: disabled } } });
+      await change({ op: "route", expectedRevision: 6, routing: { ...routing, overrides: { cue: localOnly } } });
       return publicDns();
     } });
     const revoked = await buildMobileLlm(repo, account);
-    expect(revoked).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(revoked).toMatchObject({ mode: "kilo_free" });
     expect(revoked.apiKey).toBeUndefined();
-    // The steady-state refusal must also hold with stable public DNS and
-    // no concurrent revision change.
     setLlmEndpointTestHooksForTests({ lookupImpl: publicDns });
-    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
   });
 
   it.each([
     ["http://127.0.0.1:11434/v1", keyA, "private_primary_endpoint"],
-    ["https://api.anthropic.com/v1", keyA, "incompatible_protocol"],
     ["https://relay.example.com/v1", "k".repeat(4097), "incompatible_credential"],
   ])("publishes a safe v1 fallback for %s", async (url, key, reason) => {
-    await select(await add(url, key, "主机", true));
+    await select(await add(url, key, "主机"));
     const result = await buildMobileLlm(repo, account);
     expect(parseMobileSyncedLlm(result)).toMatchObject({ mode: "kilo_free", fallbackReason: reason });
     expect(JSON.stringify(result)).not.toContain(key);
     expect(JSON.stringify(result)).not.toContain(url);
+  });
+
+  it("shares official Anthropic HTTPS endpoint by default over Chat Completions", async () => {
+    await select(await add("https://api.anthropic.com/v1", keyA, "Claude", "claude-sonnet-5-5"));
+    const result = await buildMobileLlm(repo, account);
+    expect(parseMobileSyncedLlm(result)).toMatchObject({
+      mode: "synced_primary", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5", apiKey: keyA,
+    });
   });
 
   it("rejects mixed public/private DNS, environment secrets and unpaired residual keys", async () => {
@@ -432,14 +437,14 @@ describe("authorized Cue mobile snapshot", () => {
     await repo.setAccountSetting(account, "llm_api_key", "unpaired");
     expect((await load()).state.needsConfirmation).toBe(true);
     expect((await resolveAgentModelConfig(settings())).apiKey).toBe("environment-only");
-    await select(await add("https://relay.example.com/v1", "k".repeat(4096), "边界", true));
+    await select(await add("https://relay.example.com/v1", "k".repeat(4096), "边界"));
     expect((await buildMobileLlm(repo, account)).apiKey).toHaveLength(4096);
     setLlmEndpointTestHooksForTests({ lookupImpl: async () => [...await publicDns(), { address: "10.1.1.1", family: 4 }] });
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
   });
 });
 
-it("round-trips only the authorized Cue route over the encrypted v2 mailbox and revokes it on the next cycle", async () => {
+it("round-trips the active public Cue route over the encrypted v2 mailbox and replaces it when switched to local-only", async () => {
   const { managedFixture } = await import("./sync/test-worker");
   const { EnvelopeReplicaAdapter, runSyncCycle, openSyncRecord } = await import("@media-track/workflow/sync");
   const { createMemoryReplicaStore } = await import("../../../packages/workflow/src/mobile-testing/index.js");
@@ -448,9 +453,9 @@ it("round-trips only the authorized Cue route over the encrypted v2 mailbox and 
     const host = site.device("nas");
     repo = host.repo;
     await host.start();
-    const general = await add("https://api.example.com/general", keyA, "通用", false);
-    const cue = await add("https://api.example.com/assistant", keyB, "手机", true);
-    const backup = await add("https://api.example.com/b", "standby-not-on-phone", "回退", true);
+    const general = await add("https://api.example.com/general", keyA, "通用");
+    const cue = await add("https://api.example.com/assistant", keyB, "手机");
+    const backup = await add("https://api.example.com/b", "standby-not-on-phone", "回退");
     const routing = { defaultRef: general, enabled: true, overrides: { cue }, fallbackRef: backup };
     await change({ op: "route", expectedRevision: 3, routing });
     expect(await host.local.getAccountSetting(account, CENTER_SETTING)).toBeTruthy();
@@ -471,13 +476,12 @@ it("round-trips only the authorized Cue route over the encrypted v2 mailbox and 
     expect(wire.some(row => row.ct.includes(keyB))).toBe(false);
     const plain = JSON.stringify(await Promise.all(wire.map(row => openSyncRecord(grant.keys, row))));
     for (const secret of [keyA, "standby-not-on-phone", SECRET_PREFIX, CENTER_SETTING]) expect(plain).not.toContain(secret);
-    const connection = getConnection((await load()).state, cue.connectionId);
-    await change({ op: "save", expectedRevision: 4, connectionId: connection.connectionId,
-      displayName: connection.displayName, presetId: connection.presetId, baseURL: connection.baseURL, protocol: connection.protocol,
-      credential: "keep", models: [{ modelId: model, enabled: true, source: "manual" }], shareWithMobile: false });
+    const localOnly = await add("http://127.0.0.1:11434/v1", "local-secret", "本机");
+    await change({ op: "route", expectedRevision: (await load()).state.revision, routing: { ...routing, overrides: { cue: localOnly } } });
     const next = await pull();
-    expect(next).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+    expect(next).toMatchObject({ mode: "kilo_free", fallbackReason: "private_primary_endpoint" });
     expect(next.apiKey).toBeUndefined();
+    const connection = getConnection((await load()).state, cue.connectionId);
     expect(await readCredential(repo, account, connection)).toBe(keyB);
     repo = new InMemoryWorkflowRepository();
   } finally { await site.close(); }
@@ -575,9 +579,9 @@ it.skipIf(!testAdmin)("migrates and rotates an encrypted Postgres profile atomic
   }
 }, 20000);
 
-it("observes a revocation while the other mobile snapshots are still being built", async () => {
-  const a = await add("https://api.example.com/shared", keyA, "手机", true);
-  const b = await add("https://api.example.com/local", keyB, "本机");
+it("observes a route switch while the other mobile snapshots are still being built", async () => {
+  const a = await add("https://api.example.com/shared", keyA, "手机");
+  const b = await add("http://127.0.0.1:11434/v1", keyB, "本机");
   await select(a);
   const read = repo.getAccountSetting.bind(repo);
   let reads = 0;
@@ -594,7 +598,7 @@ it("observes a revocation while the other mobile snapshots are still being built
     return [];
   });
   const payload = (await loadPrimaryMobileSettings(repo, account, null)).get(MOBILE_SYNCED_LLM_SETTING_KEY);
-  expect(parseMobileSyncedLlm(payload)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
+  expect(parseMobileSyncedLlm(payload)).toMatchObject({ mode: "kilo_free" });
   expect(payload).not.toContain(keyA);
 });
 
@@ -617,32 +621,58 @@ describe("Stage 5a polish regressions", () => {
     expect(view.revision).toBe(3);
   });
 
-  it("preserves explicit anthropic protocol on model-only legacy updates for custom relays", async () => {
-    const relay = "https://custom-relay.example.com/v1";
+  it("losslessly migrates legacy kimi-coding, minimax anthropic URL, and old anthropic-AAD sealed credentials with zero key loss", async () => {
     const { randomUUID } = await import("node:crypto");
-    const { withModelKey, credentialPurpose } = await import("./llm-vault");
+    const { withModelKey } = await import("./llm-vault");
     const { seal } = await import("./sync/v2-protection");
-    const connectionId = randomUUID();
-    const secretRef = randomUUID();
-    const conn = {
-      connectionId, presetId: "custom", displayName: "自定义 Anthropic", baseURL: relay,
-      protocol: "anthropic" as const, hasApiKey: true, apiKeyMask: "••••nt-A",
-      credentialRev: 1, secretRef, shareWithMobile: false, updatedAt: Date.now(), legacy: true,
-      models: [{ modelId: "claude-a", enabled: true, source: "legacy" as const }],
+    const kimiId = randomUUID();
+    const kimiRef = randomUUID();
+    const miniId = randomUUID();
+    const miniRef = randomUUID();
+    const kimiLegacy = {
+      connectionId: kimiId, presetId: "kimi-coding", displayName: "Kimi Coding Plan",
+      baseURL: "https://api.kimi.com/coding/v1", protocol: "anthropic" as const,
+      hasApiKey: true, apiKeyMask: "••••nt-A", credentialRev: 1, secretRef: kimiRef,
+      shareWithMobile: false, updatedAt: Date.now(), legacy: true,
+      models: [{ modelId: "k3.2-flash", enabled: true, source: "legacy" as const }],
     };
-    const sealed = await withModelKey(repo, account, true, (key, purpose) =>
-      seal(key, purpose(credentialPurpose(conn, secretRef)), keyA));
-    await repo.setAccountSetting(account, SECRET_PREFIX + secretRef, sealed);
+    const miniLegacy = {
+      connectionId: miniId, presetId: "minimax", displayName: "MiniMax",
+      baseURL: LEGACY_MINIMAX_ANTHROPIC_BASE_URL, protocol: "anthropic" as const,
+      hasApiKey: true, apiKeyMask: "••••nt-B", credentialRev: 1, secretRef: miniRef,
+      shareWithMobile: true, updatedAt: Date.now(),
+      models: [{ modelId: "MiniMax-M3.1-Flash", enabled: true, source: "preset" as const }],
+    };
+    const kimiSealed = await withModelKey(repo, account, true, (key, purpose) =>
+      seal(key, purpose(["credential", kimiLegacy.connectionId, kimiLegacy.credentialRev, "anthropic", kimiLegacy.baseURL, kimiRef]), keyA));
+    const miniSealed = await withModelKey(repo, account, true, (key, purpose) =>
+      seal(key, purpose(["credential", miniLegacy.connectionId, miniLegacy.credentialRev, "anthropic", miniLegacy.baseURL, miniRef]), keyB));
+    await repo.setAccountSetting(account, SECRET_PREFIX + kimiRef, kimiSealed);
+    await repo.setAccountSetting(account, SECRET_PREFIX + miniRef, miniSealed);
     await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
-      v: 1, revision: 1, connections: [conn],
-      routing: { defaultRef: { connectionId, modelId: "claude-a" }, enabled: false, overrides: {}, fallbackRef: null },
+      v: 1, revision: 3, connections: [kimiLegacy, miniLegacy],
+      routing: { defaultRef: { connectionId: kimiId, modelId: "k3.2-flash" }, enabled: false, overrides: {}, fallbackRef: null },
     }));
-    await writeLlmConfig(repo, account, { modelId: "claude-b" }, "agent");
+
     const after = (await load()).state;
-    expect(after.connections).toHaveLength(1);
-    expect(after.connections[0]!.protocol).toBe("anthropic");
-    expect(await readCredential(repo, account, after.connections[0]!)).toBe(keyA);
-    expect(after.routing.defaultRef).toEqual({ connectionId, modelId: "claude-b" });
+    expect(after.connections).toHaveLength(2);
+    const kimiNorm = getConnection(after, kimiId);
+    expect(kimiNorm).toMatchObject({ presetId: "custom", displayName: "我的 Kimi", baseURL: "https://api.kimi.com/coding/v1", protocol: "openai-compatible" });
+    expect("shareWithMobile" in kimiNorm).toBe(false);
+    expect(await readCredential(repo, account, kimiNorm)).toBe(keyA);
+
+    const miniNorm = getConnection(after, miniId);
+    expect(miniNorm).toMatchObject({ presetId: "minimax", baseURL: MINIMAX_CHAT_BASE_URL, protocol: "openai-compatible" });
+    expect(await readCredential(repo, account, miniNorm)).toBe(keyB);
+
+    // Public view never leaks legacy AAD markers or shareWithMobile.
+    const viewJson = JSON.stringify(modelCenterView(after));
+    expect(viewJson).not.toMatch(/legacyProtocol|legacyBaseURL|shareWithMobile|kimi-coding|Kimi Coding Plan/);
+
+    // Legacy model-only update still preserves migrated key.
+    await writeLlmConfig(repo, account, { modelId: "k3.1-pro" }, "agent");
+    expect((await resolveAgentModelConfig(settings())).apiKey).toBe(keyA);
+    expect((await resolveAgentModelConfig(settings())).modelId).toBe("k3.1-pro");
   });
 
   it("no-ops on empty agent LLM patches without advancing revision, and runs production writeLlmConfig with keystore", async () => {
@@ -660,7 +690,7 @@ describe("Stage 5a polish regressions", () => {
 
   it("loads the vault key once when verifying multiple probe proofs in one save", async () => {
     const draft: LlmConnectionDraft = {
-      expectedRevision: (await load()).state.revision, baseURL: base, protocol: "openai-compatible",
+      expectedRevision: (await load()).state.revision, baseURL: base,
       credential: "replace", apiKey: keyA,
     };
     const resolved = await resolveConnectionDraft(repo, account, draft);
@@ -670,7 +700,7 @@ describe("Stage 5a polish regressions", () => {
       proof: await issueProbeProof(repo, account, draft, resolved, modelId, { ok: true, latencyMs: 5, at: Date.now() }),
     })));
     const get = vi.spyOn(repo, "getAccountSetting");
-    await change({ ...draft, op: "save", presetId: "custom", displayName: "批量实测", shareWithMobile: false, models });
+    await change({ ...draft, op: "save", presetId: "custom", displayName: "批量实测", models });
     const vaultKeyReads = get.mock.calls.filter(([, key]) => key === "llm_vault_key_v1").length;
     // One load for batch proof verification + one load for staging the new credential.
     expect(vaultKeyReads).toBe(2);
@@ -696,65 +726,51 @@ describe("Stage 5a polish regressions", () => {
     expect((await load()).state.connections[0]!.connectionId).toBe(first[0]!.connectionId);
   });
 
-  it.each(["migrate", "agent", "migrated-auto"] as const)("requires a deliberate grant for %s and withdraws the old snapshot", async mode => {
+  it.each(["migrate", "agent", "migrated-legacy-flag"] as const)("publishes public HTTPS migrated route %s by default while clearing legacy shareWithMobile field", async mode => {
     const baseURL = "https://api.example.com/tenant-A/v1";
     if (mode === "agent") await writeLlmConfig(repo, account, { baseURL, modelId: model, apiKey: keyA }, "agent");
     else await seed(baseURL);
     const { state } = await load();
-    if (mode === "migrated-auto") {
-      state.connections[0]!.shareWithMobile = true;
-      await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify(state));
+    if (mode === "migrated-legacy-flag") {
+      await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
+        ...state,
+        connections: state.connections.map(c => ({ ...c, shareWithMobile: false })),
+      }));
     }
     const migrated = (await load()).state.connections[0]!;
-    expect(migrated.legacy).toBe(true);
-    expect(migrated.shareWithMobile).toBe(false);
-    if (mode === "migrated-auto") expect(modelCenterView((await load()).state).connections[0]).toMatchObject({ mobileReviewRequired: true });
-    const share = async (shareWithMobile: boolean) => change({
-      op: "save", expectedRevision: (await load()).state.revision, connectionId: migrated.connectionId,
-      presetId: migrated.presetId, displayName: migrated.displayName, baseURL,
-      protocol: migrated.protocol, credential: "keep", shareWithMobile,
-      models: migrated.models.map(({ modelId, enabled, source }) => ({ modelId, enabled, source })),
-    });
-    const declined = async () => {
-      const result = await buildMobileLlm(repo, account);
-      expect(result).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
-      expect(result).not.toHaveProperty("apiKey");
-      expect(JSON.stringify(result)).not.toContain(baseURL);
-    };
-    await declined();
-    await share(true);
+    expect("shareWithMobile" in migrated).toBe(false);
+    expect("mobileReviewRequired" in modelCenterView((await load()).state).connections[0]!).toBe(false);
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "synced_primary", baseUrl: baseURL, apiKey: keyA });
-    await share(false);
-    await declined();
   });
 
-  it("never treats an unmigrated public DB slot as consent, even without a key store", async () => {
+  it("does not publish an unmigrated legacy DB slot without a model-center connection", async () => {
     const baseURL = "https://api.example.com/v1";
     await seed(baseURL);
     vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
     const resolved = await resolveAgentModelConfig(settings(), "cue", process.env, false);
-    expect(resolved).toMatchObject({ source: "db", shareWithMobile: false, baseURL, apiKey: keyA });
+    expect(resolved).toMatchObject({ source: "db", baseURL, apiKey: keyA });
     const lookupImpl = vi.fn(publicDns);
     setLlmEndpointTestHooksForTests({ lookupImpl });
     expect(await buildMobileLlm(repo, account)).toMatchObject({ mode: "kilo_free", fallbackReason: "sharing_disabled" });
     expect(lookupImpl).not.toHaveBeenCalled();
   });
 
-  it.each(["a", "b"])("does not carry consent across rotation or a new tenant %s", async tenant => {
-    const ref = await add("https://api.example.com/a", keyA, "A", true);
+  it("publishes rotated key for the active public HTTPS route by default", async () => {
+    const ref = await add("https://api.example.com/a", keyA, "A");
     await select(ref);
-    const draft = { ...ref, expectedRevision: 2, baseURL: "https://api.example.com/" + tenant,
-      protocol: "openai-compatible" as const, credential: "replace" as const, apiKey: keyB };
+    const draft = { ...ref, expectedRevision: 2, baseURL: "https://api.example.com/b",
+      credential: "replace" as const, apiKey: keyB };
     const { modelId: _id, ...command } = draft;
-    const result = await change({ ...command, op: "save", displayName: "A", presetId: "custom", shareWithMobile: true,
+    await change({ ...command, op: "save", displayName: "A", presetId: "custom",
       models: [await verified(command)] });
-    expect(result.connections[0]?.shareWithMobile).toBe(false);
-    expect((await buildMobileLlm(repo, account)).apiKey).toBeUndefined();
+    expect(await buildMobileLlm(repo, account)).toMatchObject({
+      mode: "synced_primary", baseUrl: "https://api.example.com/b", apiKey: keyB,
+    });
     expect((await resolveAgentModelConfig(settings())).apiKey).toBe(keyB);
   });
 
-  it("withdraws even an explicitly authorized route while public DNS is unverified", async () => {
-    await select(await add("https://api.example.com/shared", keyA, "手机", true));
+  it("withdraws a public route while DNS is unverified", async () => {
+    await select(await add("https://api.example.com/shared", keyA, "手机"));
     for (const lookupImpl of [async () => { throw new Error("offline"); }, async () => [{ address: "198.18.0.45", family: 4 }]]) {
       setLlmEndpointTestHooksForTests({ lookupImpl });
       const result = await buildMobileLlm(repo, account);
@@ -775,8 +791,42 @@ describe("Stage 5a polish regressions", () => {
 });
 
 describe("R2.03 durable credential lifecycle", () => {
+  it("never exposes saved customHeader values in modelCenterView and preserves them across read/route", async () => {
+    const draft: LlmConnectionDraft = {
+      expectedRevision: (await load()).state.revision,
+      baseURL: base,
+      credential: "replace",
+      apiKey: keyA,
+      customHeadersIntent: "replace",
+      customHeaders: { "User-Agent": "PrivateClient/9.9", "x-tenant-token": "super-secret-header-value" },
+    };
+    const item = await verified(draft);
+    const saved = await change({
+      ...draft, op: "save", presetId: "custom", displayName: "自定义头网关", activate: true, models: [item],
+    });
+    expect(saved.routing.defaultRef).toEqual({ connectionId: saved.connections[0]!.connectionId, modelId: model });
+    expect(saved.connections[0]!.customHeaderNames).toEqual(["User-Agent", "x-tenant-token"]);
+    const raw = await repo.getAccountSetting(account, CENTER_SETTING);
+    expect(raw).not.toContain("super-secret-header-value");
+    expect(JSON.stringify(saved)).not.toContain("super-secret-header-value");
+    expect(JSON.stringify(saved)).not.toContain("PrivateClient/9.9");
+    const resolved = await resolveAgentModelConfig(settings());
+    expect(resolved.customHeaders).toEqual({ "User-Agent": "PrivateClient/9.9", "x-tenant-token": "super-secret-header-value" });
+    // Modifying a custom header invalidates the proof.
+    await expect(change({
+      ...draft,
+      expectedRevision: saved.revision,
+      connectionId: saved.connections[0]!.connectionId,
+      op: "save",
+      presetId: "custom",
+      displayName: "自定义头网关",
+      customHeaders: { "User-Agent": "Changed/1.0" },
+      models: [item],
+    })).rejects.toThrow("失效");
+  });
+
   it("never regenerates a missing vault key or falls back to the environment", async () => {
-    const ref = await add("https://api.example.com/a", keyA, "A", true);
+    const ref = await add("https://api.example.com/a", keyA, "A");
     await select(ref);
     const dir = join(root, ".model-center-keys");
     const [name] = await readdir(dir);
@@ -806,8 +856,7 @@ describe("R2.03 durable credential lifecycle", () => {
     const ref = await add(base, keyA, "original");
     const before = await load();
     await expect(change({ op: "save", connectionId: ref.connectionId, expectedRevision: before.state.revision, presetId: "custom",
-      displayName: "original", baseURL: base, protocol: "openai-compatible", credential: "keep", shareWithMobile: false,
-      models: [] })).rejects.toThrow("保留");
+      displayName: "original", baseURL: base, credential: "keep", models: [] })).rejects.toThrow("保留");
     expect((await load()).raw).toBe(before.raw);
   });
 });
@@ -874,8 +923,113 @@ describe("R2.05 fallback freezes at the task boundary", () => {
   it("does not cross from a keyless free pool into a paid route", async () => {
     const transport = vi.fn(async () => Response.json({ error: { code: 429, message: "busy" } }, { status: 429 }));
     const free = createAgentModel({ ...FREE_LLM_PRESET, fetch: transport, ssrfPolicy: { lookupImpl: publicDns },
-      fallback: { baseURL: other, apiKey: keyB, modelId: model, protocol: "openai-compatible", scope: "public" } }) as LanguageModelV3;
+      fallback: { baseURL: other, apiKey: keyB, modelId: model, scope: "public" } }) as LanguageModelV3;
     await expect(free.doGenerate(call)).rejects.toThrow();
     expect(transport).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OCR hardening regressions", () => {
+  it("activates the explicit activateModelId and rejects unenabled or unproved targets", async () => {
+    const draft: LlmConnectionDraft = {
+      expectedRevision: (await load()).state.revision,
+      baseURL: base,
+      credential: "replace",
+      apiKey: keyA,
+    };
+    const mA = await verified(draft, "model-a");
+    const mB = await verified(draft, "model-b");
+    const saved = await change({
+      ...draft, op: "save", presetId: "custom", displayName: "多模型网关",
+      activate: true, activateModelId: "model-b",
+      models: [mA, mB],
+    });
+    expect(saved.routing.defaultRef).toEqual({ connectionId: saved.connections[0]!.connectionId, modelId: "model-b" });
+
+    await expect(change({
+      expectedRevision: saved.revision, connectionId: saved.connections[0]!.connectionId,
+      baseURL: base, credential: "keep",
+      op: "save", presetId: "custom", displayName: "多模型网关",
+      activate: true, activateModelId: "model-c",
+      models: [{ modelId: "model-a", enabled: true, source: "manual" }, { modelId: "model-b", enabled: true, source: "manual" }],
+    })).rejects.toThrow("未启用");
+  });
+
+  it("migrates legacy MiniMax URL only for stored protocol=anthropic, clears stale probes & affected fallbackRef, and handles legacy single-slot migration", async () => {
+    const { randomUUID } = await import("node:crypto");
+    const chatId = randomUUID();
+    const antId = randomUUID();
+    await repo.setAccountSetting(account, CENTER_SETTING, JSON.stringify({
+      v: 1, revision: 1,
+      connections: [
+        {
+          connectionId: chatId, presetId: "minimax", displayName: "MiniMax Chat",
+          baseURL: LEGACY_MINIMAX_ANTHROPIC_BASE_URL, protocol: "openai-compatible",
+          hasApiKey: false, apiKeyMask: null, credentialRev: 1, secretRef: null, updatedAt: Date.now(),
+          models: [{ modelId: "MiniMax-M3.1-Flash", enabled: true, source: "preset", probe: { ok: true, latencyMs: 12, at: Date.now() } }],
+        },
+        {
+          connectionId: antId, presetId: "minimax", displayName: "MiniMax Old",
+          baseURL: LEGACY_MINIMAX_ANTHROPIC_BASE_URL, protocol: "anthropic",
+          hasApiKey: false, apiKeyMask: null, credentialRev: 1, secretRef: null, updatedAt: Date.now(),
+          models: [{ modelId: "MiniMax-M3", enabled: true, source: "preset", probe: { ok: true, latencyMs: 15, at: Date.now() } }],
+        },
+      ],
+      routing: {
+        defaultRef: { connectionId: chatId, modelId: "MiniMax-M3.1-Flash" },
+        enabled: true, overrides: {},
+        fallbackRef: { connectionId: antId, modelId: "MiniMax-M3" },
+      },
+    }));
+
+    const after = (await load()).state;
+    const chatConn = getConnection(after, chatId);
+    expect(chatConn.baseURL).toBe(LEGACY_MINIMAX_ANTHROPIC_BASE_URL);
+    expect(chatConn.models[0]!.probe?.ok).toBe(true);
+
+    const antConn = getConnection(after, antId);
+    expect(antConn.baseURL).toBe(MINIMAX_CHAT_BASE_URL);
+    expect(antConn.protocol).toBe("openai-compatible");
+    expect(antConn.models[0]!.probe).toBeUndefined();
+    expect(after.routing.fallbackRef).toBeNull();
+
+    // Legacy single-slot migration maps LEGACY_MINIMAX_ANTHROPIC_BASE_URL before preset detection & sealing.
+    repo = new InMemoryWorkflowRepository();
+    await seed(LEGACY_MINIMAX_ANTHROPIC_BASE_URL, keyA, "MiniMax-M3.1-Flash");
+    const migrated = (await load()).state.connections[0]!;
+    expect(migrated.presetId).toBe("minimax");
+    expect(migrated.baseURL).toBe(MINIMAX_CHAT_BASE_URL);
+    expect(await readCredential(repo, account, migrated)).toBe(keyA);
+  });
+
+  it("blocks secrets pasted into header names and guards header-only connections during legacy model switches", async () => {
+    const draft: LlmConnectionDraft = {
+      expectedRevision: (await load()).state.revision,
+      baseURL: base,
+      credential: "replace",
+      apiKey: keyA,
+      customHeadersIntent: "replace",
+      customHeaders: { [`x-${keyA}`]: "val" },
+    };
+    await expect(change({
+      ...draft, op: "save", presetId: "custom", displayName: "泄密测试",
+      models: [await verified(draft)],
+    })).rejects.toThrow("请求头名称");
+
+    // Header-only connection (hasApiKey: false, customHeaderNames present)
+    const headerOnly: LlmConnectionDraft = {
+      expectedRevision: (await load()).state.revision,
+      baseURL: base,
+      credential: "clear",
+      customHeadersIntent: "replace",
+      customHeaders: { "x-only-auth": "hdr-token-only-1234" },
+    };
+    const saved = await change({
+      ...headerOnly, op: "save", presetId: "custom", displayName: "仅请求头",
+      activate: true, models: [await verified(headerOnly, "model-one")],
+    });
+    expect(saved.connections[0]!.hasApiKey).toBe(false);
+    expect(saved.connections[0]!.customHeaderNames).toEqual(["x-only-auth"]);
+    await expect(writeLlmConfig(repo, account, { modelId: "model-two" }, "agent")).rejects.toThrow("模型中心");
   });
 });

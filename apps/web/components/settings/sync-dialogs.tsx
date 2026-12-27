@@ -5,7 +5,7 @@ import { Check, ChevronRight, Mail, MonitorSmartphone, RefreshCw, ShieldCheck } 
 import { classifyDevicePresence, PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { Button } from "../ui/button";
 import { SyncLine, SyncPage as Summary, SyncSheet } from "./sync-ui";
-import { DriveChoices, DriveSharing, ManageCinema, OrderQueue } from "./sync-management";
+import { DriveChoices, DriveSharing, ManageCinema } from "./sync-management";
 import type { AccountView, DriveChoice, ManagedAction } from "../../lib/sync/v2-actions";
 import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { EmailCode } from "./sync-otp";
@@ -203,7 +203,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const proof = useRef<{ id: string; scope: string } | null>(null);
   const safe = useRef<HTMLButtonElement>(null);
   const read = start === "consent" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
-    start === "account" || start === "roster" || start === "checkout" || start === "orders" || start === "sharing";
+    start === "account" || start === "roster" || start === "checkout" || start === "sharing";
   const active = useRef(true);
   const disabled = !!busy;
   const progress = s && ["join-viewer", "preview", "join", "redeem"].includes(busy) && <JoinProgress key={busy + s.scope} scope={s.scope} />;
@@ -524,14 +524,14 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const safeAction = remove ? "保留账号" : "取消";
   switch (step) {
     case "account": return <ManageCinema s={s} />;
-    case "orders": case "sharing": {
+    case "sharing": {
       if (!s.holder || !account || account.scope !== s.scope || !account.mayRequestOwnDeletion) {
-        return <Summary title={step === "sharing" ? "网盘共享" : "跨设备获取队列"}
+        return <Summary title="网盘共享"
           body={error ? "暂时无法读取，请稍后重试。" : "正在核对影院状态…"}>
           {error && <Button onClick={() => void run({ op: "read" })}>重新读取</Button>}
         </Summary>;
       }
-      return step === "orders" ? <OrderQueue account={account} /> : <DriveSharing account={account} />;
+      return <DriveSharing account={account} />;
     }
     case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
     case "quick": {
@@ -881,7 +881,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
     case "privacy": return <Summary title="数据与隐私">
       <SyncLine name="加密同步" hint="片库、进度、共享字幕、Cue 偏好和允许共享的当前对话模型。" />
-      <SyncLine name="仅在此设备" hint="聊天原文、附件、图片缓存、未共享的服务商凭据。" />
+      <SyncLine name="仅在此设备" hint="聊天原文、附件、图片缓存、仅本机可用的服务商凭据。" />
       <SyncLine name="仅在主机" hint="私有连接器、局域网模型、字幕服务密钥。" />
     </Summary>;
     case "help": return <Summary title="登录同一座影院"

@@ -31,7 +31,7 @@ export class AgentContentFilterError extends Error {
 
 /** The actionable, model-agnostic message shown when the agent's LLM call fails auth. */
 export const LLM_AUTH_GUIDANCE =
-  "AI 模型鉴权失败(401):主机用户请到 设置 → 影伴与模型 → 模型中心 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)；成员请联系影院主机。";
+  "AI 模型鉴权失败（401）：主机用户请到「设置 → 影伴与模型 → 模型中心」检查密钥是否有效、模型是否有权限；成员请联系影院主机。";
 
 /**
  * Shown when the agent's LLM calls exhaust the AI SDK's retries on 429.

@@ -3,14 +3,11 @@ import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { LLM_PROVIDER_PRESETS, detectLlmProviderPreset, isMobileLlmCredential, type ModelCenterView, type ProviderConnection } from "../lib/llm-providers";
-import { LlmConfigForm, ModelPicker, ProviderList, assignedRoute, filterProviders, isCueShareable } from "./llm-config-form";
-import { sharingLabel } from "./model-brand";
+import { LlmConfigForm, ModelPicker, ProviderList, assignedRoute, filterProviders } from "./llm-config-form";
 import { ModelCenterEditor } from "./model-center-editor";
 
 vi.mock("../app/actions", () => ({ updateModelCenterAction: vi.fn() }));
 vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
-// Render the portal contents for these server-side form tests. Real focus
-// handling and navigation are exercised in Chromium.
 vi.mock("./ui/dialog", () => {
   const pass = ({ children }: { children: ReactNode }) => children;
   return { Dialog: pass, DialogContent: pass, DialogTitle: pass, DialogDescription: pass, DialogClose: pass };
@@ -20,47 +17,76 @@ const kiloBaseURL = "https://api.kilo.ai/api/gateway";
 const noop = () => {};
 function connection(id: string): ProviderConnection {
   const preset = LLM_PROVIDER_PRESETS.find(p => p.id === id)!;
-  return { connectionId: id, presetId: id, displayName: preset.label, baseURL: preset.baseURL,
-    protocol: preset.protocol ?? "openai-compatible", hasApiKey: !preset.keyOptional,
-    apiKeyMask: preset.keyOptional ? null : "sk-••••test", credentialRev: 2, updatedAt: 1, shareWithMobile: false,
-    models: [{ modelId: preset.defaultModel || "mine", enabled: true, source: "preset" }] };
+  return {
+    connectionId: id,
+    presetId: id,
+    displayName: preset.label,
+    baseURL: preset.baseURL || "https://relay.example.com/v1",
+    protocol: "openai-compatible",
+    hasApiKey: !preset.keyOptional,
+    apiKeyMask: preset.keyOptional ? null : "sk-••••test",
+    credentialRev: 2,
+    updatedAt: 1,
+    models: [{ modelId: preset.defaultModel || "mine", enabled: true, source: "preset" }],
+  };
 }
 const connections = LLM_PROVIDER_PRESETS.map(p => connection(p.id));
-const initialView: ModelCenterView = { revision: 2, connections, routing: {
-  defaultRef: { connectionId: "deepseek", modelId: "deepseek-flash" }, enabled: true, overrides: {}, fallbackRef: null,
-} };
+const initialView: ModelCenterView = {
+  revision: 2,
+  connections,
+  routing: {
+    defaultRef: { connectionId: "deepseek", modelId: "deepseek-flash" },
+    enabled: true,
+    overrides: {},
+    fallbackRef: null,
+  },
+};
 
-describe("independent model center", () => {
-  it("keeps the current banner, real brand art and three views without an inline provider or route form", () => {
+describe("minimal model center", () => {
+  it("keeps the banner, real brand art, 3-column table, and single routing row with zero legacy jargon", () => {
     const html = renderToStaticMarkup(createElement(LlmConfigForm, { initialView, onBack: noop }));
     expect(html).toContain('class="model-banner"');
     expect(html).toContain('viewBox="0 0 600 185"');
     expect(html.match(/stroke="url\(#/g)).toHaveLength(39);
-    for (const label of ["返回设置", "当前通用模型", "切换模型", "添加服务商", "已启用 16", "用途分配", "共享范围"]) expect(html).toContain(label);
-    expect(html.match(/class="provider-row"/g)).toHaveLength(16);
-    expect(html).not.toMatch(/<select|<details|<input|llm-provider-pill|模型厂商预设|离线预演|模拟通用模型限流|sk-••••test|>保存</);
+    for (const label of ["返回设置", "当前模型", "切换模型", "我的服务商", "添加服务商", "服务商", "模型", "状态", "使用中", "按用途选择模型", "全部使用当前模型"]) {
+      expect(html).toContain(label);
+    }
+    expect(html.match(/class="provider-row"/g)).toHaveLength(15);
+    expect(html).not.toMatch(/已启用 \d+|用途分配|共享范围|上次测试|工具可用|可加密同步|未共享|对话与巡检共用|一个家庭影院|限流回退|包月|Kimi Coding Plan|切换只影响新任务|<select|<details|<input|llm-provider-pill|sk-••••test|>保存</);
     for (const icon of ["deepseek-color", "volcengine-color", "qwen-color", "kimi-color", "zhipu-color", "xiaomimimo",
       "siliconcloud-color", "minimax-color", "openrouter", "openai", "claude-color", "gemini-color", "ollama", "kilocode"]) {
       expect(html).toContain('src="/brands/llm/' + icon + '.svg"');
     }
-    expect(html.match(/src="\/brands\/llm\/kimi-color.svg"/g)).toHaveLength(2);
+    expect(html.match(/src="\/brands\/llm\/kimi-color.svg"/g)).toHaveLength(1);
     expect(html).toContain("lucide-cable");
   });
 
-  it("shows all 16 searchable entries with distinct Kimi plans and custom first", () => {
+  it("shows Kilo 免费池 + 添加自己的模型 without 未配置 when only the free pool is active", () => {
+    const freeOnly: ModelCenterView = {
+      revision: 0,
+      connections: [],
+      inherited: { source: "free-preset", modelId: "kilo-auto/free", presetId: "kilo-free" },
+      routing: { defaultRef: null, enabled: false, overrides: {}, fallbackRef: null },
+    };
+    const html = renderToStaticMarkup(createElement(LlmConfigForm, { initialView: freeOnly, onBack: noop }));
+    expect(html).toContain("Kilo 免费池");
+    expect(html).toContain("添加自己的模型");
+    expect(html).not.toContain("未配置");
+    expect(html).not.toContain("尚未配置");
+  });
+
+  it("shows custom first + 14 searchable platforms with zero protocol badges or subscription labels", () => {
     const html = renderToStaticMarkup(createElement(ProviderList, { connections: [], onClose: noop, onChoose: noop }));
     expect(html).toContain('aria-label="搜索服务商"');
     expect(html.indexOf("自定义网关")).toBeLessThan(html.indexOf("DeepSeek"));
-    expect(html).toContain("包月");
-    expect(html.match(/data-preset=/g)).toHaveLength(16);
-    expect(html.match(/src="\/brands\/llm\//g)).toHaveLength(15);
-    expect(html).not.toMatch(/<select|>保存<|llm-provider-pill/);
+    expect(html.match(/data-preset=/g)).toHaveLength(15);
+    expect(html.match(/src="\/brands\/llm\//g)).toHaveLength(14);
+    expect(html).not.toMatch(/包月|Kimi Coding|OpenAI 兼容|Anthropic Messages|>Messages<|<select|>保存<|llm-provider-pill/);
     for (const p of LLM_PROVIDER_PRESETS) for (const q of [p.id, p.label, " " + p.label.toUpperCase().split("").join(" ")]) {
       expect(filterProviders(q).map(item => item.id), q).toContain(p.id);
     }
-    for (const [query, id] of [["月之暗面", "moonshot"], ["kimi coding", "kimi-coding"], ["包 月", "kimi-coding"],
-      ["doubao", "volcengine"], ["阿里云", "qwen"], ["深度求索", "deepseek"], ["open router", "openrouter"],
-      ["智谱", "zhipuai"], ["谷歌", "gemini"], ["中转", "custom"]] as const) {
+    for (const [query, id] of [["月之暗面", "moonshot"], ["doubao", "volcengine"], ["阿里云", "qwen"], ["深度求索", "deepseek"],
+      ["open router", "openrouter"], ["智谱", "zhipuai"], ["谷歌", "gemini"], ["中转", "custom"]] as const) {
       expect(filterProviders(query).map(p => p.id)).toContain(id);
     }
     expect(filterProviders("no such vendor")).toHaveLength(0);
@@ -86,7 +112,8 @@ describe("editor safeguards", () => {
     expect(detectLlmProviderPreset("https://api.kilo.ai/API/Gateway").id).toBe("custom");
     expect(detectLlmProviderPreset("https://relay.example/v1").id).toBe("custom");
   });
-  it.each(LLM_PROVIDER_PRESETS)("only enables saving after an edit and never renders a stored credential for $id", preset => {
+
+  it.each(LLM_PROVIDER_PRESETS)("hides Base URL for standard presets, removes sharing/clone/protocol UI, and never renders credentials for $id", preset => {
     const saved = connection(preset.id);
     if (saved.presetId === "custom") saved.baseURL = kiloBaseURL;
     const html = renderToStaticMarkup(createElement(ModelCenterEditor, {
@@ -94,13 +121,21 @@ describe("editor safeguards", () => {
       onChange: noop, onClose: noop, onConflict: noop, feedback: null,
     }));
     expect(html).toMatch(/<button\b[^>]* disabled=""[^>]*>(?:(?!<\/button>).)*保存<\/button>/s);
-    expect(html).toContain("测试连接与工具");
-    expect(html).not.toMatch(/sk-••••test|type="password"|<select|llm-provider-pill|离线探针情景/);
-    if (preset.noApiKey) expect(html).not.toMatch(/LLM API Key|LLM Base URL|替换密钥/);
-    else {
+    expect(html).toContain("测试并使用");
+    expect(html).not.toMatch(/sk-••••test|type="password"|<select|另建同类连接|共享给手机 Cue|请求协议|Anthropic Messages|OpenAI 兼容|包月|llm-provider-pill|离线探针情景/);
+    if (preset.id === "custom" || preset.id === "ollama") {
       expect(html).toContain('aria-label="LLM Base URL"');
-      if (saved.hasApiKey) expect(html).toContain("替换密钥");
+    } else {
+      expect(html).not.toContain('aria-label="LLM Base URL"');
     }
+    if (preset.id === "custom") {
+      expect(html).toContain("高级设置：自定义请求头");
+      expect(html).toContain('aria-expanded="false"');
+    } else {
+      expect(html).not.toContain("高级设置：自定义请求头");
+    }
+    if (preset.noApiKey) expect(html).not.toMatch(/LLM API Key|替换密钥/);
+    else if (saved.hasApiKey) expect(html).toContain("替换密钥");
     const fields = html.match(/<input\b[^>]*>/g) ?? [];
     for (const field of fields) {
       if (field.includes('type="checkbox"')) continue;
@@ -110,7 +145,7 @@ describe("editor safeguards", () => {
     }
   });
 
-  it("allows deleting unused saved Kilo connections and blocks sharing incompatible saved keys", () => {
+  it("allows deleting unused saved Kilo connections and shows honest local-only notice for incompatible saved keys", () => {
     const kilo = connection("kilo-free");
     const kiloHtml = renderToStaticMarkup(createElement(ModelCenterEditor, {
       preset: LLM_PROVIDER_PRESETS.find(p => p.id === "kilo-free")!, connection: kilo, revision: 1,
@@ -118,16 +153,12 @@ describe("editor safeguards", () => {
     }));
     expect(kiloHtml).toContain('aria-label="移除服务商"');
 
-    const tooLong: ProviderConnection = { ...connection("deepseek"), shareWithMobile: true, mobileKeyIncompatible: true };
-    expect(sharingLabel(tooLong)).toBe("仅主机");
-    expect(isCueShareable(tooLong)).toBe(false);
-    expect(isCueShareable({ ...connection("deepseek"), shareWithMobile: true })).toBe(true);
-    expect(isCueShareable({ ...connection("deepseek"), shareWithMobile: true, mobileReviewRequired: true })).toBe(false);
+    const tooLong: ProviderConnection = { ...connection("deepseek"), mobileKeyIncompatible: true };
     const longHtml = renderToStaticMarkup(createElement(ModelCenterEditor, {
       preset: LLM_PROVIDER_PRESETS.find(p => p.id === "deepseek")!, connection: tooLong, revision: 1,
       routedModelIds: [], busy: false, onChange: noop, onClose: noop, onConflict: noop, feedback: null,
     }));
-    expect(longHtml).toContain("密钥超过手机支持的长度");
+    expect(longHtml).toContain("仅在这台主机上使用");
     expect(longHtml).not.toContain("共享给手机 Cue");
     expect(isMobileLlmCredential("x".repeat(4096))).toBe(true);
     expect(isMobileLlmCredential("x".repeat(4097))).toBe(false);
@@ -148,7 +179,7 @@ describe("editor safeguards", () => {
     expect(assignedRoute({ ...withOverride, enabled: false }, "default", refB).fallbackRef).toBeNull();
   });
 
-  it("deduplicates Kilo free-pool entry in ModelPicker when inherited source is free-preset and blocks empty-primary fallback", () => {
+  it("groups models by provider in ModelPicker, deduplicates Kilo free-pool, and blocks empty-primary fallback", () => {
     const deepseek = connection("deepseek");
     const withDefault: ModelCenterView = {
       revision: 3,
@@ -165,8 +196,9 @@ describe("editor safeguards", () => {
       role: "default", center: withDefault, busy: false, choose: noop, free: noop, add: noop, close: noop,
       feedback: null, restore: () => null,
     }));
+    expect(pickerDefault).toContain('class="picker-group"');
     expect(pickerDefault.match(/Kilo 免费池/g)).toHaveLength(1);
-    expect(pickerDefault).toContain("沿用Kilo 免费池");
+    expect(pickerDefault).not.toMatch(/可加密同步|未共享/);
 
     const pickerInherited: ModelCenterView = {
       ...withDefault,
@@ -182,8 +214,44 @@ describe("editor safeguards", () => {
       role: "fallback", center: pickerInherited, busy: false, choose: noop, free: noop, add: noop, close: noop,
       feedback: null, restore: () => null,
     }));
-    expect(pickerFallback).toContain("需先在模型中心选择通用模型或至少一个用途覆盖");
+    expect(pickerFallback).toContain("需先选择当前模型或至少一个用途设置");
     expect(pickerFallback).toMatch(/<button\b[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*deepseek-flash/s);
-    expect(pickerFallback).toMatch(/<button\b(?![^>]*disabled="")[^>]*>(?:(?!<\/button>).)*不自动切换/s);
+    expect(pickerFallback).toMatch(/<button\b(?![^>]*disabled="")[^>]*>(?:(?!<\/button>).)*不启用备用模型/s);
+  });
+
+  it("offers 测试并保存 on new providers and hides paused routes and disabled-only models on the center list", () => {
+    const newEditor = renderToStaticMarkup(createElement(ModelCenterEditor, {
+      preset: LLM_PROVIDER_PRESETS.find(p => p.id === "custom")!,
+      revision: 0, routedModelIds: [], busy: false,
+      onChange: noop, onClose: noop, onConflict: noop, feedback: null,
+      initialDraft: { name: "备用网关", baseURL: "https://backup.example.com/v1", manual: "", models: [{ modelId: "m-backup", source: "manual", enabled: true }] },
+    }));
+    expect(newEditor).toContain("测试并保存");
+    expect(newEditor).toContain("测试并使用");
+
+    const pausedRoutingView: ModelCenterView = {
+      revision: 4,
+      connections: [
+        connection("deepseek"),
+        connection("openai"),
+        {
+          ...connection("qwen"),
+          models: [{ modelId: "disabled-model", enabled: false, source: "preset" }],
+        },
+      ],
+      routing: {
+        defaultRef: { connectionId: "deepseek", modelId: "deepseek-flash" },
+        enabled: false,
+        overrides: { cue: { connectionId: "openai", modelId: "gpt-6.2-sol" } },
+        fallbackRef: { connectionId: "openai", modelId: "gpt-6.2-sol" },
+      },
+    };
+    const html = renderToStaticMarkup(createElement(LlmConfigForm, { initialView: pausedRoutingView, onBack: noop }));
+    // Only DeepSeek (defaultRef) is active when routing.enabled is false; OpenAI becomes 可选 instead of 使用中.
+    expect(html.match(/<i><\/i>使用中/g)).toHaveLength(1);
+    expect(html.match(/<i><\/i>可选/g)).toHaveLength(1);
+    // Disabled-only Qwen connection must show 未启用模型 instead of its disabled model or 可选.
+    expect(html).not.toContain("disabled-model");
+    expect(html.match(/未启用模型/g)?.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -4,10 +4,11 @@ import {
   BUILTIN_FALLBACK_CATALOG,
   FREE_LLM_PRESET,
   MODEL_GATE_MIN_RELEASE_DATE,
+  canonicalCustomHeadersEntries,
   evaluateModelCapability,
-  isAnthropicBaseUrl,
   isModelGateBlocked,
   lookupModelInCatalog,
+  normalizeCustomHeaders,
   normalizeLlmBaseUrl,
 } from "./model-gate-shared.js";
 import {
@@ -512,12 +513,57 @@ describe("model-gate-shared & catalog normalization", () => {
     });
   });
 
-  it("detects Anthropic URLs and strips /chat/completions or /messages suffixes", () => {
+  it("strips /chat/completions and /messages suffixes generically with no vendor-specific rewrite", () => {
     expect(normalizeLlmBaseUrl("https://api.anthropic.com/v1/messages/")).toBe("https://api.anthropic.com/v1");
     expect(normalizeLlmBaseUrl("https://api.deepseek.com/v1/chat/completions")).toBe("https://api.deepseek.com/v1");
-    expect(isAnthropicBaseUrl("https://api.anthropic.com/v1")).toBe(true);
-    expect(isAnthropicBaseUrl("https://api.minimax.cn/anthropic/v1")).toBe(true);
-    expect(isAnthropicBaseUrl("https://api.deepseek.com/v1")).toBe(false);
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding")).toBe("https://api.kimi.com/coding");
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/")).toBe("https://api.kimi.com/coding");
+    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/v1/messages")).toBe("https://api.kimi.com/coding/v1");
+  });
+
+  it("validates customHeaders by blocking routing/security headers while allowing User-Agent and x-* headers", () => {
+    expect(normalizeCustomHeaders({ "User-Agent": "MyClient/1.0", "x-app": "demo", "x-tenant": "home" })).toEqual({
+      ok: true,
+      headers: { "User-Agent": "MyClient/1.0", "x-app": "demo", "x-tenant": "home" },
+    });
+    for (const forbidden of [
+      "Host",
+      "Content-Length",
+      "Transfer-Encoding",
+      "Connection",
+      "Forwarded",
+      "Proxy-Authorization",
+      "X-Forwarded-For",
+      "X-Forwarded-Host",
+      "TE",
+      "Upgrade",
+      "Authorization",
+      "Content-Type",
+      "Accept-Encoding",
+      "__proto__",
+      "constructor",
+      "prototype",
+      "toString",
+    ]) {
+      expect(normalizeCustomHeaders({ [forbidden]: "bad" }).ok, forbidden).toBe(false);
+    }
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}') as unknown;
+    expect(normalizeCustomHeaders(protoPayload).ok).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(normalizeCustomHeaders({ "x-crlf": "ok\r\nevil" }).ok).toBe(false);
+    expect(normalizeCustomHeaders({ "x-non-latin": "中文" }).ok).toBe(false);
+    expect(normalizeCustomHeaders({ "x-emoji": "🎬" }).ok).toBe(false);
+    expect(normalizeCustomHeaders({ "x-high": "a\u0100b" }).ok).toBe(false);
+    expect(normalizeCustomHeaders({ "X-Dup": "a", "x-dup": "b" }).ok).toBe(false);
+    expect(
+      normalizeCustomHeaders(Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`x-h-${i}`, "v"]))).ok,
+    ).toBe(false);
+    expect(normalizeCustomHeaders({ "x-long": "a".repeat(1025) }).ok).toBe(false);
+    expect(canonicalCustomHeadersEntries({ "x-B": "2", "x-a": "1", "User-Agent": "ua" })).toEqual([
+      ["User-Agent", "ua"],
+      ["x-a", "1"],
+      ["x-B", "2"],
+    ]);
   });
 });
 
@@ -575,7 +621,7 @@ describe("probeModelToolCapability", () => {
     expect(capturedUrl).toBe("https://api.deepseek.com/v1/chat/completions");
     expect(capturedHeaders.Authorization).toBe("Bearer sk-test-12345678");
     expect(capturedHeaders["api-key"]).toBe("sk-test-12345678");
-    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
+    expect(capturedHeaders["User-Agent"]).toBeUndefined();
     expect(capturedBody.tool_choice).toBe("auto");
     expect(capturedBody.max_tokens).toBe(8192);
   });
@@ -733,94 +779,87 @@ describe("probeModelToolCapability", () => {
     expect(res.summary).toContain("503");
   });
 
-  it("uses native Anthropic Messages API headers and tool_use schema when targeting api.anthropic.com", async () => {
-    let capturedUrl = "";
-    let capturedHeaders: Record<string, string> = {};
-    let capturedBody: Record<string, unknown> = {};
-
+  it("probes api.anthropic.com and custom gateways uniformly over Chat Completions and forwards validated customHeaders", async () => {
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
-      capturedUrl = String(input);
-      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
-      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      if ((capturedBody.messages as unknown[]).length === 3) {
-        return Response.json({ content: [{ type: "text", text: "The probe succeeded." }], stop_reason: "end_turn" });
+      calls.push({ url: String(input), headers: { ...((init?.headers ?? {}) as Record<string, string>) } });
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: string }> };
+      if (parsed.messages.length === 4) {
+        return Response.json({ choices: [{ message: { content: "The probe succeeded." }, finish_reason: "stop" }] });
       }
-      const userMsg = (capturedBody.messages as Array<{ content: string }>)[0]!.content;
+      const userMsg = parsed.messages[1]!.content;
       const nonce = /nonce="([^"]+)"/.exec(userMsg)?.[1];
-      return new Response(
-        JSON.stringify({
-          type: "message",
-          content: [
-            {
-              type: "tool_use",
-              id: "toolu_1",
-              name: "ping_mediary_probe",
-              input: { nonce, ok: true },
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+      return Response.json({
+        choices: [{
+          message: {
+            tool_calls: [{
+              id: "call_ping",
+              type: "function",
+              function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) },
+            }],
+          },
+        }],
+      });
     };
 
     const res = await probeModelToolCapability({
       baseURL: "https://api.anthropic.com/v1",
       modelId: "claude-sonnet-5-5",
       apiKey: "sk-ant-test-9999",
+      customHeaders: { "User-Agent": "MyGatewayClient/2.0", "x-app": "custom-app", Host: "evil.example" },
       fetchImpl: mockFetch,
     });
 
     expect(res.ok).toBe(true);
-    expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
-    expect(capturedHeaders["x-api-key"]).toBe("sk-ant-test-9999");
-    expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
-    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
-    expect(capturedHeaders["x-app"]).toBe("cli");
-    expect(capturedHeaders.Authorization).toBeUndefined();
-    expect(capturedBody.tool_choice).toEqual({ type: "auto" });
+    expect(calls[0]!.url).toBe("https://api.anthropic.com/v1/chat/completions");
+    expect(calls[0]!.headers.Authorization).toBe("Bearer sk-ant-test-9999");
+    expect(calls[0]!.headers["api-key"]).toBe("sk-ant-test-9999");
+    expect(calls[0]!.headers["User-Agent"]).toBe("MyGatewayClient/2.0");
+    expect(calls[0]!.headers["x-app"]).toBe("custom-app");
+    expect(calls[0]!.headers.Host).toBeUndefined();
+    expect(calls[0]!.headers["anthropic-version"]).toBeUndefined();
   });
 
-  it("normalizes bare https://api.kimi.com/coding to /coding/v1 and routes through native Anthropic Messages with Claude Code wire headers", async () => {
-    const { isAnthropicBaseUrl, isKimiCodingBaseUrl, normalizeLlmBaseUrl } = await import("./model-gate-shared.js");
-    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding")).toBe("https://api.kimi.com/coding/v1");
-    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/")).toBe("https://api.kimi.com/coding/v1");
-    expect(normalizeLlmBaseUrl("https://api.kimi.com/coding/v1/messages")).toBe("https://api.kimi.com/coding/v1");
-    expect(isKimiCodingBaseUrl("https://api.kimi.com/coding")).toBe(true);
-    expect(isAnthropicBaseUrl("https://api.kimi.com/coding")).toBe(true);
-    expect(isKimiCodingBaseUrl("https://api.moonshot.cn/v1")).toBe(false);
+  it("redacts arbitrary custom header values echoed in HTTP errors, gateway envelopes, and network exceptions", async () => {
+    const headerSecret = "hdr-secret-alpha-9988";
+    const uaSecret = "SecretClientToken/7.2";
+    const apiKey = "sk-key-beta-7766";
 
-    let capturedUrl = "";
-    let capturedHeaders: Record<string, string> = {};
-    const mockFetch: typeof fetch = async (input, init) => {
-      capturedUrl = String(input);
-      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ content: unknown }> };
-      if (parsed.messages.length === 3) {
-        return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "Probe succeeded." }] });
-      }
-      const prompt = String(parsed.messages[0]?.content ?? "");
-      const nonce = /nonce="([^"]+)"/.exec(prompt)?.[1];
-      return Response.json({
-        stop_reason: "tool_use",
-        content: [{ type: "tool_use", id: "toolu_kimi", name: "ping_mediary_probe", input: { nonce, ok: true } }],
-      });
-    };
-
-    const res = await probeModelToolCapability({
-      baseURL: "https://api.kimi.com/coding",
-      modelId: "k3.2-flash",
-      apiKey: "sk-kimi-test-1234",
-      fetchImpl: mockFetch,
+    const http400 = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "test-probe",
+      apiKey,
+      customHeaders: { "x-custom-auth": headerSecret, "User-Agent": uaSecret },
+      fetchImpl: async () => new Response(`bad header ${headerSecret} from ${uaSecret} with ${apiKey}`, { status: 400 }),
     });
-    expect(res.ok).toBe(true);
-    expect(capturedUrl).toBe("https://api.kimi.com/coding/v1/messages");
-    expect(capturedHeaders["User-Agent"]).toBe("claude-cli/2.1.358 (external, cli)");
-    expect(capturedHeaders["x-app"]).toBe("cli");
-    expect(capturedHeaders["x-api-key"]).toBe("sk-kimi-test-1234");
+    expect(http400.ok).toBe(false);
+    expect(http400.summary).not.toContain(headerSecret);
+    expect(http400.summary).not.toContain(uaSecret);
+    expect(http400.summary).not.toContain(apiKey);
+    expect(http400.summary).toContain("[已隐藏]");
+
+    const gwErr = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "test-probe",
+      customHeaders: { "x-custom-auth": headerSecret },
+      fetchImpl: async () => Response.json({ error: { code: "rejected", message: `echo ${headerSecret}` } }),
+    });
+    expect(gwErr.ok).toBe(false);
+    expect(gwErr.summary).not.toContain(headerSecret);
+    expect(gwErr.summary).toContain("[已隐藏]");
+
+    const netErr = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "test-probe",
+      customHeaders: { "x-custom-auth": headerSecret },
+      fetchImpl: async () => { throw new TypeError(`connect failed for ${headerSecret}`); },
+    });
+    expect(netErr.ok).toBe(false);
+    expect(netErr.summary).not.toContain(headerSecret);
+    expect(netErr.summary).toContain("[已隐藏]");
   });
 
-  describe.each(["openai-compatible", "anthropic"] as const)("%s follow-up", (protocol) => {
-    const anthropic = protocol === "anthropic";
+  describe("openai-compatible follow-up", () => {
     it.each([
       { behavior: "text", finish: "stop", status: 200, reason: undefined },
       { behavior: "tools without text", finish: "tool", status: 200, reason: "no_text_reply" },
@@ -835,26 +874,20 @@ describe("probeModelToolCapability", () => {
       const result = await probeModelToolCapability({
         baseURL: "https://probe.example.com/v1",
         modelId: "test-probe",
-        protocol,
         fetchImpl: async (_input, init) => {
           const body = JSON.parse(String(init?.body)) as typeof calls[number]["body"];
           calls.push({ body, signal: init?.signal });
           if (calls.length === 1) {
             const nonce = /nonce="([^"]+)"/.exec(body.messages.at(-1)!.content)?.[1];
-            assistantEcho = anthropic
-              ? { role: "assistant", content: [{ type: "tool_use", id: "ping", name: "ping_mediary_probe", input: { nonce, ok: true } }] }
-              : { role: "assistant", content: null, reasoning_content: "preserved", tool_calls: [{ id: "ping", type: "function", function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) } }] };
-            return Response.json(anthropic ? assistantEcho : { choices: [{ message: assistantEcho }] });
+            assistantEcho = { role: "assistant", content: null, reasoning_content: "preserved", tool_calls: [{ id: "ping", type: "function", function: { name: "ping_mediary_probe", arguments: JSON.stringify({ nonce, ok: true }) } }] };
+            return Response.json({ choices: [{ message: assistantEcho }] });
           }
           if (status !== 200 || behavior === "gateway envelope") {
             return Response.json({ error: { message: "upstream busy" } }, { status, headers: { "Retry-After": "0" } });
           }
           const text = behavior === "whitespace" ? "   " : behavior === "tools without text" ? "" : "The probe succeeded.";
           const callsAgain = behavior === "tools without text" || behavior === "text mixed with tools";
-          return Response.json(anthropic ? {
-            content: [{ type: "text", text }, ...(callsAgain ? [{ type: "tool_use", name: "ping_mediary_probe" }] : [])],
-            stop_reason: finish === "tool" ? "tool_use" : "end_turn",
-          } : { choices: [{
+          return Response.json({ choices: [{
             message: { content: text, ...(callsAgain ? { tool_calls: [{ id: "again" }] } : {}) },
             finish_reason: finish === "tool" ? "tool_calls" : "stop",
           }] });
@@ -869,26 +902,24 @@ describe("probeModelToolCapability", () => {
       }
       expect(calls[0]!.signal).toBe(calls[1]!.signal);
       expect(calls[1]!.body).toMatchObject({
-        tool_choice: anthropic ? { type: "auto" } : "auto",
+        tool_choice: "auto",
         tools: [expect.any(Object)],
       });
       expect(calls[1]!.body.messages.at(-2)).toEqual(assistantEcho);
-      expect(calls[1]!.body.messages.at(-1)).toEqual(anthropic
-        ? { role: "user", content: [{ type: "tool_result", tool_use_id: "ping", content: expect.stringContaining("natural-language") }] }
-        : { role: "tool", tool_call_id: "ping", content: expect.stringContaining("natural-language") });
+      expect(calls[1]!.body.messages.at(-1)).toEqual({ role: "tool", tool_call_id: "ping", content: expect.stringContaining("natural-language") });
     });
   });
 });
 
-describe("createAgentModel protocol routing", () => {
-  it("routes Anthropic URLs to native @ai-sdk/anthropic and OpenAI-compatible URLs to @ai-sdk/openai-compatible", () => {
+describe("createAgentModel unified Chat Completions routing", () => {
+  it("routes all endpoints including Anthropic and MiniMax through OpenAI-compatible Chat Completions", () => {
     const anthropicModel = createAgentModel({
       baseURL: "https://api.anthropic.com/v1",
       modelId: "claude-sonnet-5-5",
       apiKey: "sk-ant-123",
     });
-    const minimaxAnthropicModel = createAgentModel({
-      baseURL: "https://api.minimax.cn/anthropic/v1",
+    const minimaxModel = createAgentModel({
+      baseURL: "https://api.minimaxi.com/v1",
       modelId: "MiniMax-M3.1-Flash",
       apiKey: "sk-mm-123",
     });
@@ -899,8 +930,8 @@ describe("createAgentModel protocol routing", () => {
     });
 
     expect(typeof anthropicModel).toBe("object");
-    expect((anthropicModel as { provider?: string }).provider).toContain("anthropic");
-    expect((minimaxAnthropicModel as { provider?: string }).provider).toContain("anthropic");
+    expect((anthropicModel as { provider?: string }).provider).not.toContain("anthropic");
+    expect((minimaxModel as { provider?: string }).provider).not.toContain("anthropic");
     expect((deepseekModel as { provider?: string }).provider).not.toContain("anthropic");
   });
 
@@ -994,7 +1025,7 @@ describe("createAgentModel protocol routing", () => {
         baseURL: "https://api.anthropic.com/v1",
         modelId: "claude-opus-5-5",
       }),
-    ).toEqual({ anthropic: { thinking: { type: "adaptive" }, effort: "high" } });
+    ).toBeUndefined();
 
     expect(
       buildReasoningProviderOptions({

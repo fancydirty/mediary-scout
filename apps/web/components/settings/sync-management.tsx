@@ -6,7 +6,7 @@ import { useState } from "react";
 import { CloudOff, LogOut, Mail, MonitorSmartphone, Server, Ticket, Trash2 } from "lucide-react";
 import type { DeviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView, DriveChoice } from "../../lib/sync/v2-actions";
-import type { SyncDriveCredentialMode, SyncOrderViewState } from "../../lib/sync-types";
+import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { useCinemaAccount } from "./sync-client";
@@ -104,23 +104,6 @@ export function DriveSharing({ account }: { account: AccountView }) {
           setSharingDriveId(undefined);
         }
       }} />}
-  </SyncPage>;
-}
-
-const states: Record<SyncOrderViewState, string> = {
-  waiting_for_device: "等待主机上线", dispatched: "已交给主机", running: "正在处理", done: "已完成", failed: "未成功", cancelled: "已取消",
-};
-
-export function OrderQueue({ account }: { account: AccountView }) {
-  const { busy, run, summary } = useCinemaAccount();
-  return <SyncPage title="跨设备获取队列" size="large">
-    {!account.orders?.length && <p className="m2-pref-note">暂无获取请求。</p>}
-    {account.orders?.map(order => <SyncLine key={order.key} name={order.title + (order.op === "replace" ? " · 换源" : " · 获取")}
-      hint={[states[order.state], order.message].filter(Boolean).join(" · ")}>
-      {summary?.role === "host" && order.canCancel !== false && (order.state === "dispatched" || order.state === "waiting_for_device") &&
-        <Button variant="ghost" size="sm" aria-label={`取消「${order.title}」的请求`} disabled={!!busy}
-          onClick={() => void run({ op: "cancel-order", key: order.key })}>取消</Button>}
-    </SyncLine>)}
   </SyncPage>;
 }
 

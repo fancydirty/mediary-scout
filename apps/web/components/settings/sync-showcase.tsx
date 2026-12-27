@@ -300,7 +300,7 @@ function Comparison({ viewers }: { viewers: number }) {
     [
       "网盘播放",
       <>
-        六大网盘接入与播放，<span>支持虚拟 Emby</span>
+        六大网盘接入与播放，<span>支持私人影院直连</span>
       </>,
       <>
         每个网盘可选<span>「组内共用」</span>

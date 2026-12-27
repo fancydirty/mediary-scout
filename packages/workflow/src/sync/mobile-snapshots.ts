@@ -1,4 +1,4 @@
-import { FREE_LLM_PRESET as sharedPreset } from "../model-gate-shared.js";
+import { FREE_LLM_PRESET as sharedPreset, normalizeCustomHeaders } from "../model-gate-shared.js";
 import { titleLogicalKey, toMediaNamespace, type SyncMediaType } from "./identity.js";
 
 export const MOBILE_SYNCED_LLM_SETTING_KEY = "cue:mobile:llm_v1";
@@ -16,6 +16,7 @@ export interface MobileSyncedLlmPayload {
   baseUrl: string;
   model: string;
   apiKey?: string;
+  headers?: Record<string, string>;
   displayLabel: string;
   fallbackReason?: "private_primary_endpoint" | "unconfigured" | "sharing_disabled" | "incompatible_protocol"
     | "incompatible_credential" | "dns_unverified";
@@ -172,7 +173,23 @@ export function parseMobileSyncedLlm(value: unknown): MobileSyncedLlmPayload {
   if (data.mode !== "synced_primary") return invalid;
   const apiKey = optionalHeaderText(data.apiKey, 8192);
   if (data.apiKey !== undefined && !apiKey) return invalid;
-  return { v: 1, mode: "synced_primary", baseUrl, model, displayLabel, ...(apiKey ? { apiKey } : {}) };
+  let headers: Record<string, string> | undefined;
+  if (data.headers !== undefined) {
+    const normalizedHeaders = normalizeCustomHeaders(data.headers);
+    if (!normalizedHeaders.ok) return invalid;
+    if (Object.keys(normalizedHeaders.headers).length > 0) {
+      headers = normalizedHeaders.headers;
+    }
+  }
+  return {
+    v: 1,
+    mode: "synced_primary",
+    baseUrl,
+    model,
+    displayLabel,
+    ...(apiKey ? { apiKey } : {}),
+    ...(headers ? { headers } : {}),
+  };
 }
 
 function titleIdentity(row: Record<string, unknown>): MobileTitleIdentity | null {

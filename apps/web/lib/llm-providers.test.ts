@@ -3,14 +3,18 @@ import { LLM_PROVIDER_PRESETS, detectLlmProviderPreset, sameLlmEndpoint, mergeMo
 import { resolveLlmRequestApiKey } from "./workflow-runtime";
 
 describe("model center provider boundaries", () => {
-  it("keeps all sixteen entries including Kimi Coding Plan and a dedicated anonymous Kilo preset", () => {
+  it("keeps 14 standard presets plus custom with no kimi-coding, subscription badge, or anthropic protocol metadata", () => {
     expect(LLM_PROVIDER_PRESETS.map(p => p.label)).toEqual([
-      "DeepSeek", "火山引擎方舟", "通义千问", "Kimi", "Kimi Coding Plan", "智谱 GLM", "小米 MiMo", "硅基流动", "MiniMax",
+      "DeepSeek", "火山引擎方舟", "通义千问", "Kimi", "智谱 GLM", "小米 MiMo", "硅基流动", "MiniMax",
       "OpenRouter", "OpenAI", "Anthropic Claude", "Google Gemini", "本地 Ollama", "Kilo 免费池", "自定义",
     ]);
+    expect(LLM_PROVIDER_PRESETS.map(p => p.id)).not.toContain("kimi-coding");
+    expect(JSON.stringify(LLM_PROVIDER_PRESETS)).not.toMatch(/包月|Kimi Coding Plan|原生 Messages|OpenAI \/ Anthropic/);
+    expect(LLM_PROVIDER_PRESETS.find(p => p.id === "minimax")?.baseURL).toBe("https://api.minimaxi.com/v1");
+    expect(LLM_PROVIDER_PRESETS.find(p => p.id === "moonshot")?.baseURL).toBe("https://api.moonshot.cn/v1");
     expect(LLM_PROVIDER_PRESETS.filter(p => p.noApiKey).map(p => p.id)).toEqual(["kilo-free"]);
     for (const p of LLM_PROVIDER_PRESETS) expect(detectLlmProviderPreset(p.baseURL).id).toBe(p.id);
-    expect(detectLlmProviderPreset("https://api.kimi.com/coding").id).toBe("kimi-coding");
+    expect(detectLlmProviderPreset("https://api.kimi.com/coding").id).toBe("custom");
     expect(detectLlmProviderPreset("https://api.kimi.com/v1").id).toBe("custom");
   });
 
@@ -21,10 +25,11 @@ describe("model center provider boundaries", () => {
     },
   );
 
-  it("recognizes the same normalized endpoint without relaxing the tenant or protocol", () => {
+  it("recognizes the same normalized endpoint without relaxing the tenant", () => {
     const base = "https://relay.test/tenant-A";
     expect(sameLlmEndpoint(base, "https://RELAY.test:443/tenant-A/chat/completions/")).toBe(true);
-    expect(sameLlmEndpoint(base, base, "anthropic", "openai-compatible")).toBe(false);
+    expect(sameLlmEndpoint(base, "https://relay.test/tenant-A/messages")).toBe(true);
+    expect(sameLlmEndpoint(base, "https://relay.test/tenant-a")).toBe(false);
     expect(sameLlmEndpoint("", "")).toBe(false);
   });
 

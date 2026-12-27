@@ -577,13 +577,14 @@ describe("v2 account and device controls", () => {
     expect(previewPrompt).toContain("本机已有的片库会先让你预览。");
     expect(renderSwitch({ ...solo, surface: "nas", hasCinema: true, hasLocalLibrary: true })).toContain("请先退出当前步骤并完成合并预览确认。");
   });
-  it("keeps four real seats first with six drives, orders and a ten-day pass", () => {
+  it("keeps four real seats first with six drives and a ten-day pass, without the order queue row", () => {
     const state = { ...active, devices: active.devices!.slice(0, 4), orders: [{
       state: "running" as const, key: "job", title: "订单详情", op: "track" as const, since: now, requestedByLabel: null, executorLabel: null,
     }] };
     const html = render(state);
     expect(html).toMatch(/<h2[^>]*>多端同步<\/h2>.*影院设备.*4 \/ 5.*立即同步.*书房电脑.*添加电视.*快捷登录/);
-    expect(html).toMatch(/跨设备获取队列.*共享与隐私.*网盘共享.*数据与隐私.*管理影院.*同步通行证 · 有效至/);
+    expect(html).toMatch(/共享与隐私.*网盘共享.*数据与隐私.*管理影院.*同步通行证 · 有效至/);
+    expect(html).not.toContain("跨设备获取队列");
     expect(html).toContain("正在负责追更");
     expect(html.indexOf("同步通行证")).toBeGreaterThan(html.indexOf("书房电脑"));
     expect(html).not.toMatch(/<details|<select|>管理<|管理「|清空云端数据|注销账号|影院持有人账号|退出同步组|订单详情|还剩 10 天|续费|@|slot-hidden|scope-hidden|MS1-|邀请码/);
@@ -703,19 +704,6 @@ describe("v2 account and device controls", () => {
       expect(renderScreen(s, "account")).toContain("注销账号");
     }
     expect(render({ ...solo, legacy: true })).toMatch(/旧开发版同步已停止.*邮箱不能恢复旧云端副本/);
-  });
-  it("shows all order states and limits cancellation to pending requests", () => {
-    const states = ["dispatched", "waiting_for_device", "running", "done", "failed", "cancelled"] as const;
-    const html = renderScreen({ ...active, orders: states.map((state, i) => ({ state, key: "key" + i, title: "作品" + i,
-      op: i === 1 ? "replace" : "track", since: now, requestedByLabel: null, executorLabel: null })) }, "orders");
-    expect(html).toContain("跨设备获取队列");
-    expect(html).not.toMatch(/<details|<select/);
-    for (const label of ["已交给主机", "等待主机上线", "正在处理", "已完成", "未成功", "已取消", "换源"]) expect(html).toContain(label);
-    expect(html.match(/aria-label="取消「[^」]+」的请求"/g)).toEqual(['aria-label="取消「作品0」的请求"', 'aria-label="取消「作品1」的请求"']);
-    const staleClaim = renderScreen({ ...active, orders: [{ key: "old", state: "waiting_for_device", canCancel: false,
-      title: "已接单但离线的请求", since: now, op: "track", requestedByLabel: null, executorLabel: null }] }, "orders");
-    expect(staleClaim).toContain("等待主机上线");
-    expect(staleClaim).not.toContain("取消「");
   });
   it("preserves leading zeros and normalizes full-width grouped input without extracting digits from arbitrary text", () => {
     expect(normalizeCode("００１ ２-３４")).toBe("001234");

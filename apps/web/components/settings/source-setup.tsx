@@ -41,7 +41,7 @@ function setupInstructionText(opts: { ticket: boolean; copied: boolean; agentOri
     return "粘贴到可连接影院主机的编程助手，配置完成后回到这里。";
   }
   if (opts.agentOrigin?.startsWith("http://127.")) {
-    return "请在影院主机或容器内运行助手。也可通过 MEDIA_TRACK_LAN_ORIGIN 指定助手能连接的局域网地址。";
+    return "请在影院服务所在的主机或同一容器内运行助手。";
   }
   return "把指令发给能操作电脑或 NAS 的助手，如 DeepSeek Harness、Claude Code 或 Codex。";
 }

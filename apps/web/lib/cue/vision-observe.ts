@@ -147,14 +147,6 @@ function buildLowReasoningOptions(llmCfg?: {
   if (!llmCfg) return undefined;
   const base = buildReasoningProviderOptions(llmCfg, "medium");
   if (!base) return undefined;
-  if ("anthropic" in base && base.anthropic) {
-    return {
-      anthropic: {
-        ...base.anthropic,
-        effort: "low" as const,
-      },
-    };
-  }
   if ("openaiCompatible" in base && base.openaiCompatible) {
     return {
       openaiCompatible: {
@@ -361,7 +353,7 @@ export async function observeMuseImages(input: {
         model: input.model,
         abortSignal,
         maxRetries: 0,
-        maxOutputTokens: providerOptions && "anthropic" in providerOptions ? 1600 : 900,
+        maxOutputTokens: 900,
         ...(providerOptions ? { providerOptions } : {}),
         messages: [
           {

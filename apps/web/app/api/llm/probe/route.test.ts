@@ -381,7 +381,7 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     expect(seenRedirects).toEqual(["error", "error", "error"]);
   });
 
-  it("rejects cross-site CSRF origins with HTTP 403 and sends Anthropic headers on /api/llm/discover", async () => {
+  it("rejects cross-site CSRF origins with HTTP 403 and sends Anthropic discovery headers only to official api.anthropic.com/v1", async () => {
     const csrfRes = await probePost(
       makeJsonReq(
         "http://localhost:3000/api/llm/probe",
@@ -391,14 +391,20 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
     );
     expect(csrfRes.status).toBe(403);
 
-    let anthropicKeyHeader: string | null = null;
+    let authHeader: string | null = null;
+    let apiKeyHeader: string | null = null;
+    let xApiKeyHeader: string | null = null;
     let anthropicVersionHeader: string | null = null;
+    let userAgentHeader: string | null = null;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = String(input);
-      if (u.startsWith("https://api.anthropic.com/v1/models")) {
-        const headers = new Headers(init?.headers);
-        anthropicKeyHeader = headers.get("x-api-key");
-        anthropicVersionHeader = headers.get("anthropic-version");
+      const headers = new Headers(init?.headers);
+      authHeader = headers.get("authorization");
+      apiKeyHeader = headers.get("api-key");
+      xApiKeyHeader = headers.get("x-api-key");
+      anthropicVersionHeader = headers.get("anthropic-version");
+      userAgentHeader = headers.get("user-agent");
+      if (u.startsWith("https://api.anthropic.com/v1/models") || u.startsWith("https://api.anthropic.com.evil.test/v1/models")) {
         return new Response(
           JSON.stringify({ data: [{ id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5" }] }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -414,8 +420,96 @@ describe("POST /api/llm/probe & /api/llm/discover security & behavior", () => {
       }),
     );
     expect(antRes.status).toBe(200);
-    expect(anthropicKeyHeader).toBe("sk-ant-live-key");
+    expect(authHeader).toBe("Bearer sk-ant-live-key");
+    expect(apiKeyHeader).toBe("sk-ant-live-key");
+    expect(xApiKeyHeader).toBe("sk-ant-live-key");
     expect(anthropicVersionHeader).toBe("2023-06-01");
+    expect(userAgentHeader ?? "").not.toContain("claude-cli");
+
+    const spoofRes = await discoverPost(
+      makeJsonReq("http://localhost:3000/api/llm/discover", {
+        baseURL: "https://api.anthropic.com.evil.test/v1",
+        apiKey: "sk-ant-live-key",
+      }),
+    );
+    expect(spoofRes.status).toBe(200);
+    expect(xApiKeyHeader).toBeNull();
+    expect(anthropicVersionHeader).toBeNull();
+  });
+
+  it("redacts echoed custom header values on discover and probe, and preserves saved customHeaders on legacy modelId probes", async () => {
+    const hdrSecret = "hdr-echo-secret-9988";
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const { updateModelCenter } = await import("../../../../lib/llm-model-center");
+    const { issueProbeProof, readModelCenter, resolveConnectionDraft } = await import("../../../../lib/llm-model-center");
+    const prevDataDir = process.env.MEDIA_TRACK_DATA_DIR;
+    const tempDir = await mkdtemp(join(process.cwd(), "node_modules", ".probe-hdr-"));
+    process.env.MEDIA_TRACK_DATA_DIR = tempDir;
+    try {
+      const draft = {
+        expectedRevision: (await readModelCenter(repo, ACCOUNT_ID)).state.revision,
+        baseURL: "https://hdr-relay.example.com/v1",
+        credential: "replace" as const,
+        apiKey: "sk-hdr-relay-1234",
+        customHeadersIntent: "replace" as const,
+        customHeaders: { "x-relay-secret": hdrSecret },
+      };
+      const resolvedDraft = await resolveConnectionDraft(repo, ACCOUNT_ID, draft);
+      const proof = await issueProbeProof(repo, ACCOUNT_ID, draft, resolvedDraft, "model-one", {
+        ok: true, at: Date.now(), latencyMs: 5,
+      });
+      await updateModelCenter(repo, ACCOUNT_ID, {
+        ...draft, op: "save", presetId: "custom", displayName: "自定义头", activate: true,
+        models: [{ modelId: "model-one", enabled: true, source: "manual", proof }],
+      });
+
+      const seenHeaders: Array<{ url: string; secret: string | null }> = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const h = new Headers(init?.headers);
+        seenHeaders.push({ url: u, secret: h.get("x-relay-secret") });
+        if (u.endsWith("/models")) {
+          return Response.json({ data: [{ id: `leak-${hdrSecret}` }, { id: "safe-model", name: `bad ${hdrSecret}` }] });
+        }
+        return new Response(`echoed ${hdrSecret}`, { status: 400 });
+      }) as unknown as typeof fetch;
+
+      const afterSave = await readModelCenter(repo, ACCOUNT_ID);
+      const savedConn = afterSave.state.connections.find(c => c.displayName === "自定义头")!;
+      const discRes = await discoverPost(makeJsonReq("http://localhost:3000/api/llm/discover", {
+        expectedRevision: afterSave.state.revision,
+        connectionId: savedConn.connectionId,
+        credential: "keep",
+        customHeadersIntent: "keep",
+      }));
+      expect(discRes.status).toBe(200);
+      const discText = await discRes.text();
+      expect(discText).not.toContain(hdrSecret);
+      expect(JSON.parse(discText).models).toEqual([expect.objectContaining({ id: "safe-model", name: "safe-model" })]);
+
+      // Legacy probe passing only modelId keeps saved customHeaders on matching endpoint and redacts echoes.
+      const legacySame = await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", { modelId: "model-two" }));
+      expect(legacySame.status).toBe(200);
+      const legacyText = await legacySame.text();
+      expect(legacyText).not.toContain(hdrSecret);
+      expect(JSON.parse(legacyText).probe.summary).toContain("[已隐藏]");
+      expect(seenHeaders.at(-1)?.secret).toBe(hdrSecret);
+
+      // Legacy probe with clearApiKey drops saved customHeaders.
+      await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", { modelId: "model-two", clearApiKey: true }));
+      expect(seenHeaders.at(-1)?.secret).toBeNull();
+
+      // Legacy probe targeting a different endpoint never sends saved customHeaders.
+      await probePost(makeJsonReq("http://localhost:3000/api/llm/probe", {
+        baseURL: "https://other-relay.example.com/v1", modelId: "model-two",
+      }));
+      expect(seenHeaders.at(-1)?.secret).toBeNull();
+    } finally {
+      if (prevDataDir !== undefined) process.env.MEDIA_TRACK_DATA_DIR = prevDataDir;
+      else delete process.env.MEDIA_TRACK_DATA_DIR;
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("NEVER leaks operator global app_settings or env LLM API key to an account-owned attacker baseURL on /probe or /discover", async () => {

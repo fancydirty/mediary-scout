@@ -1,4 +1,4 @@
-import { SYNC_LOCAL_CONFIG_KEY, isAnthropicBaseUrl, isKimiCodingBaseUrl, type WorkflowRepository } from "@media-track/workflow";
+import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm, type SyncEnvelope } from "@media-track/workflow/sync";
 import type { CinemaRole } from "../sync-types";
 import { readHostTicket } from "./v2-host";
@@ -127,6 +127,6 @@ export async function readCinemaModel(accountId: string,
       envelope.mergeState || raw.hostEpoch !== owner.epoch || raw.authorized !== true || raw.fallbackReason !== undefined ||
       (raw.apiKey !== undefined && (typeof raw.apiKey !== "string" || !isMobileLlmCredential(raw.apiKey)))) return refused;
   const shared = parseMobileSyncedLlm(raw);
-  if (shared.mode !== "synced_primary" || (isAnthropicBaseUrl(shared.baseUrl) && !isKimiCodingBaseUrl(shared.baseUrl))) return refused;
+  if (shared.mode !== "synced_primary") return refused;
   return { shared, host: false };
 }

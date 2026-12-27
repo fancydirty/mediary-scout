@@ -1424,9 +1424,7 @@ export async function generateCueEdition(
       const llmCfg = await resolveAgentModelConfig(getAccountScopedSettings(accountId, repo));
       if (!llmConfigError(llmCfg)) {
         model = createAgentModel({
-          ...(llmCfg.baseURL ? { baseURL: llmCfg.baseURL } : {}),
-          ...(llmCfg.modelId ? { modelId: llmCfg.modelId } : {}),
-          ...(llmCfg.apiKey ? { apiKey: llmCfg.apiKey } : {}),
+          ...llmCfg,
           providerName: EDITION_PROVIDER_NAME,
           ssrfPolicy: llmCfg.ssrfPolicy ?? { blockPrivateAndLoopback: false, requireHttps: false },
         });

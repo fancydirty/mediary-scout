@@ -54,7 +54,7 @@ async function install(repo: WorkflowRepository) {
     const resolved = await resolveConnectionDraft(repo, account, draft);
     const proof = await issueProbeProof(repo, account, draft, resolved, modelId, { ok: true, latencyMs: 3, at: Date.now() });
     const view = await updateModelCenter(repo, account, { ...draft, op: "save", presetId: "custom",
-      displayName: role, shareWithMobile: role === "cue", models: [{ modelId, source: "manual", enabled: true, proof }] });
+      displayName: role, models: [{ modelId, source: "manual", enabled: true, proof }] });
     expect(view.routing.defaultRef).toBeNull();
     refs.push({ connectionId: view.connections.at(-1)!.connectionId, modelId });
   }
@@ -246,7 +246,8 @@ it("consumes only the current acknowledged host's exact authorized Cue record, n
     const data = JSON.parse(envelope.payload.value);
     for (const patch of [
       { deviceId: "not-the-host" }, { deleted: true }, { logicalKey: "other-setting" },
-      ...[{ hostEpoch: 0 }, { authorized: false }, { authorized: undefined }, { baseUrl: "https://api.anthropic.com/v1" },
+      ...[{ hostEpoch: 0 }, { authorized: false }, { authorized: undefined },
+        { headers: { Host: "evil.example" } },
         { apiKey: "x".repeat(4097) }, { apiKey: " key " }, { fallbackReason: "sharing_disabled" },
       ].map(change => ({ payload: { value: JSON.stringify({ ...data, ...change }) } })),
     ]) {

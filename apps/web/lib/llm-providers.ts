@@ -3,12 +3,12 @@
 
 import {
   FREE_LLM_PRESET,
-  KIMI_CODING_BASE_URL,
   isKiloFreeModelId,
   isKiloPresetGateway,
-  isKimiCodingBaseUrl,
   normalizeLlmBaseUrl,
 } from "@media-track/workflow/model-gate-shared";
+
+export const MINIMAX_CHAT_BASE_URL = "https://api.minimaxi.com/v1";
 
 export interface LlmProviderPreset {
   id: string;
@@ -20,8 +20,6 @@ export interface LlmProviderPreset {
   keyUrl?: string;
   keyOptional?: boolean;
   noApiKey?: boolean;
-  /** Whether the endpoint uses Anthropic native Messages API (`@ai-sdk/anthropic`). */
-  protocol?: "openai-compatible" | "anthropic";
   /** Matching provider key(s) in the distilled models.dev v2 catalog (`providerModels`). */
   catalogProviders: string[];
   note: string;
@@ -37,7 +35,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["deepseek-flash", "deepseek-v4-pro"],
     keyUrl: "https://platform.deepseek.com/api_keys",
     catalogProviders: ["deepseek"],
-    note: "国内直连、极高性价比；推荐 deepseek-flash（1M 上下文 + 强工具调用 + 低延迟）。",
+    note: "国内直连、极高性价比；推荐 deepseek-flash。",
   },
   {
     id: "volcengine",
@@ -52,7 +50,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     ],
     keyUrl: "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
     catalogProviders: ["volcengine"],
-    note: "字节火山引擎方舟国内直连，支持豆包 Seed 2.1 与托管 DeepSeek / Kimi（也可填自定义接入点 ep-…）。",
+    note: "字节火山引擎方舟国内直连，支持豆包 Seed 2.1 与托管模型。",
   },
   {
     id: "qwen",
@@ -62,7 +60,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["qwen3.8-flash", "qwen4-max", "qwen3.8-omni-flash"],
     keyUrl: "https://bailian.console.aliyun.com/",
     catalogProviders: ["alibaba-cn", "alibaba"],
-    note: "阿里云百炼 OpenAI 兼容模式，国内直连低延迟，推荐 Qwen3.8 Flash 或 Qwen4 Max。",
+    note: "阿里云百炼国内直连，推荐 Qwen3.8 Flash 或 Qwen4 Max。",
   },
   {
     id: "moonshot",
@@ -72,19 +70,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["kimi-k3.1-pro", "kimi-k3"],
     keyUrl: "https://platform.moonshot.cn/console/api-keys",
     catalogProviders: ["moonshotai-cn", "moonshotai"],
-    note: "月之暗面国内直连，中文影视语义与多轮工具调用表现稳定。",
-  },
-  {
-    id: "kimi-coding",
-    label: "Kimi Coding Plan",
-    badge: "包月",
-    baseURL: KIMI_CODING_BASE_URL,
-    defaultModel: "k3.2-flash",
-    recommendedModels: ["k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "k3", "kimi-for-coding"],
-    keyUrl: "https://www.kimi.com/coding",
-    protocol: "anthropic",
-    catalogProviders: ["moonshotai-cn", "moonshotai"],
-    note: "Kimi Coding Plan 订阅专线，原生 Anthropic Messages 直连（1M 上下文），并支持加密同步给手机 Cue。",
+    note: "月之暗面国内直连，中文影视语义与多轮对话表现稳定。",
   },
   {
     id: "zhipuai",
@@ -94,7 +80,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["glm-5.3-flash", "glm-5.3"],
     keyUrl: "https://open.bigmodel.cn/usercenter/apikeys",
     catalogProviders: ["zhipuai"],
-    note: "智谱开放平台国内直连，推荐 GLM-5.3 系列（1M 上下文 + 强工具调用）。",
+    note: "智谱开放平台国内直连，推荐 GLM-5.3 系列。",
   },
   {
     id: "xiaomi",
@@ -104,7 +90,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["mimo-v2.6-pro", "mimo-v2.6-flash"],
     keyUrl: "https://platform.xiaomimimo.com/",
     catalogProviders: ["xiaomi"],
-    note: "小米 MiMo 官方接口，自动兼容 Authorization 与 api-key 双认证头。",
+    note: "小米 MiMo 官方接口。",
   },
   {
     id: "siliconflow",
@@ -118,18 +104,17 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     ],
     keyUrl: "https://cloud.siliconflow.cn/account/ak",
     catalogProviders: ["siliconflow-cn", "siliconflow"],
-    note: "国内托管新一代开源旗舰模型聚合接口，支持一键拉取实时模型列表。",
+    note: "国内托管开源模型聚合接口，支持拉取实时模型列表。",
   },
   {
     id: "minimax",
     label: "MiniMax",
-    baseURL: "https://api.minimax.cn/anthropic/v1",
+    baseURL: MINIMAX_CHAT_BASE_URL,
     defaultModel: "MiniMax-M3.1-Flash",
     recommendedModels: ["MiniMax-M3.1-Flash", "MiniMax-M3"],
     keyUrl: "https://platform.minimaxi.com/user-center/basic-information/interface-key",
-    protocol: "anthropic",
     catalogProviders: ["minimax-cn", "minimax"],
-    note: "MiniMax 国内直连，自动走原生 Anthropic 协议栈，工具调用稳定快速。",
+    note: "MiniMax 官方接口。",
   },
   {
     id: "openrouter",
@@ -144,7 +129,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     ],
     keyUrl: "https://openrouter.ai/keys",
     catalogProviders: ["openrouter"],
-    note: "一个 Key 自由切换 Claude 5.5 / GPT-6.2 / Gemini 4 / DeepSeek 等全球旗舰模型。",
+    note: "一个密钥即可切换多家模型。",
   },
   {
     id: "openai",
@@ -154,7 +139,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-5.6"],
     keyUrl: "https://platform.openai.com/api-keys",
     catalogProviders: ["openai"],
-    note: "OpenAI 官方接口，适合已有海外代理或直连环境的用户。",
+    note: "OpenAI 官方接口。",
   },
   {
     id: "anthropic",
@@ -163,9 +148,8 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     defaultModel: "claude-sonnet-5-5",
     recommendedModels: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"],
     keyUrl: "https://console.anthropic.com/settings/keys",
-    protocol: "anthropic",
     catalogProviders: ["anthropic"],
-    note: "Anthropic 官方原生 Messages 协议直连，零兼容层限制，完整支持 Claude 5.5 全系。",
+    note: "Anthropic 官方兼容接口。",
   },
   {
     id: "gemini",
@@ -175,7 +159,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-hydrogen"],
     keyUrl: "https://aistudio.google.com/apikey",
     catalogProviders: ["google"],
-    note: "Google AI Studio OpenAI 兼容接口，1M 长上下文与多模态影视理解出色。",
+    note: "Google AI Studio 官方接口。",
   },
   {
     id: "ollama",
@@ -185,12 +169,12 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     recommendedModels: ["qwen3.8:27b", "deepseek-v4:32b"],
     keyOptional: true,
     catalogProviders: [],
-    note: "本机或局域网自托管模型，API Key 可留空；点「拉取服务商模型」即可自动读取本机已下载模型。",
+    note: "本机或局域网自托管模型，密钥可留空。",
   },
   {
     id: "kilo-free",
     label: "Kilo 免费池",
-    badge: "免 Key",
+    badge: "免密钥",
     baseURL: FREE_LLM_PRESET.baseURL,
     defaultModel: FREE_LLM_PRESET.modelId,
     recommendedModels: [
@@ -201,7 +185,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     keyOptional: true,
     noApiKey: true,
     catalogProviders: [],
-    note: "内置 Kilo 公共免费模型池，免注册免填 API Key（共享限流约 200 次/小时，默认 kilo-auto/free 自动调度可用免费模型）。",
+    note: "内置免费体验池，免密钥即可使用。",
   },
   {
     id: "custom",
@@ -210,7 +194,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     defaultModel: "",
     recommendedModels: [],
     catalogProviders: [],
-    note: "任意 OpenAI / Anthropic 兼容接口，支持填写自定义地址、拉取模型列表与实测工具能力。",
+    note: "填写任意兼容服务地址与密钥，可按需配置自定义请求头。",
   },
 ] as const;
 
@@ -243,10 +227,6 @@ export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
         if (isKiloPresetGateway(normalized)) return preset;
         continue;
       }
-      if (preset.id === "kimi-coding") {
-        if (isKimiCodingBaseUrl(normalized)) return preset;
-        continue;
-      }
       const b = new URL(preset.baseURL.toLowerCase().replace(/\/+$/, ""));
       if (host === b.hostname.toLowerCase()) return preset;
     }
@@ -259,9 +239,10 @@ export function detectLlmProviderPreset(baseURL: string): LlmProviderPreset {
   return LLM_PROVIDER_PRESETS[LLM_PROVIDER_PRESETS.length - 1]!;
 }
 
-export type LlmProtocol = "openai-compatible" | "anthropic";
+export type LlmProtocol = "openai-compatible";
 export type ModelRole = "default" | "cue" | "acquire" | "fast";
 export type CredentialIntent = "keep" | "replace" | "clear";
+export type CustomHeadersIntent = "keep" | "replace" | "clear";
 export type ModelRef = { connectionId: string; modelId: string };
 export type ModelRouting = {
   defaultRef: ModelRef | null;
@@ -291,9 +272,8 @@ export interface ProviderConnection {
   baseURL: string;
   hasApiKey: boolean;
   apiKeyMask: string | null;
+  customHeaderNames?: string[];
   credentialRev: number;
-  shareWithMobile: boolean;
-  mobileReviewRequired?: true;
   mobileKeyIncompatible?: true;
   models: ModelChoice[];
   updatedAt: number;
@@ -310,14 +290,16 @@ export interface LlmConnectionDraft {
   presetId?: string;
   expectedRevision: number;
   baseURL: string;
-  protocol: LlmProtocol;
+  protocol?: LlmProtocol;
   credential: CredentialIntent;
   apiKey?: string;
+  customHeadersIntent?: CustomHeadersIntent;
+  customHeaders?: Record<string, string>;
   keylessKilo?: boolean;
 }
 export type ModelChoiceDraft = Omit<ModelChoice, "probe"> & { proof?: string };
 export type ModelCenterChange =
-  | (LlmConnectionDraft & { op: "save"; presetId: string; displayName: string; shareWithMobile: boolean; models: ModelChoiceDraft[] })
+  | (LlmConnectionDraft & { op: "save"; presetId: string; displayName: string; models: ModelChoiceDraft[]; activate?: boolean; activateModelId?: string })
   | { op: "route"; expectedRevision: number; routing: ModelRouting }
   | { op: "delete"; expectedRevision: number; connectionId: string }
   | { op: "free"; expectedRevision: number };
@@ -332,9 +314,9 @@ export function canonicalLlmEndpoint(raw: string | undefined): string | null {
   } catch { return null; }
 }
 
-export function sameLlmEndpoint(left?: string, right?: string, protocol?: LlmProtocol, savedProtocol?: LlmProtocol) {
+export function sameLlmEndpoint(left?: string, right?: string) {
   const base = canonicalLlmEndpoint(left);
-  return !!base && base === canonicalLlmEndpoint(right) && protocol === savedProtocol;
+  return !!base && base === canonicalLlmEndpoint(right);
 }
 
 export function activeModelRef(routing: ModelRouting, role: ModelRole) {

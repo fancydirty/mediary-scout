@@ -12,6 +12,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion, useReducedMotion } from "motion/react";
 import { Search, Settings } from "lucide-react";
+import { clearStaleBuildReloadMark } from "../lib/stale-build-error";
 import { CueFace, LibraryMark, MediaryWordmark } from "./mediary-brand";
 import { ActivityContext, useActivityPoll } from "./use-activity";
 import { CinemaOverlayProvider, useCinemaOverlay } from "./cinema-overlay-context";
@@ -132,6 +133,9 @@ export function CinemaShell({
   children: ReactNode;
 }) {
   const setAttention = useContext(CinemaPersistentContext);
+  useEffect(() => {
+    clearStaleBuildReloadMark();
+  }, []);
   useEffect(() => {
     if (typeof hasSpaceAttention === "boolean") setAttention?.(hasSpaceAttention);
   }, [setAttention, hasSpaceAttention]);

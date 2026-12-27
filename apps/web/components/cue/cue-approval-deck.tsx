@@ -150,11 +150,12 @@ export function describeApprovalState(
     status === "dispatched_to_peer" ||
     status === "already_running_on_peer"
   ) {
+    const isPeer = status === "dispatched_to_peer" || status === "already_running_on_peer";
     return {
       phase: "queued",
       stateLabel: status === "dispatched_to_peer" ? "已交给主机" : "已排队",
       tone: "ok",
-      description: msg || "已排入队列，入库后就能看。",
+      description: msg || (isPeer ? "已交给主机处理，入库后就能看。" : "已开始处理，入库后就能看。"),
     };
   }
   if (status === "playable" || (out?.ok !== false && out?.playable === true)) {
@@ -543,7 +544,7 @@ export function CueApprovalDeck({
 export { CueApprovalDeck as MuseApprovalDeck };
 
 const LEGACY_ACTION_LABELS: Record<CueConfirmCardInput["action"], string> = {
-  acquire_movie: "加入获取队列",
+  acquire_movie: "开始获取",
   acquire_series: "全剧自动追更",
   replace_source: "换更高清版本",
   fetch_subtitles: "自动配中文字幕",

@@ -100,7 +100,7 @@ export function JevPrefilterForm({
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-1.5">
-        <label className="m2-field-label !mb-0">Base URL（留空 = 沿用实例配置，即框内灰字）</label>
+        <label className="m2-field-label !mb-0">服务地址（留空沿用默认配置）</label>
         <input
           type="text"
           className="m2-input"

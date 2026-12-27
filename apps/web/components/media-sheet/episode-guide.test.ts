@@ -756,7 +756,7 @@ describe("MediaDetailSheet theater layout & acquisition", () => {
     expect(html).toContain('data-person-id="101"');
     expect(html).toContain('data-act="cast-3"');
     expect(html).toContain("导演　伊部勇志");
-    expect(html).not.toMatch(/本机影视资料|本机已缓存|用在哪儿|试用示例文件|预演条件/);
+    expect(html).not.toMatch(/本机影视资料|本机已缓存|本机命中|已保存到本机|本片演职资料|用在哪儿|试用示例文件|预演条件/);
   });
 
   it("keeps bounded L1 artwork LRU strictly public, separates S0 from title, and purges on scope change", () => {

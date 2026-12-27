@@ -1,20 +1,29 @@
 "use client";
 
+import { useEffect } from "react";
 import { Home, RotateCcw, TriangleAlert } from "lucide-react";
 import { Button } from "../components/ui/button";
+import { tryReloadOnceForStaleBuild } from "../lib/stale-build-error";
 
-/** Root error boundary. Before this existed, any server-render crash (e.g. every
- *  TMDB access unreachable on a GFW-blocked deployment, issue #134) fell through
- *  to Next's bare "This page couldn't load" screen with nothing actionable on it.
- *  Production redacts server error messages, so the digest is the only safe
- *  detail to surface — it lets a reporter quote something concrete in an issue. */
+/** Root error boundary. Handles stale-deployment chunk/action mismatches with
+ *  a single sessionStorage-guarded full reload, and renders honest recovery UI
+ *  without blaming proxy settings for arbitrary render crashes. */
 export default function AppError({
   error,
-  reset,
 }: {
   error: Error & { digest?: string };
-  reset: () => void;
+  reset?: () => void;
 }) {
+  useEffect(() => {
+    tryReloadOnceForStaleBuild(error);
+  }, [error]);
+
+  const handleReload = () => {
+    if (typeof window !== "undefined") {
+      window.location.reload();
+    }
+  };
+
   return (
     <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--m2-paper)] px-5 py-12">
       <div
@@ -28,12 +37,12 @@ export default function AppError({
           页面暂时加载失败
         </h1>
         <p className="m-0 mb-6 text-[13px] leading-relaxed text-[var(--m2-ink-2)]">
-          多半是部署环境暂时连不上上游服务（TMDB 或资源搜索）——国内网络未配置代理时较常见。检查网络后可尝试重试或返回片库。
+          页面加载遇到问题，请刷新重试或返回片库。
         </p>
         <div className="flex flex-wrap items-center justify-center gap-2.5">
-          <Button variant="primary" size="sm" type="button" onClick={reset}>
+          <Button variant="primary" size="sm" type="button" onClick={handleReload}>
             <RotateCcw size={14} aria-hidden />
-            重试
+            刷新重试
           </Button>
           <a
             href="/"
