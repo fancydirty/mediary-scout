@@ -75,6 +75,16 @@ const copyKey = ({ titleKey, driveKey, seasonNumber }: SeasonRef, episodeCode: s
   return copyLogicalKey(ns as "movie" | "tv", tmdbId!, seasonNumber, driveKey, episodeCode);
 };
 const progressKey = (r: SyncProjectionRow) => progressLogicalKey(toMediaNamespace(r.media_type as MediaTitle["type"]), text(r.tmdb_id), Number(r.season_number), Number(r.episode_number));
+const decimalTicks = (value: unknown) => text(value).replace(/^0+(?=\d)/, "");
+// SQL booleans differ between SQLite and PostgreSQL. Compare exactly the
+// same lossless projection we publish, including the playback reset epoch.
+function progressPayload(row: SyncProjectionRow) {
+  return {
+    tmdbId: row.tmdb_id, mediaType: row.media_type, seasonNumber: row.season_number, episodeNumber: row.episode_number,
+    positionTicks: decimalTicks(row.position_ticks), durationTicks: decimalTicks(row.duration_ticks), played: Boolean(row.played),
+    playCount: row.play_count, lastPlayedAt: row.last_played_at, resetAt: row.reset_at ?? null,
+  };
+}
 const subtitleKey = (r: SyncProjectionRow) => subtitleLogicalKey(r.media_type as MediaTitle["type"], text(r.tmdb_id), Number(r.season_number), text(r.episode_code), text(r.sha256));
 const titleKeyOf = (t: MediaTitle) => titleLogicalKey(toMediaNamespace(t.type), t.tmdbId);
 const episodeBucket = (id: unknown, storage: unknown) => JSON.stringify([id, storage]);
@@ -232,12 +242,9 @@ export class Projection {
     }
     for (const row of this.tables.playback_progress.values()) {
       // Emby runtime-only startup hints have no viewing timestamp.
-      if (!row.last_played_at && !row.played && text(row.position_ticks) === "0") continue;
-      add("progress", progressKey(row), {
-        tmdbId: row.tmdb_id, mediaType: row.media_type, seasonNumber: row.season_number, episodeNumber: row.episode_number,
-        positionTicks: text(row.position_ticks), durationTicks: text(row.duration_ticks), played: Boolean(row.played),
-        playCount: row.play_count, lastPlayedAt: row.last_played_at, resetAt: row.reset_at ?? null,
-      }, row);
+      const payload = progressPayload(row);
+      if (!payload.lastPlayedAt && !payload.played && payload.positionTicks === "0") continue;
+      add("progress", progressKey(row), payload, row);
     }
     for (const row of this.tables.local_subtitles.values()) add("subtitle", subtitleKey(row), {
       ...omit(row, "account_id", "id", "storage_key"), is_forced: Boolean(row.is_forced), is_hearing_impaired: Boolean(row.is_hearing_impaired), size_bytes: Number(row.size_bytes),
@@ -293,6 +300,19 @@ export class Projection {
   private registry() {
     const raw = objectValue(this.settings.get(REGISTRY));
     return { v: 1, rev: Number(raw.rev ?? 0), items: array(raw.items).map(objectValue) };
+  }
+
+  projectProgress(envelope: SyncEnvelope, current: Projected | undefined) {
+    if (envelope.deleted || !envelope.payload) return null;
+    const payload = objectValue(envelope.payload);
+    if (![payload.positionTicks, payload.durationTicks].every(v => typeof v === "string" && /^\d{1,19}$/.test(v) && BigInt(v) <= 9223372036854775807n)) {
+      throw new Error("Invalid synced playback ticks");
+    }
+    const row = { account_id: this.accountId, tmdb_id: payload.tmdbId, media_type: current?.row?.media_type ?? payload.mediaType,
+      season_number: payload.seasonNumber, episode_number: payload.episodeNumber, position_ticks: payload.positionTicks, duration_ticks: payload.durationTicks,
+      played: payload.played, play_count: payload.playCount, last_played_at: payload.lastPlayedAt, reset_at: payload.resetAt ?? null };
+    if (!mediaTypes.has(text(row.media_type)) || progressKey(row) !== envelope.logicalKey) throw new Error("Invalid synced playback identity");
+    return { row, payload: progressPayload(row) };
   }
 
   apply(coll: SyncCollection, envelope: SyncEnvelope, current: Projected | undefined, titleEnvelope?: SyncEnvelope,
@@ -448,15 +468,9 @@ export class Projection {
         break;
       }
       case "progress": {
-        if (!raw) { this.remove("playback_progress", existing); break; }
-        if (![payload.positionTicks, payload.durationTicks].every(v => typeof v === "string" && /^\d{1,19}$/.test(v) && BigInt(v) <= 9223372036854775807n)) {
-          throw new Error("Invalid synced playback ticks");
-        }
-        const row = { account_id: this.accountId, tmdb_id: payload.tmdbId, media_type: existing?.media_type ?? payload.mediaType,
-          season_number: payload.seasonNumber, episode_number: payload.episodeNumber, position_ticks: payload.positionTicks, duration_ticks: payload.durationTicks,
-          played: payload.played, play_count: payload.playCount, last_played_at: payload.lastPlayedAt, reset_at: payload.resetAt ?? null };
-        if (!mediaTypes.has(text(row.media_type)) || progressKey(row) !== key) throw new Error("Invalid synced playback identity");
-        this.put("playback_progress", row);
+        const progress = this.projectProgress(envelope, current);
+        if (progress) this.put("playback_progress", progress.row);
+        else this.remove("playback_progress", existing);
         break;
       }
       case "subtitle": {
@@ -536,11 +550,12 @@ export class Projection {
     }
     const adds: Array<SyncProjectionCommit["changes"][number]> = [], removes: typeof adds = [];
     for (const table of tables) {
+      const serialize = (row: SyncProjectionRow) => JSON.stringify(table === "playback_progress" ? progressPayload(row) : row);
       const before = new Map(this.before[table].map(row => [pk(table, row), row]));
       for (const [key, after] of this.tables[table]) {
         const prior = before.get(key);
         before.delete(key);
-        if (prior !== after && JSON.stringify(prior) !== JSON.stringify(after)) adds.push({ table, ...(prior ? { before: prior } : {}), after });
+        if (prior !== after && (!prior || serialize(prior) !== serialize(after))) adds.push({ table, ...(prior ? { before: prior } : {}), after });
       }
       for (const old of before.values()) removes.push({ table, before: old });
     }

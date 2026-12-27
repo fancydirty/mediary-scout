@@ -2,15 +2,15 @@ import { createHash } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { dirname, relative, sep } from "node:path";
 import {
-  readLocalSubtitleFile, resolveLocalSubtitleFilePath, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile,
+  normalizePlaybackWriterKey, playbackWriterKeyString, readLocalSubtitleFile, resolveLocalSubtitleFilePath, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile,
   type SyncProjectionCommit, type SyncProjectionRow, type SyncStateRow, type SyncStateWrite, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
   MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
-  type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type ProgressPayload,
+  type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type PlaybackProgressPayload, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
-  type SyncStorageAdapter, type WorkspacePayload, type SeasonPayload,
+  type SyncStorageAdapter, type SyncVersion, type WorkspacePayload, type SeasonPayload,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY, Projection, entity, isShareablePublicConnector, projectEpisodeChanges, wireHash } from "./projection";
 import { objectValue } from "./drive-policy";
@@ -19,6 +19,28 @@ import { householdKey, referencesOf, sourceWrites, withoutDriveCredentials } fro
 
 const payloadHash = (payload: unknown) => wireHash(canonicalJsonStringify(payload));
 const envelopeHash = (envelope: SyncEnvelope) => payloadHash(envelope);
+const writerKey = (accountId: string, payload: unknown) =>
+  playbackWriterKeyString(normalizePlaybackWriterKey({ ...payload as PlaybackProgressPayload, accountId }));
+
+// Normalize SQL scalars only for merge/projection. Rewriting the stored
+// envelope would change its CAS hash and mark an acknowledged echo dirty.
+function progressVersion<T extends SyncVersion<unknown>>(version: T): T {
+  if (version.deleted) return version;
+  const payload = objectValue(version.payload);
+  const { positionTicks, durationTicks, played } = payload;
+  if (typeof positionTicks === "string" && typeof durationTicks === "string" && typeof played === "boolean") return version;
+  if (typeof played !== "boolean" && played !== 0 && played !== 1) throw new Error("Invalid synced playback flag");
+  return { ...version, payload: { ...payload, played: Boolean(played),
+    positionTicks: Number.isSafeInteger(positionTicks) ? String(positionTicks) : positionTicks,
+    durationTicks: Number.isSafeInteger(durationTicks) ? String(durationTicks) : durationTicks,
+  } };
+}
+
+function progressForMerge(envelope: SyncEnvelope): SyncEnvelope<ProgressPayload> {
+  const head = progressVersion(envelope);
+  return (head.mergeState ? { ...head, mergeState: head.mergeState.map(progressVersion) } : head) as SyncEnvelope<ProgressPayload>;
+}
+
 // Reserve headroom below the sync mailbox record and serialized-state quotas so
 // optional title genre backfills defer before displacing user-authored edits.
 const SYNC_QUOTA_DEFER_RECORD_COUNT = 45_000;
@@ -183,7 +205,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           (this.options?.managed?.role !== "host" && imports.get(id) === projectionHash))) continue;
       const previous = prior && decode(prior);
       const override = data.coll === "drive" && this.projection.driveMode(data.key) === "local_override";
-      const prev = previous && override ? scrubOwnDriveCredentials(previous, this.deviceId) : previous;
+      let prev = previous && override ? scrubOwnDriveCredentials(previous, this.deviceId) : previous;
       if (prior && prev && (projectionHash === prior.projectionHash ||
           (override && !prev.deleted && driveMetadataHash(prev.payload) === driveMetadataHash(data.payload)))) {
         if (prev !== previous || projectionHash !== prior.projectionHash) {
@@ -204,6 +226,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         const next = payload as WorkspacePayload;
         payload = { ...appendWorkspaceAncestor(prev?.payload as WorkspacePayload | null | undefined, next.content, next.contentHash), path: data.key, ...(next.locked !== undefined ? { locked: next.locked } : {}) };
       } else if (data.coll === "progress") {
+        if (prev) prev = progressForMerge(prev);
         const current = payload as ProgressPayload;
         const previous = (household.get(id)?.envelope.payload ?? prev?.payload) as ProgressPayload | null | undefined;
         // A new epoch cuts off both watched and high-water position witnesses.
@@ -213,13 +236,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           payload = { ...current, resetAt };
           projectionHash = payloadHash(payload);
           this.projection.apply("progress", { logicalKey: data.key, hlc: clock, deviceId: this.deviceId, deleted: false, payload }, data);
-          if (data.row) {
-            const ns = data.row.media_type === "movie" ? "movie" : "tv";
-            const tmdbId = Math.trunc(Number(data.row.tmdb_id));
-            const seasonNumber = ns === "movie" ? 1 : Math.trunc(Number(data.row.season_number));
-            const episodeNumber = ns === "movie" ? 1 : Math.trunc(Number(data.row.episode_number));
-            preservePlaybackWriterKeys.push(JSON.stringify([this.accountId, ns, tmdbId, seasonNumber, episodeNumber]));
-          }
+          preservePlaybackWriterKeys.push(writerKey(this.accountId, payload));
         }
       } else if (data.coll === "season" && prev?.payload) {
         // A later acquisition can replace the whole season record. Its folder
@@ -324,7 +341,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       const logicalKey = householdKey(value.logicalKey);
       const id = entity(coll, logicalKey);
       const prior = view.get(id)?.envelope;
-      const next = { ...value, logicalKey };
+      const next = { ...(coll === "progress" ? progressForMerge(value) : value), logicalKey };
       const envelope = prior ? mergeSyncEnvelope(coll, prior, next) : next;
       view.set(id, { envelope, baseline });
     };
@@ -347,7 +364,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
 
   async getLocalRecord(coll: SyncCollection, logicalKey: string): Promise<LocalSyncRecord | null> {
     const row = this.mergeCandidate(coll, logicalKey);
-    return row ? localRecord(coll, row) : null;
+    if (!row) return null;
+    const record = localRecord(coll, row);
+    return coll === "progress" ? { ...record, envelope: progressForMerge(record.envelope) } : record;
   }
 
   private mergeCandidate(coll: SyncCollection, logicalKey: string): SyncStateRow | undefined {
@@ -415,6 +434,19 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     if (parent || row.coll !== "title" && row.coll !== "setting") this.waitFor(parent ?? "", id);
   }
 
+  // Either author can win the envelope's clock. Join all local witnesses
+  // with prior history once to isolate the new peer contribution.
+  private localProgress(envelope: SyncEnvelope) {
+    const { logicalKey, mergeState } = progressForMerge(envelope);
+    if (!mergeState) return envelope.deviceId === this.deviceId ? envelope : undefined;
+    const own = mergeState.filter(v => v.deviceId === this.deviceId);
+    if (!own.length) return undefined;
+    const head = { ...own[0]!, logicalKey };
+    const prior = this.states.get(entity("progress", logicalKey));
+    const update = own.length === 1 ? head : { ...head, mergeState: own };
+    return mergeSyncEnvelope("progress", prior ? progressForMerge(decode(prior)) : head, update);
+  }
+
   async applyRemoteBatch(batch: SyncApplyBatch): Promise<void> {
     const incoming = new Map(batch.records.map(record => [entity(record.coll, record.envelope.logicalKey), record]));
     for (const record of incoming.values()) if (record.expectedLocalHash !==
@@ -449,7 +481,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const storedGrant = config.leaseGrant as LeaseGrant | null;
     for (const [id, { coll, envelope }] of work) {
       if (this.options?.managed && personal(coll, envelope.logicalKey)) continue;
-      if (coll === "workspace") {
+      if (coll === "progress") {
+        this.projection.apply(coll, progressForMerge(envelope), current.get(id));
+      } else if (coll === "workspace") {
         workspace.push({ path: envelope.logicalKey, payload: envelope.deleted ? null : envelope.payload as WorkspacePayload,
           updatedAt: updatedAt(envelope.hlc) });
       } else if (coll === "lease" && envelope.logicalKey === "patrol") {
@@ -496,6 +530,37 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       this.projection.apply(coll, household!.get(id)!.envelope, current.get(id));
     }
     const projected = this.projection.collect();
+    // Several slots can land on one episode in either order. Only a peer
+    // that changes the final household projection supersedes a local writer.
+    const progressPeers = new Map<string, boolean>();
+    for (const { coll, envelope } of batch.records) if (coll === "progress") {
+      const id = entity(coll, this.options?.managed ? householdKey(envelope.logicalKey) : envelope.logicalKey);
+      const versions = envelope.mergeState ?? [envelope];
+      progressPeers.set(id, progressPeers.get(id) === true || versions.some(v => v.deviceId !== this.deviceId));
+    }
+    const preservePlaybackWriterKeys: string[] = [];
+    let selfOnly: ReturnType<RepositorySyncAdapter["household"]> | undefined;
+    for (const [id, peer] of progressPeers) {
+      const before = current.get(id)?.payload, after = projected.get(id)?.payload;
+      if (!after && !before) continue;
+      if (peer && payloadHash(before ?? null) !== payloadHash(after ?? null)) {
+        // Compare the same SQL view without the new peer contributions.
+        // A local reset can coexist with an older peer duration or position.
+        let local: SyncEnvelope | undefined;
+        if (this.options?.managed) {
+          selfOnly ??= this.household({ ...batch, records: batch.records.flatMap(record => {
+            const envelope = record.coll === "progress" && this.localProgress(record.envelope);
+            return envelope ? [{ ...record, envelope }] : [];
+          }) });
+          local = selfOnly.get(id)?.envelope;
+        } else {
+          const prior = this.states.get(id);
+          local = this.localProgress(incoming.get(id)!.envelope) ?? (prior && progressForMerge(decode(prior)));
+        }
+        if (!local || payloadHash(this.projection.projectProgress(local, current.get(id))?.payload ?? null) !== payloadHash(after ?? null)) continue;
+      }
+      preservePlaybackWriterKeys.push(writerKey(this.accountId, after ?? before));
+    }
     const writes: SyncStateWrite[] = [];
     for (const [id, record] of incoming) {
       const coll = record.coll;
@@ -561,7 +626,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           await writeSyncedLocalSubtitleFile({ rootDir: this.rootDir, storageKey, sha256, bytes });
         }
       }
-      await this.commit(writes, batch.checkpoint, leaseUpdate);
+      await this.commit(writes, batch.checkpoint, leaseUpdate, preservePlaybackWriterKeys);
       for (const id of pending.keys()) {
         const row = this.states.get(id)!;
         if (row.projectionHash === UNPROJECTED) this.indexState(id, row);
