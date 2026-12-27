@@ -9,6 +9,9 @@ import {
   SYNC_LOCAL_CONFIG_KEY,
 } from "@media-track/workflow";
 import { mapSyncHttpError, MEDIARY_CLIENT_PROTOCOL, sha256Hex, SyncHttpError } from "@media-track/workflow/sync";
+import { DesktopUpdater } from "../../../desktop/src/silent-update";
+import { RELEASES_LATEST_URL } from "../../../desktop/src/update-check";
+import { buildUpdateView } from "../update-state";
 import { managedFixture, type ManagedFixture } from "./test-worker";
 import { deviceSummary } from "./device-summary";
 import { SubtitleHostBroker } from "./subtitle-delegation";
@@ -137,6 +140,97 @@ it("recovers an unchanged subtitle from legacy root storage in ensureLocalSubtit
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it("pauses viewer route() on 426, keeps pending_request requestId, and re-sends once after upgrade", async () => {
+  test = await managedFixture();
+  const host = test.device();
+  await host.start();
+  const viewer = test.device();
+  await viewer.s.action({ op: "redeem", ticket: (await host.s.action({ op: "quick" })).quick!.ticket });
+  const driveKey = "115:100001";
+  const order = {
+    op: "track_movie" as const,
+    target: {
+      candidateId: "tmdb_movie_603",
+      mediaType: "movie" as const,
+      title: "Matrix",
+      year: 1999,
+      tmdbId: 603,
+    },
+  };
+  const seqBefore = test.f.box.nextSeq;
+  test.transport.mockImplementation(async (url, init) =>
+    String(url).endsWith("/v2/requests") ? blocked() : test.f.transport(url, init));
+  await expect(viewer.s.route(driveKey, order, async () => ({ status: "queued" as const, workflowRunId: null }))).rejects.toMatchObject({
+    status: 426,
+    code,
+  });
+  const paused = await viewer.s.summary();
+  expect(paused).toMatchObject({ enabled: true, role: "viewer", online: false, upgradeRequired: true, mayDispatch: false });
+  expect(test.f.box.nextSeq).toBe(seqBefore);
+  const pendingRows = (await viewer.repo.listSyncStateRecords!(accountId)).filter(r => r.coll === "pending_request");
+  expect(pendingRows).toHaveLength(1);
+  const firstIntent = JSON.parse(pendingRows[0]!.envelopeJson) as { requestId: string; accepted: boolean };
+  expect(firstIntent.accepted).toBe(false);
+  expect(firstIntent.requestId).toMatch(/^[\w-]{43}$/);
+
+  // Upgrade completes: restore transport, re-verify lease, retry route() with same order.
+  let submittedRequestBodies = 0;
+  test.transport.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/v2/requests")) submittedRequestBodies++;
+    return test.f.transport(url, init);
+  });
+  test.f.advance(20_000);
+  const resumed = await viewer.s.action({ op: "sync" });
+  expect(resumed.upgradeRequired).toBeFalsy();
+  expect(resumed).toMatchObject({ enabled: true, online: true, mayDispatch: true });
+
+  const receipt = await viewer.s.route(driveKey, order, async () => ({ status: "queued" as const, workflowRunId: null }));
+  expect(receipt.status).toBe("queued_waiting_for_peer");
+  expect(submittedRequestBodies).toBe(1);
+  const afterIntent = JSON.parse((await viewer.repo.getSyncStateRecord!({
+    accountId, coll: "pending_request", logicalKey: pendingRows[0]!.logicalKey,
+  }))!.envelopeJson) as { requestId: string; accepted: boolean };
+  expect(afterIntent).toEqual({ requestId: firstIntent.requestId, accepted: true });
+
+  // Host pulls once and sees the exact original requestId.
+  await host.s.action({ op: "sync" });
+  const hostRequests = (await host.repo.listSyncStateRecords!(accountId)).filter(r =>
+    r.coll === "lease" && r.logicalKey.startsWith("request:"));
+  expect(hostRequests).toHaveLength(1);
+  const envelope = JSON.parse(hostRequests[0]!.envelopeJson) as { payload: { requestId: string } };
+  expect(envelope.payload.requestId).toBe(firstIntent.requestId);
+}, 15_000);
+
+it("treats an unreachable release manifest as offline/error, never as expired, upgradeRequired, wipe, or lease extension", async () => {
+  test = await managedFixture();
+  const home = test.device();
+  await home.start();
+  await home.repo.upsertPlaybackProgress!(progress);
+  const before = await home.s.summary();
+  const updater = new DesktopUpdater({
+    platform: "darwin",
+    isPackaged: true,
+    execPath: "/Applications/Mediary Scout.app/Contents/MacOS/Mediary Scout",
+    userData: "/tmp/unused-manifest-unreachable",
+    currentVersion: "2026.1201.0",
+    fetch: async url => {
+      expect(url).toBe(RELEASES_LATEST_URL);
+      throw new TypeError("fetch failed");
+    },
+  }, () => {}, () => {});
+  expect(await updater.check()).toMatchObject({ status: "error", canRestartToUpdate: false });
+  expect(buildUpdateView({ currentCommit: "a".repeat(40), feed: [], updater: null, relation: null })).toMatchObject({
+    status: "offline",
+    available: null,
+  });
+  const after = await home.s.summary();
+  expect(after.upgradeRequired).toBeFalsy();
+  expect(after.passEnd).toBe(before.passEnd);
+  expect(after.scope).toBe(before.scope);
+  expect(after.access).toEqual(before.access);
+  expect(await home.repo.getPlaybackProgress!(progress)).toMatchObject(progress);
 });
 
 it("pauses for upgrade when drainHostSubtitles hits HTTP 426 after perform succeeds", async () => {

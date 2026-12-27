@@ -40,8 +40,33 @@ if command -v flock >/dev/null 2>&1; then
   fi
 fi
 
-# The updater leaves the deploy folder on a release tag; pull needs a branch.
-git symbolic-ref -q HEAD >/dev/null || git checkout main
+# Never silently switch a detached HEAD onto public `main` (2.0 lives on feat/mediary-2).
+# Require either being on a branch already or passing MEDIARY_DEPLOY_BRANCH explicitly.
+TARGET_BRANCH="${MEDIARY_DEPLOY_BRANCH:-}"
+case "$TARGET_BRANCH" in
+  -*)
+    echo "==> ERROR: MEDIARY_DEPLOY_BRANCH 不能以 '-' 开头: ${TARGET_BRANCH}" >&2
+    exit 1
+    ;;
+esac
+if ! git symbolic-ref -q HEAD >/dev/null; then
+  if [ -z "$TARGET_BRANCH" ]; then
+    echo "==> ERROR: 当前仓库处于 detached HEAD，已拒绝自动切换到 main。请先切到明确目标分支（例如 feat/mediary-2），或显式设置 MEDIARY_DEPLOY_BRANCH=<分支名> 后重试。" >&2
+    exit 1
+  fi
+  if ! git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
+    echo "==> ERROR: 未找到本地分支 refs/heads/${TARGET_BRANCH}，已中止。" >&2
+    exit 1
+  fi
+  echo "==> Detached HEAD: checking out explicit branch ${TARGET_BRANCH}"
+  git checkout "$TARGET_BRANCH"
+elif [ -n "$TARGET_BRANCH" ]; then
+  CURRENT_REF="$(git symbolic-ref -q HEAD)"
+  if [ "$CURRENT_REF" != "refs/heads/${TARGET_BRANCH}" ]; then
+    echo "==> ERROR: 当前分支 (${CURRENT_REF}) 与 refs/heads/${TARGET_BRANCH} 不一致，已中止。" >&2
+    exit 1
+  fi
+fi
 
 echo "==> git pull --ff-only"
 git pull --ff-only

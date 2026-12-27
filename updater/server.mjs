@@ -452,6 +452,10 @@ export function createUpdater(opts) {
       waited += opts.waitPollMs;
     }
     let buildFailed = false;
+    let waitTimeoutReason = "";
+    let composeConfigFailed = false;
+    let lockLost = false;
+    let sawTagCheckout = false;
     // Set once this job has saved switching or verifying. From then on the saved phase never
     // goes back to a pre-swap one: a restart during the rollback would read it as "the old
     // version never stopped" and only check the folder out, leaving the failed version up.
@@ -460,10 +464,17 @@ export function createUpdater(opts) {
       log.push(line);
       const patch = {};
       if (line.startsWith("==> BUILD_FAILED")) buildFailed = true;
+      const stillBusy = /^==> STILL_BUSY \(([^)]+)\)/.exec(line);
+      if (stillBusy) waitTimeoutReason = stillBusy[1];
+      if (line.startsWith("==> COMPOSE_CONFIG_FAILED")) composeConfigFailed = true;
+      if (line.startsWith("==> LOCK_LOST")) lockLost = true;
       const from = /^==> FROM ([0-9a-f]{40})/.exec(line);
       if (from) patch.fromCommit = from[1];
       const to = /^==> TO ([0-9a-f]{40})/.exec(line);
-      if (to) patch.toCommit = to[1];
+      if (to) {
+        patch.toCommit = to[1];
+        sawTagCheckout = true;
+      }
       if (line.startsWith("==> VERIFY_FAILED") || line.startsWith("==> UP_FAILED")) {
         pastSwap = true;
         Object.assign(patch, { phase: "switching", message: ROLLING_BACK_MESSAGE });
@@ -499,27 +510,51 @@ export function createUpdater(opts) {
                 }
               : code === 40
                 ? { phase: "failed", message: "替换前没能让网页暂停开始新任务，这次先不更新了，原来的版本一直在运行。" }
-                : code === 50
-                  ? // Still serving the old version, but the checkout is left on the new tag: retry it.
-                    { phase: "failed", message: INTERRUPTED_MESSAGE, pendingRestore: true }
-                  : code === 60
+                : code === 41
+                  ? {
+                      phase: "failed",
+                      message:
+                        waitTimeoutReason === "busy"
+                          ? "等了很久仍有任务在进行，这次先不更新了，原来的版本一直在运行。"
+                          : waitTimeoutReason === "unreachable" || waitTimeoutReason === "unexpected"
+                            ? "替换前一直没能确认网页已空闲，这次先不更新了，原来的版本一直在运行。"
+                            : "替换前等待空闲超时，这次先不更新了，原来的版本一直在运行。",
+                    }
+                  : code === 42
                     ? {
                         phase: "failed",
-                        message:
-                          "更新途中部署目录被人手动换过版本，这次先不更新了，更新助手没有再改动它。请在部署目录运行 ./scripts/deploy.sh，跑起来之后就能再更新。",
-                        // The container was not swapped: the folder's HEAD is not what serves.
-                        servingUnknown: true,
+                        message: composeConfigFailed
+                          ? "替换前没能读取部署配置，这次先不更新了，原来的版本一直在运行。"
+                          : "替换前没能准备持久化数据卷，这次先不更新了，原来的版本一直在运行。",
                       }
-                    : code === 70
-                      ? {
-                          phase: "failed",
-                          message:
-                            // .env is read when the container is created: a new proxy needs `up -d`.
-                            "没能从 GitHub 下载新版本，原来的版本一直在运行。网络不通时，可以在 .env 里设置 HTTPS_PROXY，在部署目录运行 docker compose up -d 让它生效，再点更新。",
-                        }
-                      : code === 80
-                        ? { phase: "failed", message: "正在进行一次手动部署，这次先不更新了，原来的版本一直在运行。手动部署完成后可以再点更新。" }
-                        : { phase: "failed" };
+                    : code === 50
+                      ? // Still serving the old version, but the checkout is left on the new tag: retry it.
+                        { phase: "failed", message: INTERRUPTED_MESSAGE, pendingRestore: true }
+                      : code === 60
+                        ? {
+                            phase: "failed",
+                            message:
+                              "更新途中部署目录被人手动换过版本，这次先不更新了，更新助手没有再改动它。请在部署目录运行 ./scripts/deploy.sh，跑起来之后就能再更新。",
+                            // The container was not swapped: the folder's HEAD is not what serves.
+                            servingUnknown: true,
+                          }
+                        : code === 70
+                          ? {
+                              phase: "failed",
+                              message:
+                                // .env is read when the container is created: a new proxy needs `up -d`.
+                                "没能从 GitHub 下载新版本，原来的版本一直在运行。网络不通时，可以在 .env 里设置 HTTPS_PROXY，在部署目录运行 docker compose up -d 让它生效，再点更新。",
+                            }
+                          : code === 80
+                            ? lockLost
+                              ? {
+                                  phase: "failed",
+                                  message:
+                                    "更新途中部署目录锁丢失，为避免和手动部署冲突已中止，原来的版本仍在运行。请在部署目录确认状态后再重试。",
+                                  ...(sawTagCheckout ? { servingUnknown: true } : {}),
+                                }
+                              : { phase: "failed", message: "正在进行一次手动部署，这次先不更新了，原来的版本一直在运行。手动部署完成后可以再点更新。" }
+                            : { phase: "failed" };
     save({ ...outcome, finishedAt: opts.now() });
     if (code === 50 && status.fromCommit) {
       await resumeAfterRestart({ mode: "restore", commit: status.fromCommit, to: status.toCommit });

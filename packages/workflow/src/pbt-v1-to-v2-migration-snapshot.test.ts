@@ -201,6 +201,29 @@ describe("pre-v2 snapshot boundary", () => {
     await expect(restore("--file", foreign, "--dry-run")).rejects.toThrow(/非 Mediary 表/);
   });
 
+  it("includes playback_writers and playback_writer_sessions in exact table list parity with restore-v2-snapshot.mjs", async () => {
+    const restoreSource = await readFile(cli, "utf8");
+    const match = /const workflowTables = \[([\s\S]*?)\];/.exec(restoreSource);
+    expect(match).not.toBeNull();
+    const restoreTables = [...match![1]!.matchAll(/"([a-z0-9_]+)"/g)].map(m => m[1]);
+    expect(restoreTables).toEqual([...MEDIARY_WORKFLOW_TABLES]);
+    expect(MEDIARY_WORKFLOW_TABLES).toContain("playback_writers");
+    expect(MEDIARY_WORKFLOW_TABLES).toContain("playback_writer_sessions");
+  });
+
+  it("rejects corrupt or truncated gzip snapshots before connecting to PostgreSQL", async () => {
+    const corrupt = join(dir, "corrupt.snapshot.json.gz");
+    await writeFile(corrupt, Buffer.from("not-a-gzip-stream"));
+    await expect(restore("--file", corrupt, "--dry-run")).rejects.toThrow();
+    const { pool } = legacyPool([["t1", "{}"]]);
+    await initializeWorkflowPostgresSchema(pool);
+    const [file] = await readdir(join(dir, "backups"));
+    const good = await readFile(join(dir, "backups", file!));
+    const truncated = join(dir, "truncated.snapshot.json.gz");
+    await writeFile(truncated, good.subarray(0, Math.floor(good.length / 2)));
+    await expect(restore("--file", truncated, "--dry-run")).rejects.toThrow();
+  });
+
   it("skips directory fsync on win32 to avoid NTFS EPERM while keeping strict directory fsync on non-win32", async () => {
     const folder = join(dir, "backups");
     let dirOpenCalls = 0;
@@ -306,11 +329,53 @@ it.skipIf(!admin)("migrates and rolls back real PostgreSQL data, keys, indexes a
     const data = gunzipSync(await readFile(join(dir, "backups", file!))).toString();
     await writeFile(invalid, gzipSync(data.replace("scrypt:keep", "scrypt:evil")));
     await expect(restore("--file", invalid, "--schema", schema)).rejects.toThrow(/SHA-256/);
+    await expect(restore("--file", join(dir, "backups", file!), "--schema", schema, "--dry-run")).resolves.toBeDefined();
+    expect((await contents())[0]?.password_hash).toBe("changed");
+    // Swap the snapshot file between pass 1 (validation) and pass 2 (replay): must roll back entire tx.
+    const validSnapPath = join(dir, "backups", file!);
+    const swappedSnapPath = join(dir, "swap-target.gz");
+    const altData = data.replace("scrypt:keep", "scrypt:swapped");
+    const shaMarker = ',"sha256":"';
+    const altBody = altData.slice(0, altData.lastIndexOf(shaMarker));
+    const altSigned = `${altBody}${shaMarker}${createHash("sha256").update(altBody).digest("hex")}"}\n`;
+    await writeFile(swappedSnapPath, gzipSync(altSigned));
+    const raceLoader = join(dir, "swap-between-passes.mjs");
+    await writeFile(raceLoader, `
+      import fs from "node:fs";
+      import { copyFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const orig = fs.createReadStream;
+      let calls = 0;
+      fs.createReadStream = function(...args) {
+        calls++;
+        if (calls === 2) copyFileSync(${JSON.stringify(swappedSnapPath)}, ${JSON.stringify(validSnapPath)});
+        return orig.apply(this, args);
+      };
+      syncBuiltinESMExports();
+      await import(${JSON.stringify("file://" + cli)});
+    `);
+    const validCopy = join(dir, "valid-backup-copy.gz");
+    await writeFile(validCopy, await readFile(validSnapPath));
+    await expect(execFile(process.execPath, [raceLoader, "--file", validSnapPath, "--schema", schema])).rejects.toThrow(/被替换/);
+    // Full transaction rollback: password_hash stays 'changed', NOT 'scrypt:swapped' or 'scrypt:keep'.
+    expect((await contents())[0]?.password_hash).toBe("changed");
+    await writeFile(validSnapPath, await readFile(validCopy));
     await restore("--latest", "--schema", schema, "--dry-run");
+    expect((await contents())[0]?.password_hash).toBe("changed");
+    // Unreachable DB fails cleanly without mutating live schema.
+    await expect(execFile(process.execPath, [cli, "--latest", "--schema", schema], {
+      env: { ...process.env, MEDIA_TRACK_POSTGRES_URL: "postgres://127.0.0.1:1/nonexistent" },
+    })).rejects.toThrow();
     expect((await contents())[0]?.password_hash).toBe("changed");
     await restore("--latest", "--schema", schema);
     expect(await contents()).toEqual(before);
     expect(await layout()).toEqual(columns);
+    // Confirm 2.0-only playback_writers / playback_writer_sessions exist after migration and disappear on 1.x restore.
+    await initializeWorkflowPostgresSchema(pool);
+    const postMigrateTables = (await pool.query<{ table_name: string }>(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema()")).rows.map(r => r.table_name);
+    expect(postMigrateTables).toContain("playback_writers");
+    expect(postMigrateTables).toContain("playback_writer_sessions");
   } finally {
     await pool.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     await pool.end();

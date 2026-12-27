@@ -37,6 +37,8 @@ export interface PreparedUpdate {
   targetApp: string;
   stagedApp: string;
   requirement: string;
+  assetSha256?: string;
+  assetSize?: number | null;
 }
 
 class UpdateFailure extends Error {
@@ -251,7 +253,9 @@ async function prepare(runtime: UpdateRuntime, release: LatestRelease, targetApp
     await rm(file);
     const requirement = await verifyBundle(runtime, targetApp, stagedApp, version, signal);
     await run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedApp], signal);
-    return { tag, version, targetApp, stagedApp, requirement };
+    return { tag, version, targetApp, stagedApp, requirement,
+      ...(asset.sha256 ? { assetSha256: asset.sha256 } : {}),
+      assetSize: asset.size };
   } catch (error) {
     await removeStage(stage);
     if (error instanceof UpdateFailure) throw error;
@@ -335,17 +339,12 @@ export class DesktopUpdater {
     }
     const download = platformDownload(r.platform, release);
     const info = { tag: release.tag, download, canRestartToUpdate: false };
-    if (previous && release.tag === previous.tag && await stageExists(previous.stagedApp)) {
-      const state = this.set({ ...info, status: "ready", canRestartToUpdate: true });
-      this.checked(release);
-      return state;
-    }
-    if (previous) {
-      this.prepared = undefined;
-      await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
-    }
     const target = r.platform === "darwin" && writableApp(r.execPath);
     if (!target) {
+      if (previous) {
+        this.prepared = undefined;
+        await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
+      }
       const state = this.set({ ...info, status: "manual", reason: r.platform === "win32" ? "unsigned" : "location" });
       this.checked(release);
       return state;
@@ -356,16 +355,58 @@ export class DesktopUpdater {
     try { automatic = readLocalDevicePreferences(path.join(r.userData, "device-preferences.json")).autoDownloadUpdates; }
     catch { /* An unreadable opt-out must never start a background download. */ }
     if (!automatic) {
+      if (previous && previous.tag !== release.tag) {
+        this.prepared = undefined;
+        await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
+      }
       return this.manualPreference(info, release);
     }
     const transfer = this.downloading = new AbortController();
     const signal = AbortSignal.any([closing, transfer.signal]);
-    this.set({ ...info, status: "downloading" });
+    const transferRuntime: UpdateRuntime = { ...r, fetch: (url, init) => {
+      signal.throwIfAborted();
+      return r.fetch(url, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
+    } };
     try {
-      const transferRuntime: UpdateRuntime = { ...r, fetch: (url, init) => {
-        signal.throwIfAborted();
-        return r.fetch(url, { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
-      } };
+      if (previous && release.tag === previous.tag && await stageExists(previous.stagedApp)) {
+        // Never reuse a same-tag stage solely on matching size (or dual null); require a valid digest.
+        const sizeMatches = previous.assetSize === release.dmgAsset.size;
+        if (sizeMatches && previous.assetSha256) {
+          let currentDigest = release.dmgAsset.sha256;
+          if (!currentDigest && release.checksums) {
+            try {
+              currentDigest = (await dmgWithChecksum(transferRuntime, release)).sha256;
+            } catch (error) {
+              if (closing.aborted) return this.current;
+              if (transfer.signal.aborted) return this.manualPreference(info, release);
+              if (error instanceof UpdateFailure && error.reason === "verification") {
+                this.prepared = undefined;
+                await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
+                const state = this.set({ tag: release.tag, canRestartToUpdate: false, status: "manual", reason: "verification" });
+                this.checked(release);
+                return state;
+              }
+              // Keep the already-verified stage on transient checksum manifest fetch errors
+              // so the next check retries only the manifest instead of re-downloading the DMG.
+              const state = this.set({ ...info, status: "manual", reason: "download" });
+              this.checked(release);
+              return state;
+            }
+            if (closing.aborted) return this.current;
+            if (transfer.signal.aborted) return this.manualPreference(info, release);
+          }
+          if (currentDigest && previous.assetSha256 === currentDigest) {
+            const state = this.set({ ...info, status: "ready", canRestartToUpdate: true });
+            this.checked(release);
+            return state;
+          }
+        }
+      }
+      if (previous) {
+        this.prepared = undefined;
+        await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
+      }
+      this.set({ ...info, status: "downloading" });
       this.prepared = await prepare(transferRuntime, release, target,
         percent => this.set({ ...info, status: "downloading", percent }),
         () => this.set({ ...info, status: "verifying" }),

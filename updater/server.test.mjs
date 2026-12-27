@@ -1099,6 +1099,60 @@ describe("updater", () => {
     });
   });
 
+  it("maps exit 41 (wait timeout), exit 42 (compose config / volume failure), and exit 80 LOCK_LOST distinctly", async () => {
+    {
+      const { updater } = make({ runUpdate: fakeRunner(["==> STILL_BUSY (busy) — refusing unsafe swap"], 41) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status()).toMatchObject({
+        phase: "failed",
+        message: "等了很久仍有任务在进行，这次先不更新了，原来的版本一直在运行。",
+      });
+    }
+    {
+      const { updater } = make({ runUpdate: fakeRunner(["==> STILL_BUSY (unreachable) — refusing unsafe swap"], 41) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status()).toMatchObject({
+        phase: "failed",
+        message: "替换前一直没能确认网页已空闲，这次先不更新了，原来的版本一直在运行。",
+      });
+    }
+    {
+      const { updater } = make({ runUpdate: fakeRunner(["==> VOLUME_FAILED"], 42) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status()).toMatchObject({
+        phase: "failed",
+        message: "替换前没能准备持久化数据卷，这次先不更新了，原来的版本一直在运行。",
+      });
+    }
+    {
+      const { updater } = make({ runUpdate: fakeRunner(["==> COMPOSE_CONFIG_FAILED"], 42) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status()).toMatchObject({
+        phase: "failed",
+        message: "替换前没能读取部署配置，这次先不更新了，原来的版本一直在运行。",
+      });
+    }
+    {
+      const { updater } = make({ runUpdate: fakeRunner(["==> LOCK_LOST — before checkout"], 80) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status().phase).toBe("failed");
+      expect(updater.status().message).toContain("锁丢失");
+      expect(updater.status().servingUnknown).toBeUndefined();
+    }
+    {
+      const { updater } = make({ runUpdate: fakeRunner([`==> TO ${"b".repeat(40)}`, "==> LOCK_LOST — during wait"], 80) });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(updater.status()).toMatchObject({ phase: "failed", servingUnknown: true });
+      expect(updater.status().message).toContain("锁丢失");
+    }
+  });
+
   it("keeps a finished status across a restart", () => {
     const dir = mkdtempSync(join(tmpdir(), "updater-"));
     writeFileSync(

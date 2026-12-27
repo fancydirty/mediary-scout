@@ -903,6 +903,12 @@ export class ManagedCinema {
     this.publish();
   }
 
+  private async pauseForUpgradeIfCurrent(scope: string) {
+    await this.exclusive(async () => {
+      if (this.viewScope() === scope) this.pauseForUpgrade();
+    });
+  }
+
   private async failure(err: unknown, expectedScope?: string) {
     if (!this.auth?.member || this.disk.phase === "purge_pending" || this.disk.hostRestorePending || retryable(err)) return;
     if (expectedScope && this.viewScope() !== expectedScope) return;
@@ -1965,9 +1971,7 @@ export class ManagedCinema {
           await this.drainHostSubtitles();
         } catch (err) {
           if (needsUpgrade(err)) {
-            await this.exclusive(async () => {
-              if (this.viewScope() === scope) this.pauseForUpgrade();
-            });
+            await this.pauseForUpgradeIfCurrent(scope);
             if (request.op === "sync" || request.op === "check") {
               return { ...await this.summary(), ...extra };
             }
@@ -2422,8 +2426,16 @@ export class ManagedCinema {
     if (decision.access.view === "solo" && decision.access.scope === "current-host" && !this.auth?.draining) return run();
     if (!decision.mayDispatch) throw unavailable();
     if (this.role !== "host") {
+      const scope = this.viewScope();
       const ctx = await this.context();
-      return dispatchRequest(ctx, driveKey, order, now);
+      try {
+        return await dispatchRequest(ctx, driveKey, order, now);
+      } catch (err) {
+        if (needsUpgrade(err)) {
+          await this.pauseForUpgradeIfCurrent(scope);
+        }
+        throw err;
+      }
     }
     if (!await this.gate()) throw unavailable();
     const ctx = await this.context();

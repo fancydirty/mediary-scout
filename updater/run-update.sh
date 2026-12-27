@@ -4,11 +4,13 @@
 # Paths default to the container layout and can be pointed at a temp dir by the unit test.
 # Exit: 0 ok · 10 rolled back · 20 rollback failed · 30 local edits (nothing touched)
 #       · 40 could not pause new tasks before the swap (nothing swapped)
+#       · 41 timed out waiting for running tasks or busy probe before the swap (nothing swapped)
+#       · 42 could not read compose config or prepare the mediary-data volume (nothing swapped)
 #       · 50 stopped before the swap and could not check the old commit back out
 #         (the old version is still serving; the updater retries the checkout).
 #       · 60 the deploy folder was changed by someone else (left as it is; nothing swapped)
 #       · 70 could not download the new version from GitHub (nothing touched)
-#       · 80 a manual ./scripts/deploy.sh holds the repo lock (nothing touched)
+#       · 80 a manual ./scripts/deploy.sh holds the repo lock, or the repo lock was lost
 #
 # When the updater restarts and finds an update that was cut off:
 #   `run-update.sh rollback <commit> [to]` — the swap had begun: rebuild and swap back.
@@ -91,6 +93,42 @@ cd "$REPO"
 # on the macOS unit-test host, where `command -v flock` skips the block. The lock file is
 # git/docker-ignored.
 LOCK="${UPDATER_LOCK_FILE:-$REPO/.update.lock}"
+LOCK_ACTIVE=0
+LOCK_LOST=0
+LOCK_ID=""
+stat_inode() {
+  id="$(stat -L -c '%d:%i' "$1" 2>/dev/null)" || return 1
+  case "$id" in
+    ""|*[!0-9:]*|:*|*:|*:*:*) return 1 ;;
+    *:*) printf '%s\n' "$id" ;;
+    *) return 1 ;;
+  esac
+}
+lock_fd_inode() {
+  for fd_path in /proc/self/fd/9 /dev/fd/9; do
+    if [ -e "$fd_path" ]; then
+      stat_inode "$fd_path"
+      return $?
+    fi
+  done
+  return 1
+}
+check_lock() {
+  if [ "$LOCK_LOST" = 1 ]; then
+    return 1
+  fi
+  [ "$LOCK_ACTIVE" = 1 ] || return 0
+  if [ -z "$LOCK_ID" ]; then
+    LOCK_LOST=1
+    return 1
+  fi
+  path_id="$(stat_inode "$LOCK")" || { LOCK_LOST=1; return 1; }
+  if [ "$path_id" != "$LOCK_ID" ]; then
+    LOCK_LOST=1
+    return 1
+  fi
+  return 0
+}
 if command -v flock >/dev/null 2>&1; then
   [ -e "$LOCK" ] || (umask 000; : > "$LOCK") 2>/dev/null || true
   exec 9>>"$LOCK"
@@ -101,6 +139,17 @@ if command -v flock >/dev/null 2>&1; then
     fi
   else
     flock 9
+  fi
+  LOCK_ACTIVE=1
+  if ! LOCK_ID="$(lock_fd_inode)"; then
+    LOCK_LOST=1
+    echo "==> LOCK_LOST — cannot inspect locked repo lock descriptor; refusing unsafe operation"
+    exit 80
+  fi
+  if ! check_lock; then
+    LOCK_LOST=1
+    echo "==> LOCK_LOST — repo lock file was replaced or removed while acquiring the lock; refusing unsafe operation"
+    exit 80
   fi
 fi
 
@@ -201,16 +250,163 @@ wait_idle() {
     i=$((i + 1))
     sleep 30
   done
-  # Same policy as before: interrupted runs are requeued on start and the janitor
-  # cleans their staging, so a stuck task does not block updates forever.
+  if [ "$MODE" = update ] && [ "$SWAPPED" = 0 ]; then
+    echo "==> STILL_BUSY ($last) — refusing unsafe swap"
+    WAIT_TIMEOUT=1
+    return 0
+  fi
   echo "==> STILL_BUSY ($last) — switching anyway; interrupted runs are requeued on start"
+}
+
+DATA_VOLUME_STATUS="unset"
+DATA_VOLUME_COMMIT=""
+DATA_VOLUME_KEY=""
+DATA_VOLUME_NAME=""
+DATA_VOLUME_EXTERNAL=0
+resolve_data_volume() {
+  target_commit="${1-}"
+  if [ -n "$target_commit" ] && [ "$DATA_VOLUME_COMMIT" = "$target_commit" ] && [ "$DATA_VOLUME_STATUS" != "unset" ]; then
+    case "$DATA_VOLUME_STATUS" in
+      needed) return 0 ;;
+      none) return 1 ;;
+      *) return 2 ;;
+    esac
+  fi
+  DATA_VOLUME_KEY=""
+  DATA_VOLUME_NAME=""
+  DATA_VOLUME_EXTERNAL=0
+  DATA_VOLUME_COMMIT="$target_commit"
+  if ! COMPOSE_JSON="$(compose config --format json)"; then
+    DATA_VOLUME_STATUS="error"
+    return 2
+  fi
+  if ! parsed="$(printf '%s' "$COMPOSE_JSON" | node -e '
+    const fs = require("node:fs");
+    const project = process.argv[1] || "";
+    const validName = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
+    let cfg;
+    try {
+      cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+    } catch {
+      process.exit(2);
+    }
+    if (!cfg || typeof cfg !== "object" || !cfg.services || typeof cfg.services !== "object") process.exit(2);
+    const web = cfg.services.web;
+    if (!web || typeof web !== "object") process.exit(2);
+    const vols = Array.isArray(web.volumes) ? web.volumes : [];
+    let found = null;
+    for (const entry of vols) {
+      if (typeof entry === "string") {
+        const parts = entry.split(":");
+        if (parts.length >= 2 && parts[1] === "/app/data") {
+          found = { type: parts[0].startsWith("/") || parts[0].startsWith(".") ? "bind" : "volume", source: parts[0] };
+          break;
+        }
+      } else if (entry && typeof entry === "object" && entry.target === "/app/data") {
+        found = entry;
+        break;
+      }
+    }
+    if (!found || found.type !== "volume") {
+      process.stdout.write("NONE\n");
+      process.exit(0);
+    }
+    const key = typeof found.source === "string" ? found.source : "";
+    if (!validName(key)) process.exit(2);
+    const declared = cfg.volumes && typeof cfg.volumes === "object" ? cfg.volumes[key] : undefined;
+    const resolvedName = declared && typeof declared === "object" && typeof declared.name === "string" && declared.name
+      ? declared.name
+      : (project ? `${project}_${key}` : key);
+    if (!validName(resolvedName)) process.exit(2);
+    const external = declared && typeof declared === "object" && declared.external ? "1" : "0";
+    process.stdout.write(`VOLUME\n${key}\n${resolvedName}\n${external}\n`);
+  ' "$PROJECT")"; then
+    DATA_VOLUME_STATUS="error"
+    return 2
+  fi
+  first_line="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  case "$first_line" in
+    NONE)
+      DATA_VOLUME_STATUS="none"
+      return 1
+      ;;
+    VOLUME)
+      DATA_VOLUME_KEY="$(printf '%s\n' "$parsed" | sed -n '2p')"
+      DATA_VOLUME_NAME="$(printf '%s\n' "$parsed" | sed -n '3p')"
+      DATA_VOLUME_EXTERNAL="$(printf '%s\n' "$parsed" | sed -n '4p')"
+      if [ -z "$DATA_VOLUME_KEY" ] || [ -z "$DATA_VOLUME_NAME" ]; then
+        DATA_VOLUME_STATUS="error"
+        return 2
+      fi
+      DATA_VOLUME_STATUS="needed"
+      return 0
+      ;;
+    *)
+      DATA_VOLUME_STATUS="error"
+      return 2
+      ;;
+  esac
+}
+ensure_data_volume() {
+  vd_rc=0
+  resolve_data_volume "${1-}" || vd_rc=$?
+  if [ "$vd_rc" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$vd_rc" -ne 0 ]; then
+    return 2
+  fi
+  if docker volume inspect "$DATA_VOLUME_NAME" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$DATA_VOLUME_EXTERNAL" = 1 ]; then
+    echo "==> VOLUME_MISSING_EXTERNAL $DATA_VOLUME_NAME"
+    return 1
+  fi
+  echo "==> VOLUME_CREATE $DATA_VOLUME_NAME"
+  docker volume create \
+    --label "com.docker.compose.project=${PROJECT}" \
+    --label "com.docker.compose.volume=${DATA_VOLUME_KEY}" \
+    "$DATA_VOLUME_NAME" >/dev/null
+}
+verify_data_mount() {
+  vd_rc=0
+  resolve_data_volume "${1-}" || vd_rc=$?
+  if [ "$vd_rc" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$vd_rc" -ne 0 ]; then
+    echo "==> COMPOSE_CONFIG_FAILED — cannot verify /app/data mount because compose config failed"
+    return 1
+  fi
+  cids="$(compose ps -q web 2>/dev/null || true)"
+  [ -n "$cids" ] || return 1
+  cid_count="$(printf '%s\n' "$cids" | wc -l | tr -d ' ')"
+  [ "$cid_count" = "1" ] || return 1
+  cid="$(printf '%s\n' "$cids" | tr -d '\r')"
+  mounts_json="$(docker inspect -f '{{json .Mounts}}' "$cid" 2>/dev/null)" || return 1
+  printf '%s' "$mounts_json" | node -e '
+    const fs = require("node:fs");
+    const expected = process.argv[1];
+    let mounts;
+    try {
+      mounts = JSON.parse(fs.readFileSync(0, "utf8"));
+    } catch {
+      process.exit(1);
+    }
+    if (!Array.isArray(mounts)) process.exit(1);
+    const ok = mounts.some(
+      (m) => m && typeof m === "object" && m.Destination === "/app/data" && m.Type === "volume" && m.Name === expected,
+    );
+    process.exit(ok ? 0 : 1);
+  ' "$DATA_VOLUME_NAME"
 }
 
 verify() {
   i=0
   while [ "$i" -lt 90 ]; do
     RUNNING="$(compose exec -T web cat BUILD_COMMIT 2>/dev/null || true)"
-    if [ "$RUNNING" = "$1" ] && compose exec -T web node -e "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+    if [ "$RUNNING" = "$1" ] && verify_data_mount "$1" && compose exec -T web node -e "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
       return 0
     fi
     i=$((i + 1))
@@ -252,6 +448,12 @@ folder_state() {
 # Before any swap: put the deploy folder back on the commit that is serving, then exit
 # with $1. If that checkout fails, exit 50 so the updater keeps retrying it.
 back_to_from() {
+  if [ "$LOCK_LOST" = 1 ] || ! check_lock; then
+    LOCK_LOST=1
+    echo "==> LOCK_LOST — skipping checkout of $FROM without repo lock"
+    ON_TAG=0
+    exit 80
+  fi
   # Only undo a tree the updater itself moved; leave one a person changed as it is.
   folder_state "$FROM" "$TO"
   if [ "$FOLDER" = changed ]; then
@@ -287,6 +489,12 @@ pause_before_rollback_swap() {
 
 # Back to $1: check it out, rebuild, swap, and check it serves. Exits 10 or 20.
 roll_back() {
+  if [ "$LOCK_LOST" = 1 ] || ! check_lock; then
+    LOCK_LOST=1
+    echo "==> LOCK_LOST — skipping rollback checkout of $1 without repo lock"
+    web_post '{"hold":false}' >/dev/null 2>&1 || true
+    exit 80
+  fi
   if ! g -c advice.detachedHead=false checkout "$1"; then
     echo "==> ROLLBACK_FAILED — could not check out $1"
     # Giving up: let whatever version is up start runs again instead of staying paused.
@@ -353,6 +561,12 @@ if [ "$MODE" = restore ]; then
       web_post '{"hold":false}' >/dev/null 2>&1 || true
       exit 60
     fi
+    if [ "$LOCK_LOST" = 1 ] || ! check_lock; then
+      LOCK_LOST=1
+      echo "==> LOCK_LOST — skipping restore checkout of $ROLLBACK_TO without repo lock"
+      web_post '{"hold":false}' >/dev/null 2>&1 || true
+      exit 80
+    fi
     if ! g -c advice.detachedHead=false checkout "$ROLLBACK_TO"; then
       # Not under set -e: a failed checkout must still release the pause. Exit 50 keeps
       # the restore pending, so the updater retries it.
@@ -392,6 +606,11 @@ cleanup() {
   # tag while the old version keeps serving: check the old commit back out. The paths
   # that exit on purpose already did (ON_TAG=0), and after the swap roll_back owns it.
   if [ "$code" != 0 ] && [ "$ON_TAG" = 1 ] && [ "$SWAPPED" = 0 ]; then
+    if [ "$LOCK_LOST" = 1 ] || ! check_lock; then
+      LOCK_LOST=1
+      echo "==> LOCK_LOST — skipping checkout of $FROM without repo lock"
+      exit 80
+    fi
     # As in back_to_from: only undo a tree the updater moved; leave one a person changed.
     folder_state "$FROM" "$TO"
     if [ "$FOLDER" = unreadable ]; then
@@ -436,6 +655,11 @@ fi
 # did not bring it: treat it as a download failure (exit 70), nothing checked out yet.
 TO="$(g rev-parse -q --verify "refs/tags/$TAG^{commit}")" || { echo "==> FETCH_FAILED"; exit 70; }
 echo "==> TO $TO"
+if ! check_lock; then
+  LOCK_LOST=1
+  echo "==> LOCK_LOST — repo lock file was replaced or removed; refusing checkout"
+  exit 80
+fi
 ON_TAG=1
 g -c advice.detachedHead=false checkout "refs/tags/$TAG"
 GIT_SHA="$(g rev-parse HEAD)"
@@ -456,7 +680,17 @@ else
   echo "==> HOLD_FAILED"
   back_to_from 40
 fi
+WAIT_TIMEOUT=0
 wait_idle
+if [ "$WAIT_TIMEOUT" = 1 ]; then
+  back_to_from 41
+fi
+if ! check_lock; then
+  LOCK_LOST=1
+  echo "==> LOCK_LOST — repo lock file was replaced or removed; refusing unsafe swap"
+  ON_TAG=0
+  exit 80
+fi
 # A person may have run deploy.sh / git pull during the wait (the updater left HEAD detached on
 # the tag; deploy.sh checks out main). Do not swap their work out: leave the folder as it is
 # and let the running version stay.
@@ -464,6 +698,16 @@ if [ "$(g rev-parse HEAD)" != "$GIT_SHA" ] || g symbolic-ref -q HEAD >/dev/null 
   echo "==> FOLDER_CHANGED — the deploy folder was changed by someone else; leaving it as it is"
   ON_TAG=0
   exit 60
+fi
+vol_rc=0
+ensure_data_volume "$GIT_SHA" || vol_rc=$?
+if [ "$vol_rc" -ne 0 ]; then
+  if [ "$vol_rc" -eq 2 ]; then
+    echo "==> COMPOSE_CONFIG_FAILED — could not read compose config for /app/data volume; refusing unsafe swap"
+  else
+    echo "==> VOLUME_FAILED — could not ensure mediary-data volume; refusing unsafe swap"
+  fi
+  back_to_from 42
 fi
 echo "==> STEP switching"
 SWAPPED=1

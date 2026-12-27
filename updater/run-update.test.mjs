@@ -30,7 +30,45 @@ log_call() {
 `;
 
 function installStubs(bin) {
-  writeExe(bin, "stat", `#!/bin/sh\n${LOG_FN}\nlog_call stat "$@"\nif [ "\${1-}" = "-c" ]; then printf '%s:%s\\n' "$(id -u)" "$(id -g)"; fi\n`);
+  writeExe(
+    bin,
+    "stat",
+    `#!/bin/sh
+${LOG_FN}
+log_call stat "$@"
+fmt=""
+target=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -L) shift ;;
+    -c) fmt="\${2-}"; shift 2 ;;
+    *) target="$1"; shift ;;
+  esac
+done
+if [ -n "$fmt" ]; then
+  case "$fmt" in
+    *'%i'*)
+      case "$target" in
+        /proc/self/fd/9|/dev/fd/9)
+          if [ -f "$STUB_DIR/fail-stat-fd" ]; then exit 1; fi
+          if [ -f "$STUB_DIR/fd-lock-inode" ]; then cat "$STUB_DIR/fd-lock-inode"; else printf '1:1\\n'; fi
+          ;;
+        *)
+          if [ -f "$STUB_DIR/fail-stat-lock" ]; then exit 1; fi
+          if [ -f "$STUB_DIR/lock-inode" ]; then cat "$STUB_DIR/lock-inode"; else printf '1:1\\n'; fi
+          ;;
+      esac
+      exit 0
+      ;;
+    *)
+      printf '%s:%s\\n' "$(id -u)" "$(id -g)"
+      exit 0
+      ;;
+  esac
+fi
+exit 1
+`,
+  );
   writeExe(bin, "hostname", `#!/bin/sh\n${LOG_FN}\nlog_call hostname "$@"\nprintf '%s\\n' updater-test\n`);
   // A fake clock: sleep moves it forward, `date +%s` reads it. Other date calls are real.
   writeExe(
@@ -94,6 +132,7 @@ log_call wget "$@"
 # commit in move-head (one the updater did not put there).
 if [ -f "$STUB_DIR/move-head" ]; then cat "$STUB_DIR/move-head" > "$STUB_DIR/head"; fi
 if [ -f "$STUB_DIR/move-branch" ]; then : > "$STUB_DIR/on-branch"; fi
+if [ -f "$STUB_DIR/lose-lock" ]; then printf '99:99\\n' > "$STUB_DIR/lock-inode"; fi
 n=0
 if [ -f "$STUB_DIR/wget-n" ]; then read -r n < "$STUB_DIR/wget-n"; fi
 n=$((n + 1))
@@ -189,11 +228,61 @@ esac
 ${LOG_FN}
 log_call docker "$@"
 if [ "\${1-}" = "inspect" ]; then
-  printf '%s\\n' mediary
-  exit 0
+  case "$*" in
+    *'.Mounts'*)
+      if [ -f "$STUB_DIR/missing-data-mount" ]; then
+        printf '[]\\n'
+        exit 0
+      fi
+      if [ -f "$STUB_DIR/mounts-json" ]; then
+        cat "$STUB_DIR/mounts-json"
+        exit 0
+      fi
+      last=''
+      if [ -f "$STUB_DIR/git-shas" ]; then
+        while IFS= read -r sha; do last=$sha; done < "$STUB_DIR/git-shas"
+      fi
+      if [ -f "$STUB_DIR/missing-data-mount-shas" ]; then
+        while IFS= read -r sha; do
+          if [ "$last" = "$sha" ]; then
+            printf '[]\\n'
+            exit 0
+          fi
+        done < "$STUB_DIR/missing-data-mount-shas"
+      fi
+      vol_name='mediary_mediary-data'
+      if [ -f "$STUB_DIR/expected-mount-name" ]; then read -r vol_name < "$STUB_DIR/expected-mount-name"; fi
+      printf '[{"Type":"volume","Name":"%s","Destination":"/app/data"}]\\n' "$vol_name"
+      exit 0
+      ;;
+    *)
+      printf '%s\\n' mediary
+      exit 0
+      ;;
+  esac
 fi
 # Verification can poll 180 times. Keep the stub fork-free on that path.
 case "$*" in
+  *'config --format json'*)
+    if [ -f "$STUB_DIR/fail-compose-config" ]; then exit 1; fi
+    if [ -f "$STUB_DIR/compose-config-json" ]; then
+      cat "$STUB_DIR/compose-config-json"
+      exit 0
+    fi
+    if [ -f "$UPDATER_REPO_DIR/docker-compose.yml" ] && grep -q 'mediary-data' "$UPDATER_REPO_DIR/docker-compose.yml"; then
+      printf '%s\\n' '{"services":{"web":{"volumes":[{"type":"volume","source":"mediary-data","target":"/app/data"}]}},"volumes":{"mediary-data":{}}}'
+    else
+      printf '%s\\n' '{"services":{"web":{"volumes":[]}}}'
+    fi
+    ;;
+  *' ps -q web'*)
+    if [ -f "$STUB_DIR/fail-compose-ps" ]; then exit 1; fi
+    if [ -f "$STUB_DIR/web-ps-out" ]; then
+      cat "$STUB_DIR/web-ps-out"
+    else
+      printf 'web-cid-1\\n'
+    fi
+    ;;
   *pg_dump*)
     if [ -f "$STUB_DIR/fail-pg-dump" ]; then exit 1; fi
     printf '%s\\n' DUMP
@@ -225,6 +314,16 @@ case "$*" in
       done < "$STUB_DIR/hide-shas"
     fi
     printf '%s\\n' "$last"
+    ;;
+  *'volume inspect'*)
+    if [ -f "$STUB_DIR/missing-data-volume" ]; then exit 1; fi
+    ;;
+  *'volume create'*)
+    if [ -f "$STUB_DIR/fail-volume-create" ]; then exit 1; fi
+    rm -f "$STUB_DIR/missing-data-volume"
+    ;;
+  *'/proc/mounts'*)
+    if [ -f "$STUB_DIR/missing-data-mount" ]; then exit 1; fi
     ;;
   *'node -e'*) ;;
   *) echo "unexpected docker: $*" >&2; exit 99 ;;
@@ -307,6 +406,9 @@ function signatures(log) {
       if (line.includes("pg_dump")) return "pg_dump";
       if (line.includes("build web")) return "build";
       if (line.includes(" up ")) return "up";
+      if (line.includes("config --format json")) return "compose-config";
+      if (line.includes(" ps -q web")) return "ps";
+      if (line.includes(".Mounts")) return "inspect-mounts";
       if (line.includes("BUILD_COMMIT")) return "cat_commit";
       if (line.includes("node -e") || line.includes(" node ")) return "health";
       if (line.startsWith("docker ") && line.includes(" inspect ")) return "inspect";
@@ -344,6 +446,7 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
       "wget",
       "rev-parse",
       "symbolic-ref",
+      "compose-config",
       "up",
       "cat_commit",
       "health",
@@ -515,14 +618,179 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     expect(result.stdout.indexOf("==> BUSY_CHECK busy")).toBeLessThan(result.stdout.indexOf("==> STEP switching"));
   });
 
-  it("switches after the wait limit when the probe never works, and says why", async () => {
+  it("refuses unsafe swap after the wait limit when the probe never works, and restores old commit", async () => {
     const { stubDir, log, env } = setup();
     writeFileSync(join(stubDir, "wget-lines"), "FAIL\n");
     const result = await run(env);
-    expect(result.code).toBe(0);
+    expect(result.code).toBe(41);
     // 30 minutes of 30-second waits, measured on the clock.
     expect(signatures(log).filter((step) => step === "wget")).toHaveLength(60);
-    expect(result.stdout).toContain("==> STILL_BUSY (unreachable)");
+    expect(result.stdout).toContain("==> STILL_BUSY (unreachable) — refusing unsafe swap");
+    expect(signatures(log)).not.toContain("up");
+    expect(signatures(log)).toContain(`checkout ${FROM}`);
+    expect(signatures(log)).toContain("release");
+  });
+
+  it("refuses unsafe swap when tasks remain busy or answer unexpectedly until timeout", async () => {
+    for (const [body, expected] of [['{"busy":true}\n', "busy"], ["<html>502</html>\n", "unexpected"]]) {
+      const { stubDir, log, env } = setup();
+      writeFileSync(join(stubDir, "wget-lines"), body);
+      const result = await run(env);
+      expect(result.code).toBe(41);
+      expect(result.stdout).toContain(`==> STILL_BUSY (${expected}) — refusing unsafe swap`);
+      expect(signatures(log)).not.toContain("up");
+      expect(signatures(log)).toContain(`checkout ${FROM}`);
+    }
+  });
+
+  it("refuses unsafe swap when the repository lock inode changes during the wait, without checking out over a concurrent deploy", async () => {
+    const { stubDir, log, env } = setup();
+    writeFileSync(join(stubDir, "wget-lines"), '{"busy":true}\n{"busy":false}\n');
+    writeFileSync(join(stubDir, "lose-lock"), "1");
+    const result = await run(env);
+    expect(result.code).toBe(80);
+    expect(result.stdout).toContain("==> LOCK_LOST");
+    expect(signatures(log)).not.toContain("up");
+    expect(signatures(log)).not.toContain(`checkout ${FROM}`);
+    expect(readFileSync(join(stubDir, "head"), "utf8").trim()).toBe(TAG_COMMIT);
+    expect(signatures(log)).toContain("release");
+  });
+
+  it("fails closed with exit 80 when lock descriptor or path stat fails or mismatches at acquisition", async () => {
+    for (const setupLock of [
+      (dir) => writeFileSync(join(dir, "fail-stat-fd"), "1"),
+      (dir) => writeFileSync(join(dir, "fail-stat-lock"), "1"),
+      (dir) => {
+        writeFileSync(join(dir, "fd-lock-inode"), "1:10\n");
+        writeFileSync(join(dir, "lock-inode"), "1:20\n");
+      },
+    ]) {
+      const { stubDir, log, env } = setup();
+      setupLock(stubDir);
+      const result = await run(env);
+      expect(result.code).toBe(80);
+      expect(result.stdout).toContain("==> LOCK_LOST");
+      const steps = signatures(log);
+      expect(steps).not.toContain("pg_dump");
+      expect(steps).not.toContain("up");
+      expect(steps.some((step) => step.startsWith("checkout"))).toBe(false);
+    }
+  });
+
+  it("skips checkout in the EXIT trap when the lock is lost alongside an unexpected failure", async () => {
+    const { stubDir, log, env } = setup();
+    writeFileSync(join(stubDir, "wget-lines"), '{"busy":true}\n');
+    writeFileSync(join(stubDir, "lose-lock"), "1");
+    writeExe(join(stubDir, "..", "bin"), "sleep", "#!/bin/sh\nexit 1\n");
+    const result = await run(env);
+    expect(result.code).toBe(80);
+    expect(result.stdout).toContain("==> LOCK_LOST");
+    const steps = signatures(log);
+    expect(steps).toContain("hold");
+    expect(steps).toContain("release");
+    expect(steps).not.toContain(`checkout ${FROM}`);
+    expect(readFileSync(join(stubDir, "head"), "utf8").trim()).toBe(TAG_COMMIT);
+  });
+
+  it("creates missing mediary-data volume before swap, distinguishes config/volume failures (exit 42), and rolls back when only the new container lacks the mount (exit 10)", async () => {
+    const compose = "services:\n  web:\n    volumes:\n      - \"mediary-data:/app/data\"\n";
+    // 1. Creates missing volume before `up` and verifies container Mounts JSON.
+    {
+      const { repo, stubDir, log, env } = setup();
+      writeFileSync(join(repo, "docker-compose.yml"), compose);
+      writeFileSync(join(stubDir, "missing-data-volume"), "1");
+      const result = await run(env);
+      expect(result.code).toBe(0);
+      const dockerLines = linesOf(log).filter((line) => line.startsWith("docker "));
+      const configAt = dockerLines.findIndex((line) => line.includes("config --format json"));
+      const createAt = dockerLines.findIndex((line) => line.includes("volume create"));
+      const upAt = dockerLines.findIndex((line) => line.includes(" up "));
+      const mountAt = dockerLines.findIndex((line) => line.includes(".Mounts"));
+      expect(configAt).toBeGreaterThanOrEqual(0);
+      expect(createAt).toBeGreaterThan(configAt);
+      expect(upAt).toBeGreaterThan(createAt);
+      expect(mountAt).toBeGreaterThan(upAt);
+    }
+    // 2. Supports long-syntax volume declarations and custom resolved volume names from compose config --format json.
+    {
+      const { stubDir, log, env } = setup();
+      writeFileSync(
+        join(stubDir, "compose-config-json"),
+        JSON.stringify({
+          services: { web: { volumes: [{ type: "volume", source: "mediary-data", target: "/app/data" }] } },
+          volumes: { "mediary-data": { name: "custom_mediary_data" } },
+        }),
+      );
+      writeFileSync(join(stubDir, "missing-data-volume"), "1");
+      writeFileSync(join(stubDir, "expected-mount-name"), "custom_mediary_data\n");
+      const result = await run(env);
+      expect(result.code).toBe(0);
+      expect(linesOf(log).some((line) => line.includes("volume create") && line.endsWith("custom_mediary_data"))).toBe(true);
+    }
+    // 3. Fails safely before swap with exit 42 if compose config --format json fails.
+    {
+      const { stubDir, log, env } = setup();
+      writeFileSync(join(stubDir, "fail-compose-config"), "1");
+      const result = await run(env);
+      expect(result.code).toBe(42);
+      expect(result.stdout).toContain("==> COMPOSE_CONFIG_FAILED");
+      expect(result.stdout).not.toContain("==> VOLUME_FAILED");
+      expect(signatures(log)).not.toContain("up");
+      expect(signatures(log)).toContain(`checkout ${FROM}`);
+    }
+    // 4. Fails safely before swap with exit 42 if volume create fails.
+    {
+      const { repo, stubDir, log, env } = setup();
+      writeFileSync(join(repo, "docker-compose.yml"), compose);
+      writeFileSync(join(stubDir, "missing-data-volume"), "1");
+      writeFileSync(join(stubDir, "fail-volume-create"), "1");
+      const result = await run(env);
+      expect(result.code).toBe(42);
+      expect(result.stdout).toContain("==> VOLUME_FAILED");
+      expect(result.stdout).not.toContain("==> COMPOSE_CONFIG_FAILED");
+      expect(signatures(log)).not.toContain("up");
+      expect(signatures(log)).toContain(`checkout ${FROM}`);
+    }
+    // 5. Rolls back to the old version (exit 10) when only the new container lacks /app/data mount.
+    {
+      const { repo, stubDir, env } = setup();
+      writeFileSync(join(repo, "docker-compose.yml"), compose);
+      writeFileSync(join(stubDir, "missing-data-mount-shas"), `${TAG_COMMIT}\n`);
+      const result = await run(env);
+      expect(result.code).toBe(10);
+      expect(result.stdout).toContain("==> VERIFY_FAILED — rolling back");
+      expect(result.stdout).toContain("==> ROLLED_BACK");
+      expect(result.stdout).not.toContain("==> ROLLBACK_FAILED");
+      expect(gitShas(stubDir)).toEqual([TAG_COMMIT, FROM]);
+      expect(readFileSync(join(stubDir, "head"), "utf8").trim()).toBe(FROM);
+    }
+  });
+
+  it("exits 20 when /app/data remains unmounted after rollback, and rejects bind, tmpfs, or wrong-volume mounts", async () => {
+    const compose = "services:\n  web:\n    volumes:\n      - mediary-data:/app/data\n";
+    // Persistent missing mount fails rollback (exit 20).
+    {
+      const { repo, stubDir, env } = setup();
+      writeFileSync(join(repo, "docker-compose.yml"), compose);
+      writeFileSync(join(stubDir, "missing-data-mount"), "1");
+      const result = await run(env);
+      expect(result.code).toBe(20);
+      expect(result.stdout).toContain("==> VERIFY_FAILED — rolling back");
+      expect(result.stdout).toContain("==> ROLLBACK_FAILED");
+      expect(result.stdout).not.toContain("==> ROLLED_BACK");
+    }
+    for (const badMount of [
+      { Type: "bind", Name: "mediary_mediary-data", Destination: "/app/data" },
+      { Type: "tmpfs", Name: "mediary_mediary-data", Destination: "/app/data" },
+      { Type: "volume", Name: "other_mediary-data", Destination: "/app/data" },
+    ]) {
+      const { repo, stubDir, env } = setup();
+      writeFileSync(join(repo, "docker-compose.yml"), compose);
+      writeFileSync(join(stubDir, "mounts-json"), JSON.stringify([badMount]));
+      const result = await run(env);
+      expect({ badMount, code: result.code }).toEqual({ badMount, code: 20 });
+      expect(result.stdout).toContain("==> VERIFY_FAILED — rolling back");
+    }
   });
 
   it("stops without swapping when it cannot take the hold, and checks the old commit back out", async () => {
@@ -691,6 +959,7 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
       "wget",
       "up",
       "cat_commit",
+      "compose-config",
       "health",
     ]);
     expect(gitShas(stubDir)).toEqual([FROM]);
@@ -971,8 +1240,8 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     const steps = signatures(log);
     const waitSteps = steps.slice(steps.indexOf("build") + 1, steps.indexOf("up"));
     // One hold to take it, then one refresh before each of the four probes, then the
-    // pre-swap HEAD check just before the swap.
-    expect(waitSteps).toEqual(["hold", "hold", "wget", "hold", "wget", "hold", "wget", "hold", "wget", "rev-parse", "symbolic-ref"]);
+    // pre-swap HEAD check and compose config check just before the swap.
+    expect(waitSteps).toEqual(["hold", "hold", "wget", "hold", "wget", "hold", "wget", "hold", "wget", "rev-parse", "symbolic-ref", "compose-config"]);
   });
 
   it("stops before the swap when refreshing the hold fails, and goes back to the old commit", async () => {
@@ -1013,8 +1282,9 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     // Every probe hangs for its 10-second timeout, then fails.
     writeFileSync(join(stubDir, "wget-lines"), "SLOW\n");
     const result = await run(env);
-    expect(result.code).toBe(0);
-    expect(result.stdout).toContain("==> STILL_BUSY (unreachable)");
+    expect(result.code).toBe(41);
+    expect(result.stdout).toContain("==> STILL_BUSY (unreachable) — refusing unsafe swap");
+    expect(signatures(log)).not.toContain("up");
     // 40 s per round (10 s timeout + 30 s sleep): 45 rounds fit in 30 minutes, not 60.
     expect(signatures(log).filter((step) => step === "wget")).toHaveLength(45);
   });

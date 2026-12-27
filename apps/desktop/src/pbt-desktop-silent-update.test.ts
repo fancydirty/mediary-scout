@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -348,6 +348,65 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
     expect(updater.state).toMatchObject({ status: "manual", canRestartToUpdate: false });
     expect(existsSync(stage)).toBe(false);
   });
+
+  it("rejects same-tag package swaps (changed digest or size) and symlink staging replacement before apply", async () => {
+    const swappedDmg = Buffer.from("replaced package with same tag!!");
+    let currentRelease: object = release(mac);
+    let currentBytes = dmg;
+    let downloadCount = 0;
+    const fetch = vi.fn(async (url: string) => {
+      if (url === RELEASES_LATEST_URL) return Response.json(currentRelease);
+      downloadCount++;
+      return new Response(currentBytes);
+    });
+    const run = vi.fn(async (file: string, args: string[]) => {
+      const cmd = path.basename(file);
+      let stdout = "", stderr = "";
+      if (cmd === "hdiutil" && args[0] === "attach") {
+        await mkdir(path.join(args.at(-2)!, bundle));
+      } else if (cmd === "hdiutil" && args[0] === "detach") {
+        await rm(path.join(args.at(-1)!, bundle), { recursive: true, force: true });
+      } else if (cmd === "ditto") {
+        const contents = path.join(args[1]!, "Contents");
+        await mkdir(contents, { recursive: true });
+        await writeFile(path.join(contents, "Info.plist"), "test");
+      } else if (cmd === "plutil") {
+        stdout = (args[1] === "CFBundleIdentifier" ? APP_ID : version) + "\n";
+      } else if (cmd === "codesign" && args[0] === "-dv") {
+        stderr = "Identifier=" + APP_ID + "\nTeamIdentifier=" + signer + "\nAuthority=Developer ID Application: Example (" + signer + ")";
+      }
+      return { stdout, stderr };
+    });
+    const updater = new DesktopUpdater({
+      platform: "darwin", isPackaged: true, currentVersion: "2026.1129.0", execPath, userData, fetch, run,
+    }, () => {}, () => {});
+
+    // 1. Initial verified ready.
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(downloadCount).toBe(1);
+
+    // 2. Same tag, swapped digest -> must invalidate stage and re-fetch; tampered bytes must block ready.
+    currentRelease = release({ ...installer(name, swappedDmg.length), digest: "sha256:" + sha(swappedDmg) });
+    currentBytes = Buffer.from("corrupted payload for swapped!!!");
+    const blocked = await updater.check();
+    expect(downloadCount).toBe(2);
+    expect(blocked).toMatchObject({ status: "manual", reason: "verification", canRestartToUpdate: false });
+    expect(blocked.download).toBeUndefined();
+
+    // 3. Re-prepare cleanly, then swap stagedApp for a symlink before apply -> must reject before install.
+    currentBytes = swappedDmg;
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    const stageApp = path.join(userData, ".desktop-updates", tag, bundle);
+    const decoy = path.join(userData, "decoy.app");
+    await mkdir(path.join(decoy, "Contents"), { recursive: true });
+    await writeFile(path.join(decoy, "Contents", "Info.plist"), "evil");
+    await rm(stageApp, { recursive: true, force: true });
+    await symlink(decoy, stageApp);
+    const install = vi.fn();
+    await expect(updater.apply(install)).rejects.toThrow(/Invalid staging location/);
+    expect(install).not.toHaveBeenCalled();
+    expect(updater.state.canRestartToUpdate).toBe(false);
+  });
 });
 
 describe.skipIf(process.platform === "win32")("restart boundary", () => {
@@ -582,4 +641,111 @@ it("refuses automatic downloads on malformed preference JSON and invokes checked
   expect(await updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
   expect(checked).toHaveBeenCalledTimes(1);
   expect(checked.mock.calls[0]?.[0]?.tag).toBe(tag);
+});
+
+it("checks autoDownloadUpdates before manifest fetches, cancels in-flight checksum verification on opt-out, keeps stage on transient manifest failures, and never reuses digestless same-size stages", async () => {
+  const prefFile = path.join(userData, "device-preferences.json");
+  const makeRun = () => vi.fn(async (file: string, args: string[]) => {
+    const cmd = path.basename(file);
+    let stdout = "", stderr = "";
+    if (cmd === "hdiutil" && args[0] === "attach") {
+      await mkdir(path.join(args.at(-2)!, bundle));
+    } else if (cmd === "hdiutil" && args[0] === "detach") {
+      await rm(path.join(args.at(-1)!, bundle), { recursive: true, force: true });
+    } else if (cmd === "ditto") {
+      const contents = path.join(args[1]!, "Contents");
+      await mkdir(contents, { recursive: true });
+      await writeFile(path.join(contents, "Info.plist"), "test");
+    } else if (cmd === "plutil") {
+      stdout = (args[1] === "CFBundleIdentifier" ? APP_ID : version) + "\n";
+    } else if (cmd === "codesign" && args[0] === "-dv") {
+      stderr = "Identifier=" + APP_ID + "\nTeamIdentifier=" + signer + "\nAuthority=Developer ID Application: Example (" + signer + ")";
+    }
+    return { stdout, stderr };
+  });
+
+  // 1. Checksums-manifest release: initial ready -> opt out skips checksum fetch -> transient 503 keeps stage & blocks apply -> recovery reuses without re-downloading DMG -> opt-out mid-manifest aborts cleanly.
+  {
+    let dmgDownloads = 0;
+    let sumCalls = 0;
+    let sumMode: "ok" | "503" | "hang" | "bad" = "ok";
+    const checksumAsset = installer("SHA256SUMS.txt", Buffer.byteLength(sums));
+    const manifestRelease = release(installer(name), checksumAsset);
+    let updater!: DesktopUpdater;
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === RELEASES_LATEST_URL) return Response.json(manifestRelease);
+      if (url === checksumAsset.browser_download_url) {
+        sumCalls++;
+        if (sumMode === "503") return new Response("unavailable", { status: 503 });
+        if (sumMode === "bad") return new Response("x".repeat(Buffer.byteLength(sums)));
+        if (sumMode === "hang") {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+            setTimeout(() => updater.stopAutomaticDownload(), 10);
+          });
+        }
+        return new Response(sums);
+      }
+      dmgDownloads++;
+      return new Response(dmg);
+    });
+    updater = new DesktopUpdater({
+      platform: "darwin", isPackaged: true, currentVersion: "2026.1129.0", execPath, userData, fetch, run: makeRun(),
+    }, () => {}, () => {});
+    const stage = path.join(userData, ".desktop-updates", tag);
+
+    writeLocalDevicePreferences(prefFile, { ...readLocalDevicePreferences(prefFile), autoDownloadUpdates: true });
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(dmgDownloads).toBe(1);
+    expect(sumCalls).toBe(1);
+
+    // Opted out: must NOT fetch checksum manifest or DMG.
+    writeLocalDevicePreferences(prefFile, { ...readLocalDevicePreferences(prefFile), autoDownloadUpdates: false });
+    expect(await updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
+    expect(sumCalls).toBe(1);
+    expect(dmgDownloads).toBe(1);
+    expect(existsSync(stage)).toBe(true);
+
+    // Re-enabled, transient 503 on manifest: keep stage on disk, refuse apply, zero DMG re-download on recovery.
+    writeLocalDevicePreferences(prefFile, { ...readLocalDevicePreferences(prefFile), autoDownloadUpdates: true });
+    sumMode = "503";
+    expect(await updater.check()).toMatchObject({ status: "manual", reason: "download", canRestartToUpdate: false });
+    expect(existsSync(stage)).toBe(true);
+    const install = vi.fn();
+    await updater.apply(install);
+    expect(install).not.toHaveBeenCalled();
+
+    sumMode = "ok";
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(dmgDownloads).toBe(1);
+
+    // Abort mid-manifest fetch via stopAutomaticDownload() -> manual preference, stage preserved.
+    sumMode = "hang";
+    expect(await updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
+    expect(existsSync(stage)).toBe(true);
+
+    // Manifest verification failure -> stage deleted, manual verification without download link.
+    sumMode = "bad";
+    const badState = await updater.check();
+    expect(badState).toMatchObject({ status: "manual", reason: "verification", canRestartToUpdate: false });
+    expect(badState.download).toBeUndefined();
+    expect(existsSync(stage)).toBe(false);
+  }
+
+  // 2. Release with NO digest and NO checksum manifest: never reuse stage solely on matching size or dual null.
+  for (const size of [dmg.length, null] as const) {
+    let dmgDownloads = 0;
+    const noDigestRelease = release({ name, size, browser_download_url: mac.browser_download_url });
+    const fetch = vi.fn(async (url: string) => {
+      if (url === RELEASES_LATEST_URL) return Response.json(noDigestRelease);
+      dmgDownloads++;
+      return new Response(dmg);
+    });
+    const updater = new DesktopUpdater({
+      platform: "darwin", isPackaged: true, currentVersion: "2026.1129.0", execPath, userData, fetch, run: makeRun(),
+    }, () => {}, () => {});
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(await updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(dmgDownloads).toBe(2);
+  }
 });
