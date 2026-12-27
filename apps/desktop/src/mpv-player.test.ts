@@ -1349,6 +1349,12 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
   it.runIf(process.env.MEDIARY_MPV_WINDOW_TEST === "1")("enforces the native window floor, captures slider drags and releases the subtitle lane", async () => {
     const p = await player(cinemaDir, true, true);
     try {
+      // Read back the effective settings from bundled mpv, including the byte
+      // ceiling that used to cap a 96 Mbps REMUX at about 13 seconds.
+      expect(await p.prop("options/cache-secs")).toBe(60);
+      expect(await p.prop("options/demuxer-readahead-secs")).toBe(60);
+      expect(await p.prop("options/demuxer-max-bytes")).toBe(512 * 1024 * 1024);
+      expect(await p.prop("options/demuxer-max-back-bytes")).toBe(100 * 1024 * 1024);
       await p.send("set_property","geometry","680x384");
       await new Promise(r => setTimeout(r, 350));
       const { w, h } = await p.prop("osd-dimensions") as { w: number; h: number };

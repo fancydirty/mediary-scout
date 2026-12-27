@@ -1,21 +1,21 @@
 import { mediaDenial, managedFor } from "../lib/sync/v2-access";
 /**
- * Zero-buffering HTTP Range proxy + singleton download-link cache for Virtual Emby.
+ * HTTP Range proxy + singleton download-link cache for Virtual Emby.
  *
  * Design invariants (verified against live Quark/UC CDNs + peach-study §5):
- *  1. NEVER buffer video bytes in memory (stream chunks directly from upstream reader).
+ *  1. NAS streams directly. Desktop streams the head and buffers at most two bounded tails.
  *  2. Propagate incoming `request.signal` AND downstream body cancellation into an
  *     upstream `AbortController` so seeking or closing the player cancels upstream TCP
  *     downloads immediately and detaches listeners cleanly.
  *  3. Chunk open-ended (`Range: bytes=start-`), no-Range, and large bounded Range
- *     requests into bounded 16 MiB upstream sub-ranges seamlessly stitched into the
+ *     requests into bounded upstream sub-ranges seamlessly stitched into the
  *     exact `200`/`206` byte span requested by the player. Live-verified 2026-11-29:
  *     Quark & UC CDNs (`dl-pc-zb.drive.{quark,uc}.cn`) hard-throttle any single request
  *     spanning >~128 MB (including open-ended `bytes=0-`) to ~100 KB/s even on SVIP,
  *     whereas 16 MiB bounded sub-ranges stream at 7–10 MB/s (70–100× faster).
  *  4. Self-heal on stale signed CDN links / rotated `__puus` cookies: if upstream
  *     answers `403`, `412`, or `404` on the initial request — OR `403`/`412` mid-stream
- *     on a subsequent 16 MiB chunk during a multi-hour movie — cancel its body,
+ *     on a subsequent chunk during a multi-hour movie — cancel its body,
  *     invalidate the link cache, resolve a fresh download link ONCE, and retry (or let
  *     `DriveFileNotFoundError` bubble on initial lookup for tombstoning + failover).
  *  5. Connection-time SSRF enforcement: validate initial URL and every manual redirect
@@ -29,6 +29,7 @@ import {
   assertSafeExternalHttpUrl,
   buildDriveDownloadCacheKey,
   createGuardedDnsLookup,
+  DEFAULT_DOWNLOAD_LINK_TTL_MS,
   DriveDirectoryTreeCache,
   DriveDownloadLinkCache,
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
@@ -37,6 +38,7 @@ import {
   type DriveDownloadLink,
   type PackageTreeFile,
 } from "@media-track/workflow";
+import { resolveIsDesktop } from "./playback-mode";
 import { createPlaybackExecutorForStorage } from "./workflow-runtime";
 
 const PROXY_CONNECT_TIMEOUT_MS = 25_000;
@@ -45,6 +47,9 @@ const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
+const DESKTOP_CHUNK_BYTES = 8 * 1024 * 1024;
+const DESKTOP_WINDOW = 3;
+const DESKTOP_IDLE_MS = 8_000;
 const DEFAULT_PAN115_MAX_CONCURRENT_STREAMS = 2;
 
 export function parseStreamConcurrencyLimit(
@@ -94,6 +99,12 @@ interface ConcurrencyBucket {
 
 export class UpstreamConcurrencyLimiter {
   private readonly buckets = new Map<string, ConcurrencyBucket>();
+  private readonly holders = new WeakMap<() => void, ConcurrencyHolder>();
+
+  tighten(release: () => void, limit: number) {
+    const holder = this.holders.get(release);
+    if (holder) holder.limit = Math.min(holder.limit, limit);
+  }
 
   private effectiveLimit(bucket: ConcurrencyBucket, extraLimit?: number): number {
     let cap = extraLimit ?? Infinity;
@@ -107,13 +118,13 @@ export class UpstreamConcurrencyLimiter {
   }
 
   private createRelease(key: string, bucket: ConcurrencyBucket, holder: ConcurrencyHolder): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      bucket.active.delete(holder);
+    const release = () => {
+      if (!bucket.active.delete(holder)) return;
+      this.holders.delete(release);
       this.pump(key, bucket);
     };
+    this.holders.set(release, holder);
+    return release;
   }
 
   private pump(key: string, bucket: ConcurrencyBucket) {
@@ -144,9 +155,12 @@ export class UpstreamConcurrencyLimiter {
   }
 
   acquire(key: string, limit: number | null, signal?: AbortSignal): Promise<() => void> {
-    if (limit === null || limit <= 0) {
-      return Promise.resolve(() => {});
-    }
+    return Promise.resolve(this.acquireOrQueue(key, limit, signal));
+  }
+
+  // Preserve immediate dispatch on a free slot. Only a queued grant needs to yield.
+  acquireOrQueue(key: string, limit: number | null, signal?: AbortSignal): (() => void) | Promise<() => void> {
+    if (limit === null || limit <= 0) return () => {};
     if (signal?.aborted) {
       return Promise.reject(signal.reason ?? new Error("Playback aborted"));
     }
@@ -158,7 +172,7 @@ export class UpstreamConcurrencyLimiter {
     if (bucket.waiters.length === 0 && bucket.active.size < this.effectiveLimit(bucket, limit)) {
       const holder: ConcurrencyHolder = { limit };
       bucket.active.add(holder);
-      return Promise.resolve(this.createRelease(key, bucket, holder));
+      return this.createRelease(key, bucket, holder);
     }
     return new Promise<() => void>((resolve, reject) => {
       const waiter: ConcurrencyWaiter = { limit, resolve, reject, signal, onAbort: undefined };
@@ -303,6 +317,11 @@ function getGuardedProxyAgent(): Agent {
   return globalForVirtualEmby.__mediaryGuardedProxyAgent;
 }
 
+// Keep original issue time across cache hits and the viewer's shallow copy.
+// A symbol survives object spread but is not sent as a header or serialized.
+const issuedAt = Symbol.for("mediary.downloadIssuedAt");
+const linkTime = (link: DriveDownloadLink & { [issuedAt]?: number }) => link[issuedAt] ?? Date.now();
+
 const permitChecks = new WeakMap<object, { signal: AbortSignal; promise: Promise<unknown> }>();
 
 /** Resolve a drive download link through the shared singleflight TTL cache. */
@@ -342,11 +361,12 @@ export async function resolveCachedDriveDownloadLink(input: {
       if (!executor.getDownloadUrl) {
         throw new Error(`Storage provider ${input.storage.provider} does not support direct playback`);
       }
-      return executor.getDownloadUrl({
+      const link = await executor.getDownloadUrl({
         fileId: input.fileId,
         ...(input.userAgent ? { userAgent: input.userAgent } : {}),
         signal: sharedSignal,
       });
+      return { ...link, [issuedAt]: Date.now() };
     },
     signal ? AbortSignal.any(input.signal ? [signal, input.signal] : [signal]) : input.signal,
   );
@@ -424,24 +444,15 @@ function stripCredentialsOnCrossOrigin(headers: Record<string, string>): Record<
   return out;
 }
 
-/**
- * Shared SSRF-guarded upstream GET with manual redirect validation, cross-origin
- * credential stripping, deadline timeout, and parent AbortSignal propagation.
- * Used by both video Range proxy and external subtitle proxy so security invariants
- * never drift between them.
- */
-const CANCEL_RELEASE_TIMEOUT_MS = 10_000;
-
-async function cancelReaderSafely(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  reason?: unknown,
-): Promise<void> {
+// Bound the player's wait, never the slot lifetime. A late cancel settlement
+// still releases exactly once, even after the player has moved on.
+async function waitForCancellation(pending: Promise<unknown>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      reader.cancel(reason).catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, CANCEL_RELEASE_TIMEOUT_MS);
+    return await Promise.race([
+      pending.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 1_000);
         timer.unref?.();
       }),
     ]);
@@ -450,6 +461,28 @@ async function cancelReaderSafely(
   }
 }
 
+function cancelReaderSafely(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  reason: unknown,
+  cleanup: () => void,
+) {
+  return waitForCancellation(reader.cancel(reason).catch(() => undefined).then(cleanup));
+}
+
+async function discardResponse(attempt: Awaited<ReturnType<typeof guardedUpstreamGet>>, reason?: unknown) {
+  attempt.controller.abort(reason);
+  const body = attempt.upstream.body;
+  if (body) return cancelReaderSafely(body.getReader(), reason, attempt.cleanup);
+  attempt.cleanup();
+  return true;
+}
+
+/**
+ * Shared SSRF-guarded upstream GET with manual redirect validation, cross-origin
+ * credential stripping, deadline timeout, and parent AbortSignal propagation.
+ * Used by both video Range proxy and external subtitle proxy so security invariants
+ * never drift between them.
+ */
 async function guardedUpstreamGet(input: {
   targetLink: DriveDownloadLink;
   upstreamRange: string | null;
@@ -459,6 +492,9 @@ async function guardedUpstreamGet(input: {
   fetchImpl: ProxyFetchFn;
   parentSignal?: AbortSignal;
   concurrencyKey?: string;
+  limitForHop?: (limit: number | null) => number | null;
+  onSlotWait?: (milliseconds: number) => void;
+  onTimeout?: () => void;
   provider?: string;
   limiter?: UpstreamConcurrencyLimiter;
 }): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> {
@@ -497,9 +533,18 @@ async function guardedUpstreamGet(input: {
       input.parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
-  const connectTimer = setTimeout(() => {
-    controller.abort(new Error(input.timeoutMessage));
-  }, remainingMs);
+  let deadline = input.deadlineMs;
+  const armTimer = () => setTimeout(() => {
+    controller.abort(new DOMException(input.timeoutMessage, "TimeoutError"));
+  }, Math.max(0, deadline - Date.now()));
+  let connectTimer = armTimer();
+  let pendingClose: Promise<void> | undefined;
+  const closeHop = async (res: Response) => {
+    if (!res.body) return;
+    pendingClose = res.body.cancel().catch(() => undefined);
+    if (!(await waitForCancellation(pendingClose))) throw new Error("Upstream redirect cancellation timed out");
+    pendingClose = undefined;
+  };
 
   try {
     let headers: Record<string, string> = { ...input.targetLink.headers };
@@ -509,27 +554,44 @@ async function guardedUpstreamGet(input: {
     let currentUrl = assertSafeExternalHttpUrl(input.targetLink.url, input.errorPrefix);
     let currentOrigin = new URL(currentUrl).origin;
     const limiter = input.concurrencyKey ? (input.limiter ?? getUpstreamConcurrencyLimiter()) : undefined;
-    let heldLimit: number | null = null;
-    if (input.concurrencyKey && limiter) {
-      const limit = parseStreamConcurrencyLimit(currentUrl, {
+    const limitForHop = (url: string) => {
+      const limit = parseStreamConcurrencyLimit(url, {
         provider: input.provider,
         userAgentBound: input.targetLink.userAgentBound,
       });
-      // Slot is acquired ONLY right before sending upstream HTTP and held until
-      // cleanup() runs at response body EOF / cancel / error / abort (never at headers).
-      if (limit !== null) {
-        heldLimit = limit;
-        bindSlotRelease(await limiter.acquire(input.concurrencyKey, limit, controller.signal));
-      }
-    }
+      return input.limitForHop ? input.limitForHop(limit) : limit;
+    };
+    let heldLimit: number | null = null;
     let upstream: Response | null = null;
     for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
+      const limit = limitForHop(currentUrl);
+      if (input.concurrencyKey && limiter && limit !== null && (heldLimit === null || limit < heldLimit)) {
+        // Register the tighter cap BEFORE releasing the old slot: release pumps
+        // waiters synchronously. Only wait for the grant once the old slot is free.
+        const queuedAt = Date.now();
+        if (input.onSlotWait) clearTimeout(connectTimer);
+        const grant = limiter.acquireOrQueue(input.concurrencyKey, limit, controller.signal);
+        releaseHeldSlot();
+        heldLimit = limit;
+        bindSlotRelease(typeof grant === "function" ? grant : await grant);
+        if (input.onSlotWait) {
+          const waited = Date.now() - queuedAt;
+          input.onSlotWait(waited);
+          deadline += waited;
+          connectTimer = armTimer();
+        }
+      }
+      controller.signal.throwIfAborted();
       const res = await input.fetchImpl(currentUrl, {
         method: "GET",
         headers,
         redirect: "manual",
         signal: controller.signal,
       });
+      if (controller.signal.aborted) {
+        await closeHop(res);
+        throw controller.signal.reason;
+      }
       const isRedirect =
         res.status === 301 ||
         res.status === 302 ||
@@ -537,31 +599,24 @@ async function guardedUpstreamGet(input: {
         res.status === 307 ||
         res.status === 308;
       if (isRedirect) {
-        const location = res.headers.get("location")?.trim();
-        await res.body?.cancel().catch(() => undefined);
-        if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
-          throw new Error(`${input.errorPrefix}: invalid or excessive redirects from upstream CDN`);
+        let nextUrl: string;
+        try {
+          const location = res.headers.get("location")?.trim();
+          if (!location || hop === MAX_PROXY_REDIRECT_HOPS) {
+            throw new Error(`${input.errorPrefix}: invalid or excessive redirects from upstream CDN`);
+          }
+          nextUrl = assertSafeExternalHttpUrl(new URL(location, currentUrl).toString(), input.errorPrefix);
+          // A competing request may release its own slot during body cancellation.
+          // Tighten this holder immediately, then reacquire before the next hop.
+          const nextLimit = limitForHop(nextUrl);
+          if (nextLimit !== null) limiter?.tighten(releaseSlot, nextLimit);
+        } finally {
+          await closeHop(res);
         }
-        const nextUrl = assertSafeExternalHttpUrl(
-          new URL(location, currentUrl).toString(),
-          input.errorPrefix,
-        );
         const nextOrigin = new URL(nextUrl).origin;
         if (nextOrigin !== currentOrigin) {
           headers = stripCredentialsOnCrossOrigin(headers);
           currentOrigin = nextOrigin;
-        }
-        if (input.concurrencyKey && limiter) {
-          const nextLimit = parseStreamConcurrencyLimit(nextUrl, {
-            provider: input.provider,
-            userAgentBound: input.targetLink.userAgentBound,
-          });
-          if (nextLimit !== null && (heldLimit === null || nextLimit < heldLimit)) {
-            // Release old hop slot before acquiring the stricter cap to avoid self-deadlock.
-            releaseHeldSlot();
-            heldLimit = nextLimit;
-            bindSlotRelease(await limiter.acquire(input.concurrencyKey, nextLimit, controller.signal));
-          }
         }
         currentUrl = nextUrl;
         continue;
@@ -576,7 +631,10 @@ async function guardedUpstreamGet(input: {
     return { upstream, controller, cleanup };
   } catch (error) {
     clearTimeout(connectTimer);
-    cleanup();
+    if (isUpstreamTimeout(error)) input.onTimeout?.();
+    controller.abort(error);
+    if (pendingClose) void pendingClose.then(cleanup);
+    else cleanup();
     throw error;
   }
 }
@@ -632,7 +690,14 @@ async function refreshLinkWithBudget(input: {
   }
 }
 
-/** Stream a non-redirectable cloud CDN file (Quark / UC) with bounded sub-range chunking,
+function isUpstreamTimeout(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cause = error.cause ?? error;
+  return error.name === "TimeoutError" || (typeof cause === "object" && cause !== null && "code" in cause &&
+    ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(String(cause.code)));
+}
+
+/** Stream a non-redirectable cloud CDN file with bounded sub-range chunking,
  *  mid-stream signed-link refresh, HEAD support, and full Abort/cancel propagation. */
 export async function streamProxiedDownload(input: {
   method: string;
@@ -647,20 +712,31 @@ export async function streamProxiedDownload(input: {
   fetchImpl?: ProxyFetchFn;
   limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
-  /** Override the upstream sub-range chunk size (defaults to 16 MiB). */
+  /** Desktop caps each range at 8 MiB, NAS defaults to 16 MiB. */
   chunkSizeBytes?: number;
 }): Promise<Response> {
   const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
   const cache = input.cache ?? getDownloadLinkCache();
   const isHead = input.method.toUpperCase() === "HEAD";
-  const chunkSizeBytes = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
+  const desktop = resolveIsDesktop();
+  const requestedChunkSize = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
+  const chunkSizeBytes = desktop ? Math.min(requestedChunkSize, DESKTOP_CHUNK_BYTES) : requestedChunkSize;
+  // Never relax a stricter cap seen on an earlier hop or before link renewal.
+  let streamLimit: number | null = null;
+  const limitForHop = (limit: number | null) => {
+    if (limit !== null) streamLimit = Math.min(streamLimit ?? Infinity, limit);
+    // Uncapped bodies count too: another player's redirect can tighten the cap.
+    return streamLimit ?? Infinity;
+  };
   const concurrencyKey = `${input.storageId}::${input.fileId}`;
 
+  let invalidated: DriveDownloadLink | undefined;
   const attemptFetch = (
     targetLink: DriveDownloadLink,
     upstreamRange: string | null,
     deadlineMs: number,
     parentSignal?: AbortSignal,
+    onSlotWait?: (milliseconds: number) => void,
   ) =>
     guardedUpstreamGet({
       targetLink,
@@ -670,6 +746,9 @@ export async function streamProxiedDownload(input: {
       timeoutMessage: "Upstream CDN response headers timed out",
       fetchImpl,
       concurrencyKey,
+      limitForHop,
+      onTimeout: () => { if (targetLink === activeLink) invalidated = targetLink; },
+      ...(onSlotWait ? { onSlotWait } : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.limiter ? { limiter: input.limiter } : {}),
       ...(parentSignal ? { parentSignal } : {}),
@@ -687,29 +766,75 @@ export async function streamProxiedDownload(input: {
       ...(parentSignal ? { parentSignal } : {}),
     });
 
+  let activeLink = input.link;
+  let activeSince = linkTime(activeLink);
+  let refreshing: Promise<DriveDownloadLink> | undefined;
+  // Several prefetches can see the same expired URL. Invalidate once and never
+  // overwrite a refreshed link with a successful but older in-flight response.
+  const renew = async (stale: DriveDownloadLink, deadline: number, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    if (stale !== activeLink) return activeLink;
+    refreshing ??= refreshDownloadLink(deadline, signal)
+      .then(link => {
+        activeSince = linkTime(link);
+        activeLink = link;
+        invalidated = undefined;
+        return link;
+      })
+      .finally(() => { refreshing = undefined; });
+    return refreshing;
+  };
+
   const fetchWithSelfHeal = async (
-    currentLink: DriveDownloadLink,
     upstreamRange: string | null,
     deadlineMs: number,
-    retryOn404: boolean,
+    initial: boolean,
     parentSignal?: AbortSignal,
-  ): Promise<{
-    link: DriveDownloadLink;
-    upstream: Response;
-    controller: AbortController;
-    cleanup: () => void;
-  }> => {
-    let link = currentLink;
-    let attempt = await attemptFetch(link, upstreamRange, deadlineMs, parentSignal);
-    const status = attempt.upstream.status;
-    if (status === 403 || status === 412 || (retryOn404 && status === 404)) {
-      await attempt.upstream.body?.cancel().catch(() => undefined);
-      attempt.controller.abort();
-      attempt.cleanup();
-      link = await refreshDownloadLink(deadlineMs, parentSignal);
-      attempt = await attemptFetch(link, upstreamRange, deadlineMs, parentSignal);
+    retryOf?: DriveDownloadLink,
+  ) => {
+    const speculative = desktop && !initial;
+    const revalidate = new Error("Queued download link changed");
+    let retried = !!retryOf;
+    if (retryOf) await renew(retryOf, deadlineMs, parentSignal);
+    for (;;) {
+      if (refreshing) await refreshing;
+      parentSignal?.throwIfAborted();
+      const link = activeLink;
+      // Waiting behind another player is not a network timeout. If the URL
+      // aged out or was replaced in the queue, release and acquire on the new
+      // link before dispatching any bytes. This does not spend an HTTP retry.
+      const onSlotWait = desktop ? (wait: number) => {
+        deadlineMs += wait;
+        const ttl = link.ttlMs ?? DEFAULT_DOWNLOAD_LINK_TTL_MS;
+        if (invalidated === link || refreshing || activeLink !== link || (ttl > 0 && Date.now() - activeSince >= ttl)) {
+          throw revalidate;
+        }
+      } : undefined;
+      let attempt;
+      const retryTimeout = speculative && !retried;
+      try {
+        const deadline = retryTimeout ? Math.min(deadlineMs, Date.now() + DESKTOP_IDLE_MS) : deadlineMs;
+        attempt = await attemptFetch(link, upstreamRange, deadline, parentSignal, onSlotWait);
+      } catch (error) {
+        if (error === revalidate) {
+          await renew(link, deadlineMs, parentSignal);
+          continue;
+        }
+        if (!retryTimeout || !isUpstreamTimeout(error) || parentSignal?.aborted) throw error;
+      }
+      if (attempt) {
+        const status = attempt.upstream.status;
+        const stale = status === 403 || status === 412 || (initial && status === 404);
+        if (retried || (!stale && !(retryTimeout && (status === 408 || status === 504)))) {
+          return { link, ...attempt, retried };
+        }
+        // Make the stale link unusable before cleanup wakes a queued sibling.
+        if (link === activeLink) invalidated = link;
+        if (!(await discardResponse(attempt))) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
+      }
+      await renew(link, deadlineMs, parentSignal);
+      retried = true;
     }
-    return { link, ...attempt };
   };
 
   const parsedRange = parseSingleByteRange(input.rangeHeader);
@@ -717,10 +842,10 @@ export async function streamProxiedDownload(input: {
     !isHead &&
     chunkSizeBytes > 0 &&
     ((parsedRange.kind === "range" &&
-      (parsedRange.end === null || parsedRange.end - parsedRange.start + 1 > chunkSizeBytes)) ||
+      (desktop || parsedRange.end === null || parsedRange.end - parsedRange.start + 1 > chunkSizeBytes)) ||
+      // Some desktop links (notably Tianyi) have no size until the first 206.
       (parsedRange.kind === "none" &&
-        input.link.fileSize !== undefined &&
-        input.link.fileSize > chunkSizeBytes));
+        (input.link.fileSize === undefined ? desktop : input.link.fileSize > chunkSizeBytes)));
 
   const clientStart = parsedRange.kind === "range" ? parsedRange.start : 0;
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
@@ -736,13 +861,11 @@ export async function streamProxiedDownload(input: {
 
   const startupDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
   const firstAttempt = await fetchWithSelfHeal(
-    input.link,
     initialUpstreamRange,
     startupDeadline,
     true,
     input.signal,
   );
-  let activeLink = firstAttempt.link;
   const { upstream, controller, cleanup } = firstAttempt;
 
   const outHeaders = new Headers(input.corsHeaders);
@@ -753,9 +876,7 @@ export async function streamProxiedDownload(input: {
 
   // Never relay upstream error HTML/SVG/JS bodies inline on the application origin.
   if (upstream.status >= 400 && upstream.status !== 416) {
-    await upstream.body?.cancel().catch(() => undefined);
-    controller.abort();
-    cleanup();
+    await discardResponse(firstAttempt);
     outHeaders.set("Content-Type", "text/plain; charset=utf-8");
     return new Response(isHead ? null : `Upstream media server returned HTTP ${upstream.status}`, {
       status: upstream.status,
@@ -783,10 +904,15 @@ export async function streamProxiedDownload(input: {
     outHeaders.set("content-disposition", `inline; filename*=UTF-8''${encoded}`);
   }
 
+  const wholeFileProbe = shouldChunk && parsedRange.kind === "none" && input.link.fileSize === undefined;
+  if (wholeFileProbe && upstream.status === 416 && upstream.headers.get("content-range")?.trim() === "bytes */0") {
+    await discardResponse(firstAttempt);
+    outHeaders.delete("content-range");
+    outHeaders.set("content-length", "0");
+    return new Response(null, { status: 200, headers: outHeaders });
+  }
   if (isHead || !upstream.body) {
-    await upstream.body?.cancel().catch(() => undefined);
-    controller.abort();
-    cleanup();
+    await discardResponse(firstAttempt);
     // A chunked GET without an upstream body (other than 304/416) is a malformed CDN response.
     if (!isHead && shouldChunk && upstream.status !== 304 && upstream.status !== 416) {
       outHeaders.delete("content-length");
@@ -801,15 +927,10 @@ export async function streamProxiedDownload(input: {
   }
   const initialBody = upstream.body;
 
-  // Multi-chunk streaming path: stitch bounded 16 MiB upstream sub-ranges into the
-  // player's exact requested 200 or 206 byte range without buffering chunks in memory.
-  if (shouldChunk) {
-    // When shouldChunk is true, we sent an explicit bounded sub-range request upstream;
-    // a 200 response means the CDN ignored Range and must not be passed through blindly.
+  // Preserve a full 200 only for an optional, unknown-size whole-file probe.
+  if (shouldChunk && !(wholeFileProbe && upstream.status === 200)) {
     if (upstream.status === 200) {
-      await initialBody.cancel().catch(() => undefined);
-      controller.abort();
-      cleanup();
+      await discardResponse(firstAttempt);
       outHeaders.delete("content-length");
       outHeaders.delete("content-range");
       outHeaders.set("Content-Type", "text/plain; charset=utf-8");
@@ -836,9 +957,7 @@ export async function streamProxiedDownload(input: {
         firstContentRange.end !== expectedFirstEnd ||
         firstLengthMismatch
       ) {
-        await initialBody.cancel().catch(() => undefined);
-        controller.abort();
-        cleanup();
+        await discardResponse(firstAttempt);
         outHeaders.delete("content-length");
         outHeaders.delete("content-range");
         outHeaders.set("Content-Type", "text/plain; charset=utf-8");
@@ -852,9 +971,7 @@ export async function streamProxiedDownload(input: {
       const clientEnd =
         clientRequestedEnd !== null ? Math.min(clientRequestedEnd, totalSize - 1) : totalSize - 1;
       if (clientEnd < clientStart) {
-        await initialBody.cancel().catch(() => undefined);
-        controller.abort();
-        cleanup();
+        await discardResponse(firstAttempt);
         outHeaders.delete("content-length");
         outHeaders.set("Content-Range", `bytes */${totalSize}`);
         return new Response(null, { status: 416, headers: outHeaders });
@@ -871,201 +988,198 @@ export async function streamProxiedDownload(input: {
 
       const expectedEtag = upstream.headers.get("etag")?.trim() || null;
 
-      // Combined abort signal for BOTH the first chunk AND subsequent chunks: aborts
-      // immediately on incoming client disconnect (`input.signal`) OR stream `.cancel()`.
       const streamAbort = new AbortController();
-      let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = initialBody.getReader();
-      let currentController: AbortController | null = controller;
-      let currentCleanup: (() => void) | null = cleanup;
-      let currentChunkRemaining = Math.min(
-        firstContentRange.end - firstContentRange.start + 1,
-        totalResponseBytes,
-      );
-      let nextByte = firstContentRange.start + currentChunkRemaining;
-      let cancelled = false;
-      let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
-
-      const closeCurrentChunk = async (abortReason?: unknown) => {
-        const r = currentReader;
-        const c = currentController;
-        const fn = currentCleanup;
-        currentReader = null;
-        currentController = null;
-        currentCleanup = null;
-        try {
-          if (abortReason !== undefined) {
-            c?.abort(abortReason);
-          }
-          if (r) {
-            await cancelReaderSafely(r, abortReason);
-          }
-        } finally {
-          fn?.();
-        }
+      const { signal } = streamAbort;
+      type Part = {
+        start: number;
+        end: number;
+        received: number;
+        buffer?: Uint8Array;
+        done: boolean;
+        task?: Promise<void>;
+        watchRead?: (active: boolean) => void;
       };
+      const parts: Part[] = [];
+      let nextByte = clientStart;
+      let output: ReadableStreamDefaultController<Uint8Array>;
+      let resumeHead: (() => void) | undefined;
 
-      const onRequestAbort = () => {
-        if (cancelled) return;
-        cancelled = true;
-        const reason = input.signal?.reason ?? new Error("Playback aborted");
+      const stop = (reason: unknown) => {
+        if (signal.aborted) return;
+        input.signal?.removeEventListener("abort", onRequestAbort);
         streamAbort.abort(reason);
-        void closeCurrentChunk(reason);
-        const ctrl = streamControllerRef;
-        streamControllerRef = null;
+        resumeHead?.();
+        resumeHead = undefined;
+        const pending = parts.splice(0);
+        for (const part of pending) delete part.buffer;
+        return waitForCancellation(Promise.all(pending.map(part => part.task)));
+      };
+      const fail = (error: unknown) => {
+        if (signal.aborted) return;
+        output.error(error);
+        void stop(error);
+      };
+      const onRequestAbort = () => fail(input.signal?.reason ?? new Error("Playback aborted"));
+
+      // Only the head writes to the player. Tails drain concurrently into one
+      // fixed-size allocation each, never a list of arbitrary upstream views.
+      const readPart = async (part: Part, attempt: typeof firstAttempt) => {
+        const { upstream: response, controller: upstreamAbort } = attempt;
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        let closing: Promise<boolean> | undefined;
+        let timeout: DOMException | undefined;
+        const cancel = (reason: unknown) => {
+          if (isUpstreamTimeout(reason) && activeLink === attempt.link) invalidated = attempt.link;
+          upstreamAbort.abort(reason);
+          if (reader) closing ??= cancelReaderSafely(reader, reason, attempt.cleanup);
+        };
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const watchRead = (active: boolean) => {
+          if (!active) {
+            clearTimeout(timer);
+            timer = undefined;
+          } else {
+            timer ??= setTimeout(() => {
+              timeout = new DOMException("Upstream CDN body timed out", "TimeoutError");
+              cancel(timeout);
+            }, DESKTOP_IDLE_MS);
+          }
+        };
+        const onAbort = () => cancel(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
         try {
-          ctrl?.error(reason);
-        } catch {
-          // Stream may already be closed or errored.
-        }
-      };
-      if (input.signal?.aborted) {
-        const reason = input.signal.reason ?? new Error("Playback aborted");
-        await closeCurrentChunk(reason);
-        throw reason;
-      }
-      if (input.signal) {
-        input.signal.addEventListener("abort", onRequestAbort, { once: true });
-      }
-      const releaseStreamAbort = () => {
-        if (input.signal) {
-          input.signal.removeEventListener("abort", onRequestAbort);
-        }
-      };
-
-      const openNextChunk = async (): Promise<void> => {
-        const chunkStart = nextByte;
-        const chunkEnd = Math.min(clientEnd, chunkStart + chunkSizeBytes - 1);
-        const chunkRange = `bytes=${chunkStart}-${chunkEnd}`;
-        const chunkDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
-        const next = await fetchWithSelfHeal(
-          activeLink,
-          chunkRange,
-          chunkDeadline,
-          false,
-          streamAbort.signal,
-        );
-        activeLink = next.link;
-
-        const nextCr =
-          next.upstream.status === 206
-            ? parseContentRangeHeader(next.upstream.headers.get("content-range"))
-            : null;
-        const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
-        const etagMismatch = expectedEtag !== nextEtag;
-        const expectedSpan = chunkEnd - chunkStart + 1;
-        const nextRawCl = next.upstream.headers.get("content-length");
-        const nextLengthMismatch =
-          nextRawCl !== null &&
-          (!/^\d+$/.test(nextRawCl.trim()) || Number(nextRawCl.trim()) !== expectedSpan);
-
-        if (
-          cancelled ||
-          !next.upstream.body ||
-          !nextCr ||
-          nextCr.start !== chunkStart ||
-          nextCr.end !== chunkEnd ||
-          nextCr.total !== totalSize ||
-          etagMismatch ||
-          nextLengthMismatch
-        ) {
-          await next.upstream.body?.cancel().catch(() => undefined);
-          next.controller.abort();
-          next.cleanup();
-          if (cancelled) return;
-          if (etagMismatch) {
+          reader = response.body?.getReader();
+          signal.throwIfAborted();
+          const start = part.start + part.received;
+          const cr = parseContentRangeHeader(response.headers.get("content-range"));
+          const length = response.headers.get("content-length");
+          if (!reader || response.status !== 206 || !cr || cr.start !== start ||
+              cr.end !== part.end || cr.total !== totalSize ||
+              (length !== null && (!/^\d+$/.test(length.trim()) || Number(length) !== part.end - start + 1))) {
+            throw new Error(`VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range bytes=${start}-${part.end} (HTTP ${response.status})`);
+          }
+          if ((response.headers.get("etag")?.trim() || null) !== expectedEtag) {
             throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
           }
-          throw new Error(
-            `VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range ${chunkRange} (HTTP ${next.upstream.status})`,
-          );
-        }
 
-        const spanBytes = chunkEnd - chunkStart + 1;
-        currentReader = next.upstream.body.getReader();
-        currentController = next.controller;
-        currentCleanup = next.cleanup;
-        currentChunkRemaining = spanBytes;
-        nextByte = chunkStart + spanBytes;
+          const span = part.end - part.start + 1;
+          while (!signal.aborted) {
+            if (part === parts[0] && !output.desiredSize) {
+              await new Promise<void>(resolve => { resumeHead = resolve; });
+              signal.throwIfAborted();
+            }
+            // A paused downstream must never trigger a network idle timeout.
+            if (desktop) {
+              part.watchRead = watchRead;
+              watchRead(true);
+            }
+            const { done, value } = await reader.read().finally(() => {
+              watchRead(false);
+              delete part.watchRead;
+            });
+            signal.throwIfAborted();
+            if (timeout) throw timeout;
+            if (done) {
+              if (part.received !== span) throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
+              return true;
+            }
+            if (!value.byteLength) continue;
+            if (part.received + value.byteLength > span) {
+              throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
+            }
+            if (part === parts[0]) {
+              // A tail may have been promoted and flushed while read() was pending.
+              if (!output.desiredSize) {
+                await new Promise<void>(resolve => { resumeHead = resolve; });
+                signal.throwIfAborted();
+              }
+              output.enqueue(value);
+            } else {
+              part.buffer ??= new Uint8Array(span);
+              part.buffer.set(value, part.received);
+            }
+            part.received += value.byteLength;
+          }
+        } catch (error) {
+          const failure = timeout ?? error;
+          if (desktop && !attempt.retried && !signal.aborted && isUpstreamTimeout(failure) &&
+              part.start + part.received <= part.end) {
+            cancel(failure);
+            return false;
+          }
+          // Signal siblings before waiting for this reader's cancellation to settle.
+          fail(failure);
+          cancel(failure);
+          throw failure;
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+          if (!closing) attempt.cleanup();
+          else if (!(await closing)) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
+        }
       };
 
+      const download = async (part: Part) => {
+        const attempt = part.start === clientStart ? firstAttempt : await fetchWithSelfHeal(
+          `bytes=${part.start}-${part.end}`, Date.now() + PROXY_CONNECT_TIMEOUT_MS, false, signal,
+        );
+        if (await readPart(part, attempt) === false) {
+          const start = part.start + part.received;
+          const deadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
+          const retry = await fetchWithSelfHeal(`bytes=${start}-${part.end}`, deadline, false, signal, attempt.link);
+          await readPart(part, retry);
+        }
+        part.done = true;
+        flush();
+      };
+
+      // Advance only on downstream demand. Completed tails still occupy the
+      // window until consumed. Desktop reserves <= 3 * 8 MiB including the head.
+      function flush() {
+        while (!signal.aborted && output.desiredSize) {
+          const head = parts[0];
+          if (head?.buffer) {
+            // enqueue() may synchronously call pull() again.
+            const buffered = head.buffer.subarray(0, head.received);
+            delete head.buffer;
+            head.watchRead?.(false);
+            output.enqueue(buffered);
+            continue;
+          }
+          if (head?.done) parts.shift();
+          const width = Math.min(desktop ? DESKTOP_WINDOW : 1, streamLimit ?? Infinity);
+          while (!signal.aborted && parts.length < width && nextByte <= clientEnd) {
+            const end = Math.min(clientEnd, nextByte + chunkSizeBytes - 1);
+            const part: Part = { start: nextByte, end, received: 0, done: false };
+            nextByte = end + 1;
+            parts.push(part);
+            part.task = download(part).catch(fail);
+          }
+          if (!parts.length) {
+            input.signal?.removeEventListener("abort", onRequestAbort);
+            output.close();
+            return;
+          }
+          if (head !== parts[0]) continue;
+          head?.watchRead?.(true);
+          resumeHead?.();
+          resumeHead = undefined;
+          return;
+        }
+      }
+
+      if (input.signal?.aborted) {
+        await discardResponse(firstAttempt, input.signal.reason);
+        throw input.signal.reason;
+      }
       const chunkedStream = new ReadableStream<Uint8Array>({
         start(c) {
-          streamControllerRef = c;
-          if (cancelled) {
-            streamControllerRef = null;
-            try {
-              c.error(input.signal?.reason ?? new Error("Playback aborted"));
-            } catch {
-              // Already closed or errored.
-            }
-          }
+          output = c;
+          input.signal?.addEventListener("abort", onRequestAbort, { once: true });
+          flush();
         },
-        async pull(streamController) {
-          try {
-            while (true) {
-              if (cancelled) return;
-              if (!currentReader) {
-                if (nextByte > clientEnd) {
-                  streamControllerRef = null;
-                  releaseStreamAbort();
-                  streamController.close();
-                  return;
-                }
-                await openNextChunk();
-                if (cancelled) {
-                  await closeCurrentChunk("cancelled");
-                  return;
-                }
-              }
-              const reader = currentReader!;
-              const { done, value } = await reader.read();
-              if (done) {
-                if (cancelled) return;
-                const leftover = currentChunkRemaining;
-                if (leftover > 0) {
-                  currentController?.abort(new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range"));
-                }
-                currentCleanup?.();
-                currentCleanup = null;
-                currentReader = null;
-                currentController = null;
-                if (leftover > 0) {
-                  throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
-                }
-                if (nextByte > clientEnd) {
-                  streamControllerRef = null;
-                  releaseStreamAbort();
-                  streamController.close();
-                  return;
-                }
-                continue;
-              }
-              if (!value || value.byteLength === 0) {
-                continue;
-              }
-              if (value.byteLength > currentChunkRemaining) {
-                throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
-              }
-              currentChunkRemaining -= value.byteLength;
-              streamController.enqueue(value);
-              return;
-            }
-          } catch (error) {
-            streamControllerRef = null;
-            streamAbort.abort(error);
-            await closeCurrentChunk(error);
-            releaseStreamAbort();
-            if (!cancelled) {
-              streamController.error(error);
-            }
-          }
-        },
+        pull: flush,
         async cancel(reason) {
-          cancelled = true;
-          streamControllerRef = null;
-          streamAbort.abort(reason);
-          await closeCurrentChunk(reason);
-          releaseStreamAbort();
+          await stop(reason);
         },
       });
 
@@ -1074,9 +1188,7 @@ export async function streamProxiedDownload(input: {
         headers: outHeaders,
       });
     } else if (upstream.status !== 416 && upstream.status !== 304) {
-      await initialBody.cancel().catch(() => undefined);
-      controller.abort();
-      cleanup();
+      await discardResponse(firstAttempt);
       outHeaders.delete("content-length");
       outHeaders.delete("content-range");
       outHeaders.set("Content-Type", "text/plain; charset=utf-8");
@@ -1088,9 +1200,7 @@ export async function streamProxiedDownload(input: {
   }
 
   if (upstream.status === 304 || upstream.status === 416) {
-    await initialBody.cancel().catch(() => undefined);
-    controller.abort();
-    cleanup();
+    await discardResponse(firstAttempt);
     return new Response(null, { status: upstream.status, headers: outHeaders });
   }
 
@@ -1107,14 +1217,8 @@ export async function streamProxiedDownload(input: {
         input.signal.removeEventListener("abort", onPassthroughAbort);
       }
       closing = (async () => {
-        try {
-          if (abortReason !== undefined) {
-            controller.abort(abortReason);
-          }
-          await cancelReaderSafely(reader, abortReason);
-        } finally {
-          cleanup();
-        }
+        if (abortReason !== undefined) controller.abort(abortReason);
+        await cancelReaderSafely(reader, abortReason, cleanup);
       })();
     }
     return closing;

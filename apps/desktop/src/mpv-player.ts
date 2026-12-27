@@ -552,9 +552,10 @@ export function buildMpvArgs(input: {
     "--loop-playlist=no",
     "--save-position-on-quit=no",
     "--cache=yes",
-    "--cache-secs=30",
-    "--demuxer-max-bytes=150MiB",
-    "--demuxer-max-back-bytes=50MiB",
+    // Bound desktop memory while allowing ~45 s ahead at 96 Mbps.
+    "--cache-secs=60",
+    "--demuxer-max-bytes=512MiB",
+    "--demuxer-max-back-bytes=100MiB",
     "--demuxer-readahead-secs=60",
     "--demuxer-lavf-probesize=8388608",
     "--demuxer-lavf-analyzeduration=8",
