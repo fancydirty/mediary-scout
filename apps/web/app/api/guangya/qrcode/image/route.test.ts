@@ -5,6 +5,9 @@ import { GET } from "./route";
 // The exact shape the real account.guangyapan.com returned on 2026-10-26.
 const LIVE_CONTENT =
   "https://account.guangyapan.com/__/auth/device/?client_id=aMe-8VSlkrbQXpUR&scope=user%20profile%20sso%20offline";
+// 光鸭 switched its device-code verification_url host to www.guangyapan.com (verified 2026-12-28).
+const LIVE_WWW_CONTENT =
+  "https://www.guangyapan.com/__/auth/device/?client_id=aMe-8VSlkrbQXpUR&user_code=ABCD-EFGH";
 
 function req(content?: string) {
   const url = new URL("http://localhost/api/guangya/qrcode/image");
@@ -13,8 +16,11 @@ function req(content?: string) {
 }
 
 describe("GET /api/guangya/qrcode/image", () => {
-  it("renders a PNG for the real verification_url", async () => {
-    const res = await GET(req(LIVE_CONTENT));
+  it.each([
+    ["account host", LIVE_CONTENT],
+    ["www host", LIVE_WWW_CONTENT],
+  ])("renders a PNG for the real verification_url (%s)", async (_label, content) => {
+    const res = await GET(req(content));
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -27,8 +33,14 @@ describe("GET /api/guangya/qrcode/image", () => {
   // "光鸭登录" code pointing at an attacker host is exactly the phishing shape.
   it.each([
     ["another host", "https://evil.example.com/__/auth/device/?client_id=x"],
-    ["lookalike host", "https://account.guangyapan.com.evil.com/x"],
-    ["plain http", "http://account.guangyapan.com/__/auth/device/"],
+    ["lookalike account host", "https://account.guangyapan.com.evil.com/x"],
+    ["lookalike www host", "https://www.guangyapan.com.evil.com/x"],
+    ["userinfo spoof", "https://www.guangyapan.com@evil.example.com/x"],
+    ["non-default port", "https://www.guangyapan.com:8443/__/auth/device/"],
+    ["plain http account", "http://account.guangyapan.com/__/auth/device/"],
+    ["plain http www", "http://www.guangyapan.com/__/auth/device/"],
+    ["backslash path spoof", "https://www.guangyapan.com\\__/auth/device/"],
+    ["control characters", "https://www.guangyapan.com/__/auth/device/\n"],
     ["not a url", "hello"],
     ["empty", ""],
   ])("rejects %s", async (_label, content) => {
