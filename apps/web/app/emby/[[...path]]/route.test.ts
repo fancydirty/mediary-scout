@@ -206,3 +206,131 @@ it("blocks all Virtual Emby GET/POST auth and media routes with 403 in demo mode
   expect(getSettingSpy).not.toHaveBeenCalled();
   expect(setIfAbsentSpy).not.toHaveBeenCalled();
 });
+
+it("serves POST /emby/Users/{uid}/Items/{itemId}/UserData without 404 warnings or mutating R6.01 progress, and emits /Videos/ DirectStreamUrl (EMBY-TICKET-02)", async () => {
+  const service = managedFor(repository)!;
+  const activeRepo = await service.currentRepository();
+  await activeRepo.upsertConnectedStorage({
+    id: "cs_550",
+    accountId,
+    provider: "pan115",
+    providerUid: "u550",
+    label: "115",
+    payload: { cookie: "UID=1; CID=2; SEID=3" },
+    createdAt: "2026-12-28T00:00:00.000Z",
+  });
+  await activeRepo.saveWorkflowRunSnapshot({
+    accountId,
+    connectedStorageId: "cs_550",
+    title: {
+      id: "tmdb_movie_550",
+      tmdbId: 550,
+      type: "movie",
+      title: "Fight Club",
+      originalTitle: "Fight Club",
+      year: 1999,
+      aliases: [],
+      overview: "",
+      posterPath: "/fc.jpg",
+      backdropPath: null,
+      releaseDate: "1999-10-15",
+    },
+    season: {
+      id: "tmdb_movie_550_s1",
+      mediaTitleId: "tmdb_movie_550",
+      seasonNumber: 1,
+      totalEpisodes: 1,
+      latestAiredEpisode: 1,
+      latestAiredSource: "manual",
+      qualityPreference: "4K",
+      storageDirectoryId: "dir_550",
+      status: "completed",
+    },
+    workflowRun: {
+      id: "run_550",
+      kind: "movie_init",
+      status: "succeeded",
+      trackedSeasonId: "tmdb_movie_550_s1",
+      startedAt: "2026-12-28T00:00:00.000Z",
+      finishedAt: "2026-12-28T00:01:00.000Z",
+      auditEvents: [],
+    },
+    episodes: [
+      {
+        trackedSeasonId: "tmdb_movie_550_s1",
+        episodeCode: "S01E01",
+        airDate: "1999-10-15",
+        title: "Fight Club",
+        airStatus: "aired",
+        obtained: true,
+        metadataStatus: "confirmed",
+        verifiedFileIds: ["3572405819863467994"],
+      },
+    ],
+    resourceSnapshots: [],
+    decisions: [],
+    transferAttempts: [],
+    notifications: [],
+  });
+  await activeRepo.upsertEpisodeCopies!([
+    {
+      trackedSeasonId: "tmdb_movie_550_s1",
+      episodeCode: "S01E01",
+      storageId: "cs_550",
+      fileIds: ["3572405819863467994"],
+      sizeBytes: 1000,
+      quality: "4K",
+      runId: "run_550",
+      recordedAt: "2026-12-28T00:00:00.000Z",
+      fileStatus: "present",
+      subtitleFiles: [],
+      bindingSource: null,
+    },
+  ]);
+
+  const wake = vi.spyOn(service, "wakeProgressSync").mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  const pbRes = await POST(
+    new NextRequest("http://localhost/emby/Items/mov_550/PlaybackInfo", {
+      method: "POST",
+      headers: { "x-emby-token": token, "content-type": "application/json" },
+      body: "{}",
+    }),
+    { params: Promise.resolve({ path: ["Items", "mov_550", "PlaybackInfo"] }) },
+  );
+  expect(pbRes.status).toBe(200);
+  const pbJson = (await pbRes.json()) as { MediaSources: Array<{ DirectStreamUrl: string; Path: string }> };
+  expect(pbJson.MediaSources[0]?.DirectStreamUrl).toMatch(/^\/Videos\/mov_550\/stream\?/);
+  expect(pbJson.MediaSources[0]?.DirectStreamUrl).not.toContain("/emby/");
+  expect(pbJson.MediaSources[0]?.Path).toBe(pbJson.MediaSources[0]?.DirectStreamUrl);
+
+  await request(progress, 300, { PlaySessionId: "active-emby02", SequenceNumber: 1 });
+  wake.mockClear();
+
+  const udPath = "Users/me/Items/mov_550/UserData";
+  const udRes = await POST(
+    new NextRequest("http://localhost/emby/" + udPath, {
+      method: "POST",
+      headers: { "x-emby-token": token, "content-type": "application/json" },
+      body: JSON.stringify({ Played: true, PlaybackPositionTicks: 0 }),
+    }),
+    { params: Promise.resolve({ path: udPath.split("/") }) },
+  );
+  expect(udRes.status).toBe(200);
+  expect(await udRes.json()).toMatchObject({ PlaybackPositionTicks: 300 * TICKS, Played: false });
+  expect(await current()).toMatchObject({ positionTicks: 300 * TICKS, played: false });
+  expect(wake).not.toHaveBeenCalled();
+  expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("404 unsupported route"));
+
+  const missingPath = "Users/me/Items/mov_999999/UserData";
+  const missingRes = await POST(
+    new NextRequest("http://localhost/emby/" + missingPath, {
+      method: "POST",
+      headers: { "x-emby-token": token, "content-type": "application/json" },
+      body: "{}",
+    }),
+    { params: Promise.resolve({ path: missingPath.split("/") }) },
+  );
+  expect(missingRes.status).toBe(404);
+});

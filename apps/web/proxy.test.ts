@@ -114,6 +114,7 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
       ["/Items/mov_550/Images/Primary?tag=abc", "http://localhost:3000/emby/Items/mov_550/Images/Primary?tag=abc"],
       ["/Shows/tv_1399/Episodes?Season=1", "http://localhost:3000/emby/Shows/tv_1399/Episodes?Season=1"],
       ["/Videos/mov_550/stream?Static=true&api_key=pt_1", "http://localhost:3000/emby/Videos/mov_550/stream?Static=true&api_key=pt_1"],
+      ["/Videos/mov_550/ms_1/Subtitles/1/0/Stream.ass?api_key=pt_1", "http://localhost:3000/emby/Videos/mov_550/ms_1/Subtitles/1/0/Stream.ass?api_key=pt_1"],
       ["/Sessions/Capabilities/Full", "http://localhost:3000/emby/Sessions/Capabilities/Full"],
       ["/Library/MediaFolders", "http://localhost:3000/emby/Library/MediaFolders"],
       ["/DisplayPreferences/usersettings?client=emby", "http://localhost:3000/emby/DisplayPreferences/usersettings?client=emby"],

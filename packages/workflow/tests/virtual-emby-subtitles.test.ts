@@ -668,7 +668,8 @@ describe("Virtual Emby external subtitle endpoints", () => {
       IsDefault: true,
     });
     const deliveryUrl = String(streams[0]!["DeliveryUrl"]);
-    expect(deliveryUrl).toContain("/emby/Videos/ep_an_154494_1_1/");
+    expect(deliveryUrl).toMatch(/^\/Videos\/ep_an_154494_1_1\//);
+    expect(deliveryUrl).not.toContain("/emby/");
     expect(deliveryUrl).toContain("/Subtitles/1/0/Stream.ass?api_key=pt_");
 
     // 2. Single-item GET also carries the external subtitle without breaking list endpoints

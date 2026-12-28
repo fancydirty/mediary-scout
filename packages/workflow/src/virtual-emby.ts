@@ -1605,7 +1605,10 @@ function buildMediaSourceDto(
     masterToken,
     ...(nowMs !== undefined ? { nowMs } : {}),
   });
-  const streamPath = `/emby/Videos/${itemId}/stream?Static=true&MediaSourceId=${encodeURIComponent(msId)}&api_key=${encodeURIComponent(playbackToken)}`;
+  // Keep stream and subtitle paths relative to the Emby API base URL (without `/emby`)
+  // so clients configured with `http://host:3300/emby` (e.g. 网易爆米花) don't produce
+  // `/emby/emby/Videos/...`; root-base clients continue working via proxy/ingress rewrites.
+  const streamPath = `/Videos/${itemId}/stream?Static=true&MediaSourceId=${encodeURIComponent(msId)}&api_key=${encodeURIComponent(playbackToken)}`;
   // Only report Bitrate when real durationTicks is known and Container when the real filename
   // was observed in the drive directory; never fabricate codec/resolution tracks.
   const bitrate = computeExactBitrate(copy.sizeBytes, durationTicks);
@@ -1624,7 +1627,7 @@ function buildMediaSourceDto(
     IsTextSubtitleStream: sub.isText,
     SupportsExternalStream: true,
     DeliveryMethod: "External",
-    DeliveryUrl: `/emby/Videos/${itemId}/${encodeURIComponent(msId)}/Subtitles/${sub.index}/0/Stream.${sub.ext}?api_key=${encodeURIComponent(playbackToken)}&subFileId=${encodeURIComponent(sub.fileId)}`,
+    DeliveryUrl: `/Videos/${itemId}/${encodeURIComponent(msId)}/Subtitles/${sub.index}/0/Stream.${sub.ext}?api_key=${encodeURIComponent(playbackToken)}&subFileId=${encodeURIComponent(sub.fileId)}`,
     IsExternalUrl: false,
     Path: sub.fileName,
   }));
@@ -2807,6 +2810,28 @@ export async function handleVirtualEmbyRequest(
       });
     }
     return handlePlaybackInfo(catalog, playbackInfoItemId, dtoCtx, ctx.repository, ctx.listDirectoryTree);
+  }
+
+  // Non-mutating read-back for POST /Users/{uid}/Items/{itemId}/UserData (e.g. 网易爆米花 60s
+  // sync heartbeat). Progress and played state are exclusively written via Sessions/Playing/*,
+  // PlayingItems/*, and PlayedItems/* so partial/stale UserData payloads cannot bypass R6.01
+  // writer or isolated-close guards.
+  if (
+    method === "POST" &&
+    lower[0] === "users" &&
+    segments[1] &&
+    lower[2] === "items" &&
+    segments[3] &&
+    lower[4] === "userdata" &&
+    lower.length === 5
+  ) {
+    const itemId = segments[3]!;
+    const dto = findSingleItemDto(catalog, itemId, dtoCtx);
+    if (!dto) {
+      return { kind: "json", status: 404, body: { error: `Item not found: ${itemId}` } };
+    }
+    const userData = isRecord(dto["UserData"]) ? dto["UserData"] : buildUserDataDto(null);
+    return { kind: "json", status: 200, body: userData };
   }
 
   // Items query: GET /Users/{uid}/Items OR GET /Items
