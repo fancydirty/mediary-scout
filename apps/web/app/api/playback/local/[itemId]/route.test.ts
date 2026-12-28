@@ -1,19 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import {
-  createVirtualEmbyPlaybackToken, DEFAULT_ACCOUNT_ID, DriveFileNotFoundError,
+  buildDriveDownloadCacheKey, createVirtualEmbyPlaybackToken, DEFAULT_ACCOUNT_ID, DriveFileNotFoundError,
   encodeEmbyMediaSourceId, ensureVirtualEmbyToken, InMemoryWorkflowRepository, setVirtualEmbyEnabled,
 } from "@media-track/workflow";
+import { managedSession } from "../../../../../lib/sync/v2-access";
 import * as proxy from "../../../../../lib/virtual-emby-proxy";
 import { GET, HEAD } from "./route";
 import { GET as serverGet } from "../../../../emby/[[...path]]/route";
 
 let repo: InMemoryWorkflowRepository;
+const getDownloadUrl = vi.fn(async () => ({ url: "https://example.org/fresh", headers: {}, supportsRedirect: true }));
 vi.mock("next/server", async importActual => ({
   ...await importActual<typeof import("next/server")>(), connection: async () => undefined,
 }));
 vi.mock("../../../../../lib/workflow-runtime", () => ({
   getWorkflowRepository: () => repo,
+  createPlaybackExecutorForStorage: () => ({ getDownloadUrl }),
   isRemoteRequest: (headers: Headers) => headers.has("cf-ray"),
   getVirtualEmbyTmdbImageBaseUrl: () => "https://example.org",
   ensureVirtualEmbyTmdbEnrichment: async () => {},
@@ -135,8 +138,45 @@ describe("explicit desktop editions", () => {
 
   it("allows the selected file and preserves ordinary playback failover", async () => {
     expect((await open()).headers.get("Location")).toBe("https://example.org/file2");
+    expect(proxy.resolveCachedDriveDownloadLink).toHaveBeenCalledWith(expect.objectContaining({ permitScopeKey: ticket }));
     vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValueOnce(new Error("upstream"));
     expect((await open(source, false)).headers.get("Location")).toBe("https://example.org/file1");
+  });
+
+  it("checks the viewer online once for ten sequential mpv ranges including a link refresh", async () => {
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRestore();
+    const permit = vi.fn(async () => {});
+    const ac = new AbortController();
+    Object.assign(repo, { [managedSession]: {
+      attached: true, role: "viewer", playbackRevision: 1, signal: ac.signal, playbackPermit: permit,
+      decision: async () => ({ access: { view: "cinema" } }),
+    } });
+    const cache = proxy.getDownloadLinkCache();
+    const key = buildDriveDownloadCacheKey({ storageId: "second", fileId: "file2", provider: "pan115" });
+    cache.set(key, { url: "https://example.org/f", headers: {}, supportsRedirect: true });
+    const stream = vi.spyOn(proxy, "streamProxiedDownload").mockImplementation(async opts => {
+      expect(opts.link.supportsRedirect).toBe(false);
+      if (opts.rangeHeader === "bytes=4-4") {
+        cache.invalidateFile("second", "file2");
+        expect((await opts.resolveFreshLink(opts.signal!)).url).toBe("https://example.org/fresh");
+      }
+      return new Response("x", { status: 206 });
+    });
+    try {
+      for (let i = 0; i < 10; i++) {
+        const url = `http://${host}/api/playback/local/mov_123?ticket=${ticket}&MediaSourceId=${source}&strictSource=1`;
+        const res = await GET(new NextRequest(url, { headers: { host, Range: `bytes=${i}-${i}` } }), input);
+        expect(res.status).toBe(206);
+        expect(await res.text()).toBe("x");
+      }
+      expect(stream).toHaveBeenCalledTimes(10);
+      expect(getDownloadUrl).toHaveBeenCalledTimes(1);
+      expect(permit.mock.calls).toEqual([[true]]);
+      ac.abort();
+      expect(stream.mock.calls.every(([opts]) => opts.signal?.aborted)).toBe(true);
+    } finally {
+      cache.invalidateFile("second", "file2");
+    }
   });
 
   it("reports only the provider's measured file duration on a pinned HEAD", async () => {

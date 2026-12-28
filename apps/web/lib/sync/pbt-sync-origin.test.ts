@@ -846,10 +846,17 @@ it("authenticates persisted evidence after a process restart and refuses even a 
   const key = buildDriveDownloadCacheKey({ storageId: storage.id, fileId, provider: storage.provider });
   cache.set(key, { url: "https://example.test/media", headers: {}, supportsRedirect: true });
   const { resolveCachedDriveDownloadLink } = await import("../virtual-emby-proxy");
-  const resolve = () => resolveCachedDriveDownloadLink({ repository: resumed.repository, storage, fileId, cache });
+  const permit = vi.spyOn(resumed, "playbackPermit");
+  const resolve = (ticket?: string) => resolveCachedDriveDownloadLink({ repository: resumed.repository, storage, fileId, cache,
+    ...(ticket ? { permitScopeKey: ticket } : {}) });
+  for (let i = 0; i < 10; i++) await resolve("first");
+  expect(permit).toHaveBeenCalledTimes(1);
   await expect(resolve()).resolves.toMatchObject({ supportsRedirect: true });
+  expect(permit).toHaveBeenCalledTimes(2);
   const current = resumed.signal;
   f.refund();
+  await expect(resolve("second")).rejects.toThrow();
+  await expect(resolve("first")).rejects.toThrow();
   await expect(resolve()).rejects.toThrow();
   expect(current.aborted).toBe(true);
   expect((await resumed.decision()).access).toEqual({ view: "locked", cause: "expired" });

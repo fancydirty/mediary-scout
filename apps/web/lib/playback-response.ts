@@ -48,6 +48,7 @@ export async function proxyVideoOrRetry(
   result: Extract<VirtualEmbyResult, { kind: "proxy" }>,
   excludeCopyKeys: Set<string>,
   corsHeaders: Record<string, string> = {},
+  permitScopeKey?: string,
 ) {
   const denied = await mediaDenial(repository);
   if (denied) return denied;
@@ -65,6 +66,7 @@ export async function proxyVideoOrRetry(
       ...(userAgent ? { userAgent } : {}),
       cache,
       signal: s,
+      ...(permitScopeKey ? { permitScopeKey } : {}),
     });
   const streamOnce = (link: typeof result.link) =>
     streamProxiedDownload({

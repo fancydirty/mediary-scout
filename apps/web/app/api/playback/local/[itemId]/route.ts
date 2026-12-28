@@ -53,7 +53,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
           // Not a missing-file verdict. Never invalidate an unrequested copy.
           throw new Error("Different playback edition");
         }
-        const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository }).catch(error => {
+        const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository, permitScopeKey: ticket }).catch(error => {
           targetFailure = isDriveFileNotFoundError(error) ? 404 : 502;
           throw error;
         });
@@ -73,7 +73,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
     if (result.kind === "redirect") {
       return new Response(null, { status: 302, headers: { ...noStore, ...metadata, Location: result.location } });
     }
-    const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, metadata);
+    const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, metadata, ticket);
     if (target && (!response || (response.status >= 400 && response.status !== 416))) {
       await response?.body?.cancel().catch(() => {});
       // A provider's CDN can also return 403. Do not turn its transient

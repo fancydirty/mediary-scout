@@ -266,6 +266,7 @@ export class ManagedCinema {
   get directory() { return this.disk.partition && partitionDir(this.options, this.disk.partition); }
   get activeDirectory() { return this.disk.phase === "mounted" ? this.directory : undefined; }
   get signal() { return this.bucket.signal; }
+  get playbackRevision() { return this.online ? this.revision : null; }
   get mediaScope() { return this.viewScope(); }
   get role(): Role { return changes(this.disk.phase) ? this.auth?.member?.role ?? "standalone" : "standalone"; }
   get epoch() { return this.auth?.member?.hostEpoch ?? 0; }

@@ -19,7 +19,7 @@ import { mediaDenial, managedFor } from "../lib/sync/v2-access";
  *     invalidate the link cache, resolve a fresh download link ONCE, and retry (or let
  *     `DriveFileNotFoundError` bubble on initial lookup for tombstoning + failover).
  *  5. Connection-time SSRF enforcement: validate initial URL and every manual redirect
- *     hop via `assertSafeExternalHttpUrl` AND connect through a dedicated non-keepalive
+ *     hop via `assertSafeExternalHttpUrl` AND connect through a dedicated guarded
  *     undici Agent using `createGuardedDnsLookup` so DNS rebinding cannot reach private IPs.
  *  6. Isolate active web content: never serve upstream HTML/SVG/JS error pages inline
  *     on the application origin (`nosniff` + `sandbox` CSP + safe media Content-Type).
@@ -47,14 +47,14 @@ const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
-const DESKTOP_CHUNK_BYTES = 2 * 1024 * 1024;
+const DESKTOP_CHUNK_BYTES = 8 * 1024 * 1024;
 const DESKTOP_PROBE_BYTES = 512 * 1024;
 const DESKTOP_SMALL_RANGE = 1024 * 1024;
 const DESKTOP_MAX_READERS = 3;
 const DESKTOP_WINDOW = 8;
 const PAN115_WINDOW = 6;
 const DESKTOP_START_PREFETCH_BYTES = 64 * 1024;
-const DESKTOP_BUFFER_BUDGET = 24 * 1024 * 1024;
+const DESKTOP_BUFFER_BUDGET = 48 * 1024 * 1024;
 const SLOW_GRACE_MS = 2_500;
 const SLOW_SAMPLE_MS = 2_000;
 const SLOW_BYTES_PER_SECOND = 384 * 1024;
@@ -342,11 +342,53 @@ function getGuardedProxyAgent(): Agent {
 const issuedAt = Symbol.for("mediary.downloadIssuedAt");
 const linkTime = (link: DriveDownloadLink & { [issuedAt]?: number }) => link[issuedAt] ?? Date.now();
 
-const permitChecks = new WeakMap<object, { signal: AbortSignal; promise: Promise<unknown> }>();
+const PERMIT_TTL_MS = 15_000;
+type PermitCheck = { promise: Promise<unknown>; expires: number };
+const permitChecks = new WeakMap<object, { signal: AbortSignal; revision: number | null; tickets: Map<string, PermitCheck> }>();
+
+async function checkPlaybackPermit(service: NonNullable<ReturnType<typeof managedFor>>, ticket = "") {
+  const { signal, playbackRevision: revision } = service;
+  signal.throwIfAborted();
+  let scope = permitChecks.get(service);
+  if (scope?.signal !== signal) {
+    scope = { signal, revision, tickets: new Map() };
+    permitChecks.set(service, scope);
+    signal.addEventListener("abort", () => {
+      if (permitChecks.get(service)?.signal === signal) permitChecks.delete(service);
+    }, { once: true });
+  }
+  const { tickets } = scope;
+  if (revision !== scope.revision) {
+    tickets.clear();
+    scope.revision = revision;
+  }
+  const now = performance.now();
+  for (const [key, check] of tickets) if (check.expires <= now) tickets.delete(key);
+  const prior = tickets.get(ticket);
+  if (prior) return prior.promise;
+  // Offline or unticketed requests share only the in-flight call. Never
+  // reuse a completed decision across Emby requests or across revisions.
+  const check = { promise: service.playbackPermit(true), expires: Infinity };
+  tickets.set(ticket, check);
+  try {
+    await check.promise;
+    if (ticket && revision !== null && service.playbackRevision === revision && !signal.aborted) {
+      check.expires = performance.now() + PERMIT_TTL_MS;
+      if (tickets.size > 32) {
+        for (const [key, entry] of tickets) {
+          if (entry.expires !== Infinity) { tickets.delete(key); break; }
+        }
+      }
+    }
+  } finally {
+    if (check.expires === Infinity && tickets.get(ticket) === check) tickets.delete(ticket);
+  }
+}
 
 /** Resolve a drive download link through the shared singleflight TTL cache. */
 export async function resolveCachedDriveDownloadLink(input: {
   repository?: WorkflowRepository;
+  permitScopeKey?: string;
   storage: ConnectedStorage;
   fileId: string;
   userAgent?: string;
@@ -356,18 +398,8 @@ export async function resolveCachedDriveDownloadLink(input: {
   const cache = input.cache ?? getDownloadLinkCache();
   const service = managedFor(input.repository);
   const signal = service?.signal;
-  if (service?.attached && signal) {
-    const existing = permitChecks.get(service);
-    let check = existing && existing.signal === signal ? existing.promise : undefined;
-    if (!check) {
-      check = service.playbackPermit(true).finally(() => {
-        if (permitChecks.get(service)?.promise === check) permitChecks.delete(service);
-      });
-      permitChecks.set(service, { signal, promise: check });
-    }
-    await check;
-  }
-  if (input.signal?.aborted || signal?.aborted || await mediaDenial(input.repository)) throw new Error("Playback unavailable");
+  if (service?.attached) await checkPlaybackPermit(service, input.permitScopeKey);
+  if (await mediaDenial(input.repository) || input.signal?.aborted || signal?.aborted) throw new Error("Playback unavailable");
   const key = buildDriveDownloadCacheKey({
     storageId: input.storage.id,
     provider: input.storage.provider,
@@ -390,19 +422,59 @@ export async function resolveCachedDriveDownloadLink(input: {
     },
     signal ? AbortSignal.any(input.signal ? [signal, input.signal] : [signal]) : input.signal,
   );
-  if (signal?.aborted || await mediaDenial(input.repository)) throw new Error("Playback unavailable");
+  if (await mediaDenial(input.repository) || input.signal?.aborted || signal?.aborted) throw new Error("Playback unavailable");
   return result;
 }
 
 export type ProxyFetchFn = (url: string, init: RequestInit) => Promise<Response>;
 
-async function defaultGuardedProxyFetch(url: string, init: RequestInit): Promise<Response> {
-  const dispatcher = getGuardedProxyAgent();
+async function defaultGuardedProxyFetch(url: string, init: RequestInit, dispatcher = getGuardedProxyAgent()): Promise<Response> {
   const res = await undiciFetch(url, {
     ...(init as unknown as UndiciRequestInit),
     dispatcher,
   });
   return res as unknown as Response;
+}
+
+// A transport belongs to one desktop response. Retire the old pool on link
+// rotation without interrupting healthy siblings already reading from it.
+type Redirect = { url: string; headers: Record<string, string>; expires: number; bytes: number; generation: number };
+class DesktopTransport {
+  redirect?: Redirect;
+  generation = 0;
+  private agent?: Agent;
+  private readonly draining = new Set<Agent>();
+  constructor(private readonly limit: number) {}
+
+  get warm() { return !!this.agent; }
+
+  readonly fetch: ProxyFetchFn = (url, init) => {
+    this.agent ??= new Agent({
+      connect: { lookup: createGuardedDnsLookup("VIRTUAL_EMBY_PROXY") },
+      keepAliveTimeout: 30_000, keepAliveMaxTimeout: 60_000,
+      // Undici sends Connection: close at 0. One outstanding request per socket.
+      pipelining: 1, connections: Math.max(4, this.limit + 1),
+    });
+    return defaultGuardedProxyFetch(url, init, this.agent);
+  };
+
+  rotate() {
+    this.generation++;
+    delete this.redirect;
+    const agent = this.agent;
+    if (!agent) return;
+    delete this.agent;
+    this.draining.add(agent);
+    void agent.close().catch(() => agent.destroy()).finally(() => this.draining.delete(agent));
+  }
+
+  destroy() {
+    delete this.redirect;
+    void this.agent?.destroy();
+    delete this.agent;
+    for (const agent of this.draining) void agent.destroy();
+    this.draining.clear();
+  }
 }
 
 type ParsedByteRange =
@@ -515,9 +587,11 @@ async function guardedUpstreamGet(input: {
   limitForHop?: (limit: number | null) => number | null;
   onSlotWait?: (milliseconds: number) => void;
   onTimeout?: () => void;
+  terminalOnly?: boolean;
+  cacheGeneration?: number;
   provider?: string;
   limiter?: UpstreamConcurrencyLimiter;
-}): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void }> {
+}): Promise<{ upstream: Response; controller: AbortController; cleanup: () => void; terminal?: Redirect }> {
   const remainingMs = input.deadlineMs - Date.now();
   if (remainingMs <= 0) {
     throw new Error(input.timeoutMessage);
@@ -568,9 +642,6 @@ async function guardedUpstreamGet(input: {
 
   try {
     let headers: Record<string, string> = { ...input.targetLink.headers };
-    if (input.upstreamRange) {
-      headers["Range"] = input.upstreamRange;
-    }
     let currentUrl = assertSafeExternalHttpUrl(input.targetLink.url, input.errorPrefix);
     let currentOrigin = new URL(currentUrl).origin;
     const limiter = input.concurrencyKey ? (input.limiter ?? getUpstreamConcurrencyLimiter()) : undefined;
@@ -583,6 +654,7 @@ async function guardedUpstreamGet(input: {
     };
     let heldLimit: number | null = null;
     let upstream: Response | null = null;
+    let terminal: Redirect | undefined;
     for (let hop = 0; hop <= MAX_PROXY_REDIRECT_HOPS; hop += 1) {
       const limit = limitForHop(currentUrl);
       if (input.concurrencyKey && limiter && limit !== null && (heldLimit === null || limit < heldLimit)) {
@@ -604,7 +676,7 @@ async function guardedUpstreamGet(input: {
       controller.signal.throwIfAborted();
       const res = await input.fetchImpl(currentUrl, {
         method: "GET",
-        headers,
+        headers: input.upstreamRange ? { ...headers, Range: input.upstreamRange } : headers,
         redirect: "manual",
         signal: controller.signal,
       });
@@ -618,7 +690,7 @@ async function guardedUpstreamGet(input: {
         res.status === 303 ||
         res.status === 307 ||
         res.status === 308;
-      if (isRedirect) {
+      if (isRedirect && !input.terminalOnly) {
         let nextUrl: string;
         try {
           const location = res.headers.get("location")?.trim();
@@ -641,6 +713,13 @@ async function guardedUpstreamGet(input: {
         currentUrl = nextUrl;
         continue;
       }
+      if (hop > 0 && res.status === 206 && input.cacheGeneration !== undefined) {
+        const cr = parseContentRangeHeader(res.headers.get("content-range"));
+        if (cr) terminal = {
+          url: currentUrl, headers, expires: performance.now() + 90_000,
+          bytes: cr.end - cr.start + 1, generation: input.cacheGeneration,
+        };
+      }
       upstream = res;
       break;
     }
@@ -648,7 +727,7 @@ async function guardedUpstreamGet(input: {
     if (!upstream) {
       throw new Error(`${input.errorPrefix}: upstream CDN did not return a terminal response`);
     }
-    return { upstream, controller, cleanup };
+    return { upstream, controller, cleanup, ...(terminal ? { terminal } : {}) };
   } catch (error) {
     clearTimeout(connectTimer);
     if (isUpstreamTimeout(error)) input.onTimeout?.();
@@ -710,16 +789,31 @@ async function refreshLinkWithBudget(input: {
   }
 }
 
+function upstreamErrorCode(error: unknown) {
+  const cause = error instanceof Error ? error.cause ?? error : error;
+  return typeof cause === "object" && cause !== null && "code" in cause ? String(cause.code) : "";
+}
+
 function isUpstreamTimeout(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const cause = error.cause ?? error;
-  return error.name === "TimeoutError" || (typeof cause === "object" && cause !== null && "code" in cause &&
-    ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(String(cause.code)));
+  return (error instanceof Error && error.name === "TimeoutError") ||
+    ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(upstreamErrorCode(error));
+}
+
+function isEdgeTlsFailure(error: unknown) {
+  const code = upstreamErrorCode(error);
+  return code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_") || code.startsWith("CERT_") ||
+    ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "DEPTH_ZERO_SELF_SIGNED_CERT",
+      "SELF_SIGNED_CERT_IN_CHAIN"].includes(code);
+}
+
+function isEdgeDisconnect(error: unknown) {
+  return ["ECONNRESET", "ECONNREFUSED", "EPIPE", "UND_ERR_SOCKET", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN"]
+    .includes(upstreamErrorCode(error));
 }
 
 /** Stream a non-redirectable cloud CDN file with bounded sub-range chunking,
  *  mid-stream signed-link refresh, HEAD support, and full Abort/cancel propagation. */
-export async function streamProxiedDownload(input: {
+type DownloadInput = {
   method: string;
   rangeHeader: string | null;
   signal?: AbortSignal;
@@ -732,20 +826,38 @@ export async function streamProxiedDownload(input: {
   fetchImpl?: ProxyFetchFn;
   limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
-  /** Desktop caps each range at 2 MiB, NAS defaults to 16 MiB. */
+  /** Desktop ramps up to 8 MiB, NAS defaults to 16 MiB. */
   chunkSizeBytes?: number;
-}): Promise<Response> {
-  const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
+};
+
+export async function streamProxiedDownload(input: DownloadInput): Promise<Response> {
+  const pan115 = input.provider === "pan115" || input.link.userAgentBound === true;
+  const limit = pan115 ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : DESKTOP_MAX_READERS;
+  const transport = resolveIsDesktop() ? new DesktopTransport(limit) : undefined;
+  let streaming = false;
+  const dispose = () => {
+    input.signal?.removeEventListener("abort", dispose);
+    transport?.destroy();
+  };
+  if (transport) input.signal?.addEventListener("abort", dispose, { once: true });
+  try {
+    return await openDownload(input, transport, limit, () => { streaming = true; }, dispose);
+  } finally {
+    if (!streaming) dispose();
+  }
+}
+
+async function openDownload(input: DownloadInput, transport: DesktopTransport | undefined, desktopLimit: number,
+  streaming: () => void, dispose: () => void): Promise<Response> {
+  const fetchImpl = input.fetchImpl ?? transport?.fetch ?? defaultGuardedProxyFetch;
   const cache = input.cache ?? getDownloadLinkCache();
   const isHead = input.method.toUpperCase() === "HEAD";
-  const desktop = resolveIsDesktop();
+  const desktop = !!transport;
   const requestedChunkSize = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
   const chunkSizeBytes = desktop ? Math.min(requestedChunkSize, DESKTOP_CHUNK_BYTES) : requestedChunkSize;
   // Never relax a stricter cap seen on an earlier hop or before link renewal.
-  const pan115 = input.provider === "pan115" || input.link.userAgentBound === true;
   const limiter = input.limiter ?? getUpstreamConcurrencyLimiter();
-  const desktopLimit = pan115 ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : DESKTOP_MAX_READERS;
-  const desktopWindow = pan115 ? PAN115_WINDOW : DESKTOP_WINDOW;
+  const desktopWindow = desktopLimit === DEFAULT_PAN115_MAX_CONCURRENT_STREAMS ? PAN115_WINDOW : DESKTOP_WINDOW;
   let streamLimit: number | null = desktop ? desktopLimit : null;
   const limitForHop = (limit: number | null) => {
     if (limit !== null) streamLimit = Math.min(streamLimit ?? Infinity, limit);
@@ -755,15 +867,30 @@ export async function streamProxiedDownload(input: {
   const concurrencyKey = `${input.storageId}::${input.fileId}`;
 
   let invalidated: DriveDownloadLink | undefined;
+  let rangeBound = false;
+  const evict = (link: DriveDownloadLink, redirect?: Redirect) => {
+    if (link !== activeLink) return;
+    if (redirect) {
+      if (transport?.generation === redirect.generation && transport.redirect?.url === redirect.url) transport.rotate();
+    } else {
+      invalidated = link;
+      transport?.rotate();
+    }
+  };
   const attemptFetch = (
     targetLink: DriveDownloadLink,
     upstreamRange: string | null,
     deadlineMs: number,
     parentSignal?: AbortSignal,
     onSlotWait?: (milliseconds: number) => void,
+    redirect?: Redirect,
   ) =>
     guardedUpstreamGet({
-      targetLink,
+      targetLink: redirect ? { ...targetLink, url: redirect.url, headers: redirect.headers } : targetLink,
+      // A cached terminal URL that redirects again is stale. Never follow
+      // an extra hop from it. Replay through the original guarded chain.
+      terminalOnly: !!redirect,
+      ...(transport ? { cacheGeneration: transport.generation } : {}),
       upstreamRange,
       deadlineMs,
       errorPrefix: "VIRTUAL_EMBY_PROXY",
@@ -771,7 +898,7 @@ export async function streamProxiedDownload(input: {
       fetchImpl,
       concurrencyKey,
       limitForHop,
-      onTimeout: () => { if (targetLink === activeLink) invalidated = targetLink; },
+      onTimeout: () => evict(targetLink, redirect),
       ...(onSlotWait ? { onSlotWait } : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.limiter ? { limiter: input.limiter } : {}),
@@ -804,8 +931,10 @@ export async function streamProxiedDownload(input: {
     if (!refreshing || !optional) optionalRenewal = optional;
     refreshing ??= refreshDownloadLink(deadline, signal)
       .then(link => {
+        transport?.rotate();
         activeSince = linkTime(link);
         activeLink = link;
+        rangeBound = false;
         invalidated = undefined;
         return link;
       })
@@ -819,13 +948,21 @@ export async function streamProxiedDownload(input: {
     initial: boolean,
     parentSignal?: AbortSignal,
     retryOf?: DriveDownloadLink,
-    alreadyRenewed = false,
+    resume?: "origin" | "renewed",
   ) => {
     const speculative = desktop && !initial;
+    const span = parseSingleByteRange(upstreamRange);
+    const bytes = span.kind === "range" && span.end !== null ? span.end - span.start + 1 : 0;
     const revalidate = new Error("Queued download link changed");
-    let retried = !!retryOf || alreadyRenewed;
+    const retryOrigin = new Error("Queued redirect expired");
+    let retried = !!retryOf || resume === "renewed";
+    let bypassRedirect = !!resume || !!retryOf;
+    let retriedSocket = false;
     if (retryOf) await renew(retryOf, deadlineMs, parentSignal);
     for (;;) {
+      // Undici returns a completed socket to its pool on the next turn.
+      // Yield before choosing and validating the current signed link and edge.
+      if (transport?.warm) await new Promise<void>(resolve => setImmediate(resolve));
       if (refreshing && !optionalRenewal) await refreshing;
       parentSignal?.throwIfAborted();
       const link = activeLink;
@@ -838,13 +975,30 @@ export async function streamProxiedDownload(input: {
         if (invalidated === link || (refreshing && !optionalRenewal) || activeLink !== link || (ttl > 0 && Date.now() - activeSince >= ttl)) {
           throw revalidate;
         }
+        if (redirect && (transport?.redirect !== redirect || performance.now() >= redirect.expires)) throw retryOrigin;
       } : undefined;
+      const edge = transport?.redirect;
+      // A range-bound probe replay would overflow a shorter tail.
+      const redirect = !retried && !bypassRedirect && edge && bytes >= edge.bytes && edge.expires > performance.now()
+        ? edge : undefined;
       let attempt;
       const retryTimeout = speculative && !retried;
       try {
         const deadline = retryTimeout ? Math.min(deadlineMs, Date.now() + DESKTOP_IDLE_MS) : deadlineMs;
-        attempt = await attemptFetch(link, upstreamRange, deadline, parentSignal, onSlotWait);
+        attempt = await attemptFetch(link, upstreamRange, deadline, parentSignal, onSlotWait, redirect);
       } catch (error) {
+        if (redirect && !parentSignal?.aborted && (error === retryOrigin || isUpstreamTimeout(error) || isEdgeDisconnect(error) || isEdgeTlsFailure(error))) {
+          if (error !== retryOrigin) evict(link, redirect);
+          bypassRedirect = true;
+          continue;
+        }
+        if (transport && !retriedSocket && !parentSignal?.aborted && isEdgeDisconnect(error)) {
+          // The CDN may have closed an idle socket just as it was reused.
+          if (link === activeLink) transport.rotate();
+          retriedSocket = true;
+          bypassRedirect = true;
+          continue;
+        }
         if (error === revalidate) {
           await renew(link, deadlineMs, parentSignal);
           continue;
@@ -852,13 +1006,24 @@ export async function streamProxiedDownload(input: {
         if (!retryTimeout || !isUpstreamTimeout(error) || parentSignal?.aborted) throw error;
       }
       if (attempt) {
+        if (attempt.terminal && transport && attempt.terminal.generation === transport.generation && link === activeLink &&
+            !parentSignal?.aborted && !invalidated && !rangeBound) {
+          transport.redirect = attempt.terminal;
+        }
         const status = attempt.upstream.status;
-        const stale = status === 403 || status === 412 || (initial && status === 404);
+        const stale = status === 403 || status === 412 || (initial && status === 404) ||
+          (desktop && (status === 401 || status === 404 || status === 410));
+        if (redirect && !attempt.upstream.ok) {
+          evict(link, redirect);
+          if (!(await discardResponse(attempt))) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
+          bypassRedirect = true;
+          continue;
+        }
         if (retried || (!stale && !(retryTimeout && (status === 408 || status === 504)))) {
-          return { link, ...attempt, retried };
+          return { link, ...attempt, retried, redirect };
         }
         // Make the stale link unusable before cleanup wakes a queued sibling.
-        if (link === activeLink) invalidated = link;
+        evict(link);
         if (!(await discardResponse(attempt))) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
       }
       await renew(link, deadlineMs, parentSignal);
@@ -881,7 +1046,8 @@ export async function streamProxiedDownload(input: {
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
   const probe = desktop && (clientStart === 0 ||
     (clientRequestedEnd !== null && clientRequestedEnd - clientStart + 1 <= DESKTOP_SMALL_RANGE));
-  const firstSize = probe ? probeSize : chunkSizeBytes;
+  let nextSize = desktop ? Math.min(chunkSizeBytes, DESKTOP_SMALL_RANGE) : chunkSizeBytes;
+  const firstSize = probe ? probeSize : nextSize;
   let firstChunkEnd: number | null = null;
   let initialUpstreamRange = input.rangeHeader;
   if (shouldChunk) {
@@ -1062,6 +1228,7 @@ export async function streamProxiedDownload(input: {
         if (signal.aborted) return;
         input.signal?.removeEventListener("abort", onRequestAbort);
         streamAbort.abort(reason);
+        dispose();
         resumeHead?.();
         resumeHead = undefined;
         const pending = parts.splice(0);
@@ -1083,7 +1250,7 @@ export async function streamProxiedDownload(input: {
         let closing: Promise<boolean> | undefined;
         let timeout: DOMException | SlowRangeError | undefined;
         const cancel = (reason: unknown) => {
-          if (isUpstreamTimeout(reason) && activeLink === attempt.link) invalidated = attempt.link;
+          if (isUpstreamTimeout(reason)) evict(attempt.link, attempt.redirect);
           upstreamAbort.abort(reason);
           if (reader) closing ??= cancelReaderSafely(reader, reason, attempt.cleanup);
         };
@@ -1103,6 +1270,8 @@ export async function streamProxiedDownload(input: {
           sample = undefined;
           if (signal.aborted || !output.desiredSize || part.start + part.received > part.end) return;
           if (baseline !== undefined && part.received > baseline && part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000) {
+            const edge = attempt.redirect ?? attempt.terminal;
+            if (edge) evict(attempt.link, edge);
             // A slow connection still delivers bytes. Keep it until a
             // replacement URL is available, even if the drive API fails.
             replacing = true;
@@ -1150,15 +1319,31 @@ export async function streamProxiedDownload(input: {
           const start = part.start + part.received;
           const cr = parseContentRangeHeader(response.headers.get("content-range"));
           const length = response.headers.get("content-length");
+          const etag = response.headers.get("etag")?.trim() || null;
+          if ((response.status === 206 || (response.ok && (reader || etag))) && etag !== expectedEtag) {
+            throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
+          }
+          if (length !== null && /^\d+$/.test(length.trim()) && Number(length) > part.end - start + 1) {
+            throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
+          }
+          if (!reader && response.status === 206) {
+            throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
+          }
           if (!reader || response.status !== 206 || !cr || cr.start !== start ||
               cr.end !== part.end || cr.total !== totalSize ||
               (length !== null && (!/^\d+$/.test(length.trim()) || Number(length) !== part.end - start + 1))) {
+            if (attempt.redirect) {
+              // A range-scoped redirect may replay the original probe. No
+              // bytes from this response have been consumed or forwarded.
+              if (attempt.link === activeLink && cr && (cr.start !== start || cr.end !== part.end)) {
+                rangeBound = true;
+                transport?.rotate();
+              } else evict(attempt.link, attempt.redirect);
+              cancel(new Error("Invalid cached CDN range"));
+              return "origin";
+            }
             throw new Error(`VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range bytes=${start}-${part.end} (HTTP ${response.status})`);
           }
-          if ((response.headers.get("etag")?.trim() || null) !== expectedEtag) {
-            throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
-          }
-
           const span = part.end - part.start + 1;
           while (!signal.aborted) {
             if (part === parts[0] && !output.desiredSize) {
@@ -1198,12 +1383,14 @@ export async function streamProxiedDownload(input: {
             }
             part.received += value.byteLength;
           }
+          throw signal.reason;
         } catch (error) {
           const failure = timeout ?? error;
           if (desktop && !attempt.retried && !signal.aborted && (isUpstreamTimeout(failure) || failure instanceof SlowRangeError) &&
               part.start + part.received <= part.end) {
             cancel(failure);
-            return failure instanceof SlowRangeError ? "renewed" : "timeout";
+            if (failure instanceof SlowRangeError) return "renewed";
+            return attempt.redirect ? "origin" : "timeout";
           }
           // Signal siblings before waiting for this reader's cancellation to settle.
           fail(failure);
@@ -1220,11 +1407,15 @@ export async function streamProxiedDownload(input: {
       };
 
       const download = async (part: Part) => {
-        const attempt = part.start === clientStart ? firstAttempt : await fetchWithSelfHeal(
+        let attempt = part.start === clientStart ? firstAttempt : await fetchWithSelfHeal(
           `bytes=${part.start}-${part.end}`, Date.now() + PROXY_CONNECT_TIMEOUT_MS, false, signal,
         );
-        const outcome = await readPart(part, attempt);
-        if (outcome === "timeout" || outcome === "renewed") {
+        // A cached edge can fall back to the original redirector, then the
+        // signed URL can renew once. A retried body always finishes or throws.
+        for (;;) {
+          const outcome = await readPart(part, attempt);
+          if (outcome === true) break;
+          signal.throwIfAborted();
           if (!signal.aborted && !output.desiredSize) {
             await new Promise<void>(resolve => { part.resumeRetry = resolve; });
             delete part.resumeRetry;
@@ -1232,9 +1423,8 @@ export async function streamProxiedDownload(input: {
           signal.throwIfAborted();
           const start = part.start + part.received;
           const deadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
-          const retry = await fetchWithSelfHeal(`bytes=${start}-${part.end}`, deadline, false, signal,
-            outcome === "timeout" ? attempt.link : undefined, outcome === "renewed");
-          await readPart(part, retry);
+          attempt = await fetchWithSelfHeal(`bytes=${start}-${part.end}`, deadline, false, signal,
+            outcome === "timeout" ? attempt.link : undefined, outcome === "timeout" ? undefined : outcome);
         }
         part.done = true;
         flush();
@@ -1261,13 +1451,15 @@ export async function streamProxiedDownload(input: {
           const width = desktop && !probing ? desktopWindow : 1;
           let inFlight = parts.filter(part => !part.done).length;
           while (!signal.aborted && parts.length < width && inFlight < (streamLimit ?? Infinity) && nextByte <= clientEnd) {
-            const end = Math.min(clientEnd, nextByte + (nextByte === clientStart ? firstSize : chunkSizeBytes) - 1);
+            const first = nextByte === clientStart;
+            const end = Math.min(clientEnd, nextByte + (first ? firstSize : nextSize) - 1);
             const part: Part = { start: nextByte, end, received: 0, done: false };
             if (parts.length) {
               const release = limiter.reserveTail(end - nextByte + 1);
               if (!release) break;
               part.release = release;
             }
+            if (desktop && !(first && probe)) nextSize = Math.min(chunkSizeBytes, nextSize * 2);
             inFlight++;
             nextByte = end + 1;
             parts.push(part);
@@ -1275,6 +1467,7 @@ export async function streamProxiedDownload(input: {
           }
           if (!parts.length) {
             input.signal?.removeEventListener("abort", onRequestAbort);
+            dispose();
             output.close();
             return;
           }
@@ -1305,6 +1498,7 @@ export async function streamProxiedDownload(input: {
         },
       });
 
+      streaming();
       return new Response(chunkedStream, {
         status: responseStatus,
         headers: outHeaders,
@@ -1336,6 +1530,7 @@ export async function streamProxiedDownload(input: {
   const finishPassthrough = (abortReason?: unknown): Promise<void> => {
     if (!closing) {
       closed = true;
+      dispose();
       if (input.signal) {
         input.signal.removeEventListener("abort", onPassthroughAbort);
       }
@@ -1386,6 +1581,7 @@ export async function streamProxiedDownload(input: {
             input.signal.removeEventListener("abort", onPassthroughAbort);
           }
           cleanup();
+          dispose();
           streamController.close();
           return;
         }
@@ -1406,6 +1602,7 @@ export async function streamProxiedDownload(input: {
     },
   });
 
+  streaming();
   return new Response(passthrough, {
     status: upstream.status,
     headers: outHeaders,
