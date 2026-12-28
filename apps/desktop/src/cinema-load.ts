@@ -1,6 +1,18 @@
 import type { MpvIpcClient, MpvIpcMessage, MpvQueueTrack } from "./mpv-player.js";
 import { cinemaLabel } from "./cinema-catalog.js";
 
+export const SUB_DELAY_MAX_SECONDS = 180;
+export const SUB_DELAY_PRECISION = 10;
+
+export function normalizeSubDelay(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  const rounded = Math.max(
+    -SUB_DELAY_MAX_SECONDS,
+    Math.min(SUB_DELAY_MAX_SECONDS, Math.round(value * SUB_DELAY_PRECISION) / SUB_DELAY_PRECISION),
+  );
+  return rounded === 0 ? 0 : rounded;
+}
+
 export function needsCutChoice(oldDuration: number, newDuration: number | undefined) {
   return !Number.isFinite(oldDuration) || oldDuration <= 0 || !newDuration || !Number.isFinite(newDuration) ||
     newDuration <= 0 || Math.abs(oldDuration - newDuration) > Math.max(3, oldDuration * .005);
@@ -24,6 +36,8 @@ export function loadfileSignature(commandList: unknown): { supported: boolean; h
 export interface LoadCinemaOptions {
   /** Pass mpv 0.38+ insertion-index argument (`-1`) before options. Defaults to true. */
   useIndex?: boolean;
+  /** Subtitle delay in seconds to preserve across same-episode edition switches. Omit to keep mpv/OSC state. */
+  subDelay?: number | undefined;
   /** Invoked synchronously if the replacement hits a terminal event before release(). */
   onTerminal?: () => void;
 }
@@ -171,9 +185,10 @@ export async function loadCinemaFile(
 
   // Per-file options do not reconfigure the old file before the command
   // succeeds. In particular, sid/aid are numbers scoped to just one file.
-  const options = {
+  const options: Record<string, string> = {
     start: String(start), "force-media-title": cinemaLabel(track.title, 200) || "巡影播放",
-    sid: subtitlesOff ? "no" : "auto", "secondary-sid": "no", aid: "auto", "sub-delay": "0",
+    sid: subtitlesOff ? "no" : "auto", "secondary-sid": "no", aid: "auto",
+    ...(opts.subDelay !== undefined ? { "sub-delay": String(normalizeSubDelay(opts.subDelay)) } : {}),
   };
   const command = useIndex
     ? ["loadfile", track.url, "replace", -1, options]

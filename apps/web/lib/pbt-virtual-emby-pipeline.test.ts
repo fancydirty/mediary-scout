@@ -1556,4 +1556,163 @@ describe("desktop revocable Range pipeline", () => {
     expect(calls).toBe(4);
     expect(input.limiter.activeCount(key)).toBe(0);
   });
+
+  it("does not evict or renew healthy 115 dual lanes when throughput fluctuates ~3 MB/s vs ~8 MB/s", async () => {
+    vi.useFakeTimers();
+    const total = 64 * MiB;
+    const ranges: string[] = [];
+    const input = request(async (_url, init) => {
+      const [a, b] = range(init);
+      ranges.push(`${a}-${b}`);
+      // Nonzero start (1 MiB) with 16 MiB chunks: part 0 = [1,9) MiB, part 1 = [9,17) MiB, part 2 = [17,33) MiB.
+      // Lane 0 fluctuates 1.5 MiB then 3.3 MiB per 800ms (~3 MB/s avg);
+      // Lane 1/2 burst 6.8 MiB per 800ms (~8.5 MB/s). Both are completely healthy.
+      const isSlowHealthyLane = a === MiB;
+      const schedule = isSlowHealthyLane
+        ? [
+            [400, 750 * 1024],
+            [800, 750 * 1024],
+            [1200, 1650 * 1024],
+            [1600, 1650 * 1024],
+            [2000, 1650 * 1024],
+            [2400, 2000 * 1024],
+          ]
+        : [
+            [200, 1700 * 1024],
+            [400, 1700 * 1024],
+            [600, 1700 * 1024],
+            [800, 1700 * 1024],
+            [1000, 1700 * 1024],
+            [1200, 1700 * 1024],
+          ];
+      let sent = 0;
+      const span = b - a + 1;
+      return partial(a, b, total, new ReadableStream<Uint8Array>({
+        start(c) {
+          for (const [delayMs, size] of schedule) {
+            setTimeout(() => {
+              if (init.signal!.aborted || sent >= span) return;
+              const n = Math.min(size!, span - sent);
+              sent += n;
+              c.enqueue(new Uint8Array(n).fill(a === MiB ? 1 : 2));
+              if (sent >= span) c.close();
+            }, delayMs);
+          }
+          setTimeout(() => {
+            if (init.signal!.aborted || sent >= span) return;
+            const n = span - sent;
+            sent += n;
+            c.enqueue(new Uint8Array(n).fill(a === MiB ? 1 : 2));
+            c.close();
+          }, 2600);
+        },
+      }));
+    }, "pan115", "?c=2");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=2" });
+    const response = await streamProxiedDownload({
+      ...input, ticket: "fluctuate", rangeHeader: `bytes=${MiB}-${33 * MiB - 1}`, chunkSizeBytes: 16 * MiB,
+    });
+    const bodyPromise = response.arrayBuffer();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const data = await bodyPromise;
+    expect(data.byteLength).toBe(32 * MiB);
+    expect(input.resolveFreshLink).not.toHaveBeenCalled();
+    expect(ranges).toEqual([
+      `${MiB}-${9 * MiB - 1}`,
+      `${9 * MiB}-${17 * MiB - 1}`,
+      `${17 * MiB}-${33 * MiB - 1}`,
+    ]);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("releases a promoted 16 MiB head reservation after output drains so lane 2 never starves under the 48 MiB budget", async () => {
+    const total = 128 * MiB;
+    const active = new Map<number, ReadableStreamDefaultController<Uint8Array>>();
+    const started: number[] = [];
+    const input = request(async (_url, init) => {
+      const [a, b] = range(init);
+      started.push(a);
+      return partial(a, b, total, new ReadableStream<Uint8Array>({
+        start(c) {
+          active.set(a, c);
+        },
+      }));
+    }, "pan115", "?c=2");
+    const response = await streamProxiedDownload({
+      ...input, ticket: "pipeline", rangeHeader: `bytes=${MiB}-`, chunkSizeBytes: 16 * MiB,
+    });
+    const reader = response.body!.getReader();
+    try {
+      await tick();
+      const p0 = MiB;
+      const p1 = MiB + 8 * MiB;
+      const p2 = MiB + 16 * MiB;
+      const p3 = MiB + 32 * MiB;
+      const p4 = MiB + 48 * MiB;
+      expect(started).toEqual([p0, p1]);
+      // Finish part 0 so part 1 (8 MiB, reserved) promotes to head, and part 2 (16 MiB) starts.
+      active.get(p0)!.enqueue(new Uint8Array(8 * MiB));
+      active.get(p0)!.close();
+      await reader.read();
+      await tick();
+      expect(started).toEqual([p0, p1, p2]);
+      // Deliver part 1 prefix while keeping it open; part 2 finishes into RAM (16 MiB).
+      active.get(p1)!.enqueue(new Uint8Array(4 * MiB));
+      active.get(p2)!.enqueue(new Uint8Array(16 * MiB));
+      active.get(p2)!.close();
+      await reader.read();
+      await tick();
+      // Now part 1 is still open on lane 1; part 3 (16 MiB) starts on lane 2.
+      expect(started).toEqual([p0, p1, p2, p3]);
+      // Part 3 finishes (16 MiB) while part 2 (16 MiB) is also in RAM (total 32 MiB actual bytes).
+      // Because part 1 already drained its buffered prefix to output, it must not block part 4 (16 MiB)!
+      active.get(p3)!.enqueue(new Uint8Array(16 * MiB));
+      active.get(p3)!.close();
+      await tick();
+      // Drain part 1's buffered prefix -> promoted head frees phantom 8 MiB reservation -> part 4 starts (32+16=48 MiB)!
+      active.get(p1)!.enqueue(new Uint8Array(1));
+      await reader.read();
+      await tick();
+      expect(started).toEqual([p0, p1, p2, p3, p4]);
+    } finally {
+      await reader.cancel();
+    }
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("evicts a genuinely crawling 115 lane (< 300 KB/s) and resumes cleanly at the exact unread byte", async () => {
+    vi.useFakeTimers();
+    const total = 17 * MiB;
+    const ranges: string[] = [];
+    const input = request(async (url, init) => {
+      const [a, b] = range(init);
+      ranges.push(`${url.includes("fresh") ? "fresh" : "old"}:${a}-${b}`);
+      if (a < 9 * MiB || url.includes("fresh")) {
+        return partial(a, b, total, new Uint8Array(b - a + 1).fill(9));
+      }
+      // 200 KB/s crawl (20 KB every 100ms)
+      let offset = a;
+      return partial(a, b, total, new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (init.signal!.aborted) return;
+          const n = Math.min(20_000, b - offset + 1);
+          c.enqueue(new Uint8Array(n).fill(9));
+          offset += n;
+          if (offset > b) c.close();
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115", "?c=2");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=2" });
+    const response = await streamProxiedDownload({
+      ...input, ticket: "crawl", rangeHeader: `bytes=${MiB}-`, chunkSizeBytes: 8 * MiB,
+    });
+    const result = response.arrayBuffer();
+    await vi.advanceTimersByTimeAsync(15_000);
+    const data = await result;
+    expect(data.byteLength).toBe(total - MiB);
+    expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(ranges.some(r => r.startsWith("fresh:"))).toBe(true);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
 });

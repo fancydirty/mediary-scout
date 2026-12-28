@@ -197,12 +197,50 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npm run dist --workspace @media-track/desktop
 
+      - name: Sign, notarize, and staple outer DMG
+        timeout-minutes: 45
+        shell: bash
+        env:
+          CSC_NAME: "Qinghai Wu (P8GK36YA6D)"
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          KC="$RUNNER_TEMP/build.keychain-db"
+          dmgs=( apps/desktop/dist-app/*.dmg )
+          if [[ ${#dmgs[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .dmg under apps/desktop/dist-app, found ${#dmgs[@]}: ${dmgs[*]-none}"
+            exit 1
+          fi
+          DMG="${dmgs[0]}"
+          if [[ -z "${APPLE_ID}" || -z "${APPLE_APP_SPECIFIC_PASSWORD}" || -z "${APPLE_TEAM_ID}" ]]; then
+            echo "::error::Missing Apple notarization secrets"
+            exit 1
+          fi
+          # Only accept a Developer ID Application identity matching CSC_NAME or APPLE_TEAM_ID.
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KC" | awk -F'"' -v name="$CSC_NAME" '/Developer ID Application:/ && index($2, name) { print $2; exit }')
+          if [[ -z "$SIGN_IDENTITY" ]]; then
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KC" | awk -F'"' -v team="(${APPLE_TEAM_ID})" '/Developer ID Application:/ && index($2, team) { print $2; exit }')
+          fi
+          if [[ -z "$SIGN_IDENTITY" ]]; then
+            echo "::error::No Developer ID Application identity matching the configured name or team found in the temporary keychain"
+            exit 1
+          fi
+          codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl -a -vvv -t open --context context:primary-signature "$DMG"
+
       - name: Check the version and commit inside the app
         env:
           APP_VERSION: ${{ steps.stamp.outputs.app_version }}
         run: |
           APP=$(find apps/desktop/dist-app -maxdepth 2 -type d -name "Mediary Scout.app" | head -1)
           [ -n "$APP" ] || { echo "::error::no Mediary Scout.app under apps/desktop/dist-app"; exit 1; }
+          xcrun stapler validate "$APP"
           GOT_COMMIT=$(tr -d '[:space:]' < "$APP/Contents/Resources/app/apps/web/BUILD_COMMIT")
           [ "$GOT_COMMIT" = "$(git rev-parse HEAD)" ] || { echo "::error::BUILD_COMMIT $GOT_COMMIT is not HEAD"; exit 1; }
           GOT_VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")

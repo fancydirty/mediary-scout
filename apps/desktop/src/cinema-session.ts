@@ -1,11 +1,11 @@
 import { selectEpisode, type CinemaCatalog, type CinemaResolver, type CinemaSelection, type ResolvedCinemaTrack } from "./cinema-catalog.js";
 import { choosePreferredAudioTrack, extractAudioPreference, type AudioPreferenceInput } from "./audio-preferences.js";
-import { loadCinemaFile, matchAudioTrack, needsCutChoice, type LoadedCinemaFile } from "./cinema-load.js";
+import { loadCinemaFile, matchAudioTrack, needsCutChoice, normalizeSubDelay, type LoadedCinemaFile } from "./cinema-load.js";
 import { CinemaOsc, cinemaSnapshot, displayTracks, type OscIntent, type SessionEpisodeProgress, type SubtitleSourceHint } from "./mpv-osc.js";
 import type { MpvIpcClient, MpvSessionState } from "./mpv-player.js";
 import { CinemaStills, type CinemaArt } from "./cinema-stills.js";
 
-type Frozen = { position: number; duration: number; paused: boolean; speed: number; off: boolean; entry: number | undefined };
+type Frozen = { position: number; duration: number; paused: boolean; speed: number; off: boolean; entry: number | undefined; subDelay: number | undefined };
 type Hooks = {
   ipc: MpvIpcClient;
   osc: CinemaOsc;
@@ -135,6 +135,7 @@ export class CinemaSession {
       position: state.positionSeconds,
       duration: state.durationSeconds,
       paused: state.paused,
+      subDelay: undefined,
       ...this.h.controls(),
     };
     const isEditionSwitch = kind === "edition" || kind === "current" || kind === "restart";
@@ -187,6 +188,7 @@ export class CinemaSession {
     const replace = async (resolved: ResolvedCinemaTrack, start: number, restored: boolean) => {
       if (!live()) throw new Error("Inactive playback");
       const newEpisode = this.finished || (!sameEpisode && !restored);
+      const targetSubDelay = newEpisode ? 0 : frozen.subDelay;
       let subtitlesOff = frozen.off;
       if (newEpisode && this.h.defaultSubtitlesOff) {
         subtitlesOff = this.h.defaultSubtitlesOff();
@@ -195,8 +197,12 @@ export class CinemaSession {
       const attemptSignal = AbortSignal.any([cancel, watch.signal]);
       let loaded: LoadedCinemaFile | undefined;
       try {
+        if (newEpisode) await osc.prepareSwitch(null);
+        else if (targetSubDelay !== undefined) await osc.prepareSwitch(targetSubDelay);
+        else if (restored && !sameEpisode) await osc.prepareSwitch("restore");
         loaded = await loadCinemaFile(ipc, attemptSignal, resolved.track, start, subtitlesOff, frozen.entry, {
           useIndex,
+          subDelay: targetSubDelay,
           onTerminal: () => watch.abort(),
         });
         if (!live() || watch.signal.aborted) throw new Error("Inactive playback");
@@ -273,9 +279,10 @@ export class CinemaSession {
           requested.onCleanup?.();
           return;
         }
-        const [livePos, liveDur] = await Promise.all([
+        const [livePos, liveDur, liveSubDelay] = await Promise.all([
           ipc.sendCommand(["get_property", "time-pos"]).catch(() => state.positionSeconds),
           ipc.sendCommand(["get_property", "duration"]).catch(() => state.durationSeconds),
+          ipc.sendCommand(["get_property", "sub-delay"]).catch(() => undefined),
         ]);
         if (!live()) {
           requested.onCleanup?.();
@@ -292,6 +299,9 @@ export class CinemaSession {
           position: pausedAt,
           duration: durNow,
           paused: pausedNow,
+          subDelay: typeof liveSubDelay === "number" && Number.isFinite(liveSubDelay)
+            ? normalizeSubDelay(liveSubDelay)
+            : undefined,
           ...this.h.controls(),
         };
         if (frozen.duration > 0) this.durations.set(current.edition.mediaSourceId, frozen.duration);

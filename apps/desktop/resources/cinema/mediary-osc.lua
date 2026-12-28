@@ -11,11 +11,12 @@ hud.z, shade.z = 101, 100
 local W, H, scale = 1188, 622, 1
 local scene, props, hitboxes, menu, drag, press, hover = nil, {}, {}, nil, nil, nil, nil
 local pending, confirmation, notice, requestNo, offsets = nil, nil, nil, 0, {}
+local switchSubDelay, rollbackSubDelay, pendingSubDelay, prevEpisodeKey, awaitingSubCommit, startResetDone, fileLoadedSeen = nil, nil, nil, nil, false, false, false
 local pendingById, completedRequests = {}, {}
 local seasonList, episodesBySeason, episodeIndexBySeason = {}, {}, {}
 local visible, opacity, lastFrame, fadeStart, baseSub = false, 1, 0, nil, nil
 local tick, hideTimer, telemetryTimer, noticeTimer, lastShade
-local invalidate, wake, render, setMenu, act, mouse, bindMouse, setNotice
+local invalidate, wake, render, setMenu, act, mouse, bindMouse, setNotice, applyBuffering
 local active, stopped = false, false
 local white, muted, green, ink = "F6FCF9", "ADBFBA", "62F6AB", "0B1512"
 local brandColors = {
@@ -46,6 +47,39 @@ local function clock(t)
 end
 local function speedLabel(n) return fmt("%.3g×", n or 1) end
 local function delayLabel(n) return n == 0 and "0.0 s" or fmt("%+.1f s", n) end
+local function roundDelay(n)
+    local r = clamp(floor((n or 0) * 10 + .5) / 10, -180, 180)
+    return r == 0 and 0 or r
+end
+local function episodeKey(sel)
+    if type(sel) ~= "table" then return nil end
+    return tostring(sel.movie and "m" or "t") .. "\0" .. tostring(sel.title or "") .. "\0" .. tostring(sel.episode or "")
+end
+local function commitPendingSubDelay()
+    awaitingSubCommit = false
+    if pendingSubDelay == nil then return end
+    local sid = tonumber(props.sid)
+    if sid and offsets[sid] == nil then
+        offsets[sid] = pendingSubDelay
+    end
+    pendingSubDelay = nil
+end
+local function syncSid(value)
+    local id=tonumber(value)
+    if id then
+        local nextDelay=offsets[id]
+        if nextDelay==nil then
+            nextDelay=pendingSubDelay~=nil and pendingSubDelay or 0
+        end
+        props.sid=id
+        props["sub-delay"]=nextDelay
+        mp.set_property_number("sub-delay",nextDelay)
+    elseif pendingSubDelay==nil then
+        props.sid=false
+        props["sub-delay"]=0
+        mp.set_property_number("sub-delay",0)
+    end
+end
 
 -- The same final boundary protects every string, including decoder metadata.
 -- Never interpolate a file/track label into a tag, path or command string.
@@ -295,9 +329,17 @@ local function videoSpec()
     local hdr = (p.gamma=="pq" or p.gamma=="hlg") and "HDR" or nil
     return res, hdr
 end
+local function formatRate(rate)
+    if not (rate and rate>0) then return nil end
+    if rate>=999500 then return fmt("%.1f MB/s",rate/1000000) end
+    return fmt("%d KB/s",max(1,floor(rate/1000+.5)))
+end
+local function activeRateText()
+    if props.pause and not props.buffering then return nil end
+    return formatRate(props.rate)
+end
 local function rateText()
-    local rate=props.rate
-    return rate and rate>0 and not props.pause and fmt("%.1f MB/s",rate/1000000) or "—"
+    return activeRateText() or "—"
 end
 local function bufferText()
     return "缓冲 " .. (props.buffer and tostring(floor(props.buffer)) .. " s" or "—")
@@ -393,16 +435,16 @@ local function mainControls()
     if ep and not s.movie then title=title .. fmt("   ·   S%02d E%02d",ep.season,ep.episode) end
     text(37,top,title,13.5,white,true,4,W-310)
     if not menu then
-        local hasRate = props.rate and props.rate>0 and not props.pause
+        local hasRate = activeRateText() ~= nil
         local hasBuf = props.buffer and props.buffer>=0
-        if hasRate or hasBuf then
-            local x=W-251
-            box(x,top-15.5,188,31,15.5,"0C1D1A",hover=="stats" and .97 or .84)
+        if hasRate or hasBuf or props.buffering then
+            local x=W-259
+            box(x,top-15.5,196,31,15.5,"0C1D1A",hover=="stats" and .97 or .84)
             icon("signal",x+20,top,green)
-            text(x+68,top,rateText(),12,white,false,5)
-            dot(x+108,top,1.4,muted)
-            text(x+145,top,bufferText(),12,white,false,5)
-            addHit("stats",x,top-18,188,36,"menu","stats")
+            text(x+70,top,rateText(),12,white,false,5)
+            dot(x+114,top,1.4,muted)
+            text(x+153,top,bufferText(),12,white,false,5)
+            addHit("stats",x,top-18,196,36,"menu","stats")
         else
             local x=W-145
             box(x,top-15.5,82,31,15.5,"0C1D1A",hover=="stats" and .97 or .84)
@@ -762,7 +804,7 @@ local function guarded(fn)
     end
 end
 local function pinned()
-    return props.pause or menu or drag or pending or notice or scene and scene.selection.finished
+    return props.pause or props.buffering or menu or drag or pending or notice or scene and scene.selection.finished
 end
 local function observeClock(name,value)
     props[name]=value
@@ -792,9 +834,16 @@ render=function()
     if menu then menuPanel() end
     syncArt(wantedArt)
     local msg=notice or pending and not confirmation and "正在打开…"
+    if not msg and props.buffering then
+        local parts={"缓冲中"}
+        local r=activeRateText()
+        if r then parts[#parts+1]=r end
+        if props.buffer and props.buffer>=0 then parts[#parts+1]=floor(props.buffer).." s" end
+        msg=table.concat(parts," · ")
+    end
     if msg then
         local x=(W-(menu and 300 or 0))/2
-        local w=min(450,#msg*5.4+44)
+        local w=min(450,max(160,approxWidth(msg,13.5)+44))
         local cy=floor(H*.16)
         box(x-w/2,cy-18.5,w,37,18.5,"0C201A",.96)
         text(x,cy,msg,13.5,white,true,5,w-20)
@@ -807,15 +856,30 @@ invalidate=function()
     if not visible or tick or stopped then return end
     tick=mp.add_timeout(max(0,1/30-(mp.get_time()-lastFrame)),guarded(render))
 end
-local function telemetry()
-    local rate=mp.get_property_number("demuxer-cache-state/raw-input-rate")
-    if mp.get_property_bool("demuxer-cache-idle",false) then rate=nil end
-    local buffer=mp.get_property_number("demuxer-cache-duration")
-    if rate~=props.rate or buffer~=props.buffer then
-        props.rate=rate
-        props.buffer=buffer
-        invalidate()
+local function readCacheRate()
+    local rate=mp.get_property_number("cache-speed")
+    if not (rate and rate>0) then
+        local dcs=mp.get_property_native and mp.get_property_native("demuxer-cache-state")
+        if type(dcs)=="table" and type(dcs["raw-input-rate"])=="number" and dcs["raw-input-rate"]>0 then
+            rate=dcs["raw-input-rate"]
+        end
     end
+    if not (rate and rate>0) then
+        local sub=mp.get_property_number("demuxer-cache-state/raw-input-rate")
+        if sub and sub>0 then rate=sub end
+    end
+    return (rate and rate>0) and rate or nil
+end
+local function telemetry()
+    local buffering=mp.get_property_bool("paused-for-cache",false)
+    local idle=mp.get_property_bool("demuxer-cache-idle",false)
+    local rate=(buffering or not idle) and readCacheRate() or nil
+    local buffer=mp.get_property_number("demuxer-cache-duration")
+    local changed=rate~=props.rate or buffer~=props.buffer
+    props.rate=rate
+    props.buffer=buffer
+    local bufChanged=applyBuffering(buffering,false)
+    if changed and not bufChanged then invalidate() end
 end
 local function scheduleHide()
     stop(hideTimer)
@@ -824,6 +888,20 @@ local function scheduleHide()
             if not pinned() then fadeStart=mp.get_time(); invalidate() end
         end))
     end
+end
+applyBuffering=function(value,refresh)
+    local was=props.buffering==true
+    local now=value==true
+    if was==now then return false end
+    props.buffering=now
+    if refresh then telemetry() end
+    if now then
+        wake()
+    else
+        scheduleHide()
+        invalidate()
+    end
+    return true
 end
 wake=function()
     if not active or stopped then return end
@@ -853,6 +931,15 @@ local function latestPending()
 end
 local function sendIntent(kind,id)
     if not scene or not id then return end
+    if kind=="edition" or kind=="current" or kind=="restart" then
+        if not pending then
+            switchSubDelay=roundDelay(props["sub-delay"] or 0)
+        end
+    elseif kind=="episode" or kind=="replay" then
+        if not pending then switchSubDelay=nil end
+    elseif kind=="cancel" then
+        switchSubDelay,rollbackSubDelay=nil,nil
+    end
     requestNo=requestNo+1
     local req={requestId=requestNo,id=id}
     pendingById[requestNo]=req
@@ -886,10 +973,17 @@ setMenu=function(name,keyboard)
     wake()
 end
 local function changeDelay(step)
-    local sid=props.sid
-    if not tonumber(sid) then setNotice("请先选择字幕"); return end
-    local n=step==0 and 0 or clamp((props["sub-delay"] or 0)+step,-180,180)
-    offsets[sid],props["sub-delay"]=n,n
+    local sid=tonumber(props.sid)
+    if not sid then setNotice("请先选择字幕"); return end
+    local n=step==0 and 0 or roundDelay((props["sub-delay"] or 0)+step)
+    if awaitingSubCommit then
+        pendingSubDelay=n
+    else
+        pendingSubDelay=nil
+        offsets[sid]=n
+    end
+    if switchSubDelay~=nil then switchSubDelay=n end
+    props["sub-delay"]=n
     mp.set_property_number("sub-delay",n)
     if not menu or menu.name~="sub" then setNotice("字幕时间   "..delayLabel(n)) end
 end
@@ -921,6 +1015,7 @@ local function applyRow(i)
         closeMenu()
     else
         if name=="sub" then
+            commitPendingSubDelay()
             mp.set_property("sid",tostring(row.id))
             if row.id~="no" then mp.set_property_bool("sub-visibility",true) end
         else
@@ -964,6 +1059,7 @@ local function cycleSub()
     local idx=1
     for i,item in ipairs(list) do if item.id==currentId then idx=i; break end end
     local nextItem=list[(idx % #list)+1]
+    commitPendingSubDelay()
     mp.set_property("sid",tostring(nextItem.id))
     if nextItem.id~="no" then mp.set_property_bool("sub-visibility",true) end
     setNotice(nextItem.label)
@@ -1107,17 +1203,55 @@ local function activate()
             if key=="focused" and value==false then drag,press,hover=nil,nil,nil; scheduleHide() end
             if key=="osc" and value then fallback(); return end
             if key=="sid" and previous~=value then
-                mp.set_property_number("sub-delay",offsets[value] or 0)
+                syncSid(value)
+            elseif key=="sub-delay" and type(value)=="number" then
+                local rounded=roundDelay(value)
+                local id=tonumber(props.sid)
+                if pendingSubDelay~=nil or awaitingSubCommit then
+                    -- Suppress transient 0 resets only during file replacement (before file-loaded);
+                    -- honor explicit 0 resets made after file-loaded while downloads are still pending.
+                    if rounded~=0 or fileLoadedSeen then pendingSubDelay=rounded end
+                elseif id then
+                    offsets[id]=rounded
+                end
             end
             if key=="pause" or key=="fullscreen" or (key=="seeking" and value) then wake() else invalidate() end
         end))
     end
-    mp.register_event("start-file",guarded(function()
-        offsets,drag,press,hover={},nil,nil,nil
-        props.rate,props.buffer=nil,nil
-        mp.set_property_number("sub-delay",0)
+    mp.observe_property("paused-for-cache","bool",guarded(function(_,value)
+        applyBuffering(value,true)
     end))
-    mp.register_event("file-loaded",guarded(wake))
+    mp.register_event("start-file",guarded(function()
+        local preserve=switchSubDelay
+        offsets,drag,press,hover={},nil,nil,nil
+        awaitingSubCommit=true
+        fileLoadedSeen=false
+        props.rate,props.buffer=nil,nil
+        props.buffering=mp.get_property_bool("paused-for-cache",false)
+        if preserve~=nil then
+            startResetDone=false
+            pendingSubDelay=preserve
+            props["sub-delay"]=preserve
+            mp.set_property_number("sub-delay",preserve)
+        else
+            startResetDone=true
+            pendingSubDelay=nil
+            props["sub-delay"]=0
+            mp.set_property_number("sub-delay",0)
+        end
+    end))
+    mp.register_event("file-loaded",guarded(function()
+        local sid=mp.get_property_native and mp.get_property_native("sid")
+        if sid==nil then sid=props.sid end
+        local id=tonumber(sid)
+        if id and pendingSubDelay~=nil then
+            props.sid=id
+            props["sub-delay"]=pendingSubDelay
+            mp.set_property_number("sub-delay",pendingSubDelay)
+        end
+        fileLoadedSeen=true
+        wake()
+    end))
 end
 -- Choose tracks before the initial demuxer seek. A later aid change makes
 -- mpv issue a second, earlier seek and throw away the first video packets.
@@ -1151,15 +1285,64 @@ local function stamp(value)
         (not scene or value.sessionId==scene.sessionId and value.generation==scene.generation and value.trackRev>=scene.trackRev)
 end
 mp.register_script_message("mediary.hello",ready)
+mp.register_script_message("mediary.prepareSwitch",guarded(function(json)
+    if not json or #json>1024 then return end
+    local r=utils.parse_json(json)
+    if not stamp(r) then return end
+    if type(r.subDelay)=="number" then
+        rollbackSubDelay=nil
+        switchSubDelay=roundDelay(r.subDelay)
+    elseif r.subDelay=="restore" then
+        if rollbackSubDelay~=nil then switchSubDelay=rollbackSubDelay end
+        rollbackSubDelay=nil
+    else
+        if rollbackSubDelay==nil then
+            rollbackSubDelay=switchSubDelay~=nil and switchSubDelay or roundDelay(props["sub-delay"] or 0)
+        end
+        switchSubDelay=nil
+    end
+end))
+mp.register_script_message("mediary.subtitlesReady",guarded(function(json)
+    if not json or #json>1024 then return end
+    local r=utils.parse_json(json)
+    if not stamp(r) then return end
+    local sid=mp.get_property_native and mp.get_property_native("sid")
+    local id=tonumber(sid)
+    if id then
+        if props.sid~=id or pendingSubDelay~=nil then syncSid(id) end
+        commitPendingSubDelay()
+    else
+        props.sid=false
+        pendingSubDelay=nil
+        awaitingSubCommit=false
+        props["sub-delay"]=0
+        mp.set_property_number("sub-delay",0)
+    end
+end))
 mp.register_script_message("mediary.snapshot",guarded(function(json)
     if not json or #json>1500000 then return end
     local value=utils.parse_json(json)
     if not stamp(value) or type(value.selection)~="table" or type(value.episodes)~="table" or
         type(value.editions)~="table" or type(value.tracks)~="table" then return end
+    local nextEpKey=episodeKey(value.selection)
+    local epChanged=prevEpisodeKey~=nil and nextEpKey~=prevEpisodeKey
     local changed=not scene or value.trackRev~=scene.trackRev
     scene=value
+    prevEpisodeKey=nextEpKey
     indexEpisodes()
     if not active then activate() end
+    if epChanged then
+        if not startResetDone then
+            switchSubDelay,rollbackSubDelay,pendingSubDelay,offsets=nil,nil,nil,{}
+            props["sub-delay"]=0
+            mp.set_property_number("sub-delay",0)
+        end
+        switchSubDelay,rollbackSubDelay=nil,nil
+        startResetDone=false
+    elseif changed then
+        switchSubDelay,rollbackSubDelay=nil,nil
+        startResetDone=false
+    end
     if changed then
         menu,confirmation,drag,press,hover,notice=nil,nil,nil,nil,nil,nil
         -- A real EOF or URL refresh can supersede an in-flight choice. Never
@@ -1192,6 +1375,7 @@ mp.register_script_message("mediary.result",guarded(function(json)
     if r.state=="failed" and r.code=="busy" then
         pendingById[r.requestId]=nil
         if pending and pending.requestId==r.requestId then pending=latestPending() end
+        if not pending then switchSubDelay=nil end
         setNotice("请稍后再试")
         wake()
         return
@@ -1207,8 +1391,11 @@ mp.register_script_message("mediary.result",guarded(function(json)
         confirmation={id=id,position=r.position or 0,duration=r.duration}
         menu=nil
         setMenu("confirm",true)
-    elseif r.state=="applied" then menu,confirmation=nil,nil
+    elseif r.state=="applied" or r.state=="stale" then
+        switchSubDelay,rollbackSubDelay=nil,nil
+        menu,confirmation=nil,nil
     elseif r.state=="failed" then
+        switchSubDelay,rollbackSubDelay=nil,nil
         setNotice(r.code=="restored" and "切换失败，已恢复原版" or "暂时无法打开，已保留原版")
     end
     wake()

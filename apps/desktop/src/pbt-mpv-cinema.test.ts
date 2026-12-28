@@ -10,7 +10,7 @@ import {
   normalizeAudioLanguage,
 } from "./audio-preferences.js";
 import { cinemaCatalog, cinemaLabel, resolveCinemaTrack, selectEpisode, sheetResumeSeconds } from "./cinema-catalog.js";
-import { loadCinemaFile, loadfileSignature, matchAudioTrack, needsCutChoice } from "./cinema-load.js";
+import { loadCinemaFile, loadfileSignature, matchAudioTrack, needsCutChoice, normalizeSubDelay } from "./cinema-load.js";
 import { CinemaSession } from "./cinema-session.js";
 import { CinemaOsc, cinemaSnapshot, displayTracks, guardDesktopGeometry, parseOscMessage } from "./mpv-osc.js";
 import { createInitialSessionState, MpvIpcClient, postMpvProgress, type MpvIpcMessage } from "./mpv-player.js";
@@ -310,6 +310,105 @@ describe("cinema protocol", () => {
     await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 2, kind: "replay", choiceId: "e1" });
     expect(starts.at(-1)).toBe(0);
     expect(results.at(-1)).toEqual({ state: "applied" });
+  });
+
+  it("preserves sub-delay (positive/negative, 0.1s precision) across edition switches, honors post-start adjustments, and resets on episode switch or replay", async () => {
+    expect(normalizeSubDelay(-0)).toBe(0);
+    expect(normalizeSubDelay(-0.04)).toBe(0);
+    expect(normalizeSubDelay(-0.05)).toBe(0);
+    expect(normalizeSubDelay(0.05)).toBe(0.1);
+    expect(normalizeSubDelay(0.15)).toBe(0.2);
+    expect(normalizeSubDelay(-0.15)).toBe(-0.1);
+    expect(normalizeSubDelay(180.5)).toBe(180);
+    expect(normalizeSubDelay(-180.5)).toBe(-180);
+
+    const ipc = new MpvIpcClient();
+    const listeners = new Set<(msg: MpvIpcMessage) => void>();
+    vi.spyOn(ipc, "onEvent").mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
+    vi.spyOn(ipc, "onClose").mockImplementation(() => () => {});
+    const emit = (msg: MpvIpcMessage) => { for (const fn of listeners) fn(msg); };
+    const osc = new CinemaOsc(ipc, 1);
+    vi.spyOn(osc, "snapshot").mockResolvedValue();
+    vi.spyOn(osc, "result").mockImplementation(() => {});
+    const prepared: Array<number | "restore" | null> = [];
+    vi.spyOn(osc, "prepareSwitch").mockImplementation(async (d) => { prepared.push(d); });
+    Object.defineProperty(osc, "enabled", { value: true });
+
+    let liveSubDelay: number | Error = 0.5;
+    let nextEntry = 30;
+    let failUrlSubstr: string | null = null;
+    const loadSubDelays: Array<string | undefined> = [];
+    const setSubDelays: number[] = [];
+    vi.spyOn(ipc, "sendCommand").mockImplementation(async cmd => {
+      if (cmd[0] === "get_property" && cmd[1] === "pause") return false;
+      if (cmd[0] === "get_property" && cmd[1] === "time-pos") return 42;
+      if (cmd[0] === "get_property" && cmd[1] === "duration") return 1200;
+      if (cmd[0] === "get_property" && cmd[1] === "sub-delay") {
+        if (liveSubDelay instanceof Error) throw liveSubDelay;
+        return liveSubDelay;
+      }
+      if (cmd[0] === "get_property" && cmd[1] === "track-list") {
+        // Simulate user pressing X during post-start track discovery / audio selection.
+        liveSubDelay = 1.2;
+        return [];
+      }
+      if (cmd[0] === "set_property" && cmd[1] === "sub-delay") setSubDelays.push(Number(cmd[2]));
+      if (cmd[0] === "loadfile") {
+        const opts = (cmd[4] ?? cmd[3]) as { "sub-delay"?: string };
+        loadSubDelays.push(opts["sub-delay"]);
+        const id = nextEntry++;
+        const shouldFail = failUrlSubstr !== null && String(cmd[1]).includes(failUrlSubstr);
+        if (shouldFail) failUrlSubstr = null;
+        setTimeout(() => {
+          emit({ event: "start-file", playlist_entry_id: id });
+          if (shouldFail) {
+            emit({ event: "end-file", playlist_entry_id: id, reason: "error" });
+          } else {
+            emit({ event: "file-loaded" });
+            emit({ event: "playback-restart" });
+          }
+        }, 0);
+        return { playlist_entry_id: id };
+      }
+      return null;
+    });
+
+    const state = { ...createInitialSessionState(42), fileLoaded: true, durationSeconds: 1200, paused: false };
+    const session = new CinemaSession({
+      ipc, osc, catalog, signal: new AbortController().signal, state,
+      title: () => "Title", live: () => true,
+      controls: () => ({ speed: 1.25, off: false, entry: 1 }),
+      beforeReplace: () => {},
+      commit: () => {},
+      fail: (r) => { throw new Error(r); },
+      resolve: async (target) => ({
+        track: { url: "http://127.0.0.1/" + target.edition.mediaSourceId, title: "Title", knownDurationSeconds: 1200, startSeconds: 0 },
+      }),
+    });
+
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 1, kind: "edition", choiceId: "v2" });
+    liveSubDelay = -0.7;
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 2, kind: "edition", choiceId: "v3" });
+    // Failed sub-delay read must NOT overwrite OSC state with 0 or pass "sub-delay": "0".
+    liveSubDelay = new Error("property unavailable");
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 3, kind: "edition", choiceId: "v2" });
+    // Failed sub-delay read + failed same-episode edition switch must NOT send "restore" (never cleared switchSubDelay).
+    liveSubDelay = new Error("property unavailable");
+    failUrlSubstr = "ms_private0";
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 4, kind: "edition", choiceId: "v1" });
+    // Combined failure: sub-delay read fails AND episode switch fails -> rollback must call prepareSwitch("restore").
+    liveSubDelay = new Error("property unavailable");
+    failUrlSubstr = "ms_private1";
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 5, kind: "episode", choiceId: "e2" });
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 6, kind: "episode", choiceId: "e2" });
+    liveSubDelay = 0.5;
+    session.finish();
+    await session.choose({ v: 1, sessionId: "a".repeat(32), generation: 1, trackRev: osc.trackRev, requestId: 7, kind: "replay", choiceId: "e2" });
+
+    expect(prepared).toEqual([0.5, -0.7, null, "restore", null, null]);
+    expect(loadSubDelays).toEqual(["0.5", "-0.7", undefined, undefined, undefined, "0", undefined, "0", "0"]);
+    // Never overwrite a newer post-start user adjustment with a stale set_property write.
+    expect(setSubDelays).toEqual([]);
   });
 
   it("gently prefers original audio over explicit Mandarin dub Track #1, and persists manual audio choices across restarts & partitions", () => {

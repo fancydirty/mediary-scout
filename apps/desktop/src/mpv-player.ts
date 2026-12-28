@@ -1587,45 +1587,49 @@ export class MpvPlayerManager {
         if (selected !== undefined) manualSubtitle = selected === automatic ? retained : selected;
       };
       let decided = retained === null;
-      for (const [i, sub] of choices.entries()) {
-        if (!current()) return;
-        if (subtitlePreference === "off" && sub !== restore) decided = true;
-        if ("sid" in sub && (decided || sub.selected)) {
-          decided = true;
-          continue;
-        }
-        if ("ready" in sub && !(await sub.ready.catch(() => false))) continue;
-        if (!current()) return;
-        if (!decided) {
-          // mpv's sid reports a number even in automatic mode. options/sid
-          // stays "auto" until a person picks a track (or explicitly turns it
-          // off). Check after every download, right before changing selection.
-          const mode = await ipc.sendCommand(["get_property", "options/sid"], 2_000).catch(() => null);
+      try {
+        for (const [i, sub] of choices.entries()) {
           if (!current()) return;
-          decided = mode !== (initialSidOff ? false : "auto");
-        }
-        if ("sid" in sub) {
-          if (!decided) {
-            automatic = sub.identity;
-            decided = await ipc.sendCommand(["set_property", "sid", sub.sid], 2_000)
-              .then(() => true, () => false);
+          if (subtitlePreference === "off" && sub !== restore) decided = true;
+          if ("sid" in sub && (decided || sub.selected)) {
+            decided = true;
+            continue;
           }
-          continue;
+          if ("ready" in sub && !(await sub.ready.catch(() => false))) continue;
+          if (!current()) return;
+          if (!decided) {
+            // mpv's sid reports a number even in automatic mode. options/sid
+            // stays "auto" until a person picks a track (or explicitly turns it
+            // off). Check after every download, right before changing selection.
+            const mode = await ipc.sendCommand(["get_property", "options/sid"], 2_000).catch(() => null);
+            if (!current()) return;
+            decided = mode !== (initialSidOff ? false : "auto");
+          }
+          if ("sid" in sub) {
+            if (!decided) {
+              automatic = sub.identity;
+              decided = await ipc.sendCommand(["set_property", "sid", sub.sid], 2_000)
+                .then(() => true, () => false);
+            }
+            continue;
+          }
+          const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
+          const safeLang = sanitizeMpvHeaderValue(sub.language || "und");
+          if (!decided) automatic = sub.localPath;
+          const added = await ipc.sendCommand([
+            "sub-add", sub.localPath, decided ? "auto" : "select", safeTitle, safeLang,
+          ], 3_000).then(() => true, () => false);
+          if (added) decided = true;
         }
-        const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
-        const safeLang = sanitizeMpvHeaderValue(sub.language || "und");
-        if (!decided) automatic = sub.localPath;
-        const added = await ipc.sendCommand([
-          "sub-add", sub.localPath, decided ? "auto" : "select", safeTitle, safeLang,
-        ], 3_000).then(() => true, () => false);
-        if (added) decided = true;
-      }
-      if (locals.length) return;
-      for (const subUrl of track.subtitleUrls ?? []) {
-        if (!current()) return;
-        if (isAllowedMpvMediaUrl(subUrl)) {
-          await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
+        if (locals.length) return;
+        for (const subUrl of track.subtitleUrls ?? []) {
+          if (!current()) return;
+          if (isAllowedMpvMediaUrl(subUrl)) {
+            await ipc.sendCommand(["sub-add", subUrl, "auto"], 3_000).catch(() => undefined);
+          }
         }
+      } finally {
+        if (current() && osc.enabled) osc.subtitlesReady();
       }
     };
 

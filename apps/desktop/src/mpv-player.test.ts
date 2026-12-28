@@ -1452,8 +1452,19 @@ local mp = {
   end,
   get_property = function(k) return props[k] end,
   get_property_number = function(k, def) return type(props[k]) == "number" and props[k] or def end,
-  get_property_bool = function(k, def) return type(props[k]) == "boolean" and props[k] or def end,
-  set_property = function(k, v) props[k] = v end,
+  get_property_bool = function(k, def)
+    if type(props[k]) == "boolean" then return props[k] end
+    return def
+  end,
+  set_property = function(k, v)
+    if k == "sid" then
+      local nv = v == "no" and false or (tonumber(v) or v)
+      props[k] = nv
+      for _, fn in ipairs(prop_observers[k] or {}) do fn(k, nv) end
+      return
+    end
+    props[k] = v
+  end,
   set_property_number = function(k, v) props[k] = v end,
   set_property_bool = function(k, v)
     props[k] = v
@@ -2024,4 +2035,822 @@ describe("Stage 3 desktop regression checks", () => {
     });
     expect(mac23).toBeNull();
   });
+
+  it("renders real cache-speed / demuxer-cache-state rate and paused-for-cache status in mediary-osc.lua", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-rate-"));
+    try {
+      const luaScript = path.join(cinemaDir, "mediary-osc.lua");
+      const harness = path.join(tmpDir, "harness.lua");
+      const resultsFile = path.join(tmpDir, "results.txt");
+      const harnessCode = `
+local script_msgs = {}
+local props = {
+  platform = "windows",
+  ["osd-dimensions"] = { w = 1280, h = 720 },
+  duration = 3600,
+  ["time-pos"] = 120,
+  speed = 1,
+  volume = 100,
+  mute = false,
+  fullscreen = false,
+  seeking = false,
+  pause = false,
+  sid = 1,
+  aid = 1,
+  ["sub-delay"] = 0,
+  focused = true,
+  osc = false,
+  ["cache-speed"] = 11283000,
+  ["demuxer-cache-state/raw-input-rate"] = nil,
+  ["demuxer-cache-state"] = { ["raw-input-rate"] = 11283000 },
+  ["demuxer-cache-idle"] = false,
+  ["demuxer-cache-duration"] = 7,
+  ["paused-for-cache"] = false,
+}
+local prop_observers, timers, overlays, key_bindings, events = {}, {}, {}, {}, {}
+local now = 10
+local mp = {
+  get_script_name = function() return "mediary_osc" end,
+  create_osd_overlay = function()
+    local ov = { res_x = 0, res_y = 0, data = "", z = 0 }
+    function ov:update() end
+    function ov:remove() self.removed = true end
+    overlays[#overlays + 1] = ov
+    return ov
+  end,
+  get_property = function(k) return props[k] end,
+  get_property_number = function(k, def) return type(props[k]) == "number" and props[k] or def end,
+  get_property_bool = function(k, def)
+    if type(props[k]) == "boolean" then return props[k] end
+    return def
+  end,
+  get_property_native = function(k, def) return props[k] ~= nil and props[k] or def end,
+  set_property = function(k, v)
+    if k == "sid" then
+      local nv = v == "no" and false or (tonumber(v) or v)
+      props[k] = nv
+      for _, fn in ipairs(prop_observers[k] or {}) do fn(k, nv) end
+      return
+    end
+    props[k] = v
+  end,
+  set_property_number = function(k, v) props[k] = v end,
+  set_property_bool = function(k, v) props[k] = v end,
+  observe_property = function(name, typ, fn)
+    if type(name) == "function" then return end
+    prop_observers[name] = prop_observers[name] or {}
+    prop_observers[name][#prop_observers[name] + 1] = fn
+  end,
+  unobserve_property = function() end,
+  register_event = function(name, fn) events[name] = fn end,
+  add_hook = function() end,
+  register_script_message = function(name, fn) script_msgs[name] = fn end,
+  commandv = function() end,
+  add_forced_key_binding = function(key, name, fn) key_bindings[key] = fn end,
+  remove_key_binding = function() end,
+  add_timeout = function(sec, fn)
+    local t = { fn = fn, killed = false, sec = sec }
+    function t:kill() self.killed = true end
+    timers[#timers + 1] = t
+    return t
+  end,
+  add_periodic_timer = function(sec, fn)
+    local t = { fn = fn, killed = false, sec = sec }
+    function t:kill() self.killed = true end
+    timers[#timers + 1] = t
+    return t
+  end,
+  get_time = function() now = now + 0.1; return now end,
+  get_mouse_pos = function() return 0, 0 end,
+  msg = { warn = function() end },
+}
+local function flush()
+  local list = timers
+  timers = {}
+  for _, t in ipairs(list) do
+    if not t.killed and (not t.sec or t.sec < 1) then
+      t.fn()
+    elseif not t.killed then
+      timers[#timers + 1] = t
+    end
+  end
+end
+local function fire(k, v)
+  props[k] = v
+  for _, fn in ipairs(prop_observers[k] or {}) do fn(k, v) end
+end
+local utils = require("mp.utils")
+local assdraw = require("mp.assdraw")
+local real_command = require("mp").command
+package.loaded["mp"] = mp
+package.loaded["mp.utils"] = utils
+package.loaded["mp.assdraw"] = assdraw
+dofile(${JSON.stringify(luaScript)})
+
+local snap = {
+  v = 1, sessionId = string.rep("b", 32), generation = 1, trackRev = 1,
+  selection = { title = "Guangya 4K", movie = true, episode = "e1", edition = "v1", finished = false },
+  episodes = { { choiceId = "e1", season = 1, episode = 1, title = "Guangya 4K", minutes = 60, at = 0, hasStill = false } },
+  editions = { { choiceId = "v1", brand = "光鸭云盘", label = "光鸭云盘", quality = "4K", size = "37.4 GB" } },
+  tracks = { { choiceId = "s1", title = "中字", lang = "zh", codec = "SRT", channels = "", external = false, source = "embedded" } },
+}
+script_msgs["mediary.snapshot"](utils.format_json(snap))
+fire("osd-dimensions", { w = 1280, h = 720 })
+fire("duration", 3600)
+flush()
+local hud_mb = overlays[1].data
+
+-- Fallback to demuxer-cache-state["raw-input-rate"] when cache-speed is nil, KB/s formatting
+props["cache-speed"] = nil
+props["demuxer-cache-state"] = { ["raw-input-rate"] = 389519 }
+props["demuxer-cache-duration"] = 2
+-- Simulate paused-for-cache waking HUD while pause=true (must not hide rate as "—")
+props.pause = true
+fire("paused-for-cache", true)
+flush()
+local hud_buf = overlays[1].data
+local hide_while_buffering = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then hide_while_buffering = true end
+end
+
+-- Recover from buffering via periodic telemetry BEFORE observer fires -> must still arm auto-hide timer
+props.pause = false
+props["paused-for-cache"] = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 1 then t.fn() end
+end
+flush()
+local hud_recovered = overlays[1].data
+local hide_after_recover = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then hide_after_recover = true end
+end
+-- Subsequent observer event must be idempotent
+fire("paused-for-cache", false)
+
+-- Let the HUD auto-hide completely, then emit paused-for-cache=true while hidden -> must wake & pin!
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then
+    t.killed = true
+    t.fn()
+  end
+end
+for _ = 1, 10 do
+  now = now + 0.05
+  flush()
+end
+local removed_when_hidden = overlays[1].removed == true
+overlays[1].removed = false
+fire("paused-for-cache", true)
+flush()
+local woke_from_hidden = overlays[1].removed == false and overlays[1].data:find("缓冲中", 1, true) ~= nil
+local hide_while_woken_buf = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then hide_while_woken_buf = true end
+end
+-- Clear buffering while manually paused -> must remain pinned (no 3.2s hide timer)
+fire("pause", true)
+fire("paused-for-cache", false)
+local hide_while_manual_paused = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then hide_while_manual_paused = true end
+end
+-- Clear buffering while playing -> resumes auto-hide
+fire("pause", false)
+fire("paused-for-cache", true)
+fire("paused-for-cache", false)
+local hide_after_woken_recover = false
+for _, t in ipairs(timers) do
+  if not t.killed and t.sec == 3.2 then hide_after_woken_recover = true end
+end
+
+local out = io.open(${JSON.stringify(resultsFile)}, "w")
+out:write(utils.format_json({
+  hasMbRate = hud_mb:find("11.3 MB/s", 1, true) ~= nil,
+  hasBuf7 = hud_mb:find("缓冲 7 s", 1, true) ~= nil,
+  hasKbRate = hud_buf:find("390 KB/s", 1, true) ~= nil,
+  hasBufferingBanner = hud_buf:find("缓冲中", 1, true) ~= nil,
+  hideWhileBuffering = hide_while_buffering,
+  clearedAfterRecover = hud_recovered:find("缓冲中", 1, true) == nil,
+  hideAfterRecover = hide_after_recover,
+  removedWhenHidden = removed_when_hidden,
+  wokeFromHidden = woke_from_hidden,
+  hideWhileWokenBuf = hide_while_woken_buf,
+  hideWhileManualPaused = hide_while_manual_paused,
+  hideAfterWokenRecover = hide_after_woken_recover,
+}))
+out:close()
+real_command("quit")
+`;
+      writeFileSync(harness, harnessCode, "utf8");
+      execFileSync(bundled, ["--no-config", "--load-scripts=no", "--vo=null", "--ao=null", "--mute=yes", "--idle=yes", `--script=${harness}`], {
+        timeout: 8000,
+      });
+      const out = JSON.parse(readFileSync(resultsFile, "utf8")) as Record<string, boolean>;
+      expect(out).toEqual({
+        hasMbRate: true,
+        hasBuf7: true,
+        hasKbRate: true,
+        hasBufferingBanner: true,
+        hideWhileBuffering: false,
+        clearedAfterRecover: true,
+        hideAfterRecover: true,
+        removedWhenHidden: true,
+        wokeFromHidden: true,
+        hideWhileWokenBuf: false,
+        hideWhileManualPaused: false,
+        hideAfterWokenRecover: true,
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it("preserves positive/negative sub-delay across same-episode edition switches and resets on episode/movie change in mediary-osc.lua", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-subdelay-"));
+    try {
+      const luaScript = path.join(cinemaDir, "mediary-osc.lua");
+      const harness = path.join(tmpDir, "harness.lua");
+      const resultsFile = path.join(tmpDir, "results.txt");
+      const harnessCode = `
+local script_msgs = {}
+local props = {
+  platform = "darwin",
+  ["osd-dimensions"] = { w = 1280, h = 720 },
+  duration = 3600,
+  ["time-pos"] = 120,
+  speed = 1.25,
+  volume = 100,
+  mute = false,
+  fullscreen = false,
+  seeking = false,
+  pause = false,
+  sid = 2,
+  aid = 1,
+  ["sub-delay"] = 0,
+  focused = true,
+  osc = false,
+}
+local prop_observers, key_bindings, events, intents = {}, {}, {}, {}
+local mp = {
+  get_script_name = function() return "mediary_osc" end,
+  create_osd_overlay = function()
+    return { res_x = 0, res_y = 0, data = "", z = 0, update = function() end, remove = function() end }
+  end,
+  get_property = function(k) return props[k] end,
+  get_property_number = function(k, def) return type(props[k]) == "number" and props[k] or def end,
+  get_property_bool = function(k, def)
+    if type(props[k]) == "boolean" then return props[k] end
+    return def
+  end,
+  get_property_native = function(k, def) return props[k] ~= nil and props[k] or def end,
+  set_property = function(k, v)
+    if k == "sid" then
+      local nv = v == "no" and false or (tonumber(v) or v)
+      props[k] = nv
+      for _, fn in ipairs(prop_observers[k] or {}) do fn(k, nv) end
+      return
+    end
+    props[k] = v
+  end,
+  set_property_number = function(k, v) props[k] = v end,
+  set_property_bool = function(k, v) props[k] = v end,
+  observe_property = function(name, typ, fn)
+    if type(name) == "function" then return end
+    prop_observers[name] = prop_observers[name] or {}
+    prop_observers[name][#prop_observers[name] + 1] = fn
+  end,
+  unobserve_property = function() end,
+  register_event = function(name, fn) events[name] = fn end,
+  add_hook = function() end,
+  register_script_message = function(name, fn) script_msgs[name] = fn end,
+  commandv = function(cmd, name, json)
+    if cmd == "script-message" and name == "mediary.osc.intent" then intents[#intents + 1] = json end
+  end,
+  add_forced_key_binding = function(key, name, fn) key_bindings[key] = fn end,
+  remove_key_binding = function() end,
+  add_timeout = function() return { kill = function() end } end,
+  add_periodic_timer = function() return { kill = function() end } end,
+  get_time = function() return 10 end,
+  get_mouse_pos = function() return 0, 0 end,
+  msg = { warn = function() end },
+}
+local function fire(k, v)
+  props[k] = v
+  for _, fn in ipairs(prop_observers[k] or {}) do fn(k, v) end
+end
+local utils = require("mp.utils")
+local assdraw = require("mp.assdraw")
+local real_command = require("mp").command
+package.loaded["mp"] = mp
+package.loaded["mp.utils"] = utils
+package.loaded["mp.assdraw"] = assdraw
+dofile(${JSON.stringify(luaScript)})
+
+local sid = string.rep("c", 32)
+local function snap(rev, ep, ed, title, movie)
+  return utils.format_json({
+    v = 1, sessionId = sid, generation = 1, trackRev = rev,
+    selection = { title = title or "Show", movie = movie or false, episode = ep, edition = ed, next = "e2", finished = false },
+    episodes = {
+      { choiceId = "e1", season = 1, episode = 1, title = "Ep 1", minutes = 45, at = 0, hasStill = false },
+      { choiceId = "e2", season = 1, episode = 2, title = "Ep 2", minutes = 45, at = 0, hasStill = false },
+    },
+    editions = {
+      { choiceId = "v1", brand = "123 云盘", label = "123 云盘", quality = "4K", size = "10 GB" },
+      { choiceId = "v2", brand = "光鸭云盘", label = "光鸭云盘", quality = "4K", size = "12 GB" },
+    },
+    tracks = {
+      { choiceId = "s1", title = "内嵌临选", lang = "zh", codec = "ASS", channels = "", external = false, source = "embedded" },
+      { choiceId = "s2", title = "简中", lang = "zh", codec = "ASS", channels = "", external = false, source = "embedded" },
+      { choiceId = "s3", title = "英字", lang = "en", codec = "SRT", channels = "", external = false, source = "embedded" },
+    },
+  })
+end
+script_msgs["mediary.snapshot"](snap(1, "e1", "v1"))
+fire("sid", 2)
+-- 1. Press x (+0.5s), then hot-switch edition v1 -> v2 (same episode), start-file + temp sid=1 -> final sid=3 + snapshot
+key_bindings["x"]()
+local before_pos = props["sub-delay"]
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req1 = utils.parse_json(intents[#intents])
+events["start-file"]()
+local after_start_pos = props["sub-delay"]
+fire("sid", false)
+fire("sid", 1) -- temp auto subtitle must NOT permanently inherit +0.5
+fire("sid", 3) -- attachSubtitlesViaIpc picks final subtitle
+local after_sid_pos = props["sub-delay"]
+script_msgs["mediary.snapshot"](snap(2, "e1", "v2"))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 2, requestId = req1.requestId, state = "applied" }))
+key_bindings["j"]() -- commits +0.5 only to final sid=3, clears pendingSubDelay, moves to "no"
+key_bindings["j"]() -- cycles to temp sid=1 -> must be 0, NOT +0.5!
+local temp_sid1_delay = props["sub-delay"]
+key_bindings["j"]() -- sid=2
+key_bindings["j"]() -- back to sid=3 -> must still be +0.5
+local final_sid3_after_cycle = props["sub-delay"]
+
+-- 1b. Switch edition WITHOUT any intervening sid change event; file-loaded keeps delay provisional until cycle commits offsets[sid]!
+-- Simulate edition switch request before start-file
+key_bindings["x"]() -- +1.0 on sid 3
+key_bindings["v"]()
+key_bindings["UP"]()
+key_bindings["ENTER"]()
+local req1b = utils.parse_json(intents[#intents])
+events["start-file"]()
+-- No sid observer event fired; both editions keep numeric sid=3!
+events["file-loaded"]()
+script_msgs["mediary.snapshot"](snap(3, "e1", "v1"))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 3, requestId = req1b.requestId, state = "applied" }))
+key_bindings["j"]() -- cycle away to "no" (commits +1.0 to sid 3, clears pendingSubDelay)
+key_bindings["j"]() -- s1
+key_bindings["j"]() -- s2
+key_bindings["j"]() -- back to s3
+local after_cycle_same_sid = props["sub-delay"]
+
+-- 1c. Adjust delay during confirmation (needs_choice), then confirm current -> late sid change gets updated delay!
+fire("sid", 2)
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req1c = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({
+  v = 1, sessionId = sid, generation = 1, trackRev = 3,
+  requestId = req1c.requestId, state = "needs_choice", code = "duration", position = 120, duration = 4000,
+}))
+key_bindings["x"]() -- adjust delay to +0.5 while confirming
+key_bindings["DOWN"]() -- select "current"
+key_bindings["ENTER"]()
+local req1c_confirm = utils.parse_json(intents[#intents])
+events["start-file"]()
+fire("sid", false)
+fire("sid", 3) -- late subtitle attachment must receive +0.5, not stale 0!
+local after_confirm_adjust = props["sub-delay"]
+script_msgs["mediary.snapshot"](snap(4, "e1", "v2"))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 4, requestId = req1c_confirm.requestId, state = "applied" }))
+
+-- 2. Set negative delay (-0.5s -> 0.0 -> -0.5s), verify preserved across rollback (2 start-files!)
+key_bindings["z"]()
+key_bindings["z"]()
+key_bindings["v"]()
+key_bindings["UP"]()
+key_bindings["ENTER"]()
+local req2 = utils.parse_json(intents[#intents])
+events["start-file"]()
+events["start-file"]()
+fire("sid", 2)
+local after_rollback_neg = props["sub-delay"]
+script_msgs["mediary.snapshot"](snap(5, "e1", "v2"))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 5, requestId = req2.requestId, state = "failed", code = "restored" }))
+
+-- 2b. Rejected episode request while pendingSubDelay is provisional must NOT wipe the delay before start-file
+fire("sid", 3)
+key_bindings["x"]() -- -0.5 (provisional from rollback) + 0.5 = 0.0
+key_bindings["x"]() -- +0.5 on sid 3
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_ed_keep = utils.parse_json(intents[#intents])
+events["start-file"]()
+fire("sid", 3)
+script_msgs["mediary.snapshot"](snap(6, "e1", "v1"))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 6, requestId = req_ed_keep.requestId, state = "applied" }))
+key_bindings["e"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_ep_busy = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 6, requestId = req_ep_busy.requestId, state = "failed", code = "busy" }))
+key_bindings["j"]() -- commits +0.5 to sid=3, moves to "no"
+key_bindings["j"]() -- s1
+key_bindings["j"]() -- s2
+key_bindings["j"]() -- back to s3 -> must still be +0.5!
+local after_rejected_ep_cycle = props["sub-delay"]
+
+-- 2c. Failed episode switch: prepareSwitch restores 0.8 before rollback start-file,
+-- subtitlesReady finalizes it onto sid=3 so a subsequent external IPC sid=1 change gets 0 (not 0.8)!
+key_bindings["e"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_ep_fail = utils.parse_json(intents[#intents])
+script_msgs["mediary.prepareSwitch"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 6, subDelay = 0.8 }))
+events["start-file"]()
+fire("sid", 1) -- temp auto subtitle
+fire("sid", 3) -- attachSubtitlesViaIpc picks final subtitle
+local rollback_final_sid_before_cycle = props["sub-delay"]
+script_msgs["mediary.snapshot"](snap(7, "e1", "v2"))
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 7 }))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 7, requestId = req_ep_fail.requestId, state = "failed", code = "restored" }))
+-- External mpv/IPC sid switch outside the OSC must NOT inherit sid=3's delay onto temp sid=1
+fire("sid", 1)
+local rollback_temp_sid1_delay = props["sub-delay"]
+fire("sid", 3) -- back to final sid=3 -> must still be 0.8!
+local after_failed_ep_cycle = props["sub-delay"]
+
+-- 2d. Rejected edition request (busy while seeking, no earlier switch) must clear switchSubDelay
+-- so a subsequent automatic next-episode start-file resets sub-delay to 0!
+key_bindings["v"]()
+key_bindings["UP"]()
+key_bindings["ENTER"]()
+local req_ed_busy = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 7, requestId = req_ed_busy.requestId, state = "failed", code = "busy" }))
+events["start-file"]()
+local after_busy_ed_auto_next = props["sub-delay"]
+
+-- 2e. Switching through an edition with NO subtitles clears pending nonzero delay and resets sub-delay to 0
+key_bindings["x"]() -- +0.5 on sid=3 before switching to no-sub edition
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_no_sub = utils.parse_json(intents[#intents])
+events["start-file"]()
+props.sid = false -- mpv reports no selected subtitle, observer hasn't run yet
+script_msgs["mediary.snapshot"](snap(8, "e1", "v1"))
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 8 }))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 8, requestId = req_no_sub.requestId, state = "applied" }))
+local after_no_sub_edition = props["sub-delay"]
+fire("sid", 3) -- later enabling a subtitle must NOT resurrect the stale delay
+local after_later_enable_sid3 = props["sub-delay"]
+
+-- 2f. If subtitlesReady observes a new native SID before its property observer runs,
+-- reconcile the delay for the new track so it does not keep the previous track's offset.
+fire("sid", 1)
+key_bindings["x"]() -- +0.5 on embedded sid=1 (clears pendingSubDelay)
+props.sid = 3 -- native sid switched to external sid=3 before observer fired
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 8 }))
+local native_sid_before_observer_delay = props["sub-delay"]
+
+-- 2f2. Same-SID edition switch with transient sub-delay=0 DURING file replacement (before file-loaded):
+-- subtitlesReady must reapply the preserved delay even when props.sid already equals native sid.
+key_bindings["x"]() -- +0.5 on sid=3
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_late_zero = utils.parse_json(intents[#intents])
+events["start-file"]()
+fire("sub-delay", 0) -- transient 0 reset during file replacement must be ignored
+events["file-loaded"]()
+script_msgs["mediary.snapshot"](snap(9, "e1", "v2"))
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 9 }))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 9, requestId = req_late_zero.requestId, state = "applied" }))
+local same_sid_after_late_zero = props["sub-delay"]
+
+-- 2f3. Explicit sub-delay=0 via mpv/IPC AFTER file-loaded while downloads are pending must be honored!
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_explicit_zero = utils.parse_json(intents[#intents])
+events["start-file"]()
+events["file-loaded"]()
+fire("sub-delay", 0) -- explicit reset to 0 after file-loaded
+script_msgs["mediary.snapshot"](snap(10, "e1", "v1"))
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10 }))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10, requestId = req_explicit_zero.requestId, state = "applied" }))
+local explicit_zero_after_load = props["sub-delay"]
+
+-- 2f4. Adjusting delay with OSC X between file-loaded and automatic SID switch (while awaitingSubCommit)
+-- must stay pending and follow the auto-selected final track instead of resetting to 0!
+events["start-file"]()
+fire("sid", 1) -- temp embedded track
+events["file-loaded"]()
+key_bindings["x"]() -- user sets +0.5 while external subtitle is still downloading
+fire("sid", 3) -- attachSubtitlesViaIpc selects downloaded external track
+local osc_adjust_before_auto_sid = props["sub-delay"]
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10 }))
+
+-- 2f5. prepareSwitch(null) -> prepareSwitch("restore") preserves original offset when sub-delay read failed and episode switch rolled back
+key_bindings["x"]() -- +1.0 on sid=3
+script_msgs["mediary.prepareSwitch"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10, subDelay = utils.null }))
+events["start-file"]() -- failed episode attempt
+script_msgs["mediary.prepareSwitch"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10, subDelay = "restore" }))
+events["start-file"]() -- rollback to original episode
+fire("sid", 3)
+local rollback_restore_sentinel = props["sub-delay"]
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10 }))
+
+-- 2f6. An episode click rejected as busy while an edition switch is already pending
+-- must NOT wipe the pending edition switch's captured switchSubDelay!
+key_bindings["v"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_ed_inflight = utils.parse_json(intents[#intents])
+key_bindings["e"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+local req_ep_colliding = utils.parse_json(intents[#intents])
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10, requestId = req_ep_colliding.requestId, state = "failed", code = "busy" }))
+events["start-file"]()
+fire("sid", 3)
+local busy_ep_kept_ed_delay = props["sub-delay"]
+script_msgs["mediary.subtitlesReady"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10 }))
+script_msgs["mediary.result"](utils.format_json({ v = 1, sessionId = sid, generation = 1, trackRev = 10, requestId = req_ed_inflight.requestId, state = "applied" }))
+
+-- 2g. After subtitlesReady has finished, setting sub-delay=0.9 via IPC while subtitles are off
+-- must NOT create a sticky pendingSubDelay: both sid=1 and sid=2 stay 0.
+fire("sid", false)
+fire("sub-delay", 0.9)
+fire("sid", 1)
+local post_ready_ipc_sid1_delay = props["sub-delay"]
+fire("sid", 2)
+local post_ready_ipc_sid2_delay = props["sub-delay"]
+
+-- 3. Switch episode e1 -> e2 must reset sub-delay to 0 at start-file, AND if the user adjusts
+-- delay between file-loaded and the delayed episode snapshot, that new adjustment must survive!
+key_bindings["e"]()
+key_bindings["DOWN"]()
+key_bindings["ENTER"]()
+events["start-file"]()
+fire("sid", 2)
+local after_ep_switch = props["sub-delay"]
+events["file-loaded"]()
+key_bindings["x"]() -- user adjusts new episode delay to +0.5 before snapshot arrives
+script_msgs["mediary.snapshot"](snap(11, "e2", "v1"))
+local after_ep_delayed_snap_adjust = props["sub-delay"]
+
+-- 4. Set +0.5s again, then switch to a different movie with NO start-file (same episode id "e1", different title) -> resets to 0
+script_msgs["mediary.snapshot"](snap(12, "e1", "v1", "Another Movie", true))
+local after_movie_switch = props["sub-delay"]
+
+local out = io.open(${JSON.stringify(resultsFile)}, "w")
+out:write(utils.format_json({
+  beforePos = before_pos,
+  afterStartPos = after_start_pos,
+  afterSidPos = after_sid_pos,
+  tempSid1Delay = temp_sid1_delay,
+  finalSid3AfterCycle = final_sid3_after_cycle,
+  afterCycleSameSid = after_cycle_same_sid,
+  afterConfirmAdjust = after_confirm_adjust,
+  afterRollbackNeg = after_rollback_neg,
+  afterRejectedEpCycle = after_rejected_ep_cycle,
+  rollbackFinalSidBeforeCycle = rollback_final_sid_before_cycle,
+  rollbackTempSid1Delay = rollback_temp_sid1_delay,
+  afterFailedEpCycle = after_failed_ep_cycle,
+  afterBusyEdAutoNext = after_busy_ed_auto_next,
+  afterNoSubEdition = after_no_sub_edition,
+  afterLaterEnableSid3 = after_later_enable_sid3,
+  nativeSidBeforeObserverDelay = native_sid_before_observer_delay,
+  sameSidAfterLateZero = same_sid_after_late_zero,
+  explicitZeroAfterLoad = explicit_zero_after_load,
+  oscAdjustBeforeAutoSid = osc_adjust_before_auto_sid,
+  rollbackRestoreSentinel = rollback_restore_sentinel,
+  busyEpKeptEdDelay = busy_ep_kept_ed_delay,
+  postReadyIpcSid1Delay = post_ready_ipc_sid1_delay,
+  postReadyIpcSid2Delay = post_ready_ipc_sid2_delay,
+  afterEpSwitch = after_ep_switch,
+  afterEpDelayedSnapAdjust = after_ep_delayed_snap_adjust,
+  afterMovieSwitch = after_movie_switch,
+}))
+out:close()
+real_command("quit")
+`;
+      writeFileSync(harness, harnessCode, "utf8");
+      execFileSync(bundled, ["--no-config", "--load-scripts=no", "--vo=null", "--ao=null", "--mute=yes", "--idle=yes", `--script=${harness}`], {
+        timeout: 8000,
+      });
+      const out = JSON.parse(readFileSync(resultsFile, "utf8")) as Record<string, number>;
+      expect(out).toEqual({
+        beforePos: 0.5,
+        afterStartPos: 0.5,
+        afterSidPos: 0.5,
+        tempSid1Delay: 0,
+        finalSid3AfterCycle: 0.5,
+        afterCycleSameSid: 1,
+        afterConfirmAdjust: 0.5,
+        afterRollbackNeg: -0.5,
+        afterRejectedEpCycle: 0.5,
+        rollbackFinalSidBeforeCycle: 0.8,
+        rollbackTempSid1Delay: 0,
+        afterFailedEpCycle: 0.8,
+        afterBusyEdAutoNext: 0,
+        afterNoSubEdition: 0,
+        afterLaterEnableSid3: 0,
+        nativeSidBeforeObserverDelay: 0,
+        sameSidAfterLateZero: 0.5,
+        explicitZeroAfterLoad: 0,
+        oscAdjustBeforeAutoSid: 0.5,
+        rollbackRestoreSentinel: 1,
+        busyEpKeptEdDelay: 1,
+        postReadyIpcSid1Delay: 0,
+        postReadyIpcSid2Delay: 0,
+        afterEpSwitch: 0,
+        afterEpDelayedSnapAdjust: 0.5,
+        afterMovieSwitch: 0,
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it("sends mediary.subtitlesReady once after deferred/failed/empty subtitle attachment and never from a superseded load", async () => {
+    const runSubtitlesReadyCase = async (mode: "deferred" | "failed" | "empty" | "superseded") => {
+      const localPaths: string[] = [];
+      const localServers: net.Server[] = [];
+      const manager = new MpvPlayerManager();
+      const eventsSent: Array<{ name: string; trackRev: number }> = [];
+      const subAdded: string[] = [];
+      let snapshots: Array<{ sessionId: string; generation: number; trackRev: number }> = [];
+      let activeConn: net.Socket | null = null;
+      const sock = path.join(os.tmpdir(), `mpv-subready-${mode}-${process.pid}.sock`);
+      localPaths.push(sock);
+      let nextEntry = 1;
+      const child = new MiniFakeChild();
+      let resolveFirstSub!: (ok: boolean) => void;
+      const firstSubGate = new Promise<boolean>(r => { resolveFirstSub = r; });
+      try {
+        const server = net.createServer(conn => {
+          conn.on("error", () => {});
+          activeConn = conn;
+          let buf = "";
+          conn.on("data", d => {
+            buf += d.toString("utf8");
+            let nl = buf.indexOf("\n");
+            while (nl >= 0) {
+              const msg = JSON.parse(buf.slice(0, nl)) as { command: unknown[]; request_id: number };
+              buf = buf.slice(nl + 1);
+              if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.snapshot") {
+                snapshots.push(JSON.parse(String(msg.command[3])));
+              }
+              if (msg.command[0] === "script-message-to" && msg.command[2] === "mediary.subtitlesReady") {
+                const payload = JSON.parse(String(msg.command[3])) as { trackRev: number };
+                eventsSent.push({ name: "mediary.subtitlesReady", trackRev: payload.trackRev });
+              }
+              if (msg.command[0] === "sub-add") {
+                subAdded.push(String(msg.command[1]));
+              }
+              if (msg.command[0] === "script-message" && msg.command[1] === "mediary.hello") {
+                conn.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.ready",
+                  JSON.stringify({ v: 1, script: "osc_test", capabilities: ["ass-events", "input", "switch"] })] }) + "\n");
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+              } else if (msg.command[0] === "loadfile") {
+                const id = nextEntry++;
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: { playlist_entry_id: id }, error: "success" }) + "\n");
+                setTimeout(() => {
+                  if (!conn.destroyed) {
+                    conn.write(JSON.stringify({ event: "start-file", playlist_entry_id: id }) + "\n");
+                    conn.write(JSON.stringify({ event: "file-loaded" }) + "\n");
+                    conn.write(JSON.stringify({ event: "playback-restart" }) + "\n");
+                  }
+                }, 5);
+              } else if (msg.command[0] === "get_property" && msg.command[1] === "options/sid") {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: "auto", error: "success" }) + "\n");
+              } else if (msg.command[0] === "get_property" && msg.command[1] === "track-list") {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: [], error: "success" }) + "\n");
+              } else if (msg.command[0] === "get_property" && msg.command[1] === "time-pos") {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: 10, error: "success" }) + "\n");
+              } else if (msg.command[0] === "get_property" && msg.command[1] === "duration") {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: 1400, error: "success" }) + "\n");
+              } else if (msg.command[0] === "get_property" && msg.command[1] === "pause") {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: true, error: "success" }) + "\n");
+              } else {
+                conn.write(JSON.stringify({ request_id: msg.request_id, data: null, error: "success" }) + "\n");
+              }
+              nl = buf.indexOf("\n");
+            }
+          });
+        });
+        localServers.push(server);
+        server.listen(sock);
+        const spawnImpl = ((_bin: string, args: readonly string[]) => {
+          const targetSock = args.find(a => a.startsWith("--input-ipc-server="))!.replace("--input-ipc-server=", "");
+          localPaths.push(targetSock);
+          const proxy = net.createServer(c => {
+            const up = net.connect(sock);
+            c.on("error", () => {});
+            up.on("error", () => {});
+            c.pipe(up).pipe(c);
+          });
+          localServers.push(proxy);
+          proxy.listen(targetSock);
+          return child as unknown as ChildProcess;
+        }) as unknown as typeof import("node:child_process").spawn;
+
+        const base = "http://127.0.0.1:3333/";
+        const localSubtitles = mode === "empty" ? [] : [{
+          id: "lsub_1", displayTitle: "简中", language: "chi", localPath: "/tmp/sub1.srt", ready: firstSubGate,
+        }];
+        const launch = {
+          url: base + "api/playback/local/mov_1?ticket=pt_a.b&MediaSourceId=ms_0",
+          title: "Movie", embyItemId: "mov_1", tmdbId: 1, mediaType: "movie" as const, seasonNumber: 1, episodeNumber: 1,
+          startSeconds: 10, localSubtitles,
+        };
+        const catalog = cinemaCatalog({
+          title: "Movie", autoplayNext: false,
+          episodes: [{
+            itemId: "mov_1", seasonNumber: 1, episodeNumber: 1, title: "Movie", runtimeMinutes: 90, still: null, startSeconds: 0,
+            editions: [
+              { mediaSourceId: "ms_0", storageId: "A", brandLabel: "115", quality: "4K", sizeBytes: 100 },
+              { mediaSourceId: "ms_1", storageId: "B", brandLabel: "夸克", quality: "4K", sizeBytes: 100 },
+            ],
+          }],
+        }, launch, base)!;
+
+        const started: string[] = [];
+        await manager.launch(launch, {
+          binaryPath: bundled,
+          resourcesPath: playerResources,
+          cinemaDir,
+          catalog,
+          playbackPreferences: { speed: 1, subtitles: "zh", subtitleSize: "md" },
+          spawnImpl,
+          onEvent: (ev) => {
+            if (ev.type === "started" && ev.embyItemId) started.push(ev.embyItemId);
+          },
+          resolveCinemaTrack: async (target) => ({
+            track: {
+              url: `${base}api/playback/local/mov_1?ticket=pt_a.b&MediaSourceId=${target.edition.mediaSourceId}&strictSource=1`,
+              title: "Movie", embyItemId: "mov_1", tmdbId: 1, mediaType: "movie", seasonNumber: 1, episodeNumber: 1,
+              knownDurationSeconds: 1400, localSubtitles: [],
+            },
+          }),
+        });
+        await vi.waitFor(() => expect(started).toContain("mov_1"));
+        await vi.waitFor(() => expect(snapshots.length).toBeGreaterThanOrEqual(1));
+        activeConn!.write(JSON.stringify({ event: "property-change", name: "duration", data: 1400 }) + "\n");
+        activeConn!.write(JSON.stringify({ event: "property-change", name: "time-pos", data: 10 }) + "\n");
+        if (mode === "empty") {
+          await vi.waitFor(() => expect(eventsSent).toHaveLength(1));
+          expect(eventsSent[0]).toEqual({ name: "mediary.subtitlesReady", trackRev: 1 });
+        } else if (mode === "deferred") {
+          await new Promise(r => setTimeout(r, 40));
+          expect(eventsSent).toHaveLength(0);
+          resolveFirstSub(true);
+          await vi.waitFor(() => expect(eventsSent).toHaveLength(1));
+          expect(subAdded).toEqual(["/tmp/sub1.srt"]);
+          expect(eventsSent[0]).toEqual({ name: "mediary.subtitlesReady", trackRev: 1 });
+        } else if (mode === "failed") {
+          await new Promise(r => setTimeout(r, 40));
+          expect(eventsSent).toHaveLength(0);
+          resolveFirstSub(false);
+          await vi.waitFor(() => expect(eventsSent).toHaveLength(1));
+          expect(subAdded).toEqual([]);
+          expect(eventsSent[0]).toEqual({ name: "mediary.subtitlesReady", trackRev: 1 });
+        } else {
+          // Superseded load: switch edition while rev 1 subtitle is still deferred.
+          await new Promise(r => setTimeout(r, 20));
+          expect(eventsSent).toHaveLength(0);
+          const s1 = snapshots.at(-1)!;
+          activeConn!.write(JSON.stringify({ event: "client-message", args: ["mediary.osc.intent", JSON.stringify({
+            v: 1, sessionId: s1.sessionId, generation: s1.generation, trackRev: s1.trackRev, requestId: 1, kind: "edition", choiceId: "v2",
+          })] }) + "\n");
+          await vi.waitFor(() => expect(eventsSent).toHaveLength(1));
+          expect(eventsSent[0]!.trackRev).toBe(2);
+          // Now resolve superseded rev 1's subtitle download: must NOT emit a stale readiness event!
+          resolveFirstSub(true);
+          await new Promise(r => setTimeout(r, 40));
+          expect(eventsSent).toHaveLength(1);
+          expect(subAdded).toEqual([]);
+        }
+        await manager.stop({ cutoff: true });
+        snapshots = [];
+      } finally {
+        for (const s of localServers) s.close();
+        for (const p of localPaths) { try { rmSync(p, { force: true }); } catch {} }
+      }
+    };
+
+    for (const mode of ["deferred", "failed", "empty", "superseded"] as const) {
+      await runSubtitlesReadyCase(mode);
+    }
+  }, 20000);
 });

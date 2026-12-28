@@ -1552,7 +1552,6 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
       const parts: Part[] = [];
       let nextByte = clientStart;
       let delivered = 0;
-      let readBytes = 0;
       const owner = Symbol();
       if (canReuse && !edge && !window.prefix && !window.draft && clientStart >= MKV_EDGE_BYTES &&
           clientStart < size - MKV_EDGE_BYTES && totalResponseBytes >= REPLAY_PREFIX_BYTES && window.pin(expectedEtag)) {
@@ -1623,15 +1622,9 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         let sample: ReturnType<typeof setTimeout> | undefined;
         let replacing = false;
         let finished = false;
-        // A 115 socket can dribble bytes for seconds while its sibling fills
-        // the entire window. Reconnect that range alone at the first unread
-        // byte. Don't wait for a new signed URL or disturb the healthy socket.
-        const compareLanes = pan115 && !attempt.retried && !attempt.redirect;
-        let sampleLeft = compareLanes ? 800 : SLOW_GRACE_MS;
+        let sampleLeft = SLOW_GRACE_MS;
         let sampleSince = 0;
-        let baseline: number | undefined = compareLanes ? part.received : undefined;
-        let siblingBytes = readBytes - part.received;
-        let slowSamples = 0;
+        let baseline: number | undefined;
         const pauseSpeed = () => {
           if (!sample) return;
           clearTimeout(sample);
@@ -1641,21 +1634,12 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         const sampleSpeed = () => {
           sample = undefined;
           if (signal.aborted || !output.desiredSize || part.start + part.received > part.end) return;
-          if (compareLanes) {
-            const progress = part.received - (baseline ?? 0);
-            const other = readBytes - part.received;
-            if (progress < 2 * DESKTOP_SMALL_RANGE && other - siblingBytes > Math.max(2 * DESKTOP_SMALL_RANGE, 2 * progress) &&
-                part.end - part.start - part.received >= DESKTOP_SMALL_RANGE) {
-              timeout = new SlowRangeError("Upstream CDN range lagged behind its peer");
-              cancel(timeout);
-              return;
-            }
-            siblingBytes = other;
-            slowSamples = progress < SLOW_BYTES_PER_SECOND * 0.8 ? slowSamples + 1 : 0;
-          }
-          if ((compareLanes && slowSamples >= 4 && part.received > 0) ||
-              (!compareLanes && baseline !== undefined && part.received > baseline &&
-               part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000)) {
+          // Only evict a genuinely crawling lane (below SLOW_BYTES_PER_SECOND over SLOW_SAMPLE_MS
+          // after SLOW_GRACE_MS). Post-first-byte stalls belong to DESKTOP_IDLE_MS so cached
+          // redirects fall back to the origin redirector before spending the link-renewal retry.
+          // Never kill a healthy socket merely because its peer burst ahead.
+          if (baseline !== undefined && part.received > baseline &&
+              part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000) {
             const edge = attempt.redirect ?? attempt.terminal;
             if (edge) evict(attempt.link, edge);
             // A slow connection still delivers bytes. Keep it until a
@@ -1670,7 +1654,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
           }
           baseline = part.received;
           sampleSince = Date.now();
-          sampleLeft = compareLanes ? 800 : SLOW_SAMPLE_MS;
+          sampleLeft = SLOW_SAMPLE_MS;
           sample = setTimeout(sampleSpeed, sampleLeft);
         };
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1767,7 +1751,6 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
               part.buffer ??= new Uint8Array(span);
               part.buffer.set(value, part.received);
             }
-            readBytes += value.byteLength;
             part.received += value.byteLength;
           }
           throw signal.reason;
@@ -1834,6 +1817,13 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
           if (head?.done) {
             releaseBuffer(head);
             parts.shift();
+          }
+          // A promoted head streams directly to output once its buffered prefix
+          // has been drained by the consumer; free its tail reservation so the
+          // sibling lane never starves behind the 48 MiB budget.
+          const currentHead = parts[0];
+          if (currentHead && !currentHead.buffer && currentHead.release) {
+            releaseBuffer(currentHead);
           }
           if (parsingHeader && delivered && nextByte <= clientEnd) {
             probeTimer ??= setTimeout(() => { parsingHeader = false; flush(); }, 60);

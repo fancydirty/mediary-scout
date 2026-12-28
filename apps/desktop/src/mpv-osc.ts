@@ -347,6 +347,16 @@ export class CinemaOsc {
     void this.send("mediary.result", { requestId, ...result }).catch(() => {});
   }
 
+  async prepareSwitch(subDelay: number | "restore" | null) {
+    if (!this.script) return;
+    await this.send("mediary.prepareSwitch", { subDelay });
+  }
+
+  subtitlesReady() {
+    if (!this.script) return;
+    void this.send("mediary.subtitlesReady", {}).catch(() => {});
+  }
+
   private async send(name: string, payload: object) {
     try {
       await this.ipc.sendCommand(["script-message-to", this.script, name, JSON.stringify({ ...this.stamp(), ...payload })], 1500);
