@@ -548,6 +548,88 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(test.f.devices.size).toBe(1);
   });
 
+  it("refuses a new credential rotation once leave starts, even before the partition is purged", async () => {
+    const { home } = await setup();
+    await home.start();
+    let release!: () => void;
+    const block = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const original = home.s["client"].bind(home.s);
+    vi.spyOn(home.s as unknown as { client(): ReturnType<typeof original> }, "client").mockImplementation(async () => {
+      entered();
+      await block;
+      return original();
+    });
+    const signal = home.s.signal;
+    const leaving = home.s.action({ op: "leave" });
+    await started;
+    const exchange = vi.fn(async () => true);
+    try {
+      await expect(home.s.duringCredentialRotation(exchange, signal)).rejects.toMatchObject({ code: "busy" });
+      expect(exchange).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await leaving;
+    }
+  });
+
+  it("shares a single GuangYa grant across simultaneous 401s in the same and different executors", async () => {
+    const { repo, runtime, driveFetch } = await setup();
+    await repo.upsertConnectedStorage({ id: "cs_gy_play", accountId, provider: "guangya", providerUid: "gy-play",
+      label: "drive", rootCid: "r", moviesCid: "m", tvCid: "t", animeCid: "a", createdAt: time,
+      payload: { accessToken: "expired", refreshToken: "single-use", deviceId: "pinned" } });
+    const drive = (await repo.listConnectedStorages(accountId))[0]!;
+    let rotations = 0;
+    driveFetch(async (url, init) => {
+      if (url.pathname === "/v1/auth/token") {
+        rotations++;
+        return rotations === 1 ? Response.json({ access_token: "fresh", refresh_token: "rotated" })
+          : Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      if (new Headers(init?.headers).get("authorization") !== "Bearer fresh") return Response.json({}, { status: 401 });
+      expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+        accessToken: "fresh", refreshToken: "rotated", deviceId: "pinned", meta: { credentialEpoch: 2 },
+      });
+      return Response.json({ data: { signedURL: "https://cdn.guangyapan.com/movie.mkv" } });
+    });
+    const a = runtime.createPlaybackExecutorForStorage(drive);
+    const b = runtime.createScanExecutorForStorage(drive);
+    const late = runtime.createPlaybackExecutorForStorage(drive);
+    const results = await Promise.allSettled([a, a, b].map((executor, i) => executor.getDownloadUrl!({ fileId: String(i + 1) })));
+    expect(rotations).toBe(1);
+    expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+    await expect(late.getDownloadUrl!({ fileId: "4" })).resolves.toMatchObject({ url: "https://cdn.guangyapan.com/movie.mkv" });
+    expect(rotations).toBe(1);
+  });
+
+  it("tries a late peer pair first and rotates its grant once when that pair has also expired", async () => {
+    const { repo, runtime, driveFetch } = await setup();
+    const row = { id: "cs_late", accountId, provider: "guangya", providerUid: "late", label: "drive",
+      rootCid: "r", moviesCid: "m", tvCid: "t", animeCid: "a", createdAt: time,
+      payload: { accessToken: "a1", refreshToken: "r1", deviceId: "pinned", meta: { credentialEpoch: 1 } } };
+    await repo.upsertConnectedStorage(row);
+    const storage = runtime.createPlaybackExecutorForStorage((await repo.listConnectedStorages(accountId))[0]!);
+    await repo.upsertConnectedStorage({ ...row,
+      payload: { ...row.payload, accessToken: "a2", refreshToken: "r2", meta: { credentialEpoch: 2 } } });
+    const requests: string[] = [];
+    driveFetch(async (url, init) => {
+      if (url.pathname === "/v1/auth/token") {
+        requests.push(JSON.parse(String(init?.body)).refresh_token);
+        return Response.json({ access_token: "a3", refresh_token: "r3" });
+      }
+      const bearer = new Headers(init?.headers).get("authorization")!;
+      requests.push(bearer);
+      return bearer === "Bearer a3" ? Response.json({ data: { signedURL: "https://cdn.guangyapan.com/movie.mkv" } })
+        : Response.json({}, { status: 401 });
+    });
+    await storage.getDownloadUrl!({ fileId: "1" });
+    expect(requests).toEqual(["Bearer a1", "Bearer a2", "r2", "Bearer a3"]);
+    expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+      accessToken: "a3", refreshToken: "r3", meta: { credentialEpoch: 3 },
+    });
+  });
+
   it("does not freeze a newer credential that arrived during the explicit probe", async () => {
     const { repo, runtime, driveFetch } = await setup();
     const drive = { id: "cs_guangya", accountId, provider: "guangya", providerUid: "retry-race", label: "brand",
@@ -639,10 +721,11 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     });
     const result = await runtime.testConnection(accountId, id);
     expect(probes).toEqual(["Bearer refreshed-access", "Bearer peer-access"]);
-    expect(result).toMatchObject({ ok: peerTokenValid, status: peerTokenValid ? "active" : "frozen" });
+    expect(result).toMatchObject({ ok: peerTokenValid, status: "active" });
+    if (!peerTokenValid) expect(result.message).toContain("主机");
     if (peerTokenValid) expect(result.message).toContain("并验证连接正常");
     expect(await repo.findConnectedStorageByUid("guangya", "uid")).toMatchObject({ status: result.status,
-      frozenAt: peerTokenValid ? null : expect.any(String), payload: { refreshToken: "peer-refresh", meta: { credentialEpoch: 3 } } });
+      frozenAt: null, payload: { refreshToken: "peer-refresh", meta: { credentialEpoch: 3 } } });
   });
 
   it.each(["evicted", "wiping"] as const)("preserves explicit %s accountState while local lease and passEnd are still unexpired", async state => {

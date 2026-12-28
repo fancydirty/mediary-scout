@@ -32,6 +32,255 @@ describe("desktop revocable Range pipeline", () => {
   beforeEach(() => { vi.stubEnv("MEDIA_TRACK_DESKTOP", "1"); });
   afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it.each(["bytes=0-", "bytes=100-1048675"])("keeps %s on a single 512 KiB probe until 64 KiB has actually drained", async rangeHeader => {
+    const start = rangeHeader === "bytes=0-" ? 0 : 100;
+    const calls: number[][] = [];
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      calls.push([a, b]);
+      return partial(a, b, 106 * 1024 * MiB, new ReadableStream({
+        start(c) { c.enqueue(new Uint8Array(4096)); c.enqueue(new Uint8Array(60 * 1024)); },
+      }));
+    }, "pan115", "?c=2");
+    const response = await streamProxiedDownload({ ...input, rangeHeader, chunkSizeBytes: 8 * MiB });
+    const reader = response.body!.getReader();
+    try {
+      await tick();
+      expect(calls).toEqual([[start, start + MiB / 2 - 1]]);
+      expect((await reader.read()).value?.length).toBe(4096);
+      await tick();
+      expect(input.limiter.activeCount(key)).toBe(1);
+      expect(calls).toHaveLength(1);
+      expect((await reader.read()).value?.length).toBe(60 * 1024);
+      await tick();
+      expect(calls).toHaveLength(2);
+      expect(input.limiter.activeCount(key)).toBe(2);
+    } finally { await reader.cancel(); }
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("releases the 115 probe for immediate index and resume seeks, and cuts off all sockets on revoke", async () => {
+    const total = 106 * 1024 * MiB;
+    const starts: number[] = [];
+    let open = 0;
+    let peak = 0;
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      starts.push(a);
+      peak = Math.max(peak, ++open);
+      return partial(a, Math.min(b, total - 1), total, new ReadableStream({
+        start(c) { c.enqueue(new Uint8Array(4096)); },
+        cancel() { open--; },
+      }));
+    }, "pan115", "?c=2");
+    const ac = new AbortController();
+    for (const offset of [0, total - 65536, 32 * MiB]) {
+      const result = await streamProxiedDownload({ ...input, signal: ac.signal, chunkSizeBytes: 8 * MiB, rangeHeader: "bytes=" + offset + "-" });
+      const reader = result.body!.getReader();
+      expect((await reader.read()).value?.length).toBe(4096);
+      if (offset === 32 * MiB) ac.abort();
+      else await reader.cancel();
+      await tick();
+      expect(open).toBe(0);
+      expect(input.limiter.activeCount(key)).toBe(0);
+    }
+    expect(starts).toEqual([0, total - 65536, 32 * MiB, 34 * MiB]);
+    expect(peak).toBe(2);
+  });
+
+  it.each([["pan115", 6, 2], ["quark", 8, 3]] as const)("fills only the %s window behind a blocked seek", async (provider, width, cap) => {
+    const calls: number[][] = [];
+    let peak = 0;
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      calls.push([a, b]);
+      peak = Math.max(peak, input.limiter.activeCount(key));
+      return partial(a, b, 106 * 1024 * MiB, a === MiB ? new ReadableStream() : new Uint8Array(b - a + 1));
+    }, provider, "?c=8");
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=" + MiB + "-", chunkSizeBytes: 8 * MiB });
+    try {
+      await tick();
+      expect(calls).toEqual(Array.from({ length: width }, (_, i) => [(1 + 2 * i) * MiB, (3 + 2 * i) * MiB - 1]));
+      expect(peak).toBe(cap);
+    } finally { await response.body!.cancel(); }
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("evicts a 100 KiB/s edge once and resumes the unread suffix at more than twice its rate", async () => {
+    vi.useFakeTimers();
+    const total = 2 * MiB + 1;
+    let offset = 1;
+    const calls: number[] = [];
+    const input = request(async (url, init) => {
+      const [a, b] = range(init);
+      calls.push(a);
+      if (url.includes("fresh")) return partial(a, b, total, new Uint8Array(b - a + 1).fill(7));
+      return partial(a, b, total, new ReadableStream({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (init.signal!.aborted) return;
+          const size = Math.min(10240, b - offset + 1);
+          c.enqueue(new Uint8Array(size).fill(7));
+          offset += size;
+          if (offset > b) c.close();
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115", "?c=2");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=2" });
+    const start = Date.now();
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-", chunkSizeBytes: 2 * MiB });
+    const result = response.arrayBuffer().then(data => ({ data, elapsed: Date.now() - start }));
+    await vi.advanceTimersByTimeAsync(22_000);
+    const { data, elapsed } = await result;
+    expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([1, offset]);
+    expect(elapsed).toBeGreaterThanOrEqual(4500);
+    expect(data.byteLength * 1000 / elapsed).toBeGreaterThan(200 * 1024);
+    expect(Buffer.compare(Buffer.from(data), Buffer.alloc(total - 1, 7))).toBe(0);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("keeps the head and newly scheduled tails alive when an optional link renewal rejects", async () => {
+    vi.useFakeTimers();
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      if (a > 1) {
+        if (a === 9) await new Promise(resolve => setTimeout(resolve, 4700));
+        return partial(a, b, 25, Uint8Array.from({ length: 8 }, (_, i) => a + i));
+      }
+      let n = a;
+      return partial(a, b, 25, new ReadableStream({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          if (init.signal!.aborted) return;
+          c.enqueue(Uint8Array.of(n++));
+          if (n > b) c.close();
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115");
+    input.resolveFreshLink.mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      throw new Error("temporary API failure");
+    });
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-", chunkSizeBytes: 8 });
+    const body = response.arrayBuffer().then(buffer => Array.from(new Uint8Array(buffer)), String);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(await body).toEqual(Array.from({ length: 24 }, (_, i) => i + 1));
+    expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("continues reading a progressing edge if its replacement link cannot be obtained", async () => {
+    vi.useFakeTimers();
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      let next = a;
+      return partial(a, b, 9, new ReadableStream({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          if (init.signal!.aborted) return;
+          c.enqueue(Uint8Array.of(next++));
+          if (next > b) c.close();
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115");
+    input.resolveFreshLink.mockRejectedValue(new Error("drive temporarily unavailable"));
+    const res = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-", chunkSizeBytes: 8 });
+    const body = res.arrayBuffer().then(x => Array.from(new Uint8Array(x)), String);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(await body).toEqual([1,2,3,4,5,6,7,8]);
+    expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("accumulates active slow reads across short queue pauses", async () => {
+    vi.useFakeTimers();
+    const input = request(async (url, init) => {
+      const [a, b] = range(init);
+      if (url.includes("fresh")) return partial(a, b, 13, new Uint8Array(b - a + 1));
+      return partial(a, b, 13, new ReadableStream({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 900));
+          if (!init.signal!.aborted) c.enqueue(Uint8Array.of(1));
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh" });
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-", chunkSizeBytes: 12 });
+    const reader = response.body!.getReader();
+    try {
+      for (let i = 0; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await reader.read();
+      }
+      expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    } finally { await reader.cancel(); }
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("releases a stalled tail without requesting a new link during a pause", async () => {
+    vi.useFakeTimers();
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      return partial(a, b, 9, new ReadableStream({
+        start(c) { if (a === 1) c.enqueue(Uint8Array.of(1)); },
+      }));
+    }, "pan115");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=2" });
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-" });
+    try {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(input.resolveFreshLink).not.toHaveBeenCalled();
+      expect(input.limiter.activeCount(key)).toBe(1);
+    } finally { await response.body!.cancel().catch(() => {}); }
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("allows the second slow but progressing edge to finish without a second retry", async () => {
+    vi.useFakeTimers();
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      let pos = a;
+      return partial(a, b, 13, new ReadableStream({
+        async pull(c) {
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          if (init.signal!.aborted) return;
+          c.enqueue(Uint8Array.of(pos++));
+          if (pos > b) c.close();
+        },
+      }, { highWaterMark: 0 }));
+    }, "pan115");
+    input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=2" });
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=1-", chunkSizeBytes: 12 });
+    const body = response.arrayBuffer().then(data => Array.from(new Uint8Array(data)), String);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await body).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+    expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect(input.limiter.activeCount(key)).toBe(0);
+  });
+
+  it("shares the 24 MiB read-ahead budget across competing files and restores it after cancel", async () => {
+    const limiter = new UpstreamConcurrencyLimiter();
+    const counts = [0, 0, 0];
+    const open = async (id: number) => {
+      const input = request(async (_, init) => {
+        const [a, b] = range(init);
+        counts[id] = counts[id]! + 1;
+        return partial(a, b, 64 * MiB, a === 1 ? new ReadableStream() : new Uint8Array(b - a + 1));
+      });
+      const response = await streamProxiedDownload({ ...input, limiter, fileId: String(id), rangeHeader: "bytes=1-", chunkSizeBytes: 2 * MiB });
+      await tick();
+      return response;
+    };
+    const first = await open(0);
+    const second = await open(1);
+    try { expect(counts).toEqual([8, 6, 0]); }
+    finally { await first.body!.cancel(); await second.body!.cancel(); }
+    const last = await open(2);
+    try { expect(counts[2]).toBe(8); }
+    finally { await last.body!.cancel(); }
+  });
+
   it("overlaps both handshake and body reads without delaying the first byte", async () => {
     vi.useFakeTimers();
     const payload = new Uint8Array(12 * MiB);
@@ -77,16 +326,16 @@ describe("desktop revocable Range pipeline", () => {
       return { elapsed, peak };
     }
     const serial = await transfer("pan115", "?c=1");
-    expect(serial).toEqual({ elapsed: 1800, peak: 1 });
-    // Speculation starts only after the first 50 ms handshake validates total size and ETag.
+    expect(serial).toEqual({ elapsed: 1850, peak: 1 });
+    // The smaller first range adds a handshake. Prefetch waits for 64 KiB of downstream reads.
     for (const query of ["?c=2", ""]) {
       const two = await transfer("pan115", query);
       expect(two.peak).toBe(2);
-      expect(two.elapsed).toBeLessThanOrEqual(serial.elapsed / 2 + 50);
+      expect(two.elapsed).toBeLessThanOrEqual(serial.elapsed / 2 + 100);
     }
     const three = await transfer("quark", "");
     expect(three.peak).toBe(3);
-    expect(three.elapsed).toBeLessThanOrEqual(serial.elapsed / 3 + 50);
+    expect(three.elapsed).toBeLessThanOrEqual(serial.elapsed / 3 + 100);
   });
 
   it("stitches exact random spans across out-of-order completions, short tails and large offsets", async () => {
@@ -123,8 +372,9 @@ describe("desktop revocable Range pipeline", () => {
       return partial(a, b, 106 * 1024 * MiB, new ReadableStream<Uint8Array>({
         pull(c) {
           pulls++;
-          c.enqueue(new Uint8Array(MiB));
-          left -= MiB;
+          const bytes = Math.min(left, MiB);
+          c.enqueue(new Uint8Array(bytes));
+          left -= bytes;
           if (!left) c.close();
         },
       }, { highWaterMark: 0 }));
@@ -134,9 +384,9 @@ describe("desktop revocable Range pipeline", () => {
       await tick();
       await tick();
       expect(ranges).toEqual(desktop
-        ? [[0, 8 * MiB - 1], [8 * MiB, 16 * MiB - 1], [16 * MiB, 24 * MiB - 1]]
+        ? [[0, MiB / 2 - 1]]
         : [[0, 16 * MiB - 1]]);
-      expect(pulls).toBe(desktop ? 17 : 1);
+      expect(pulls).toBe(1);
     } finally { await res.body!.cancel(); }
   });
 
@@ -155,7 +405,7 @@ describe("desktop revocable Range pipeline", () => {
         cancel() { return new Promise<void>(resolve => cancels.push(() => { open--; resolve(); })); },
       }));
     }, "pan115", `?c=${cap}`);
-    const original = await streamProxiedDownload(input);
+    const original = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
     const reader = original.body!.getReader();
     await reader.read();
     await tick();
@@ -195,14 +445,14 @@ describe("desktop revocable Range pipeline", () => {
         const [a, b] = range(init);
         signals.push(init.signal!);
         const blocked = () => new ReadableStream<Uint8Array>({ cancel() { cancelled++; } });
-        if (!a) return partial(a, b, 80, blocked());
+        if (a === 4) return partial(a, b, 80, blocked());
         if (failure === "redirect") return new Response(null, { status: 302, headers: { location: "https://127.0.0.1/" } });
         if (failure === "status") return new Response(blocked(), { status: 503 });
         if (failure === "truncated" || failure === "overflow") return partial(a, b, 80, failure === "truncated" ? "abc" : "abcde");
         const shift = failure === "range" ? 1 : 0;
         return partial(a + shift, b + shift, 80, blocked(), failure === "etag" ? '"v2"' : '"v1"');
       }, "pan115", "?c=2");
-      const res = await streamProxiedDownload(input);
+      const res = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
       await tick();
       try {
         expect(signals).toHaveLength(2);
@@ -223,7 +473,7 @@ describe("desktop revocable Range pipeline", () => {
       const [a, b] = range(init);
       const fresh = url.includes("fresh");
       ranges.push(`${fresh ? "new" : "old"}:${a}`);
-      if (a && !fresh) return new Response("expired", { status: a === 4 ? 403 : 412 });
+      if (a > 4 && !fresh) return new Response("expired", { status: a === 8 ? 403 : 412 });
       active++;
       if (fresh) freshPeak = Math.max(freshPeak, active);
       return partial(a, b, data.length, new ReadableStream<Uint8Array>({
@@ -236,11 +486,11 @@ describe("desktop revocable Range pipeline", () => {
       }));
     }, "uc", "?c=3");
     input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=1" });
-    const res = await streamProxiedDownload(input);
-    expect(await res.text()).toBe(data);
+    const res = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
+    expect(await res.text()).toBe(data.slice(4));
     expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
     expect(freshPeak).toBe(1);
-    expect(ranges).toEqual(["old:0", "old:4", "old:8", "new:4", "new:8", "new:12", "new:16", "new:20"]);
+    expect(ranges).toEqual(["old:4", "old:8", "old:12", "new:8", "new:12", "new:16", "new:20"]);
     expect(input.limiter.activeCount(key)).toBe(0);
   });
 
@@ -278,13 +528,13 @@ describe("desktop revocable Range pipeline", () => {
     const signals: AbortSignal[] = [];
     const input = request(async (_url, init) => {
       signals.push(init.signal!);
-      if (signals.length === 1) return partial(0, 3, 80, new ReadableStream());
+      if (signals.length === 1) return partial(4, 7, 80, new ReadableStream());
       return new Promise<Response>((_, reject) => {
         init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
       });
     }, "pan115", "?c=2");
     const release = await input.limiter.acquire(key, 2);
-    const response = await streamProxiedDownload({ ...input, signal: revoke.signal });
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-", signal: revoke.signal });
     await tick();
     expect(signals).toHaveLength(1);
     if (stage === "headers") {
@@ -338,7 +588,21 @@ describe("desktop revocable Range pipeline", () => {
     expect(input.limiter.activeCount(key)).toBe(0);
   });
 
-  it("allows a whole 200 only when probing a full GET of unknown size", async () => {
+  it("accepts a complete known-size desktop GET when the CDN ignores the optional probe", async () => {
+    const input = request(async () => new Response(new Uint8Array(MiB), { headers: { "Content-Length": String(MiB) } }));
+    const full = { ...input, chunkSizeBytes: 2 * MiB, link: { ...input.link, fileSize: MiB } };
+    const response = await streamProxiedDownload({ ...full, rangeHeader: null });
+    expect(response.status).toBe(200);
+    expect((await response.arrayBuffer()).byteLength).toBe(MiB);
+    expect((await streamProxiedDownload(full)).status).toBe(502);
+    for (const n of [MiB, MiB - 1, MiB + 1]) {
+      const noLength = await streamProxiedDownload({ ...full, rangeHeader: null, fetchImpl: async () => new Response(new Uint8Array(n)) });
+      if (n === MiB) expect((await noLength.arrayBuffer()).byteLength).toBe(n);
+      else await expect(noLength.arrayBuffer()).rejects.toThrow("size mismatch");
+    }
+  });
+
+  it("allows a whole 200 when probing an unknown-size full GET", async () => {
     const input = request(async () => new Response("video"));
     const full = await streamProxiedDownload({ ...input, rangeHeader: null });
     expect(full.status).toBe(200);
@@ -353,13 +617,13 @@ describe("desktop revocable Range pipeline", () => {
     const input = request(async (url, init) => {
       const [a, b] = range(init);
       seen.push(`${a}:${url.endsWith("c=1")}`);
-      if (a && !url.endsWith("c=1")) return new Response("expired", { status: 403 });
-      return partial(a, b, 8, a ? "efgh" : "abcd");
+      if (a > 4 && !url.endsWith("c=1")) return new Response("expired", { status: 403 });
+      return partial(a, b, 12, a > 4 ? "efgh" : "abcd");
     });
     input.resolveFreshLink.mockResolvedValue({ ...input.link, url: "https://cdn.example/fresh?c=1" });
-    const response = await streamProxiedDownload(input);
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
     await vi.advanceTimersByTimeAsync(45_000);
-    expect(seen).toEqual(["0:false", "4:false"]);
+    expect(seen).toEqual(["4:false", "8:false"]);
     expect(input.limiter.activeCount(key)).toBe(1);
     expect(await response.text()).toBe("abcdefgh");
     expect(input.resolveFreshLink).toHaveBeenCalledTimes(1);
@@ -386,14 +650,14 @@ describe("desktop revocable Range pipeline", () => {
     let tail!: ReadableStreamDefaultController<Uint8Array>;
     const input = request(async (_url, init) => {
       const [a, b] = range(init);
-      return partial(a, b, 8, new ReadableStream({
+      return partial(a, b, 12, new ReadableStream({
         start(c) {
-          if (a) { tail = c; c.enqueue(new TextEncoder().encode("ef")); }
+          if (a > 4) { tail = c; c.enqueue(new TextEncoder().encode("ef")); }
           else first = c;
         },
       }));
     }, "pan115");
-    const response = await streamProxiedDownload(input);
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
     const reader = response.body!.getReader();
     await vi.advanceTimersByTimeAsync(1);
     first.enqueue(new TextEncoder().encode("abcd"));
@@ -463,15 +727,15 @@ describe("desktop revocable Range pipeline", () => {
     vi.useFakeTimers();
     const input = request(async (url, init) => {
       const [a, b] = range(init);
-      if (!a) return partial(0, 3, 8, "abcd");
+      if (a === 4) return partial(4, 7, 12, "abcd");
       if (!url.includes("new")) return new Response(null, { status: 403 });
       expect(url).toContain("new2");
-      return partial(a, b, 8, "efgh");
+      return partial(a, b, 12, "efgh");
     }, "pan115", "?c=2");
     for (const id of [1, 2]) input.resolveFreshLink.mockResolvedValueOnce({
       ...input.link, url: `https://cdn.example/new${id}?c=1`, ttlMs: 30_000,
     });
-    const response = await streamProxiedDownload(input);
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
     await vi.advanceTimersByTimeAsync(45_000);
     expect(await response.text()).toBe("abcdefgh");
     expect(input.resolveFreshLink).toHaveBeenCalledTimes(2);
@@ -517,12 +781,12 @@ describe("desktop revocable Range pipeline", () => {
     let close!: () => void;
     const input = request(async (_url, init) => {
       const [a] = range(init);
-      if (!a) return partial(0, 3, 8, "abcd");
+      if (a === 4) return partial(4, 7, 12, "abcd");
       return new Response(new ReadableStream({
         cancel() { return new Promise<void>(resolve => { close = resolve; }); },
       }), { status: 302, headers: { location: "https://cdn.example/next" } });
     }, "pan115");
-    const response = await streamProxiedDownload(input);
+    const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-" });
     await vi.advanceTimersByTimeAsync(1);
     let returned = false;
     const finished = mode === "seek" ? response.body!.cancel().then(() => { returned = true; })

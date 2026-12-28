@@ -2486,6 +2486,30 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(got.map((n) => n.id)).toEqual(["notification_1"]);
       });
 
+      it("scopes the latest patrol receipt by account and season across drives", async () => {
+        const repo = await fresh();
+        const snapshot = workflowPersistenceFixture();
+        await repo.saveWorkflowRunSnapshot({ ...snapshot, connectedStorageId: "cs_notif" });
+        const trackedSeasonId = snapshot.workflowRun.trackedSeasonId;
+        await repo.saveWorkflowRunSnapshot({
+          ...snapshot, connectedStorageId: "second",
+          workflowRun: { ...snapshot.workflowRun, id: "later" },
+          notifications: [{ ...snapshot.notifications[0]!, id: "second-notice", workflowRunId: "later", createdAt: snapshot.notifications[0]!.createdAt }],
+          decisions: [], resourceSnapshots: [], transferAttempts: [],
+        });
+        await repo.saveWorkflowRunSnapshot({
+          ...snapshot, connectedStorageId: "second",
+          season: { ...snapshot.season, id: "another", seasonNumber: 2 },
+          workflowRun: { ...snapshot.workflowRun, id: "other-run", trackedSeasonId: "another" },
+          notifications: [{ ...snapshot.notifications[0]!, id: "other-notice", workflowRunId: "other-run", createdAt: "2026-07-02T00:00:00Z" }],
+          episodes: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+        });
+        const latest = await repo.listNotifications({ trackedSeasonId, accountId: "acct_default", limit: 1 });
+        expect(latest.map(n => n.id)).toEqual(["second-notice"]);
+        expect(await repo.listNotifications({ trackedSeasonId, accountId: "other" })).toHaveLength(0);
+        expect(await repo.listNotifications({ trackedSeasonId: "another-season", accountId: "acct_default" })).toHaveLength(0);
+      });
+
       it("listNotifications applies a future `since` cutoff (returns []) and a scope mismatch (returns [])", async () => {
         const repo = await fresh();
         await repo.saveWorkflowRunSnapshot({

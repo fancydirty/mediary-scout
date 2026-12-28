@@ -246,6 +246,7 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
     expect(joined).toContain("--force-window=immediate");
     expect(joined).toContain("--hwdec=auto-safe");
     expect(joined).toContain("--cache=yes");
+    expect(joined).not.toMatch(/--demuxer-lavf-(?:probesize|analyzeduration)=/);
     expect(joined).toContain("--tls-verify=yes");
     expect(joined).not.toContain("http://");
     expect(joined).not.toContain("api_key=");
@@ -1383,7 +1384,9 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       await p.send("mouse",Math.round(w/2),Math.round(h/2));
       await p.until(async () => await p.prop("window-dragging") === true);
       await p.key("SPACE");
-      await p.until(async () => await p.prop("sub-pos") === 100);
+      await p.until(async () => await p.prop("pause") === false && await p.prop("seeking") === false);
+      // A native focus or cursor event can re-arm the 3.2 s OSC fade timer once.
+      await vi.waitFor(async () => expect(await p.prop("sub-pos")).toBe(100), { timeout: 7500, interval: 25 });
       expect(await p.prop("osc")).toBe(false);
       await p.key("SPACE");
       await p.until(async () => Number(await p.prop("sub-pos")) < 90);

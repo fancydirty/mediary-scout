@@ -114,10 +114,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       tmdbId: request.title.tmdbId,
     },
     categoryParentId: request.categoryParentId,
-    seasons: request.seasons.map((season) => ({
-      seasonNumber: season.seasonNumber,
-      latestAiredEpisode: season.latestAiredEpisode,
-    })),
+    seasons: request.seasons,
     qualityPreference: request.seasons[0]!.qualityPreference,
     searchHints: getSearchRecipe(profile),
     searchProfile: profile,

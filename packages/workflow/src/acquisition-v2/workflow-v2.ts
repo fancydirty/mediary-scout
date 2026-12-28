@@ -23,7 +23,7 @@ import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Reque
 import type { JevJudge } from "../jev-judge.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import type { SubtitleProviderConfig } from "../multi-subtitle-provider.js";
-import { syncSeasonNeed } from "./sync-need.js";
+import { syncSeasonNeed, type SeasonSyncInput } from "./sync-need.js";
 import type { SearchProfile } from "./search-profile.js";
 
 /**
@@ -34,11 +34,7 @@ import type { SearchProfile } from "./search-profile.js";
  * reconcile by re-reading storage. Returns facts; persistence/notification is the
  * caller's (runner's) job. No live side effects beyond the injected executor.
  */
-export interface V2WorkflowSeason {
-  seasonNumber: number;
-  /** Aired up to this episode (should-exist = E01..latestAiredEpisode). */
-  latestAiredEpisode: number;
-}
+export type V2WorkflowSeason = SeasonSyncInput;
 
 export interface RunAcquisitionV2WorkflowRequest {
   provider: ResourceProvider;
@@ -175,10 +171,7 @@ export async function runAcquisitionV2Workflow(
   const unmovedStaging: { read: (() => string[]) | null } = { read: null };
   const terminalCleanup: { read: (() => boolean) | null } = { read: null };
   const runBody = async (): Promise<RunAcquisitionV2WorkflowResult> => {
-  const seasonsForSync = request.seasons.map((season) => ({
-    seasonNumber: season.seasonNumber,
-    latestAiredEpisode: season.latestAiredEpisode,
-  }));
+  const seasonsForSync = request.seasons;
   const priorObtained = request.priorObtained ?? [];
 
   // 7b — sync the need from the DB marks (应有 − 实有). No 115 scan, no parser.

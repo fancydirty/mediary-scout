@@ -1,4 +1,5 @@
-import { episodeNumberFromCode } from "./domain.js";
+import { isEpisodeAired, todayInShanghai } from "./episode-airing.js";
+import { episodePartsFromCode } from "./domain.js";
 import type {
   EpisodeState,
   MediaType,
@@ -45,6 +46,7 @@ function formatSeasonRange(seasons: number[]): string {
 interface SeasonFacts {
   realMissing: string[]; // aired-but-not-obtained, short codes
   seasonFinished: boolean;
+  latestAired: number;
   fullyObtained: boolean;
   /** Highest obtained episode number (may exceed the aired cursor → provider-ahead). */
   maxObtainedEpisode: number;
@@ -52,21 +54,27 @@ interface SeasonFacts {
   providerAhead: boolean;
 }
 
-function seasonFacts(season: TrackedSeason, episodes: EpisodeState[]): SeasonFacts {
-  const aired = episodes.filter((episode) => episode.airStatus === "aired");
+function seasonFacts(season: TrackedSeason, episodes: EpisodeState[], today = todayInShanghai()): SeasonFacts {
+  const aired = episodes.filter(episode => isEpisodeAired(episode.airDate, today,
+    episode.airStatus === "aired"));
+  const latestAired = aired.reduce((n, ep) => Math.max(n, episodePartsFromCode(ep.episodeCode).episodeNumber), 0);
   const realMissing = aired.filter((episode) => !episode.obtained).map((episode) => shortCode(episode.episodeCode));
   const obtained = episodes.filter((episode) => episode.obtained);
-  const seasonFinished = season.latestAiredEpisode >= season.totalEpisodes;
-  const fullyObtained = seasonFinished && realMissing.length === 0 && obtained.length >= season.totalEpisodes;
+  const airedInSeason = new Set(aired.map(ep => episodePartsFromCode(ep.episodeCode).episodeNumber)
+    .filter(n => n >= 1 && n <= season.totalEpisodes));
+  const seasonFinished = season.totalEpisodes > 0 && airedInSeason.size === season.totalEpisodes;
+  const fullyObtained = seasonFinished && realMissing.length === 0;
   const maxObtainedEpisode = obtained.reduce(
-    (max, episode) => Math.max(max, episodeNumberFromCode(episode.episodeCode)),
+    (max, episode) => Math.max(max, episodePartsFromCode(episode.episodeCode).episodeNumber),
     0,
   );
-  const providerAhead = maxObtainedEpisode > season.latestAiredEpisode;
-  return { realMissing, seasonFinished, fullyObtained, maxObtainedEpisode, providerAhead };
+  const airedSet = new Set(aired);
+  const providerAhead = obtained.some(ep => !airedSet.has(ep));
+  return { realMissing, seasonFinished, latestAired, fullyObtained, maxObtainedEpisode, providerAhead };
 }
 
 export interface SeasonReportInput {
+  today?: string;
   titleName: string;
   onDemandOnly?: boolean;
   season: TrackedSeason;
@@ -133,9 +141,10 @@ export function emptyRunOutcome(
  * episodes reads as a clean "airing", not as a perpetual gap.
  */
 export function buildSeasonReport(input: SeasonReportInput): NotificationReport {
-  const { realMissing, fullyObtained, maxObtainedEpisode, providerAhead } = seasonFacts(
+  const { realMissing, latestAired, fullyObtained, maxObtainedEpisode, providerAhead } = seasonFacts(
     input.season,
     input.episodes,
+    input.today,
   );
   const newlyObtained = (input.newlyObtained ?? []).map(shortCode);
   const label = seasonLabel(input.season.seasonNumber);
@@ -165,12 +174,15 @@ export function buildSeasonReport(input: SeasonReportInput): NotificationReport 
     // latest-aired cursor. Report what we actually hold, not the aired count.
     status = "airing";
     lines = [`已获取至第 ${maxObtainedEpisode} 集 · 资源超前于已播，${followUp}`];
+  } else if (latestAired === 0) {
+    status = "airing";
+    lines = [`尚未开播 · ${followUp}`];
   } else {
     status = "airing";
     lines =
       newlyObtained.length > 0
         ? [`已获取至最新 · ${followUp}`]
-        : [`已获取至最新第 ${input.season.latestAiredEpisode} 集 · ${followUp}`];
+        : [`已获取至最新第 ${latestAired} 集 · ${followUp}`];
   }
 
   return {
@@ -220,7 +232,7 @@ export function buildSeriesReport(input: {
   }
 
   const complete: number[] = [];
-  const airing: { seasonNumber: number; latestAired: number }[] = [];
+  const airing: { seasonNumber: number; progress: string }[] = [];
   const partial: { seasonNumber: number; missing: string[] }[] = [];
   for (const entry of input.seasons) {
     const facts = seasonFacts(entry.season, entry.episodes);
@@ -229,7 +241,9 @@ export function buildSeriesReport(input: {
     } else if (facts.realMissing.length > 0) {
       partial.push({ seasonNumber: entry.season.seasonNumber, missing: facts.realMissing });
     } else {
-      airing.push({ seasonNumber: entry.season.seasonNumber, latestAired: entry.season.latestAiredEpisode });
+      let progress = facts.latestAired ? `已获取至最新第 ${facts.latestAired} 集` : "尚未开播";
+      if (facts.providerAhead) progress = `已获取至第 ${facts.maxObtainedEpisode} 集 · 资源超前于已播`;
+      airing.push({ seasonNumber: entry.season.seasonNumber, progress });
     }
   }
 
@@ -247,7 +261,7 @@ export function buildSeriesReport(input: {
     );
   }
   for (const entry of airing) {
-    lines.push(`第 ${entry.seasonNumber} 季 · 已获取至最新第 ${entry.latestAired} 集` + (input.onDemandOnly ? "" : " · 后续自动追踪"));
+    lines.push(`第 ${entry.seasonNumber} 季 · ${entry.progress}` + (input.onDemandOnly ? "" : " · 后续自动追踪"));
   }
   for (const entry of partial) {
     lines.push(`第 ${entry.seasonNumber} 季 · 仍缺 ${entry.missing.join("、")}` + (input.onDemandOnly ? "" : " 待后续获取"));

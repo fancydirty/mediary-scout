@@ -96,11 +96,16 @@ export interface TrackedSeason {
   directoryEpoch?: string;
   totalEpisodes: number;
   latestAiredEpisode: number;
+  /** Undated episodes use the actual summary, never the highest dated episode. */
+  summaryAiredEpisode?: number;
+  /** Last authoritative season lookup, used to fence older cached dates. */
+  scheduleCheckedAt?: string;
   latestAiredSource: LatestAiredSource;
 }
 
 export interface EpisodeState {
   trackedSeasonId: string;
+  airDateCheckedAt?: string;
   episodeCode: string;
   airDate: string | null;
   title: string;
@@ -1038,7 +1043,7 @@ export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): v
 /** Cross-drive union summary for one episode of a tracked season (C9). */
 export interface CrossDriveEpisodeOwnership {
   /** A drive can know a scheduled episode without owning a file. */
-  schedule?: Pick<EpisodeState, "airDate" | "title">;
+  schedule?: Pick<EpisodeState, "airDate" | "airDateCheckedAt" | "title">;
   episodeCode: string;
   obtained: boolean;
   metadataStatus: MetadataStatus;
@@ -1218,11 +1223,15 @@ export function buildCrossDriveEpisodeOwnership(input: {
         };
         byEpisode.set(ep.episodeCode, entry);
       }
-      // Buckets are ordered by season progress then storage ID. Retain the
-      // first valid date even if that drive does not own a file.
+      // Date evidence is independent of ownership. A newer checked date
+      // supersedes an older one. Keep bucket order for equal freshness.
       const schedule = entry.schedule ??= { airDate: null, title: ep.title };
-      if (!schedule.airDate && ep.airDate && airDateParts(ep.airDate)) {
+      const previousCheck = Date.parse(schedule.airDateCheckedAt ?? "");
+      const checked = Date.parse(ep.airDateCheckedAt ?? "");
+      if (ep.airDate && airDateParts(ep.airDate) && (!schedule.airDate ||
+          (Number.isFinite(checked) && (!Number.isFinite(previousCheck) || checked > previousCheck)))) {
         schedule.airDate = ep.airDate;
+        if (ep.airDateCheckedAt && Number.isFinite(checked)) schedule.airDateCheckedAt = ep.airDateCheckedAt;
         schedule.title = ep.title;
       }
       if (ep.obtained) {

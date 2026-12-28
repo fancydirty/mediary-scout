@@ -1,4 +1,6 @@
-import { episodeCode, episodeNumberFromCode, episodePartsFromCode } from "../domain.js";
+import { airedThrough } from "../season-sync.js";
+import { isEpisodeAired } from "../episode-airing.js";
+import { episodeCode, episodePartsFromCode } from "../domain.js";
 
 /**
  * Phase 7b — sync the need. The whole product is a resource-sync problem:
@@ -15,6 +17,7 @@ import { episodeCode, episodeNumberFromCode, episodePartsFromCode } from "../dom
  * beyond the aired cursor are provider-ahead. (see type-and-multiseason-model)
  */
 export interface SeasonSyncInput {
+  schedule?: { dates: ReadonlyMap<number, string>; today: string };
   seasonNumber: number;
   /** Aired up to this episode (the should-exist range is E01..latestAiredEpisode). */
   latestAiredEpisode: number;
@@ -40,18 +43,22 @@ export function syncSeasonNeed(input: {
 
   for (const season of input.seasons) {
     // Should-exist = aired episodes only; unaired are NOT missing.
-    for (let episode = 1; episode <= season.latestAiredEpisode; episode += 1) {
+    const latest = season.schedule
+      ? airedThrough(season.latestAiredEpisode, season.schedule.dates, season.schedule.today)
+      : season.latestAiredEpisode;
+    for (let episode = 1; episode <= latest; episode += 1) {
+      if (season.schedule && !isEpisodeAired(season.schedule.dates.get(episode), season.schedule.today, episode <= season.latestAiredEpisode)) continue;
       const code = episodeCode(season.seasonNumber, episode);
       (have.has(code) ? obtained : missing).push(code);
     }
   }
 
   // Provider-ahead = a DB mark beyond the aired cursor of an in-scope season.
-  const airedMax = new Map(input.seasons.map((season) => [season.seasonNumber, season.latestAiredEpisode]));
+  const scope = new Set(input.seasons.map(season => season.seasonNumber));
+  const aired = new Set(obtained);
   const providerAhead: string[] = [];
   for (const code of have) {
-    const max = airedMax.get(episodePartsFromCode(code).seasonNumber);
-    if (max !== undefined && episodeNumberFromCode(code) > max) {
+    if (scope.has(episodePartsFromCode(code).seasonNumber) && !aired.has(code)) {
       providerAhead.push(code);
     }
   }

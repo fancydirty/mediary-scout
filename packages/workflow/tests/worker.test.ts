@@ -46,6 +46,40 @@ function throwingModel() {
 }
 
 describe("runQueuedType2Workflow (V2 engine)", () => {
+  it("keeps a postponed episode out of the first acquisition report even when E03 has aired", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture();
+    await queueTrackingInitialization({
+      title, season: { ...season, totalEpisodes: 3, latestAiredEpisode: 3 },
+      airDates: new Map([[2, "2099-01-01"], [3, "2000-01-01"]]),
+      keyword: "Show", repository, createWorkflowRunId: () => "postponed-init", now: fixedNow,
+    });
+    await runQueuedType2Workflow({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(),
+      model: noCoverageModel(), storageParentDirectoryId: "library_root", now: fixedNow,
+    });
+    const saved = await repository.getWorkflowRunSnapshot("postponed-init");
+    expect(saved?.episodes[1]).toMatchObject({ airStatus: "unaired", airDate: "2099-01-01" });
+    expect(saved?.notifications[0]?.report?.realMissing).toEqual(["E01", "E03"]);
+  });
+
+  it("evaluates an episode queued before Shanghai midnight on its execution day", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture();
+    await queueTrackingInitialization({
+      title, season: { ...season, totalEpisodes: 2, latestAiredEpisode: 0 },
+      airDates: new Map([[1, "2026-06-13"]]),
+      keyword: "Show", repository, createWorkflowRunId: () => "overnight", now: () => "2026-06-12T15:59:00Z",
+    });
+    await runQueuedType2Workflow({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: noCoverageModel(),
+      storageParentDirectoryId: "library_root", now: () => "2026-06-12T16:01:00Z",
+    });
+    const saved = await repository.getWorkflowRunSnapshot("overnight");
+    expect(saved?.episodes[0]?.airStatus).toBe("aired");
+    expect(saved?.notifications[0]?.report?.realMissing).toEqual(["E01"]);
+  });
+
   it("resolves the CLAIMED run's account context (per-account 115 creds) — §7 form B", async () => {
     const repository = new InMemoryWorkflowRepository();
     const { title, season } = trackedFixture();

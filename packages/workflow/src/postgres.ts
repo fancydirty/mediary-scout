@@ -1456,6 +1456,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1474,18 +1475,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
         "WHERE wr.account_id = $1 AND ($2::text IS NULL OR wr.connected_storage_id = $2) " +
         "AND ($3::text IS NULL OR (n.payload->>'createdAt') >= $3) " +
-        "AND COALESCE(n.payload->>'kind', '') <> ALL($4::text[])",
-      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS],
+        "AND COALESCE(n.payload->>'kind', '') <> ALL($4::text[]) " +
+        "AND ($5::text IS NULL OR wr.tracked_season_id = $5) " +
+        "ORDER BY (n.payload->>'createdAt') DESC, n.id COLLATE \"C\" DESC LIMIT $6",
+      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS,
+        input?.trackedSeasonId ?? null, input?.limit ?? 100],
     );
-    const all = res.rows.map((row) => {
+    return res.rows.map((row) => {
       const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
       return {
         ...row.payload,
         ...(row.payload.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
       };
     });
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
   }
 
   async listRecentNotificationsWithAccount(input?: {

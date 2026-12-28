@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCrossDriveEpisodeOwnership,
   createEpisodeStates,
   episodeCode,
   syncSeasonAgainstMetadata,
@@ -33,6 +34,23 @@ function episodes(s: TrackedSeason, obtained: string[] = []): EpisodeState[] {
 }
 
 describe("syncSeasonAgainstMetadata", () => {
+  it("keeps fresh checked dates in count repairs and across drive ownership projections", () => {
+    const s = season({ totalEpisodes: 2, latestAiredEpisode: 1 });
+    const rows = episodes(s, ["S01E01"]);
+    const fresh = { airDate: "2026-07-05", airDateCheckedAt: "2026-07-04T00:00:00Z" };
+    rows.forEach(ep => Object.assign(ep, fresh));
+    const rebuilt = syncSeasonAgainstMetadata({ season: s, episodes: rows, latestAiredEpisode: 1, totalEpisodes: 3 });
+    expect(rebuilt.episodes.slice(0, 2)).toMatchObject([fresh, fresh]);
+    const stale = rows.map(ep => ({ ...ep, airDate: "2026-07-20", airDateCheckedAt: "2026-07-01T00:00:00Z" }));
+    for (const buckets of [[stale, rows], [rows, stale]]) {
+      const union = buildCrossDriveEpisodeOwnership({
+        driveEpisodeBuckets: buckets.map((episodes, i) => ({ storageId: "s" + i, episodes })), copies: [],
+      });
+      expect(union.map(ep => ep.schedule)).toMatchObject([fresh, fresh]);
+      expect(union[1]?.obtained).toBe(false);
+    }
+  });
+
   it("exposes newly aired episodes as missing when TMDB latest advances", () => {
     const s = season({ latestAiredEpisode: 12, totalEpisodes: 16 });
     const result = syncSeasonAgainstMetadata({

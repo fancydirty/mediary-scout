@@ -10,6 +10,12 @@ import { managedSession } from "./v2-access";
 import { DRIVE_MODES_KEY, exportDrive, receiveDriveCredential } from "./drive-policy";
 import { keepaliveRotatingDriveTokens, parseJwtExpMs } from "../workflow-runtime";
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 function fakeJwt(expSeconds: number): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const body = Buffer.from(JSON.stringify({ sub: "gy_u1", exp: expSeconds })).toString("base64url");
@@ -50,6 +56,10 @@ describe("R6.11 GuangYa host token rotation sync push & keepalive", () => {
       [managedSession]: {
         attached: true,
         role: "host",
+        start: async () => {},
+        decision: async () => ({ access: { view: "cinema" } }),
+        duringCredentialRotation: async (work: () => Promise<unknown>) => work(),
+        holdCredentialHandoff: () => () => {},
         signal: new AbortController().signal,
         wakeProgressSync,
       },
@@ -150,6 +160,10 @@ describe("R6.11 GuangYa host token rotation sync push & keepalive", () => {
       [managedSession]: {
         attached: true,
         role: "host",
+        start: async () => {},
+        decision: async () => ({ access: { view: "cinema" } }),
+        duringCredentialRotation: async (work: () => Promise<unknown>) => work(),
+        holdCredentialHandoff: () => () => {},
         signal: ac.signal,
         wakeProgressSync,
       },
@@ -245,6 +259,281 @@ describe("R6.11 GuangYa host token rotation sync push & keepalive", () => {
     expect(probe).toHaveBeenCalledTimes(4);
   });
 
+  it("serializes parallel GuangYa keepalives through persistence of a single-use pair", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const drive = makeGuangYaDrive({ id: "cs_gy_parallel" });
+    await repo.upsertConnectedStorage(drive);
+    const onFreeze = vi.fn(async () => true);
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ access_token: "new", refresh_token: "rotated" }))
+      .mockImplementation(async () => Response.json({ error: "invalid_grant" }, { status: 400 }));
+    try {
+      await Promise.all(Array.from({ length: 3 }, () =>
+        keepaliveRotatingDriveTokens(accountId, { repository: repo, force: true, onFreeze })));
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(onFreeze).not.toHaveBeenCalled();
+      expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+        accessToken: "new", refreshToken: "rotated", meta: { credentialEpoch: 4 },
+      });
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("does not claim success or freeze if the GuangYa credential write failed", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.upsertConnectedStorage(makeGuangYaDrive({ id: "cs_gy_tx_error" }));
+    const onFreeze = vi.fn(async () => true);
+    vi.spyOn(repo, "upsertConnectedStorage").mockRejectedValueOnce(new Error("write failed"));
+    const outcomes = await keepaliveRotatingDriveTokens(accountId, {
+      repository: repo, force: true, onFreeze,
+      probe: async (_, __, persist) => persist({ accessToken: "a", refreshToken: "b" }),
+    });
+    expect(outcomes[0]?.outcome).toBe("transient");
+    expect(onFreeze).not.toHaveBeenCalled();
+  });
+
+  it.each([Response.json({}), Response.json({ error: "temporarily_unavailable" }, { status: 400 }),
+    new Response("busy", { status: 400 })])("does not treat an ambiguous token response as revoked", async reply => {
+    const client = new GuangYaClient({ accessToken: "a", refreshToken: "r", fetchImpl: async () => reply });
+    const error = await client.refreshAccessToken().catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(GuangYaAuthError);
+  });
+
+  it.each([false, true])("retries an unpublished pair without spending another grant (frozen=%s)", async frozen => {
+    const repo = new InMemoryWorkflowRepository();
+    const release = vi.fn();
+    Object.assign(repo, { [managedSession]: {
+      attached: true, role: "host", signal: new AbortController().signal,
+      start: async () => {}, decision: async () => ({ access: { view: "cinema" } }),
+      duringCredentialRotation: async (work: () => Promise<unknown>) => work(),
+      holdCredentialHandoff: () => release, wakeProgressSync: vi.fn(),
+    } });
+    const drive = makeGuangYaDrive({ id: "cs_gy_recover_write" });
+    Object.assign(drive.payload as object, { refreshToken: "  rt_old " });
+    await repo.upsertConnectedStorage(drive);
+    const onFreeze = vi.fn(async () => true);
+    const persist = vi.spyOn(repo, "upsertConnectedStorage").mockRejectedValueOnce(new Error("temporarily unavailable"));
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ access_token: "next", refresh_token: "one-use" }))
+      .mockImplementation(async () => Response.json({ error: "invalid_grant" }, { status: 400 }));
+    try {
+      const run = () => keepaliveRotatingDriveTokens(accountId, { repository: repo, force: true, onFreeze });
+      expect((await run())[0]?.outcome).toBe("transient");
+      expect(release).not.toHaveBeenCalled();
+      if (frozen) await repo.setConnectedStorageStatus(drive.id, "frozen", "expired", new Date().toISOString());
+      expect((await run())[0]?.outcome).toBe("ok");
+      expect((await repo.listConnectedStorages(accountId))[0]?.status).toBe(frozen ? "frozen" : "active");
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(onFreeze).not.toHaveBeenCalled();
+      expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+        accessToken: "next", refreshToken: "one-use", meta: { credentialEpoch: 4 },
+      });
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("does not bump an unchanged grant and persists one generated Did when a legacy drive rotates", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const access = fakeJwt(Math.floor(Date.now() / 1000) + 60);
+    const drive = makeGuangYaDrive({ id: "cs_gy_noop", payload: { accessToken: access, refreshToken: "r1" } });
+    await repo.upsertConnectedStorage(drive);
+    const persist = vi.spyOn(repo, "upsertConnectedStorage");
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ access_token: access }))
+      .mockResolvedValueOnce(Response.json({ access_token: "next", refresh_token: "r2" }));
+    try {
+      await keepaliveRotatingDriveTokens(accountId, { repository: repo, force: true });
+      expect(persist).not.toHaveBeenCalled();
+      await keepaliveRotatingDriveTokens(accountId, { repository: repo, force: true });
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+        accessToken: "next", refreshToken: "r2", deviceId: expect.stringMatching(/^[a-f0-9]{32}$/i),
+      });
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("retries a stale 401 on the adopted pair without spending the new grant", async () => {
+    const held = deferred<Response>();
+    const first = deferred<void>();
+    let expired = 0;
+    const exchange = vi.fn(async (_token: string, _device: string, run: () => Promise<{ accessToken: string; refreshToken: string; deviceId: string }>) => run());
+    const client = new GuangYaClient({
+      accessToken: "a", refreshToken: "r", rotate: { peer: async () => null, exchange },
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/auth/token")) return Response.json({ access_token: "b", refresh_token: "s" });
+        if (new Headers(init.headers).get("authorization") === "Bearer b") return Response.json({ sub: "uid" });
+        if (++expired === 1) { first.resolve(); return held.promise; }
+        return Response.json({}, { status: 401 });
+      },
+    });
+    const late = client.validateToken();
+    await first.promise;
+    await expect(client.validateToken()).resolves.toBe("uid");
+    held.resolve(Response.json({}, { status: 401 }));
+    await expect(late).resolves.toBe("uid");
+    expect(exchange).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares the callback-only exchange and delays both retries until the writer completes", async () => {
+    const saved = deferred<void>();
+    const writing = deferred<void>();
+    let exchanges = 0, retries = 0;
+    const client = new GuangYaClient({
+      accessToken: "a", refreshToken: "r",
+      onTokensRefreshed: async () => { writing.resolve(); await saved.promise; },
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/auth/token")) {
+          exchanges++;
+          return Response.json({ access_token: "b", refresh_token: "s" });
+        }
+        if (new Headers(init.headers).get("authorization") === "Bearer b") {
+          retries++;
+          return Response.json({ sub: "uid" });
+        }
+        return Response.json({}, { status: 401 });
+      },
+    });
+    const result = Promise.all([client.validateToken(), client.validateToken()]);
+    await writing.promise;
+    expect(retries).toBe(0);
+    saved.resolve();
+    expect(await result).toEqual(["uid", "uid"]);
+    expect(exchanges).toBe(1);
+  });
+
+  it.each([110, 117, 118])("does not rotate twice for a late GuangYa business challenge %s", async code => {
+    const held = deferred<Response>();
+    const first = deferred<void>();
+    let expired = 0, rotations = 0;
+    const client = new GuangYaClient({
+      accessToken: "a", refreshToken: "r",
+      onTokensRefreshed: () => { rotations++; },
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/auth/token")) {
+          return Response.json({ access_token: "b" + expired, refresh_token: "s" });
+        }
+        if (new Headers(init.headers).get("authorization") !== "Bearer a") {
+          return Response.json({ data: { totalSpaceSize: 5, usedSpaceSize: 2 } });
+        }
+        if (++expired === 1) { first.resolve(); return held.promise; }
+        return Response.json({ code });
+      },
+    });
+    const late = client.getSpace();
+    await first.promise;
+    await client.getSpace();
+    expired++;
+    held.resolve(Response.json({ code }));
+    await expect(late).resolves.toMatchObject({ totalBytes: 5 });
+    expect(rotations).toBe(1);
+  });
+
+  it("retries a callback write without a second exchange", async () => {
+    const write = vi.fn().mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce(undefined);
+    const fetchImpl = vi.fn(async () => Response.json({ access_token: "rotated", refresh_token: "r2" }));
+    const client = new GuangYaClient({ accessToken: "a", refreshToken: "r1", onTokensRefreshed: write, fetchImpl });
+    await expect(client.refreshAccessToken()).rejects.toThrow("busy");
+    await expect(client.refreshAccessToken()).resolves.toMatchObject({ refreshToken: "r2" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not rotate or freeze when the nominal host has lost its permit", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    Object.assign(repo, { [managedSession]: {
+      attached: true, role: "host", signal: new AbortController().signal,
+      start: async () => {}, decision: async () => ({ access: { view: "locked" } }),
+      duringCredentialRotation: async (work: () => Promise<unknown>) => work(),
+    } });
+    await repo.upsertConnectedStorage(makeGuangYaDrive({ id: "cs_gy_locked" }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected"));
+    const onFreeze = vi.fn(async () => true);
+    try {
+      await keepaliveRotatingDriveTokens(accountId, { force: true, repository: repo, onFreeze });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(onFreeze).not.toHaveBeenCalled();
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("checks the bearer again when a 200 challenge body arrives after rotation", async () => {
+    const parsing = deferred<void>();
+    const held = deferred<{ code: number }>();
+    let first = true;
+    let rotations = 0;
+    const client = new GuangYaClient({
+      accessToken: "a", refreshToken: "r",
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/auth/token")) {
+          rotations++;
+          return Response.json({ access_token: "b", refresh_token: "s" });
+        }
+        if (new Headers(init.headers).get("authorization") === "Bearer b") {
+          return Response.json({ data: { totalSpaceSize: 5, usedSpaceSize: 2 } });
+        }
+        if (!first) return Response.json({ code: 110 });
+        first = false;
+        return { ok: true, status: 200, json: async () => { parsing.resolve(); return held.promise; } };
+      },
+    });
+    const late = client.getSpace();
+    await parsing.promise;
+    await client.getSpace();
+    held.resolve({ code: 110 });
+    expect(await late).toMatchObject({ totalBytes: 5 });
+    expect(rotations).toBe(1);
+  });
+
+  it("coalesces simultaneous challenges through peer adoption", async () => {
+    const peer = vi.fn(async () => ({ accessToken: "b", refreshToken: "s", deviceId: "did" }));
+    const exchange = vi.fn(async () => { throw new Error("unexpected grant exchange"); });
+    const client = new GuangYaClient({ accessToken: "a", refreshToken: "r", deviceId: "did", rotate: { peer, exchange },
+      fetchImpl: async (_, init) => new Headers(init.headers).get("authorization") === "Bearer b"
+        ? Response.json({ sub: "uid" }) : Response.json({}, { status: 401 }) });
+    await expect(Promise.all([client.validateToken(), client.validateToken()])).resolves.toEqual(["uid", "uid"]);
+    expect(peer).toHaveBeenCalledTimes(1);
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it("handles a profile challenge before validating sub and distinguishes a racing peer from a grant", async () => {
+    const calls: string[] = [];
+    const client = new GuangYaClient({
+      accessToken: "a", refreshToken: "r", deviceId: "did",
+      rotate: {
+        peer: async () => null,
+        exchange: async (token, deviceId, run) => {
+          calls.push(token);
+          if (token === "r") return { accessToken: "b", refreshToken: "s", deviceId, adopted: true };
+          return run();
+        },
+      },
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/auth/token")) return Response.json({ access_token: "c", refresh_token: "t" });
+        return new Headers(init.headers).get("Authorization") === "Bearer c"
+          ? Response.json({ sub: "uid" }) : Response.json({ code: 117 });
+      },
+    });
+    expect(await client.validateToken()).toBe("uid");
+    expect(calls).toEqual(["r", "s"]);
+  });
+
+  it("retries a standalone unpublished write even when there is no host tick", async () => {
+    vi.useFakeTimers();
+    const repo = new InMemoryWorkflowRepository();
+    await repo.upsertConnectedStorage(makeGuangYaDrive({ id: "cs_gy_standalone" }));
+    vi.spyOn(repo, "upsertConnectedStorage").mockRejectedValueOnce(new Error("storage busy"));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ access_token: "new", refresh_token: "new-refresh" }));
+    try {
+      expect((await keepaliveRotatingDriveTokens(accountId, { force: true, repository: repo }))[0]?.outcome).toBe("transient");
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect((await repo.listConnectedStorages(accountId))[0]?.payload).toMatchObject({
+        accessToken: "new", refreshToken: "new-refresh", meta: { credentialEpoch: 4 },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally { fetchSpy.mockRestore(); vi.useRealTimers(); }
+  });
+
   it("B9: proactively refreshes expiring GuangYa JWT via refreshAccessToken without waiting for 401 and pushes bumped epoch", async () => {
     const repo = new InMemoryWorkflowRepository();
     const wakeProgressSync = vi.fn();
@@ -252,6 +541,10 @@ describe("R6.11 GuangYa host token rotation sync push & keepalive", () => {
       [managedSession]: {
         attached: true,
         role: "host",
+        start: async () => {},
+        decision: async () => ({ access: { view: "cinema" } }),
+        duringCredentialRotation: async (work: () => Promise<unknown>) => work(),
+        holdCredentialHandoff: () => () => {},
         signal: new AbortController().signal,
         wakeProgressSync,
       },

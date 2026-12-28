@@ -718,7 +718,9 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     for (const [scope, key] of [[{ accountId }, "fixture-owner"], [{}, "fixture-default"],
       [{ accountId: rt.UNAUTHENTICATED_ACCOUNT_ID }, "fixture-default"]] as const) {
       fetch.mockClear();
-      await expect(syncSeasonMetadata!({ tmdbId: 42, seasonNumber: 1, ...scope })).resolves.toEqual({ latestAiredEpisode: 1, totalEpisodes: 2 });
+      await expect(syncSeasonMetadata!({ tmdbId: 42, seasonNumber: 1, ...scope })).resolves.toEqual({
+        latestAiredEpisode: 1, summaryAiredEpisode: 0, totalEpisodes: 2, airDates: new Map([[1, "2026-06-01"]]),
+      });
       expect(fetch).toHaveBeenCalledTimes(2);
       for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${key}`);
     }

@@ -1,3 +1,5 @@
+import { airedThrough } from "./season-sync.js";
+import { airDateParts, todayInShanghai } from "./episode-airing.js";
 import {
   episodeCode,
   type LatestAiredSource,
@@ -209,9 +211,11 @@ export interface TvTrackingTargetInput {
   storageDirectoryId?: string;
   metadataProvider: TmdbMetadataProvider;
   now?: Date;
+  includeAirDates?: boolean;
 }
 
 export interface PreparedTrackingTarget {
+  airDates?: ReadonlyMap<number, string>;
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
@@ -537,16 +541,22 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   }
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
-  const totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
-  const latestAiredEpisode = latestAiredEpisodeForSeason(
-    details,
-    seasonDetails,
-    input.seasonNumber,
-    input.now ?? new Date(),
-  );
+  let totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
+  const airDates = new Map<number, string>();
+  for (const ep of seasonDetails.episodes ?? []) {
+    const n = ep.episode_number;
+    if (n && Number.isSafeInteger(n) && n > 0 && n <= 50_000 && ep.air_date && airDateParts(ep.air_date)) {
+      totalEpisodes = Math.max(totalEpisodes, n);
+      airDates.set(n, ep.air_date.trim());
+    }
+  }
+  const last = details.last_episode_to_air;
+  const cursor = last?.season_number === input.seasonNumber ? last.episode_number ?? 0 : 0;
+  const latestAiredEpisode = airedThrough(cursor, airDates, todayInShanghai(input.now));
   const latestAiredSource: LatestAiredSource = "metadata";
 
   return {
+    ...(input.includeAirDates && { airDates }),
     title: {
       ...(details.genres ? { genres: details.genres } : {}),
       id: titleId,
@@ -574,6 +584,8 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       storageDirectoryId: input.storageDirectoryId ?? "",
       totalEpisodes,
       latestAiredEpisode,
+      ...(input.includeAirDates && latestAiredEpisode !== cursor && { summaryAiredEpisode: cursor }),
+      ...(input.includeAirDates && { scheduleCheckedAt: (input.now ?? new Date()).toISOString() }),
       latestAiredSource,
     },
     // Quality preference NEVER enters the keyword (search-methodology law): it
@@ -1111,34 +1123,6 @@ function totalEpisodesForSeason(
 ): number {
   const seasonEpisodeCount = details.seasons?.find((season) => season.season_number === seasonNumber)?.episode_count;
   return seasonEpisodeCount ?? seasonDetails.episodes?.length ?? details.number_of_episodes;
-}
-
-function latestAiredEpisodeForSeason(
-  details: TmdbTvDetails,
-  seasonDetails: TmdbSeasonDetails,
-  seasonNumber: number,
-  now: Date,
-): number {
-  const lastEpisode = details.last_episode_to_air;
-  if (lastEpisode?.season_number === seasonNumber && lastEpisode.episode_number !== undefined) {
-    return lastEpisode.episode_number;
-  }
-  const utcToday = now.toISOString().slice(0, 10);
-  // The patrol normally runs at 06:00 China time (22:00 UTC the previous day),
-  // so a UTC date keeps an episode dated today in Asia from being counted too early.
-  // Having an air_date is not having aired: TMDB publishes schedules in advance,
-  // and last_episode_to_air lags at a season premiere and for brand-new shows.
-  return Math.max(
-    0,
-    ...(seasonDetails.episodes ?? [])
-      .filter(
-        (episode) =>
-          typeof episode.air_date === "string" &&
-          /^\d{4}-\d{2}-\d{2}$/.test(episode.air_date) &&
-          episode.air_date <= utcToday,
-      )
-      .map((episode) => episode.episode_number ?? 0),
-  );
 }
 
 function normalizeTitle(value: string): string {

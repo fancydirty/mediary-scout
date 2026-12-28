@@ -411,6 +411,181 @@ describe("runScheduledType3Monitoring (V2 engine)", () => {
     ]);
   });
 
+  it.each([true, false])("prefers a fresh postponement and recovers missing schedule rows offline (live=%s)", async live => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("postponed");
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: live ? 3 : 2, latestAiredEpisode: live ? 3 : 1 });
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+    const initial = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    initial.episodes[1]!.airDate = "bogus";
+    if (live) initial.episodes[2]!.airDate = "2026-06-10";
+    await repository.saveWorkflowRunSnapshot(initial);
+    await repository.upsertTmdbEnrichment!({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber: 1, fetchedAt: fixedNow(),
+      seasonData: { seasonNumber: 1, name: "S1", overview: "", airDate: null, posterPath: null,
+        episodes: [2, 3].map(episodeNumber => ({ episodeNumber, name: "", overview: "", airDate: "2026-06-10",
+          runtimeMinutes: null, stillPath: null, voteAverage: null })) } });
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, ["S01E01", "S01E02"]);
+    await runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage, model: live ? throwingModel() : noCoverageModel(),
+      storageParentDirectoryId: "library_root", now: fixedNow, createWorkflowRunId: () => "postpone",
+      syncSeasonMetadata: async () => live ? { latestAiredEpisode: 2, totalEpisodes: 3, airDates: new Map([[3, "2026-07-01"]]) } : null,
+    });
+    const saved = await repository.getWorkflowRunSnapshot("postpone");
+    expect(saved?.season).toMatchObject({ totalEpisodes: 3, latestAiredEpisode: live ? 2 : 3 });
+    if (!live) expect(saved?.episodes[1]?.airDate).toBe("2026-06-10");
+    if (live) {
+      expect(saved?.episodes[2]?.airDate).toBe("2026-07-01");
+      await runScheduledType3Monitoring({ repository, resourceProvider: emptyProvider(), storage, model: throwingModel(),
+        storageParentDirectoryId: "library_root", now: fixedNow, createWorkflowRunId: () => "offline" });
+      expect((await repository.getWorkflowRunSnapshot("offline"))?.season.latestAiredEpisode).toBe(2);
+    }
+  });
+
+  it.each([false, true])("does not acquire or announce a postponed gap when the following episode aired (sparse=%s)", async sparse => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("gap");
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: 4, latestAiredEpisode: 3 });
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E03"] });
+    const initial = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    initial.episodes[1]!.airDate = "2026-07-01";
+    initial.episodes[2]!.airDate = "2026-06-10";
+    if (sparse) initial.episodes.splice(1, 1);
+    await repository.saveWorkflowRunSnapshot(initial);
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, ["S01E01", "S01E03"]);
+    const result = await runScheduledType3Monitoring({ repository, resourceProvider: emptyProvider(), storage,
+      syncSeasonMetadata: async () => sparse ? { latestAiredEpisode: 3, totalEpisodes: 4, airDates: new Map([[2, "2026-07-01"]]) } : null,
+      model: throwingModel(), storageParentDirectoryId: "library_root", now: fixedNow, createWorkflowRunId: () => "gap" });
+    expect(result).toMatchObject([{ status: "ran", workflowStatus: "succeeded" }]);
+    expect((await repository.listNotifications())[0]).toMatchObject({ kind: "already_current", report: { realMissing: [] } });
+  });
+
+  it("does not turn a sparse dated E03 into an undated E02 acquisition on the next patrol", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("sparse");
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: 4, latestAiredEpisode: 1 });
+    const held = ["S01E01", "S01E03"];
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: held });
+    const initial = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    initial.episodes[2]!.airDate = "2026-06-10";
+    await repository.saveWorkflowRunSnapshot(initial);
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, held);
+    for (const id of ["one", "two"]) {
+      const result = await runScheduledType3Monitoring({ repository, resourceProvider: emptyProvider(), storage,
+        model: throwingModel(), storageParentDirectoryId: "library_root",
+        now: () => id === "one" ? "2026-06-12T00:01:00Z" : "2026-06-12T00:02:00Z", createWorkflowRunId: () => id });
+      expect(result).toMatchObject([{ status: "ran", workflowStatus: "succeeded" }]);
+      const snapshot = await repository.getWorkflowRunSnapshot(id);
+      expect(snapshot?.season.latestAiredEpisode).toBe(3);
+      expect(snapshot?.episodes[1]?.airStatus).toBe("unaired");
+    }
+    expect(await repository.listNotifications()).toHaveLength(1);
+  });
+
+  it("keeps a live advance over older enrichment when the next patrol is offline", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("earlier");
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: 3, latestAiredEpisode: 1 });
+    const held = ["S01E01", "S01E02"];
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: held });
+    await repository.upsertTmdbEnrichment!({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber: 1, fetchedAt: "2026-06-01T00:00:00Z",
+      seasonData: { seasonNumber: 1, name: "S1", overview: "", airDate: null, posterPath: null, episodes: [
+        { episodeNumber: 2, name: "", overview: "", airDate: "2026-07-01", runtimeMinutes: null, stillPath: null, voteAverage: null },
+      ] } });
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, held);
+    for (const id of ["online", "offline"]) {
+      await runScheduledType3Monitoring({ repository, resourceProvider: emptyProvider(), storage, model: throwingModel(),
+        storageParentDirectoryId: "library_root",
+        now: () => id === "online" ? "2026-06-12T00:01:00Z" : "2026-06-12T00:02:00Z", createWorkflowRunId: () => id,
+        syncSeasonMetadata: async () => id === "online" ? { latestAiredEpisode: 2, totalEpisodes: 3, airDates: new Map([[2, "2026-06-10"]]) } : null });
+      const saved = await repository.getWorkflowRunSnapshot(id);
+      expect(saved?.episodes[1]).toMatchObject({ airDate: "2026-06-10", airStatus: "aired" });
+    }
+  });
+
+  it("keeps a known air date when a live summary falls without a new date", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("lag");
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: 3, latestAiredEpisode: 2 });
+    const held = ["S01E01", "S01E02"];
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: held });
+    const initial = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    initial.episodes[1]!.airDate = "2026-06-10";
+    await repository.saveWorkflowRunSnapshot(initial);
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, held);
+    for (const id of ["one", "two"]) {
+      await runScheduledType3Monitoring({ repository, resourceProvider: emptyProvider(), storage, model: throwingModel(),
+        storageParentDirectoryId: "library_root", createWorkflowRunId: () => id,
+        now: () => id === "one" ? "2026-06-12T00:01:00Z" : "2026-06-12T00:02:00Z",
+        syncSeasonMetadata: async () => ({ latestAiredEpisode: 1, totalEpisodes: 3 }) });
+      const saved = await repository.getWorkflowRunSnapshot(id);
+      expect(saved?.episodes[1]).toMatchObject({ airDate: "2026-06-10", airStatus: "aired" });
+      expect(saved?.season).toMatchObject({ latestAiredEpisode: 2, summaryAiredEpisode: 1 });
+    }
+    expect(await repository.listNotifications()).toHaveLength(1);
+  });
+
+  it("keeps one receipt across three unchanged 心诉 patrols and publishes a changed broadcast", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("xinsu");
+    Object.assign(title, { tmdbId: 279405, title: "心诉" });
+    Object.assign(season, { id: title.id + "_s1", totalEpisodes: 30, latestAiredEpisode: 20 });
+    const held = Array.from({ length: 23 }, (_, i) => "S01E" + String(i + 1).padStart(2, "0"));
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: held });
+    const initial = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    initial.episodes[20]!.airDate = "2026-12-27";
+    initial.episodes[21]!.airDate = "2026-12-28";
+    initial.episodes[22]!.airDate = "2026-12-29";
+    await repository.saveWorkflowRunSnapshot(initial);
+    const storage = new FakeStorageExecutor();
+    await seedV2Season(storage, title, season, held);
+    const patrol = (time: string) => runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage, model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: () => time, createWorkflowRunId: () => "run_" + time,
+    });
+    for (const minute of [2, 4, 5]) {
+      const time = "2026-12-27T22:0" + minute + ":00Z";
+      expect(await patrol(time)).toMatchObject([{ status: "ran" }]);
+      const saved = await repository.getWorkflowRunSnapshot("run_" + time);
+      expect(saved?.season.latestAiredEpisode).toBe(22);
+      expect(saved?.episodes[21]).toMatchObject({ airDate: "2026-12-28", airStatus: "aired", metadataStatus: "confirmed" });
+      expect(saved?.episodes[22]).toMatchObject({ airDate: "2026-12-29", metadataStatus: "provider_ahead" });
+    }
+    const notices = await repository.listNotifications();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.body).toContain("资源超前");
+    await patrol("2026-12-28T16:00:00Z");
+    const updated = await repository.listNotifications();
+    expect(updated).toHaveLength(2);
+    expect(updated[0]?.body).toContain("最新第 23 集");
+    expect(updated[0]?.body).not.toContain("资源超前");
+  });
+
+  it("does not repeat identical already_current rows for five titles on retries", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const storage = new FakeStorageExecutor();
+    for (let i = 0; i < 5; i++) {
+      const { title, season } = trackedFixture("retry" + i);
+      title.tmdbId = 279405 + i;
+      Object.assign(season, { id: title.id + "_s1", totalEpisodes: 3 });
+      await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+      await seedV2Season(storage, title, season, ["S01E01", "S01E02"]);
+    }
+    for (let i = 0; i < 3; i++) {
+      const results = await runScheduledType3Monitoring({
+        repository, resourceProvider: emptyProvider(), storage, model: throwingModel(),
+        storageParentDirectoryId: "library_root", now: fixedNow,
+      });
+      expect(results).toHaveLength(5);
+      expect(results.every(r => r.status === "ran")).toBe(true);
+    }
+    expect((await repository.listNotifications()).filter(n => n.kind === "already_current")).toHaveLength(5);
+  });
+
   it("no-op patrol of a still-airing season persists an already_current notification (routine, folds in UI)", async () => {
     const repository = new InMemoryWorkflowRepository();
     const { title, season } = trackedFixture();

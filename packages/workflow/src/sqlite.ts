@@ -21,7 +21,6 @@ import {
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
-  isUserVisibleNotificationKind,
   isUserVisibleWorkflowKind,
 } from "./domain.js";
 import type {
@@ -1573,6 +1572,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1590,29 +1590,30 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     // drives. ISO-8601 UTC sorts lexicographically = chronologically, so string `>=` on
     // json_extract(createdAt) is a correct inclusive recency cutoff.
     const since = input?.since ?? null;
+    const hidden = HIDDEN_NOTIFICATION_KINDS.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
         "SELECT n.payload AS payload, wr.connected_storage_id AS connected_storage_id FROM notifications n " +
           "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
           "WHERE wr.account_id = ? AND (? IS NULL OR wr.connected_storage_id = ?) " +
-          "AND (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?)",
+          "AND (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?) " +
+          "AND (? IS NULL OR wr.tracked_season_id = ?) " +
+          `AND COALESCE(json_extract(n.payload, '$.kind'), '') NOT IN (${hidden}) ` +
+          "ORDER BY json_extract(n.payload, '$.createdAt') DESC, n.id DESC LIMIT ?",
       )
-      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since) as Array<{
+      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since,
+        input?.trackedSeasonId ?? null, input?.trackedSeasonId ?? null, ...HIDDEN_NOTIFICATION_KINDS, input?.limit ?? 100) as Array<{
       payload: string;
       connected_storage_id: string | null;
     }>;
-    const all = rows
-      .map((row) => {
-        const parsed = JSON.parse(row.payload) as NotificationEvent;
-        const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
-        return {
-          ...parsed,
-          ...(parsed.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
-        };
-      })
-      .filter((notification) => isUserVisibleNotificationKind(notification.kind));
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
+    return rows.map((row) => {
+      const parsed = JSON.parse(row.payload) as NotificationEvent;
+      const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
+      return {
+        ...parsed,
+        ...(parsed.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
+      };
+    });
   }
 
   async listRecentNotificationsWithAccount(input?: {

@@ -502,8 +502,11 @@ function registerMpvIpcHandlers(): void {
 
     const reqSeq = ++playRequestSeq;
     const authority = playback;
-    if (!authority || !await authority.authorize() || reqSeq !== playRequestSeq ||
-        (authority.cutoff.viewer && !isLocalPlaybackUrl(input.url, serverBaseUrl))) {
+    // The local ticket route checks online before resolving even a cached link.
+    // Open the window on a valid local permit without a second serial Sync round trip.
+    const localTicket = isLocalPlaybackUrl(input.url, serverBaseUrl);
+    if (!authority || !await authority.authorize(!localTicket) || reqSeq !== playRequestSeq ||
+        (authority.cutoff.viewer && !localTicket)) {
       return { ok: false, error: "需要重新确认播放权限" };
     }
     const sessionSeq = reqSeq;

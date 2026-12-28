@@ -195,6 +195,8 @@ export class ManagedCinema {
   private bucket = new AbortController();
   private modelPublication = new AbortController();
   private activeWrites = 0;
+  private activeCredentialRotations = 0;
+  private pendingDriveCredentials = 0;
   private destructiveInFlight = false;
   private syncProgress: ManagedSummary["syncProgress"];
   private joiningFrom: string | undefined;
@@ -2086,7 +2088,9 @@ export class ManagedCinema {
     if (a.op === "leave" || a.op === "cancel") {
       if (a.op === "cancel" && this.attached) throw new CinemaError("already_joined");
       if (this.activeWrites) throw new CinemaError("busy");
-      await this.leave();
+      this.destructiveInFlight = true;
+      try { await this.leave(); }
+      finally { this.destructiveInFlight = false; }
       return {};
     }
     if (this.disk.phase === "purge_pending") throw unavailable();
@@ -2268,11 +2272,11 @@ export class ManagedCinema {
         const roster = await (await this.client()).devices(this.owner());
         if (!roster.devices.some(d => d.slot === a.target && d.kind === "desktop" && d.role !== "host" && d.ownerVerified &&
           d.lastSeenAt >= roster.serverTime - 180_000)) throw new CinemaError("invalid_target");
-        if (this.activeWrites || (await ctx.repo.listActiveWorkflowRuns(this.profile)).length) throw new CinemaError("busy");
+        if ((await ctx.repo.listActiveWorkflowRuns(this.profile)).length || this.activeWrites > this.activeCredentialRotations || this.pendingDriveCredentials) throw new CinemaError("busy");
         auth.draining = a.target;
         this.ticket = null;
         await this.save();
-        if (this.activeWrites || (await ctx.repo.listActiveWorkflowRuns(this.profile)).length) throw new CinemaError("busy");
+        if ((await ctx.repo.listActiveWorkflowRuns(this.profile)).length || this.activeWrites > this.activeCredentialRotations || this.pendingDriveCredentials) throw new CinemaError("busy");
         await this.replica();
         if (!await hostTicket(ctx, { drainedTo: a.target })) throw new CinemaError("drain_conflict");
         break;
@@ -2425,6 +2429,27 @@ export class ManagedCinema {
         if (!stale() && !needsUpgrade(err) && !transient(err) && this.auth?.member) await this.refresh().catch(() => false);
       }
       return false;
+    }
+  }
+
+  /** A failed token write may still be retried on this host. Do not hand
+   * the next host a spent grant. Leaving or revocation still aborts it. */
+  holdCredentialHandoff() {
+    if (this.auth?.draining || this.destructiveInFlight) throw new CinemaError("busy");
+    this.pendingDriveCredentials++;
+    return () => { this.pendingDriveCredentials--; };
+  }
+
+  // Explicit handoff, leave and deletion already wait for active drive
+  // writes. A single-use grant remains in flight through its durable write.
+  async duringCredentialRotation<T>(invoke: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted || this.destructiveInFlight || this.auth?.draining) throw new CinemaError("busy");
+    ++this.activeWrites;
+    ++this.activeCredentialRotations;
+    try { return await invoke(); }
+    finally {
+      --this.activeCredentialRotations;
+      --this.activeWrites;
     }
   }
 

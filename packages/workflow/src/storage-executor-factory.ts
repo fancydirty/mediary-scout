@@ -7,7 +7,7 @@
  * Lives here (not in storage-brands.ts) because building the 115 executor pulls
  * in env/protected-wrapper concerns the brand-identity registry must stay free of.
  */
-import { GuangYaClient } from "./guangya-client.js";
+import { GuangYaClient, type GuangYaRotation } from "./drive-clients-node.js";
 import type { GuangYaClientOptions } from "./guangya-client.js";
 import { GuangYaStorageExecutor } from "./guangya-storage-executor.js";
 import { createProtectedPan115CookieStorageExecutorFromEnv } from "./pan115-storage-factory.js";
@@ -37,6 +37,7 @@ export function createExecutorForBrand(input: {
   /** Persist hook for refreshed token-auth credentials (光鸭 refresh rotates tokens;
    *  天翼 session 自愈轮换 sessionKey/accessToken). */
   onCredentialRefresh?: (creds: unknown) => void | Promise<void>;
+  rotateGuangYa?: GuangYaRotation;
 }): StorageExecutor {
   if (input.provider === "pan115") {
     const cookie = input.cookie ?? "";
@@ -71,6 +72,7 @@ export function createExecutorForBrand(input: {
     // Build options without ever setting optional keys to `undefined`
     // (exactOptionalPropertyTypes forbids it).
     const clientOptions: GuangYaClientOptions = {
+      allowTokenRefresh: Boolean(input.rotateGuangYa || input.onCredentialRefresh),
       accessToken: c.accessToken ?? "",
       refreshToken: c.refreshToken ?? "",
     };
@@ -82,7 +84,7 @@ export function createExecutorForBrand(input: {
       clientOptions.onTokensRefreshed = (t) => onRefresh(t);
     }
     return new GuangYaStorageExecutor({
-      client: new GuangYaClient(clientOptions),
+      client: new GuangYaClient({ ...clientOptions, ...(input.rotateGuangYa && { rotate: input.rotateGuangYa }) }),
       writeScopeDirectoryIds: input.scopeCids,
     });
   }

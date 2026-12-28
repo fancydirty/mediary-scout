@@ -1,3 +1,4 @@
+import { todayInShanghai, isEpisodeAired } from "./episode-airing.js";
 import {
   createEpisodeStates,
   movieAnchorSeason,
@@ -36,6 +37,7 @@ export interface TrackingInitializationRequestResult {
 }
 
 export async function queueTrackingInitialization(input: {
+  airDates?: ReadonlyMap<number, string>;
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
@@ -58,8 +60,16 @@ export async function queueTrackingInitialization(input: {
     trackedSeasonId: input.season.id,
     seasonNumber: input.season.seasonNumber,
     totalEpisodes: input.season.totalEpisodes,
-    latestAiredEpisode: input.season.latestAiredEpisode,
+    latestAiredEpisode: input.season.summaryAiredEpisode ?? input.season.latestAiredEpisode,
   });
+  if (input.airDates?.size) {
+    const today = todayInShanghai(new Date(queuedAt));
+    initialEpisodes.forEach((ep, i) => {
+      ep.airDate = input.airDates?.get(i + 1) ?? null;
+      if (ep.airDate && input.season.scheduleCheckedAt) ep.airDateCheckedAt = input.season.scheduleCheckedAt;
+      ep.airStatus = isEpisodeAired(ep.airDate, today, ep.airStatus === "aired") ? "aired" : "unaired";
+    });
+  }
 
   const reservation = await input.repository.reserveWorkflowRun({
     ...(input.accountId ? { accountId: input.accountId } : {}),

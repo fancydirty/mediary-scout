@@ -1,5 +1,17 @@
-import { createEpisodeStates, episodeNumberFromCode } from "./domain.js";
+import { isEpisodeAired } from "./episode-airing.js";
+import { createEpisodeStates, episodeCode, episodePartsFromCode } from "./domain.js";
 import type { EpisodeState, TrackedSeason } from "./domain.js";
+
+/** Dated episodes can advance a lagging summary or correct a postponed
+ * finale. Undated episodes still use the season-local summary. */
+export function airedThrough(cursor: number, dates: ReadonlyMap<number, string>, today: string): number {
+  let latest = cursor;
+  while (latest > 0 && !isEpisodeAired(dates.get(latest), today, true)) latest--;
+  for (const [n, date] of dates) {
+    if (n > latest && isEpisodeAired(date, today, false)) latest = n;
+  }
+  return latest;
+}
 
 /**
  * Re-sync a tracked season against fresh TMDB metadata — the GUI equivalent of
@@ -31,14 +43,18 @@ export function syncSeasonAgainstMetadata(input: {
     0,
     ...input.episodes
       .filter((episode) => episode.obtained)
-      .map((episode) => episodeNumberFromCode(episode.episodeCode)),
+      .map((episode) => episodePartsFromCode(episode.episodeCode).episodeNumber),
   );
   const newLatest = Math.min(
     newTotal,
     Math.max(input.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),
   );
   const changed = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode;
-  if (!changed) {
+  // A partial import can have the correct total but lack an in-range row.
+  const codes = new Set(input.episodes.map(ep => ep.episodeCode));
+  const missingRows = !changed && Array.from({ length: newTotal }, (_, i) =>
+    episodeCode(input.season.seasonNumber, i + 1)).some(code => !codes.has(code));
+  if (!changed && !missingRows) {
     return { season: input.season, episodes: input.episodes, changed: false };
   }
 
@@ -55,17 +71,13 @@ export function syncSeasonAgainstMetadata(input: {
     if (old === undefined) {
       return base;
     }
-    if (old.obtained) {
-      return {
-        ...base,
-        obtained: true,
-        verifiedFileIds: old.verifiedFileIds,
-        metadataStatus: old.metadataStatus,
-        airDate: old.airDate,
-        title: old.title,
-      };
-    }
-    return { ...base, airDate: old.airDate, title: old.title };
+    return {
+      ...base,
+      airDate: old.airDate,
+      ...(old.airDateCheckedAt && { airDateCheckedAt: old.airDateCheckedAt }),
+      title: old.title,
+      ...(old.obtained && { obtained: true, verifiedFileIds: old.verifiedFileIds, metadataStatus: old.metadataStatus }),
+    };
   });
 
   // Preserve obtained provider-ahead episodes that sit beyond the (new) total.

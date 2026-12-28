@@ -646,6 +646,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   hasSeasonCompletionNotification?(trackedSeasonId: string, accountId: string): Promise<boolean>;
   /** Most-recent-first notification feed for the (account, storage) scope. */
   listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -3666,6 +3667,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -3678,6 +3680,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     );
     const since = input?.since;
     const all = [...this.workflowRuns.values()]
+      .filter(snapshot => input?.trackedSeasonId === undefined || snapshot.workflowRun.trackedSeasonId === input.trackedSeasonId)
       .filter((snapshot) => scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId))
       .flatMap((snapshot) =>
         snapshot.notifications.map((notification) => ({
@@ -3691,7 +3694,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       )
       .filter((notification) => isUserVisibleNotificationKind(notification.kind))
       .filter((notification) => since === undefined || notification.createdAt >= since);
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt) ||
+      (left.id === right.id ? 0 : left.id < right.id ? 1 : -1));
     return all.slice(0, input?.limit ?? 100);
   }
 

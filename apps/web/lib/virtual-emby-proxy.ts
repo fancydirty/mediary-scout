@@ -3,7 +3,7 @@ import { mediaDenial, managedFor } from "../lib/sync/v2-access";
  * HTTP Range proxy + singleton download-link cache for Virtual Emby.
  *
  * Design invariants (verified against live Quark/UC CDNs + peach-study §5):
- *  1. NAS streams directly. Desktop streams the head and buffers at most two bounded tails.
+ *  1. NAS streams directly. Desktop streams the head with a bounded read-ahead window.
  *  2. Propagate incoming `request.signal` AND downstream body cancellation into an
  *     upstream `AbortController` so seeking or closing the player cancels upstream TCP
  *     downloads immediately and detaches listeners cleanly.
@@ -47,8 +47,18 @@ const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
-const DESKTOP_CHUNK_BYTES = 8 * 1024 * 1024;
-const DESKTOP_WINDOW = 3;
+const DESKTOP_CHUNK_BYTES = 2 * 1024 * 1024;
+const DESKTOP_PROBE_BYTES = 512 * 1024;
+const DESKTOP_SMALL_RANGE = 1024 * 1024;
+const DESKTOP_MAX_READERS = 3;
+const DESKTOP_WINDOW = 8;
+const PAN115_WINDOW = 6;
+const DESKTOP_START_PREFETCH_BYTES = 64 * 1024;
+const DESKTOP_BUFFER_BUDGET = 24 * 1024 * 1024;
+const SLOW_GRACE_MS = 2_500;
+const SLOW_SAMPLE_MS = 2_000;
+const SLOW_BYTES_PER_SECOND = 384 * 1024;
+class SlowRangeError extends Error { override name = "SlowRangeError"; }
 const DESKTOP_IDLE_MS = 8_000;
 const DEFAULT_PAN115_MAX_CONCURRENT_STREAMS = 2;
 
@@ -98,6 +108,16 @@ interface ConcurrencyBucket {
 }
 
 export class UpstreamConcurrencyLimiter {
+  private reserved = 0;
+
+  // Shared across overlapping seeks/players. A lack of space suppresses only
+  // speculative work, never the next demanded range.
+  reserveTail(bytes: number) {
+    if (this.reserved + bytes > DESKTOP_BUFFER_BUDGET) return;
+    this.reserved += bytes;
+    return () => { this.reserved -= bytes; };
+  }
+
   private readonly buckets = new Map<string, ConcurrencyBucket>();
   private readonly holders = new WeakMap<() => void, ConcurrencyHolder>();
 
@@ -712,7 +732,7 @@ export async function streamProxiedDownload(input: {
   fetchImpl?: ProxyFetchFn;
   limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
-  /** Desktop caps each range at 8 MiB, NAS defaults to 16 MiB. */
+  /** Desktop caps each range at 2 MiB, NAS defaults to 16 MiB. */
   chunkSizeBytes?: number;
 }): Promise<Response> {
   const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
@@ -722,7 +742,11 @@ export async function streamProxiedDownload(input: {
   const requestedChunkSize = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
   const chunkSizeBytes = desktop ? Math.min(requestedChunkSize, DESKTOP_CHUNK_BYTES) : requestedChunkSize;
   // Never relax a stricter cap seen on an earlier hop or before link renewal.
-  let streamLimit: number | null = null;
+  const pan115 = input.provider === "pan115" || input.link.userAgentBound === true;
+  const limiter = input.limiter ?? getUpstreamConcurrencyLimiter();
+  const desktopLimit = pan115 ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : DESKTOP_MAX_READERS;
+  const desktopWindow = pan115 ? PAN115_WINDOW : DESKTOP_WINDOW;
+  let streamLimit: number | null = desktop ? desktopLimit : null;
   const limitForHop = (limit: number | null) => {
     if (limit !== null) streamLimit = Math.min(streamLimit ?? Infinity, limit);
     // Uncapped bodies count too: another player's redirect can tighten the cap.
@@ -769,11 +793,15 @@ export async function streamProxiedDownload(input: {
   let activeLink = input.link;
   let activeSince = linkTime(activeLink);
   let refreshing: Promise<DriveDownloadLink> | undefined;
+  let optionalRenewal = false;
   // Several prefetches can see the same expired URL. Invalidate once and never
   // overwrite a refreshed link with a successful but older in-flight response.
-  const renew = async (stale: DriveDownloadLink, deadline: number, signal?: AbortSignal) => {
+  const renew = async (stale: DriveDownloadLink, deadline: number, signal?: AbortSignal, optional = false) => {
     signal?.throwIfAborted();
     if (stale !== activeLink) return activeLink;
+    // Speed-only renewal must not stall or fail healthy sibling ranges.
+    // An actual stale-link response upgrades the shared lookup to mandatory.
+    if (!refreshing || !optional) optionalRenewal = optional;
     refreshing ??= refreshDownloadLink(deadline, signal)
       .then(link => {
         activeSince = linkTime(link);
@@ -791,13 +819,14 @@ export async function streamProxiedDownload(input: {
     initial: boolean,
     parentSignal?: AbortSignal,
     retryOf?: DriveDownloadLink,
+    alreadyRenewed = false,
   ) => {
     const speculative = desktop && !initial;
     const revalidate = new Error("Queued download link changed");
-    let retried = !!retryOf;
+    let retried = !!retryOf || alreadyRenewed;
     if (retryOf) await renew(retryOf, deadlineMs, parentSignal);
     for (;;) {
-      if (refreshing) await refreshing;
+      if (refreshing && !optionalRenewal) await refreshing;
       parentSignal?.throwIfAborted();
       const link = activeLink;
       // Waiting behind another player is not a network timeout. If the URL
@@ -806,7 +835,7 @@ export async function streamProxiedDownload(input: {
       const onSlotWait = desktop ? (wait: number) => {
         deadlineMs += wait;
         const ttl = link.ttlMs ?? DEFAULT_DOWNLOAD_LINK_TTL_MS;
-        if (invalidated === link || refreshing || activeLink !== link || (ttl > 0 && Date.now() - activeSince >= ttl)) {
+        if (invalidated === link || (refreshing && !optionalRenewal) || activeLink !== link || (ttl > 0 && Date.now() - activeSince >= ttl)) {
           throw revalidate;
         }
       } : undefined;
@@ -838,6 +867,7 @@ export async function streamProxiedDownload(input: {
   };
 
   const parsedRange = parseSingleByteRange(input.rangeHeader);
+  const probeSize = desktop ? Math.min(chunkSizeBytes, DESKTOP_PROBE_BYTES) : chunkSizeBytes;
   const shouldChunk =
     !isHead &&
     chunkSizeBytes > 0 &&
@@ -845,14 +875,17 @@ export async function streamProxiedDownload(input: {
       (desktop || parsedRange.end === null || parsedRange.end - parsedRange.start + 1 > chunkSizeBytes)) ||
       // Some desktop links (notably Tianyi) have no size until the first 206.
       (parsedRange.kind === "none" &&
-        (input.link.fileSize === undefined ? desktop : input.link.fileSize > chunkSizeBytes)));
+        (input.link.fileSize === undefined ? desktop : input.link.fileSize > probeSize)));
 
   const clientStart = parsedRange.kind === "range" ? parsedRange.start : 0;
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
+  const probe = desktop && (clientStart === 0 ||
+    (clientRequestedEnd !== null && clientRequestedEnd - clientStart + 1 <= DESKTOP_SMALL_RANGE));
+  const firstSize = probe ? probeSize : chunkSizeBytes;
   let firstChunkEnd: number | null = null;
   let initialUpstreamRange = input.rangeHeader;
   if (shouldChunk) {
-    firstChunkEnd = clientStart + chunkSizeBytes - 1;
+    firstChunkEnd = clientStart + firstSize - 1;
     if (clientRequestedEnd !== null) {
       firstChunkEnd = Math.min(firstChunkEnd, clientRequestedEnd);
     }
@@ -927,8 +960,12 @@ export async function streamProxiedDownload(input: {
   }
   const initialBody = upstream.body;
 
-  // Preserve a full 200 only for an optional, unknown-size whole-file probe.
-  if (shouldChunk && !(wholeFileProbe && upstream.status === 200)) {
+  // A whole-file client did not require Range. An optional desktop probe
+  // may return the full 200, never a short or mismatched known-size file.
+  const wholeResponse = desktop && parsedRange.kind === "none" && upstream.status === 200 &&
+    (input.link.fileSize === undefined || !upstream.headers.has("content-length") ||
+      upstream.headers.get("content-length") === String(input.link.fileSize));
+  if (shouldChunk && !wholeResponse) {
     if (upstream.status === 200) {
       await discardResponse(firstAttempt);
       outHeaders.delete("content-length");
@@ -995,12 +1032,29 @@ export async function streamProxiedDownload(input: {
         end: number;
         received: number;
         buffer?: Uint8Array;
+        release?: () => void;
+        pause?: () => void;
+        resumeRetry?: () => void;
         done: boolean;
         task?: Promise<void>;
         watchRead?: (active: boolean) => void;
       };
       const parts: Part[] = [];
       let nextByte = clientStart;
+      let delivered = 0;
+      let probing = probe;
+      const enqueue = (value: Uint8Array) => {
+        delivered += value.byteLength;
+        output.enqueue(value);
+        // All speculation shares the player's backpressure. A tail waiting
+        // behind a paused head is not evidence that a CDN edge has stalled.
+        if (!output.desiredSize) parts.forEach(part => part.pause?.());
+      };
+      const releaseBuffer = (part: Part) => {
+        delete part.buffer;
+        part.release?.();
+        delete part.release;
+      };
       let output: ReadableStreamDefaultController<Uint8Array>;
       let resumeHead: (() => void) | undefined;
 
@@ -1011,7 +1065,7 @@ export async function streamProxiedDownload(input: {
         resumeHead?.();
         resumeHead = undefined;
         const pending = parts.splice(0);
-        for (const part of pending) delete part.buffer;
+        for (const part of pending) { part.resumeRetry?.(); releaseBuffer(part); }
         return waitForCancellation(Promise.all(pending.map(part => part.task)));
       };
       const fail = (error: unknown) => {
@@ -1027,23 +1081,66 @@ export async function streamProxiedDownload(input: {
         const { upstream: response, controller: upstreamAbort } = attempt;
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
         let closing: Promise<boolean> | undefined;
-        let timeout: DOMException | undefined;
+        let timeout: DOMException | SlowRangeError | undefined;
         const cancel = (reason: unknown) => {
           if (isUpstreamTimeout(reason) && activeLink === attempt.link) invalidated = attempt.link;
           upstreamAbort.abort(reason);
           if (reader) closing ??= cancelReaderSafely(reader, reason, attempt.cleanup);
         };
+        let sample: ReturnType<typeof setTimeout> | undefined;
+        let replacing = false;
+        let finished = false;
+        let sampleLeft = SLOW_GRACE_MS;
+        let sampleSince = 0;
+        let baseline: number | undefined;
+        const pauseSpeed = () => {
+          if (!sample) return;
+          clearTimeout(sample);
+          sample = undefined;
+          sampleLeft = Math.max(0, sampleLeft - Math.max(0, Date.now() - sampleSince));
+        };
+        const sampleSpeed = () => {
+          sample = undefined;
+          if (signal.aborted || !output.desiredSize || part.start + part.received > part.end) return;
+          if (baseline !== undefined && part.received > baseline && part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000) {
+            // A slow connection still delivers bytes. Keep it until a
+            // replacement URL is available, even if the drive API fails.
+            replacing = true;
+            void renew(attempt.link, Date.now() + PROXY_CONNECT_TIMEOUT_MS, signal, true).then(() => {
+              if (finished || signal.aborted || timeout || !output.desiredSize || part.start + part.received > part.end) return;
+              timeout = new SlowRangeError("Upstream CDN range too slow");
+              cancel(timeout);
+            }).catch(() => { /* keep reading, the idle timeout still applies */ });
+            return;
+          }
+          baseline = part.received;
+          sampleSince = Date.now();
+          sampleLeft = SLOW_SAMPLE_MS;
+          sample = setTimeout(sampleSpeed, sampleLeft);
+        };
         let timer: ReturnType<typeof setTimeout> | undefined;
         const watchRead = (active: boolean) => {
-          if (!active) {
+          if (!active || (!output.desiredSize && part === parts[0])) {
             clearTimeout(timer);
             timer = undefined;
           } else {
+            // A slow replacement may still make progress. Enforce the idle
+            // timeout but never evict it a second time for low throughput.
+            if (output.desiredSize && !attempt.retried && !replacing && !sample && part.start + part.received <= part.end) {
+              sampleSince = Date.now();
+              sample = setTimeout(sampleSpeed, sampleLeft);
+            }
             timer ??= setTimeout(() => {
               timeout = new DOMException("Upstream CDN body timed out", "TimeoutError");
               cancel(timeout);
             }, DESKTOP_IDLE_MS);
           }
+        };
+        // A paused head waits on the consumer. An outstanding tail still
+        // owes a network read and must release its slot on idle timeout.
+        if (desktop) part.pause = () => {
+          if (part === parts[0]) watchRead(false);
+          pauseSpeed();
         };
         const onAbort = () => cancel(signal.reason);
         signal.addEventListener("abort", onAbort, { once: true });
@@ -1093,7 +1190,8 @@ export async function streamProxiedDownload(input: {
                 await new Promise<void>(resolve => { resumeHead = resolve; });
                 signal.throwIfAborted();
               }
-              output.enqueue(value);
+              enqueue(value);
+              if (probing && delivered >= DESKTOP_START_PREFETCH_BYTES) flush();
             } else {
               part.buffer ??= new Uint8Array(span);
               part.buffer.set(value, part.received);
@@ -1102,16 +1200,19 @@ export async function streamProxiedDownload(input: {
           }
         } catch (error) {
           const failure = timeout ?? error;
-          if (desktop && !attempt.retried && !signal.aborted && isUpstreamTimeout(failure) &&
+          if (desktop && !attempt.retried && !signal.aborted && (isUpstreamTimeout(failure) || failure instanceof SlowRangeError) &&
               part.start + part.received <= part.end) {
             cancel(failure);
-            return false;
+            return failure instanceof SlowRangeError ? "renewed" : "timeout";
           }
           // Signal siblings before waiting for this reader's cancellation to settle.
           fail(failure);
           cancel(failure);
           throw failure;
         } finally {
+          finished = true;
+          pauseSpeed();
+          delete part.pause;
           signal.removeEventListener("abort", onAbort);
           if (!closing) attempt.cleanup();
           else if (!(await closing)) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
@@ -1122,34 +1223,52 @@ export async function streamProxiedDownload(input: {
         const attempt = part.start === clientStart ? firstAttempt : await fetchWithSelfHeal(
           `bytes=${part.start}-${part.end}`, Date.now() + PROXY_CONNECT_TIMEOUT_MS, false, signal,
         );
-        if (await readPart(part, attempt) === false) {
+        const outcome = await readPart(part, attempt);
+        if (outcome === "timeout" || outcome === "renewed") {
+          if (!signal.aborted && !output.desiredSize) {
+            await new Promise<void>(resolve => { part.resumeRetry = resolve; });
+            delete part.resumeRetry;
+          }
+          signal.throwIfAborted();
           const start = part.start + part.received;
           const deadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
-          const retry = await fetchWithSelfHeal(`bytes=${start}-${part.end}`, deadline, false, signal, attempt.link);
+          const retry = await fetchWithSelfHeal(`bytes=${start}-${part.end}`, deadline, false, signal,
+            outcome === "timeout" ? attempt.link : undefined, outcome === "renewed");
           await readPart(part, retry);
         }
         part.done = true;
         flush();
       };
 
-      // Advance only on downstream demand. Completed tails still occupy the
-      // window until consumed. Desktop reserves <= 3 * 8 MiB including the head.
+      // A queued Web Stream chunk is not proof of downstream consumption.
+      // Only advance the probe when the one-slot output queue drains.
       function flush() {
         while (!signal.aborted && output.desiredSize) {
+          if (delivered >= DESKTOP_START_PREFETCH_BYTES) probing = false;
           const head = parts[0];
           if (head?.buffer) {
             // enqueue() may synchronously call pull() again.
             const buffered = head.buffer.subarray(0, head.received);
             delete head.buffer;
             head.watchRead?.(false);
-            output.enqueue(buffered);
+            enqueue(buffered);
             continue;
           }
-          if (head?.done) parts.shift();
-          const width = Math.min(desktop ? DESKTOP_WINDOW : 1, streamLimit ?? Infinity);
-          while (!signal.aborted && parts.length < width && nextByte <= clientEnd) {
-            const end = Math.min(clientEnd, nextByte + chunkSizeBytes - 1);
+          if (head?.done) {
+            releaseBuffer(head);
+            parts.shift();
+          }
+          const width = desktop && !probing ? desktopWindow : 1;
+          let inFlight = parts.filter(part => !part.done).length;
+          while (!signal.aborted && parts.length < width && inFlight < (streamLimit ?? Infinity) && nextByte <= clientEnd) {
+            const end = Math.min(clientEnd, nextByte + (nextByte === clientStart ? firstSize : chunkSizeBytes) - 1);
             const part: Part = { start: nextByte, end, received: 0, done: false };
+            if (parts.length) {
+              const release = limiter.reserveTail(end - nextByte + 1);
+              if (!release) break;
+              part.release = release;
+            }
+            inFlight++;
             nextByte = end + 1;
             parts.push(part);
             part.task = download(part).catch(fail);
@@ -1160,7 +1279,10 @@ export async function streamProxiedDownload(input: {
             return;
           }
           if (head !== parts[0]) continue;
-          head?.watchRead?.(true);
+          for (const part of parts) {
+            part.resumeRetry?.();
+            part.watchRead?.(true);
+          }
           resumeHead?.();
           resumeHead = undefined;
           return;
@@ -1207,6 +1329,7 @@ export async function streamProxiedDownload(input: {
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
   // suffix/multi-ranges, or upstreams returning 200 without Content-Range).
   const reader = initialBody.getReader();
+  let remaining = wholeResponse ? input.link.fileSize : undefined;
   let closing: Promise<void> | null = null;
   let closed = false;
   let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -1252,6 +1375,10 @@ export async function streamProxiedDownload(input: {
       try {
         const { done, value } = await reader.read();
         if (closed) return;
+        if (remaining !== undefined) {
+          remaining -= value?.byteLength ?? 0;
+          if (remaining < 0 || (done && remaining !== 0)) throw new Error("Upstream media size mismatch");
+        }
         if (done) {
           closed = true;
           streamControllerRef = null;

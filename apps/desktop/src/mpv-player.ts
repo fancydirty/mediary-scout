@@ -557,8 +557,7 @@ export function buildMpvArgs(input: {
     "--demuxer-max-bytes=512MiB",
     "--demuxer-max-back-bytes=100MiB",
     "--demuxer-readahead-secs=60",
-    "--demuxer-lavf-probesize=8388608",
-    "--demuxer-lavf-analyzeduration=8",
+    // Let the demuxer choose how much to probe for each container and track set.
     "--network-timeout=30",
     "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=10000000,multiple_requests=1",
     "--tls-verify=yes",

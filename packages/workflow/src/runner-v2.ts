@@ -1,5 +1,7 @@
+import { todayInShanghai } from "./episode-airing.js";
 import {
   DEFAULT_ACCOUNT_ID,
+  episodePartsFromCode,
   type AcquisitionSeasonScope,
   type AuditEvent,
   type EpisodeCopy,
@@ -1157,22 +1159,34 @@ async function persistSingleSeason(input: {
   });
 }
 
+function seasonIntent(season: TrackedSeason, episodes: EpisodeState[] | undefined, startedAt: string) {
+  const dates = new Map<number, string>();
+  const checked = new Map<number, string>();
+  for (const ep of episodes ?? []) {
+    if (!ep.airDate) continue;
+    const n = episodePartsFromCode(ep.episodeCode).episodeNumber;
+    if (n <= season.totalEpisodes) dates.set(n, ep.airDate);
+    if (ep.airDateCheckedAt) checked.set(n, ep.airDateCheckedAt);
+  }
+  return {
+    seasonNumber: season.seasonNumber,
+    totalEpisodes: season.totalEpisodes,
+    latestAiredEpisode: season.summaryAiredEpisode ?? season.latestAiredEpisode,
+    qualityPreference: season.qualityPreference,
+    status: season.status,
+    ...(checked.size && { checked }),
+    ...(dates.size && { schedule: { today: todayInShanghai(new Date(startedAt)), dates } }),
+  };
+}
+
 export async function runType2InitializationV2AndPersist(
-  input: TvV2Common & { season: TrackedSeason },
+  input: TvV2Common & { season: TrackedSeason; episodes?: EpisodeState[] },
 ): Promise<BridgedV2Result> {
   const now = resolveNow(input);
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type2",
-    seasons: [
-      {
-        seasonNumber: input.season.seasonNumber,
-        totalEpisodes: input.season.totalEpisodes,
-        latestAiredEpisode: input.season.latestAiredEpisode,
-        qualityPreference: input.season.qualityPreference,
-        status: input.season.status,
-      },
-    ],
+    seasons: [seasonIntent(input.season, input.episodes, now())],
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,
@@ -1229,15 +1243,7 @@ export async function runType3MonitoringV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
-    seasons: [
-      {
-        seasonNumber: input.season.seasonNumber,
-        totalEpisodes: input.season.totalEpisodes,
-        latestAiredEpisode: input.season.latestAiredEpisode,
-        qualityPreference: input.season.qualityPreference,
-        status: input.season.status,
-      },
-    ],
+    seasons: [seasonIntent(input.season, input.episodes, input.workflowRun.startedAt)],
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,
@@ -1264,6 +1270,17 @@ export async function runType3MonitoringV2AndPersist(
   });
 
   input.onBeforePersist?.();
+  const notice = bridged.notifications[0];
+  if (notice?.kind === "already_current") {
+    // The reservation serializes patrols. Compare the latest persisted receipt
+    // for this account and season, across drives and process restarts.
+    const [previous] = await input.repository.listNotifications({
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID, trackedSeasonId: bridged.seasons[0]!.season.id, limit: 1,
+    });
+    if (previous?.kind === notice.kind && previous.trigger === notice.trigger && previous.body === notice.body) {
+      bridged.notifications = [];
+    }
+  }
   const elsewhereOnly = new Set([...obtainedAnywhere].filter((code) => !localObtained.has(code)));
   await persistSingleSeason({
     kind: "type3_monitor",
@@ -1297,8 +1314,9 @@ function keepDriveLocalRecords(
 ): BridgedV2Result["seasons"][number] {
   const local = new Map(localEpisodes.map((episode) => [episode.episodeCode, episode]));
   const episodes: EpisodeState[] = [];
-  for (const episode of seasonResult.episodes) {
-    const mine = local.get(episode.episodeCode);
+  for (const row of seasonResult.episodes) {
+    const mine = local.get(row.episodeCode);
+    const episode = mine ? { ...row, airDate: mine.airDate, title: mine.title } : row;
     if (episode.obtained && elsewhereOnly.has(episode.episodeCode)) {
       // A provider-ahead row past the season's range exists only because it was had.
       if (!mine && episode.metadataStatus === "provider_ahead") continue;
@@ -1470,6 +1488,7 @@ export async function runReplaceRequestV2AndPersist(
   },
 ): Promise<BridgedV2Result & Partial<HeldLockRun>> {
   const now = resolveNow(input);
+  const evaluatedAt = now();
   const priorObtained = input.seasons.flatMap((entry) =>
     entry.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode),
   );
@@ -1480,13 +1499,7 @@ export async function runReplaceRequestV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "replace",
-    seasons: input.seasons.map(({ season }) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode: season.latestAiredEpisode,
-      qualityPreference: season.qualityPreference,
-      status: season.status,
-    })),
+    seasons: input.seasons.map(({ season, episodes }) => seasonIntent(season, episodes, evaluatedAt)),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,
@@ -1704,19 +1717,14 @@ export async function runStagingRecoveryV2AndPersist(
   },
 ): Promise<BridgedV2Result> {
   const now = resolveNow(input);
+  const evaluatedAt = now();
   const priorObtained = input.seasons.flatMap((entry) =>
     entry.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode),
   );
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
-    seasons: input.seasons.map(({ season }) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode: season.latestAiredEpisode,
-      qualityPreference: season.qualityPreference,
-      status: season.status,
-    })),
+    seasons: input.seasons.map(({ season, episodes }) => seasonIntent(season, episodes, evaluatedAt)),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildMovieReport,
   buildReplacementReport,
@@ -216,6 +216,44 @@ describe("buildSeasonReport", () => {
     // The 4 unaired episodes are NOT a gap.
     expect(report.realMissing).toEqual([]);
     expect(report.lines[0]).toContain("已获取至最新第 12 集");
+  });
+
+  it("retires 心诉 E21/E22 provider-ahead flags on their Shanghai broadcast day", () => {
+    const s = season({ totalEpisodes: 30, latestAiredEpisode: 20 });
+    const rows = episodes({ season: s, obtained: codes(1, 1, 22) });
+    for (const row of rows.slice(20, 22)) {
+      row.airDate = "2026-12-27";
+      row.metadataStatus = "provider_ahead";
+    }
+    vi.useFakeTimers({ now: new Date("2026-12-26T16:00:00Z") });
+    let report;
+    try { report = buildSeasonReport({ titleName: "心诉", season: s, episodes: rows }); }
+    finally { vi.useRealTimers(); }
+    expect(report.lines[0]).not.toContain("资源超前");
+    expect(report.lines[0]).toContain("最新第 22 集");
+  });
+
+  it("does not count an explicitly postponed finale as missing or complete on a stale cursor", () => {
+    const s = season({ totalEpisodes: 6, latestAiredEpisode: 6 });
+    const rows = episodes({ season: s, obtained: codes(1, 1, 5) });
+    rows[5]!.airDate = "2099-01-01";
+    const report = () => buildSeasonReport({ titleName: "心诉", season: s, episodes: rows });
+    expect(report().realMissing).toEqual([]);
+    expect(report().lines[0]).toContain("最新第 5 集");
+    rows[5]!.obtained = true;
+    expect(report().status).toBe("airing");
+    expect(report().lines[0]).toContain("资源超前");
+  });
+
+  it("never formats an episode zero and notices an out-of-order provider-ahead episode", () => {
+    const s = season({ totalEpisodes: 4, latestAiredEpisode: 0 });
+    const empty = episodes({ season: s, obtained: [] });
+    expect(buildSeasonReport({ titleName: "心诉", season: s, episodes: empty }).lines[0]).toContain("尚未开播");
+    expect(buildSeriesReport({ titleName: "心诉", seasons: [{ season: s, episodes: empty }] }).lines[0]).toContain("尚未开播");
+    s.latestAiredEpisode = 3;
+    const rows = episodes({ season: s, obtained: codes(1, 1, 3) });
+    rows[1]!.airDate = "2099-01-01";
+    expect(buildSeasonReport({ titleName: "心诉", season: s, episodes: rows }).lines[0]).toContain("资源超前");
   });
 
   it("reports what we hold, not the aired cursor, when the resource is ahead of TMDB (资源超前)", () => {

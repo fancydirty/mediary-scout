@@ -246,7 +246,8 @@ describe("TmdbMetadataProvider", () => {
     });
 
     for (const [now, latestAiredEpisode] of [
-      ["2026-09-30T22:00:00Z", 0],
+      ["2026-09-30T15:59:59Z", 0],
+      ["2026-09-30T22:00:00Z", 1],
       ["2026-10-01T22:00:00Z", 1],
       ["2026-10-08T22:00:00Z", 2],
       ["2027-01-01T00:00:00Z", 14],
@@ -527,7 +528,7 @@ describe("TmdbMetadataProvider", () => {
     expect(target.season.totalEpisodes).toBe(12);
   });
 
-  it("uses the UTC calendar date at the day boundary", async () => {
+  it("uses the Shanghai calendar date at the day boundary", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -558,7 +559,7 @@ describe("TmdbMetadataProvider", () => {
       seasonNumber: 1,
       qualityPreference: "4K",
       metadataProvider: provider,
-      now: new Date("2026-10-01T23:59:59Z"),
+      now: new Date("2026-10-01T15:59:59Z"),
     });
     const atMidnight = await prepareTrackingTarget({
       tmdbId: 99,
@@ -566,14 +567,14 @@ describe("TmdbMetadataProvider", () => {
       seasonNumber: 1,
       qualityPreference: "4K",
       metadataProvider: provider,
-      now: new Date("2026-10-02T00:00:00Z"),
+      now: new Date("2026-10-01T16:00:00Z"),
     });
 
     expect(beforeMidnight.season.latestAiredEpisode).toBe(0);
     expect(atMidnight.season.latestAiredEpisode).toBe(1);
   });
 
-  it("keeps TMDB's season-local last_episode_to_air as the main path", async () => {
+  it("uses dated episodes newer than a lagging last_episode_to_air", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -616,7 +617,12 @@ describe("TmdbMetadataProvider", () => {
       now: new Date("2026-02-01T00:00:00Z"),
     });
 
-    expect(target.season.latestAiredEpisode).toBe(3);
+    const postponed = await prepareTrackingTarget({
+      tmdbId: 100, mediaType: "tv", seasonNumber: 1, qualityPreference: "4K", metadataProvider: provider,
+      now: new Date("2026-01-10T00:00:00Z"),
+    });
+    expect(postponed.season.latestAiredEpisode).toBe(2);
+    expect(target.season.latestAiredEpisode).toBe(5);
     expect(target.season.totalEpisodes).toBe(5);
   });
 });

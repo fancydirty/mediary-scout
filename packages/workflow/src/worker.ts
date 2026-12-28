@@ -38,7 +38,8 @@ import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import { formatReportPushText } from "./notification-report.js";
-import { isMovieUnreleased } from "./domain.js";
+import { episodePartsFromCode, isMovieUnreleased } from "./domain.js";
+import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
 import {
   runMovieAcquisitionV2AndPersist,
   runSeriesInitializationV2AndPersist,
@@ -167,14 +168,13 @@ export async function resolveWorkerDeps(
 
 /**
  * Refresh a tracked season's aired/total counts from TMDB. Returning null (or
- * throwing) leaves the season on its stored counts — the sweep still runs, it
- * just won't discover episodes aired since tracking began.
+ * throwing) falls back to the stored season and cached episode dates.
  */
 export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
   accountId?: string;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number } | null>;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number; airDates?: ReadonlyMap<number, string> } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -488,6 +488,7 @@ export async function runQueuedType2Workflow(input: {
     const result = await runType2InitializationV2AndPersist({
       title: claimed.title,
       season: claimed.season,
+      episodes: claimed.episodes,
       categoryParentId: requireCategoryParent(
         storageParentForTitle(
           claimed.title,
@@ -911,23 +912,14 @@ async function patrolTrackedState(args: {
     // after tracking began surface as real gaps this sweep can acquire.
     let season = state.season;
     let episodes = state.episodes;
+    let live: Awaited<ReturnType<SeasonMetadataSync>> = null;
     if (input.syncSeasonMetadata) {
       try {
-        const meta = await input.syncSeasonMetadata({
+        live = await input.syncSeasonMetadata({
           tmdbId: state.title.tmdbId,
           seasonNumber: state.season.seasonNumber,
           accountId: state.accountId,
         });
-        if (meta) {
-          const synced = syncSeasonAgainstMetadata({
-            season,
-            episodes,
-            latestAiredEpisode: meta.latestAiredEpisode,
-            totalEpisodes: meta.totalEpisodes,
-          });
-          season = synced.season;
-          episodes = synced.episodes;
-        }
       } catch (error) {
         console.warn(
           `[patrol] metadata sync failed tmdbId=${state.title.tmdbId} season=${state.season.seasonNumber}: ${error instanceof Error ? error.message : String(error)}`,
@@ -935,19 +927,51 @@ async function patrolTrackedState(args: {
       }
     }
 
-    // What the account's other drives already hold counts as had for the need, but
-    // stays out of this drive's records: the runner gets it separately.
-    let crossDriveObtained: string[] = [];
-    if (input.repository.obtainedEpisodesForSeason) {
-      const crossDrive = await input.repository.obtainedEpisodesForSeason(
-        season.id,
-        state.accountId,
-      );
-      crossDriveObtained = crossDrive.filter((c) => c.obtained).map((c) => c.episodeCode);
-    }
+    // Ownership is shared for acquisition, never for the local file bindings.
+    const crossDrive = await input.repository.obtainedEpisodesForSeason?.(season.id, state.accountId) ?? [];
+    const crossDriveObtained = crossDrive.filter(c => c.obtained).map(c => c.episodeCode);
+    const startedAt = now();
+    const today = todayInShanghai(new Date(startedAt));
+    const dates = new Map<number, string>();
+    let totalEpisodes = Math.max(season.totalEpisodes, live?.totalEpisodes ?? 0);
+    const previous = season.summaryAiredEpisode ?? season.latestAiredEpisode;
+    const cursor = live?.summaryAiredEpisode ?? live?.latestAiredEpisode ?? previous;
+    const cached = await input.repository.getTmdbEnrichment?.({
+      tmdbKind: "tv", tmdbId: state.title.tmdbId, seasonNumber: season.seasonNumber,
+    }).catch(() => null);
+    // Compare freshness per episode. A partial live response cannot stamp
+    // an old date it did not return or discard a correction for another row.
+    const checked = new Map<number, string>();
+    const mergeDate = (n: number, value: string | null | undefined, at?: string) => {
+      const date = value?.trim();
+      if (!date || !airDateParts(date) || !Number.isSafeInteger(n) || n < 1 || n > 50_000) return;
+      totalEpisodes = Math.max(totalEpisodes, n);
+      const prior = checked.get(n);
+      if (prior && (!at || Date.parse(prior) > Date.parse(at))) return;
+      if (!at && date < (dates.get(n) ?? "")) return;
+      dates.set(n, date);
+      if (at) checked.set(n, at);
+    };
+    for (const ep of crossDrive) mergeDate(episodePartsFromCode(ep.episodeCode).episodeNumber, ep.schedule?.airDate, ep.schedule?.airDateCheckedAt);
+    for (const ep of cached?.seasonData?.episodes ?? []) mergeDate(ep.episodeNumber, ep.airDate, cached?.fetchedAt);
+    for (const ep of episodes) mergeDate(episodePartsFromCode(ep.episodeCode).episodeNumber, ep.airDate, ep.airDateCheckedAt);
+    for (const [n, date] of live?.airDates ?? []) mergeDate(n, date, startedAt);
+    // The general season sync protects legacy obtained marks with a floor.
+    // For a patrol ownership cannot establish whether an episode has aired.
+    const synced = syncSeasonAgainstMetadata({ season, episodes, totalEpisodes, latestAiredEpisode: cursor });
+    season = { ...synced.season, latestAiredEpisode: Math.min(cursor, totalEpisodes) };
+    delete season.summaryAiredEpisode;
+    episodes = synced.episodes.map(ep => {
+      const n = episodePartsFromCode(ep.episodeCode).episodeNumber;
+      const airDate = dates.get(n) ?? null;
+      const airDateCheckedAt = checked.get(n);
+      if (n > totalEpisodes) return { ...ep, airDate };
+      const aired = isEpisodeAired(airDate, today, n <= season.latestAiredEpisode);
+      return { ...ep, airDate, ...(airDateCheckedAt && { airDateCheckedAt }), airStatus: aired ? "aired" : "unaired",
+        metadataStatus: broadcastMetadataStatus(ep.metadataStatus, ep.obtained, aired) };
+    });
 
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
-    const startedAt = now();
     const staleActiveRunStartedBefore = staleStartedBefore(
       startedAt,
       input.staleActiveRunTimeoutMs,

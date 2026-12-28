@@ -1,6 +1,7 @@
+import { isEpisodeAired } from "../episode-airing.js";
+import type { SeasonSyncInput } from "./sync-need.js";
 import {
   createEpisodeStates,
-  episodeNumberFromCode,
   episodePartsFromCode,
   type AgentDecision,
   type AuditEvent,
@@ -47,10 +48,9 @@ function sizeInput(input: { fileCount?: number; totalBytes?: number }): {
  *  its notification reports what was replaced, never "入库". */
 export type V2BridgeMode = "type2" | "series" | "type3" | "replace" | "staging_recovery";
 
-export interface V2BridgeSeasonIntent {
-  seasonNumber: number;
+export interface V2BridgeSeasonIntent extends SeasonSyncInput {
+  checked?: ReadonlyMap<number, string>;
   totalEpisodes: number;
-  latestAiredEpisode: number;
   qualityPreference: string;
   /** Persisted status of the season, if any. IGNORED for the completed decision:
    *  bridgeSeason recomputes status purely from the obtained facts (a season is
@@ -130,6 +130,7 @@ export function bridgeV2WorkflowToResult(input: {
     transferBlockReason,
     searchSourceFaultReason,
     newlyObtainedCodes,
+    ...(input.seasons[0]?.schedule && { today: input.seasons[0].schedule.today }),
     workflowRunId,
     now: input.now,
     ...(selectionPreference ? { selectionPreference } : {}),
@@ -187,6 +188,13 @@ function bridgeSeason(input: {
     latestAiredEpisode: intent.latestAiredEpisode,
   });
   const episodes: EpisodeState[] = base.map((episode) => {
+    if (intent.schedule) {
+      const n = episodePartsFromCode(episode.episodeCode).episodeNumber;
+      episode.airDate = intent.schedule.dates.get(n) ?? null;
+      const checked = intent.checked?.get(n);
+      if (episode.airDate && checked) episode.airDateCheckedAt = checked;
+      episode.airStatus = isEpisodeAired(episode.airDate, intent.schedule.today, episode.airStatus === "aired") ? "aired" : "unaired";
+    }
     const ahead = providerAheadSet.has(episode.episodeCode);
     const obtained = obtainedSet.has(episode.episodeCode) || ahead;
     if (!obtained) {
@@ -205,7 +213,7 @@ function bridgeSeason(input: {
   const present = new Set(episodes.map((episode) => episode.episodeCode));
   const extraAhead = [...providerAheadSet]
     .filter((code) => episodePartsFromCode(code).seasonNumber === intent.seasonNumber && !present.has(code))
-    .sort((a, b) => episodeNumberFromCode(a) - episodeNumberFromCode(b));
+    .sort((a, b) => episodePartsFromCode(a).episodeNumber - episodePartsFromCode(b).episodeNumber);
   for (const code of extraAhead) {
     episodes.push({
       trackedSeasonId,
@@ -234,13 +242,16 @@ function bridgeSeason(input: {
   // promises ("only the finale — all obtained — graduates it to completed")
   // happens here: an active season that becomes fully obtained turns completed
   // so the patrol stops re-sweeping a finished show and the library drops 追更中.
-  const fullyAired = intent.totalEpisodes > 0 && intent.latestAiredEpisode >= intent.totalEpisodes;
+  const fullyAired = intent.totalEpisodes > 0 && base.every(ep => ep.airStatus === "aired");
   const fullyObtained =
     fullyAired &&
     episodes.filter((episode) => episode.airStatus === "aired").every((episode) => episode.obtained) &&
     episodes.filter((episode) => episode.obtained).length >= intent.totalEpisodes;
   const status: SeasonStatus = fullyObtained ? "completed" : "active";
 
+  const latestAiredEpisode = intent.schedule
+    ? base.reduce((n, ep) => ep.airStatus === "aired" ? episodePartsFromCode(ep.episodeCode).episodeNumber : n, 0)
+    : intent.latestAiredEpisode;
   const season: TrackedSeason = {
     id: trackedSeasonId,
     mediaTitleId: title.id,
@@ -249,7 +260,8 @@ function bridgeSeason(input: {
     qualityPreference: intent.qualityPreference,
     storageDirectoryId: v2.directories.seasonDirectoryIds[intent.seasonNumber] ?? "",
     totalEpisodes: intent.totalEpisodes,
-    latestAiredEpisode: intent.latestAiredEpisode,
+    latestAiredEpisode,
+    ...(latestAiredEpisode !== intent.latestAiredEpisode && { summaryAiredEpisode: intent.latestAiredEpisode }),
     latestAiredSource: "metadata",
   };
 
@@ -268,6 +280,7 @@ function resolveStatus(input: { missingBefore: string[]; stillMissing: string[] 
 }
 
 function buildNotification(input: {
+  today?: string;
   title: MediaTitle;
   onDemandOnly: boolean;
   mode: V2BridgeMode;
@@ -359,6 +372,7 @@ function buildNotification(input: {
     (code) => episodePartsFromCode(code).seasonNumber === entry.season.seasonNumber,
   );
   const report: NotificationReport = buildSeasonReport({
+    ...(input.today && { today: input.today }),
     titleName: title.title,
     onDemandOnly: input.onDemandOnly,
     season: entry.season,

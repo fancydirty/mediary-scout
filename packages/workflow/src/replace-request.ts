@@ -1,3 +1,5 @@
+import { episodePartsFromCode, reconcileEpisodeAiring } from "./domain.js";
+import { airDateParts, todayInShanghai } from "./episode-airing.js";
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { formatReportPushText } from "./notification-report.js";
@@ -471,7 +473,7 @@ export async function runQueuedReplaceRequest(
       workflowStatus = result.status;
       finishLockRun = result.finishLockRun;
     } else {
-      const seasons = await syncedSeasons(states, claimed.title.tmdbId, targeted ? undefined : input.syncSeasonMetadata);
+      const seasons = await syncedSeasons(states, claimed.title.tmdbId, targeted ? undefined : input.syncSeasonMetadata, now());
       const result = await runReplaceRequestV2AndPersist({
         ...common,
         title: claimed.title,
@@ -710,6 +712,7 @@ async function syncedSeasons(
   states: TrackedSeasonState[],
   tmdbId: number,
   sync: SeasonMetadataSync | undefined,
+  checkedAt: string,
 ): Promise<Array<{ season: TrackedSeason; episodes: EpisodeState[] }>> {
   const out: Array<{ season: TrackedSeason; episodes: EpisodeState[] }> = [];
   for (const state of states) {
@@ -719,7 +722,16 @@ async function syncedSeasons(
         const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber, accountId: state.accountId });
         if (meta) {
           const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
-          entry = { season: synced.season, episodes: synced.episodes };
+          const season = { ...synced.season, latestAiredEpisode: meta.latestAiredEpisode };
+          delete season.summaryAiredEpisode;
+          if (meta.summaryAiredEpisode !== undefined) season.summaryAiredEpisode = meta.summaryAiredEpisode;
+          const today = todayInShanghai(new Date(checkedAt));
+          const fallback = { ...season, latestAiredEpisode: season.summaryAiredEpisode ?? season.latestAiredEpisode };
+          entry = { season, episodes: synced.episodes.map(ep => {
+            const date = meta.airDates?.get(episodePartsFromCode(ep.episodeCode).episodeNumber);
+            const row = date && airDateParts(date) ? { ...ep, airDate: date, airDateCheckedAt: checkedAt } : ep;
+            return reconcileEpisodeAiring(row, fallback, today);
+          }) };
         }
       } catch {
         // Metadata sync is best-effort; fall back to stored counts.

@@ -106,7 +106,7 @@ describe("season need and bridge properties", () => {
   });
 });
 
-const dates = { past: "2026-09-29", today: "2026-09-30", future: "2026-10-01", missing: null };
+const dates = { past: "2026-09-30", today: "2026-10-01", future: "2026-10-02", missing: null };
 const day = fc.constantFrom<keyof typeof dates>("past", "today", "future", "missing");
 const schedule = fc.array(day, { minLength: 1, maxLength: 12 });
 const tvPath = `/3/tv/${title.tmdbId}`;
@@ -128,7 +128,7 @@ const latestAiredFromSchedule = (days: ReadonlyArray<keyof typeof dates>) =>
   days.reduce((latest, date, i) => date === "past" || date === "today" ? i + 1 : latest, 0);
 
 describe("metadata reconciliation properties", () => {
-  it("uses the latest episode dated on or before today in UTC without a same-season cursor", async () => {
+  it("uses the latest episode dated on or before today in Shanghai without a same-season cursor", async () => {
     await fc.assert(fc.asyncProperty(schedule, fc.boolean(), async (days, otherSeasonCursor) => {
       const result = await prepareSeason(2, (path) => {
         if (path === tvPath) return {

@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APP_ID } from "./app-identity.js";
 import { readLocalDevicePreferences, writeLocalDevicePreferences } from "./device-preferences.js";
 import { DesktopUpdater, platformDownload, writableApp } from "./silent-update.js";
-import { parseLatestRelease, RELEASES_LATEST_URL, type DesktopUpdateState } from "./update-check.js";
+import { decideUpdateNotice, parseLatestRelease, RELEASES_LATEST_URL, type DesktopUpdateState } from "./update-check.js";
 import { backupDatabase, bootOkReceiptPath, installPreparedUpdate, stopServerForUpdate, SWAP_APP } from "./update-install.js";
 
 const exec = promisify(execFile);
@@ -99,6 +99,19 @@ function scenario(options: {
 }
 
 describe("release boundary", () => {
+  it("never offers or stages the public 1.x v2026.11.29 over the checked-in desktop build", async () => {
+    const current = JSON.parse(await readFile(path.resolve("apps/desktop/package.json"), "utf8")).version;
+    const legacy = JSON.parse(JSON.stringify(release(mac)).replaceAll(tag, "v2026.11.29").replaceAll(version, "2026.1129.0"));
+    const latest = parseLatestRelease(legacy);
+    expect(latest?.version).toBe("2026.1129.0");
+    expect(decideUpdateNotice({ latest, currentVersion: current, notifiedTag: null })).toEqual({ offer: null, notify: false });
+    const { updater, fetch, run, states } = scenario({ current, release: legacy });
+    expect(await updater.check()).toMatchObject({ status: "latest", canRestartToUpdate: false });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([RELEASES_LATEST_URL]);
+    expect(states.some(s => s.canRestartToUpdate || s.status === "downloading")).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("requires the precise tag, repository and matching safe filename, with no traversal, query or fragment", () => {
     fc.assert(fc.property(fc.string({ minLength: 1 }), suffix => {
       const url = mac.browser_download_url;
