@@ -121,6 +121,8 @@ export function playbackReportSessionId(report: PlaybackReportWriteInput): strin
 type SavedPlayback = Pick<PlaybackProgress, "played" | "positionTicks" | "durationTicks" | "lastPlayedAt"> & {
   event?: PlaybackReportEvent;
   order?: number | null;
+  restartFromTicks?: number;
+  restartTargetTicks?: number;
 };
 
 function savedPlayback(writer: PlaybackWriterRecord): SavedPlayback | null {
@@ -164,13 +166,6 @@ export function evaluatePlaybackReportDecision(input: {
   const shortClip = duration > 0 && duration <= PLAYBACK_MIN_TRACKED_DURATION_SECONDS;
   // Unified floor across first viewing and natural rewatch (no 15s playCount>0 exception).
   const floor = computeResumeFloorSeconds(duration);
-  const restart = source === "web" && event === "seek" && !existing?.played && !!existing?.positionTicks && position < floor;
-  const belowFloor =
-    !isManualMark &&
-    report.played === undefined &&
-    !reachedEnd &&
-    !restart &&
-    (shortClip || position < floor || (Boolean(existing?.played) && isClosingEvent));
   const isTerminalEvent = isStopped || (source === "emby" && event === "ended");
 
   const stale = (): PlaybackReportDecision => ({
@@ -235,7 +230,8 @@ export function evaluatePlaybackReportDecision(input: {
   // Before anonymous sessions were persisted, completed streams and manual
   // marks shared a slot. Match the receipt even if Progress itself crossed
   // the watched threshold, preserving whether that stream was still live.
-  const saved = sameSlot && (order !== undefined || (anonymous && !previous)) ? savedPlayback(writer) : null;
+  const clearedResume = writer?.source === "emby" && writer.resumed && existing?.positionTicks === 0 && !existing.played;
+  const saved = clearedResume || (sameSlot && (order !== undefined || (anonymous && !previous))) ? savedPlayback(writer) : null;
   const legacyWatched = saved?.played && existing?.played && saved.lastPlayedAt === writer?.updatedAt &&
     saved.lastPlayedAt === existing.lastPlayedAt && saved.positionTicks === existing.positionTicks &&
     (saved.durationTicks === existing.durationTicks || (saved.durationTicks === 0 && existing.durationTicks > 0)) &&
@@ -246,13 +242,30 @@ export function evaluatePlaybackReportDecision(input: {
   const isCurrentWriter = sameSlot && (!anonymous || stream?.generation === writer.generation);
   const competing = !!writer && writer.generation > 0 && !isCurrentWriter;
   const active = isCurrentWriter && writer.generation > 0 && !writer.terminal;
+  // Clearing the public checkpoint must not turn delayed reports into
+  // forward progress. Only the owner's running clock starts from zero.
+  const comparisonTicks = clearedResume && !(isCurrentWriter && event === "timeupdate")
+    ? saved?.restartFromTicks ?? 0 : existing?.positionTicks ?? 0;
+  const echoesRestart = clearedResume && comparisonTicks > 0 && positionTicksCandidate === comparisonTicks;
+  const rewind = positionTicksCandidate < comparisonTicks || echoesRestart;
+  // An explicit seek by a live Emby writer clears the checkpoint just
+  // like Web. A reused stopped id or an unconfirmed probe cannot clear it.
+  const restart = event === "seek" && (!emby || (active && !shortClip)) && !existing?.played &&
+    !!existing?.positionTicks && report.positionSeconds >= 0 && report.positionSeconds < floor;
+  const belowFloor =
+    report.played === undefined &&
+    !reachedEnd &&
+    !restart &&
+    (shortClip || position < floor || (Boolean(existing?.played) && isClosingEvent));
   if (isCurrentWriter && session && order !== undefined && order === sessionState?.lastOrder &&
       sessionState.terminal === isTerminalEvent && saved && existing) {
-    const incomingPosTicks = played || restart ? 0 : Math.round(position * TICKS);
+    // A retry has the original seek target, but the saved row is already zero.
+    const incomingPosTicks = played || restart || saved.restartTargetTicks !== undefined ? 0 : positionTicksCandidate;
     if (
       // Legacy receipts omitted the field. New unnumbered receipts store null.
       (saved.order === order || saved.order === undefined) &&
       (saved.event === undefined || saved.event === event) &&
+      (saved.restartTargetTicks === undefined || saved.restartTargetTicks === positionTicksCandidate) &&
       saved.played === Boolean(played) &&
       saved.positionTicks === incomingPosTicks &&
       saved.durationTicks === durationTicks &&
@@ -276,7 +289,7 @@ export function evaluatePlaybackReportDecision(input: {
   // A legacy beacon cannot take another writer's checkpoint. For Emby,
   // persist rejected probes in the session table so takeover retires them.
   const forwardCandidate = pendingAnonymous && !existing?.played && !belowFloor &&
-    positionTicksCandidate > (existing?.positionTicks ?? 0);
+    positionTicksCandidate > comparisonTicks;
   // An Emby sequence orders packets inside its own stream only. It cannot
   // grant an anonymous sender authority over a named writer.
   const unbound = !session && (emby || order === undefined);
@@ -296,25 +309,24 @@ export function evaluatePlaybackReportDecision(input: {
   const blockedRewind = unbound && foreignCheckpoint && existing &&
     !anonymousRewatch && !start && !isClosingEvent && !belowFloor &&
     (restart || (existing.played && !played) ||
-      (existing.positionTicks > 0 && ((!emby && event === "seek" && played) ||
-        (!reachedEnd && positionTicksCandidate < existing.positionTicks))));
+      (comparisonTicks > 0 && ((!emby && event === "seek" && played) ||
+        (!reachedEnd && rewind))));
   if (!emby && (blockedClose || blockedRewind)) return stale();
 
   const running = event === "timeupdate";
   const advances = emby && !start && !belowFloor && !existing?.played &&
-    positionTicksCandidate > (existing?.positionTicks ?? 0);
+    positionTicksCandidate > comparisonTicks;
   const newer = isCurrentWriter && order !== undefined && lastOrder !== null;
   const closedResume = emby && isCurrentWriter && writer.terminal && writer.resumed;
-  const rewind = existing && positionTicksCandidate < existing.positionTicks;
   const regressingStop = isStopped && !newer && rewind && (!belowFloor || (active && positionTicksCandidate > 0));
-  // The saved writer still has a resume point, but a seek below the floor
-  // starts a new run of the clock. Only its first qualified tick may rewind.
+  // A reopened but unconfirmed writer keeps its old checkpoint on a
+  // sub-floor seek. Only its first qualified tick may rewind.
   // An explicit later seek on the closed writer can replace a missing
   // Playing. An unordered packet still needs a live session.
-  const orderedSeek = closedResume && newer && event === "seek" && !played && stream?.resumed;
+  const orderedSeek = closedResume && newer && event === "seek" && !shortClip && !played && stream?.resumed;
   const openResume = emby && isCurrentWriter && writer.resumed && (!stream?.terminal || orderedSeek);
   const afterSeek = openResume && sessionState?.resumed === false;
-  const closingSeek = afterSeek && isStopped && rewind;
+  const closingSeek = afterSeek && isStopped && rewind && !echoesRestart;
   const regressingTick = emby && isCurrentWriter && !newer && !belowFloor &&
     ((running && !afterSeek) || event === "pause") && rewind;
   // A stop after an unconfirmed restart closes that probe, even if it
@@ -342,7 +354,7 @@ export function evaluatePlaybackReportDecision(input: {
   const rejectedRewatch = emby && existing?.played &&
     (event === "pause" || (!active && played) || (!played && !running && !(active && event === "seek")));
   const rejectedPause = emby && event === "pause" && !active &&
-    (stream?.terminal || competing || existing?.played || existing?.positionTicks);
+    (stream?.terminal || competing || existing?.played || comparisonTicks);
   const protectedResume = competing || importedResume;
   const movingSeek = openResume && report.paused === false && advances;
   const rejectedSeek = emby && event === "seek" &&
@@ -390,7 +402,7 @@ export function evaluatePlaybackReportDecision(input: {
       resumed = writer.resumed && !atEnd && (isTerminalEvent || resumed);
     }
     if (start && stream?.terminal && isCurrentWriter) resumed = writer.resumed;
-    if (openResume && event === "seek" && belowFloor) resumed = false;
+    if (openResume && event === "seek" && !shortClip && belowFloor) resumed = false;
     const nextSession: PlaybackWriterSessionRecord | undefined = session === undefined ? undefined : {
       ...wkey, source, sessionId, generation: stream?.generation ?? 0,
       lastOrder: nextOrder, terminal, resumed, retired: false, updatedAt: now,
@@ -401,7 +413,8 @@ export function evaluatePlaybackReportDecision(input: {
       // pause can move the watermark but cannot revoke an active seek.
       const closed = writer.terminal || terminal || (arm && !!existing?.played);
       if (closed !== writer.terminal || nextOrder !== writer.lastOrder || upsertRow) {
-        nextWriter = { ...writer, lastOrder: nextOrder, terminal: closed, lastReceiptJson: null, updatedAt: now };
+        nextWriter = { ...writer, lastOrder: nextOrder, terminal: closed,
+          lastReceiptJson: clearedResume ? writer.lastReceiptJson : null, updatedAt: now };
       }
     }
     return {
@@ -438,9 +451,13 @@ export function evaluatePlaybackReportDecision(input: {
     ...(session !== undefined ? { nextSession: { ...checkpoint, retired: false } } : {}),
     nextWriter: {
       ...checkpoint,
+      // The writer still owns an unfinished stream. Its session waits for
+      // the next qualifying clock rather than carrying a resume position.
+      resumed: resumed || (emby && restart),
       lastReceiptJson: JSON.stringify({
         played: row.played, positionTicks: row.positionTicks, durationTicks: row.durationTicks,
         playCount: row.playCount, lastPlayedAt: row.lastPlayedAt, event, order: order ?? null,
+        ...(restart ? { restartFromTicks: existing.positionTicks, restartTargetTicks: positionTicksCandidate } : {}),
       }),
     },
   };

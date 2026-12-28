@@ -3740,8 +3740,10 @@ async function handlePlaybackReport(
     seasonNumber: ref.kind === "movie" ? 1 : ref.seasonNumber,
     episodeNumber: ref.kind === "movie" ? 1 : ref.episodeNumber };
   const seconds = (name: string) => {
-    const ticks = Number(field(name));
-    return Number.isSafeInteger(ticks) && ticks > 0 ? ticks / EMBY_TICKS_PER_SECOND : 0;
+    const raw = field(name);
+    const ticks = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    return typeof ticks === "number" && Number.isSafeInteger(ticks) && ticks >= 0
+      ? ticks / EMBY_TICKS_PER_SECOND : undefined;
   };
   const id = String(field("PlaySessionId") ?? "").trim().slice(0, 128);
   const session = id && !manual ? JSON.stringify([parseClientHeader(req.headers).deviceId.slice(0, 128), id]) : undefined;
@@ -3753,13 +3755,17 @@ async function handlePlaybackReport(
   const order = Number.isSafeInteger(parsedSequence) && parsedSequence >= 0 ? parsedSequence : undefined;
   const completed = flag("Played") || flag("PlaybackCompleted");
   const paused = flag("IsPaused");
-  const event = resolveEmbyPlaybackEvent(phase, completed, paused, field("EventName"));
+  const positionSeconds = seconds("PositionTicks");
+  // Invalid ticks still register a probe and its order, never an explicit seek to zero.
+  const reportedEvent = resolveEmbyPlaybackEvent(phase, completed, paused, field("EventName"));
+  const event = reportedEvent === "seek" && positionSeconds === undefined ? "timeupdate" : reportedEvent;
   const { row, ignored, wake, runtimeUpdated } = await writePlaybackReport(repo, {
     item, source: "emby", event, session, order, paused, now: nowIso, signal: ctx.playbackSignal,
-    positionSeconds: seconds("PositionTicks"), durationSeconds: seconds("RunTimeTicks"),
+    positionSeconds: positionSeconds ?? 0, durationSeconds: seconds("RunTimeTicks") ?? 0,
     ...(manual ? { played: req.method.toUpperCase() === "POST" } : {}),
   });
-  if (!ignored || runtimeUpdated) ctx.catalogCache?.invalidate(accountId);
+  // A committed seek always wakes. Replaying its receipt does not change the catalog.
+  if ((!ignored && (event !== "seek" || wake)) || runtimeUpdated) ctx.catalogCache?.invalidate(accountId);
   if (!ignored && wake) ctx.onProgressBoundary?.(accountId);
   return manual ? { kind: "json", status: 200, body: buildUserDataDto(row) } : empty;
 }

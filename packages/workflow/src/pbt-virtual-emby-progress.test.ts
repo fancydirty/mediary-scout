@@ -168,14 +168,206 @@ it("does not confuse an existing mid-film rewatch with permission to rewind on a
   expect(await sample(31, 7200, { PlaySessionId: "probe" })).toMatchObject({ positionTicks: 31 * TICKS });
 });
 
-it("enforces the unified 30s floor when seeking backward during a rewatch of a long film", async () => {
+it("clears the active Emby checkpoint immediately on a sub-floor seek and keeps it cleared on stop", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 61, max: 9000 }), fc.integer({ min: 0, max: 999 }),
+    async (duration, part) => {
+      const { sample, changes } = await player();
+      const seq = (SequenceNumber: number) => ({ PlaySessionId: "active", SequenceNumber });
+      const floor = computeResumeFloorSeconds(duration);
+      const target = floor * part / 1000;
+      const from = Math.min(320, duration / 2);
+      expect(await sample(from, duration, seq(1))).toMatchObject({ positionTicks: from * TICKS });
+      const cleared = await sample(target, duration, { ...seq(2), EventName: "Seek" });
+      const stopped = await sample(Math.min(target + 1, floor - 0.001), duration, seq(3), "Stopped");
+      expect(cleared).toMatchObject({ positionTicks: 0, played: false, playCount: 0, durationTicks: duration * TICKS });
+      expect(stopped).toEqual(cleared);
+      expect(changes()).toEqual([2, 2]);
+    }), { numRuns: 40, examples: [[7200, 0], [400, 999], [61, 500]] });
+});
+
+it("only the live writer's explicit 320s → Seek 5s → Stopped 6s clears the resume point", async () => {
+  const { sample, changes } = await player();
+  const seq = (PlaySessionId: string, SequenceNumber: number) => ({ PlaySessionId, SequenceNumber });
+  const seek = { EventName: "Seek" };
+  await sample(150, 7200, seq("old", 1));
+  const saved = await sample(320, 7200, seq("live", 10));
+  for (const id of ["old", "unstarted"]) {
+    expect(await sample(5, 7200, { ...seq(id, 20), ...seek })).toEqual(saved);
+    expect(await sample(6, 7200, seq(id, 21), "Stopped")).toEqual(saved);
+  }
+  expect(await sample(5, 7200, { ...seq("live", 9), ...seek })).toEqual(saved);
+  expect(await sample(5, 7200, seq("live", 11))).toEqual(saved);
+  expect(changes()).toEqual([2, 2]);
+  const cleared = await sample(5, 7200, { ...seq("live", 12), ...seek });
+  expect(await sample(5, 7200, { ...seq("live", 12), ...seek })).toEqual(cleared);
+  const stopped = await sample(6, 7200, seq("live", 13), "Stopped");
+  expect(stopped).toMatchObject({ positionTicks: 0, played: false, playCount: 0 });
+  expect(cleared).toEqual(stopped);
+  expect(await sample(320, 7200, seq("live", 11))).toEqual(cleared);
+  expect(changes()).toEqual([3, 3]);
+});
+
+it("does not interpret missing or malformed Emby seek ticks as an explicit seek to zero", async () => {
+  const { sample, changes } = await player();
+  const id = { PlaySessionId: "active" };
+  const saved = await sample(320, 7200, id);
+  for (const PositionTicks of [undefined, null, "", " ", false, [], { toString: null }, -1, "invalid", 1.5, 1e20]) {
+    expect(await sample(0, 7200, { ...id, EventName: "Seek", PositionTicks })).toEqual(saved);
+  }
+  expect(changes()).toEqual([1, 1]);
+  expect(await sample(0, 7200, { ...id, EventName: "Seek", PositionTicks: "0" })).toMatchObject({ positionTicks: 0 });
+});
+
+it("does not mistake a forward seek clamped by a spurious clip duration for a restart", async () => {
+  const { sample } = await player();
+  const id = { PlaySessionId: "live" };
+  const saved = await sample(320, 7200, id);
+  expect(await sample(400, 10, { ...id, EventName: "Seek" })).toEqual(saved);
+  expect(await sample(100, 7200, id)).toEqual(saved);
+});
+
+it("keeps the sequence watermark of a malformed seek without clearing or arming a rewind", async () => {
+  const { sample, changes } = await player();
+  const id = { PlaySessionId: "live" };
+  const saved = await sample(320, 7200, { ...id, SequenceNumber: 10 });
+  await sample(0, 7200, { ...id, SequenceNumber: 12, EventName: "Seek", PositionTicks: undefined });
+  expect(await sample(5, 7200, { ...id, SequenceNumber: 11, EventName: "Seek" })).toEqual(saved);
+  expect(await sample(100, 7200, id)).toEqual(saved);
+  expect(changes()).toEqual([1, 1]);
+});
+
+it("replays only the original ordered restart target, with no new write or wake", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const base = { item: movie, source: "emby" as const, session: "A", durationSeconds: 7200, now: "2026-12-27T12:00:00Z" };
+  await repo.commitPlaybackReport({ ...base, event: "timeupdate", positionSeconds: 320, order: 1 });
+  const seek = { ...base, event: "seek" as const, order: 2, positionSeconds: 5 };
+  const first = await repo.commitPlaybackReport(seek);
+  expect(first.row?.positionTicks).toBe(0);
+  expect(await repo.commitPlaybackReport({ ...seek, now: "2026-12-27T12:01:00Z" })).toEqual({ row: first.row, wake: false });
+  for (const positionSeconds of [0, 6, 320]) {
+    expect((await repo.commitPlaybackReport({ ...seek, positionSeconds })).ignored).toBe("stale");
+  }
+});
+
+it("a paused Seek without position only records its sequence on a stopped writer", async () => {
+  const { sample } = await player();
+  const seq = (SequenceNumber: number) => ({ PlaySessionId: "reuse", SequenceNumber });
+  const old = await sample(6500, 0, seq(10), "Stopped");
+  await sample(0, 7200, { ...seq(11), EventName: "Seek", IsPaused: true, PositionTicks: undefined });
+  expect(await sample(75, 7200, { ...seq(11), EventName: "Seek" })).toEqual(old);
+  expect(await sample(75, 7200, { ...seq(12), EventName: "Seek" })).toMatchObject({ positionTicks: 75 * TICKS });
+});
+
+it("an unordered stop echoing the pre-seek position cannot restore the cleared checkpoint", async () => {
+  for (const id of [{ PlaySessionId: "A" }, {}]) {
+    const { sample } = await player();
+    await sample(320, 7200, id);
+    const cleared = await sample(5, 7200, { ...id, EventName: "Seek" });
+    expect(await sample(320, 7200, id, "Stopped")).toEqual(cleared);
+    expect(await sample(45, 7200, id, "Stopped")).toMatchObject({ positionTicks: 45 * TICKS });
+  }
+});
+
+it("retires an unnumbered malformed seek candidate when another writer takes over", async () => {
+  const { sample } = await player();
+  const old = { PlaySessionId: "old" };
+  await sample(0, 7200, { ...old, EventName: "Seek", PositionTicks: undefined });
+  const saved = await sample(320, 7200, { PlaySessionId: "live" });
+  expect(await sample(100, 7200, old)).toEqual(saved);
+});
+
+it("a delayed pause cannot consume the first running clock after an explicit restart", async () => {
+  for (const id of [{ PlaySessionId: "live" }, {}]) {
+    const { sample } = await player();
+    await sample(320, 7200, id);
+    const cleared = await sample(5, 7200, { ...id, EventName: "Seek" });
+    expect(await sample(100, 7200, { ...id, IsPaused: true })).toEqual(cleared);
+    expect(await sample(320, 7200, { ...id, IsPaused: true })).toEqual(cleared);
+    expect(await sample(30, 7200, id)).toMatchObject({ positionTicks: 30 * TICKS });
+  }
+});
+
+it("an isolated competing stop or EOF cannot claim the live writer's cleared checkpoint", async () => {
+  for (const flags of [{}, { PlaybackCompleted: true }]) {
+    const { sample, changes } = await player();
+    const a = { PlaySessionId: "A" };
+    await sample(320, 7200, a);
+    const cleared = await sample(5, 7200, { ...a, EventName: "Seek" });
+    expect(await sample(100, 7200, { PlaySessionId: "B", ...flags }, "Stopped")).toEqual(cleared);
+    expect(await sample(6, 7200, a, "Stopped")).toEqual(cleared);
+    expect(changes()).toEqual([2, 2]);
+  }
+});
+
+it("Filmly: a newer ordered seek can resume a cleared unfinished writer without Playing", async () => {
+  const { sample } = await player();
+  const seq = (SequenceNumber: number) => ({ PlaySessionId: "reuse", SequenceNumber });
+  await sample(320, 7200, seq(1));
+  await sample(5, 7200, { ...seq(2), EventName: "Seek" });
+  await sample(6, 7200, seq(3), "Stopped");
+  expect(await sample(31, 7200, { ...seq(4), EventName: "Seek" })).toMatchObject({ positionTicks: 31 * TICKS });
+});
+
+it("Filmly: Playing after stopping a cleared checkpoint does not authorize a tickless EOF", async () => {
+  const { sample } = await player();
+  const id = { PlaySessionId: "reuse" };
+  await sample(320, 7200, id);
+  const cleared = await sample(5, 7200, { ...id, EventName: "Seek" });
+  await sample(6, 7200, id, "Stopped");
+  await sample(0, 7200, id, "");
+  expect(await sample(0, 7200, { ...id, PlaybackCompleted: true }, "Stopped")).toEqual(cleared);
+});
+
+it("Filmly: a new Playing may still advance beyond the pre-seek checkpoint on stop", async () => {
+  const { sample } = await player();
+  const a = { PlaySessionId: "A" }, b = { PlaySessionId: "B" };
+  await sample(320, 7200, a);
+  await sample(5, 7200, { ...a, EventName: "Seek" });
+  await sample(0, 7200, b, "");
+  expect(await sample(500, 7200, b, "Stopped")).toMatchObject({ positionTicks: 500 * TICKS });
+});
+
+it("a seek by the same owner does not retire a named player awaiting its first running sample", async () => {
+  const { sample } = await player();
+  const a = { PlaySessionId: "A" }, b = { PlaySessionId: "B" };
+  await sample(320, 7200, a);
+  await sample(0, 7200, b, "");
+  await sample(5, 7200, { ...a, EventName: "Seek" });
+  const next = await sample(400, 7200, b);
+  expect(next?.positionTicks).toBe(400 * TICKS);
+  expect(await sample(500, 7200, a, "Stopped")).toEqual(next);
+});
+
+it("Filmly: a late stop cannot restore a cleared closed checkpoint but its running clock can resume", async () => {
+  for (const id of [{ PlaySessionId: "A" }, {}]) {
+    const { sample } = await player();
+    await sample(320, 7200, id);
+    const cleared = await sample(5, 7200, { ...id, EventName: "Seek" });
+    await sample(6, 7200, id, "Stopped");
+    expect(await sample(100, 7200, id, "Stopped")).toEqual(cleared);
+    expect(await sample(30, 7200, id)).toMatchObject({ positionTicks: 30 * TICKS });
+  }
+});
+
+it.each(["Progress", "Stopped"])("an old anonymous %s cannot displace a named writer after it seeks to the start", async phase => {
+  const { sample } = await player();
+  const a = { PlaySessionId: "A" };
+  await sample(320, 7200, a);
+  if (phase === "Stopped") await sample(5, 7200);
+  const cleared = await sample(5, 7200, { ...a, EventName: "Seek" });
+  expect(await sample(75, 7200, {}, phase)).toEqual(cleared);
+  expect(await sample(320, 7200, {}, phase)).toEqual(cleared);
+  expect(await sample(30, 7200, a)).toMatchObject({ positionTicks: 30 * TICKS });
+});
+
+it("clears below the rewatch floor and resumes at 30s without changing the play count", async () => {
   const { sample, mark } = await player();
   await mark(true);
   expect(await sample(45, 7200, { PlaySessionId: "rewatch", SequenceNumber: 1 })).toMatchObject({
     played: false, playCount: 1, positionTicks: 45 * TICKS,
   });
   expect(await sample(29.99, 7200, { PlaySessionId: "rewatch", SequenceNumber: 2, EventName: "Seek" })).toMatchObject({
-    played: false, playCount: 1, positionTicks: 45 * TICKS,
+    played: false, playCount: 1, positionTicks: 0,
   });
   expect(await sample(30, 7200, { PlaySessionId: "rewatch", SequenceNumber: 3, EventName: "Seek" })).toMatchObject({
     played: false, playCount: 1, positionTicks: 30 * TICKS,
@@ -831,9 +1023,10 @@ it("Filmly: an active below-floor seek permits the next qualifying playback cloc
   for (const id of [{ PlaySessionId: "same" }, {}]) {
     const { sample } = await player();
     await sample(0, 1200, { ...id, SequenceNumber: 1 }, "");
-    const prior = await sample(320, 1200, id);
-    expect(await sample(5, 1200, { ...id, EventName: "Seek" })).toEqual(prior);
-    expect(await sample(29.99, 1200, id)).toEqual(prior);
+    await sample(320, 1200, id);
+    const cleared = await sample(5, 1200, { ...id, EventName: "Seek" });
+    expect(cleared?.positionTicks).toBe(0);
+    expect(await sample(29.99, 1200, id)).toEqual(cleared);
     expect(await sample(30, 1200, id)).toMatchObject({ positionTicks: 30 * TICKS });
     const resumed = await sample(60, 1200, id);
     expect(resumed?.positionTicks).toBe(60 * TICKS);
@@ -847,14 +1040,16 @@ it("Filmly: an explicit sub-floor seek survives a repeated Playing until a runni
       const { sample } = await player();
       const prior = await sample(320, 1200, id, stopped ? "Stopped" : "Progress");
       if (stopped) await sample(320, 1200, id, "");
-      expect(await sample(5, 1200, { ...id, EventName: "Seek" })).toEqual(prior);
-      expect(await sample(320, 1200, id, "")).toEqual(prior);
+      const sought = await sample(5, 1200, { ...id, EventName: "Seek" });
+      if (stopped) expect(sought).toEqual(prior);
+      else expect(sought?.positionTicks).toBe(0);
+      expect(await sample(320, 1200, id, "")).toEqual(sought);
       expect(await sample(30, 1200, id)).toMatchObject({ positionTicks: 30 * TICKS });
       await sample(320, 1200, id);
       await sample(5, 1200, { ...id, EventName: "Seek" });
-      await sample(5, 1200, id, "Stopped");
+      expect(await sample(5, 1200, id, "Stopped")).toMatchObject({ positionTicks: 0 });
       await sample(0, 1200, id, "");
-      expect(await sample(30, 1200, id)).toMatchObject({ positionTicks: 320 * TICKS });
+      expect(await sample(30, 1200, id)).toMatchObject({ positionTicks: 30 * TICKS });
     }
   }
 });
