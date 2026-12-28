@@ -246,6 +246,7 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
     expect(joined).toContain("--force-window=immediate");
     expect(joined).toContain("--hwdec=auto-safe");
     expect(joined).toContain("--cache=yes");
+    expect(joined).not.toContain("--demuxer-mkv-subtitle-preroll-secs=0");
     expect(joined).not.toMatch(/--demuxer-lavf-(?:probesize|analyzeduration)=/);
     expect(joined).toContain("--tls-verify=yes");
     expect(joined).not.toContain("http://");
@@ -1465,6 +1466,7 @@ local mp = {
   end,
   unobserve_property = function() end,
   register_event = function() end,
+  add_hook = function(name, priority, fn) observers[name] = fn end,
   register_script_message = function(name, fn) script_msgs[name] = fn end,
   commandv = function(cmd, name, json)
     if cmd == "script-message" and name == "mediary.osc.intent" then
@@ -1524,6 +1526,17 @@ local snap = {
   tracks = {},
 }
 script_msgs["mediary.snapshot"](utils.format_json(snap))
+local deferred, continued = 0, 0
+local hook = {
+    defer = function() deferred = deferred + 1 end,
+    cont = function() continued = continued + 1 end,
+}
+observers.on_preloaded(hook)
+script_msgs["mediary.preselected"]("2","3")
+observers.on_preloaded(hook)
+flush_timers()
+assert(deferred == 1 and continued == 1)
+assert(props["file-local-options/aid"] == "2" and props["file-local-options/sid"] == "3")
 for _, fn in ipairs(prop_observers["osd-dimensions"] or {}) do fn("osd-dimensions", { w = 1248, h = 702 }) end
 for _, fn in ipairs(prop_observers["duration"] or {}) do fn("duration", 1200) end
 for _, fn in ipairs(prop_observers["pause"] or {}) do fn("pause", true) end
@@ -1603,6 +1616,68 @@ real_command("quit")
       rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 15000);
+});
+
+it.each(["zh", "off", "preferred"] as const)("preselects remembered audio and %s subtitles before the first seek", async subtitles => {
+  const child = new FakeMpvChild();
+  const manager = new MpvPlayerManager();
+  const commands: string[][] = [];
+  const auto = subtitles === "preferred";
+  const requests: string[] = [];
+  let cut = false;
+  const loopback = createHttpServer((req, res) => {
+    requests.push(req.headers["x-mediary-prepare"] === "1" ? "prepare" : "unexpected");
+    if (subtitles === "zh") res.once("close", () => { cut = true; });
+    else res.writeHead(302, { Location: "/redirect-target" }).end();
+  });
+  await new Promise<void>(resolve => loopback.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + (loopback.address() as net.AddressInfo).port;
+  let loaded = false;
+  const server = net.createServer(socket => {
+    const send = (event: object) => socket.write(JSON.stringify(event) + "\n");
+    createInterface({ input: socket }).on("line", line => {
+      const msg = JSON.parse(line);
+      const [op, arg] = msg.command;
+      commands.push(msg.command);
+      if (arg === "mediary.hello") send({ event: "client-message", args: ["mediary.osc.ready",
+        JSON.stringify({ v: 1, script: "test", capabilities: ["ass-events", "input", "switch"] })] });
+      const tracks = [
+        { type: "audio", id: 1, lang: "zh", default: !auto },
+        { type: "audio", id: 2, lang: "en", selected: loaded },
+        { type: "sub", id: 3, lang: auto ? "fr" : "zh", selected: loaded && subtitles === "zh" },
+        ...(auto ? [{ type: "sub", id: 4, lang: "en", selected: loaded }] : []),
+      ];
+      child.reply(socket, msg, arg === "track-list" ? tracks : undefined);
+      if (op === "loadfile") send({ event: "client-message", args: ["mediary.osc.preload"] });
+      if (arg === "mediary.preselected") {
+        loaded = true;
+        send({ event: "file-loaded" });
+      }
+    });
+  });
+  try {
+    const result = await manager.launch({ url: origin + "/api/playback/local/movie?ticket=pt_test", title: "Movie", startSeconds: 90 }, {
+      binaryPath: bundled, cinemaDir, resourcesPath: playerResources, localServer: auto ? "http://127.0.0.1:1" : origin,
+      playbackPreferences: { speed: 1, subtitles, subtitleSize: "md" },
+      audioPreferences: { get: () => ({ lang: auto ? "de" : "en", title: "", dub: false, commentary: false, updatedAt: 1 }), set: vi.fn() },
+      spawnImpl: ((_bin: string, args: string[]) => {
+        server.listen(args.find(a => a.startsWith("--input-ipc-server="))!.split("=")[1]!);
+        return child;
+      }) as unknown as typeof spawn,
+    });
+    expect(result.ok).toBe(true);
+    await vi.waitFor(() => expect(commands.filter(c => c[1] === "track-list")).toHaveLength(2));
+    expect(commands).toContainEqual(["script-message", "mediary.preselected", auto ? "" : "2", subtitles === "zh" ? "3" : ""]);
+    expect(requests).toEqual(auto ? [] : ["prepare"]);
+    await manager.stop({ cutoff: true });
+    if (subtitles === "zh") await vi.waitFor(() => expect(cut).toBe(true));
+    expect(commands.filter(c => c[0] === "seek" || (c[0] === "set_property" && ["aid", "sid"].includes(c[1]!)))).toEqual([]);
+  } finally {
+    await manager.stop({ cutoff: true });
+    server.close();
+    loopback.close();
+    loopback.closeAllConnections();
+  }
 });
 
 describe("Stage 3 desktop regression checks", () => {

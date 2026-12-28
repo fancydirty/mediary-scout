@@ -1119,6 +1119,28 @@ local function activate()
     end))
     mp.register_event("file-loaded",guarded(wake))
 end
+-- Choose tracks before the initial demuxer seek. A later aid change makes
+-- mpv issue a second, earlier seek and throw away the first video packets.
+local initial, pendingLoad = true, nil
+local function resumeLoad(aid, sid)
+    if not pendingLoad then return end
+    local hook = pendingLoad
+    pendingLoad = nil
+    if aid and aid:match("^%d+$") then mp.set_property("file-local-options/aid",aid) end
+    if sid and sid:match("^%d+$") then mp.set_property("file-local-options/sid",sid) end
+    hook:cont()
+end
+mp.register_script_message("mediary.preselected",resumeLoad)
+mp.add_hook("on_preloaded",50,function(hook)
+    if not initial then return end
+    initial = false
+    if not active then return end
+    hook:defer()
+    pendingLoad = hook
+    mp.add_timeout(0.5,resumeLoad)
+    mp.commandv("script-message","mediary.osc.preload")
+end)
+
 local function ready()
     mp.commandv("script-message","mediary.osc.ready",utils.format_json({
         v=1,script=script,capabilities={"ass-events","input","switch"}}))

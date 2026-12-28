@@ -573,6 +573,7 @@ function registerMpvIpcHandlers(): void {
 
     return mpvManager.launch(launchRequest, {
       authorize: authorized,
+      ...(localTicket && base && authority.cutoff.viewer ? { localServer: base } : {}),
       binaryPath: binary,
       resourcesPath: playerResources,
       cinemaDir,

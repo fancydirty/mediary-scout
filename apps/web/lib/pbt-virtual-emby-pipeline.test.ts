@@ -168,12 +168,295 @@ describe("desktop revocable Range pipeline", () => {
     }
   });
 
+  it("releases both 115 slots on native body close even if Web cancellation never settles, ten times", async () => {
+    const sockets = new Set<net.Socket>();
+    let peak = 0;
+    const server = createServer((req, res) => {
+      const [a, b] = range({ headers: { Range: req.headers.range! } });
+      sockets.add(req.socket);
+      peak = Math.max(peak, sockets.size);
+      req.socket.once("close", () => sockets.delete(req.socket));
+      res.writeHead(206, { "Content-Range": `bytes ${a}-${b}/80`, "Content-Length": 4 });
+      res.write("a");
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as net.AddressInfo;
+    const connect = net.connect;
+    vi.spyOn(net, "connect").mockImplementation(((options: net.TcpNetConnectOpts) => {
+      if (options.host !== "cdn.example" || !options.lookup) throw new Error("unguarded connection");
+      return connect({ host: "127.0.0.1", port: address.port });
+    }) as typeof net.connect);
+    const { fetchImpl, ...input } = request(vi.fn(), "pan115", "?c=2");
+    const cancel = vi.spyOn(ReadableStreamDefaultReader.prototype, "cancel").mockImplementation(() => new Promise(() => {}));
+    try {
+      for (let i = 0; i < 10; i++) {
+        const ac = new AbortController();
+        const response = await streamProxiedDownload({ ...input, rangeHeader: "bytes=4-", signal: ac.signal,
+          link: { ...input.link, url: "http://cdn.example/movie?c=2" } });
+        expect((await response.body!.getReader().read()).value?.length).toBe(1);
+        await vi.waitFor(() => expect(sockets.size).toBe(2), { interval: 5 });
+        ac.abort();
+        await vi.waitFor(() => {
+          expect(sockets.size).toBe(0);
+          expect(input.limiter.activeCount(key)).toBe(0);
+        }, { interval: 5, timeout: 400 });
+      }
+      expect(peak).toBe(2);
+      expect(cancel).toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it("serves exact head, cue and seek ranges on a 500 GiB movie without scanning to the offset", async () => {
+    const total = 500 * 1024 * MiB;
+    const starts: number[] = [];
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      starts.push(a);
+      const end = Math.min(b, total - 1);
+      return partial(a, end, total, new Uint8Array(end - a + 1).fill(a % 251));
+    }, "pan115", "?c=2");
+    for (const start of [0, total - 1_091_296, 321 * 1024 * MiB + 37, total - 3]) {
+      const end = Math.min(total - 1, start + 65535);
+      const res = await streamProxiedDownload({ ...input, chunkSizeBytes: 16 * MiB,
+        rangeHeader: `bytes=${start}-${end}` });
+      expect(res.headers.get("content-range")).toBe(`bytes ${start}-${end}/${total}`);
+      const data = new Uint8Array(await res.arrayBuffer());
+      expect(data.length).toBe(end - start + 1);
+      expect(data.every(value => value === start % 251)).toBe(true);
+      expect(input.limiter.activeCount(key)).toBe(0);
+    }
+    expect(starts).toEqual([0, total - 1_091_296, 321 * 1024 * MiB + 37, total - 3]);
+  });
+
+  it("keeps a guarded ticket pool across Range requests and closes the idle socket on revocation", async () => {
+    let redirects = 0;
+    const requests: net.Socket[] = [];
+    const server = createServer((req, res) => {
+      requests.push(req.socket);
+      if (req.url === "/movie?c=2") {
+        redirects++;
+        res.writeHead(302, { location: "/file?c=1" }).end();
+        return;
+      }
+      const [a, b] = range({ headers: { Range: req.headers.range! } });
+      res.writeHead(206, { "Content-Range": `bytes ${a}-${b}/40`, "Content-Length": 4, etag: '"v1"' }).end("abcd");
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as net.AddressInfo;
+    const connect = net.connect;
+    vi.spyOn(net, "connect").mockImplementation(((options: net.TcpNetConnectOpts) => {
+      if (options.host !== "cdn.example" || !options.lookup) throw new Error("unguarded connection");
+      return connect({ host: "127.0.0.1", port: address.port });
+    }) as typeof net.connect);
+    const { fetchImpl, ...input } = request(vi.fn(), "pan115");
+    const authority = new AbortController();
+    const open = (rangeHeader: string) => streamProxiedDownload({ ...input, rangeHeader, authority: authority.signal,
+      ticket: "same", link: { ...input.link, url: "http://cdn.example/movie?c=2" } });
+    try {
+      expect(await (await open("bytes=0-3")).text()).toBe("abcd");
+      expect(await (await open("bytes=8-11")).text()).toBe("abcd");
+      expect(redirects).toBe(1);
+      expect(requests).toHaveLength(3);
+      expect(requests.slice(0, 2)).toContain(requests[2]);
+      expect(requests[2]!.destroyed).toBe(false);
+      authority.abort();
+      await vi.waitFor(() => expect(requests[2]!.destroyed).toBe(true), { interval: 5, timeout: 400 });
+      await expect(open("bytes=4-7")).rejects.toThrow();
+      expect(input.limiter.activeCount(key)).toBe(0);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      authority.abort();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it("streams 200+ Mbps near 500 GiB without draining a one-second buffer or exceeding the bounded window", async () => {
+    const total = 500 * 1024 * MiB;
+    const start = total - 128 * MiB;
+    const payload = new Uint8Array(256 * 1024);
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      expect(a).toBeGreaterThanOrEqual(start);
+      expect(b).toBeLessThan(total);
+      let left = b - a + 1;
+      return partial(a, b, total, new ReadableStream({
+        pull(controller) {
+          if (left === 0) return controller.close();
+          controller.enqueue(payload);
+          left -= payload.byteLength;
+        },
+      }));
+    }, "pan115", "?c=2");
+    const authority = new AbortController();
+    const reserve = input.limiter.reserveTail.bind(input.limiter);
+    let allocated = 0, peak = 0;
+    vi.spyOn(input.limiter, "reserveTail").mockImplementation(bytes => {
+      const release = reserve(bytes);
+      if (!release) return;
+      allocated += bytes;
+      peak = Math.max(peak, allocated);
+      return () => { allocated -= bytes; release(); };
+    });
+    try {
+      const res = await streamProxiedDownload({ ...input, ticket: "large", authority: authority.signal,
+        chunkSizeBytes: 16 * MiB, rangeHeader: `bytes=${start}-` });
+      expect(res.headers.get("content-range")).toBe(`bytes ${start}-${total - 1}/${total}`);
+      const reader = res.body!.getReader();
+      const started = performance.now();
+      let bytes = 0, playAt = 0, underruns = 0;
+      const perSecond = 28 * MiB;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const now = performance.now();
+        if (playAt && (now - playAt) * perSecond > 1000 * bytes) underruns++;
+        bytes += value.length;
+        if (!playAt && bytes >= perSecond) playAt = now;
+      }
+      expect(bytes).toBe(total - start);
+      expect(bytes * 1000 / (performance.now() - started)).toBeGreaterThan(perSecond);
+      expect(underruns).toBe(0);
+      expect(peak).toBeGreaterThan(0);
+      expect(peak).toBeLessThanOrEqual(48 * MiB);
+      expect(allocated).toBe(0);
+      expect(input.limiter.activeCount(key)).toBe(0);
+    } finally { authority.abort(); }
+  });
+
+  it("revalidates a strong ETag after each online permit and discards cached bytes on revision or revocation", async () => {
+    const total = 500 * 1024 * MiB;
+    const authority = new AbortController();
+    const permit = vi.fn(async () => {});
+    const revision = new AbortController();
+    const svc = { attached: true, signal: authority.signal, playbackCacheSignal: revision.signal, playbackRevision: 1,
+      playbackPermit: permit, decision: async () => ({ access: { view: "cinema" } }) };
+    const repository = { [managedSession]: svc } as unknown as WorkflowRepository;
+    const storage = { id: "drive", provider: "pan115" } as ConnectedStorage;
+    const starts: number[] = [];
+    let tag = '"v1"';
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      starts.push(a);
+      const end = Math.min(b, total - 1);
+      return partial(a, end, total, new Uint8Array(end - a + 1).fill(tag === '"v1"' ? 1 : 2), tag);
+    }, "pan115", "?c=2");
+    input.cache.set(buildDriveDownloadCacheKey({ storageId: storage.id, provider: storage.provider, fileId: "film" }),
+      { ...input.link, fileName: "movie.mkv", fileSize: total });
+    const open = async (ticket: string, prepare: boolean) => {
+      const link = await resolveCachedDriveDownloadLink({ storage, fileId: input.fileId, cache: input.cache,
+        repository, permitScopeKey: ticket });
+      return streamProxiedDownload({ ...input, link, ticket, prepare, authority: authority.signal,
+        signal: authority.signal, chunkSizeBytes: 16 * MiB, rangeHeader: `bytes=${total - 1024}-` });
+    };
+    try {
+      await open("one", true);
+      expect(starts).toEqual([0, total - 2 * MiB]);
+      await open("two", true);
+      expect(new Uint8Array(await (await open("two", false)).arrayBuffer())[0]).toBe(1);
+      expect(starts).toEqual([0, total - 2 * MiB, 0]);
+      expect(permit).toHaveBeenCalledTimes(2);
+      tag = '"v2"';
+      await open("three", true);
+      expect(new Uint8Array(await (await open("three", false)).arrayBuffer())[0]).toBe(2);
+      expect(starts.slice(-2)).toEqual([0, total - 1024]);
+      await open("four", true);
+      revision.abort();
+      svc.playbackCacheSignal = new AbortController().signal;
+      svc.playbackRevision++;
+      await open("five", true);
+      expect(starts.slice(-2)).toEqual([0, total - 2 * MiB]);
+      authority.abort();
+      await expect(open("five", false)).rejects.toThrow();
+      expect(input.limiter.activeCount(key)).toBe(0);
+    } finally { authority.abort(); }
+  });
+
+  it("falls back from a range-bound terminal URL on a new ticket pool request", async () => {
+    const authority = new AbortController();
+    const input = request(async (url, init) => {
+      const [start] = range(init);
+      if (url.includes("cdn.example")) {
+        return new Response(null, { status: 302, headers: { location: "https://edge.example/" + start } });
+      }
+      const offset = Number(new URL(url).pathname.slice(1));
+      return partial(offset, offset + 3, 16, offset ? "efgh" : "abcd");
+    }, "pan115");
+    const open = (rangeHeader: string) => streamProxiedDownload({ ...input, ticket: "range", authority: authority.signal, rangeHeader });
+    try {
+      expect(await (await open("bytes=0-3")).text()).toBe("abcd");
+      expect(await (await open("bytes=4-7")).text()).toBe("efgh");
+      expect(input.limiter.activeCount(key)).toBe(0);
+    } finally { authority.abort(); }
+  });
+
+  it("aborts a cached probe join immediately without cancelling its producer or accepting a weak ETag", async () => {
+    const total = 500 * 1024 * MiB;
+    const authority = new AbortController();
+    const repo = { [managedSession]: { attached: true, signal: authority.signal, playbackCacheSignal: authority.signal,
+      playbackRevision: 1, playbackPermit: async () => {}, decision: async () => ({ access: { view: "cinema" } }) } } as unknown as WorkflowRepository;
+    const storage = { id: "drive", provider: "pan115" } as ConnectedStorage;
+    const starts: number[] = [];
+    let resume!: () => void;
+    const block = new Promise<void>(resolve => { resume = resolve; });
+    const input = request(async (_, init) => {
+      const [a, b] = range(init);
+      starts.push(a);
+      if (a === 0) await block;
+      const end = Math.min(b, total - 1);
+      return partial(a, end, total, new Uint8Array(end - a + 1), a === 0 ? 'W/"v1"' : '"v1"');
+    }, "pan115", "?c=2");
+    input.cache.set(buildDriveDownloadCacheKey({ storageId: storage.id, provider: storage.provider, fileId: "film" }),
+      { ...input.link, fileName: "movie.mkv", fileSize: total });
+    const link = await resolveCachedDriveDownloadLink({ storage, fileId: "film", cache: input.cache, repository: repo,
+      permitScopeKey: "waiting" });
+    const live = { ...input, link, ticket: "waiting", authority: authority.signal, chunkSizeBytes: 16 * MiB };
+    const prepare = streamProxiedDownload({ ...live, prepare: true, signal: authority.signal });
+    try {
+      await tick();
+      const abort = new AbortController();
+      const join = streamProxiedDownload({ ...live, signal: abort.signal }).catch(() => "aborted");
+      abort.abort();
+      expect(await Promise.race([join, tick()])).toBe("aborted");
+      expect(input.limiter.activeCount(key)).toBe(1);
+      resume();
+      await prepare;
+      const tail = await streamProxiedDownload({ ...live, rangeHeader: `bytes=${total - 1024}-` });
+      expect((await tail.arrayBuffer()).byteLength).toBe(1024);
+      expect(starts.at(-1)).toBe(total - 1024);
+    } finally { resume(); authority.abort(); await prepare; }
+  });
+
+  it.each(["bytes=4-7", "bytes=-4", null])("keeps ticket identity across a 416 then %s", async rangeHeader => {
+    const ac = new AbortController();
+    let tag = '"original"';
+    const input = request(async (_, init) => {
+      const r = new Headers(init.headers).get("range");
+      if (r === "bytes=60-63") return new Response(null, { status: 416 });
+      if (r === "bytes=0-3" && tag === '"original"') return partial(0, 3, 8, "abcd", tag);
+      if (rangeHeader === null) return new Response("abcdefgh", { headers: { etag: tag } });
+      return partial(4, 7, 8, "efgh", tag);
+    }, "pan115");
+    const open = (rangeHeader: string | null) => streamProxiedDownload({ ...input, rangeHeader, ticket: "pin", authority: ac.signal });
+    try {
+      expect(await (await open("bytes=0-3")).text()).toBe("abcd");
+      expect((await open("bytes=60-63")).status).toBe(416);
+      tag = '"changed"';
+      await expect(open(rangeHeader)).rejects.toThrow(/ETag/);
+      expect(input.limiter.activeCount(key)).toBe(0);
+    } finally { ac.abort(); }
+  });
+
   it("blocks a mixed public/private DNS answer on the desktop transport before connecting", async () => {
     const lookup = vi.spyOn(dns, "lookup").mockImplementation(((_host: string, _opts: unknown, cb: (err: null, answers: dns.LookupAddress[]) => void) => {
       cb(null, [{ address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 }]);
     }) as typeof dns.lookup);
     const { fetchImpl, ...input } = request(vi.fn());
-    await expect(streamProxiedDownload(input)).rejects.toMatchObject({ cause: { message: expect.stringMatching(/disallowed private/) } });
+    await expect(streamProxiedDownload(input)).rejects.toThrow(/disallowed private/);
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(input.limiter.activeCount(key)).toBe(0);

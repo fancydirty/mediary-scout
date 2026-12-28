@@ -227,6 +227,8 @@ export class ManagedCinema {
   private lastView = "";
   private stopped = false;
   private revision = Date.now() * 1000;
+  private playbackCache = new AbortController();
+  get playbackCacheSignal() { return this.playbackCache.signal; }
   private accountChanges = 0;
   private intent: { proof: string; value: AccountDeletionIntent | CinemaIntent } | undefined;
   private legacy = false;
@@ -285,6 +287,8 @@ export class ManagedCinema {
   get preparingHost() { return this.disk.phase === "preparing" && this.role === "host" && this.auth?.status !== "needs-host"; }
 
   private bumpRevision() {
+    this.playbackCache.abort();
+    this.playbackCache = new AbortController();
     this.revision = Math.max(Date.now() * 1000, this.revision + 1);
   }
 
@@ -550,7 +554,7 @@ export class ManagedCinema {
 
   private publish(): Decision {
     clearTimeout(this.cutoff);
-    this.revision = Math.max(Date.now() * 1000, this.revision + 1);
+    this.bumpRevision();
     const { decision, now } = this.inspect();
     const { access } = decision;
     const scope = this.attached ? this.partitionId ?? this.disk.phase : "local";

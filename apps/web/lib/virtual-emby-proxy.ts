@@ -24,7 +24,8 @@ import { mediaDenial, managedFor } from "../lib/sync/v2-access";
  *  6. Isolate active web content: never serve upstream HTML/SVG/JS error pages inline
  *     on the application origin (`nosniff` + `sandbox` CSP + safe media Content-Type).
  */
-import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
+import { Readable } from "node:stream";
+import { Agent, request as undiciRequest, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 import {
   assertSafeExternalHttpUrl,
   buildDriveDownloadCacheKey,
@@ -47,6 +48,7 @@ const MAX_PROXY_REDIRECT_HOPS = 5;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
+const MKV_EDGE_BYTES = 2 * 1024 * 1024;
 const DESKTOP_CHUNK_BYTES = 8 * 1024 * 1024;
 const DESKTOP_PROBE_BYTES = 512 * 1024;
 const DESKTOP_SMALL_RANGE = 1024 * 1024;
@@ -339,6 +341,8 @@ function getGuardedProxyAgent(): Agent {
 
 // Keep original issue time across cache hits and the viewer's shallow copy.
 // A symbol survives object spread but is not sent as a header or serialized.
+const verifiedAccess = Symbol("verifiedPlaybackPermit");
+type VerifiedAccess = { revision: AbortSignal; permit: PermitCheck };
 const issuedAt = Symbol.for("mediary.downloadIssuedAt");
 const linkTime = (link: DriveDownloadLink & { [issuedAt]?: number }) => link[issuedAt] ?? Date.now();
 
@@ -423,6 +427,14 @@ export async function resolveCachedDriveDownloadLink(input: {
     signal ? AbortSignal.any(input.signal ? [signal, input.signal] : [signal]) : input.signal,
   );
   if (await mediaDenial(input.repository) || input.signal?.aborted || signal?.aborted) throw new Error("Playback unavailable");
+  if (service && input.permitScopeKey && signal) {
+    const scope = permitChecks.get(service);
+    const permit = scope?.tickets.get(input.permitScopeKey);
+    if (scope?.signal === signal && scope.revision !== null && scope.revision === service.playbackRevision &&
+        permit && Number.isFinite(permit.expires) && permit.expires > performance.now() && service.playbackCacheSignal) {
+      return Object.assign({ ...result }, { [verifiedAccess]: { revision: service.playbackCacheSignal, permit } });
+    }
+  }
   return result;
 }
 
@@ -436,31 +448,217 @@ async function defaultGuardedProxyFetch(url: string, init: RequestInit, dispatch
   return res as unknown as Response;
 }
 
-// A transport belongs to one desktop response. Retire the old pool on link
-// rotation without interrupting healthy siblings already reading from it.
-type Redirect = { url: string; headers: Record<string, string>; expires: number; bytes: number; generation: number };
+// A native close is authoritative even if cancelling the Web reader races
+// Agent.destroy() and never resolves. Custom fetchers still own their teardown.
+const nativeClosed = new WeakMap<Response, Promise<void>>();
+type Redirect = { source: DriveDownloadLink; url: string; headers: Record<string, string>; expires: number; bytes: number; generation: number };
+type MediaSpan = { bytes: Uint8Array<ArrayBuffer>; headers: Headers };
+const strongTag = (value: string | null): value is string => !!value && /^"[^"\s]+"$/.test(value);
+
+// Joiners own their wait, never the shared MKV read or its concurrency slot.
+async function joinRead<T>(pending: Promise<T>, signal?: AbortSignal) {
+  if (!signal) return pending;
+  signal.throwIfAborted();
+  let detach: (() => void) | undefined;
+  try {
+    return await Promise.race([pending, new Promise<never>((_, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      detach = () => signal.removeEventListener("abort", abort);
+    })]);
+  } finally {
+    detach?.();
+  }
+}
+
+const REPLAY_PREFIX_BYTES = 4 * 1024 * 1024;
+// A single process-wide window. Only a verified, live permit can join it.
+// The two 2 MiB MKV edges and one 4 MiB resume prefix never grow with the file.
+let recent: ReplayWindow | undefined;
+class ReplayWindow {
+  readonly controller = new AbortController();
+  readonly spans = new Map<number, Promise<MediaSpan | undefined>>();
+  private expiry: ReturnType<typeof setTimeout>;
+  readonly expires: number;
+  prefix?: number;
+  draft?: { owner: symbol; bytes: Uint8Array<ArrayBuffer> };
+  tag?: string;
+  pin(tag: string | null) {
+    if (recent !== this || !strongTag(tag) || (this.tag && tag !== this.tag) || performance.now() >= this.expires) {
+      this.clear();
+      return false;
+    }
+    this.tag = tag;
+    return true;
+  }
+  constructor(readonly link: DriveDownloadLink, readonly file: string, readonly authority: AbortSignal,
+    readonly revision: AbortSignal) {
+    recent?.clear();
+    recent = this;
+    const lifetime = Math.min(60_000, (link.ttlMs ?? DEFAULT_DOWNLOAD_LINK_TTL_MS) - (Date.now() - linkTime(link)));
+    this.expires = performance.now() + lifetime;
+    this.expiry = setTimeout(this.clear, Math.max(0, lifetime));
+    this.expiry.unref?.();
+    authority.addEventListener("abort", this.clear, { once: true });
+    revision.addEventListener("abort", this.clear, { once: true });
+  }
+  readonly clear = () => {
+    if (recent === this) recent = undefined;
+    clearTimeout(this.expiry);
+    this.controller.abort();
+    this.spans.clear();
+    delete this.draft;
+    this.authority.removeEventListener("abort", this.clear);
+    this.revision.removeEventListener("abort", this.clear);
+  };
+}
+
+// Pins outlive the socket pool. Reopening a ticket after a stale edge,
+// ordinary EOF probe or idle eviction must not splice in a different file.
+type TicketIdentity = { etag?: string | null; limit: number; readers: number };
+const ticketIdentities = new WeakMap<AbortSignal, Map<string, TicketIdentity>>();
+const ticketPools = new Map<string, DesktopTransport>();
 class DesktopTransport {
+  replay?: ReplayWindow;
+  replayPermit?: PermitCheck;
+  validation?: Promise<boolean>;
   redirect?: Redirect;
+  private readonly identity: TicketIdentity;
+  get limit() { return this.identity.limit; }
+  get etag() { return this.identity.etag; }
+  pin(tag: string | null) {
+    if (this.etag !== undefined && this.etag !== tag) return false;
+    this.identity.etag = tag;
+    return true;
+  }
+  tighten(limit: number) { return this.identity.limit = Math.min(this.limit, limit); }
   generation = 0;
   private agent?: Agent;
   private readonly draining = new Set<Agent>();
-  constructor(private readonly limit: number) {}
+  private users = 0;
+  private idle?: ReturnType<typeof setTimeout>;
+  constructor(limit: number, private readonly link: DriveDownloadLink,
+    private readonly ticket?: string, private readonly authority?: AbortSignal) {
+    this.identity = { limit, readers: 0 };
+    if (ticket && authority) {
+      let identities = ticketIdentities.get(authority);
+      if (!identities) ticketIdentities.set(authority, identities = new Map());
+      this.identity = identities.get(ticket) ?? this.identity;
+      identities.delete(ticket);
+      identities.set(ticket, this.identity);
+      if (identities.size > 64) {
+        for (const [key, state] of identities) {
+          if (state !== this.identity && !state.readers && !ticketPools.has(key)) {
+            identities.delete(key);
+            break;
+          }
+        }
+      }
+    }
+    if (ticket && ticketPools.size >= 8) {
+      for (const pool of ticketPools.values()) {
+        if (!pool.users) { pool.expireIdle(); break; }
+      }
+    }
+    if (ticket && ticketPools.size < 8) {
+      ticketPools.set(ticket, this);
+      authority?.addEventListener("abort", this.destroy, { once: true });
+    }
+  }
 
+  static acquire(input: DownloadInput, limit: number) {
+    const { authority, link } = input;
+    const ticket = input.ticket && JSON.stringify([input.ticket, input.storageId, input.fileId]);
+    authority?.throwIfAborted();
+    let pool = ticket && ticketPools.get(ticket);
+    // Viewer copies preserve the headers reference. Never reuse a redirect
+    // after the download link or its credential set has been replaced.
+    if (pool && (pool.link.url !== link.url || pool.link.headers !== link.headers || pool.authority !== authority)) {
+      pool.retire();
+      pool = undefined;
+    }
+    pool ||= new DesktopTransport(limit, link, ticket, authority);
+    clearTimeout(pool.idle);
+    pool.users++;
+    pool.identity.readers++;
+    return pool;
+  }
+
+  private readonly expireIdle = () => {
+    // A newer ticket may still be using the same validated byte window.
+    delete this.replay;
+    this.destroy();
+  };
+
+  release(aborted: boolean) {
+    this.identity.readers--;
+    if (--this.users) return;
+    // A last reader may leave while Undici is still connecting. Destroy that
+    // dispatcher now. An idle pool (e.g. after the MKV probe) stays reusable.
+    if (aborted && this.agent && Object.values(this.agent.stats).some(stats => stats.size)) {
+      void this.agent.destroy();
+      delete this.agent;
+    }
+    if (!this.ticket || ticketPools.get(this.ticket) !== this) this.destroy();
+    else {
+      this.idle = setTimeout(this.expireIdle, 20_000);
+      this.idle.unref?.();
+    }
+  }
+
+  get pooled() { return !!this.ticket && ticketPools.get(this.ticket) === this; }
   get warm() { return !!this.agent; }
 
-  readonly fetch: ProxyFetchFn = (url, init) => {
+  readonly fetch: ProxyFetchFn = async (url, init) => {
+    this.authority?.throwIfAborted();
     this.agent ??= new Agent({
       connect: { lookup: createGuardedDnsLookup("VIRTUAL_EMBY_PROXY") },
-      keepAliveTimeout: 30_000, keepAliveMaxTimeout: 60_000,
-      // Undici sends Connection: close at 0. One outstanding request per socket.
-      pipelining: 1, connections: Math.max(4, this.limit + 1),
+      keepAliveTimeout: 20_000, keepAliveMaxTimeout: 20_000,
+      pipelining: 1, connections: this.limit,
     });
-    return defaultGuardedProxyFetch(url, init, this.agent);
+    const headers = new Headers(init.headers);
+    headers.set("accept-encoding", "identity");
+    const { statusCode, headers: incoming, body } = await undiciRequest(url, {
+      dispatcher: this.agent, method: "GET", headers: Object.fromEntries(headers),
+      signal: init.signal ?? null, highWaterMark: 256 * 1024,
+    });
+    const closed = new Promise<void>(resolve => body.once("close", resolve));
+    body.on("error", () => {}); // A header-only response can be destroyed before the first pull.
+    try {
+      const out = new Headers();
+      for (const [key, value] of Object.entries(incoming)) {
+        if (value !== undefined) out.set(key, Array.isArray(value) ? value.join(", ") : value);
+      }
+      if (out.has("content-encoding") && out.get("content-encoding")?.toLowerCase() !== "identity") {
+        throw new Error("VIRTUAL_EMBY_PROXY: unexpected encoded media");
+      }
+      const empty = [204, 205, 304].includes(statusCode);
+      if (empty) body.destroy();
+      const response = new Response(empty ? null : Readable.toWeb(body, {
+        strategy: { highWaterMark: 1 },
+      }) as ReadableStream<Uint8Array>, { status: statusCode, headers: out });
+      nativeClosed.set(response, closed);
+      return response;
+    } catch (error) {
+      body.destroy();
+      throw error;
+    }
   };
+
+  // Stop accepting new work after a request-local error. Healthy sibling
+  // responses drain their own bodies. Authority revocation always destroys.
+  retire() {
+    if (this.ticket && ticketPools.get(this.ticket) === this) ticketPools.delete(this.ticket);
+    this.replay?.clear();
+    delete this.redirect;
+    if (!this.users) this.destroy();
+  }
 
   rotate() {
     this.generation++;
+    this.replay?.clear();
     delete this.redirect;
+    if (this.ticket && ticketPools.get(this.ticket) === this) ticketPools.delete(this.ticket);
     const agent = this.agent;
     if (!agent) return;
     delete this.agent;
@@ -468,13 +666,17 @@ class DesktopTransport {
     void agent.close().catch(() => agent.destroy()).finally(() => this.draining.delete(agent));
   }
 
-  destroy() {
+  readonly destroy = () => {
+    clearTimeout(this.idle);
+    this.authority?.removeEventListener("abort", this.destroy);
+    if (this.ticket && ticketPools.get(this.ticket) === this) ticketPools.delete(this.ticket);
+    this.replay?.clear();
     delete this.redirect;
     void this.agent?.destroy();
     delete this.agent;
     for (const agent of this.draining) void agent.destroy();
     this.draining.clear();
-  }
+  };
 }
 
 type ParsedByteRange =
@@ -557,14 +759,16 @@ function cancelReaderSafely(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   reason: unknown,
   cleanup: () => void,
+  response: Response,
 ) {
-  return waitForCancellation(reader.cancel(reason).catch(() => undefined).then(cleanup));
+  const cancelled = reader.cancel(reason).catch(() => undefined);
+  return waitForCancellation((nativeClosed.get(response) ?? cancelled).then(cleanup));
 }
 
 async function discardResponse(attempt: Awaited<ReturnType<typeof guardedUpstreamGet>>, reason?: unknown) {
   attempt.controller.abort(reason);
   const body = attempt.upstream.body;
-  if (body) return cancelReaderSafely(body.getReader(), reason, attempt.cleanup);
+  if (body) return cancelReaderSafely(body.getReader(), reason, attempt.cleanup, attempt.upstream);
   attempt.cleanup();
   return true;
 }
@@ -635,7 +839,8 @@ async function guardedUpstreamGet(input: {
   let pendingClose: Promise<void> | undefined;
   const closeHop = async (res: Response) => {
     if (!res.body) return;
-    pendingClose = res.body.cancel().catch(() => undefined);
+    const cancelled = res.body.cancel().catch(() => undefined);
+    pendingClose = nativeClosed.get(res) ?? cancelled;
     if (!(await waitForCancellation(pendingClose))) throw new Error("Upstream redirect cancellation timed out");
     pendingClose = undefined;
   };
@@ -716,7 +921,7 @@ async function guardedUpstreamGet(input: {
       if (hop > 0 && res.status === 206 && input.cacheGeneration !== undefined) {
         const cr = parseContentRangeHeader(res.headers.get("content-range"));
         if (cr) terminal = {
-          url: currentUrl, headers, expires: performance.now() + 90_000,
+          source: input.targetLink, url: currentUrl, headers, expires: performance.now() + 90_000,
           bytes: cr.end - cr.start + 1, generation: input.cacheGeneration,
         };
       }
@@ -814,6 +1019,9 @@ function isEdgeDisconnect(error: unknown) {
 /** Stream a non-redirectable cloud CDN file with bounded sub-range chunking,
  *  mid-stream signed-link refresh, HEAD support, and full Abort/cancel propagation. */
 type DownloadInput = {
+  ticket?: string;
+  prepare?: boolean;
+  authority?: AbortSignal;
   method: string;
   rangeHeader: string | null;
   signal?: AbortSignal;
@@ -826,22 +1034,31 @@ type DownloadInput = {
   fetchImpl?: ProxyFetchFn;
   limiter?: UpstreamConcurrencyLimiter;
   corsHeaders?: Record<string, string>;
-  /** Desktop ramps up to 8 MiB, NAS defaults to 16 MiB. */
+  /** Ticketed 115 and NAS default to 16 MiB. Other desktop streams cap at 8 MiB. */
   chunkSizeBytes?: number;
 };
 
 export async function streamProxiedDownload(input: DownloadInput): Promise<Response> {
   const pan115 = input.provider === "pan115" || input.link.userAgentBound === true;
   const limit = pan115 ? DEFAULT_PAN115_MAX_CONCURRENT_STREAMS : DESKTOP_MAX_READERS;
-  const transport = resolveIsDesktop() ? new DesktopTransport(limit) : undefined;
+  input.signal?.throwIfAborted();
+  const transport = resolveIsDesktop() ? DesktopTransport.acquire(input, limit) : undefined;
   let streaming = false;
+  let released = false;
   const dispose = () => {
+    if (released) return;
+    released = true;
     input.signal?.removeEventListener("abort", dispose);
-    transport?.destroy();
+    transport?.release(!!input.signal?.aborted);
   };
   if (transport) input.signal?.addEventListener("abort", dispose, { once: true });
   try {
-    return await openDownload(input, transport, limit, () => { streaming = true; }, dispose);
+    const response = await openDownload(input, transport, limit, () => { streaming = true; }, dispose);
+    if (response.status >= 400 && response.status !== 416) transport?.retire();
+    return response;
+  } catch (error) {
+    if (!input.signal?.aborted) transport?.retire();
+    throw error;
   } finally {
     if (!streaming) dispose();
   }
@@ -853,14 +1070,16 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
   const cache = input.cache ?? getDownloadLinkCache();
   const isHead = input.method.toUpperCase() === "HEAD";
   const desktop = !!transport;
+  const pan115 = desktop && !!input.ticket && input.provider === "pan115";
   const requestedChunkSize = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
-  const chunkSizeBytes = desktop ? Math.min(requestedChunkSize, DESKTOP_CHUNK_BYTES) : requestedChunkSize;
+  const chunkSizeBytes = desktop && !pan115 ? Math.min(requestedChunkSize, DESKTOP_CHUNK_BYTES) : requestedChunkSize;
   // Never relax a stricter cap seen on an earlier hop or before link renewal.
   const limiter = input.limiter ?? getUpstreamConcurrencyLimiter();
   const desktopWindow = desktopLimit === DEFAULT_PAN115_MAX_CONCURRENT_STREAMS ? PAN115_WINDOW : DESKTOP_WINDOW;
-  let streamLimit: number | null = desktop ? desktopLimit : null;
+  let streamLimit: number | null = transport?.limit ?? null;
   const limitForHop = (limit: number | null) => {
     if (limit !== null) streamLimit = Math.min(streamLimit ?? Infinity, limit);
+    if (transport && streamLimit !== null) streamLimit = transport.tighten(streamLimit);
     // Uncapped bodies count too: another player's redirect can tighten the cap.
     return streamLimit ?? Infinity;
   };
@@ -977,7 +1196,8 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         }
         if (redirect && (transport?.redirect !== redirect || performance.now() >= redirect.expires)) throw retryOrigin;
       } : undefined;
-      const edge = transport?.redirect;
+      const cached = transport?.redirect;
+      const edge = cached && cached.source.url === link.url && cached.source.headers === link.headers ? cached : undefined;
       // A range-bound probe replay would overflow a shorter tail.
       const redirect = !retried && !bypassRedirect && edge && bytes >= edge.bytes && edge.expires > performance.now()
         ? edge : undefined;
@@ -1013,6 +1233,16 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         const status = attempt.upstream.status;
         const stale = status === 403 || status === 412 || (initial && status === 404) ||
           (desktop && (status === 401 || status === 404 || status === 410));
+        if (initial && redirect && span.kind === "range" && span.end !== null && attempt.upstream.ok) {
+          const cr = parseContentRangeHeader(attempt.upstream.headers.get("content-range"));
+          if (status !== 206 || cr?.start !== span.start || cr.end !== Math.min(span.end, cr.total - 1)) {
+            rangeBound = true;
+            evict(link, redirect);
+            if (!await discardResponse(attempt)) throw new Error("Upstream cancellation timed out");
+            bypassRedirect = true;
+            continue;
+          }
+        }
         if (redirect && !attempt.upstream.ok) {
           evict(link, redirect);
           if (!(await discardResponse(attempt))) throw new Error("VIRTUAL_EMBY_PROXY: upstream cancellation timed out");
@@ -1031,6 +1261,82 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
     }
   };
 
+  // A desktop prepare request has already passed the local ticket, edition,
+  // authority and link checks. Fetch only two bounded MKV spans. The player
+  // can join either pending read and still gets the requested open range.
+  const size = input.link.fileSize ?? 0;
+  const access = (input.link as DriveDownloadLink & { [verifiedAccess]?: VerifiedAccess })[verifiedAccess];
+  const revision = access?.revision;
+  if (recent && recent.file === concurrencyKey && (recent.link.url !== input.link.url ||
+      recent.link.headers !== input.link.headers || recent.authority !== input.authority ||
+      recent.revision !== revision || performance.now() >= recent.expires)) recent.clear();
+  const startupDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
+  if (transport && input.prepare) {
+    if (transport.pooled && access && revision && !revision.aborted && input.authority && (pan115 || input.provider === "uc") &&
+        size > 2 * MKV_EDGE_BYTES && Number.isSafeInteger(size) && input.link.fileName?.toLowerCase().endsWith(".mkv")) {
+      const previous = recent?.file === concurrencyKey ? recent : undefined;
+      const window = previous ?? new ReplayWindow(input.link, concurrencyKey, input.authority, revision);
+      transport.replay = window;
+      transport.replayPermit = access.permit;
+      const preparing = input.signal ? AbortSignal.any([window.controller.signal, input.signal]) : window.controller.signal;
+      const load = async (start: number) => {
+        const end = start + MKV_EDGE_BYTES - 1;
+        const attempt = await fetchWithSelfHeal(`bytes=${start}-${end}`, startupDeadline, true, preparing);
+        const { upstream } = attempt;
+        const cr = parseContentRangeHeader(upstream.headers.get("content-range"));
+        if (upstream.status !== 206 || !upstream.body || cr?.start !== start || cr.end !== end || cr.total !== size ||
+            Number(upstream.headers.get("content-length")) !== MKV_EDGE_BYTES) {
+          await discardResponse(attempt);
+          return;
+        }
+        const reader = upstream.body.getReader();
+        const bytes = new Uint8Array(MKV_EDGE_BYTES);
+        const timer = setTimeout(() => attempt.controller.abort(), DESKTOP_IDLE_MS);
+        let offset = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes.set(value, offset);
+            offset += value.byteLength;
+          }
+          attempt.cleanup();
+          if (offset === bytes.length && !input.signal?.aborted && attempt.link === input.link &&
+              window.pin(upstream.headers.get("etag"))) {
+            return { bytes, headers: upstream.headers };
+          }
+        } catch (error) {
+          attempt.controller.abort(error);
+          await cancelReaderSafely(reader, error, attempt.cleanup, upstream);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      if (previous) {
+        transport.validation = (async () => {
+          const attempt = await fetchWithSelfHeal("bytes=0-0", startupDeadline, true, preparing);
+          const headers = attempt.upstream.headers;
+          const cr = parseContentRangeHeader(headers.get("content-range"));
+          const tag = headers.get("etag");
+          await discardResponse(attempt);
+          const head = await joinRead(Promise.resolve(previous.spans.get(0)), preparing);
+          if (previous !== recent || attempt.link !== input.link || attempt.upstream.status !== 206 ||
+              !strongTag(tag) || tag !== head?.headers.get("etag") || !previous.pin(tag) ||
+              cr?.start !== 0 || cr.end !== 0 || cr.total !== size) return false;
+          return transport.pin(tag);
+        })().catch(() => false);
+        if (!await transport.validation) previous.clear();
+      } else {
+        delete transport.validation;
+        for (const offset of [0, size - MKV_EDGE_BYTES]) {
+          window.spans.set(offset, load(offset).catch(() => undefined));
+        }
+        await Promise.all(window.spans.values());
+      }
+    }
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  }
+
   const parsedRange = parseSingleByteRange(input.rangeHeader);
   const probeSize = desktop ? Math.min(chunkSizeBytes, DESKTOP_PROBE_BYTES) : chunkSizeBytes;
   const shouldChunk =
@@ -1046,22 +1352,55 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
   const clientRequestedEnd = parsedRange.kind === "range" ? parsedRange.end : null;
   const probe = desktop && (clientStart === 0 ||
     (clientRequestedEnd !== null && clientRequestedEnd - clientStart + 1 <= DESKTOP_SMALL_RANGE));
-  let nextSize = desktop ? Math.min(chunkSizeBytes, DESKTOP_SMALL_RANGE) : chunkSizeBytes;
-  const firstSize = probe ? probeSize : nextSize;
+  let nextSize = desktop ? Math.min(chunkSizeBytes, pan115 ? DESKTOP_CHUNK_BYTES : DESKTOP_SMALL_RANGE) : chunkSizeBytes;
+  let firstSize = probe ? probeSize : nextSize;
   let firstChunkEnd: number | null = null;
   let initialUpstreamRange = input.rangeHeader;
   if (shouldChunk) {
-    firstChunkEnd = clientStart + firstSize - 1;
+    firstChunkEnd = Math.min(Number.MAX_SAFE_INTEGER, clientStart + (firstSize - 1));
     if (clientRequestedEnd !== null) {
       firstChunkEnd = Math.min(firstChunkEnd, clientRequestedEnd);
     }
     initialUpstreamRange = `bytes=${clientStart}-${firstChunkEnd}`;
   }
 
-  const startupDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
-  const firstAttempt = await fetchWithSelfHeal(
+  const window = transport?.replay;
+  const canReuse = window && access && transport?.replayPermit === access.permit &&
+    window.revision === revision && !revision.aborted && window === recent;
+  const edgeStart = window?.prefix === clientStart ? clientStart : clientStart < MKV_EDGE_BYTES ? 0 : size - MKV_EDGE_BYTES;
+  const pendingEdge = shouldChunk && clientRequestedEnd === null && clientStart >= edgeStart && clientStart < edgeStart + MKV_EDGE_BYTES
+    && canReuse ? window.spans.get(edgeStart) : undefined;
+  const edge = pendingEdge && (!transport?.validation || await joinRead(transport.validation, input.signal))
+    ? await joinRead(pendingEdge, input.signal) : undefined;
+  input.signal?.throwIfAborted();
+  const fromCache = () => {
+    if (!edge || !access || access.permit.expires <= performance.now() || access.permit !== transport?.replayPermit ||
+        !window || !window.spans.has(edgeStart) || !window.pin(edge.headers.get("etag"))) return;
+    const bytes = edge.bytes.subarray(clientStart - edgeStart);
+    firstSize = bytes.length;
+    firstChunkEnd = edgeStart + edge.bytes.length - 1;
+    const headers = new Headers(edge.headers);
+    headers.set("Content-Length", String(bytes.length));
+    headers.set("Content-Range", `bytes ${clientStart}-${firstChunkEnd}/${size}`);
+    let offset = 0;
+    // Pass immutable views of the single reserved span, never a new full
+    // Response byte copy for each paused or overlapping reader.
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        const slice = bytes.subarray(offset, offset + 64 * 1024);
+        c.enqueue(slice);
+        offset += slice.length;
+        if (offset === bytes.length) c.close();
+      },
+    });
+    return {
+      upstream: new Response(body, { status: 206, headers }), controller: new AbortController(),
+      cleanup: () => {}, redirect: undefined, link: input.link, retried: false,
+    };
+  };
+  const firstAttempt: Awaited<ReturnType<typeof fetchWithSelfHeal>> = fromCache() ?? await fetchWithSelfHeal(
     initialUpstreamRange,
-    startupDeadline,
+    Date.now() + PROXY_CONNECT_TIMEOUT_MS,
     true,
     input.signal,
   );
@@ -1124,6 +1463,12 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
     }
     return new Response(null, { status: upstream.status, headers: outHeaders });
   }
+  const expectedEtag = upstream.headers.get("etag")?.trim() || null;
+  const pinIdentity = () => !transport || !input.ticket || !upstream.ok || transport.pin(expectedEtag);
+  const rejectChangedFile = async () => {
+    await discardResponse(firstAttempt);
+    throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed between ranges (ETag mismatch)");
+  };
   const initialBody = upstream.body;
 
   // A whole-file client did not require Range. An optional desktop probe
@@ -1180,6 +1525,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         return new Response(null, { status: 416, headers: outHeaders });
       }
 
+      if (!pinIdentity()) return rejectChangedFile();
       const totalResponseBytes = clientEnd - clientStart + 1;
       const responseStatus = parsedRange.kind === "none" ? 200 : 206;
       outHeaders.set("Content-Length", String(totalResponseBytes));
@@ -1188,8 +1534,6 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
       } else {
         outHeaders.delete("Content-Range");
       }
-
-      const expectedEtag = upstream.headers.get("etag")?.trim() || null;
 
       const streamAbort = new AbortController();
       const { signal } = streamAbort;
@@ -1208,8 +1552,27 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
       const parts: Part[] = [];
       let nextByte = clientStart;
       let delivered = 0;
+      let readBytes = 0;
+      const owner = Symbol();
+      if (canReuse && !edge && !window.prefix && !window.draft && clientStart >= MKV_EDGE_BYTES &&
+          clientStart < size - MKV_EDGE_BYTES && totalResponseBytes >= REPLAY_PREFIX_BYTES && window.pin(expectedEtag)) {
+        window.draft = { owner, bytes: new Uint8Array(REPLAY_PREFIX_BYTES) };
+      }
       let probing = probe;
+      // mpv seeks twice while parsing the MKV header. Give it one short
+      // turn to switch ranges before consuming both hot sockets on read-ahead.
+      let probeTimer: ReturnType<typeof setTimeout> | undefined;
+      let parsingHeader = !!edge && edgeStart === 0;
       const enqueue = (value: Uint8Array) => {
+        if (window?.draft?.owner === owner) {
+          const remember = window.draft.bytes;
+          remember.set(value.subarray(0, remember.length - delivered), delivered);
+          if (delivered + value.length >= remember.length) {
+            delete window.draft;
+            window.prefix = clientStart;
+            window.spans.set(clientStart, Promise.resolve({ bytes: remember, headers: upstream.headers }));
+          }
+        }
         delivered += value.byteLength;
         output.enqueue(value);
         // All speculation shares the player's backpressure. A tail waiting
@@ -1227,6 +1590,8 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
       const stop = (reason: unknown) => {
         if (signal.aborted) return;
         input.signal?.removeEventListener("abort", onRequestAbort);
+        if (window?.draft?.owner === owner) delete window.draft;
+        clearTimeout(probeTimer);
         streamAbort.abort(reason);
         dispose();
         resumeHead?.();
@@ -1237,6 +1602,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
       };
       const fail = (error: unknown) => {
         if (signal.aborted) return;
+        if (!input.signal?.aborted) transport?.retire();
         output.error(error);
         void stop(error);
       };
@@ -1252,14 +1618,20 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         const cancel = (reason: unknown) => {
           if (isUpstreamTimeout(reason)) evict(attempt.link, attempt.redirect);
           upstreamAbort.abort(reason);
-          if (reader) closing ??= cancelReaderSafely(reader, reason, attempt.cleanup);
+          if (reader) closing ??= cancelReaderSafely(reader, reason, attempt.cleanup, attempt.upstream);
         };
         let sample: ReturnType<typeof setTimeout> | undefined;
         let replacing = false;
         let finished = false;
-        let sampleLeft = SLOW_GRACE_MS;
+        // A 115 socket can dribble bytes for seconds while its sibling fills
+        // the entire window. Reconnect that range alone at the first unread
+        // byte. Don't wait for a new signed URL or disturb the healthy socket.
+        const compareLanes = pan115 && !attempt.retried && !attempt.redirect;
+        let sampleLeft = compareLanes ? 800 : SLOW_GRACE_MS;
         let sampleSince = 0;
-        let baseline: number | undefined;
+        let baseline: number | undefined = compareLanes ? part.received : undefined;
+        let siblingBytes = readBytes - part.received;
+        let slowSamples = 0;
         const pauseSpeed = () => {
           if (!sample) return;
           clearTimeout(sample);
@@ -1269,7 +1641,21 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         const sampleSpeed = () => {
           sample = undefined;
           if (signal.aborted || !output.desiredSize || part.start + part.received > part.end) return;
-          if (baseline !== undefined && part.received > baseline && part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000) {
+          if (compareLanes) {
+            const progress = part.received - (baseline ?? 0);
+            const other = readBytes - part.received;
+            if (progress < 2 * DESKTOP_SMALL_RANGE && other - siblingBytes > Math.max(2 * DESKTOP_SMALL_RANGE, 2 * progress) &&
+                part.end - part.start - part.received >= DESKTOP_SMALL_RANGE) {
+              timeout = new SlowRangeError("Upstream CDN range lagged behind its peer");
+              cancel(timeout);
+              return;
+            }
+            siblingBytes = other;
+            slowSamples = progress < SLOW_BYTES_PER_SECOND * 0.8 ? slowSamples + 1 : 0;
+          }
+          if ((compareLanes && slowSamples >= 4 && part.received > 0) ||
+              (!compareLanes && baseline !== undefined && part.received > baseline &&
+               part.received - baseline < SLOW_BYTES_PER_SECOND * SLOW_SAMPLE_MS / 1000)) {
             const edge = attempt.redirect ?? attempt.terminal;
             if (edge) evict(attempt.link, edge);
             // A slow connection still delivers bytes. Keep it until a
@@ -1284,7 +1670,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
           }
           baseline = part.received;
           sampleSince = Date.now();
-          sampleLeft = SLOW_SAMPLE_MS;
+          sampleLeft = compareLanes ? 800 : SLOW_SAMPLE_MS;
           sample = setTimeout(sampleSpeed, sampleLeft);
         };
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1381,6 +1767,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
               part.buffer ??= new Uint8Array(span);
               part.buffer.set(value, part.received);
             }
+            readBytes += value.byteLength;
             part.received += value.byteLength;
           }
           throw signal.reason;
@@ -1448,7 +1835,11 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
             releaseBuffer(head);
             parts.shift();
           }
-          const width = desktop && !probing ? desktopWindow : 1;
+          if (parsingHeader && delivered && nextByte <= clientEnd) {
+            probeTimer ??= setTimeout(() => { parsingHeader = false; flush(); }, 60);
+            if (!parts.length) return;
+          }
+          const width = desktop && !probing && !parsingHeader ? desktopWindow : 1;
           let inFlight = parts.filter(part => !part.done).length;
           while (!signal.aborted && parts.length < width && inFlight < (streamLimit ?? Infinity) && nextByte <= clientEnd) {
             const first = nextByte === clientStart;
@@ -1459,7 +1850,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
               if (!release) break;
               part.release = release;
             }
-            if (desktop && !(first && probe)) nextSize = Math.min(chunkSizeBytes, nextSize * 2);
+            if (desktop && !(first && (probe || pan115))) nextSize = Math.min(chunkSizeBytes, nextSize * 2);
             inFlight++;
             nextByte = end + 1;
             parts.push(part);
@@ -1522,6 +1913,7 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
 
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
   // suffix/multi-ranges, or upstreams returning 200 without Content-Range).
+  if (!pinIdentity()) return rejectChangedFile();
   const reader = initialBody.getReader();
   let remaining = wholeResponse ? input.link.fileSize : undefined;
   let closing: Promise<void> | null = null;
@@ -1535,8 +1927,8 @@ async function openDownload(input: DownloadInput, transport: DesktopTransport | 
         input.signal.removeEventListener("abort", onPassthroughAbort);
       }
       closing = (async () => {
-        if (abortReason !== undefined) controller.abort(abortReason);
-        await cancelReaderSafely(reader, abortReason, cleanup);
+        controller.abort(abortReason);
+        await cancelReaderSafely(reader, abortReason, cleanup, upstream);
       })();
     }
     return closing;

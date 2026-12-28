@@ -191,12 +191,14 @@ function compareBooleanRank(a: readonly boolean[], b: readonly boolean[]): numbe
 export function choosePreferredAudioTrack(
   rawTracks: unknown,
   saved?: AudioPreferenceInput,
+  phase: "preload" | "loaded" = "loaded",
 ): { aid: number; selectedAid: number | undefined } | undefined {
   const tracks = parseMpvAudioTracks(rawTracks);
   if (tracks.length === 0) return undefined;
   const current = tracks.find(t => t.selected) ?? tracks.find(t => t.isDefault) ?? tracks[0]!;
   const selectedAid = tracks.find(t => t.selected)?.id;
   if (tracks.length === 1) {
+    if (phase === "preload") return;
     return { aid: tracks[0]!.id, selectedAid };
   }
 
@@ -230,7 +232,11 @@ export function choosePreferredAudioTrack(
     }
   }
 
-  if (current.dub) {
+  // The bundled player starts with --no-config and no --alang. mpv uses
+  // system languages only for subtitles. Defer ambiguous defaults, including
+  // alternate players with multiple default tracks, to actual selection.
+  const explicitDefault = current.isDefault && tracks.filter(t => t.isDefault).length === 1;
+  if (current.dub && (phase === "loaded" || current.selected || explicitDefault)) {
     const originals = tracks.filter(t =>
       !t.dub &&
       !t.commentary &&
@@ -246,6 +252,7 @@ export function choosePreferredAudioTrack(
     }
   }
 
+  if (phase === "preload") return;
   return { aid: current.id, selectedAid };
 }
 

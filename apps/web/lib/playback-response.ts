@@ -70,6 +70,8 @@ export async function proxyVideoOrRetry(
     });
   const streamOnce = (link: typeof result.link) =>
     streamProxiedDownload({
+      ...(permitScopeKey ? { ticket: permitScopeKey, prepare: request.headers.get("x-mediary-prepare") === "1" } : {}),
+      ...(managed ? { authority: managed.signal } : {}),
       method: request.method,
       rangeHeader: request.headers.get("range"),
       signal,

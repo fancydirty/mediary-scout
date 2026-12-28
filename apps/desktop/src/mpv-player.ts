@@ -42,6 +42,7 @@ import {
 import { CinemaOsc, cinemaArgs, cinemaSnapshot, externalMpvOptions, guardDesktopGeometry } from "./mpv-osc.js";
 import { cinemaLabel, type CinemaCatalog, type CinemaResolver, type ResolvedCinemaTrack } from "./cinema-catalog.js";
 import { loadfileSignature } from "./cinema-load.js";
+import { isLocalPlaybackUrl } from "./playback-cutoff.js";
 import { CinemaSession } from "./cinema-session.js";
 import type { CinemaArt } from "./cinema-stills.js";
 import type { CinemaInput } from "./cinema-types.js";
@@ -728,7 +729,7 @@ export class MpvIpcClient {
   ): Promise<void> {
     const totalTimeoutMs = options.timeoutMs ?? 8_000;
     const deadline = Date.now() + totalTimeoutMs;
-    const delays = [50, 100, 200, 400, 500];
+    const delays = [25, 50, 50, 50, 100, 200, 400, 500];
     let attempt = 0;
 
     while (!this.closed && !options.signal?.aborted) {
@@ -927,6 +928,7 @@ export class MpvIpcClient {
 export interface MpvLaunchOptions {
   /** A live capability from the main process, never from the renderer. */
   authorize?: () => boolean;
+  localServer?: string;
   binaryPath?: string;
   resourcesPath?: string;
   cinemaDir?: string;
@@ -1378,6 +1380,15 @@ export class MpvPlayerManager {
       stdio: ["ignore", "ignore", "pipe"],
       ...(process.platform === "darwin" && binary === bundled ? { env: { ...process.env, VK_DRIVER_FILES: driver } } : {}),
     });
+
+    // Start the very same ticket check and link resolution while the window
+    // and OSC start. Never follow a redirect or forward any renderer headers.
+    if (options.localServer && isLocalPlaybackUrl(request.url, options.localServer) && authorized()) {
+      void fetch(request.url, {
+        headers: { "User-Agent": options.userAgent || "MediaryDesktop/2.0", Range: "bytes=0-2097151", "X-Mediary-Prepare": "1" },
+        redirect: "error", signal: abortController.signal,
+      }).then(r => r.body?.cancel()).catch(() => {});
+    }
 
     let activeTrack: MpvQueueTrack = {
       url: request.url,
@@ -1853,6 +1864,23 @@ export class MpvPlayerManager {
     ipc.onEvent((msg) => {
       if (!live()) return;
       if (msg.event === "client-message") {
+        if (msg.args?.[0] === "mediary.osc.preload" && !state.fileLoaded && osc.enabled) {
+          void readTrackList().then(tracks => {
+            if (!live() || state.fileLoaded) return;
+            const choice = choosePreferredAudioTrack(tracks, options.audioPreferences?.get(session.currentTrack), "preload");
+            const candidates = subtitlePreference !== "off" && !activeTrack.localSubtitles?.length
+              ? embeddedSubtitles(tracks) : [];
+            const sub = orderMpvSubtitles(candidates, subtitlePreference)[0];
+            // mpv has not applied its own language choice yet. Only pin a
+            // winner which outranks even an automatically selected rival.
+            const decisive = sub && !sub.selected && orderMpvSubtitles(candidates.map(track =>
+              track === sub ? track : { ...track, selected: true }), subtitlePreference)[0] === sub;
+            return ipc.sendCommand(["script-message", "mediary.preselected",
+              choice && choice.aid !== choice.selectedAid ? String(choice.aid) : "",
+              decisive ? String(sub.sid) : ""]);
+          }).catch(() => {}); // The OSC timeout resumes normal file-loaded selection.
+          return;
+        }
         const intent = osc.intent(msg);
         if (intent && !advancingTrack && !streamRecovery && (!session.endedEventEmitted || cinema.finished)) {
           void cinema.choose(intent).catch(() => osc.result(intent.requestId, { state: "failed", code: "unavailable" }));
