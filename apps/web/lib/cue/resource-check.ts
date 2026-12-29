@@ -1,12 +1,12 @@
 import { generateText, type LanguageModel } from "ai";
-import { createAgentModel, isUserVisibleWorkflowKind, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
-import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup } from "@media-track/workflow/sync";
+import { createAgentModel, isUserVisibleWorkflowKind, resolveReleaseResolutionLabel, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
+import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup, type CueMovieTarget } from "@media-track/workflow/sync";
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
 import { getCinemaRole } from "../sync/access";
 import { portableDriveKey } from "../sync/drive-policy";
 import { lookupCueResourcesViaHost } from "../sync/viewer-lookup";
-import { getAccountScopedSettings, getProwlarrConfig, getWorkerResourceProvider, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
+import { getAccountScopedSettings, getProwlarrConfig, getWorkerResourceProvider, movieTargetFromTmdbId, resolveAgentModelConfig, tmdbSeasonMetadataSync } from "../workflow-runtime";
 import { discoverySources, mediaProvider } from "../discovery-sources";
 import { inspectCueSources, usableCueDrive, type SourceSetup } from "./source-setup";
 
@@ -26,7 +26,7 @@ interface MovieTarget {
 async function readLocalSnapshot(
   repo: WorkflowRepository,
   accountId: string,
-  target: CueLookup | MovieTarget,
+  target: CueLookup | MovieTarget | CueMovieTarget,
   allowProxyStreams: boolean,
 ) {
   const scope = { accountId, connectedStorageId: null };
@@ -60,6 +60,7 @@ async function readLocalSnapshot(
   const total = rows.length ? Math.max(...rows.map((s) => s.season.totalEpisodes)) : 0;
   return {
     drives,
+    title: rows[0]?.title.title,
     originalTitle: rows[0]?.title.originalTitle,
     year: rows[0]?.title.year,
     hasTrackedSeason: rows.length > 0,
@@ -134,11 +135,13 @@ interface LookupOptions {
   repo: WorkflowRepository; accountId: string; signal?: AbortSignal | undefined;
   provider?: ResourceProvider; model?: LanguageModel; allowProxyStreams?: boolean;
   storageId?: string | null | undefined;
+  allowedStorageIds?: ReadonlySet<string> | undefined;
   nativePlayback?: boolean;
 }
 type SearchEvidence = {
   status: "found" | "empty" | "inconclusive" | "unconfigured" | "unavailable";
   count: number;
+  fourKCount?: number;
   partial?: true;
   sourceSetup?: SourceSetup;
   webSearch?: true;
@@ -154,13 +157,18 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
   // Library copies belong to the whole cinema. A search for a selected
   // workspace can only use channels supported by that particular drive.
-  const drives = input.storageId ? allDrives.filter(d => d.id === input.storageId) : allDrives;
+  const drives = input.storageId
+    ? allDrives.filter(d => d.id === input.storageId && (!input.allowedStorageIds || input.allowedStorageIds.has(d.id)))
+    : input.allowedStorageIds ? allDrives.filter(d => input.allowedStorageIds!.has(d.id)) : allDrives;
   if (input.storageId && !drives.length) return { status: "unavailable", count: 0 };
   const providers = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))];
   if (!providers.length && !input.provider) return { status: "unconfigured", count: 0, sourceSetup: "connect_drive" };
   const settings = getAccountScopedSettings(accountId, repo);
   const provider = input.provider ?? await getWorkerResourceProvider(settings, providers, accountId, repo, {
-    readOnly: true, signal, webTitles: identity.originalTitle ? [identity.title, identity.originalTitle] : [identity.title],
+    readOnly: true, signal,
+    // A paired phone may query installed sources. Its public web tools run on
+    // the phone itself and never use a host fallback.
+    ...(!input.nativePlayback ? { webTitles: identity.originalTitle ? [identity.title, identity.originalTitle] : [identity.title] } : {}),
   });
   signal?.throwIfAborted();
   const isMovie = target.mediaType === "movie";
@@ -193,18 +201,23 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
     complete &&= status === "healthy" && (reserve > 0 || limit === result.candidates.length);
     for (let offset = 0; offset < limit; offset += batchSize) {
       signal?.throwIfAborted();
-      const titles = result.candidates.slice(offset, offset + batchSize).map(c => {
+      const fullTitles = result.candidates.slice(offset, offset + batchSize).map(c => {
         let label = c.title.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/giu, "…");
         for (const secret of [c.providerPayload.password, c.providerPayload.infoHash]) {
           if (typeof secret === "string" && secret) label = label.replaceAll(secret, "…");
         }
         if (label.length > 180 || !label.trim()) complete = false;
-        return label.slice(0, 180);
+        return label;
       });
+      const titles = fullTitles.map(label => label.slice(0, 180));
       batches--;
-      const count = (await selectEvidence(await reviewer(), identity, titles, signal))?.length ?? null;
-      if (count) return { status: "found", count, ...(!complete || offset + batchSize < result.candidates.length ? { partial: true as const } : {}) };
-      if (count === null) complete = false;
+      const matches = await selectEvidence(await reviewer(), identity, titles, signal);
+      if (matches?.length) {
+        const fourKCount = matches.filter(n => resolveReleaseResolutionLabel(fullTitles[n - 1]!) === "4K").length;
+        return { status: "found", count: matches.length, fourKCount,
+          ...(!complete || offset + batchSize < result.candidates.length ? { partial: true as const } : {}) };
+      }
+      if (matches === null) complete = false;
     }
     return { status: complete ? "empty" : "inconclusive", count: 0 };
   }
@@ -264,12 +277,52 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   return publicResult({ status: complete && !pages.length && primary.status === "empty" ? "empty" : "inconclusive", count: 0 });
 }
 
-/** The caller supplies a verified server-side movie. Episode sync receipts
- * remain episode-only, so other devices report their actual local holdings. */
-export async function checkCueMovieResources(input: LookupOptions & { target: MovieTarget }) {
-  const { repo, accountId, target, signal } = input;
+/** The web route supplies a verified title. Remote queries contain only an
+ * ID, so resolve the identity here from the library or the metadata service. */
+export async function checkCueMovieResources(input: LookupOptions & { target: MovieTarget | CueMovieTarget }) {
+  const { repo, accountId, signal } = input;
+  const deadline = AbortSignal.timeout(input.nativePlayback ? 40_000 : 60_000);
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
-    const local = await readLocalSnapshot(repo, accountId, target, input.allowProxyStreams ?? true);
+    const local = await readLocalSnapshot(repo, accountId, input.target, input.allowProxyStreams ?? true);
+    const role = await getCinemaRole(accountId, repo);
+    if (!input.nativePlayback && (role === "viewer" || role === "standby")) {
+      const remote = await lookupCueResourcesViaHost({
+        accountId, repo, target: { tmdbId: input.target.tmdbId, mediaType: "movie", seasonNumber: 0 },
+        storageId: input.storageId, signal: bounded,
+      });
+      if (remote.kind === "result" && remote.result.mediaType === "movie") {
+        const obtained = remote.result.obtained || local.liveCopyCount > 0;
+        const selectedDrive = input.storageId ? local.drives.find(d => d.id === input.storageId) : undefined;
+        const selectedDriveKey = selectedDrive ? portableDriveKey(selectedDrive.provider, selectedDrive.providerUid) : undefined;
+        return {
+          ...remote.result,
+          title: "title" in input.target ? input.target.title : local.title ?? "",
+          obtained,
+          playable: obtained && local.localPlayable,
+          busy: remote.result.busy || local.localBusy,
+          ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
+        };
+      }
+      if (remote.kind === "failure") {
+        return { status: remote.status, message: remote.message };
+      }
+      if (remote.kind !== "local_host") {
+        return { status: "unavailable" as const, message: "影院主机暂不可用。" };
+      }
+    }
+    let target: MovieTarget;
+    if ("title" in input.target) target = input.target;
+    else {
+      if (!input.nativePlayback || role !== "host") return { status: "unavailable" as const, message: "影院主机暂不可用。" };
+      const { tmdbId } = input.target;
+      const movie = local.title ? local : (await movieTargetFromTmdbId(tmdbId, accountId, repo, { signal: bounded }))?.title;
+      bounded.throwIfAborted();
+      if (!movie?.title?.trim() || ("tmdbId" in movie && (movie.tmdbId !== tmdbId || movie.type !== "movie"))) {
+        return { status: "unavailable" as const, message: "没有核实到这部电影，尚未查源。" };
+      }
+      target = { tmdbId, mediaType: "movie", title: movie.title, year: movie.year, originalTitle: movie.originalTitle };
+    }
     const selectedDrive = input.storageId ? local.drives.find(d => d.id === input.storageId) : undefined;
     const selectedDriveKey = selectedDrive ? portableDriveKey(selectedDrive.provider, selectedDrive.providerUid) : undefined;
     const facts = { tmdbId: target.tmdbId, title: target.title, mediaType: target.mediaType,
@@ -280,13 +333,12 @@ export async function checkCueMovieResources(input: LookupOptions & { target: Mo
       checkedAt: Date.now(),
       ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
     });
-    const role = await getCinemaRole(accountId, repo);
     if (role !== "host" && role !== "standalone") return answer({
       status: "unavailable", count: 0, sourceSetup: "managed", message: role === "quarantined"
         ? "这台设备已被移出同步组，暂时无法查源。" : "已核对本地片库，电影片源请在影院主机上查询。",
     });
     try {
-      return answer(await searchEvidence(input, local.drives, target,
+      return answer(await searchEvidence({ ...input, signal: bounded }, local.drives, target,
         { title: target.title, originalTitle: distinctOriginal(target.title, local.originalTitle, target.originalTitle),
           year: target.year ?? local.year }));
     } catch {
@@ -333,7 +385,7 @@ export async function checkCueResources(input: LookupOptions & {
       }
       if (role === "viewer" || role === "standby") {
         const remote = await lookupCueResourcesViaHost({ accountId, repo, target, storageId: input.storageId, signal });
-        if (remote.kind === "result") {
+        if (remote.kind === "result" && remote.result.mediaType !== "movie") {
           const local = await readLocalSnapshot(repo, accountId, remote.result, allowProxyStreams);
           const obtained = remote.result.obtained || local.liveCopyCount > 0;
           return {
@@ -342,6 +394,9 @@ export async function checkCueResources(input: LookupOptions & {
             playable: obtained && local.localPlayable,
             busy: remote.result.busy || local.localBusy,
           };
+        }
+        if (remote.kind === "result") {
+          return { status: "unavailable", message: "影院主机返回的资源类型不匹配。" };
         }
         if (remote.kind === "failure") {
           if (remote.status === "unknown_episode") {
@@ -436,13 +491,14 @@ export async function checkCueResources(input: LookupOptions & {
         year: verifiedTitle?.year ?? siblingTitle?.year,
         episode: code,
       };
-      const { status, count, sourceSetup, partial, webSearch } = await searchEvidence(input, drives, episode, identity);
+      const { status, count, fourKCount, sourceSetup, partial, webSearch } = await searchEvidence(input, drives, episode, identity);
       return {
         ...facts,
         status,
         count,
         checkedAt: Date.now(),
         ...(selectedDriveKey ? { driveKey: selectedDriveKey } : {}),
+        ...(fourKCount !== undefined ? { fourKCount } : {}),
         ...(sourceSetup && !input.nativePlayback ? { sourceSetup } : {}),
         ...(partial ? { partial } : {}),
         ...(webSearch && !input.nativePlayback ? { webSearch } : {}),

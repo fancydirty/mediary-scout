@@ -60,7 +60,7 @@ function hasExcludedQualityMarker(stem: string): boolean {
   return ASCII_EXCLUDED_RE.test(stem) || CJK_EXCLUDED_RE.test(stem);
 }
 
-function resolveResolutionFromVideoStem(stem: string): CopyResolutionLabel | null {
+export function resolveReleaseResolutionLabel(stem: string): CopyResolutionLabel | null {
   if (hasExcludedQualityMarker(stem)) return null;
   if (OTHER_RESOLUTION_RE.test(stem)) return null;
 
@@ -112,7 +112,7 @@ function resolveResolutionFromVideoStem(stem: string): CopyResolutionLabel | nul
 
 export function resolveVideoResolutionLabel(video: LandedVideoEvidence): CopyResolutionLabel | null {
   const stem = video.path && videoStemOf(video.path);
-  return stem ? resolveResolutionFromVideoStem(stem) : null;
+  return stem ? resolveReleaseResolutionLabel(stem) : null;
 }
 
 /**

@@ -1,7 +1,7 @@
 import type { CueLookupResult } from "@media-track/workflow/sync";
 import type { SourceSetup } from "./source-setup";
 
-export type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "obtained" | "playable"> & {
+export type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "fourKCount" | "obtained" | "playable"> & {
   aired?: boolean; sourceSetup?: SourceSetup; message?: string; partial?: boolean | undefined; webSearch?: boolean;
 };
 export function lookupLine(result: SourceReceipt) {
@@ -20,6 +20,7 @@ export function lookupLine(result: SourceReceipt) {
     ...(result.aired === undefined ? [] : [result.aired ? "已播" : "未播"]),
     result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
     result.message || status,
+    ...(result.fourKCount === undefined ? [] : [result.fourKCount ? `其中 ${result.fourKCount} 个标注 4K` : "候选未明确标注 4K"]),
   ].join(" · ");
 }
 

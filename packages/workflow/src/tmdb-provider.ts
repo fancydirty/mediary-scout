@@ -347,8 +347,8 @@ export class TmdbMetadataProvider implements MetadataProvider {
     return buildSeasonEpisodeAliases(tmdbId, details);
   }
 
-  async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
-    return parseMovieDetails(await this.get(`movie/${tmdbId}`, { language: this.language }));
+  async getMovieDetails(tmdbId: number, options?: TmdbEnrichmentRequestOptions): Promise<TmdbMovieDetails> {
+    return parseMovieDetails(await this.get(`movie/${tmdbId}`, { language: this.language }, options));
   }
 
   async getExternalIds(mediaType: "movie" | "tv", tmdbId: number): Promise<{ imdbId: string | null }> {
@@ -696,8 +696,9 @@ export async function prepareMovieTarget(input: {
   tmdbId: number;
   qualityPreference: string;
   metadataProvider: TmdbMetadataProvider;
+  signal?: AbortSignal | undefined;
 }): Promise<PreparedMovieTarget> {
-  const details = await input.metadataProvider.getMovieDetails(input.tmdbId);
+  const details = await input.metadataProvider.getMovieDetails(input.tmdbId, input.signal ? { signal: input.signal } : undefined);
   const titleId = `tmdb_movie_${details.id}`;
   const title = normalizeTitle(details.title);
   return {

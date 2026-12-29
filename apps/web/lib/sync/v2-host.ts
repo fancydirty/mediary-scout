@@ -18,6 +18,7 @@ export const WRITE_TTL = 90_000;
 export interface HostTicket {
   holderDeviceId: string; hostEpoch: number; expiresAt: number; orderId: string;
   orderScopeVersion?: 1;
+  cueMovieVersion?: 1;
   subtitlePokeOrigins?: string[];
   drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
 }
@@ -50,12 +51,14 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   const orderScopeVersion = status.orderScopeVersion === 1 ? 1 : undefined;
   if (ticket && ticket.expiresAt > serverTime && !own) return null;
   if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion &&
+      ticket.cueMovieVersion === status.cueMovieVersion &&
       JSON.stringify(ticket.subtitlePokeOrigins) === JSON.stringify(pokeOrigins)) return ticket;
   const payload: HostTicket = {
     holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
     orderId: own && ticket.expiresAt > serverTime ? ticket.orderId : installationNonce(),
     expiresAt: update?.drainedTo ? serverTime : Math.min(serverTime + WRITE_TTL, grant.verifiedLease.exp),
     ...(orderScopeVersion === 1 ? { orderScopeVersion: 1 as const } : {}),
+    ...(status.cueMovieVersion === 1 ? { cueMovieVersion: 1 } : {}),
     ...(pokeOrigins ? { subtitlePokeOrigins: pokeOrigins } : {}),
     completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
   };

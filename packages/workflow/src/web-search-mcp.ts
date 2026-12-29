@@ -1,13 +1,36 @@
-import { MAX_WEB_SEARCH_RESPONSE_BYTES, WebSearchParseError, readBoundedWebResponseText } from "./web-search-fallback.js";
+import { requestWebText, WebSearchHttpError, WebSearchParseError, type WebRequestOptions } from "./web-public/http.js";
 
-/**
- * Parse an MCP Streamable HTTP response which may arrive EITHER as plain JSON
- * (`application/json`) OR as Server-Sent Events (`text/event-stream` with `data:` lines).
- */
-export async function parseMcpResponseJson(response: Response): Promise<unknown> {
-  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  const raw = await readBoundedWebResponseText(response, MAX_WEB_SEARCH_RESPONSE_BYTES);
-  if (!contentType.includes("text/event-stream")) {
+export async function callSearchMcp(
+  name: "web_search_exa" | "web_fetch_exa" | "web_search" | "web_fetch",
+  args: Record<string, unknown>, options: WebRequestOptions,
+): Promise<string> {
+  const exa = name === "web_search_exa" || name === "web_fetch_exa";
+  const endpoint = exa ? "https://mcp.exa.ai/mcp" : "https://search.parallel.ai/mcp";
+  const result = await requestWebText(endpoint, options, JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+  }));
+  const rpc = parseMcpResponseJson(result.text, result.contentType) as {
+    id?: unknown; jsonrpc?: unknown; error?: { code?: number; data?: { status?: number } }; result?: { isError?: boolean; content?: unknown };
+  } | null;
+  if (!rpc || ((exa || rpc.id !== undefined) && rpc.id !== 1) ||
+    ((exa || rpc.jsonrpc !== undefined) && rpc.jsonrpc !== "2.0")) throw new WebSearchParseError("Unexpected MCP reply");
+  if (rpc.error?.code === 429 || rpc.error?.data?.status === 429) throw new WebSearchHttpError(429);
+  if (rpc.error || rpc.result?.isError) throw new Error("Web search returned an error");
+  const parts = rpc.result?.content;
+  if (!Array.isArray(parts) || !parts.length) throw new WebSearchParseError("Invalid MCP result");
+  if (exa && !parts.every(p => p?.type === "text" && typeof p.text === "string")) {
+    throw new WebSearchParseError("Invalid MCP result");
+  }
+  const textParts = exa
+    ? parts
+    : parts.filter((p): p is { type: "text"; text: string } => p?.type === "text" && typeof p.text === "string");
+  if (!textParts.length) throw new WebSearchParseError("Invalid MCP result");
+  return textParts.map(p => String(p.text)).join("\n").replace(/\r\n?/g, "\n").trim();
+}
+
+/** Read the terminal RPC result, ignoring SSE heartbeats and notifications. */
+export function parseMcpResponseJson(raw: string, contentType: string): unknown {
+  if (!contentType.toLowerCase().includes("text/event-stream") && !/^\s*(?:event:|data:|:)/.test(raw)) {
     try {
       return JSON.parse(raw);
     } catch {

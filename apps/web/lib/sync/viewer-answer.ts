@@ -3,10 +3,10 @@ import {
   advanceHlcLocal, CUE_QUERY_PREFIX, cueAnswerKey, cueQueryKey, isHlc, parseCueQuery, readCueAnswer, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import { CONFIG_KEY } from "./projection";
-import { portableDriveKey } from "./drive-policy";
+import { DRIVE_MODES_KEY, credentialMode, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { commitRuntimeRecord, SyncLocalRaceError } from "./repository-adapter";
 
-// A viewer asks for facts about one tracked episode. This never claims an
+// A viewer asks for facts about one movie or episode. This never claims an
 // acquisition ticket and only the addressed primary may answer. No polling job
 // survives a disconnect. A later query replaces this device's previous slot.
 export async function answerCueQueries(ctx: { repo: WorkflowRepository; accountId: string }, config: {
@@ -32,42 +32,34 @@ export async function answerCueQueries(ctx: { repo: WorkflowRepository; accountI
     if (!envelope) continue;
     const sender = envelope.deviceId;
     if (envelope.deleted || !peers.has(sender) || sender === config.deviceId || row.logicalKey !== cueQueryKey(sender)) continue;
-    const query = parseCueQuery(envelope.payload?.value, config.deviceId, now());
+    const query = parseCueQuery(envelope.payload?.value, config.deviceId, now(), { strictKeys: true });
     if (!query) continue;
     const logicalKey = cueAnswerKey(sender);
     let prior = rows.find(r => r.coll === "setting" && r.logicalKey === logicalKey);
     let prev = prior ? read(prior.envelopeJson) : undefined;
     if (prev?.deviceId === config.deviceId && readCueAnswer(prev.payload?.value, query)) continue;
     try {
-      const { checkCueResources } = await import("../cue/resource-check");
-      let result: Awaited<ReturnType<typeof checkCueResources>> | null = null;
-      if (query.driveKey !== undefined) {
-        const matches = (await ctx.repo.listConnectedStorages(ctx.accountId)).filter(
-          d => portableDriveKey(d.provider, d.providerUid) === query.driveKey,
-        );
-        const targetDrive = matches.find(d => d.status === "active");
-        if (targetDrive) {
-          result = await checkCueResources({
-            ...ctx,
-            target: query,
-            storageId: targetDrive.id,
-            allowProxyStreams: false,
-            nativePlayback: true,
-            ...(config.signal ? { signal: config.signal } : {}),
-          });
-        }
-      } else {
-        result = await checkCueResources({
-          ...ctx,
-          target: query,
-          allowProxyStreams: false,
-          nativePlayback: true,
-          ...(config.signal ? { signal: config.signal } : {}),
-        });
-      }
+      const [allDrives, rawModes] = await Promise.all([
+        ctx.repo.listConnectedStorages(ctx.accountId),
+        ctx.repo.getAccountSetting(ctx.accountId, DRIVE_MODES_KEY),
+      ]);
+      const modes = objectValue(rawModes) as DriveModes;
+      const sharedDrives = allDrives.filter(d => {
+        if (d.status !== "active") return false;
+        const key = portableDriveKey(d.provider, d.providerUid);
+        return Boolean(key && credentialMode(modes, d.id, key) !== "local_override" && hasUsableCredential(d.provider, d.payload));
+      });
+      const sharedIds = new Set(sharedDrives.map(d => d.id));
+      const drive = query.driveKey === undefined ? undefined : sharedDrives
+        .find(d => portableDriveKey(d.provider, d.providerUid) === query.driveKey);
+      const options = { ...ctx, storageId: drive?.id, allowedStorageIds: sharedIds, allowProxyStreams: false, nativePlayback: true, signal: config.signal };
+      const checker = query.driveKey !== undefined && !drive ? null : await import("../cue/resource-check");
+      const result = !checker ? null : query.mediaType === "movie"
+        ? await checker.checkCueMovieResources({ ...options, target: query })
+        : await checker.checkCueResources({ ...options, target: query });
       if (config.signal?.aborted) return changed;
       // Re-check TTL after async lookup so an expired query is never answered.
-      if (!parseCueQuery(envelope.payload?.value, config.deviceId, now())) continue;
+      if (!parseCueQuery(envelope.payload?.value, config.deviceId, now(), { strictKeys: true })) continue;
       const checkedAt = now();
       const matchedResult = result && "checkedAt" in result &&
         (query.driveKey === undefined ? result.driveKey === undefined : result.driveKey === query.driveKey)
@@ -78,10 +70,11 @@ export async function answerCueQueries(ctx: { repo: WorkflowRepository; accountI
             requestId: query.requestId,
             tmdbId: matchedResult.tmdbId,
             mediaType: matchedResult.mediaType,
-            seasonNumber: matchedResult.seasonNumber,
-            episodeNumber: matchedResult.episodeNumber,
+            ...(matchedResult.mediaType === "movie" ? { seasonNumber: 0 } : {
+              seasonNumber: matchedResult.seasonNumber, episodeNumber: matchedResult.episodeNumber, aired: matchedResult.aired,
+            }),
             status: matchedResult.status,
-            aired: matchedResult.aired,
+            ...(matchedResult.fourKCount !== undefined ? { fourKCount: matchedResult.fourKCount } : {}),
             obtained: matchedResult.obtained,
             playable: matchedResult.playable,
             busy: matchedResult.busy,

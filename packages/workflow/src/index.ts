@@ -1,4 +1,5 @@
 export * from "./domain.js";
+export { resolveReleaseResolutionLabel } from "./copy-resolution.js";
 export * from "./agent-model.js";
 export * from "./agent-error.js";
 export * from "./media-classification.js";

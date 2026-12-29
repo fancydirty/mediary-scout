@@ -45,29 +45,22 @@ function wikiOkResponse(items: Array<{ title: string; snippet: string }>): Respo
 
 describe("C1-4 webSearchDetailed & fallback chain", () => {
   it("splits timeout budget accurately: 30s -> 22s primary, 12s -> 8.4s primary, fallback:false -> full budget", async () => {
-    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-    const fetchMock = vi.fn(async () =>
-      parallelOkResponse([{ url: "https://example.com/1", title: "高达00", excerpt: "S01" }]),
-    );
-
-    await webSearchDetailed("高达00", {
-      timeoutMs: 30_000,
-      fetch: fetchMock as unknown as typeof fetch,
-    });
-    expect(timeoutSpy).toHaveBeenNthCalledWith(1, 22_000);
-
-    await webSearchDetailed("高达00", {
-      timeoutMs: 12_000,
-      fetch: fetchMock as unknown as typeof fetch,
-    });
-    expect(timeoutSpy).toHaveBeenNthCalledWith(2, 8_400);
-
-    await webSearchDetailed("高达00", {
-      timeoutMs: 30_000,
-      fallback: false,
-      fetch: fetchMock as unknown as typeof fetch,
-    });
-    expect(timeoutSpy).toHaveBeenNthCalledWith(3, 30_000);
+    vi.useFakeTimers();
+    try {
+      for (const [timeoutMs, fallback, expected] of [[30_000, true, 22_000], [12_000, true, 8_400], [30_000, false, 30_000]] as const) {
+        let primary: AbortSignal | undefined;
+        const request = webSearchDetailed("高达00", { timeoutMs, fallback, env: {}, fetch: async (url, init) => {
+          if (String(url).includes("wikipedia.org")) return wikiOkResponse([]);
+          primary = init!.signal!;
+          return new Promise<Response>(() => {}); // Deliberately ignores cancellation.
+        } });
+        await vi.advanceTimersByTimeAsync(expected - 1);
+        expect(primary?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(primary?.aborted).toBe(true);
+        expect((await request).attempts[0]).toMatchObject({ vendor: "parallel", failure: "timeout", ms: expected });
+      }
+    } finally { vi.useRealTimers(); }
   });
 
   it("Parallel timeout does NOT retry and falls back cleanly to Wikipedia (degraded:true)", async () => {

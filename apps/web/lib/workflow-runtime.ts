@@ -2646,6 +2646,8 @@ function parseMovieCandidateId(candidateId: string): number | null {
 export async function movieTargetFromTmdbId(
   tmdbId: number,
   accountIdOverride?: string,
+  repository?: WorkflowRepository,
+  options?: { signal?: AbortSignal | undefined },
 ): Promise<{ title: MediaTitle; keyword: string } | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
     const effectiveAccountId =
@@ -2655,7 +2657,8 @@ export async function movieTargetFromTmdbId(
     return prepareMovieTarget({
       tmdbId,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId, repository))),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
   }
   const candidate = findDemoCandidateByTmdbId(tmdbId);

@@ -23,7 +23,7 @@ const SCHEMA_VERSION = 1;
 const CORE_PATHS = ["packages/workflow", "scripts/export-mobile-core.mjs"];
 const SENTINEL = "__MEDIARY_CORE_TESTING_ONLY_DO_NOT_SHIP__";
 const LIMIT = 600 * 1024;
-const FILES = { sync: "sync/index.ts", "direct-play": "direct-play/index.ts", testing: "mobile-testing/index.ts" };
+const FILES = { sync: "sync/index.ts", "direct-play": "direct-play/index.ts", "web-search": "web-public/index.ts", testing: "mobile-testing/index.ts" };
 const banned = new Set(["Buffer", "process", "require", "__dirname", "__filename", "global"]);
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const json = value => `${JSON.stringify(value, null, 2)}\n`;

@@ -37,7 +37,7 @@ describe("generated @mediary/core package", () => {
   it("has isolated ESM exports, reproducible bytes, and a runnable in-memory testing subpath", async () => {
     const pkg = JSON.parse(await readFile(join(out, "package.json"), "utf8"));
     expect(pkg).toMatchObject({ name: "@mediary/core", type: "module", dependencies: {},
-      exports: { "./sync": { default: "./sync.js" }, "./direct-play": { default: "./direct-play.js" }, "./testing": { default: "./testing.js" } },
+      exports: { "./web-search": { default: "./web-search.js" }, "./sync": { default: "./sync.js" }, "./direct-play": { default: "./direct-play.js" }, "./testing": { default: "./testing.js" } },
     });
     expect((await exec(process.execPath, [exporter, "--out", out, "--check"])).stdout).toMatch(/verified.*AST gate passed/);
     const check = await exec(process.execPath, ["--input-type=module", "-e", `
@@ -59,7 +59,7 @@ describe("generated @mediary/core package", () => {
 
   it("omits host checkout and service code from every mobile chunk, declaration and testing entry", async () => {
     const files = (await readdir(out, { recursive: true })).filter(name => /\.(?:js|d\.ts)$/.test(name));
-    expect(files).toEqual(expect.arrayContaining(["sync.js", "sync.d.ts", "direct-play.js", "direct-play.d.ts", "testing.js", "testing.d.ts"]));
+    expect(files).toEqual(expect.arrayContaining(["web-search.js", "web-search.d.ts", "sync.js", "sync.d.ts", "direct-play.js", "direct-play.d.ts", "testing.js", "testing.d.ts"]));
     const forbidden = /node:sqlite|CREATE (?:TABLE|TRIGGER)|createD1Store|D1Database|WAFFO_PRIVATE_KEY|LEASE_ED25519_PRIVATE_KEY|OTP_HMAC_KEY|SYNC_KEK|@waffo|deliverOtp|leasePublicKey|servePortal|review-tenant/;
     const leaks = [];
     for (const name of files) {

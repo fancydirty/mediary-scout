@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import {
   advanceHlcLocal, CUE_QUERY_TTL, cueAnswerKey, cueQueryKey, isCueDriveKey, isHlc, parseCueQuery, readCueAnswer,
-  type CueLookup, type CueLookupResult, type CueQuery, type SyncEnvelope,
+  type CueQuery, type CueQueryTarget, type CueResourceResult, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import type { SyncStatusSnapshot } from "../sync-types";
 import { getCinemaRole, type CinemaMembership } from "./access";
@@ -10,7 +10,7 @@ import { portableDriveKey } from "./drive-policy";
 import { getSyncStatusSnapshot, runMediarySyncNow, withMediarySyncAccountLock } from "./index";
 import { commitRuntimeRecord, SyncLocalRaceError } from "./repository-adapter";
 
-type Target = Omit<CueLookup, "episodeNumber"> & { episodeNumber?: number | undefined };
+type Target = CueQueryTarget;
 interface Input {
   accountId: string;
   repo: WorkflowRepository;
@@ -20,7 +20,7 @@ interface Input {
   timeoutMs?: number;
   pollIntervalMs?: number;
 }
-type Outcome = { kind: "local_host" } | { kind: "result"; result: CueLookupResult }
+type Outcome = { kind: "local_host" } | { kind: "result"; result: CueResourceResult }
   | { kind: "failure"; status: "offline" | "unknown_episode" | "unavailable"; message: string };
 type Session = CinemaMembership & { vaultId: string; configGeneration?: number; hlc?: string };
 const fail = (message: string, status: "offline" | "unknown_episode" | "unavailable" = "unavailable"): Outcome =>
@@ -138,7 +138,9 @@ async function reply(input: Input, request: CueQuery, expected: Session, now: nu
 }
 
 async function ask(input: Input, signal: AbortSignal): Promise<Outcome> {
-  const { accountId, target: { tmdbId, mediaType, seasonNumber, episodeNumber } } = input;
+  const { accountId, target } = input;
+  const { tmdbId, mediaType, seasonNumber } = target;
+  const episodeNumber = mediaType === "movie" ? undefined : target.episodeNumber;
   const role = await getCinemaRole(accountId, input.repo);
   if (role === "standalone" || role === "host") return { kind: "local_host" };
   if (role === "quarantined") return fail("这台设备已被移出影院。");

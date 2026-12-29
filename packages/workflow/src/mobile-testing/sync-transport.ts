@@ -361,7 +361,7 @@ export function createInProcessSyncWorker(options: {
     const { incarnation } = cinema;
     const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
-    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, subtitleInteractionVersion: 1, orderScopeVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
+    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, subtitleInteractionVersion: 1, orderScopeVersion: 1, cueMovieVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {
@@ -458,7 +458,7 @@ export function createInProcessSyncWorker(options: {
           if (row.deviceId !== device.slot || (!row.deleted && (!q || q.op === "upload" ||
               (q.op === "wake") !== (row.logicalKey === subtitleActivityKey(device.slot))))) return forbidden();
         } else if (row.logicalKey === cueQueryKey(device.slot)) {
-          if (!row.deleted && !parseCueQuery(row.payload?.value, cinema.ownerSlot!, serverTime)) return forbidden();
+          if (!row.deleted && !parseCueQuery(row.payload?.value, cinema.ownerSlot!, serverTime, { strictKeys: true })) return forbidden();
         } else if (!row.logicalKey.startsWith("personal:" + device.slot + ":")) return forbidden();
       }
     }

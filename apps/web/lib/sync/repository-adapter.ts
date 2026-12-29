@@ -8,7 +8,7 @@ import {
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
   MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
-  type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type PlaybackProgressPayload, type ProgressPayload,
+  type DevicePayload, type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type PlaybackProgressPayload, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type SyncVersion, type WorkspacePayload, type SeasonPayload,
 } from "@media-track/workflow/sync";
@@ -167,6 +167,28 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const nextClock = () => (hlc = advanceHlcLocal(hlc, this.options?.managed?.now() ?? Date.now(), this.deviceId));
     const mobileSettings = this.canAuthorMobileSettings() ? this.options!.primaryMobileSettings! : undefined;
     if (mobileSettings) {
+      // Managed hosts previously kept the executor only in hostOrders(). Publish
+      // the same usable targets, narrowed to drives shared with this cinema.
+      // The signed owner pointer, never this profile, assigns the host role.
+      const surface = this.options?.managed?.surface;
+      if (surface && this.canAuthor("device", this.deviceId)) {
+        const prior = this.states.get(entity("device", this.deviceId));
+        const prev = prior && decode(prior);
+        const previous = prev?.payload as DevicePayload | undefined;
+        const acquireTargets = [...current.values()].flatMap(item => {
+          if (item.coll !== "drive" || item.row?.status !== "active") return [];
+          const drive = item.payload as DrivePayload;
+          return drive.credential && !drive.frozen ? [{ driveKey: item.key, channels: [drive.provider] }] : [];
+        }).sort((a, b) => a.driveKey.localeCompare(b.driveKey));
+        const payload: DevicePayload = { v: 1, deviceId: this.deviceId, role: "primary", routingProtocol: 1,
+          platformKind: surface === "nas" ? "server" : "desktop", label: previous?.label ?? "",
+          joinedAt: previous?.joinedAt ?? this.options!.managed!.now(), acquireTargets };
+        if (previous?.evictedAt == null && (!prev || prev.deviceId !== this.deviceId ||
+            payloadHash(prev.payload) !== payloadHash(payload))) {
+          const envelope = { logicalKey: this.deviceId, hlc: nextClock(), deviceId: this.deviceId, deleted: false, payload };
+          writes.push(this.state("device", envelope, UNPROJECTED, prior, prior?.remoteRev ?? 0, prior?.pushedHash ?? null));
+        }
+      }
       const activeRow = this.states.get(entity("setting", MOBILE_ACTIVE_RUNS_SETTING_KEY));
       const lastActive = activeRow && decode(activeRow);
       const previousRuns = lastActive?.deviceId === this.deviceId && !lastActive.deleted ? lastActive.payload : null;
