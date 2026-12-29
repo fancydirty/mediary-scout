@@ -7,6 +7,7 @@ export interface SubtitleQuality {
   cueCount: number;
   endSeconds: number;
   variant: SubtitleVariant;
+  script?: "hans" | "hant";
 }
 
 // Script evidence from dialogue, never filenames or ASS style declarations.
@@ -37,6 +38,9 @@ export function inspectSubtitleText(text: string, ext: string): SubtitleQuality 
     hanCues = 0;
   let endSeconds = 0,
     cueCount = 0;
+  // Some ASS releases place each language in its own Dialogue event and
+  // style. Match exact time spans, not an English credit at another instant.
+  const hanTimes = new Set<string>(), latinTimes = new Set<string>();
   for (const cue of cues) {
     if (cue.start < 0 || !Number.isFinite(cue.end) || cue.end <= cue.start) continue;
     const dialogue = cue.text.replace(/<[^>]*>|&(?:amp|lt|gt|nbsp);/gi, "").trim();
@@ -52,11 +56,15 @@ export function inspectSubtitleText(text: string, ext: string): SubtitleQuality 
       } else if (/\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u.test(c)) otherCjk++;
       else if (c >= "\ue000" && c <= "\uf8ff") pua++;
     }
+    const latinLine = dialogue.split("\n").some(line => /[A-Za-z]{2}/.test(line) && !/\p{Script=Han}/u.test(line));
+    const time = `${cue.start}:${cue.end}`;
     if (han > before) {
       hanCues++;
-      if (dialogue.split("\n").some((line) => /\p{Script=Latin}/u.test(line) && !/\p{Script=Han}/u.test(line))) parallel++;
-    }
+      if (latinLine) parallel++;
+      else hanTimes.add(time);
+    } else if (latinLine) latinTimes.add(time);
   }
+  for (const time of hanTimes) if (latinTimes.has(time)) parallel++;
   const usable = cueCount > 0 && !(pua >= 3 && pua * 20 >= han);
   const chinese = usable && han > 0 && otherCjk * 20 < han;
   const variant = !chinese
@@ -68,5 +76,6 @@ export function inspectSubtitleText(text: string, ext: string): SubtitleQuality 
         : hant > hans * 2
           ? "hant"
           : "zh";
-  return { usable, chinese, cueCount, endSeconds, variant };
+  const script = hans > hant * 2 ? "hans" : hant > hans * 2 ? "hant" : undefined;
+  return { usable, chinese, cueCount, endSeconds, variant, ...(chinese && script ? { script } : {}) };
 }

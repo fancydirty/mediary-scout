@@ -127,8 +127,10 @@ function matchesTarget(target: MediaSheetTarget, view: MediaSheetResponse["view"
 export function MediaDetailSheet({
   storageId,
   initialPayload = null,
+  subtitleRevision,
 }: {
   storageId?: string | undefined;
+  subtitleRevision?: number | undefined;
   initialPayload?: MediaSheetResponse | null;
 }) {
   const router = useRouter();
@@ -260,6 +262,26 @@ export function MediaDetailSheet({
   }, [mediaTarget, requestKey, storageId, viewScope]);
 
   const reloadMediaSheet = useCallback(() => loadMediaSheet(false), [loadMediaSheet]);
+  const seenSubtitleRevision = useRef(subtitleRevision);
+  const subtitleDirtyRef = useRef(false);
+  useEffect(() => {
+    const previous = seenSubtitleRevision.current;
+    seenSubtitleRevision.current = subtitleRevision;
+    if (subtitleRevision !== undefined && previous !== subtitleRevision) {
+      if (webPlayItem || subtitlesOpen) {
+        subtitleDirtyRef.current = false;
+        reloadMediaSheet();
+      } else {
+        subtitleDirtyRef.current = true;
+      }
+    }
+  }, [subtitleRevision, webPlayItem, subtitlesOpen, reloadMediaSheet]);
+  useEffect(() => {
+    if (subtitleDirtyRef.current && (webPlayItem || subtitlesOpen)) {
+      subtitleDirtyRef.current = false;
+      reloadMediaSheet();
+    }
+  }, [webPlayItem, subtitlesOpen, reloadMediaSheet]);
 
   useLayoutEffect(() => {
     const clear = (event: Event) => {
@@ -643,8 +665,8 @@ export function MediaDetailSheet({
               })
             : [];
         const explicitPreferredSubId =
-          meta?.overrideSubtitleId && matchedSubs.some((s) => s.id === meta.overrideSubtitleId)
-            ? meta.overrideSubtitleId
+          effectiveSubId && matchedSubs.some((s) => s.id === effectiveSubId)
+            ? effectiveSubId
             : undefined;
         void bridge
           .playWithMpv({
@@ -1029,6 +1051,10 @@ export function MediaDetailSheet({
           viewScope={viewScope}
           capabilities={payload?.subtitleCapabilities}
           artwork={view.backdropPath ?? view.posterPath}
+          releaseForEpisode={n => {
+            const source = resolvePlaybackSource(seasonNumber, n);
+            return [source?.quality, source?.codec, source?.hdr].filter(Boolean).join(" ");
+          }}
           episodeInfo={n => {
             const episode = episodeMap.get(n);
             return { name: episode?.realTitle, still: episode?.stillPath };
@@ -1059,6 +1085,8 @@ export function MediaDetailSheet({
               ? {
                   id: selectedTrack.id,
                   displayTitle: selectedTrack.title || selectedTrack.fileName,
+                  ...(selectedTrack.versionLabel ? { versionLabel: selectedTrack.versionLabel } : {}),
+                  ...(selectedTrack.cinemaPreferred ? { cinemaPreferred: true } : {}),
                   language: selectedTrack.language,
                   ext: selectedTrack.ext,
                   seasonNumber: selectedTrack.seasonNumber,

@@ -432,7 +432,7 @@ function prefetchSubtitlesForMpv(
       writeFileSync(localPath, Buffer.from(arr), { mode: 0o600 });
       return true;
     }).catch(() => false);
-    files.push({ ...sub, localPath, ready, displayTitle: sub.displayTitle || `字幕 ${i + 1}` });
+    files.push({ ...sub, localPath, ready, displayTitle: sub.displayTitle || "外挂字幕" });
     previous = ready;
   }
   return { files, cleanup };
@@ -593,6 +593,41 @@ function registerMpvIpcHandlers(): void {
         if (!track || signal.aborted || !current()) return null;
         const subs = prefetchSubtitlesForMpv(track.subtitles, playbackPreferences.subtitles);
         return { track: { ...track, localSubtitles: subs.files }, onCleanup: subs.cleanup };
+      },
+      subtitleUpdates: {
+        subscribe(notify) {
+          const server = serverProc;
+          const listener = (message: { type?: string } | null) => {
+            if (message?.type === "sync:subtitles" && serverProc === server && authorized()) notify();
+          };
+          server?.on("message", listener);
+          return () => { server?.off("message", listener); };
+        },
+        async resolve(track, cancel) {
+          if (!isLoopbackBaseUrl(base) || !track.tmdbId || !track.mediaType || !authorized() || cancel.aborted) return null;
+          const signal = AbortSignal.any([cancel, permit, AbortSignal.timeout(8000)]);
+          const season = track.mediaType === "movie" ? 0 : track.seasonNumber;
+          if (season === undefined || (track.mediaType !== "movie" && !track.episodeNumber)) return null;
+          const code = track.mediaType === "movie" ? "MOVIE" :
+            `S${String(season).padStart(2,"0")}E${String(track.episodeNumber).padStart(2,"0")}`;
+          const params = new URLSearchParams({ tmdbId: String(track.tmdbId), mediaType: track.mediaType, seasonNumber: String(season) });
+          const response = await fetch(base + "api/subtitles?" + params, { signal, redirect: "error", cache: "no-store" });
+          if (!response.ok || !authorized()) { await response.body?.cancel(); return null; }
+          const body = await response.json() as { subtitles?: Array<Record<string,unknown>> };
+          const choice = body.subtitles?.find(s => s.tmdbId === track.tmdbId && s.mediaType === track.mediaType &&
+            s.seasonNumber === season && s.episodeCode === code && s.cinemaPreferred === true && s.origin === "cinema");
+          if (!choice || signal.aborted || !authorized()) return { file: null };
+          const ref = sanitizeSubtitleRefs([{ ...choice, displayTitle: choice.title }])?.[0];
+          if (!ref?.cinemaPreferred) return { file: null };
+          const existing = track.localSubtitles?.find(s => s.id === ref.id && s.origin === "cinema");
+          if (existing && (!existing.ready || await existing.ready.catch(() => false))) {
+            existing.cinemaPreferred = true;
+            return { file: existing };
+          }
+          const next = prefetchSubtitlesForMpv([ref], playbackPreferences.subtitles);
+          if (!next.files[0]) { next.cleanup(); return null; }
+          return { file: next.files[0], cleanup: next.cleanup };
+        },
       },
       playbackPreferences,
       ...(audioPreferenceStore ? { audioPreferences: audioPreferenceStore } : {}),

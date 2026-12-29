@@ -75,6 +75,8 @@ export interface MediaSheetSubtitle {
   isDefault: boolean;
   /** Only an explicit preference may override an embedded track. */
   userDefault?: boolean;
+  cinemaPreferred?: boolean;
+  versionLabel?: string;
   variant?: SubtitleVariant;
   isForced?: boolean;
   isHearingImpaired?: boolean;
@@ -380,7 +382,8 @@ export async function GET(
       ...subtitles.map((subtitle) => ({ ...subtitle, source: "local" as const })),
       ...driveSubtitles.map((subtitle) => ({ ...subtitle, source: "drive" as const, origin: "drive" as const, availability: "needs_network" as const, deletable: false })),
     ],
-    { ...savedDefaults, ...managed?.subtitleSession?.preferences(subtitleTitle) },
+    savedDefaults,
+    managed?.subtitleSession?.preferences(subtitleTitle) ?? {},
   );
   const obtainedEpisodes =
     view.kind === "movie"
@@ -594,11 +597,12 @@ export async function GET(
   );
 }
 
-type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; syncPending?: boolean; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };
+type SheetSubtitleInput = Pick<LocalSubtitle, "id" | "isForced" | "title" | "fileName" | "seasonNumber" | "episodeCode" | "language" | "isHearingImpaired"> & { ext: string; source: "local" | "drive"; origin: SubtitleOrigin; cinemaPreferred?: boolean; versionLabel?: string; syncPending?: boolean; availability: SubtitleAvailability; deletable: boolean; mediaSourceId?: string };
 
 function formatSheetSubtitles(
   subtitles: readonly SheetSubtitleInput[],
   savedDefaults: Record<string, string> = {},
+  sessionDefaults: Record<string, string> = {},
 ): MediaSheetSubtitle[] {
   // Compute deduplicated `#1/#2` labels and `isDefault` strictly PER EPISODE scope
   // (`seasonNumber:normalizedEpisodeCode`) so E01 / S01E01 share one scope and never drift!
@@ -650,6 +654,24 @@ function formatSheetSubtitles(
     if (pick) defaultIdByScope.set(scopeKey, pick.id);
   }
 
+  const sharedDefaults = new Map<string, string>();
+  const resolvedDefaults = new Map<string, string>();
+  for (const [scope, id] of Object.entries(savedDefaults)) {
+    if (idsByScope.get(scope)?.has(id)) resolvedDefaults.set(scope, id);
+  }
+  for (const sub of subtitles) if (sub.cinemaPreferred && sub.origin === "cinema") {
+    const scope = normalizeSubtitleScopeKey(sub.seasonNumber, sub.episodeCode);
+    sharedDefaults.set(scope, sub.id);
+    defaultIdByScope.set(scope, sub.id);
+    resolvedDefaults.set(scope, sub.id);
+  }
+  for (const [scope, id] of Object.entries(sessionDefaults)) {
+    if (idsByScope.get(scope)?.has(id)) {
+      defaultIdByScope.set(scope, id);
+      resolvedDefaults.set(scope, id);
+    }
+  }
+
   const seenByScope = new Map<string, Map<string, number>>();
   return subtitles.map((sub, idx) => {
     const scopeKey = normalizeSubtitleScopeKey(sub.seasonNumber, sub.episodeCode);
@@ -671,7 +693,9 @@ function formatSheetSubtitles(
       seasonNumber: sub.seasonNumber,
       episodeCode: sub.episodeCode,
       isDefault: defaultIdByScope.get(scopeKey) === sub.id,
-      userDefault: savedDefaults[scopeKey] === sub.id,
+      userDefault: resolvedDefaults.get(scopeKey) === sub.id,
+      ...(sharedDefaults.get(scopeKey) === sub.id ? { cinemaPreferred: true } : {}),
+      ...(sub.versionLabel ? { versionLabel: sub.versionLabel } : {}),
       variant: subtitleVariant(sub.language, sub.title),
       isForced: sub.isForced,
       isHearingImpaired: sub.isHearingImpaired,

@@ -190,13 +190,16 @@ describe("Stage 2 subtitle refinement regressions", () => {
                 envelopeJson: JSON.stringify({
                   logicalKey,
                   deleted: false,
-                  payload: { file_name: found.fileName, sha256: found.sha256 },
+                  hlc: advanceHlcLocal(null, nowMs, ctxBase.grant.slot), deviceId: ctxBase.grant.slot,
+                  payload: { file_name: found.fileName, sha256: found.sha256, media_type: found.mediaType,
+                    tmdb_id: found.tmdbId, season_number: found.seasonNumber, episode_code: found.episodeCode },
                 }),
               };
             }
             return stateRecords.get(`${coll}:${logicalKey}`) ?? null;
           };
         }
+        if (prop === "listLocalSubtitles") return async () => savedSubs;
         if (prop === "upsertLocalSubtitle") {
           return async (sub: LocalSubtitle) => {
             savedSubs.push(sub);

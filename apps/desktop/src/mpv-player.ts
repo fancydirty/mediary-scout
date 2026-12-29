@@ -939,6 +939,10 @@ export interface MpvLaunchOptions {
   customBinaryPath?: string;
   userAgent?: string;
   playbackPreferences?: MpvPlaybackPreferences;
+  subtitleUpdates?: {
+    subscribe(notify: () => void): () => void;
+    resolve(track: MpvQueueTrack, signal: AbortSignal): Promise<{ file: MpvLocalSubtitleFile | null; cleanup?: () => void } | null>;
+  };
   audioPreferences?: AudioPreferenceStore;
   connectTimeoutMs?: number;
   maxUrlRefreshRetries?: number;
@@ -1405,6 +1409,7 @@ export class MpvPlayerManager {
       ...(request.episodeNumber !== undefined ? { episodeNumber: request.episodeNumber } : {}),
     };
     let activeTrackCleanup: (() => void) | undefined = options.onCleanup;
+    let unsubscribeSubtitles: (() => void) | undefined;
 
     const toTrackIdentity = (t: MpvQueueTrack): MpvTrackIdentity => ({
       title: t.title,
@@ -1435,6 +1440,7 @@ export class MpvPlayerManager {
       termWaitMs: options.termWaitMs ?? 1_000,
       onProgress: options.onProgress,
       onCleanup: () => {
+        unsubscribeSubtitles?.();
         const fn = activeTrackCleanup;
         activeTrackCleanup = undefined;
         fn?.();
@@ -1587,10 +1593,123 @@ export class MpvPlayerManager {
         if (selected !== undefined) manualSubtitle = selected === automatic ? retained : selected;
       };
       let decided = retained === null;
+      let revision = 0;
+      let initialAttachDone = false;
+      let pendingSharedCheck = false;
+      let sharedCheckInFlight = false;
+      const updates = options.subtitleUpdates;
+      const applyAutomaticFallback = async () => {
+        const inventory = await readTrackList();
+        if (!current() || !Array.isArray(inventory)) return;
+        const selected = selectedMpvSubtitle(inventory);
+        if (selected !== undefined && selected !== automatic) return;
+        if (subtitlePreference === "off") {
+          automatic = null;
+          const ok = await ipc.sendCommand(["set_property", "sid", "no"], 2_000).then(() => true, () => false);
+          if (ok && current() && osc.enabled) {
+            const refreshed = await readTrackList();
+            if (current() && Array.isArray(refreshed)) cinema.updateTracks(refreshed);
+          }
+          return;
+        }
+        const fallbackChoices = orderMpvSubtitles(
+          [...embeddedSubtitles(inventory), ...(track.localSubtitles ?? [])],
+          subtitlePreference,
+        );
+        const top = fallbackChoices[0];
+        if (top && "sid" in top) {
+          automatic = top.identity;
+          await ipc.sendCommand(["set_property", "sid", top.sid], 2_000).catch(() => undefined);
+        } else if (top && "localPath" in top) {
+          const present = inventory.find(t => t?.type === "sub" && t.external &&
+            t["external-filename"] === top.localPath && Number.isSafeInteger(t.id));
+          if (present) {
+            automatic = top.localPath;
+            await ipc.sendCommand(["set_property", "sid", present.id], 2_000).catch(() => undefined);
+          } else if (!top.ready || await top.ready.catch(() => false)) {
+            automatic = top.localPath;
+            await ipc.sendCommand([
+              "sub-add", top.localPath, "select", sanitizeMpvHeaderValue(top.displayTitle || "外挂字幕"), sanitizeMpvHeaderValue(top.language || "und"),
+            ], 3_000).catch(() => undefined);
+          }
+        } else {
+          automatic = null;
+          await ipc.sendCommand(["set_property", "sid", "no"], 2_000).catch(() => undefined);
+        }
+        if (current() && osc.enabled) {
+          const refreshed = await readTrackList();
+          if (current() && Array.isArray(refreshed)) cinema.updateTracks(refreshed);
+        }
+      };
+      const followSharedChoice = async () => {
+        if (!initialAttachDone) {
+          pendingSharedCheck = true;
+          return;
+        }
+        if (sharedCheckInFlight) {
+          pendingSharedCheck = true;
+          return;
+        }
+        sharedCheckInFlight = true;
+        try {
+          do {
+            pendingSharedCheck = false;
+            const request = ++revision;
+            const live = () => current() && request === revision && state.fileLoaded &&
+              manualSubtitle === undefined && !track.preferredSubtitleId;
+            if (!updates || !live()) return;
+            const next = await updates.resolve(track, abortController.signal);
+            if (!next) return;
+            if (!next.file) {
+              if (!live()) return;
+              const hadPreferred = (track.localSubtitles ?? []).some(s => s.cinemaPreferred);
+              if (!hadPreferred) continue;
+              for (const other of track.localSubtitles ?? []) other.cinemaPreferred = false;
+              await applyAutomaticFallback();
+              continue;
+            }
+            const { file } = next;
+            let adopted = false;
+            try {
+              if (!file.cinemaPreferred || file.origin !== "cinema" || !live() || file.localPath === automatic ||
+                  (file.ready && !await file.ready) || !live()) continue;
+              const inventory = await readTrackList();
+              if (!live() || !Array.isArray(inventory)) continue;
+              const selected = selectedMpvSubtitle(inventory);
+              if (selected !== undefined && selected !== automatic) continue;
+              const present = inventory.find(t => t?.type === "sub" && t.external &&
+                t["external-filename"] === file.localPath && Number.isSafeInteger(t.id));
+              const previous = automatic;
+              automatic = file.localPath;
+              const applied = await ipc.sendCommand(present ? ["set_property", "sid", present.id] :
+                ["sub-add", file.localPath, "select", sanitizeMpvHeaderValue(file.displayTitle), sanitizeMpvHeaderValue(file.language)],
+              3_000).then(() => true, () => false);
+              if (!applied) { automatic = previous; continue; }
+              if (!current()) return;
+              decided = true;
+              for (const other of track.localSubtitles ?? []) other.cinemaPreferred = other.id === file.id;
+              if (!track.localSubtitles?.includes(file)) track.localSubtitles = [file, ...(track.localSubtitles ?? [])];
+              if (next.cleanup) {
+                const cleanup = activeTrackCleanup;
+                activeTrackCleanup = () => { next.cleanup?.(); cleanup?.(); };
+              }
+              adopted = true;
+              if (osc.enabled) {
+                const refreshed = await readTrackList();
+                if (current() && Array.isArray(refreshed)) cinema.updateTracks(refreshed);
+              }
+            } finally { if (!adopted) next.cleanup?.(); }
+          } while (pendingSharedCheck && current() && state.fileLoaded);
+        } finally {
+          sharedCheckInFlight = false;
+        }
+      };
+      unsubscribeSubtitles?.();
+      unsubscribeSubtitles = updates?.subscribe(() => { void followSharedChoice().catch(() => undefined); });
       try {
-        for (const [i, sub] of choices.entries()) {
+        for (const sub of choices) {
           if (!current()) return;
-          if (subtitlePreference === "off" && sub !== restore) decided = true;
+          if (subtitlePreference === "off" && sub !== restore && !sub.cinemaPreferred) decided = true;
           if ("sid" in sub && (decided || sub.selected)) {
             decided = true;
             continue;
@@ -1613,7 +1732,7 @@ export class MpvPlayerManager {
             }
             continue;
           }
-          const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || `字幕 ${i + 1}`);
+          const safeTitle = sanitizeMpvHeaderValue(sub.displayTitle || "外挂字幕");
           const safeLang = sanitizeMpvHeaderValue(sub.language || "und");
           if (!decided) automatic = sub.localPath;
           const added = await ipc.sendCommand([
@@ -1629,7 +1748,11 @@ export class MpvPlayerManager {
           }
         }
       } finally {
+        initialAttachDone = true;
         if (current() && osc.enabled) osc.subtitlesReady();
+        if (current() && updates && pendingSharedCheck) {
+          void followSharedChoice().catch(() => undefined);
+        }
       }
     };
 
@@ -1836,6 +1959,8 @@ export class MpvPlayerManager {
         ...(s.origin ? { origin: s.origin } : {}),
         ...(s.syncPending !== undefined ? { syncPending: s.syncPending } : {}),
         displayTitle: s.displayTitle,
+        ...(s.ext ? { ext: s.ext } : {}),
+        ...(s.versionLabel ? { versionLabel: s.versionLabel } : {}),
         language: s.language,
         localPath: s.localPath,
       })),

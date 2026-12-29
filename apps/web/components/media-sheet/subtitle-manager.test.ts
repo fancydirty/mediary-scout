@@ -486,4 +486,55 @@ describe("SubtitleManager OCR regression guards", () => {
       expect(findText(renderOk())).toContain("射手网已连接，可以直接查找。");
     });
   });
+  it("P1 presents an actionable partial result, expands the package in place and imports exactly one version", async () => {
+    const cap = baseCap();
+    const ref = "a".repeat(43), selected = "b".repeat(43);
+    const row = { ref, source: "assrt", lang: "简英双语", title: "AMZN WEB-DL · KyoGo", format: "zip", versions: 8, matched: true };
+    const bodies: Record<string, unknown>[] = [];
+    let aborted = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/subtitles/assrt?")) {
+        init?.signal?.addEventListener("abort", () => { aborted = true; });
+        return new Response(new ReadableStream({
+          start(c) {
+            const frame = new TextEncoder().encode(JSON.stringify({ candidates: [row], pending: 1 }) + "\n");
+            c.enqueue(frame.slice(0, 90)); c.enqueue(frame.slice(90));
+          },
+        }), { headers: { "content-type":"application/x-ndjson" } });
+      }
+      if (url === "/api/subtitles/assrt") {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        if (body.op === "versions") return Response.json({ candidates: [
+          { ...row, ref:selected, format:"srt", versions:undefined }, { ...row, ref:"c".repeat(43), format:"ass", versions:undefined },
+        ] });
+        return Response.json({ ok:true, scope:"cinema", landedCount:1, selectedId:"lsub_test", subtitles:[
+          { id:"lsub_test", title:"简英双语", ext:"srt", episodeCode:"S01E01", seasonNumber:1 },
+        ] });
+      }
+      return Response.json({ capabilities:cap, subtitles:[] });
+    });
+    const render = () => harness.render(() => SubtitleManager(baseProps({capabilities:cap})));
+    const click = (name: string) => {
+      const action = find<ComponentProps<"button">>(render(), n => findText(n) === name && typeof n.props.onClick === "function");
+      expect(action, name).toBeDefined();
+      expect(action?.props.disabled).not.toBe(true);
+      action!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    };
+    find<ComponentProps<"form">>(render(), n => n.type === "form")!.props.onSubmit!({preventDefault(){}} as React.SubmitEvent<HTMLFormElement>);
+    await vi.waitFor(() => expect(findText(render())).toContain("已找到 1 份，另一来源仍在查找"));
+    expect(findText(render())).toContain("8 个版本");
+    expect(findText(render())).not.toMatch(/未标注语言|字幕 5|用在哪儿|台词预览/);
+    click("查看版本");
+    await vi.waitFor(() => expect(findText(render())).toContain("简英双语 · SRT"));
+    expect(aborted).toBe(false);
+    expect(bodies).toHaveLength(1);
+    const pick = find<ComponentProps<"button">>(render(), n => n.props["aria-label"] === "选用 简英双语 · SRT");
+    expect(pick).toBeDefined();
+    pick!.props.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    await vi.waitFor(() => expect(findText(render())).toContain("影院可用"));
+    expect(bodies).toMatchObject([{ op:"versions", ref }, { ref:selected }]);
+  });
+
 });

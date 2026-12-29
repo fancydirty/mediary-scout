@@ -181,8 +181,11 @@ export async function resolveCinemaTrack(
     const code = /^(?:S(\d+))?E(\d+)$/i.exec(sub.episodeCode?.trim());
     return code && sub.seasonNumber === seasonNumber && (!code[1] || Number(code[1]) === seasonNumber) &&
       Number(code[2]) === episodeNumber;
-  }).map(s => ({ ...s, isDefault: s.userDefault ?? s.isDefault }))
-    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault))) : [];
+  }).map(s => ({ ...s, isDefault: s.userDefault ?? s.isDefault,
+    displayTitle: s.displayTitle?.replace(/\s*\((?:ASS|SSA|SRT|VTT|SUP)\)(?: · 网盘)?(?=$| #\d+$)/i, "")
+      .replace(/\s+#\d+$/i, m => s.versionLabel ? "" : m) }))
+    .sort((a, b) => Number(!!b.cinemaPreferred) - Number(!!a.cinemaPreferred) ||
+      Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault))) : [];
   const subtitles = sanitizeSubtitleRefs(subs);
   // The sheet has already applied the shared resume floor to progressPercent.
   // Avoid reusing launch-time progress when returning to an episode just left.

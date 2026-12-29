@@ -21,7 +21,7 @@ import {
   type EpisodeCopy,
   type VirtualEmbyContext,
 } from "@media-track/workflow";
-import { SUBTITLE_NO_STORE, requireSubtitleApiAuth, subtitleDenial } from "../../../../lib/subtitle-api-auth";
+import { SUBTITLE_NO_STORE, requireSubtitleApiAuth, subtitleDenial, subtitleRequestFailure } from "../../../../lib/subtitle-api-auth";
 import { getWorkflowRepository, isRemoteRequest } from "../../../../lib/workflow-runtime";
 import {
   getDownloadLinkCache,
@@ -558,9 +558,11 @@ export async function PATCH(
       { status: 501, headers: SUBTITLE_NO_STORE },
     );
   }
+  const reqSignal = mediaSignal(repository, request.signal);
   const record = repository.getLocalSubtitleById
     ? await repository.getLocalSubtitleById({ accountId: auth.accountId, id: trimmed })
     : null;
+  if (reqSignal.aborted) return subtitleError("partition_changed");
   if (!record) {
     return NextResponse.json(
       { error: "字幕不存在" },
@@ -568,6 +570,33 @@ export async function PATCH(
     );
   }
 
+  const cinema = managedFor(repository);
+  if (cinema?.attached) {
+    try {
+      if (reqSignal.aborted) return subtitleError("partition_changed");
+      if (!await cinema.preferSubtitle(record, isDefault, reqSignal)) return subtitleError("unavailable");
+      if (signal?.aborted || reqSignal.aborted) return subtitleError("partition_changed");
+      const scopeKey = normalizeSubtitleScopeKey(record.seasonNumber, record.episodeCode);
+      if (isDefault) {
+        session?.setDefault(record, scopeKey);
+      } else {
+        const settingKey = subtitleDefaultsSettingKey(record.mediaType, record.tmdbId);
+        const lockKey = `${auth.accountId}::${settingKey}`;
+        await serializeSubtitleDefaultsWrite(lockKey, async () => {
+          if (reqSignal.aborted) return;
+          const currentRaw = await repository.getAccountSetting(auth.accountId, settingKey);
+          const nextMap = parseSubtitleDefaultsMap(currentRaw);
+          if (nextMap[scopeKey] === record.id) {
+            delete nextMap[scopeKey];
+            if (!reqSignal.aborted) {
+              await repository.setAccountSetting(auth.accountId, settingKey, JSON.stringify(nextMap));
+            }
+          }
+        }).catch(() => undefined);
+      }
+      return NextResponse.json({ ok: true, id: record.id, isDefault, scope: "cinema" }, { headers: SUBTITLE_NO_STORE });
+    } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+  }
   const settingKey = subtitleDefaultsSettingKey(record.mediaType, record.tmdbId);
   const lockKey = `${auth.accountId}::${settingKey}`;
   const updated = await serializeSubtitleDefaultsWrite(lockKey, async () => {

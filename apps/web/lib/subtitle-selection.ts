@@ -9,7 +9,7 @@ export function subtitleVariant(language: string, title = ""): SubtitleVariant {
   if (lang === "en" || lang === "eng") return "en";
   if (!lang || lang === "und") return "unknown";
   if (!["chi", "zh", "zho", "chs", "cht", "cmn", "yue"].includes(lang)) return "other";
-  if (script === "en" || ["简英双语", "繁英双语", "中英双语", "双语字幕"].includes(title)) return "bilingual";
+  if (script === "en" || ["简英双语", "繁英双语", "中英双语", "简日双语", "繁日双语", "双语字幕"].includes(title)) return "bilingual";
   if (lang === "chs" || script === "hans" || script === "cn" || script === "sg" || title === "简体中文") return "hans";
   if (lang === "cht" || script === "hant" || script === "tw" || script === "hk" || script === "mo" || title === "繁体中文")
     return "hant";
@@ -39,8 +39,8 @@ export type PlayerSubtitle = MediaSheetSubtitle & { embedded?: TextTrack };
 export function subtitleLabel(s: PlayerSubtitle): string {
   const type = s.variant ?? subtitleVariant(s.language);
   if (type === "other") return otherLabels[s.language.split(/[-_]/)[0]!.toLowerCase()] ?? s.language;
-  if (type === "unknown") return s.embedded?.label || "未标注语言";
-  if (type === "bilingual" && s.displayTitle.startsWith("双语字幕")) return "双语字幕";
+  if (type === "unknown") return s.embedded ? "内嵌字幕" : "外挂字幕";
+  if (type === "bilingual") return /^(?:简英|繁英|中英|简日|繁日)双语/.exec(s.displayTitle)?.[0] ?? labels.bilingual;
   return labels[type];
 }
 
@@ -69,6 +69,8 @@ export function desktopSubtitle(s: MediaSheetSubtitle) {
     ext: s.ext,
     language: s.language,
     displayTitle: subtitleLabel(s),
+    ...(s.versionLabel ? { versionLabel: s.versionLabel } : {}),
+    ...(s.cinemaPreferred ? { cinemaPreferred: true } : {}),
     isDefault: s.userDefault ?? s.isDefault,
     ...(origin ? { origin } : {}),
     ...(typeof s.syncPending === "boolean" ? { syncPending: s.syncPending } : {}),
@@ -84,7 +86,8 @@ export function desktopSubtitles(tracks: readonly MediaSheetSubtitle[], selected
   const explicit = tracks.some(t => t.id === selectedId);
   const refs = tracks.map(desktopSubtitle);
   if (explicit) for (const ref of refs) ref.isDefault = ref.id === selectedId;
-  return refs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  return refs.sort((a, b) => Number(b.id === selectedId) - Number(a.id === selectedId) ||
+    Number(!!b.cinemaPreferred) - Number(!!a.cinemaPreferred) || Number(b.isDefault) - Number(a.isDefault));
 }
 
 // Preferences choose between verified, in-scope playback tracks. They do not
@@ -99,6 +102,7 @@ export function rankPlaybackSubtitles(
     const zh = variant === "zh" || variant === "bilingual" || variant === "hans" || variant === "hant";
     const explicit = s.userDefault ?? s.isDefault;
     return [
+      !!s.cinemaPreferred,
       preference === "embedded" && !!s.embedded,
       preference === "preferred" && explicit,
       languageFirst && zh,
@@ -124,7 +128,7 @@ export function subtitleMenu(tracks: readonly PlayerSubtitle[], selected: Player
   const groups = new Map<string, PlayerSubtitle>();
   for (const track of tracks) {
     const label = subtitleLabel(track);
-    if (track !== selected && (label === "未标注语言" || track.isForced || groups.has(label))) continue;
+    if (track !== selected && (track.variant === "unknown" || track.isForced || groups.has(label))) continue;
     groups.set(label, track);
   }
   return [...groups.values()];

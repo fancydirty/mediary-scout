@@ -4,7 +4,7 @@ import { createServer, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { MpvPlayerManager } from "./mpv-player.js";
+import { MpvPlayerManager, type MpvLaunchOptions } from "./mpv-player.js";
 import {
   embeddedSubtitles,
   orderMpvSubtitles,
@@ -36,7 +36,7 @@ it("the IPC boundary keeps known metadata, drops duplicate downloads and rejects
     { id: "lsub_fedcba9876543210", ext: "srt", language: "und", displayTitle: "", origin: "session", syncPending: false },
     { id: "lsub_1111222233334444", ext: "srt", language: "und", displayTitle: "", origin: "local" },
   ]);
-  expect(sanitizeSubtitleRefs(Array.from({ length: 20 }, (_, i) => ({ id: id + i })))).toHaveLength(12);
+  expect(sanitizeSubtitleRefs(Array.from({ length: 20 }, (_, i) => ({ id: id + i })))).toHaveLength(16);
 });
 
 it("an exact embedded match survives arbitrary ordering of downloaded backups, audio and forced tracks", () => {
@@ -113,7 +113,8 @@ async function play(
   subtitles: MpvLocalSubtitleFile[],
   tracks: Track[],
   check: (player: Player) => Promise<void>,
-  opts?: { preference?: "hans" | "zh" | "preferred" | "off"; preferredSubtitleId?: string },
+  opts?: { preference?: "hans" | "zh" | "preferred" | "off"; preferredSubtitleId?: string;
+    updates?: MpvLaunchOptions["subtitleUpdates"] },
 ) {
   const manager = new MpvPlayerManager();
   const child = Object.assign(new EventEmitter(), { exitCode: null as number | null, signalCode: null });
@@ -134,6 +135,11 @@ async function play(
       p.commands.push(command);
       const [op, name, value] = command;
       if (op === "set_property" && name === "sid") p.sid = value === "no" ? false : value as Player["sid"];
+      if (op === "sub-add" && value === "select" && name !== "broken.srt") {
+        p.tracks = [...p.tracks.map(t => ({ ...t, selected: false })), {
+          type: "sub", id: 99, external: true, "external-filename": name, selected: true,
+        }];
+      }
       const data = op === "get_property" ? name === "track-list" ? p.tracks : p.sid : undefined;
       const error = op === "sub-add" && name === "broken.srt" ? "error running command" : "success";
       p.event({ request_id, error, data });
@@ -147,6 +153,7 @@ async function play(
       ...(opts?.preferredSubtitleId ? { preferredSubtitleId: opts.preferredSubtitleId } : {}),
     }, {
       binaryPath: "test-mpv",
+      ...(opts?.updates ? { subtitleUpdates: opts.updates } : {}),
       playbackPreferences: { speed: 1, subtitles: pref, subtitleSize: "md" },
       spawnImpl: ((_binary: string, args: readonly string[]) => {
         const prefix = "--input-ipc-server=";
@@ -265,4 +272,90 @@ it("honors one-shot preferredSubtitleId over Chinese-first and off preferences w
     },
     { preference: "off" },
   );
+});
+
+it("carries the verified version through the IPC allowlist, ranks a shared choice after manual and before language", async () => {
+  const { displayTracks } = await import("./mpv-osc.js");
+  const input = { id: "lsub_0123456789abcdef", ext: "ass", language: "zh", displayTitle: "中英双语",
+    origin: "cinema", versionLabel: "AMZN WEB-DL · KyoGo", cinemaPreferred: true };
+  const chosen = sanitizeSubtitleRefs([input])![0]!;
+  expect(chosen).toMatchObject(input);
+  const other = local({ id: "other", language: "zh-Hans" });
+  expect(orderMpvSubtitles([other, chosen], "hans")[0]).toBe(chosen);
+  expect(orderMpvSubtitles([chosen, other], "hans", "other")[0]).toBe(other);
+  const external = { id: 1, type: "sub", title: "中英双语", lang: "zh", codec: "subrip", external: true,
+    "external-filename": "/tmp/one.ass" };
+  const tracks = displayTracks([external, { id: 2, type: "sub", title: "AMZN.WEB-DL.H264-KyoGo.chs&eng", lang: "zh", codec: "ass" }],
+    [{...chosen, localPath: "/tmp/one.ass"}]);
+  expect(tracks[0]).toMatchObject({ source: "shared", versionLabel: "AMZN WEB-DL · KyoGo", codec: "ASS" });
+  expect(tracks[1]).toMatchObject({ source: "embedded", versionLabel: "AMZN WEB-DL · KyoGo", title: "简英双语" });
+  for (const versionLabel of ["https://secret", "10.0.0.3", "../no", "a".repeat(48), "token=secret"]) {
+    expect(sanitizeSubtitleRefs([{ ...input, versionLabel }])![0]).not.toHaveProperty("versionLabel");
+  }
+});
+
+it("P1 switches a live automatic mpv to a newly shared subtitle, while Off wins a download race", async () => {
+  for (const off of [false,true]) {
+    let notify: (() => void) | undefined, release!: () => void;
+    const ready = new Promise<boolean>(resolve => { release = () => resolve(true); });
+    const cleanup = vi.fn();
+    const track = {type:"sub", id:1, lang:"zh-Hans", selected:true};
+    const resolve = vi.fn(async () => ({ file: local({ id:"lsub_1111222233334444", cinemaPreferred:true, origin:"cinema", ready,
+      localPath:"new.srt", displayTitle:"简英双语", language:"zh" }), cleanup }));
+    await play([], [track], async p => {
+      await waitFor(() => queries(p) === 1);
+      expect(notify).toBeTypeOf("function");
+      notify!();
+      await waitFor(() => resolve.mock.calls.length === 1);
+      if (off) {
+        p.tracks = [{...track,selected:false}];
+        p.event({ event:"property-change", name:"track-list", data:p.tracks });
+        await new Promise(r => setTimeout(r,20));
+      }
+      release();
+      await waitFor(() => off ? cleanup.mock.calls.length>0 : added(p).length===1);
+      expect(added(p)).toEqual(off ? [] : [["new.srt","select"]]);
+    }, { updates: { subscribe(callback) { notify = callback; return () => { notify=undefined; }; }, resolve } });
+    expect(notify).toBeUndefined();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  }
+});
+
+it("falls back to global preference (including off) when shared cinemaPreferred is cleared", async () => {
+  let notify: (() => void) | undefined;
+  let cleared = false;
+  const preferred = local({
+    id: "lsub_1111222233334444",
+    cinemaPreferred: true,
+    origin: "cinema",
+    localPath: "shared.srt",
+    displayTitle: "简英双语",
+    language: "zh",
+  });
+  const resolve = vi.fn(async () => cleared ? { file: null } : { file: preferred });
+  await play(
+    [preferred],
+    [{ type: "sub", id: 1, lang: "eng", selected: false }],
+    async p => {
+      await waitFor(() => added(p).length === 1);
+      expect(added(p)).toEqual([["shared.srt", "select"]]);
+      cleared = true;
+      notify!();
+      await waitFor(() => selections(p).includes("no"));
+    },
+    { preference: "off", updates: { subscribe(cb) { notify = cb; return () => { notify = undefined; }; }, resolve } },
+  );
+});
+
+it("allows segmented long English release labels while rejecting opaque tokens and guards OSC enter outside keyMode", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { subtitleText } = await import("./mpv-subtitles.js");
+  expect(subtitleText("Thunderbolts-IMAX-WEB-DL-English-Release-Group")).toBe("Thunderbolts-IMAX-WEB-DL-English-Release-Group");
+  expect(subtitleText("a".repeat(48))).toBe("");
+  const lua = readFileSync(join(__dirname, "../resources/cinema/mediary-osc.lua"), "utf8");
+  expect(lua).toContain('t.external and "外挂字幕" or "内嵌字幕"');
+  expect(lua).toContain("setMenu=function(name,keyboard)");
+  expect(lua).toContain("keyMode=keyboard==true");
+  expect(lua).toContain("if not menu.keyMode then");
 });

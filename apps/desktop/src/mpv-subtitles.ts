@@ -7,6 +7,8 @@ interface Metadata {
   language: string;
   variant?: Variant;
   isDefault?: boolean;
+  cinemaPreferred?: boolean;
+  versionLabel?: string;
   isForced?: boolean;
   isHearingImpaired?: boolean;
 }
@@ -25,6 +27,7 @@ export interface MpvLocalSubtitleFile extends Metadata {
   id?: string;
   origin?: MpvSubtitleOrigin;
   syncPending?: boolean;
+  ext?: string;
   localPath: string;
   /** Main process only. A missing track must never hold up playback. */
   ready?: Promise<boolean>;
@@ -40,6 +43,23 @@ function isVariant(value: unknown): value is Variant {
 
 function isSubtitleOrigin(value: unknown): value is MpvSubtitleOrigin {
   return value === "cinema" || value === "local" || value === "session";
+}
+
+// Electron ships independently of the workflow runtime. Recheck every
+// display-only field at IPC, including values from an untrusted container.
+export function subtitleText(value: unknown, max = 96) {
+  if (typeof value !== "string" || value.length > max) return "";
+  const normalized = value.normalize("NFKC");
+  if (/[\\/@?=:{}\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|\.\.|%[0-9a-f]{2}|(?:\d{1,3}\.){3}\d{1,3}|[a-f0-9]{32,}|\b(?:bearer|token|cookie|api[_ -]?key)\s+\S/i.test(normalized)) {
+    return "";
+  }
+  for (const word of normalized.match(/[A-Za-z0-9_+-]{40,}/g) ?? []) {
+    if (word.split(/[-_]/).every(part => /^[A-Za-z]{2,24}\d{0,4}$/.test(part)) && /[-_]/.test(word) &&
+        !/[a-z][A-Z]/.test(word) && !/(.)\1{5}/.test(word)) continue;
+    if (/^(?:[A-Z][a-z]{1,18}){4,}(?:19|20)?\d{0,2}$/.test(word)) continue;
+    return "";
+  }
+  return value.trim();
 }
 
 export function sanitizePreferredSubtitleId(
@@ -60,11 +80,15 @@ export function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] |
     if (typeof rec.id !== "string" || !validId.test(rec.id) || out.some(s => s.id === rec.id)) continue;
     const ext = typeof rec.ext === "string" ? rec.ext.toLowerCase().replace(/^\./, "") : "srt";
     if (!allowedExts.has(ext)) continue;
+    const versionLabel = subtitleText(rec.versionLabel);
     out.push({
       id: rec.id,
       ext,
-      displayTitle: typeof rec.displayTitle === "string" ? rec.displayTitle.slice(0, 120) : "",
-      language: typeof rec.language === "string" ? rec.language.slice(0, 24) : "und",
+      displayTitle: subtitleText(rec.displayTitle, 120),
+      language: subtitleText(rec.language, 24) || "und",
+      ...(versionLabel ? { versionLabel } : {}),
+      ...(rec.cinemaPreferred === true && rec.origin === "cinema" && !rec.syncPending && rec.id.startsWith("lsub_")
+        ? { cinemaPreferred: true } : {}),
       ...(isVariant(rec.variant) ? { variant: rec.variant } : {}),
       ...(isSubtitleOrigin(rec.origin) ? { origin: rec.origin } : {}),
       ...(typeof rec.syncPending === "boolean" ? { syncPending: rec.syncPending } : {}),
@@ -72,7 +96,7 @@ export function sanitizeSubtitleRefs(raw: unknown): MpvStructuredSubtitleRef[] |
       ...(typeof rec.isForced === "boolean" ? { isForced: rec.isForced } : {}),
       ...(typeof rec.isHearingImpaired === "boolean" ? { isHearingImpaired: rec.isHearingImpaired } : {}),
     });
-    if (out.length >= 12) break;
+    if (out.length >= 16) break;
   }
   return out.length > 0 ? out : undefined;
 }
@@ -139,6 +163,7 @@ function rank(track: Candidate, preference: Preference): number[] {
     preference === "hant" || preference === "bilingual";
   // Only isDefault comes from the user's library. Container flags are hints.
   return [
+    Number(!!track.cinemaPreferred),
     Number(preference === "embedded" && embedded),
     Number(preference === "preferred" && !!track.isDefault),
     Number(languageFirst && chinese),

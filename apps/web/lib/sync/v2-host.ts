@@ -4,6 +4,7 @@ import {
   isTicketClaimLive, parseAcquireTicket, supportsOrderScopeV1, ticketCoversOrder, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
   type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope, type SyncVaultStatus,
 } from "@media-track/workflow/sync";
+import { subtitlePokeOrigins } from "./subtitle-activity";
 import { CONFIG_KEY, wireHash } from "./projection";
 import { commitRuntimeRecord } from "./repository-adapter";
 import { hasUsableCredential, objectValue, portableDriveKey } from "./drive-policy";
@@ -17,6 +18,7 @@ export const WRITE_TTL = 90_000;
 export interface HostTicket {
   holderDeviceId: string; hostEpoch: number; expiresAt: number; orderId: string;
   orderScopeVersion?: 1;
+  subtitlePokeOrigins?: string[];
   drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
 }
 interface HostContext {
@@ -44,14 +46,17 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   observe?.(status);
   const { row, ticket } = await readHostTicket(repo, accountId);
   const own = ticket?.holderDeviceId === grant.slot && ticket.hostEpoch === grant.hostEpoch;
+  const pokeOrigins = status.subtitleVersion === 1 && status.subtitleInteractionVersion === 1 ? await subtitlePokeOrigins() : undefined;
   const orderScopeVersion = status.orderScopeVersion === 1 ? 1 : undefined;
   if (ticket && ticket.expiresAt > serverTime && !own) return null;
-  if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion) return ticket;
+  if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion &&
+      JSON.stringify(ticket.subtitlePokeOrigins) === JSON.stringify(pokeOrigins)) return ticket;
   const payload: HostTicket = {
     holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
     orderId: own && ticket.expiresAt > serverTime ? ticket.orderId : installationNonce(),
     expiresAt: update?.drainedTo ? serverTime : Math.min(serverTime + WRITE_TTL, grant.verifiedLease.exp),
     ...(orderScopeVersion === 1 ? { orderScopeVersion: 1 as const } : {}),
+    ...(pokeOrigins ? { subtitlePokeOrigins: pokeOrigins } : {}),
     completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
   };
   const result = await casLeaseRecord({ client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",

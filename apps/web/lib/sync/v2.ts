@@ -1,7 +1,9 @@
 import { resolveSettingsDriveId, settingsDriveId, settingsDriveLabel } from "../settings-drive";
 import { CENTER_SETTING } from "../llm-vault";
+import { publishSubtitlePreference } from "./subtitle-preference";
+import { SubtitleActivity, verifySubtitlePoke } from "./subtitle-activity";
 import { SubtitleSession } from "../subtitle-session";
-import { askForSubtitles, SubtitleHostBroker, type SubtitleCommand } from "./subtitle-delegation";
+import { askForSubtitles, confirmedImportReceipt, notifySubtitleActivity, SubtitleHostBroker, type SubtitleCommand } from "./subtitle-delegation";
 import { hostname } from "node:os";
 import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
@@ -10,7 +12,7 @@ import {
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, canonicalJsonStringify, checkDeviceLease, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   isClientUpgradeRequired as needsUpgrade,
-  MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type Decision, type DeviceGrant,
+  MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type SubtitleTarget, type Decision, type DeviceGrant,
   type LeaseClock, type LeasePublicKeys, type OtpChallenge, type Role, type VerifiedDeviceLease, type AcquireTicketPayload,
 } from "@media-track/workflow/sync";
 import { CINEMA_STARTED_KEY } from "../cinema-start";
@@ -60,6 +62,7 @@ interface Options {
   transport?: typeof fetch; clock: () => LeaseClock;
   afterDestroyKey?: () => void; invalidate?: () => void;
   invalidateCatalog?: (accountId: string) => void;
+  onSubtitleChange?: () => void;
   execute?: (ticket: AcquireTicketPayload) => Promise<LocalAcquisitionResult>;
   onDecision?: (decision: Decision, partition: string, now: number) => void;
 }
@@ -217,7 +220,8 @@ export class ManagedCinema {
     cleanup: () => void;
   }> = [];
   private pendingSubtitleServe = false;
-  private subtitleServeQueue = Promise.resolve();
+  private observedSubtitleSeq = -1;
+  private readonly subtitleActivity = new SubtitleActivity(() => this.estimatedServerNow(), direct => this.pullSubtitleRequests(direct));
   private supportsSubtitleDelegation = false;
   private readonly subtitleDownloads = new Map<string, Promise<Uint8Array>>();
   private readonly subtitlePathWrites = new Map<string, Promise<void>>();
@@ -230,6 +234,7 @@ export class ManagedCinema {
   private playbackCache = new AbortController();
   get playbackCacheSignal() { return this.playbackCache.signal; }
   private accountChanges = 0;
+  private subtitleRevision = 0;
   private intent: { proof: string; value: AccountDeletionIntent | CinemaIntent } | undefined;
   private legacy = false;
   private deletionPending = false;
@@ -511,6 +516,8 @@ export class ManagedCinema {
     this.bucket.abort();
     this.subtitleSession.clear();
     this.subtitleBroker.clear();
+    this.subtitleActivity.clear();
+    this.observedSubtitleSeq = -1;
     this.pendingSubtitleServe = false;
     while (this.subtitleWaiters.length) {
       const waiter = this.subtitleWaiters.shift()!;
@@ -637,6 +644,7 @@ export class ManagedCinema {
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
+      ...(access.view === "cinema" ? { subtitleRevision: this.subtitleRevision } : {}),
       ...(cinema && !signal.aborted && revision === this.revision && scope === this.viewScope() && access.view === "cinema" &&
         { viewerModelLabel: viewerModelLabel(cinema) }),
       // The shell observes the lease clock on every tick. Only changes to
@@ -957,6 +965,31 @@ export class ManagedCinema {
       ? { v: 1 as const, hostId: m.ownerSlot, hostEpoch: m.hostEpoch, incarnation: m.incarnation } : null;
   }
 
+  async subtitleReceipt(requestId: string) {
+    const signal = this.signal;
+    return this.exclusive(async () => {
+      if (this.stopped || !this.online || signal.aborted || this.disk.phase !== "mounted" ||
+          (this.role !== "viewer" && this.role !== "standby") || this.inspect().decision.access.view !== "cinema") return null;
+      const ctx = await this.context();
+      const receipt = await confirmedImportReceipt(ctx, requestId);
+      return !signal.aborted ? receipt : null;
+    });
+  }
+
+  async openSubtitlePanel(accountId: string, target: SubtitleTarget) {
+    const signal = this.signal;
+    await this.exclusive(async () => {
+      if (accountId !== this.profile || signal.aborted || !this.online || this.stopped || this.auth?.draining ||
+          this.disk.phase !== "mounted" || this.inspect().decision.access.view !== "cinema") return;
+      if (this.role === "host") {
+        this.subtitleActivity.arm(this.estimatedServerNow());
+        return;
+      }
+      await notifySubtitleActivity(await this.context(), target, this.estimatedServerNow(), signal,
+        () => this.replica(true).then(() => undefined));
+    });
+  }
+
   requestSubtitle(accountId: string, command: SubtitleCommand, signal: AbortSignal): Promise<SubtitleResult> {
     const MAX_PENDING_SUBTITLE_WAITERS = 4;
     const origin = this.signal;
@@ -1063,53 +1096,127 @@ export class ManagedCinema {
     if (!announceOnly) this.pendingSubtitleServe = true;
   }
 
-  private drainHostSubtitles(): Promise<void> {
-    const task = this.subtitleServeQueue.then(async () => {
-      const signal = this.signal;
-      if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining) return;
-      const hostEpoch = this.epoch;
-      if (hostEpoch === null || !this.supportsSubtitleDelegation || !this.ticket) return;
-      const buildRuntime = async () => {
-        const ctx = await this.context();
-        return {
-          ...ctx,
-          profile: this.repository,
-          signal,
-          now: () => this.estimatedServerNow(),
-          authorized: () => !signal.aborted && !this.stopped && !this.auth?.draining &&
-            this.epoch === hostEpoch && this.inspect().decision.mayRunCinemaJobs,
-          ticketValid: () => this.ticket !== null && this.supportsSubtitleDelegation,
-          peers: () => this.auth?.devices?.filter(d => d.role !== "host" && d.kind !== "tv").map(d => d.slot) ?? [],
-          replicate: async () => { await this.replica(); },
-        };
-      };
-      const initial = await this.exclusive(async () => {
-        if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
-            this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
-            !this.inspect().decision.mayRunCinemaJobs) return null;
-        return buildRuntime();
-      });
-      if (!initial) return;
+  private subtitleViewers() {
+    return this.auth?.devices?.filter(d => d.role !== "host" && d.kind !== "tv").map(d => d.slot) ?? [];
+  }
+
+  async receiveSubtitlePoke(proof: unknown) {
+    const signal = this.signal, host = this.subtitleHost;
+    if (!host || !this.ticket?.subtitlePokeOrigins || !this.inspect().decision.mayRunCinemaJobs ||
+        this.stopped || this.auth?.draining || this.role !== "host") return false;
+    const { grant } = await this.context();
+    const id = await verifySubtitlePoke(grant.keys, host, this.subtitleViewers(), proof, this.estimatedServerNow());
+    if (!id || signal.aborted || this.stopped || this.epoch !== host.hostEpoch || !this.inspect().decision.mayRunCinemaJobs) return false;
+    this.subtitleActivity.poke(id);
+    return true;
+  }
+
+  // Do not run patrol, renew credentials or rebuild snapshots on a fast
+  // tick. Pull only when needed and leave slow provider I/O outside the lock.
+  private async pullSubtitleRequests(direct: boolean) {
+    const signal = this.signal;
+    const result = await this.exclusive(async () => {
+      if (this.stopped || signal.aborted || this.auth?.draining || !this.supportsSubtitleDelegation ||
+          !this.ticket || !this.inspect().decision.mayRunCinemaJobs) return null;
+      const scope = this.mediaScope;
       try {
-        await this.subtitleBroker.serve({
-          ...initial,
-          withLock: fn => this.exclusive(async () => {
-            if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
-                this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
-                !this.inspect().decision.mayRunCinemaJobs) throw new CinemaError("partition_changed", 403);
-            const fresh = await buildRuntime();
-            return fn(fresh);
-          }),
-        }, false);
+        let nextSeq: number | undefined;
+        if (!direct) {
+          const { repo, accountId, client, grant } = await this.context();
+          const status = await client.status();
+          if (status.incarnation !== grant.incarnation) throw unavailable();
+          const cursor = Number(objectValue(await repo.getAccountSetting(accountId, CONFIG_KEY)).cursor ?? 0);
+          // A regular check (e.g. a playback checkpoint) may have already
+          // advanced this cursor without running the subtitle broker.
+          if (status.nextSeq <= cursor) {
+            if (status.nextSeq === this.observedSubtitleSeq) return null;
+            nextSeq = status.nextSeq;
+            return { nextSeq };
+          }
+        }
+        await this.replica(true);
+        return !signal.aborted && this.mediaScope === scope ? { nextSeq } : null;
       } catch (error) {
-        if (error instanceof SyncHttpError && (error.code === "conflict" || error.code === "forbidden" ||
-            error.status === 429 || error.status === 507) ||
-            error instanceof CinemaError && (error.code === "subtitle_conflict" || error.code === "partition_changed")) return;
-        throw error;
+        if (!transient(error)) await this.failure(error, scope);
+        return null;
       }
     });
-    this.subtitleServeQueue = task.then(() => {}, () => {});
-    return task;
+    if (result) {
+      void this.drainHostSubtitles()
+        .then(() => {
+          if (result.nextSeq !== undefined && result.nextSeq > this.observedSubtitleSeq) {
+            this.observedSubtitleSeq = result.nextSeq;
+          }
+        })
+        .catch(() => { /* Keep observedSubtitleSeq unchanged so the next 1.5s tick retries. */ });
+    }
+  }
+
+  private async drainHostSubtitles(): Promise<void> {
+    const signal = this.signal;
+    if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining) return;
+    const hostEpoch = this.epoch;
+    if (hostEpoch === null || !this.supportsSubtitleDelegation || !this.ticket) return;
+    const buildRuntime = async () => {
+      const ctx = await this.context();
+      return {
+        ...ctx,
+        profile: this.repository,
+        signal,
+        now: () => this.estimatedServerNow(),
+        authorized: () => !signal.aborted && !this.stopped && !this.auth?.draining &&
+          this.epoch === hostEpoch && this.inspect().decision.mayRunCinemaJobs,
+        ticketValid: () => this.ticket !== null && this.supportsSubtitleDelegation,
+        peers: () => this.subtitleViewers(),
+        activate: (openedAt: number) => this.subtitleActivity.arm(openedAt),
+        replicate: async (pullOnly = false) => { await this.replica(pullOnly); },
+      };
+    };
+    const initial = await this.exclusive(async () => {
+      if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
+          this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
+          !this.inspect().decision.mayRunCinemaJobs) return null;
+      return buildRuntime();
+    });
+    if (!initial) return;
+    try {
+      await this.subtitleBroker.serve({
+        ...initial,
+        withLock: fn => this.exclusive(async () => {
+          if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining ||
+              this.epoch !== hostEpoch || !this.supportsSubtitleDelegation || !this.ticket ||
+              !this.inspect().decision.mayRunCinemaJobs) throw new CinemaError("partition_changed", 403);
+          const fresh = await buildRuntime();
+          return fn(fresh);
+        }),
+      }, false);
+    } catch (error) {
+      if (error instanceof SyncHttpError && (error.code === "conflict" || error.code === "forbidden" ||
+          error.status === 429 || error.status === 507) ||
+          error instanceof CinemaError && (error.code === "subtitle_conflict" || error.code === "partition_changed")) return;
+      throw error;
+    }
+  }
+
+  async preferSubtitle(file: LocalSubtitle, enabled: boolean, signal: AbortSignal) {
+    const current = this.signal;
+    if (this.role !== "host") {
+      const { mediaType, tmdbId, seasonNumber, episodeCode, sha256 } = file;
+      const reply = await this.requestSubtitle(file.accountId, { op: "prefer", mediaType, tmdbId,
+        seasonNumber, episodeCode, sha256, enabled }, signal);
+      if (reply.status === "error") throw new CinemaError(reply.code);
+      return reply.status === "published" && reply.hashes[0] === sha256;
+    }
+    return this.exclusive(async () => {
+      const allowed = () => !signal.aborted && !current.aborted && this.profile === file.accountId &&
+        this.online && !this.auth?.draining && this.inspect().decision.mayRunCinemaJobs;
+      if (!allowed()) throw new CinemaError("unavailable");
+      await this.replica();
+      if (!allowed()) throw new CinemaError("partition_changed", 403);
+      const ok = await publishSubtitlePreference(await this.context(), file, file.sha256, enabled, this.estimatedServerNow(), allowed);
+      if (ok) await this.replica(true);
+      return ok && allowed();
+    });
   }
 
   async ensureLocalSubtitleFile(file: SubtitleFile): Promise<Uint8Array | null> {
@@ -1227,6 +1334,10 @@ export class ManagedCinema {
       },
       adapter: new RepositorySyncAdapter(repo, accountId, grant.slot, {
         onAccountChange: () => { this.accountChanges++; },
+        onSubtitleChange: () => {
+          this.subtitleRevision++;
+          this.options.onSubtitleChange?.();
+        },
         rootDir: resolveLocalSubtitlesRootDir({ NODE_ENV: process.env.NODE_ENV, MEDIA_TRACK_DATA_DIR: this.directory! }), vaultId: grant.vaultId, configGeneration: grant.hostEpoch,
         ...(grant.role === "host" && !pullOnly ? {
           primaryMobileSettings: async (runs: unknown, feed?: unknown) => {

@@ -5,10 +5,11 @@ import {
   type AssrtCandidate, type LocalSubtitleWrite, type SubtitleProviderConfig, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
-  advanceHlcLocal, canonicalJsonStringify, cinemaRecord, deriveBlobId, installationNonce, isHlc,
+  advanceHlcLocal, canonicalJsonStringify, cinemaRecord, installationNonce, isHlc,
   openSubtitleUpload, parseSubtitleAnswer, parseSubtitleQuery, safeSubtitleLabel, sealSubtitleUpload, sha256Hex,
   SUBTITLE_CANDIDATE_TTL, SUBTITLE_CAPABILITY_KEY, SUBTITLE_CAPABILITY_TTL, SUBTITLE_REQUEST_TTL, subtitleAnswerKey,
-  subtitleLogicalKey, subtitleQueryKey, subtitleRequest, SyncHttpError,
+  cleanSubtitleTitle, subtitleFormat, subtitleLanguageLabel, subtitleMatch, subtitleRelease,
+  subtitleActivityKey, subtitleLogicalKey, subtitleQueryKey, subtitleRequest, SyncHttpError, type SubtitleHints,
   type CinemaDataClient, type CinemaSubtitleInbox, type DeviceGrant, type SubtitleDeclaration, type SubtitleHit,
   type SubtitleHost, type SubtitleQuery, type SubtitleResult, type SubtitleTarget, type SyncEnvelope,
 } from "@media-track/workflow/sync";
@@ -18,6 +19,9 @@ import {
 } from "../subtitle-service";
 import { ingestViewerFile } from "../subtitle-session";
 import { wireHash } from "./projection";
+import { sendSubtitlePoke } from "./subtitle-activity";
+import { publishSubtitlePreference } from "./subtitle-preference";
+import { readHostTicket } from "./v2-host";
 import { CinemaError, subtitleRoot } from "./v2-access";
 
 type Context = {
@@ -26,8 +30,12 @@ type Context = {
   repo: WorkflowRepository;
   accountId: string;
 };
-export type SubtitleCommand = SubtitleTarget & (
-  { op: "search"; query: string } | { op: "import"; ref: string } | { op: "upload"; fileName: string; data: Uint8Array }
+type Candidates = Extract<SubtitleResult, { status: "candidates" }>;
+export type SubtitleCommand = SubtitleTarget & { requestId?: string } & (
+  | ({ op: "search"; query: string; onProgress?: (page: Candidates) => void } & SubtitleHints)
+  | { op: "import" | "versions"; ref: string }
+  | { op: "prefer"; sha256: string; enabled: boolean }
+  | { op: "upload"; fileName: string; data: Uint8Array }
 );
 const assignment = (g: DeviceGrant): SubtitleHost =>
   ({ v: 1, hostId: g.ownerSlot, hostEpoch: g.hostEpoch, incarnation: g.incarnation });
@@ -41,26 +49,68 @@ const MAX_CANDIDATES_PER_SLOT = 120;
 const MAX_TOTAL_CANDIDATES = 600;
 const MAX_COMPLETED_RESULTS = 200;
 
-async function buildCommandFields(
-  command: SubtitleCommand,
-): Promise<
-  | { op: "search"; query: string }
-  | { op: "import"; ref: string }
-  | { op: "upload"; fileName: string; sizeBytes: number; sha256: string }
-> {
-  switch (command.op) {
+async function buildCommandFields(command: SubtitleCommand, interactive: boolean) {
+  const { op } = command;
+  switch (op) {
     case "upload":
-      return {
-        op: command.op,
-        fileName: command.fileName,
-        sizeBytes: command.data.length,
-        sha256: await sha256Hex(command.data),
-      };
+      return { op, fileName: command.fileName, sizeBytes: command.data.length, sha256: await sha256Hex(command.data) };
+    case "prefer":
+      return { op, sha256: command.sha256, enabled: command.enabled };
+    case "versions":
     case "import":
-      return { op: command.op, ref: command.ref };
+      return { op, ref: command.ref };
     case "search":
-      return { op: command.op, query: command.query };
+      return { op, query: command.query,
+        ...(interactive && command.onProgress ? { progressive: true as const } : {}),
+        ...(interactive && command.preference ? { preference: command.preference } : {}),
+        ...(interactive && command.release ? { release: command.release } : {}) };
   }
+}
+
+async function interactiveOrigins(ctx: Context, now: number) {
+  const { ticket, row } = await readHostTicket(ctx.repo, ctx.accountId);
+  if (!ticket || !row?.remoteRev || row.pushedHash !== row.localHash || ticket.holderDeviceId !== ctx.grant.ownerSlot ||
+      ticket.hostEpoch !== ctx.grant.hostEpoch || ticket.expiresAt <= now || !Array.isArray(ticket.subtitlePokeOrigins)) return null;
+  return ticket.subtitlePokeOrigins;
+}
+
+// Read accepted, authenticated receipts even after the execution deadline.
+// Revalidate at the last instant at which both records could be accepted.
+// This read path cannot submit, extend or resurrect a command.
+export async function confirmedImportReceipt(ctx: Context, requestId: string) {
+  const { repo, accountId, grant } = ctx;
+  const raw = await confirmedSetting(repo, accountId, subtitleQueryKey(grant.slot), grant.slot);
+  if (!raw || typeof raw !== "object" || !("value" in raw) || typeof raw.value !== "string") return null;
+  let deadline: number;
+  try { deadline = JSON.parse(raw.value).deadline; } catch { return null; }
+  if (!Number.isSafeInteger(deadline)) return null;
+  const q = parseSubtitleQuery(raw, assignment(grant), grant.slot, deadline - 1);
+  if (!q || q.requestId !== requestId || (q.op !== "upload" && q.op !== "import")) return null;
+  const value = await confirmedSetting(repo, accountId, subtitleAnswerKey(grant.slot), grant.ownerSlot);
+  const result = parseSubtitleAnswer(value, q, deadline - 1);
+  return result?.status === "published" || result?.status === "error" ? result : null;
+}
+
+export async function notifySubtitleActivity(ctx: Context, target: SubtitleTarget, now: number, signal: AbortSignal,
+  pull?: () => Promise<void>) {
+  const origins = await interactiveOrigins(ctx, now);
+  const host = assignment(ctx.grant);
+  if (!origins || !await hostDeclaration(ctx.repo, ctx.accountId, host, now) ||
+      !await trackedSubtitleTarget(ctx.repo, ctx.accountId, target) || signal.aborted) return;
+  const slot = ctx.grant.slot, requestId = installationNonce();
+  const query: SubtitleQuery = { ...target, ...host, op: "wake", slot, requestId, deadline: now + SUBTITLE_REQUEST_TTL - 5000 };
+  if (!parseSubtitleQuery(payload(query), host, slot, now)) return;
+  try {
+    await put(ctx, subtitleActivityKey(slot), query, now);
+  } catch (error) {
+    if (error instanceof CinemaError && error.code === "subtitle_conflict" && pull && !signal.aborted) {
+      await pull();
+      await put(ctx, subtitleActivityKey(slot), query, now);
+    } else {
+      throw error;
+    }
+  }
+  void sendSubtitlePoke(ctx.grant.keys, host, slot, requestId, now, origins, signal).catch(() => undefined);
 }
 
 // Unlike persistent preferences these commands must never queue offline. Only
@@ -101,14 +151,27 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
     const host = assignment(grant);
     const cap = await hostDeclaration(repo, accountId, host, now());
     if (!cap || (command.op === "upload" && !cap.inbox)) throw new CinemaError("unsupported");
-    if (command.op !== "upload" && !cap.mediaTypes.includes(command.mediaType)) throw new CinemaError("unconfigured");
+    const origins = await interactiveOrigins(ctx, now());
+    if ((command.op === "versions" || command.op === "prefer") && !origins) throw new CinemaError("unsupported");
+    if (command.op !== "upload" && command.op !== "prefer" && !cap.mediaTypes.includes(command.mediaType)) throw new CinemaError("unconfigured");
     if (!await trackedSubtitleTarget(repo, accountId, command)) throw new CinemaError("not_in_library");
     const { tmdbId, mediaType, seasonNumber, episodeCode } = command;
-    const id = installationNonce();
+    const id = command.requestId ?? installationNonce();
     const requestWindowMs = command.op === "upload"
       ? Math.min(SUBTITLE_REQUEST_TTL - 5000, UPLOAD_REQUEST_TIMEOUT_MS)
       : SUBTITLE_REQUEST_TTL - 5000;
-    const commandFields = await buildCommandFields(command);
+    const commandFields = await buildCommandFields(command, !!origins);
+    if (command.requestId) {
+      const key = subtitleQueryKey(grant.slot);
+      const previous = parseSubtitleQuery(await confirmedSetting(repo, accountId, key, grant.slot), host, grant.slot, now());
+      if (previous?.requestId === id) {
+        if (!sameTarget(command, previous) ||
+            !Object.entries(commandFields).every(([k, v]) => previous[k as keyof SubtitleQuery] === v)) throw changed();
+        const row = await repo.getSyncStateRecord!({ accountId, logicalKey: key, coll: "setting" });
+        if (!row) throw changed();
+        return { query: previous, receipt: { rev: row.remoteRev, seq: 0 } };
+      }
+    }
     const query: SubtitleQuery = {
       ...host, slot: grant.slot, requestId: id, deadline: now() + requestWindowMs,
       tmdbId, mediaType, seasonNumber, episodeCode,
@@ -121,6 +184,7 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
     const logicalKey = subtitleQueryKey(grant.slot);
     try {
       const receipt = await put(ctx, logicalKey, query, now(), file);
+      if (origins) void sendSubtitlePoke(grant.keys, host, grant.slot, id, now(), origins, signal).catch(() => undefined);
       return { query, receipt };
     } catch (error) {
       // A transport failure can follow a successful CAS. Recover the exact
@@ -139,12 +203,13 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
   let cancelConfirmed = false;
   try {
     let lastSeq = receipt.seq;
+    let shown = 0;
     // Viewer and host share query.deadline; cap wall-clock wait in case the platform clock stalls.
     const capMs = command.op === "upload" ? UPLOAD_REQUEST_TIMEOUT_MS : LOOKUP_REQUEST_TIMEOUT_MS;
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(query.deadline - now(), capMs)));
     const bounded = AbortSignal.any([timeout, signal]);
     for (let round = 0; now() < query.deadline && !bounded.aborted; round++) {
-      await delay(round < 3 ? 650 : 1500, undefined, { signal: bounded }).catch(() => undefined);
+      await delay(round < 6 ? 400 : 1000, undefined, { signal: bounded }).catch(() => undefined);
       if (bounded.aborted) break;
       const reply = await step(async (ctx, pull) => {
         const { client, grant, repo, accountId } = ctx;
@@ -171,6 +236,11 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
         return answer;
       });
       signal.throwIfAborted();
+      if (reply?.status === "candidates" && reply.pending && command.op === "search") {
+        if (reply.candidates.length > shown) command.onProgress?.(reply);
+        shown = reply.candidates.length;
+        continue;
+      }
       if (reply) {
         complete = true;
         return reply;
@@ -179,7 +249,7 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
     signal.throwIfAborted();
   } finally {
     // Never cancel a successor, even if an HTTP response arrived late.
-    if (!complete) {
+    if (!complete && (command.op === "search" || command.op === "versions" || !command.requestId)) {
       await step(async ctx => {
         if (ctx.grant.slot === query.slot && ctx.grant.hostEpoch === query.hostEpoch && ctx.grant.incarnation === query.incarnation) {
           await put(ctx, subtitleQueryKey(query.slot), null, now(), undefined, receipt.rev);
@@ -193,10 +263,8 @@ export async function askForSubtitles(channel: ViewerChannel, command: SubtitleC
   signal.throwIfAborted();
   // For uploads, fall back to a local session only when cancellation was confirmed;
   // an unknown publication outcome must not split-brain with a slow host commit.
-  if (command.op === "upload" && !cancelConfirmed) {
-    throw new CinemaError("unavailable", 503);
-  }
-  throw new CinemaError("timeout");
+  if (command.op === "upload") throw new CinemaError(cancelConfirmed ? "timeout" : "unavailable", 503);
+  throw new CinemaError(command.op === "search" || command.op === "versions" ? "timeout" : "unavailable");
 }
 
 type HostRuntime = Context & {
@@ -205,12 +273,18 @@ type HostRuntime = Context & {
   signal: AbortSignal;
   now: () => number;
   authorized: () => boolean;
-  replicate: () => Promise<void>;
+  activate?: (openedAt: number) => void;
+  replicate: (pullOnly?: boolean) => Promise<void>;
   withLock?: <T>(fn: (locked: HostRuntime) => Promise<T>) => Promise<T>;
   ticketValid?: () => boolean;
 };
 
-type CachedHit = { query: SubtitleQuery; candidate: AssrtCandidate; expiresAt: number; revision: string };
+type SearchQuery = Extract<SubtitleQuery, { op: "search" }>;
+type ImportQuery = Extract<SubtitleQuery, { op: "import" | "upload" }>;
+type CachedHit = { query: SearchQuery; candidate: AssrtCandidate; expiresAt: number; revision: string; version?: string; parent?: string };
+type CachedEntry = { ref: string; hit: CachedHit };
+type PublishHits = (result: SubtitleResult, entries: CachedEntry[]) => Promise<void>;
+type ImportReceipt = { hash: string; deduplicatedCount: number; skippedCount: number };
 type CompletedResult = { slot: string; requestId: string; queryKey: string; result: SubtitleResult; expiresAt: number };
 type StagedImport =
   | { kind: "error"; result: SubtitleResult }
@@ -245,28 +319,70 @@ function privateReferences(cfg: SubtitleProviderConfig, candidate: AssrtCandidat
 const reflected = (label: string, secrets: string[]) =>
   secrets.some(s => label === s || (s.length >= 4 && label.includes(s)));
 
-function displayHit(ref: string, candidate: AssrtCandidate, secrets: string[], index: number): SubtitleHit {
-  const clean = (value: string, max: number, fallback: string) =>
-    safeSubtitleLabel(value, max) && !reflected(value, secrets) ? value : fallback;
-  const title = clean(candidate.title, 160, "字幕 " + (index + 1));
-  const ext = /\.(srt|ass|ssa|vtt|sup|zip)\b/i.exec(title)?.[1]?.toLowerCase() as SubtitleHit["format"];
-  return { ref, title, lang: clean(candidate.lang, 64, "未标注语言"),
+export function displayHit(ref: string, candidate: AssrtCandidate, secrets: string[], hints: SubtitleHints = {}): SubtitleHit {
+  const clean = (value: string | undefined, max: number) => safeSubtitleLabel(value, max) && !reflected(value, secrets)
+    ? cleanSubtitleTitle(value) : "";
+  const name = clean(candidate.title, 512);
+  const label = clean(candidate.lang, 64);
+  const lang = candidate.versions && candidate.versions > 1 && /简|簡/.test(label) && /繁/.test(label)
+    ? "简体 · 繁体" + (/双语|雙語/.test(label) ? " · 双语" : "")
+    : subtitleLanguageLabel(label, name) || label || "外挂字幕";
+  const release = subtitleRelease(name);
+  const site = clean(candidate.releaseSite, 64).replace(/^SubDL(?: · )?/i, "");
+  const formats = candidate.versions && candidate.formats?.filter(f => /^(?:ASS|SSA|VTT|SUP|SRT)$/.test(f)).join(" + ");
+  const title = [formats, release.label, site && !release.label.includes(site) && site].filter(Boolean).join(" · ");
+  const format = subtitleFormat(name);
+  return { ref, title: title || (name && name.length <= 90 ? name : lang), lang,
     source: candidate.source === "connector" || candidate.source === "subdl" ? candidate.source : "assrt",
-    ...(ext ? { format: ext } : {}) };
+    ...(format ? { format } : {}),
+    ...(candidate.versions && candidate.versions > 1 ? { versions: candidate.versions } : {}),
+    ...(subtitleMatch(name, hints.release).matched ? { matched: true } : {}) };
+}
+
+export function subtitleSecrets(cfg: SubtitleProviderConfig, rows: AssrtCandidate[]) {
+  return [...privateValues(cfg), ...rows.flatMap(candidate => privateReferences(cfg, candidate))];
+}
+
+const finished = (prior: unknown, q: SubtitleQuery, now: number) => {
+  const a = parseSubtitleAnswer(prior, q, now);
+  return a && !(a.status === "candidates" && a.pending);
+};
+
+// Partition-local, bounded to the most recent command per slot. No provider
+// URL, file contents or private reference is persisted here or projected to Sync.
+const receiptKey = (q: ImportQuery) => "subtitle_receipt:v1:" + q.slot;
+async function saveImportReceipt(ctx: Context, q: ImportQuery, receipt: ImportReceipt) {
+  await ctx.repo.setAccountSetting(ctx.accountId, receiptKey(q),
+    JSON.stringify({ requestId: q.requestId, query: wireHash(canonicalJsonStringify(q)), ...receipt }));
+}
+async function loadImportReceipt(ctx: Context, q: ImportQuery): Promise<ImportReceipt | null> {
+  const value = await ctx.repo.getAccountSetting(ctx.accountId, receiptKey(q));
+  if (!value) return null;
+  const saved = JSON.parse(value);
+  if (saved.requestId !== q.requestId) return null;
+  if (saved.query !== wireHash(canonicalJsonStringify(q)) || !/^[\da-f]{64}$/.test(saved.hash)) throw changed();
+  return saved;
 }
 
 export class SubtitleHostBroker {
   private readonly candidates = new Map<string, CachedHit>();
+  private readonly versionCandidates = new Map<string, CachedHit>();
+  private readonly inFlight = new Set<string>();
   private readonly completed = new Map<string, CompletedResult>();
 
   clear() {
     this.candidates.clear();
+    this.versionCandidates.clear();
     this.completed.clear();
+    this.inFlight.clear();
   }
 
   private expire(now: number) {
     for (const [ref, hit] of this.candidates) {
       if (hit.expiresAt <= now) this.candidates.delete(ref);
+    }
+    for (const [ref, hit] of this.versionCandidates) {
+      if (hit.expiresAt <= now) this.versionCandidates.delete(ref);
     }
     for (const [key, entry] of this.completed) {
       if (entry.expiresAt <= now) this.completed.delete(key);
@@ -289,28 +405,29 @@ export class SubtitleHostBroker {
     }
   }
 
-  private storeCandidates(slot: string, entries: Array<{ ref: string; hit: CachedHit }>, now: number) {
+  private storeCandidates(slot: string, entries: Array<{ ref: string; hit: CachedHit }>, now: number, pool: "search" | "version" = "search") {
     this.expire(now);
+    const target = pool === "version" ? this.versionCandidates : this.candidates;
     for (const { ref, hit } of entries) {
-      this.candidates.set(ref, hit);
+      target.set(ref, hit);
     }
     let slotCount = 0;
-    for (const hit of this.candidates.values()) {
+    for (const hit of target.values()) {
       if (hit.query.slot === slot) slotCount++;
     }
     if (slotCount > MAX_CANDIDATES_PER_SLOT) {
-      for (const [ref, hit] of this.candidates) {
+      for (const [ref, hit] of target) {
         if (slotCount <= MAX_CANDIDATES_PER_SLOT) break;
         if (hit.query.slot === slot) {
-          this.candidates.delete(ref);
+          target.delete(ref);
           slotCount--;
         }
       }
     }
-    while (this.candidates.size > MAX_TOTAL_CANDIDATES) {
-      const oldest = this.candidates.keys().next().value;
+    while (target.size > MAX_TOTAL_CANDIDATES) {
+      const oldest = target.keys().next().value;
       if (oldest === undefined) break;
-      this.candidates.delete(oldest);
+      target.delete(oldest);
     }
   }
 
@@ -355,225 +472,240 @@ export class SubtitleHostBroker {
       const available = await this.announceCapability(locked);
       if (!available) return [];
       const host = assignment(locked.grant);
-      const items: Array<{ slot: string; query: SubtitleQuery }> = [];
+      const items: Array<{ slot: string; query: Exclude<SubtitleQuery, { op: "wake" }> }> = [];
       for (const slot of locked.peers()) {
+        if (locked.activate) {
+          const activity = await confirmedSetting(locked.repo, locked.accountId, subtitleActivityKey(slot), slot);
+          const wake = parseSubtitleQuery(activity, host, slot, locked.now());
+          if (wake?.op === "wake") locked.activate(wake.deadline - SUBTITLE_REQUEST_TTL + 5000);
+        }
         const raw = await confirmedSetting(locked.repo, locked.accountId, subtitleQueryKey(slot), slot);
         const query = parseSubtitleQuery(raw, host, slot, locked.now());
-        if (!query || !locked.authorized()) continue;
+        if (!query || query.op === "wake" || !locked.authorized()) continue;
+        if (query.op !== "upload") locked.activate?.(query.deadline - SUBTITLE_REQUEST_TTL + 5000);
         const prior = await confirmedSetting(locked.repo, locked.accountId, subtitleAnswerKey(slot), locked.grant.slot);
-        if (parseSubtitleAnswer(prior, query, locked.now())) continue;
+        if (finished(prior, query, locked.now())) continue;
         items.push({ slot, query });
       }
       return items;
     });
 
-    for (const { slot, query } of pending) {
+    await Promise.all(pending.map(async ({ slot, query }) => {
       const cacheKey = `${slot}:${query.requestId}`;
+      if (this.inFlight.has(cacheKey)) return;
+      this.inFlight.add(cacheKey);
       const queryKey = canonicalJsonStringify(query);
       const bounded = AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.max(1, query.deadline - ctx.now()))]);
-
-      type Plan =
-        | { kind: "skip" }
-        | { kind: "answer"; result: SubtitleResult; cached?: boolean }
-        | { kind: "search"; cfg: SubtitleProviderConfig }
-        | { kind: "import"; cfg: SubtitleProviderConfig; hit?: CachedHit; grant: DeviceGrant; client: HostRuntime["client"]; repo: WorkflowRepository; accountId: string };
-
-      const plan = await runLocked<Plan>(async locked => {
-        if (!checkValid(locked, slot, query.deadline)) return { kind: "skip" };
+      const valid = (locked: HostRuntime) => !bounded.aborted && checkValid(locked, slot, query.deadline);
+      const current = async (locked: HostRuntime) => {
+        if (!valid(locked) || !await isCurrentQuery(locked, slot, query)) return false;
         const prior = await confirmedSetting(locked.repo, locked.accountId, subtitleAnswerKey(slot), locked.grant.slot);
-        if (parseSubtitleAnswer(prior, query, locked.now())) return { kind: "skip" };
-        if (!await isCurrentQuery(locked, slot, query)) return { kind: "skip" };
-        const done = this.completed.get(cacheKey);
-        if (done && done.queryKey === queryKey && done.expiresAt > locked.now()) {
-          return { kind: "answer", result: done.result, cached: true };
-        }
-        if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
-          return { kind: "answer", result: { status: "error", code: "not_in_library" } };
-        }
-        const cfg = query.op === "upload"
-          ? await localSubtitleConfig(locked.profile, locked.accountId, "inspect").catch(() => null)
-          : await localSubtitleConfig(locked.profile, locked.accountId).catch(() => null);
-        if (!cfg) return { kind: "answer", result: { status: "error", code: query.op === "upload" ? "unavailable" : "unconfigured" } };
-        if (!checkValid(locked, slot, query.deadline)) return { kind: "skip" };
-        if (query.op === "search") return { kind: "search", cfg };
-        if (query.op === "import") {
-          const hit = this.candidates.get(query.ref);
-          if (!hit || hit.query.slot !== query.slot || hit.query.incarnation !== query.incarnation ||
-              hit.query.hostEpoch !== query.hostEpoch || hit.query.hostId !== query.hostId || !sameTarget(query, hit.query) ||
-              hit.expiresAt <= locked.now() || hit.revision !== revisionOf(cfg)) {
-            return { kind: "answer", result: { status: "error", code: "candidate_expired" } };
-          }
-          return { kind: "import", cfg, hit, grant: locked.grant, client: locked.client, repo: locked.repo, accountId: locked.accountId };
-        }
-        return { kind: "import", cfg, grant: locked.grant, client: locked.client, repo: locked.repo, accountId: locked.accountId };
-      });
-
-      if (plan.kind === "skip") continue;
-
-      if (plan.kind === "answer") {
-        await runLocked(async locked => {
-          if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-          if (!await isCurrentQuery(locked, slot, query)) return;
-          await put(locked, subtitleAnswerKey(slot), { ...subtitleRequest(query), ...plan.result }, locked.now());
-          if (plan.result.status === "published" && query.op === "import") {
-            this.candidates.delete(query.ref);
-          }
-        });
-        continue;
-      }
-
-      if (plan.kind === "search") {
-        let outcome: { result: SubtitleResult; cachedEntries?: Array<{ ref: string; hit: CachedHit }> };
-        try {
-          outcome = await this.runSearch(query as SubtitleQuery & { op: "search" }, plan.cfg, bounded, ctx.now);
-        } catch (error) {
-          if (error instanceof CinemaError && error.code === "partition_changed") continue;
-          if (error instanceof SyncHttpError && error.status !== 404) throw error;
-          if (error instanceof Error && (error.name === "Offline" || error.name === "SyncDeviceEvictedError" ||
-              error.name === "SyncVaultResetError" || error.name === "SyncPaymentRequiredError")) throw error;
-          outcome = { result: { status: "error", code: "source_failed" } };
-        }
-        if (bounded.aborted) continue;
-        await runLocked(async locked => {
-          if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-          await locked.replicate();
-          if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-          if (!await isCurrentQuery(locked, slot, query)) return;
-          const prior = await confirmedSetting(locked.repo, locked.accountId, subtitleAnswerKey(slot), locked.grant.slot);
-          if (parseSubtitleAnswer(prior, query, locked.now())) return;
-          // Store refs before the answer CAS so a lost receipt cannot leave the
-          // viewer holding refs the host never registered.
-          if (outcome.cachedEntries?.length) {
-            this.storeCandidates(slot, outcome.cachedEntries, locked.now());
-          }
-          await put(locked, subtitleAnswerKey(slot), { ...subtitleRequest(query), ...outcome.result }, locked.now());
-        });
-        continue;
-      }
-
-      // plan.kind === "import" (upload or candidate import): slow I/O runs OUTSIDE the exclusive lock.
-      let staged: StagedImport;
-      try {
-        staged = await this.stageImport(
-          { repo: plan.repo, accountId: plan.accountId, grant: plan.grant, client: plan.client, now: ctx.now },
-          query as Exclude<SubtitleQuery, { op: "search" }>,
-          plan.cfg,
-          plan.hit,
-          bounded,
-          () => !bounded.aborted && ctx.authorized() && ctx.peers().includes(slot) && ctx.now() < query.deadline,
-        );
-      } catch (error) {
-        if (error instanceof CinemaError && error.code === "partition_changed") continue;
-        if (error instanceof SyncHttpError && error.status !== 404) throw error;
-        if (error instanceof Error && (error.name === "Offline" || error.name === "SyncDeviceEvictedError" ||
-            error.name === "SyncVaultResetError" || error.name === "SyncPaymentRequiredError")) throw error;
-        staged = { kind: "error", result: { status: "error", code: query.op === "upload" ? "invalid_file" : "source_failed" } };
-      }
-      if (bounded.aborted) continue;
-
-      await runLocked(async locked => {
-        if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-        const prior = await confirmedSetting(locked.repo, locked.accountId, subtitleAnswerKey(slot), locked.grant.slot);
-        if (parseSubtitleAnswer(prior, query, locked.now())) return;
-        const done = this.completed.get(cacheKey);
-        if (done && done.queryKey === queryKey && done.expiresAt > locked.now()) {
-          await put(locked, subtitleAnswerKey(slot), { ...subtitleRequest(query), ...done.result }, locked.now());
-          if (done.result.status === "published" && query.op === "import") {
-            this.candidates.delete(query.ref);
-          }
-          return;
-        }
-        let result: SubtitleResult;
-        if (staged.kind === "error") {
-          await locked.replicate();
-          if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-          if (!await isCurrentQuery(locked, slot, query)) return;
-          result = staged.result;
-        } else {
-          await locked.replicate();
-          if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-          if (!await isCurrentQuery(locked, slot, query)) return;
-          if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
-            result = { status: "error", code: "not_in_library" };
-          } else if (query.op === "import" && (locked.now() >= staged.validUntil ||
-              revisionOf(await localSubtitleConfig(locked.profile, locked.accountId)) !== staged.cfgRevision)) {
-            result = { status: "error", code: "candidate_expired" };
-          } else {
-            const hashes: string[] = [];
-            let deduplicatedCount = staged.deduplicatedCount;
-            let skippedCount = staged.skippedCount;
-            let failure: "quota" | "unavailable" = "unavailable";
-            for (const file of staged.files.values()) {
-              if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-              try {
-                const saved = await saveLocalSubtitleFile({ ...file, ...subtitleRoot(locked.profile), signal: bounded });
-                if (saved.deduplicated) deduplicatedCount++;
-                hashes.push(saved.subtitle.sha256);
-              } catch (error) {
-                if (error instanceof Error && error.message.startsWith("LOCAL_SUBTITLE_LIMIT_REACHED")) failure = "quota";
-                skippedCount++;
-              }
-            }
-            if (!hashes.length) {
-              result = { status: "error", code: failure };
-            } else {
-              await locked.replicate();
-              if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
-              let allPublished = true;
-              for (const hash of hashes) {
-                const logicalKey = subtitleLogicalKey(query.mediaType, query.tmdbId, query.seasonNumber, query.episodeCode, hash);
-                const row = await locked.repo.getSyncStateRecord!({ accountId: locked.accountId, coll: "subtitle", logicalKey });
-                if (!isConfirmedSubtitleEnvelope(row, logicalKey) ||
-                    !await locked.client.headBlob(await deriveBlobId(locked.grant.keys.kId, hash))) {
-                  allPublished = false;
-                  break;
-                }
-              }
-              if (!allPublished) {
-                result = { status: "error", code: "unavailable" };
-              } else {
-                result = { status: "published", hashes, deduplicatedCount, skippedCount };
-                // Cache before answer CAS so a lost receipt retries the CAS without re-importing.
-                this.recordCompleted(slot, query, result, locked.now());
-              }
-            }
-          }
-        }
-        if (!checkValid(locked, slot, query.deadline) || bounded.aborted) return;
+        return valid(locked) && !finished(prior, query, locked.now());
+      };
+      const answer = async (locked: HostRuntime, result: SubtitleResult) => {
+        if (!valid(locked)) return;
         await put(locked, subtitleAnswerKey(slot), { ...subtitleRequest(query), ...result }, locked.now());
         if (result.status === "published" && query.op === "import") {
           this.candidates.delete(query.ref);
+          this.versionCandidates.delete(query.ref);
         }
-      });
-    }
+      };
+      try {
+        const plan = await runLocked(async locked => {
+          if (!await current(locked)) return;
+          const done = this.completed.get(cacheKey);
+          if (done) {
+            await answer(locked, done.queryKey === queryKey ? done.result : {status:"error",code:"candidate_expired"});
+            return;
+          }
+          if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
+            await answer(locked, { status: "error", code: "not_in_library" });
+            return;
+          }
+          if (query.op === "prefer") {
+            await locked.replicate(true);
+            if (!await current(locked)) return;
+            const ok = await publishSubtitlePreference(locked, query, query.sha256, query.enabled, locked.now(), () => valid(locked));
+            const result: SubtitleResult = ok
+              ? { status: "published", hashes: [query.sha256], deduplicatedCount: 0, skippedCount: 0 }
+              : { status: "error", code: "unavailable" };
+            this.recordCompleted(slot, query, result, locked.now());
+            await answer(locked, result);
+            return;
+          }
+          if (query.op === "import" || query.op === "upload") {
+            const saved = await loadImportReceipt(locked, query);
+            if (saved) {
+              await this.confirmImport(locked, query, saved, () => current(locked), answer);
+              return;
+            }
+          }
+          const cfg = await localSubtitleConfig(locked.profile, locked.accountId, query.op === "upload" ? "inspect" : "use").catch(() => null);
+          if (!cfg) {
+            await answer(locked, { status: "error", code: query.op === "upload" ? "unavailable" : "unconfigured" });
+            return;
+          }
+          const hit = "ref" in query ? (this.candidates.get(query.ref) ?? this.versionCandidates.get(query.ref)) : undefined;
+          if ("ref" in query && (!hit || hit.query.slot !== slot || hit.query.incarnation !== query.incarnation ||
+              hit.query.hostEpoch !== query.hostEpoch || hit.query.hostId !== query.hostId || !sameTarget(query, hit.query) ||
+              hit.expiresAt <= locked.now() || hit.revision !== revisionOf(cfg))) {
+            await answer(locked, { status: "error", code: "candidate_expired" });
+            return;
+          }
+          return { cfg, hit, ctx: locked };
+        });
+        if (!plan || !valid(ctx)) return;
+        const { cfg, hit } = plan;
+        if (query.op === "search" || query.op === "versions") {
+          const publish = async (result: SubtitleResult, entries: CachedEntry[]) => runLocked(async locked => {
+            if (!valid(locked)) return;
+            await locked.replicate(true);
+            if (!await current(locked)) return;
+            // Install refs before the answer CAS, including an intermediate
+            // page. The viewer may import a fast hit immediately.
+            this.storeCandidates(slot, entries, locked.now(), query.op === "versions" ? "version" : "search");
+            await answer(locked, result);
+          });
+          try {
+            if (query.op === "search") await this.runSearch(query, cfg, bounded, ctx.now, publish);
+            else await this.versions(plan.ctx, query, hit!, cfg, bounded, publish);
+          } catch (error) {
+            if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
+            if (error instanceof SyncHttpError || error instanceof Error && ["Offline", "SyncDeviceEvictedError",
+              "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
+            await publish({ status: "error", code: "source_failed" }, []);
+          }
+          return;
+        }
+        if (query.op === "prefer") return;
+        let staged: StagedImport;
+        try {
+          staged = await this.stageImport(plan.ctx, query, cfg, hit, bounded, () => valid(ctx));
+        } catch (error) {
+          if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
+          if (error instanceof SyncHttpError && error.status !== 404 || error instanceof Error &&
+              ["Offline", "SyncDeviceEvictedError", "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
+          staged = { kind: "error", result: { status: "error", code: query.op === "upload" ? "invalid_file" : "source_failed" } };
+        }
+        if (bounded.aborted) return;
+        await runLocked(async locked => {
+          if (!valid(locked)) return;
+          await locked.replicate(true);
+          if (!await current(locked)) return;
+          if (staged.kind === "error") return answer(locked, staged.result);
+          if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
+            return answer(locked, { status: "error", code: "not_in_library" });
+          }
+          if (query.op === "import" && (locked.now() >= staged.validUntil ||
+              revisionOf(await localSubtitleConfig(locked.profile, locked.accountId)) !== staged.cfgRevision)) {
+            return answer(locked, { status: "error", code: "candidate_expired" });
+          }
+          if (staged.files.size !== 1) return answer(locked, {status:"error",code:"invalid_file"});
+          const [hash, file] = staged.files.entries().next().value!;
+          const receipt = { hash, deduplicatedCount: staged.deduplicatedCount, skippedCount: staged.skippedCount };
+          // Journal the intended hash before the first file write. A restart
+          // can only verify that exact file; it can never refetch a changed ZIP.
+          await saveImportReceipt(locked, query, receipt);
+          if (!valid(locked)) return;
+          try {
+            const saved = await saveLocalSubtitleFile({ ...file, ...subtitleRoot(locked.profile), signal: bounded });
+            if (saved.subtitle.sha256 !== hash) throw new CinemaError("invalid_file");
+            if (saved.deduplicated) {
+              receipt.deduplicatedCount++;
+              await saveImportReceipt(locked, query, receipt);
+            }
+          } catch (error) {
+            const code = error instanceof Error && error.message.startsWith("LOCAL_SUBTITLE_LIMIT_REACHED") ? "quota" : "unavailable";
+            return answer(locked, { status: "error", code });
+          }
+          await this.confirmImport(locked, query, receipt, () => current(locked), answer);
+        });
+      } finally {
+        this.inFlight.delete(cacheKey);
+      }
+    }));
   }
 
-  private async runSearch(q: SubtitleQuery & { op: "search" }, cfg: SubtitleProviderConfig,
-    signal: AbortSignal, now: () => number): Promise<{ result: SubtitleResult; cachedEntries?: Array<{ ref: string; hit: CachedHit }> }> {
-    if (!supportsSubtitleType(cfg, q.mediaType)) return { result: { status: "error", code: "unconfigured" } };
-    const found = await searchSubtitleSources({ ...cfg, tmdbId: q.tmdbId, mediaType: q.mediaType,
-      ...(q.mediaType !== "movie" ? { seasonNumber: q.seasonNumber, episodeNumber: Number(q.episodeCode.split("E")[1]) } : {}),
-    }, q.query, signal);
-    if (found.issue && !found.candidates.length) return { result: { status: "error", code: found.issue } };
+  private async confirmImport(ctx: HostRuntime, q: ImportQuery, receipt: ImportReceipt,
+    stillCurrent: () => Promise<boolean>,
+    answer: (ctx: HostRuntime, result: SubtitleResult) => Promise<void>) {
+    if (!await stillCurrent()) return;
+    await ctx.replicate();
+    if (!await stillCurrent()) return;
+    const { hash, deduplicatedCount, skippedCount } = receipt;
+    const logicalKey = subtitleLogicalKey(q.mediaType, q.tmdbId, q.seasonNumber, q.episodeCode, hash);
+    const row = await ctx.repo.getSyncStateRecord!({ accountId: ctx.accountId, coll: "subtitle", logicalKey });
+    const verified = isConfirmedSubtitleEnvelope(row, logicalKey) &&
+      await publishSubtitlePreference(ctx, q, hash, true, ctx.now(), () => true);
+    if (!await stillCurrent()) return;
+    const result: SubtitleResult = verified ? { status: "published", hashes: [hash], deduplicatedCount, skippedCount }
+      : { status: "error", code: "unavailable" };
+    this.recordCompleted(q.slot, q, result, ctx.now());
+    await answer(ctx, result);
+  }
+
+  private async runSearch(q: SearchQuery, cfg: SubtitleProviderConfig, signal: AbortSignal, now: () => number, publish: PublishHits) {
+    if (!supportsSubtitleType(cfg, q.mediaType)) return publish({ status: "error", code: "unconfigured" }, []);
     const expiresAt = now() + SUBTITLE_CANDIDATE_TTL - 5000;
     const revision = revisionOf(cfg);
-    const results = found.candidates.slice(0, 30);
-    const secrets = [...privateValues(cfg), ...results.flatMap(candidate => privateReferences(cfg, candidate))];
-    const cachedEntries: Array<{ ref: string; hit: CachedHit }> = [];
-    const candidates = results.map((candidate, index) => {
-      const ref = installationNonce();
-      cachedEntries.push({ ref, hit: { query: q, expiresAt, revision, candidate } });
-      return displayHit(ref, candidate, secrets, index);
-    });
-    return {
-      result: { status: "candidates", expiresAt, candidates, ...(found.issue ? { partial: true } : {}) },
-      cachedEntries,
+    const entries: CachedEntry[] = [];
+    const candidates: SubtitleHit[] = [];
+    const append = (rows: AssrtCandidate[]) => {
+      const secrets = subtitleSecrets(cfg, rows);
+      for (const candidate of rows.slice(0, 30 - candidates.length)) {
+        const ref = installationNonce();
+        entries.push({ ref, hit: { query: q, expiresAt, revision, candidate } });
+        const item = displayHit(ref, candidate, secrets, q);
+        if (!q.progressive) {
+          delete item.matched;
+          delete item.versions;
+        }
+        candidates.push(item);
+      }
     };
+    const found = await searchSubtitleSources({ ...cfg, tmdbId: q.tmdbId, mediaType: q.mediaType,
+      ...(q.mediaType !== "movie" ? { seasonNumber: q.seasonNumber, episodeNumber: Number(q.episodeCode.split("E")[1]) } : {}),
+    }, q.query, signal, q, q.progressive ? async (batch, pending) => {
+      if (candidates.length >= 30) return;
+      append(batch);
+      await publish({ status: "candidates", expiresAt, candidates: [...candidates], pending }, entries);
+    } : undefined);
+    if (found.issue && !found.candidates.length) return publish({ status: "error", code: found.issue }, []);
+    append(found.candidates.slice(candidates.length));
+    await publish({ status: "candidates", expiresAt, candidates, ...(found.issue ? { partial: true } : {}) }, entries);
+  }
+
+  private async versions(ctx: HostRuntime, q: Extract<SubtitleQuery, { op: "versions" }>, hit: CachedHit,
+    cfg: SubtitleProviderConfig, signal: AbortSignal, publish: PublishHits) {
+    if (hit.version || hit.candidate.source === "connector") return publish({status:"error",code:"candidate_expired"}, []);
+    const provider = createSubtitleProviderFromConfig({ ...cfg, tmdbId: q.tmdbId, mediaType: q.mediaType, signal,
+      ...(q.mediaType !== "movie" ? { seasonNumber: q.seasonNumber, episodeNumber: Number(q.episodeCode.split("E")[1]) } : {}) });
+    const fetchFiles = () => provider!.detailByCandidate(hit.candidate);
+    const files = await fetchFiles();
+    const result = await ingestAssrtSubtitlePackage({
+      repository: ctx.repo, accountId: ctx.accountId, tmdbId: q.tmdbId, mediaType: q.mediaType, files, signal,
+      candidateId: hit.candidate.id, source: hit.candidate.source ?? "assrt", refreshFiles: fetchFiles, inspectOnly: true,
+      allowedSeasons: [q.seasonNumber], defaultSeasonNumber: q.seasonNumber, matchEpisodeCodes: [q.episodeCode],
+      preferredLanguage: hit.query.preference, release: hit.query.release,
+    });
+    if (!result.versions.length) return publish({status:"error",code:"invalid_file"}, []);
+    const secrets = subtitleSecrets(cfg, [hit.candidate]);
+    const entries: CachedEntry[] = [];
+    const candidates = result.versions.map(v => {
+      const ref = installationNonce();
+      entries.push({ ref, hit: { ...hit, version: v.id, parent: q.ref } });
+      const { versions: _count, formats: _formats, ...candidate } = hit.candidate;
+      const item = displayHit(ref, { ...candidate, title: v.fileName, lang: v.language }, secrets, hit.query);
+      delete item.versions;
+      item.title = item.title.slice(0, 64).trim().replace(/[\uD800-\uDBFF]$/, "");
+      return item;
+    });
+    await publish({ status: "candidates", expiresAt: hit.expiresAt, candidates }, entries);
   }
 
   private async stageImport(
     ctx: Context & { now: () => number },
-    q: Exclude<SubtitleQuery, { op: "search" }>,
+    q: ImportQuery,
     cfg: SubtitleProviderConfig,
     hit: CachedHit | undefined,
     signal: AbortSignal,
@@ -598,7 +730,7 @@ export class SubtitleHostBroker {
         // A provider may use a download key as its basename. Match first,
         // then publish a neutral name instead of the private reference.
         if (!safeSubtitleLabel(input.fileName, 200) || reflected(input.fileName, secrets)) {
-          input = { ...input, fileName: "subtitle." + q.episodeCode + "." + record.ext };
+          input = { ...input, fileName: record.title + "." + q.episodeCode + "." + record.ext };
         }
       }
       files.set(record.sha256, input);
@@ -633,6 +765,7 @@ export class SubtitleHostBroker {
       staged = await ingestAssrtSubtitlePackage({
         repository: repo, accountId, tmdbId: q.tmdbId, mediaType: q.mediaType, files: entries, signal,
         candidateId: candidate.id, source: candidate.source ?? "assrt", refreshFiles: fetchFiles,
+        singleSelection: true, version: hit.version, preferredLanguage: hit.query.preference, release: hit.query.release,
         allowedSeasons: [q.seasonNumber], defaultSeasonNumber: q.seasonNumber, matchEpisodeCodes: [q.episodeCode],
         ...(single && !inferred ? { targetSeasonNumber: q.seasonNumber, targetEpisodeCode: q.episodeCode } : {}),
         saveFile: save,

@@ -20,7 +20,10 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { AssrtCandidate } from "@media-track/workflow";
-import type { SubtitleHit } from "@media-track/workflow/sync";
+import { safeSubtitleLabel, subtitleFormat, type SubtitleHit, type SubtitleHints } from "@media-track/workflow/sync";
+import { getDesktopBridge } from "../../lib/desktop-player";
+import { pendingSubtitleRequest, readSubtitlePages, subtitleImportResponse } from "../../lib/subtitle-client";
+import { readWebPlaybackPreferences } from "../../lib/web-playback-preferences";
 import { saveAssrtTokenAction, saveSubdlApiKeyAction } from "../../app/actions";
 import type { MediaSheetSubtitle } from "../../app/api/media/[tmdbId]/route";
 import type { LocalSubtitleClientItem } from "../../lib/subtitle-api-auth";
@@ -43,6 +46,7 @@ interface Props {
   seasonNumber: number;
   episodeNumber: number;
   episodeNumbers: number[];
+  releaseForEpisode?: (episode: number) => string;
   episodeInfo: (episode: number) => { name: string | null | undefined; still: string | null | undefined };
   artwork: string | null | undefined;
   viewScope?: string | undefined;
@@ -67,7 +71,7 @@ interface Props {
 }
 
 type Stage = "browse" | "looking" | "matches" | "importing" | "ready" | "delete" | "setup";
-type Candidate = AssrtCandidate | SubtitleHit;
+type Candidate = (AssrtCandidate | SubtitleHit) & { version?: string; format?: SubtitleHit["format"]; matched?: boolean };
 type SetupProvider = "assrt" | "subdl";
 
 const MAX_SINGLE_BYTES = 20 * 1024 * 1024;
@@ -136,6 +140,8 @@ type ResponseData = {
   capabilities?: SubtitleCapabilities;
   subtitles?: LocalSubtitleClientItem[];
   candidates?: Candidate[];
+  pending?: number | boolean;
+  requestId?: string;
   landedCount?: number;
   skippedCount?: number;
   deduplicatedCount?: number;
@@ -166,6 +172,7 @@ export function SubtitleManager({
   episodeNumber,
   episodeNumbers,
   episodeInfo,
+  releaseForEpisode,
   artwork,
   viewScope,
   capabilities,
@@ -187,6 +194,12 @@ export function SubtitleManager({
   const [stage, setStage] = useState<Stage>("browse");
   const [query, setQuery] = useState(title);
   const [matchesState, setMatchesState] = useState<{ hostEpoch: number; items: Candidate[] } | null>(null);
+  const [remaining, setRemaining] = useState(0);
+  const [versions, setVersions] = useState<{ key: string; items: Candidate[] } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const searchRequest = useRef<AbortController | null>(null);
+  const versionsRequest = useRef<AbortController | null>(null);
+  const hints = useRef<SubtitleHints>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -253,6 +266,8 @@ export function SubtitleManager({
     setBusy(null);
     setStage("browse");
     setMatchesState(null);
+    setRemaining(0);
+    setVersions(null);
     setNotice("");
     setError("");
     setSearchError(null);
@@ -264,6 +279,30 @@ export function SubtitleManager({
   const identityKey = `${tmdbId}:${mediaType}:${seasonNumber}:${episodeNumber}:${viewScope ?? ""}`;
   const currentHostEpoch = cap?.hostEpoch;
   const currentCanConfigure = cap?.canConfigureSources;
+  const storageKey = `mediary.subtitle.import:${tmdbId}:${mediaType}:${seasonNumber}:${viewScope ?? ""}:${currentHostEpoch}:${target}`;
+  const listPath = `/api/subtitles?tmdbId=${tmdbId}&mediaType=${mediaType}`;
+  const preference = useRef<SubtitleHints["preference"]>(undefined);
+
+  useEffect(() => {
+    if (isDemo || !cap?.hostOnline || !targetCode) return;
+    const ctrl = new AbortController();
+    void fetch("/api/subtitles/activity", {
+      method: "POST", cache: "no-store", signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", ...(viewScope ? { "X-Mediary-View": viewScope } : {}) },
+      body: JSON.stringify({ tmdbId, mediaType, seasonNumber: series ? seasonNumber : 0, episodeCode: targetCode }),
+    }).catch(() => undefined);
+    return () => ctrl.abort();
+  }, [isDemo, cap?.hostOnline, targetCode, viewScope, tmdbId, mediaType, series, seasonNumber, currentHostEpoch]);
+
+  useEffect(() => {
+    let current = true;
+    const apply = (value?: string) => {
+      if (current) preference.current = value === "hans" || value === "hant" || value === "bilingual" ? value : undefined;
+    };
+    if (desktop) void getDesktopBridge()?.getDevicePreferences?.().then(p => apply(p.subtitles)).catch(() => undefined);
+    else apply(readWebPlaybackPreferences().subtitles);
+    return () => { current = false; };
+  }, [desktop]);
 
   // Abort in-flight work when target episode, title, season, scope, host epoch, permissions, or unmount changes.
   useEffect(() => {
@@ -273,6 +312,8 @@ export function SubtitleManager({
       setupSeqRef.current += 1;
       pending.current?.abort();
       pending.current = null;
+      versionsRequest.current?.abort();
+      versionsRequest.current = null;
     };
   }, [identityKey, currentHostEpoch, currentCanConfigure]);
 
@@ -319,7 +360,6 @@ export function SubtitleManager({
       const params = new URLSearchParams({ tmdbId: String(tmdbId), mediaType });
       const id = ++generationRef.current;
       const initiatedScope = viewScope;
-    const initiatedTargetEpisode = series ? target : 1;
       try {
         const response = await fetch(`/api/subtitles?${params.toString()}`, {
           cache: "no-store",
@@ -396,28 +436,72 @@ export function SubtitleManager({
     action: string,
     path: string,
     init: RequestInit,
-    meta?: { track?: MediaSheetSubtitle; displayName?: string },
+    meta?: { track?: MediaSheetSubtitle; displayName?: string; packageKey?: string },
   ) {
-    if (pending.current || isDemo || !cap) return;
+    if (isDemo || !cap) return;
+    const isVersions = action === "versions";
+    if (isVersions) {
+      versionsRequest.current?.abort();
+    } else if (pending.current) {
+      if (pending.current !== searchRequest.current) return;
+      pending.current.abort();
+    }
     const ctrl = new AbortController();
-    pending.current = ctrl;
-    const seq = ++generationRef.current;
+    if (isVersions) {
+      versionsRequest.current = ctrl;
+    } else {
+      pending.current = ctrl;
+      if (action === "search") searchRequest.current = ctrl;
+    }
+    const seq = isVersions ? generationRef.current : ++generationRef.current;
     const initiatedScope = viewScope;
     const initiatedTargetEpisode = series ? target : 1;
-    setBusy(action);
-    setNotice("");
+    if (!isVersions) {
+      setRemaining(0);
+      setChecking(action === "resume");
+      setBusy(action);
+      setNotice("");
+    }
     setError("");
     setSearchError(null);
+    const importing = action === "upload" || action.startsWith("import") || action === "resume";
     if (action === "search") setStage("looking");
-    else if (action === "upload" || action.startsWith("import")) setStage("importing");
+    else if (importing) setStage("importing");
+    let hasPage = false;
     try {
       const headers = new Headers(init.headers);
       if (initiatedScope) headers.set("X-Mediary-View", initiatedScope);
-      const response = await fetch(path, { ...init, headers, signal: ctrl.signal, cache: "no-store" });
-      const data = (await response.json().catch(() => null)) as ResponseData | null;
+      const current = () => !ctrl.signal.aborted && seq === generationRef.current && activeScopeRef.current === initiatedScope;
+      const read = async () => {
+        if (action === "search") headers.set("Accept", "application/x-ndjson");
+        const response = await fetch(path, { ...init, headers, signal: ctrl.signal, cache: "no-store" });
+        const data = await readSubtitlePages<ResponseData>(response, page => {
+          if (!current() || !page.candidates?.length || typeof page.pending !== "number") return;
+          hasPage = true;
+          setMatchesState({ hostEpoch: cap.hostEpoch, items: page.candidates });
+          setStage("matches");
+          setBusy(null);
+          setRemaining(page.pending);
+        });
+        return { response, data };
+      };
+      const { response, data } = importing
+        ? await subtitleImportResponse<ResponseData>(storageKey, listPath, path, init, headers, ctrl.signal,
+          action === "resume", () => { if (current()) setChecking(true); })
+        : await read();
       if (ctrl.signal.aborted || seq !== generationRef.current || activeScopeRef.current !== initiatedScope) return;
       if (data?.capabilities) updateCap(data.capabilities);
+      if (action === "versions" && meta?.packageKey) {
+        if (!response.ok || data.ok === false || !data.candidates?.length) {
+          setError(data.error ?? "这份合集没有可选版本，请换一个来源。");
+        } else setVersions({ key: meta.packageKey, items: data.candidates });
+        return;
+      }
       if (!response.ok || !data || data.ok === false) {
+        if (hasPage && data?.code !== "partition_changed") {
+          setNotice("另一来源未能完成查询，已找到的字幕仍可选用。");
+          return;
+        }
         if (series && (data?.ambiguous?.length || data?.unmatched?.length)) {
           setError("没能确认集号，请选中对应的一集再导入单个文件。");
           setStage("browse");
@@ -479,7 +563,7 @@ export function SubtitleManager({
 
       if (meta?.track && init.method === "PATCH") {
         if (desktop || displayedEpisode === episodeNumber) onDefault(meta.track, !meta.track.userDefault);
-        setNotice(meta.track.userDefault ? "已恢复自动选择。" : "已设为这台设备的首选字幕。");
+        setNotice(meta.track.userDefault ? "已恢复自动选择。" : data.scope === "cinema" ? "已设为影院首选字幕。" : "已设为这台设备的首选字幕。");
         onReload();
         return;
       }
@@ -509,7 +593,7 @@ export function SubtitleManager({
           ? "只在本机使用 · 不会上传"
           : confirmedShared
             ? data.deduplicatedCount && !data.landedCount
-              ? "已有同一份字幕，已设为本机首选。"
+              ? "影院已有同一份字幕，已设为首选。"
               : "主机已收录 · 影院可用"
             : countSummary || "已就绪";
       const includeCounts =
@@ -526,7 +610,7 @@ export function SubtitleManager({
         .join(" · ");
       setMatchesState(null);
       setReadyOutcome({
-        display: meta?.displayName || selected?.fileName || "字幕文件",
+        display: selected?.ext ? `${selected.title || "外挂字幕"} · ${selected.ext.toUpperCase()}` : meta?.displayName || "字幕文件",
         message: outcomeMessage,
         targetEpisode: initiatedTargetEpisode,
         selectedId: data.selectedId ?? selected?.id,
@@ -537,21 +621,39 @@ export function SubtitleManager({
       onReload();
     } catch {
       if (!ctrl.signal.aborted && seq === generationRef.current && activeScopeRef.current === initiatedScope) {
-        const message =
-          action === "search"
-            ? "暂时无法连接字幕服务，请稍后重试。"
-            : "回执未返回，请先刷新字幕列表确认结果，避免重复导入。";
+        if (hasPage) {
+          setNotice("另一来源未能完成查询，已找到的字幕仍可选用。");
+          return;
+        }
+        const message = action === "search" ? "暂时无法连接字幕服务，请稍后重试。" :
+          importing ? "暂时无法确认收录结果，恢复连接后会按原请求核对。" : "暂时无法完成操作，请稍后重试。";
         if (action === "search") setSearchError({ code: "network", message });
         else setError(message);
         setStage("browse");
       }
     } finally {
-      if (pending.current === ctrl) pending.current = null;
-      if (!ctrl.signal.aborted && seq === generationRef.current && activeScopeRef.current === initiatedScope) {
-        setBusy(null);
+      if (isVersions) {
+        if (versionsRequest.current === ctrl) versionsRequest.current = null;
+      } else {
+        if (pending.current === ctrl) pending.current = null;
+        if (searchRequest.current === ctrl) searchRequest.current = null;
+        if (!ctrl.signal.aborted && seq === generationRef.current && activeScopeRef.current === initiatedScope) {
+          setRemaining(0);
+          setBusy(null);
+        }
       }
     }
   }
+
+  useEffect(() => {
+    const recover = () => {
+      if (pendingSubtitleRequest(storageKey) && !pending.current && !isDemo && cap && cap.availability !== "restricted")
+        void request("resume", listPath, {});
+    };
+    recover();
+    window.addEventListener("online", recover);
+    return () => window.removeEventListener("online", recover);
+  }, [storageKey, cap?.availability, isDemo]);
 
   function upload(file: File) {
     if (!cap?.canUpload || isDemo || pending.current) return;
@@ -583,7 +685,14 @@ export function SubtitleManager({
     if (!q || cap?.lookupMode === "none") return;
     if (overrideQuery !== undefined) setQuery(overrideQuery);
     setMatchesState(null);
+    setVersions(null);
     const params = new URLSearchParams({ q, tmdbId: String(tmdbId), mediaType });
+    const release = releaseForEpisode?.(displayedEpisode);
+    hints.current = {
+      ...(safeSubtitleLabel(release, 96) ? { release } : {}),
+      ...(preference.current ? { preference: preference.current } : {}),
+    };
+    for (const [name, value] of Object.entries(hints.current)) params.set(name, value);
     if (series) {
       params.set("seasonNumber", String(seasonNumber));
       if (target) params.set("episodeNumber", String(target));
@@ -591,31 +700,21 @@ export function SubtitleManager({
     void request("search", `/api/subtitles/assrt?${params.toString()}`, {});
   }
 
-  function importCandidate(item: Candidate) {
-    const format = ("ref" in item && item.format) || /\.(srt|ass|ssa|vtt|sup|zip)\b/i.exec(item.title)?.[1];
-    const displayName = `${item.lang || "字幕"}${format ? ` · ${format.toUpperCase()}` : ""}`;
-    const body =
-      "ref" in item
-        ? { tmdbId, mediaType, ref: item.ref, episodeCode: targetCode, seasonNumber: series ? seasonNumber : 0 }
-        : {
-            tmdbId,
-            mediaType,
-            candidateId: item.id,
-            source: item.source,
-            externalId: item.externalId,
-            filenameHint: item.title,
-            ...(series ? { seasonNumber, allowedSeasons: [seasonNumber], matchEpisodeCode: targetCode } : {}),
-          };
-    void request(
-      `import${candidateKey(item)}`,
-      "/api/subtitles/assrt",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      },
-      { displayName },
-    );
+  function candidateAction(item: Candidate, inspect = false) {
+    const key = candidateKey(item);
+    if (inspect && versions?.key === key) { setVersions(null); return; }
+    const format = item.format ?? subtitleFormat(item.title);
+    const displayName = [item.lang || "外挂字幕", format && format !== "zip" && format.toUpperCase()].filter(Boolean).join(" · ");
+    const body = "ref" in item
+      ? { tmdbId, mediaType, ref: item.ref, episodeCode: targetCode, seasonNumber: series ? seasonNumber : 0 }
+      : {
+          tmdbId, mediaType, candidateId: item.id, source: item.source, externalId: item.externalId, version: item.version,
+          ...hints.current, ...(series ? { seasonNumber, allowedSeasons: [seasonNumber], matchEpisodeCode: targetCode } : {}),
+        };
+    void request(inspect ? "versions" : `import${key}`, "/api/subtitles/assrt", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, ...(inspect ? { op: "versions" } : {}) }),
+    }, { displayName, ...(inspect ? { packageKey: key } : {}) });
   }
 
   async function saveInlineSource(ev: React.FormEvent) {
@@ -742,7 +841,7 @@ export function SubtitleManager({
             // eslint-disable-next-line @next/next/no-img-element
             <img key={picture} src={picture} alt="" onError={() => setBrokenStill(picture)} />
           ) : (
-            <span className="m2-tabular">{series ? String(displayedEpisode).padStart(2, "0") : "片"}</span>
+            <Captions size={21} aria-hidden="true" />
           )}
         </div>
         <div className="min-w-0 flex-1">
@@ -845,6 +944,7 @@ export function SubtitleManager({
                   maxLength={200}
                   disabled={Boolean(busy)}
                   onChange={(event) => {
+                    if (searchRequest.current) abortAndReset();
                     setQuery(event.target.value);
                     setMatchesState(null);
                     setSearchError(null);
@@ -919,7 +1019,7 @@ export function SubtitleManager({
             <div className="m2-sub-results">
               <div className="m2-sub-results-head">
                 <small role="status">
-                  {matches.length
+                  {remaining ? `已找到 ${matches.length} 份，${remaining === 1 ? "另一来源" : "其他来源"}仍在查找…` : matches.length
                     ? `找到 ${matches.length} 份${series && targetCode ? ` · ${targetCode}` : ""}`
                     : "没有找到匹配的字幕，试试影片原名。"}
                 </small>
@@ -943,34 +1043,61 @@ export function SubtitleManager({
                   </button>
                 </div>
               </div>
+              <div className="m2-sub-list">
               {matches.map((candidate) => {
                 const key = candidateKey(candidate);
-                const format =
-                  ("ref" in candidate && candidate.format) ||
-                  /\.(srt|ass|ssa|vtt|sup|zip)\b/i.exec(candidate.title)?.[1];
+                const expanded = versions?.key === key ? versions.items : null;
+                const format = candidate.format ?? subtitleFormat(candidate.title);
+                const count = expanded?.length ?? candidate.versions;
+                const pack = (count ?? 0) > 1 || (!count && format === "zip");
+                const canInspect = candidate.source !== "connector" && candidate.source !== "xunlei";
+                const languages = expanded?.map(item => item.lang).join(" ") ?? candidate.lang;
+                const summary = [/简体/.test(languages) && "简", /繁[体體]/.test(languages) && "繁", /双语/.test(languages) && "双语"]
+                  .filter(Boolean).join(" / ");
+                const label = pack ? `${summary || candidate.lang || "字幕"} 合集` :
+                  [candidate.lang || "外挂字幕", format && format !== "zip" && format.toUpperCase()].filter(Boolean).join(" · ");
+                const secondary = [sourceLabels[candidate.source ?? "assrt"], count && `${count} 个版本`,
+                  candidate.title !== candidate.lang && candidate.title !== query && candidate.title !== title && candidate.title,
+                  candidate.matched && "与当前片源匹配"].filter(Boolean).join(" · ");
                 return (
-                  <div key={key} className="m2-sub-candidate">
-                    <span className="m2-sub-badge">
-                      {format ? format.toUpperCase() : <Captions size={17} aria-hidden="true" />}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <b className="truncate">{candidate.lang || "未标注语言"}</b>
-                      <small className="line-clamp-2 break-all" title={candidate.title}>
-                        {sourceLabels[candidate.source ?? "assrt"]} · {candidate.title}
-                      </small>
+                  <div key={key}>
+                    <div className="m2-sub-candidate">
+                      <span className="m2-sub-badge" aria-hidden="true">
+                        {format ? format.toUpperCase() : <Captions size={17} />}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <b>{label}</b>
+                        <small title={secondary}>{secondary}</small>
+                      </div>
+                      <div className="m2-sub-pick">
+                        <Button variant="secondary" size="sm" className="h-8 shrink-0 px-3.5"
+                          disabled={Boolean(busy)} onClick={() => candidateAction(candidate)}>
+                          选用
+                        </Button>
+                        {canInspect && <button type="button" className="m2-sub-textbtn" disabled={Boolean(busy)}
+                          aria-expanded={!!expanded} onClick={() => candidateAction(candidate, true)}>
+                          {expanded ? "收起版本" : "查看版本"}
+                        </button>}
+                      </div>
                     </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      className="h-8 shrink-0 px-3.5"
-                      disabled={Boolean(busy)}
-                      onClick={() => importCandidate(candidate)}
-                    >
-                      {busy === `import${key}` ? "导入中" : "选用"}
-                    </Button>
+                    {expanded && <div role="group" aria-label="包内版本" className="m2-sub-versions">
+                      {expanded.map((item, index) => {
+                        const heading = [item.lang || "外挂字幕", item.format?.toUpperCase()].filter(Boolean).join(" · ");
+                        return <button type="button" key={item.version ?? candidateKey(item)}
+                          disabled={Boolean(busy)} aria-label={`选用 ${heading}`} onClick={() => candidateAction(item)}>
+                          <span className="min-w-0 flex-1">
+                            <b>{heading}</b>
+                            <small>{[index === 0 && "推荐", item.title !== item.lang && item.title,
+                              item.matched && "与当前片源匹配"].filter(Boolean).join(" · ")}</small>
+                          </span>
+                          <span>选用</span>
+                        </button>;
+                      })}
+                    </div>}
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
 
@@ -1021,7 +1148,7 @@ export function SubtitleManager({
             <section className="m2-sub-owned" aria-label={series ? "这集的字幕" : "已有字幕"}>
               <div className="m2-sub-owned-head">
                 <h4>{series ? "这集的字幕" : "已有字幕"}</h4>
-                <small>选择本机首选</small>
+                <small>{subtitles.some(row => row.origin === "cinema") ? "选择影院首选" : "选择本机首选"}</small>
               </div>
               {subtitles.map((track) => {
                 const file = details.find((d) => d.id === track.id);
@@ -1032,9 +1159,14 @@ export function SubtitleManager({
                   track.deletable &&
                   track.source !== "drive" &&
                   (track.origin === "session" || (cap.canRemoveShared && manager));
-                const preferred = Boolean(track.userDefault);
+                const preferred = Boolean(track.cinemaPreferred || track.userDefault);
                 const labelText = subtitleLabel(track);
-                const ariaName = name && name !== labelText ? `${labelText}（${name}）` : labelText;
+                const evidence = file?.versionLabel ?? track.versionLabel ??
+                  (!/^subtitle\.(?:MOVIE|S\d+E\d+)\./i.test(name) && name !== labelText && safeSubtitleLabel(name, 160) ? name : "");
+                const heading = `${labelText} · ${track.ext.toUpperCase()}`;
+                const hint = [origin, evidence, track.isForced && "强制", track.isHearingImpaired && "听障",
+                  track.availability === "needs_network" && "需联网"].filter(Boolean).join(" · ");
+                const ariaName = `${heading}（${hint}）`;
                 return (
                   <div key={track.id} className="m2-owned-sub">
                     {cap.canSetLocalDefault ? (
@@ -1062,23 +1194,15 @@ export function SubtitleManager({
                           {preferred && <Check size={12} strokeWidth={3} />}
                         </span>
                         <span className="m2-owned-copy">
-                          <span className="truncate" title={name}>{labelText}</span>
-                          <small className="truncate" title={name}>
-                            {name && name !== labelText ? `${name} · ` : ""}
-                            {track.ext.toUpperCase()} · {origin}
-                            {track.availability === "needs_network" ? " · 需联网" : ""}
-                          </small>
+                          <span>{heading}</span>
+                          <small title={hint}>{hint}</small>
                         </span>
                       </button>
                     ) : (
                       <div className="m2-owned-select">
                         <span className="m2-owned-copy">
-                          <span className="truncate" title={name}>{labelText}</span>
-                          <small className="truncate" title={name}>
-                            {name && name !== labelText ? `${name} · ` : ""}
-                            {track.ext.toUpperCase()} · {origin}
-                            {track.availability === "needs_network" ? " · 需联网" : ""}
-                          </small>
+                          <span>{heading}</span>
+                          <small title={hint}>{hint}</small>
                         </span>
                       </div>
                     )}
@@ -1086,7 +1210,7 @@ export function SubtitleManager({
                       href={path}
                       download={name}
                       title="下载字幕"
-                      aria-label={`下载字幕 ${name}`}
+                      aria-label={`下载字幕 ${ariaName}`}
                       className="m2-owned-icon"
                     >
                       <Download size={15} aria-hidden="true" />
@@ -1095,11 +1219,11 @@ export function SubtitleManager({
                       <button
                         type="button"
                         title="移除字幕"
-                        aria-label={`删除字幕 ${name}`}
+                        aria-label={`删除字幕 ${ariaName}`}
                         disabled={Boolean(busy)}
                         className="m2-owned-icon"
                         onClick={() => {
-                          setDeleting({ track, name });
+                          setDeleting({ track, name: ariaName });
                           setStage("delete");
                         }}
                       >
@@ -1245,7 +1369,7 @@ export function SubtitleManager({
       {stage === "importing" && (
         <div className="m2-sub-outcome" role="status">
           <Loader2 className="animate-spin text-[var(--m2-accent-text)]" size={26} aria-hidden="true" />
-          <h3>{cap.uploadMode === "session" ? "正在挂载到本机…" : "等待主机确认收录…"}</h3>
+          <h3>{checking ? "正在核对收录结果…" : cap.uploadMode === "session" ? "正在挂载到本机…" : "等待主机确认收录…"}</h3>
           <small>确认前不会显示为已共享。</small>
         </div>
       )}

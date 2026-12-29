@@ -22,6 +22,7 @@ export interface DevicePresence {
 
 export interface SyncVaultStatus {
   subtitleVersion?: 1;
+  subtitleInteractionVersion?: 1;
   orderScopeVersion?: 1;
   exists: boolean;
   incarnation?: string | null;

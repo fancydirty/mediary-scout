@@ -42,6 +42,7 @@ const PUBLIC_READ_PATHS = new Set([
 const PUBLIC_POST_PATHS = new Set([
   "/api/auth/login",
   "/api/auth/logout",
+  "/api/subtitles/poke", // exact POST only, authenticated by the household wake proof
 ]);
 
 /** Common public paths reachable without a browser session across Next proxy and remote ingress. */

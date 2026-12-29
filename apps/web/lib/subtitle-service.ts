@@ -1,10 +1,12 @@
 import { stat } from "node:fs/promises";
 import {
-  createSubtitleProviderFromConfig, resolveLocalSubtitleFilePath, type LocalSubtitle,
+  createSubtitleProviderFromConfig, resolveLocalSubtitleFilePath, readLocalSubtitleFile, inspectSubtitleText,
+  cinemaSubtitlePreferenceAt, normalizeSubtitleScopeKey, type AssrtCandidate, type LocalSubtitle,
   type MediaType, type SubtitleProviderConfig, type SubtitleSearchIssue, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
   classifyDevicePresence, parseSubtitleDeclaration, SUBTITLE_CAPABILITY_KEY, subtitleLogicalKey, validSubtitleTarget,
+  cleanSubtitleTitle, safeSubtitleLabel, subtitleRelease, subtitleLanguageLabel, subtitleCandidateScore, type SubtitleHints,
   type SubtitleDeclaration, type SubtitleFailure, type SubtitleHost, type SubtitleTarget, type SyncEnvelope,
 } from "@media-track/workflow/sync";
 import { getCinemaRole } from "./sync/access";
@@ -36,7 +38,7 @@ export const subtitleMessages = {
   too_large: "字幕文件过大。单文件上限 20 MiB，ZIP 字幕包上限 25 MiB。",
   not_in_library: "没有在片库中找到这部影片或这一集。",
   unconfigured: "尚未连接字幕来源。",
-  timeout: "查找字幕超时，请稍后重试。",
+  timeout: "查找字幕超时，尚未导入任何字幕。可以重试。",
   rate_limited: "字幕来源请求过于频繁，请稍后重试。",
   source_failed: "字幕来源暂时不可用，请稍后重试。",
   candidate_expired: "这份候选已经失效，请重新查找。",
@@ -70,12 +72,25 @@ export function supportsSubtitleType(cfg: SubtitleProviderConfig, mediaType: Med
     cfg.connectors?.some(c => !c.query?.types || c.query.types.includes(mediaType)));
 }
 
-export async function searchSubtitleSources(cfg: SubtitleProviderConfig, keyword: string, signal: AbortSignal) {
+export type SubtitleBatch = (items: AssrtCandidate[], pending: number) => Promise<void> | void;
+
+export async function searchSubtitleSources(cfg: SubtitleProviderConfig, keyword: string, signal: AbortSignal,
+  hints: SubtitleHints = {}, onBatch?: SubtitleBatch) {
   const timer = AbortSignal.timeout(15_000);
   const provider = createSubtitleProviderFromConfig({ ...cfg, signal: AbortSignal.any([signal, timer]) });
   if (!provider) return { candidates: [], issue: "unconfigured" as const };
   const issues = new Set<SubtitleSearchIssue>();
-  const candidates = await provider.search(keyword, (issue = "source_failed") => issues.add(issue));
+  const candidates: AssrtCandidate[] = [];
+  const append = async (rows: AssrtCandidate[], pending: number) => {
+    signal.throwIfAborted();
+    // Sort within a source. A slower source may append but must never move
+    // a row out from under the user's finger.
+    const batch = rows.slice().sort((a, b) => subtitleCandidateScore(b, hints) - subtitleCandidateScore(a, hints));
+    candidates.push(...batch);
+    if (pending) await onBatch?.(batch, pending);
+  };
+  const all = await provider.search(keyword, (issue = "source_failed") => issues.add(issue), onBatch ? append : undefined);
+  if (!onBatch) await append(all, 0);
   signal.throwIfAborted();
   if (timer.aborted) issues.add("timeout");
   const issue = (["rate_limited", "timeout", "source_failed"] as const).find(i => issues.has(i));
@@ -197,13 +212,52 @@ export function isConfirmedSubtitleEnvelope(
   }
 }
 
+type LibraryTrack = LocalSubtitle & {
+  origin: SubtitleOrigin; syncPending?: boolean; deletable: boolean; availability: SubtitleAvailability;
+  cinemaPreferred?: true; versionLabel?: string;
+};
+
+const historical = /^subtitle\.(?:MOVIE|S\d+E\d+|E\d+)\.(?:ass|ssa|srt|sup|vtt)$/i;
+const legacyEvidence = new Map<string, { title: string; cues: number }>();
+async function describeTrack(row: LocalSubtitle, rootDir: string | undefined, available: boolean) {
+  const old = historical.test(row.fileName);
+  const stored = safeSubtitleLabel(row.title, 80) ? cleanSubtitleTitle(row.title) : "";
+  const inferred = subtitleLanguageLabel(row.language, row.title);
+  let title = stored && !/^(?:双语字幕|雙語字幕|外挂字幕|中文)$/.test(stored) ? stored : inferred || "外挂字幕";
+  let evidence = legacyEvidence.get(row.sha256);
+  if (old && available && !evidence && row.ext !== "sup") {
+    try {
+      const data = await readLocalSubtitleFile({ storageKey: row.storageKey, ...(rootDir ? { rootDir } : {}) });
+      if (data?.byteLength === row.sizeBytes) {
+        const result = inspectSubtitleText(data.toString("utf8"), row.ext);
+        const detected = result.usable && result.chinese
+          ? (result.variant === "bilingual" ? (result.script === "hans" ? "简英双语" : result.script === "hant" ? "繁英双语" : "中英双语")
+            : result.variant === "hans" ? "简体中文" : result.variant === "hant" ? "繁体中文" : "中文")
+          : "";
+        evidence = { title: detected, cues: result.usable && result.chinese ? result.cueCount : 0 };
+        if (legacyEvidence.size >= 256) legacyEvidence.delete(legacyEvidence.keys().next().value!);
+        legacyEvidence.set(row.sha256, evidence);
+      }
+    } catch { /* Keep the real stored metadata when a legacy file is unavailable. */ }
+  }
+  if (old && evidence?.title) title = evidence.title;
+  const source = row.source === "assrt" ? "射手网" : row.source === "subdl" ? "SubDL" : row.source === "connector" ? "字幕连接器" : "";
+  const pack = old && /^assrt:(\d+)$/.exec(row.sourceRef ?? "")?.[1];
+  const detail = subtitleRelease(row.fileName).label;
+  const versionLabel = [source, detail, pack && "合集 " + pack, old && evidence?.title && evidence.cues + " 条",
+    !detail && row.sizeBytes > 0 && (row.sizeBytes < 1024 ? row.sizeBytes + " B" : (row.sizeBytes / 1024).toFixed(1) + " KB"),
+  ].filter(Boolean).join(" · ");
+  return { title, ...(versionLabel ? { versionLabel } : {}) };
+}
+
 export async function subtitleTracks(repo: WorkflowRepository, title: { accountId: string; tmdbId: number; mediaType: MediaType },
   capabilities: SubtitleCapabilities, seasonNumber?: number) {
   const service = managedFor(repo);
   const rows = await repo.listLocalSubtitles?.({ ...title, ...(seasonNumber === undefined ? {} : { seasonNumber }) }) ?? [];
   const root = subtitleRoot(repo).rootDir;
   const needsStat = Boolean(root && !capabilities.canRemoveShared);
-  const result: (LocalSubtitle & { origin: SubtitleOrigin; syncPending?: boolean; deletable: boolean; availability: SubtitleAvailability })[] =
+  const choices = new Map<string, { at: number; id: string }>();
+  const result: LibraryTrack[] =
     await mapWithConcurrency(rows, SUBTITLE_STAT_CONCURRENCY, async row => {
       let availability: SubtitleAvailability = "available";
       if (needsStat && root) {
@@ -217,13 +271,20 @@ export async function subtitleTracks(repo: WorkflowRepository, title: { accountI
         const stateRow = await repo.getSyncStateRecord?.({ accountId: title.accountId, coll: "subtitle", logicalKey }).catch(() => null);
         if (isConfirmedSubtitleEnvelope(stateRow, logicalKey)) {
           origin = "cinema";
+          const at = cinemaSubtitlePreferenceAt(JSON.parse(stateRow!.envelopeJson), row);
+          const scope = normalizeSubtitleScopeKey(row.seasonNumber, row.episodeCode);
+          if (at > (choices.get(scope)?.at ?? 0)) choices.set(scope, { at, id: row.id });
         } else {
           origin = "local";
           syncPending = true;
         }
       }
-      return { ...row, origin, ...(syncPending ? { syncPending: true } : {}), deletable: capabilities.canRemoveShared, availability };
+      const display = await describeTrack(row, root, availability === "available");
+      return { ...row, ...display, origin, ...(syncPending ? { syncPending: true } : {}), deletable: capabilities.canRemoveShared, availability };
     });
+  for (const row of result) {
+    if (choices.get(normalizeSubtitleScopeKey(row.seasonNumber, row.episodeCode))?.id === row.id) row.cinemaPreferred = true;
+  }
   if (capabilities.uploadMode === "host" || capabilities.uploadMode === "session") {
     for (const row of service?.subtitleSession?.list(title) ?? []) {
       if (seasonNumber !== undefined && row.seasonNumber !== seasonNumber) continue;

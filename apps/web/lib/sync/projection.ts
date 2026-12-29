@@ -481,7 +481,9 @@ export class Projection {
         const id = existing?.id ?? `lsub_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         // Keep local storage paths and IDs out of the encrypted portable envelope.
         const hash = wireHash(this.accountId).slice(0, 12);
-        this.put("local_subtitles", { ...payload, id, account_id: this.accountId,
+        // The authenticated envelope retains the host choice. It is not a
+        // SQL column or a locally editable part of the projection baseline.
+        this.put("local_subtitles", { ...omit(payload, "cinema_preferred_at"), id, account_id: this.accountId,
           storage_key: existing?.storage_key ?? `${hash}/${payload.media_type}_${Number(payload.tmdb_id)}/${payload.media_type === "movie" ? "movie" : `s${Number(payload.season_number)}`}/${id}.${ext}` });
         break;
       }

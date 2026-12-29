@@ -279,7 +279,9 @@ export function CinemaWebPlayer({
   const playableSubs = useMemo(() => rankPlaybackSubtitles([...embedded, ...subtitles], prefs.subtitleLanguage),
     [embedded, subtitles, prefs.subtitleLanguage]);
   const bitmapSubs = useMemo(() => subtitles.filter(s => s.ext === "sup"), [subtitles]);
-  const defaultSubId = playableSubs.find(sub => !failedTracks.includes(sub.id))?.id ?? null;
+  const automatic = playableSubs.find(sub => !failedTracks.includes(sub.id));
+  const defaultSubId = automatic?.id ?? null;
+  const autoDisabled = prefs.disabled && !automatic?.cinemaPreferred;
 
   const offsetKey = useCallback((id: string | null) => {
     if (!id) return null;
@@ -288,10 +290,10 @@ export function CinemaWebPlayer({
   },[itemId,activeMediaSourceId]);
   const manualSubSelectionRef = useRef(false);
   const [selectedSubId, setSelectedSubId] = useState<string | null>(() =>
-    prefs.disabled ? null : defaultSubId,
+    autoDisabled ? null : defaultSubId,
   );
   const [subOffsetSec, setSubOffsetSec] = useState<number>(() =>
-    loadSubOffsetForId(offsetKey(prefs.disabled ? null : defaultSubId)),
+    loadSubOffsetForId(offsetKey(autoDisabled ? null : defaultSubId)),
   );
   const subOffsetRef = useRef<number>(subOffsetSec);
   subOffsetRef.current = subOffsetSec;
@@ -397,8 +399,8 @@ export function CinemaWebPlayer({
   }, []);
 
   // Reset a new stream before its first media event, but retain position and captions on a source switch.
-  const prefsDisabledRef = useRef<boolean>(prefs.disabled);
-  prefsDisabledRef.current = prefs.disabled;
+  const prefsDisabledRef = useRef<boolean>(autoDisabled);
+  prefsDisabledRef.current = autoDisabled;
   const defaultSubIdRef = useRef<string | null>(defaultSubId);
   defaultSubIdRef.current = defaultSubId;
 
@@ -454,11 +456,11 @@ export function CinemaWebPlayer({
   useEffect(() => {
     if (manualSubSelectionRef.current && (selectedSubId === null || playableSubs.some((s) => s.id === selectedSubId))) return;
     manualSubSelectionRef.current = false;
-    const fallback = prefs.disabled ? null : defaultSubId;
+    const fallback = autoDisabled ? null : defaultSubId;
     if (fallback === selectedSubId) return;
     setSelectedSubId(fallback);
     setSubOffsetSec(loadSubOffsetForId(offsetKey(fallback)));
-  }, [playableSubs, selectedSubId, defaultSubId, prefs.disabled, offsetKey]);
+  }, [playableSubs, selectedSubId, defaultSubId, autoDisabled, offsetKey]);
 
   // Honor explicit subtitle switch requests initiated from the parent detail sheet
   const lastAppliedSubSelectionSeqRef = useRef<number>(0);
@@ -1577,19 +1579,29 @@ export function CinemaWebPlayer({
                         <span>关闭字幕</span>
                         {!selectedSub && <Check size={16} aria-hidden="true" className="text-[var(--m2-accent-text)]"/>}
                       </button>
-                      {(moreSubtitles ? playableSubs : quickTracks).map((sub,i) => (
+                      {(moreSubtitles ? playableSubs : quickTracks).map((sub, idx, list) => {
+                        const baseName = subtitleLabel(sub);
+                        const sameLabel = moreSubtitles && !sub.versionLabel && list.filter(item => subtitleLabel(item) === baseName).length > 1;
+                        const rankSame = sameLabel ? list.slice(0, idx + 1).filter(item => subtitleLabel(item) === baseName).length : 0;
+                        const rawEmbeddedName = sub.embedded && sub.displayTitle && sub.displayTitle !== baseName ? sub.displayTitle : "";
+                        const primaryName = sameLabel
+                          ? (sub.embedded ? (rawEmbeddedName || `${baseName} · 轨道 ${rankSame}`) : `${baseName} #${rankSame}`)
+                          : baseName;
+                        return (
                         <button key={sub.id} type="button" aria-pressed={selectedSubId===sub.id}
                           onClick={()=>{selectSubtitle(sub.id);setSubtitleOpen(false);}}
                           className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--m2-paper-3)]">
-                          <span className="min-w-0 flex-1 truncate">{subtitleLabel(sub)}</span>
-                          {moreSubtitles && <span className="truncate text-xs text-[var(--m2-ink-2)]">
-                            {sub.embedded ? "内嵌" : sub.source==="drive" ? "随片" : "外挂"}
-                            {sub.embedded ? ` · 轨道 ${i+1}` : ` · ${sub.ext.toUpperCase()}${sub.displayTitle.match(/ #\d+$/)?.[0] ?? ""}`}
-                            {sub.isForced ? " · 强制" : sub.isHearingImpaired ? " · 听障" : ""}{sub.userDefault?" · 默认":""}
-                          </span>}
+                          <span className="min-w-0 flex-1">
+                            <span className="block font-medium">{primaryName}{moreSubtitles && !sub.embedded ? ` · ${sub.ext.toUpperCase()}` : ""}</span>
+                            {moreSubtitles && <small className="mt-1 block break-words text-xs text-[var(--m2-ink-2)]">
+                              {[sub.embedded ? "内嵌" : sub.source === "drive" ? "随片" : sub.origin === "cinema" ? "影院共享" : "本机",
+                                sub.versionLabel, sub.isForced && "强制", sub.isHearingImpaired && "听障",
+                                sub.cinemaPreferred ? "影院首选" : sub.userDefault && "本机首选"].filter(Boolean).join(" · ")}
+                            </small>}
+                          </span>
                           {selectedSubId===sub.id && <Check size={16} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true"/>}
                         </button>
-                      ))}
+                      );})}
                       {!moreSubtitles && <button type="button" onClick={()=>setMoreSubtitles(true)}
                         className="mt-1 flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[var(--m2-ink-2)] hover:bg-[var(--m2-paper-3)]">
                         <span>更多字幕</span><ChevronRight size={16} aria-hidden="true"/>

@@ -115,7 +115,7 @@ function PersistentShell({
           {children}
         </CinemaShellFrame>
         <DualSearchModal />
-        <MediaDetailSheet />
+        <MediaDetailSheet subtitleRevision={summary?.subtitleRevision} />
       </CinemaOverlayProvider>
     </CinemaPersistentContext.Provider>
   );

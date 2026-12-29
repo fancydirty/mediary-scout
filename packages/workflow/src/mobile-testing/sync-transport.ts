@@ -1,6 +1,6 @@
 import {
   MAX_DEVICE_LEASE_MS, MAX_GROUP_DEVICES, NATIVE_CONTROL_SESSION_MS, base64UrlToBytes, bytesToBase64Url, cinemaProofFields,
-  parseSubtitleQuery, readSubtitleUploadFrame, subtitleQueryKey, SYNC_ENVELOPE_OVERHEAD, type SubtitleUpload,
+  parseSubtitleQuery, readSubtitleUploadFrame, subtitleActivityKey, subtitleQueryKey, SYNC_ENVELOPE_OVERHEAD, type SubtitleUpload,
   cinemaRequestKey, cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery,
   resolveSyncOrigin, sha256Hex, type CinemaAccount, type CinemaKeys, type CinemaRoster, type CinemaSnapshot,
   type DeviceLeaseClaims, type SyncBatchWrite, type SyncCollection,
@@ -361,7 +361,7 @@ export function createInProcessSyncWorker(options: {
     const { incarnation } = cinema;
     const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
-    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, orderScopeVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
+    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, subtitleInteractionVersion: 1, orderScopeVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {
@@ -452,10 +452,11 @@ export function createInProcessSyncWorker(options: {
         } catch {
           return reject(400, "bad_request");
         }
-        if (row.logicalKey === subtitleQueryKey(device.slot)) {
+        if (row.logicalKey === subtitleQueryKey(device.slot) || row.logicalKey === subtitleActivityKey(device.slot)) {
           if (row.coll !== "setting") return forbidden();
           const q = parseSubtitleQuery(row.payload, subtitleHost, device.slot, serverTime);
-          if (row.deviceId !== device.slot || (!row.deleted && (!q || q.op === "upload"))) return forbidden();
+          if (row.deviceId !== device.slot || (!row.deleted && (!q || q.op === "upload" ||
+              (q.op === "wake") !== (row.logicalKey === subtitleActivityKey(device.slot))))) return forbidden();
         } else if (row.logicalKey === cueQueryKey(device.slot)) {
           if (!row.deleted && !parseCueQuery(row.payload?.value, cinema.ownerSlot!, serverTime)) return forbidden();
         } else if (!row.logicalKey.startsWith("personal:" + device.slot + ":")) return forbidden();

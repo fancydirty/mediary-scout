@@ -45,6 +45,7 @@ import type { EpisodeCopyBindingSource } from "./episode-binding.js";
 import {
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
+  preferredCinemaSubtitleId,
   subtitleDefaultsSettingKey,
 } from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
@@ -756,15 +757,16 @@ async function loadLocalSubtitlesForItem(
       return { ok: true, subtitles };
     }
     let preferredSubtitleId: string | undefined;
-    try {
+    const cinemaPreferred = await preferredCinemaSubtitleId(repo, subtitles).catch(() => undefined);
+    if (cinemaPreferred) {
+      preferredSubtitleId = cinemaPreferred;
+    } else {
       const rawDefaults = await repo.getAccountSetting(
         input.accountId,
         subtitleDefaultsSettingKey(input.mediaType, input.tmdbId),
-      );
+      ).catch(() => undefined);
       const defaults = parseSubtitleDefaultsMap(rawDefaults);
       preferredSubtitleId = defaults[normalizeSubtitleScopeKey(input.seasonNumber, input.episodeCode)];
-    } catch {
-      // Best-effort: fallback to heuristic default if reading account_settings fails.
     }
     return {
       ok: true,

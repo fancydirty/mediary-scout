@@ -540,7 +540,7 @@ local function trackName(t)
     if t.title~="" then return t.title end
     if lang then return lang end
     if t.lang~="" and t.lang~="und" then return t.lang end
-    return (t.choiceId:sub(1,1)=="s" and "字幕 " or "音轨 ")..id
+    return t.choiceId:sub(1,1)=="s" and (t.external and "外挂字幕" or "内嵌字幕") or "音轨 "..id
 end
 local function indexEpisodes()
     seasonList, episodesBySeason, episodeIndexBySeason = {}, {}, {}
@@ -602,6 +602,7 @@ local function rowsFor(name)
                 local detail=sub and (subSourceLabels[t.source] or (t.external and "随片" or "内嵌")) or codec
                 local more=sub and codec or t.channels
                 if more~="" then detail=detail..(detail=="" and "" or " · ")..more end
+                if sub and t.versionLabel and t.versionLabel~="" then detail=detail.." · "..t.versionLabel end
                 rows[#rows+1]={label=trackName(t),detail=detail,selected=id==selected,id=id}
             end
         end
@@ -695,11 +696,12 @@ local function menuPanel()
     local count=rowCount+(name=="sub" and 3 or 0)
     menu.focus=clamp(menu.focus,1,max(1,count))
     local first=clamp(menu.first,1,max(1,rowCount-visibleRows+1))
-    if menu.focus<=rowCount then
+    if menu.keyMode and menu.focus<=rowCount then
         if menu.focus<first then first=menu.focus end
         if menu.focus>=first+visibleRows then first=menu.focus-visibleRows+1 end
     end
-    menu.first, menu.visible, menu.count = first, visibleRows, count
+    menu.first, menu.visible, menu.rowCount = first, visibleRows, rowCount
+    menu.maxFirst=max(1,rowCount-visibleRows+1)
     local last=min(first+visibleRows-1,rowCount)
     local thumbs
     if isEpisode and not pending then
@@ -716,7 +718,7 @@ local function menuPanel()
         local fg=on and green or white
         if on then box(x+14,ry,w-28,rowH,12,"37E386",.126)
         elseif hover==id then box(x+14,ry,w-28,rowH,12,white,.073) end
-        if menu.keyboard and menu.focus==i then outline(x+14,ry,w-28,rowH,12,"C9F4E0",.9,1.45) end
+        if menu.keyMode and menu.focus==i then outline(x+14,ry,w-28,rowH,12,"C9F4E0",.9,1.45) end
         local tx=x+26
         if row.ed then
             brand(tx+12,cy,row.ed,13)
@@ -733,7 +735,17 @@ local function menuPanel()
     end
     if rowCount>visibleRows then
         local rail=visibleRows*rowH
-        box(x+w-7,y+header+rail*(first-1)/rowCount,2.5,rail*visibleRows/rowCount,1.25,muted,.7)
+        local hot=hover=="scroll" or drag and drag.action=="scroll"
+        local width=hot and 6 or 4
+        local thumb=min(rail,max(28/min(scale,1),rail*visibleRows/rowCount))
+        local travel=rail-thumb
+        local top=y+header+travel*(first-1)/(menu.maxFirst-1)
+        box(x+w-8-width/2,top,width,thumb,width/2,hot and green or muted,hot and .94 or .72)
+        -- Hit test after the rows. Keep at least 16 physical pixels even at
+        -- minimum window size. The visual thumb never covers the checkmark.
+        local zone=max(18,16/scale)
+        addHit("scroll",x+w-zone,y+header,zone,rail,"scroll",
+            {owner=menu,top=top,thumb=thumb,travel=travel,start=y+header})
     end
     if name=="sub" then
         local fy=y+h-footer
@@ -745,7 +757,7 @@ local function menuPanel()
             local id="delay"..i
             local bx,by=x+b[1],fy+b[2]
             box(bx,by-15,b[3],30,9,white,hover==id and .14 or i==3 and 0 or .064)
-            if menu.keyboard and menu.focus==rowCount+i then outline(bx,by-15,b[3],30,9,white,.84,1.3) end
+            if menu.keyMode and menu.focus==rowCount+i then outline(bx,by-15,b[3],30,9,white,.84,1.3) end
             text(bx+b[3]/2,by,b[4],12,i==3 and green or white,false,5)
             addHit(id,bx,by-16,b[3],32,"delay",b[5])
         end
@@ -854,7 +866,7 @@ render=function()
 end
 invalidate=function()
     if not visible or tick or stopped then return end
-    tick=mp.add_timeout(max(0,1/30-(mp.get_time()-lastFrame)),guarded(render))
+    tick=mp.add_timeout(max(0,1/(menu and 60 or 30)-(mp.get_time()-lastFrame)),guarded(render))
 end
 local function readCacheRate()
     local rate=mp.get_property_number("cache-speed")
@@ -953,7 +965,7 @@ local function sendIntent(kind,id)
 end
 local function closeMenu()
     if confirmation then sendIntent("cancel",confirmation.id) end
-    menu,hover=nil,nil
+    menu,hover,drag,press=nil,nil,nil,nil
     wake()
 end
 setMenu=function(name,keyboard)
@@ -961,7 +973,8 @@ setMenu=function(name,keyboard)
     if menu and (menu.name==name or menu.name=="confirm") then closeMenu(); return end
     local ep=current(scene.episodes,scene.selection.episode)
     local season=ep and ep.season or 1
-    menu={name=name,focus=1,keyboard=keyboard or false,first=1,season=season}
+    drag,press=nil,nil
+    menu={name=name,focus=1,keyMode=keyboard==true,first=1,season=season,delta=0}
     if name=="episode" then
         local map=episodeIndexBySeason[season]
         menu.focus=(map and map[scene.selection.episode]) or 1
@@ -1038,14 +1051,27 @@ local function move(step)
     local count
     if menu.name=="episode" then count=#(episodesBySeason[menu.season] or {})
     else count=#rowsFor(menu.name)+(menu.name=="sub" and 3 or 0) end
-    if count>0 then menu.focus=((menu.focus+step-1)%count)+1 end
-    menu.keyboard=true
+    if count==0 then return end
+    if not menu.keyMode and menu.visible then
+        -- Enter keyboard mode from the visible page, never jump to a
+        -- previously focused off-screen row or a delay control.
+        local last=menu.first+menu.visible-1
+        if menu.focus<menu.first or menu.focus>last then
+            menu.focus=step>0 and menu.first-1 or last+1
+        end
+    end
+    -- Keep the existing keyboard cycle for version and action pickers.
+    -- A scroll event never calls this function.
+    if menu.name=="episode" or menu.name=="sub" then menu.focus=clamp(menu.focus+step,1,count)
+    else menu.focus=((menu.focus+step-1)%count)+1 end
+    menu.keyMode,menu.delta=true,0
     hover=nil
 end
 local function changeSeason(n)
-    menu.season,menu.first,menu.focus=n,1,1
+    menu.season,menu.delta=n,0
     local map=episodeIndexBySeason[n]
     menu.focus=(map and map[scene.selection.episode]) or 1
+    menu.first=max(1,menu.focus-1)
 end
 local function cycleSub()
     local list={}
@@ -1090,7 +1116,14 @@ act=function(action,arg,keyboard)
     elseif action=="season" and menu then changeSeason(arg)
     elseif action=="delay" then changeDelay(arg)
     elseif action=="move" then move(arg)
-    elseif action=="enter" and menu then applyRow(menu.focus)
+    elseif action=="enter" and menu then
+        if not menu.keyMode then
+            local rows=rowsFor(menu.name)
+            menu.focus=clamp(menu.first or 1,1,max(1,#rows))
+            menu.keyMode=true
+        else
+            applyRow(menu.focus)
+        end
     elseif action=="play" then
         if scene.selection.finished then sendIntent("replay",scene.selection.episode)
         else mp.commandv("cycle","pause") end
@@ -1119,11 +1152,29 @@ local function volumeAt(d)
     mp.set_property_number("volume",floor(percent(d)*100+.5))
     if props.mute then mp.set_property_bool("mute",false) end
 end
+local function dragScroll(d)
+    local rail=d.arg
+    if menu~=rail.owner or rail.travel<=0 then return end
+    local fraction=clamp((props.my-rail.start-d.grab)/rail.travel,0,1)
+    menu.first=1+floor(fraction*(menu.maxFirst-1)+.5)
+    menu.keyMode=false
+end
 mouse=function(event)
     local b=setPoint()
     if event.event=="down" or event.event=="press" then
         press=b or {id="outside",action="close"}
-        if b and (b.action=="timeline" or b.action=="volume") then
+        if menu then menu.keyMode=false end
+        if b and b.action=="scroll" and b.arg.owner==menu then
+            local offset=props.my-b.arg.top
+            menu.delta=0
+            if offset>=0 and offset<=b.arg.thumb then
+                drag=b
+                drag.grab=offset
+            else
+                menu.first=clamp(menu.first+(offset<0 and -1 or 1)*menu.visible,1,menu.maxFirst)
+                press=nil
+            end
+        elseif b and (b.action=="timeline" or b.action=="volume") then
             drag=b
             if b.action=="volume" then volumeAt(b) end
         end
@@ -1134,6 +1185,7 @@ mouse=function(event)
         if p and not event.canceled then
             if d and d.action=="timeline" then
                 mp.commandv("seek",percent(d)*d.arg.duration,"absolute+exact")
+            elseif d and d.action=="scroll" then dragScroll(d)
             elseif d then volumeAt(d)
             elseif (b and p.id==b.id) or (not b and p.id=="outside") then act(p.action,p.arg,false) end
         end
@@ -1158,14 +1210,26 @@ local function pointer()
     local b=setPoint()
     hover=b and b.id
     if drag and drag.action=="volume" then volumeAt(drag) end
-    if menu and b and b.action=="row" then menu.focus=b.arg; menu.keyboard=false end
-    if menu then menu.keyboard=false end
+    if drag and drag.action=="scroll" then dragScroll(drag) end
+    if menu then menu.keyMode=false end
     bindMouse(menu or b or press or drag)
     wake()
 end
-local function wheel(dir)
-    if menu and menu.name~="keys" and menu.name~="stats" then move(dir)
-    else mp.commandv("add","volume",-dir*3) end
+local function wheel(dir,event)
+    if event and (event.canceled or event.event=="up") then return end
+    local amount=math.abs(event and tonumber(event.scale) or 1)
+    if menu and menu.name~="keys" and menu.name~="stats" then
+        if drag then return end
+        menu.keyMode=false
+        if menu.delta*dir<0 then menu.delta=0 end
+        menu.delta=menu.delta+amount*dir
+        local steps=floor(math.abs(menu.delta)+.000001)
+        if steps>0 then
+            menu.first=clamp(menu.first+dir*steps,1,menu.maxFirst or 1)
+            menu.delta=menu.delta-dir*steps
+            hover=nil
+        end
+    else mp.commandv("add","volume",-dir*3*amount) end
     wake()
 end
 local function bind()
@@ -1189,8 +1253,9 @@ local function bind()
         if not drag then props.mx,props.my=-1,-1; bindMouse(false) end
         invalidate()
     end))
-    mp.add_forced_key_binding("WHEEL_UP","cinema-up",guarded(function() wheel(-1) end))
-    mp.add_forced_key_binding("WHEEL_DOWN","cinema-down",guarded(function() wheel(1) end))
+    local wheelFlags={complex=true,scalable=true}
+    mp.add_forced_key_binding("WHEEL_UP","cinema-up",guarded(function(e) wheel(-1,e) end),wheelFlags)
+    mp.add_forced_key_binding("WHEEL_DOWN","cinema-down",guarded(function(e) wheel(1,e) end),wheelFlags)
 end
 local function activate()
     active=true

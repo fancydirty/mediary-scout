@@ -46,7 +46,7 @@ describe("cinema protocol", () => {
       const label = cinemaLabel(bad);
       expect(label).not.toMatch(/[{}\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u206f]/);
       expect(Array.from(label).length).toBeLessThanOrEqual(80);
-      expect(displayTracks([{ id: 77, title: bad, type: "sub" }])[0]?.title).toBe(cinemaLabel(bad, 52));
+      expect(displayTracks([{ id: 77, title: bad, type: "sub" }])[0]?.title).toBe("");
     }), { seed: 3002 });
     expect(cinemaLabel("一{\\b1}集\\N片尾")).toBe("一｛＼b1｝集＼N片尾");
   });

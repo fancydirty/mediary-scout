@@ -1,7 +1,11 @@
+import { safeSubtitleLabel, subtitleRelease, type SubtitleHints } from "@media-track/workflow/sync";
+import { withSubtitleReceipt } from "../../../../lib/subtitle-receipt";
+import { subtitleSearchResponse } from "../../../../lib/subtitle-stream";
+import { displayHit, subtitleSecrets } from "../../../../lib/sync/subtitle-delegation";
 import {
   exactSubtitleTarget, localSubtitleConfig, searchSubtitleSources, subtitleCapabilities, subtitleError, subtitleTracks,
 } from "../../../../lib/subtitle-service";
-import { mediaSignal, subtitleRoot, wakeProgressSync } from "../../../../lib/sync/v2-access";
+import { managedFor, mediaSignal, subtitleRoot, wakeProgressSync } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   CONNECTOR_SYNTHETIC_MAX_ID,
@@ -12,6 +16,7 @@ import {
   XUNLEI_SYNTHETIC_MAX_ID,
   createSubtitleProviderFromConfig,
   ingestAssrtSubtitlePackage,
+  type AssrtCandidate,
   type SubtitleCandidateSource,
 } from "@media-track/workflow";
 import {
@@ -35,6 +40,14 @@ function parseCandidateSource(raw: unknown): SubtitleCandidateSource | null {
   return null;
 }
 
+function hintsFrom(release: unknown, preference: unknown): SubtitleHints {
+  const safe = typeof release === "string" && safeSubtitleLabel(release, 96) && subtitleRelease(release).label;
+  return {
+    ...(safe ? { release } : {}),
+    ...(preference === "hans" || preference === "hant" || preference === "bilingual" || preference === "en" ? { preference } : {}),
+  };
+}
+
 export async function GET(request: NextRequest) {
   await connection();
   const auth = await requireSubtitleApiAuth(request);
@@ -54,6 +67,8 @@ export async function GET(request: NextRequest) {
   const capabilities = await subtitleCapabilities(repository, auth.accountId, mediaType ?? "movie");
   if (signal.aborted) return subtitleError("partition_changed");
   if (capabilities.availability !== "ready") return subtitleError(capabilities.availability);
+  const hints = hintsFrom(params.get("release"), params.get("preference"));
+  const stream = request.headers.get("accept") === "application/x-ndjson";
   if (capabilities.lookupMode === "host") {
     if (!isSameOriginMutation(request)) return subtitleError("restricted");
     const target = tmdbId && mediaType && exactSubtitleTarget(tmdbId, mediaType, seasonNumber, episodeNumber);
@@ -61,28 +76,42 @@ export async function GET(request: NextRequest) {
         (params.has("episodeNumber") && !episodeNumber) || (params.has("episodeCode") && params.get("episodeCode") !== target.episodeCode)) {
       return subtitleError("invalid_target");
     }
-    try {
-      return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: "search", query: keyword }, signal);
-    } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+    return subtitleSearchResponse(stream, signal, async (bound, progress) => {
+      try {
+        return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: "search", query: keyword, ...hints,
+          ...(progress ? { onProgress: page => progress({ candidates: page.candidates, pending: page.pending! }) } : {}) }, bound);
+      } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+    });
   }
   if (!capabilities.canConfigureSources) return subtitleError("restricted");
   const cfg = await localSubtitleConfig(repository, auth.accountId);
-  let candidates: Awaited<ReturnType<typeof searchSubtitleSources>>["candidates"];
-  let issue: Awaited<ReturnType<typeof searchSubtitleSources>>["issue"];
-  try {
-    ({ candidates, issue } = await searchSubtitleSources({
-      ...cfg, ...(tmdbId ? { tmdbId } : {}), ...(mediaType ? { mediaType } : {}),
-      ...(seasonNumber !== null ? { seasonNumber } : {}), ...(episodeNumber ? { episodeNumber } : {}),
-    }, keyword, signal));
-  } catch (error) {
-    if (signal.aborted) return subtitleError("partition_changed");
-    const code = subtitleRequestFailure(error);
-    return subtitleError(code === "unavailable" ? "source_failed" : code);
+  function present(rows: AssrtCandidate[]) {
+    const secrets = subtitleSecrets(cfg, rows);
+    return rows.map(candidate => {
+      const { ref: _ref, ...display } = displayHit("", candidate, secrets, hints);
+      return { ...display, id: candidate.id, ...(candidate.externalId ? { externalId: candidate.externalId } : {}) };
+    });
   }
-  if (signal.aborted) return subtitleError("partition_changed");
-  if (issue && !candidates.length) return subtitleError(issue);
-  return NextResponse.json({ candidates, capabilities, ...(issue ? { warning: "部分字幕来源未能完成查询。" } : {}) },
-    { headers: SUBTITLE_NO_STORE });
+  return subtitleSearchResponse(stream, signal, async (bound, progress) => {
+    try {
+      const seen: AssrtCandidate[] = [];
+      const { candidates, issue } = await searchSubtitleSources({
+        ...cfg, ...(tmdbId ? { tmdbId } : {}), ...(mediaType ? { mediaType } : {}),
+        ...(seasonNumber !== null ? { seasonNumber } : {}), ...(episodeNumber ? { episodeNumber } : {}),
+      }, keyword, bound, hints, progress ? (batch, pending) => {
+        seen.push(...batch);
+        progress({ candidates: present(seen), pending });
+      } : undefined);
+      if (bound.aborted) return subtitleError("partition_changed");
+      if (issue && !candidates.length) return subtitleError(issue);
+      return NextResponse.json({ candidates: present(candidates), capabilities, ...(issue ? { warning: "部分字幕来源未能完成查询。" } : {}) },
+        { headers: SUBTITLE_NO_STORE });
+    } catch (error) {
+      if (bound.aborted) return subtitleError("partition_changed");
+      const code = subtitleRequestFailure(error);
+      return subtitleError(code === "unavailable" ? "source_failed" : code);
+    }
+  });
 }
 
 export async function POST(request: NextRequest) {
@@ -92,8 +121,9 @@ export async function POST(request: NextRequest) {
   const repository = getWorkflowRepository();
   const denial = await subtitleDenial(repository, request);
   if (denial) return denial;
-  const signal = mediaSignal(repository, request.signal);
-
+  // A lost browser connection must not cancel an already approved write.
+  // Partition changes still abort it immediately.
+  const mutationSignal = managedFor(repository)?.signal ?? AbortSignal.timeout(70_000);
   let body: Record<string, unknown>;
   try {
     const rawBody = await readBoundedBodyBytes(request, MAX_ASSRT_JSON_BODY_BYTES);
@@ -115,10 +145,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const inspecting = body.op === "versions";
+  if (body.op !== undefined && !inspecting) return subtitleError("invalid_target");
+  const requestId = inspecting ? null : request.headers.get("X-Mediary-Subtitle-Request");
+  const signal = requestId ? mutationSignal : mediaSignal(repository, request.signal);
   const candidateId = parsePositiveInt(body["candidateId"]);
   const tmdbId = parsePositiveInt(body["tmdbId"]);
   const mediaType = parseSubtitleMediaType(body["mediaType"]);
   if (!tmdbId || !mediaType) return subtitleError("invalid_target");
+  const title = { accountId: auth.accountId, tmdbId, mediaType };
   const capabilities = await subtitleCapabilities(repository, auth.accountId, mediaType);
   if (signal.aborted) return subtitleError("partition_changed");
   if (capabilities.availability !== "ready") return subtitleError(capabilities.availability);
@@ -127,12 +162,16 @@ export async function POST(request: NextRequest) {
     const target = exactSubtitleTarget(tmdbId, mediaType, season, typeof body.episodeCode === "string" ? body.episodeCode : null);
     if (!target || (body.seasonNumber !== undefined && season === null) ||
         (body.episodeCode !== undefined && body.episodeCode !== target.episodeCode) || typeof body.ref !== "string" || !/^[\w-]{43}$/.test(body.ref) ||
-        Object.keys(body).some(k => !["tmdbId", "mediaType", "seasonNumber", "episodeCode", "ref"].includes(k))) {
+        Object.keys(body).some(k => !["tmdbId", "mediaType", "seasonNumber", "episodeCode", "ref", "op"].includes(k))) {
       return subtitleError("invalid_target");
     }
-    try {
-      return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: "import", ref: body.ref }, signal);
-    } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+    const ref = body.ref;
+    return withSubtitleReceipt(repository, title, requestId, body, async () => {
+      try {
+        return await delegatedSubtitleResponse(repository, auth.accountId, { ...target, op: inspecting ? "versions" : "import", ref,
+          ...(requestId ? { requestId } : {}) }, signal);
+      } catch (error) { return subtitleError(subtitleRequestFailure(error)); }
+    });
   }
   if (!capabilities.canConfigureSources) return subtitleError("restricted");
   if (!candidateId) {
@@ -203,79 +242,106 @@ export async function POST(request: NextRequest) {
   });
   if (!provider) return subtitleError("unconfigured");
 
-  let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
-  try {
-    const fetchFiles = () =>
-      provider.detailByCandidate({
-        id: candidateId,
+  const version = body.version;
+  if (version !== undefined && (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))) return subtitleError("invalid_target");
+  const hints = hintsFrom(body.release, body.preference);
+  return withSubtitleReceipt(repository, title, requestId, body, async () => {
+    let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
+    try {
+      const fetchFiles = () =>
+        provider.detailByCandidate({
+          id: candidateId,
+          source,
+          ...(externalId ? { externalId } : {}),
+          ...(filenameHint ? { filenameHint } : {}),
+        });
+      const files = await fetchFiles();
+      if (signal.aborted) {
+        return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
+      }
+      if (files.length === 0) {
+        return NextResponse.json(
+          { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
+          { status: 422, headers: SUBTITLE_NO_STORE },
+        );
+      }
+
+      const secrets = subtitleSecrets(subtitleCfg, [{ id: candidateId, source, ...(externalId ? { externalId } : {}), title: "", lang: "" }]);
+      const options = {
+        ...subtitleRoot(repository), repository,
+        signal,
+        accountId: auth.accountId,
+        tmdbId,
+        mediaType,
+        candidateId,
+        files,
         source,
-        ...(externalId ? { externalId } : {}),
-        ...(filenameHint ? { filenameHint } : {}),
-      });
-    const files = await fetchFiles();
-    if (signal.aborted) {
-      return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: SUBTITLE_NO_STORE });
-    }
-    if (files.length === 0) {
+        sourceRef: `${source}:${candidateId}`,
+        refreshFiles: fetchFiles,
+        ...(allowedSeasons ? { allowedSeasons } : {}),
+        ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
+        ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
+        ...(matchEpisodeCode ? { matchEpisodeCode } : {}),
+        version, preferredLanguage: hints.preference, release: hints.release, singleSelection: true,
+        publishedName: (fileName: string) => safeSubtitleLabel(fileName, 200) &&
+          !secrets.some(s => s && fileName.includes(s)) ? fileName : "外挂字幕." + fileName.split(".").pop(),
+      };
+      if (inspecting) {
+        const { versions } = await ingestAssrtSubtitlePackage({ ...options, inspectOnly: true });
+        if (!versions.length) return subtitleError("invalid_file");
+        const candidates = versions.map(v => {
+          const { ref: _ref, ...meta } = displayHit("", { id: candidateId, source, title: v.fileName, lang: v.language }, secrets, hints);
+          return { ...meta, version: v.id, id: candidateId, ...(externalId ? { externalId } : {}) };
+        });
+        return NextResponse.json({ ok: true, candidates }, { headers: SUBTITLE_NO_STORE });
+      }
+      result = await ingestAssrtSubtitlePackage(options);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "";
+      if (rawMsg.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")) {
+        return subtitleError("invalid_file");
+      }
       return NextResponse.json(
-        { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },
+        { ok: false, error: "导入字幕失败，请稍后重试" },
         { status: 422, headers: SUBTITLE_NO_STORE },
       );
     }
 
-    result = await ingestAssrtSubtitlePackage({
-      ...subtitleRoot(repository), repository,
-      signal,
-      accountId: auth.accountId,
-      tmdbId,
-      mediaType,
-      candidateId,
-      files,
-      source,
-      sourceRef: `${source}:${candidateId}`,
-      refreshFiles: fetchFiles,
-      ...(allowedSeasons ? { allowedSeasons } : {}),
-      ...(seasonNumber !== null ? { defaultSeasonNumber: seasonNumber, targetSeasonNumber: seasonNumber } : {}),
-      ...(targetEpisodeCode ? { targetEpisodeCode } : {}),
-      ...(matchEpisodeCode ? { matchEpisodeCode } : {}),
-    });
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : "";
-    if (rawMsg.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")) {
-      return subtitleError("invalid_file");
+    if (signal.aborted) return subtitleError("partition_changed");
+    const service = managedFor(repository);
+    let shared = false;
+    if (result.status === "succeeded" && result.savedSubtitles.length === 1) {
+      if (service?.attached && service.role === "host") {
+        shared = await service.preferSubtitle(result.savedSubtitles[0]!, true, signal).catch(() => false);
+      }
+      if (!shared) wakeProgressSync(repository, auth.accountId);
     }
+    let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
+    try {
+      const allRows = await subtitleTracks(repository, { accountId: auth.accountId, tmdbId, mediaType }, capabilities);
+      subtitlesPayload = allRows.map(serializeLocalSubtitle);
+    } catch {
+      subtitlesPayload = undefined;
+    }
+    const friendlyError = result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")
+      ? "这份字幕没有匹配的剧集或有效台词，请换一份。"
+      : result.error ? "该版本暂时无法导入，请重新查看版本或改选其他字幕。" : undefined;
     return NextResponse.json(
-      { ok: false, error: rawMsg || "导入字幕失败，请稍后重试" },
-      { status: 422, headers: SUBTITLE_NO_STORE },
+      {
+        ok: result.status === "succeeded",
+        ...(shared ? { scope: "cinema" } : service?.attached && result.status === "succeeded" ? { notice: "本机已收录，尚未确认影院共享。" } : {}),
+        ...(result.savedSubtitles.length === 1 ? { selectedId: result.savedSubtitles[0]!.id } : {}),
+        capabilities,
+        landedCount: result.landedCount,
+        deduplicatedCount: result.deduplicatedCount,
+        skippedCount: result.skippedCount,
+        episodes: result.episodes,
+        ...(result.warning ? { warning: result.warning } : {}),
+        ...(result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT") ? { code: "invalid_file" } : {}),
+        ...(friendlyError ? { error: friendlyError } : {}),
+        ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
+      },
+      { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
     );
-  }
-
-  if (signal.aborted) return subtitleError("partition_changed");
-  if (result.status === "succeeded") wakeProgressSync(repository, auth.accountId);
-  let subtitlesPayload: ReturnType<typeof serializeLocalSubtitle>[] | undefined;
-  try {
-    const allRows = await subtitleTracks(repository, { accountId: auth.accountId, tmdbId, mediaType }, capabilities);
-    subtitlesPayload = allRows.map(serializeLocalSubtitle);
-  } catch {
-    subtitlesPayload = undefined;
-  }
-  const friendlyError = result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")
-    ? "这份字幕没有匹配的剧集或有效台词，请换一份。"
-    : result.error;
-  return NextResponse.json(
-    {
-      ok: result.status === "succeeded",
-      ...(result.savedSubtitles.length === 1 ? { selectedId: result.savedSubtitles[0]!.id } : {}),
-      capabilities,
-      landedCount: result.landedCount,
-      deduplicatedCount: result.deduplicatedCount,
-      skippedCount: result.skippedCount,
-      episodes: result.episodes,
-      ...(result.warning ? { warning: result.warning } : {}),
-      ...(result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT") ? { code: "invalid_file" } : {}),
-      ...(friendlyError ? { error: friendlyError } : {}),
-      ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
-    },
-    { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
-  );
+  });
 }

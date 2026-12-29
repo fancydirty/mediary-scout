@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { NextRequest } from "next/server";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCOUNT_ID as accountId, type WorkflowRepository, subtitleDefaultsSettingKey, readLocalSubtitleFile,
+  DEFAULT_ACCOUNT_ID as accountId, type WorkflowRepository, subtitleDefaultsSettingKey, readLocalSubtitleFile, preferredCinemaSubtitleId,
 } from "@media-track/workflow";
 import { subtitleAnswerKey, subtitleQueryKey } from "@media-track/workflow/sync";
 import { addOrUpdateConnector, resetConnectorProbeRateLimitForTests } from "../connector-registry";
@@ -445,7 +445,12 @@ it("does not report published when a subtitle sync row is malformed or missing i
 it("keeps unpushed host subtitles labeled local/syncPending until Sync confirms publication (B2)", async () => {
   const { home } = await family();
   active = home.repo;
+  // Force a real unconfirmed interval even though a healthy host now
+  // publishes the chosen track during the upload rather than on the next tick.
+  const deferred = vi.spyOn(home.s, "preferSubtitle").mockResolvedValueOnce(false);
   const uploadRes = await send(movie, text, "host-pending.zh.srt");
+  expect(deferred).toHaveBeenCalledOnce();
+  deferred.mockRestore();
   expect(uploadRes.status).toBe(200);
   const uploadBody = await uploadRes.json();
   expect(uploadBody.ok).toBe(true);
@@ -536,3 +541,270 @@ it("rejects non-timed SRT and stub PGS on host local upload and online import wi
   expect(String(badOnlineBody.error)).toMatch(/有效台词|详情为空或暂时不可用/);
   expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
 }, 15000);
+
+it("P1 publishes one preferred hash to a fresh viewer, holds it to the right title and allows explicit clearing", async () => {
+  const { home, viewer, f } = await family();
+  const one = await (await send()).json();
+  const two = await (await send(movie, text.replace("测试台词", "第二份测试"), "movie.cht.srt")).json();
+  expect(one.selectedId).toBeTruthy();
+  expect(two.selectedId).not.toBe(one.selectedId);
+  const preferred = async () => (await (await details()).json()).subtitles.filter((row: {cinemaPreferred?: boolean}) => row.cinemaPreferred);
+  expect(await preferred()).toMatchObject([{ id: two.selectedId, userDefault: true }]);
+  expect((await patch(one.selectedId)).status).toBe(200);
+  expect(await preferred()).toMatchObject([{ id: one.selectedId }]);
+  const first = await viewer.repo.getLocalSubtitleById!({ accountId, id: one.selectedId });
+  expect(f.blobs.size).toBe(2);
+  await home.s.action({op:"check"});
+  const hostFiles = await home.repo.listAllLocalSubtitles!(accountId);
+  expect(await preferredCinemaSubtitleId(home.repo, hostFiles)).toBe(hostFiles.find(s=>s.sha256===first?.sha256)?.id);
+  const peer = test.device();
+  await peer.s.action({ op: "redeem", ticket: (await home.s.action({ op: "quick" })).quick!.ticket });
+  active = peer.repo;
+  const [remote] = await preferred();
+  expect(remote.id).not.toBe(one.selectedId);
+  expect((await peer.repo.getLocalSubtitleById!({ accountId, id: remote.id }))?.sha256).toBe(first?.sha256);
+  active = viewer.repo;
+  const bad = await viewer.s.requestSubtitle(accountId, { ...series, op: "prefer", sha256: first!.sha256, enabled: true },
+    new AbortController().signal);
+  expect(bad.status).toBe("error");
+  expect(await preferred()).toHaveLength(1);
+  const clear = await prefer(new NextRequest(url + "/" + one.selectedId, { method: "PATCH", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({isDefault:false}) }), params(one.selectedId));
+  expect(clear.status).toBe(200);
+  expect(await preferred()).toHaveLength(0);
+  expect(f.blobs.size).toBe(2);
+}, 20000);
+
+it("P1 returns fast candidates before a blocked source, and permits selection while search remains read-only", async () => {
+  const { home, viewer, requests } = await family(true);
+  await home.repo.setSetting("assrt_token", "assrt-test");
+  let finish!: () => void;
+  const blocked = new Promise<void>(resolve => { finish = resolve; });
+  vi.stubGlobal("fetch", async () => {
+    await blocked;
+    return Response.json({status: 0, sub:{subs:[{ id: 800462, native_name:"Unknown", videoname:"Film.2160p.WEB-DL.chs&eng.ass", lang:{desc:"简&英"} }]}});
+  });
+  const batches: unknown[] = [];
+  const original = test.transport.getMockImplementation()!;
+  const sync = home.s.action.bind(home.s);
+  const viewerSlot = await viewer.slot();
+  const jobs: Promise<unknown>[] = [];
+  test.transport.mockImplementation(async (input, init) => {
+    const response = await test.f.transport(input, init);
+    if (response.ok && String(input).endsWith("records:batch") &&
+        new Headers(init?.headers).get("X-Mediary-Device") === viewerSlot) {
+      jobs.push(sync({op:"sync"}));
+    }
+    return response;
+  });
+  const ctrl = new AbortController();
+  const query = viewer.s.requestSubtitle(accountId, { ...series, op: "search", query: "Show",
+    onProgress: (page: unknown) => { batches.push(page); } }, ctrl.signal);
+  try {
+    await vi.waitFor(() => expect(batches).toHaveLength(1), { timeout: 3300 });
+    expect(batches[0]).toMatchObject({status:"candidates",pending:1,candidates:[{lang:"简体中文"},{lang:"繁体中文"}]});
+    expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+    expect(requests.filter(r => r.path.endsWith("fetch"))).toHaveLength(0);
+  } finally {
+    finish();
+    await Promise.allSettled(jobs);
+    test.transport.mockImplementation(original);
+    if (!batches.length) ctrl.abort();
+    await query.catch(() => undefined);
+  }
+  const result = await query;
+  expect(result).toMatchObject({status:"candidates", candidates:[...(batches[0] as { candidates:unknown[] }).candidates,
+    expect.objectContaining({lang:"简英双语",source:"assrt"})]});
+  expect(JSON.stringify(result)).not.toMatch(/不知道|unknown|未标注语言|字幕 \d|private_item_key|127\.0\.0\.1/i);
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+},12000);
+
+it("P1 recovers a slow import by requestId, never posts it twice and never crosses target or epoch", async () => {
+  const { home, requests, f } = await family(true);
+  const found = await (await lookup()).json();
+  const id = (await import("@media-track/workflow/sync")).installationNonce();
+  const action = (target: object) => select(new NextRequest(url + "/assrt", { method: "POST",
+    headers: { ...headers, "X-Mediary-Subtitle-Request":id }, body: JSON.stringify({ ...target, ref:found.candidates[0].ref }) }));
+  const first = await (await action(series)).json();
+  expect(first.selectedId).toBeTruthy();
+  const after = f.box.nextSeq;
+  const receipt = await list(new NextRequest(url + "?tmdbId=43&mediaType=tv&requestId=" + id, { headers }));
+  expect(await receipt.json()).toMatchObject({ ok:true, selectedId:first.selectedId, requestId:id });
+  expect(await (await action(series)).json()).toMatchObject({ ok:true, selectedId:first.selectedId });
+  expect((await action(movie)).ok).toBe(false);
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(1);
+  expect(requests.filter(row => row.path === "/subtitles/fetch")).toHaveLength(1);
+  expect(f.box.nextSeq).toBe(after);
+},12000);
+
+it("P1 a slow source cannot hold an import behind the old search or republish stale results", async () => {
+  const {home,viewer,requests,f,slot}=await family(true);
+  await home.repo.setSetting("assrt_token","test-token");
+  let complete!: () => void;
+  const wait = new Promise<void>(resolve=>{complete=resolve;});
+  vi.stubGlobal("fetch", async () => {
+    await wait;
+    return Response.json({status:0,sub:{subs:[{id:123,native_name:"Film.zh.srt"}]}});
+  });
+  const jobs: Promise<unknown>[]=[];
+  await home.s.action({ op:"check" });
+  const service = home.s as unknown as { pullSubtitleRequests(direct:boolean):Promise<void> };
+  test.transport.mockImplementation(async (url,init)=>{
+    const response=await f.transport(url,init);
+    if(response.ok && String(url).endsWith("records:batch") && new Headers(init?.headers).get("X-Mediary-Device")===slot) {
+      jobs.push(service.pullSubtitleRequests(true));
+    }
+    return response;
+  });
+  const ctrl=new AbortController();
+  let chosen:string|undefined;
+  const searching=viewer.s.requestSubtitle(accountId,{...series, op:"search", query:"Show",onProgress:page=>{
+    chosen=page.candidates[0]?.ref;ctrl.abort();
+  }},ctrl.signal).catch(()=>null);
+  try{
+    await vi.waitFor(()=>expect(chosen).toBeTruthy(),{timeout:3500});
+    const saved=await viewer.s.requestSubtitle(accountId,{...series,op:"import",ref:chosen!},AbortSignal.timeout(4000));
+    expect(saved.status).toBe("published");
+    expect(requests.filter(r=>r.path==="/subtitles/fetch")).toHaveLength(1);
+    expect(f.blobs.size).toBe(1);
+  }finally{
+    complete();
+    ctrl.abort();
+    await searching;
+    await Promise.allSettled(jobs);
+  }
+  await home.s.action({op:"sync"});
+  const prior=await home.repo.getSyncStateRecord!({accountId,coll:"setting",logicalKey:subtitleAnswerKey(slot)});
+  expect(JSON.parse(JSON.parse(prior!.envelopeJson).payload.value).status).toBe("published");
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(1);
+},12000);
+
+it("P1 authenticated poke and regular host tick converge on one search and one import", async () => {
+  const { home, viewer, requests, slot, f } = await family(true);
+  const { openSyncRecord, subtitlePokeProof, subtitleActivityKey } = await import("@media-track/workflow/sync");
+  await home.s.action({op:"check"});
+  const { grant } = await (viewer.s as unknown as { context():Promise<{grant:import("@media-track/workflow/sync").DeviceGrant}> }).context();
+  const target = home.s.subtitleHost!;
+  const ids = new Set<string>();
+  const ticks:Promise<unknown>[] = [];
+  let first = Infinity;
+  let started = 0;
+  test.transport.mockImplementation(async (url, init) => {
+    const device = new Headers(init?.headers).get("X-Mediary-Device");
+    if (device===target.hostId && started && String(url).includes("/v2/changes")) first=Math.min(first,performance.now()-started);
+    const response = await f.transport(url,init);
+    if (device===slot && response.ok && String(url).endsWith("records:batch")) {
+      const {items} = JSON.parse(String(init?.body));
+      for (const item of items) {
+        const opened = await openSyncRecord<{value:string}>(grant.keys,{...item,rev:item.expectedRev+1});
+        if (opened.deleted || ![subtitleQueryKey(slot),subtitleActivityKey(slot)].includes(opened.logicalKey)) continue;
+        const {requestId} = JSON.parse(opened.payload!.value);
+        const proof = await subtitlePokeProof(grant.keys,target,slot,requestId,viewer.s.estimatedServerNow());
+        ids.add(requestId);
+        started=performance.now();
+        expect(await home.s.receiveSubtitlePoke(proof)).toBe(true);
+        expect(await home.s.receiveSubtitlePoke(proof)).toBe(true);
+      }
+    }
+    return response;
+  });
+  await viewer.s.openSubtitlePanel(accountId,series);
+  await vi.waitFor(() => expect(first).toBeLessThan(100), { timeout:1500, interval:10 });
+  const pending = lookup();
+  await vi.waitFor(() => expect(ids.size).toBe(2));
+  ticks.push(home.s.action({op:"sync"}));
+  const found = await (await pending).json();
+  expect(found.candidates).toHaveLength(2);
+  const selecting = pick(found.candidates[0].ref);
+  await vi.waitFor(() => expect(ids.size).toBe(3));
+  ticks.push(home.s.action({op:"sync"}));
+  expect(await (await selecting).json()).toMatchObject({ok:true,landedCount:1});
+  await Promise.all(ticks);
+  expect(requests.filter(r=>r.path==="/subtitles/search")).toHaveLength(1);
+  expect(requests.filter(r=>r.path==="/subtitles/fetch")).toHaveLength(1);
+  expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(1);
+  expect(f.blobs.size).toBe(1);
+},15000);
+
+it.each(["best","explicit"] as const)("P1 shows one eight-version package and publishes one %s choice to R2", async mode => {
+  const {home, viewer, f} = await family();
+  const { AssrtSubtitleProvider } = await import("@media-track/workflow");
+  const {installationNonce}=await import("@media-track/workflow/sync");
+  await home.repo.setSetting("assrt_token", "test-assrt");
+  await home.s.action({op:"sync"});
+  await viewer.s.action({op:"check"});
+  const searchSource=vi.spyOn(AssrtSubtitleProvider.prototype,"search").mockResolvedValue([{
+    id:800462, title:"Thunderbolts.2025.2160p.AMZN.WEB-DL.zip", lang:"简 繁 双语", versions:8,
+  }]);
+  const detailSource=vi.spyOn(AssrtSubtitleProvider.prototype,"detail").mockResolvedValue(
+    ["chs","cht","chs&eng","cht&eng"].flatMap((tag,i)=>["BluRay","AMZN.WEB-DL"].map((medium,j)=>({
+      filename:`Thunderbolts.2025.${medium}.${tag}.srt`,url:"",
+      inlineText:`1\n00:00:01,000 --> 00:00:02,000\n${i%2===0?"他们来了":"他們來了"}${i}${j}${i>1?"\nThey are here.":""}\n`,
+    }))));
+  try {
+    const response=await search(new NextRequest(url+"/assrt?mediaType=movie&tmdbId=42&release=AMZN.WEB-DL&q=Thunderbolts",
+      {headers:{...headers,accept:"application/x-ndjson"}}));
+    const found=JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+    expect(found).toMatchObject({candidates:[{versions:8,format:"zip"}]});
+    const root=found.candidates[0].ref;
+    const request=async (ref:string, inspect=false) => {
+      const response=await select(new NextRequest(url+"/assrt",{method:"POST",
+        headers:{...headers,"Content-Type":"application/json","X-Mediary-Subtitle-Request":installationNonce()},
+        body:JSON.stringify({...movie,ref,...(inspect?{op:"versions"}:{})})}));
+      return response.json();
+    };
+    const versions=await request(root,true);
+    expect(versions.candidates).toHaveLength(8);
+    expect(versions.candidates[0]).toMatchObject({lang:"简英双语",matched:true,format:"srt"});
+    expect(f.blobs.size).toBe(0);
+    expect(await home.repo.listAllLocalSubtitles!(accountId)).toHaveLength(0);
+    const explicit=versions.candidates.find((v:{lang:string;title:string})=>v.lang==="繁体中文"&&v.title.includes("BluRay"));
+    const imported=await request(mode==="best"?root:explicit.ref);
+    expect(imported).toMatchObject({ok:true,scope:"cinema",landedCount:1,subtitles:[{cinemaPreferred:true}]});
+    const records=await home.repo.listAllLocalSubtitles!(accountId);
+    expect(records).toHaveLength(1);
+    expect(records[0]?.fileName).toContain(mode==="best"?"AMZN.WEB-DL.chs&eng.srt":"BluRay.cht.srt");
+    expect(f.blobs.size).toBe(1);
+    expect(detailSource).toHaveBeenCalledTimes(2);
+  } finally {searchSource.mockRestore();detailSource.mockRestore();}
+},15000);
+
+it("P1 a host upload confirms the shared SHA before publishing it to other players", async () => {
+  const {home,viewer,f}=await family();
+  active=home.repo;
+  const body=await (await send(movie,text,"film.chs.srt")).json();
+  expect(body).toMatchObject({ok:true,scope:"cinema",landedCount:1,subtitles:[{cinemaPreferred:true}]});
+  expect(f.blobs.size).toBe(1);
+  await viewer.s.action({op:"check"});
+  active=viewer.repo;
+  const payload=await (await details()).json();
+  expect(payload.subtitles).toMatchObject([{cinemaPreferred:true,userDefault:true,origin:"cinema"}]);
+},10000);
+
+it("P1 replays HTTP 200 for completed multi-episode receipts without selectedId and HTTP 507 for terminal quota errors", async () => {
+  const { home } = await family();
+  active = home.repo;
+  const { installationNonce } = await import("@media-track/workflow/sync");
+  const { withSubtitleReceipt } = await import("../subtitle-receipt");
+  const title = { accountId, tmdbId: 43, mediaType: "tv" as const };
+
+  const multiId = installationNonce();
+  const initial = await withSubtitleReceipt(home.repo, title, multiId, { op: "season_zip" }, async () =>
+    Response.json({ ok: true, landedCount: 2, deduplicatedCount: 0, skippedCount: 1 }, { status: 200 }),
+  );
+  expect(initial.status).toBe(200);
+  const replayed = await list(new NextRequest(`${url}?tmdbId=43&mediaType=tv&requestId=${encodeURIComponent(multiId)}`));
+  expect(replayed.status).toBe(200);
+  expect(await replayed.json()).toMatchObject({ ok: true, requestId: multiId, landedCount: 2, skippedCount: 1 });
+
+  const quotaId = installationNonce();
+  const failed = await withSubtitleReceipt(home.repo, title, quotaId, { op: "quota_hit" }, async () =>
+    Response.json({ ok: false, code: "quota", error: "满" }, { status: 507 }),
+  );
+  expect(failed.status).toBe(507);
+  const replayedErr = await list(new NextRequest(`${url}?tmdbId=43&mediaType=tv&requestId=${encodeURIComponent(quotaId)}`));
+  expect(replayedErr.status).toBe(507);
+  const errJson = await replayedErr.json();
+  expect(errJson).toMatchObject({ ok: false, code: "quota" });
+  expect(errJson.pending).toBeUndefined();
+}, 10000);

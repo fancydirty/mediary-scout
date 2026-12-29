@@ -13,6 +13,7 @@ export {
 export * from "./cinema-records.js";
 export * from "./subtitle-limits.js";
 export * from "./subtitle.js";
+export * from "./subtitle-display.js";
 export * from "./client.js";
 export * from "./codec.js";
 export * from "./engine.js";

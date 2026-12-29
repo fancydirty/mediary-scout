@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
 import { cinemaLabel, type CinemaCatalog, type CinemaSelection } from "./cinema-catalog.js";
+import { subtitleText } from "./mpv-subtitles.js";
 import type { MpvIpcClient, MpvIpcMessage } from "./mpv-player.js";
 
 const controls = ["episode", "edition", "current", "restart", "cancel", "replay", "stills", "preview", "clear"] as const;
@@ -93,6 +94,8 @@ export type SubtitleSourceHint = {
   displayTitle: string;
   language: string;
   localPath?: string;
+  ext?: string;
+  versionLabel?: string;
 };
 
 function sourceFromHint(hint: SubtitleSourceHint | undefined): SubtitleTrackSource {
@@ -114,57 +117,93 @@ function hintMatchesLanguage(hintLangRaw: string, trackLang: string): boolean {
   return hintLang.toLowerCase() === trackLang.toLowerCase();
 }
 
-function inferSubtitleSource(
+function subtitleInfo(
   external: boolean,
   title: string,
   lang: string,
   externalFilename: string,
   sourceHints?: readonly SubtitleSourceHint[],
-): SubtitleTrackSource {
-  if (!external) return "embedded";
+) {
+  const from = (hint: SubtitleSourceHint) => ({
+    source: sourceFromHint(hint),
+    ...(hint.versionLabel && subtitleText(hint.versionLabel) ? { versionLabel: hint.versionLabel } : {}),
+    ...(hint.ext && /^(?:ass|ssa|vtt|srt|sup)$/i.test(hint.ext) ? { codec: hint.ext.toUpperCase() } : {}),
+  });
+  if (!external) return { source: "embedded" as const, ...embeddedCaption(title, lang) };
   if (sourceHints?.length) {
     if (externalFilename) {
       const normalizedExternal = path.normalize(externalFilename);
       const exactPathMatches = sourceHints.filter(h =>
         h.localPath && path.normalize(h.localPath) === normalizedExternal,
       );
-      if (exactPathMatches.length === 1) return sourceFromHint(exactPathMatches[0]);
+      if (exactPathMatches.length === 1) return from(exactPathMatches[0]!);
       const baseName = path.basename(normalizedExternal);
       const baseMatches = sourceHints.filter(h =>
         h.localPath && path.basename(h.localPath) === baseName,
       );
-      if (baseMatches.length === 1) return sourceFromHint(baseMatches[0]);
+      if (baseMatches.length === 1) return from(baseMatches[0]!);
     }
     if (title) {
+      const normalizedTitle = cinemaLabel(title, 52);
       const titleAndLangMatches = sourceHints.filter(h =>
-        cinemaLabel(h.displayTitle, 52) === title && hintMatchesLanguage(h.language, lang),
+        cinemaLabel(h.displayTitle, 52) === normalizedTitle && hintMatchesLanguage(h.language, lang),
       );
-      if (titleAndLangMatches.length === 1) return sourceFromHint(titleAndLangMatches[0]);
+      if (titleAndLangMatches.length === 1) return from(titleAndLangMatches[0]!);
       if (titleAndLangMatches.length > 1) {
         const distinctSources = new Set(titleAndLangMatches.map(sourceFromHint));
-        if (distinctSources.size === 1) return [...distinctSources][0]!;
+        if (distinctSources.size === 1) return { source: [...distinctSources][0]! };
       }
     }
   }
-  return "sidecar";
+  return { source: "sidecar" as const };
+}
+
+function stripPlaceholderWords(raw: string): string {
+  return raw
+    .replace(/(?:^|[\s·._-])(?:不知道|未知|unknown)(?=$|[\s·._-])/gi, "")
+    .replace(/\s+·\s+·\s+/g, " · ")
+    .replace(/^(?:\s*·\s*)+|(?:\s*·\s*)+$/g, "")
+    .trim();
+}
+
+// Extract only the tags actually present. The raw stream title can include
+// a complete release name, and must not be copied into the HUD as a path.
+function embeddedCaption(title: string, lang: string) {
+  const cleaned = stripPlaceholderWords(title);
+  const medium = /\bweb[._ -]?dl\b/i.test(cleaned) ? "WEB-DL" : /\bblu[._ -]?ray\b/i.test(cleaned) ? "BluRay" : "";
+  const studio = /\b(AMZN|NF|DSNP|HMAX|ATVP)\b/i.exec(cleaned)?.[1]?.toUpperCase();
+  const group = /\b(?:H\.?26[45]|x26[45]|HEVC|AVC|REMUX|WEB-DL)-(\w{2,22})\b/i.exec(cleaned)?.[1];
+  const flags = [/\bsdh\b|听障/i.test(cleaned) && "SDH", /\bforced\b|强制/i.test(cleaned) && "强制"].filter(Boolean);
+  const versionLabel = [[studio, medium].filter(Boolean).join(" "), group, ...flags, /特效/.test(cleaned) && "特效"].filter(Boolean).join(" · ");
+  const hans = /简英|简体|简中|\bchs\b/i.test(cleaned), hant = /繁英|繁[体體]|繁中|\bcht\b/i.test(cleaned);
+  const dual = /[简繁中]英|双语|雙語|\b(?:chs|cht|zh)[&+. -]eng?\b/i.test(cleaned);
+  const isEn = /^eng?$/i.test(lang);
+  const label = isEn
+    ? (flags.length ? `English · ${flags.join(" · ")}` : "English")
+    : dual ? (hans ? "简英双语" : hant ? "繁英双语" : "中英双语")
+    : hans ? "简体中文" : hant ? "繁体中文" : undefined;
+  return {
+    ...(versionLabel ? { versionLabel } : {}),
+    ...(label ? { title: label } : versionLabel || !cleaned || /^(?:字幕\s*\d+)$/i.test(cleaned) ? { title: "" } : { title: cinemaLabel(cleaned, 52) }),
+  };
 }
 
 export function displayTracks(raw: unknown, sourceHints?: readonly SubtitleSourceHint[]) {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap(t => {
     if (!t || (t.type !== "sub" && t.type !== "audio") || !Number.isSafeInteger(t.id) || t.id <= 0) return [];
-    const title = cinemaLabel(t.title, 52);
-    const lang = cinemaLabel(t.lang, 24);
+    const title = t.type === "sub" ? stripPlaceholderWords(subtitleText(t.title, 240)) : cinemaLabel(t.title, 52);
+    const lang = t.type === "sub" ? subtitleText(t.lang, 24) : cinemaLabel(t.lang, 24);
     const external = t.external === true;
     const externalFilename = typeof t["external-filename"] === "string" ? t["external-filename"] : "";
     return [{
       choiceId: (t.type === "sub" ? "s" : "a") + t.id,
-      title,
+      title: cinemaLabel(title, 52),
       lang,
-      codec: codecLabel(t.codec),
+      codec: t.type === "sub" && t.codec === "hdmv_pgs_subtitle" ? "SUP" : codecLabel(t.codec),
       channels: channelLabel(t["demux-channels"], t["demux-channel-count"]),
       external,
-      ...(t.type === "sub" ? { source: inferSubtitleSource(external, title, lang, externalFilename, sourceHints) } : {}),
+      ...(t.type === "sub" ? subtitleInfo(external, title, lang, externalFilename, sourceHints) : {}),
     }];
   }).slice(0, 128);
 }

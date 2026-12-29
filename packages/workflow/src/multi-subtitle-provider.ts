@@ -86,7 +86,8 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     return syntheticSource(id) ?? this.routeById.get(id)?.source;
   }
 
-  async search(keyword: string, onIncomplete?: SubtitleSearchWarning): Promise<AssrtCandidate[]> {
+  async search(keyword: string, onIncomplete?: SubtitleSearchWarning,
+    onBatch?: (items: AssrtCandidate[], pending: number) => Promise<void> | void): Promise<AssrtCandidate[]> {
     const tasks: Array<{ source: SubtitleCandidateSource; run: () => Promise<AssrtCandidate[]>; connector?: ConnectorSubtitleProvider }> = [];
     if (this.assrt) tasks.push({ source: "assrt", run: () => this.assrt!.search(keyword, onIncomplete) });
     if (this.subdl) tasks.push({ source: "subdl", run: () => this.subdl!.search(keyword, onIncomplete) });
@@ -95,16 +96,20 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
     }
     if (tasks.length === 0) { onIncomplete?.(); return []; }
 
-    const settled = await Promise.allSettled(tasks.map((t) => t.run()));
     const combined: AssrtCandidate[] = [];
     const seenRouteKeys = new Set<string>();
     const seenIds = new Set<number>();
-
-    for (let i = 0; i < settled.length; i += 1) {
-      const res = settled[i]!;
+    const active = new Map(tasks.map(({ run }, i) => [i, run().then(
+      items => ({ i, items }), () => { onIncomplete?.(); return { i, items: [] }; },
+    )]));
+    // All requests start together. Preserve configured source order unless
+    // the caller wants to display results as they become available.
+    while (active.size) {
+      const { i, items } = await (onBatch ? Promise.race(active.values()) : active.values().next().value!);
+      active.delete(i);
       const { source, connector } = tasks[i]!;
-      if (res.status !== "fulfilled") { onIncomplete?.(); continue; }
-      for (const item of res.value) {
+      const batch: AssrtCandidate[] = [];
+      for (const item of items) {
         const effectiveSource = item.source ?? source;
         const declaredNamespace = syntheticSource(item.id);
         if (declaredNamespace && declaredNamespace !== effectiveSource) continue;
@@ -119,7 +124,9 @@ export class CompositeSubtitleProvider implements AssrtProviderPort {
         };
         this.rememberRoute(tagged.id, effectiveSource, tagged.externalId, connector);
         combined.push(tagged);
+        batch.push(tagged);
       }
+      if (batch.length) await onBatch?.(batch, active.size);
     }
     return combined;
   }
@@ -165,6 +172,8 @@ export function createSubtitleProviderFromConfig(
   const assrt = config.assrtToken?.trim()
     ? new AssrtSubtitleProvider({
         token: config.assrtToken.trim(),
+        ...(config.seasonNumber !== undefined ? { seasonNumber: config.seasonNumber } : {}),
+        ...(config.episodeNumber !== undefined ? { episodeNumber: config.episodeNumber } : {}),
         ...(sig ? { signal: sig } : {}),
       })
     : undefined;

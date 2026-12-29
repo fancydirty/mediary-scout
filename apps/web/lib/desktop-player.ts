@@ -6,7 +6,7 @@ import { normalizePlayableSource } from "../components/media-sheet/playback-targ
 import type { WebPlaybackPreferences } from "./web-playback-preferences";
 
 type SubtitleRef = Pick<MediaSheetSubtitle, "id" | "ext" | "displayTitle" | "language" | "isDefault"
-  | "isForced" | "isHearingImpaired" | "variant" | "syncPending"> & {
+  | "isForced" | "isHearingImpaired" | "variant" | "syncPending" | "cinemaPreferred" | "versionLabel"> & {
     origin?: "cinema" | "local" | "session";
   };
 

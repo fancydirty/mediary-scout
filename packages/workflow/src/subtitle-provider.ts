@@ -5,6 +5,9 @@
  * 容错策略:任何非命中——空结果 / 配额超限(30900)/ invalid token
  * (20001)/ HTTP 错误 / 网络异常——一律返回空,绝不抛错,让上层软评判。
  */
+import { cleanSubtitleTitle, subtitleLanguageLabel, subtitleFormat } from "./sync/subtitle-display.js";
+import { safeSubtitleLabel } from "./sync/subtitle.js";
+
 const ASSRT_BASE_URL = "https://api.assrt.net/v1";
 const ASSRT_FETCH_TIMEOUT_MS = 15000;
 
@@ -36,6 +39,8 @@ export interface AssrtCandidate {
   lang: string;
   /** 社区评分(vote_score)。API 无排序参数,这是给 agent 的"大家选择"证据。 */
   voteScore?: number;
+  versions?: number;
+  formats?: string[];
   /** 字幕组/来源站(release_site),质量语义判断的证据。 */
   releaseSite?: string;
   /** 上传时间(upload_time),新旧判断证据。 */
@@ -68,6 +73,8 @@ export interface AssrtProviderPort {
 
 export interface AssrtSubtitleProviderOptions {
   token: string;
+  seasonNumber?: number | undefined;
+  episodeNumber?: number | undefined;
   signal?: AbortSignal | undefined;
   fetchJson?: AssrtFetchJson;
 }
@@ -79,12 +86,28 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
+const ASSRT_EPISODE_RE = /(?:^|[/\\\s._\-[\]()【（])S0*(\d{1,2})E0*(\d{1,4})(?=$|[/\\\s._\-[\]()】）vV])/i;
+function normalizeTitleColons(raw: string): string {
+  if (!raw.includes(":") && !raw.includes("：")) return raw;
+  const nfkc = raw.normalize("NFKC");
+  if (/[a-z][a-z0-9+.-]*:\/\//i.test(nfkc) || /\bmagnet:/i.test(nfkc) || /\[[0-9a-f:]+\]:\d+/i.test(nfkc) ||
+      /(?:^|[\s,(])(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}(?:$|[\s,)])/i.test(nfkc) ||
+      /(?:^|[\s"'(\[])[a-z]:[\\/]/i.test(nfkc) || /:\//.test(nfkc) || /:\d{2,5}(?:$|[/?#\s])/i.test(nfkc)) {
+    return raw;
+  }
+  return raw.replace(/\s*[：:]\s+/g, " · ").replace(/：/g, " · ");
+}
+
 export class AssrtSubtitleProvider {
   private readonly token: string;
+  private readonly seasonNumber: number | undefined;
+  private readonly episodeNumber: number | undefined;
   private readonly fetchJson: AssrtFetchJson;
 
   constructor(options: AssrtSubtitleProviderOptions) {
     this.token = options.token;
+    this.seasonNumber = options.seasonNumber;
+    this.episodeNumber = options.episodeNumber;
     this.fetchJson = options.fetchJson ?? ((url: string) => defaultAssrtFetchJson(url, options.signal));
   }
 
@@ -112,19 +135,45 @@ export class AssrtSubtitleProvider {
       if (typeof id !== "number") continue;
       const nativeName = str(entry["native_name"]).trim();
       const videoName = str(entry["videoname"]).trim();
-      const title = [nativeName, videoName].filter(Boolean).join(" · ") || `assrt #${id}`;
-      const lang = isRecord(entry["lang"]) ? str(entry["lang"]["desc"]).trim() : "";
+      const publicPart = (s: string) => safeSubtitleLabel(s, 512) && !(this.token.length >= 4 && s.includes(this.token)) ? s : "";
+      const publicTitlePart = (s: string) => publicPart(normalizeTitleColons(s));
+      const title = cleanSubtitleTitle(publicTitlePart(nativeName), publicTitlePart(videoName)) || "射手网字幕";
+      let lang = isRecord(entry["lang"]) ? cleanSubtitleTitle(publicPart(str(entry["lang"]["desc"]).trim())) : "";
+      const descriptors = Array.isArray(entry["filelist"]) ? entry["filelist"].slice(0, 120).flatMap(file => {
+        const name = isRecord(file) ? publicPart(str(file["f"]).trim()) : "";
+        const format = subtitleFormat(name);
+        if (!format || format === "zip") return [];
+        const epMatch = ASSRT_EPISODE_RE.exec(name);
+        return [{
+          format,
+          language: subtitleLanguageLabel("", name),
+          season: epMatch ? Number(epMatch[1]) : undefined,
+          episode: epMatch ? Number(epMatch[2]) : undefined,
+        }];
+      }) : [];
+      const hasExplicitEpisodes = descriptors.some(d => d.episode !== undefined);
+      const relevantDescriptors = hasExplicitEpisodes && this.episodeNumber !== undefined
+        ? descriptors.filter(d => d.episode === undefined || (d.episode === this.episodeNumber &&
+            (this.seasonNumber === undefined || d.season === this.seasonNumber)))
+        : descriptors;
+      const fileCount = relevantDescriptors.length || (hasExplicitEpisodes && this.episodeNumber !== undefined ? 0 : Number(entry["file_count"]));
+      if (relevantDescriptors.length) {
+        const distinct = [...new Set(relevantDescriptors.map(d => d.language).filter(Boolean))];
+        if (distinct.length) lang = distinct.join(" · ");
+      }
       // Community-pick evidence: the API can't sort by votes/downloads, so we
       // surface what search already returns (vote_score/release_site/upload_time)
       // and let the agent weigh it semantically. Keys omitted when absent.
       const voteScoreRaw = entry["vote_score"];
       const voteScore = typeof voteScoreRaw === "number" ? voteScoreRaw : undefined;
-      const releaseSite = str(entry["release_site"]).trim();
+      const releaseSite = publicPart(str(entry["release_site"]).trim());
       const uploadTime = str(entry["upload_time"]).trim();
       out.push({
         id,
         title,
         lang,
+        ...(relevantDescriptors.length > 1 ? { formats: [...new Set(relevantDescriptors.map(d => d.format.toUpperCase()))] } : {}),
+        ...(Number.isInteger(fileCount) && fileCount > 1 && fileCount <= 120 ? { versions: fileCount } : {}),
         ...(voteScore === undefined ? {} : { voteScore }),
         ...(releaseSite ? { releaseSite } : {}),
         ...(uploadTime ? { uploadTime } : {}),

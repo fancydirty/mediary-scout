@@ -22,6 +22,7 @@ import {
 } from "@media-track/workflow";
 import { z } from "zod";
 import { resolveMessageWorksWithStates } from "../user-message-server";
+import { subtitleRoot, wakeProgressSync } from "../sync/v2-access";
 import { isMediarySyncEnabled, isMediarySyncQuarantined } from "../sync";
 import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, QUARANTINED_ACQUISITION_MESSAGE } from "../sync/acquisition-router";
 import {
@@ -937,7 +938,10 @@ async function performMuseAction(
     const candSource = cand.source ?? "assrt";
     markSideEffectStarted?.();
     const landed = await ingestAssrtSubtitlePackage({
+      ...subtitleRoot(repo),
       repository: repo,
+      preferredLanguage: (await scopedSettings.getSetting("preferred_language")) ?? undefined,
+      singleSelection: normalizedType === "movie" || Boolean(subtitleEpisode),
       accountId,
       tmdbId,
       mediaType: normalizedType,
@@ -954,6 +958,10 @@ async function performMuseAction(
       return abortedInFlightResult();
     }
     if (landed.status === "succeeded" && (landed.landedCount > 0 || landed.deduplicatedCount > 0)) {
+      wakeProgressSync(repo, accountId);
+      const savedLangs = [...new Set((landed.savedSubtitles ?? []).map((s) => s.title).filter(Boolean))];
+      const rawLabel = savedLangs.length ? savedLangs.join(" / ") : "外挂字幕";
+      const savedLabel = rawLabel.endsWith("字幕") ? rawLabel : `${rawLabel}字幕`;
       return {
         ok: true,
         status: landed.status,
@@ -961,7 +969,7 @@ async function performMuseAction(
         landedCount: landed.landedCount,
         message:
           landed.landedCount > 0
-            ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份外挂中文字幕（全网盘通用，网页与桌面端均可加载）。`
+            ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份${savedLabel}（全网盘通用，网页与桌面端均可加载）。`
             : `《${title}》已存在相同字幕文件，无需重复下载。`,
       };
     }

@@ -4,6 +4,7 @@ import { classifyDevicePresence, MAX_GROUP_DEVICES, PRESENCE_ONLINE_WINDOW_MS,
 export interface DeviceSource {
   scope: string;
   revision: number;
+  subtitleRevision?: number;
   detailsRevision?: string;
   viewerModelLabel?: string;
   surface: "nas" | "desktop" | "mobile";
@@ -154,6 +155,7 @@ export function deviceSummary(source: DeviceSource) {
   return {
     scope: source.scope, revision: source.revision, phase, enabled, surface, localLabel, role,
     ...(source.detailsRevision && { detailsRevision: source.detailsRevision }),
+    ...(active && source.subtitleRevision !== undefined && { subtitleRevision: source.subtitleRevision }),
     ...(active && (role === "viewer" || role === "standby") && source.viewerModelLabel &&
       { viewerModelLabel: source.viewerModelLabel }),
     access, lastSuccessAt, observedAt, serverNow, fresh, active, expired, roster, used, limit: MAX_GROUP_DEVICES,

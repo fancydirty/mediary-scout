@@ -1406,7 +1406,7 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
     } finally { await p.close(); }
   }, 20000);
 
-  it("closes confirm dialog cleanly on Next, keeps active switch across busy rejection, and indexes 4096 episodes", async () => {
+  it("handles 4096 episodes, wheel and touchpad input, scrollbar capture and keyboard focus in the actual OSC", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-test-"));
     try {
       const luaScript = path.join(cinemaDir, "mediary-osc.lua");
@@ -1598,6 +1598,67 @@ local saw_restored = overlays[1].data:find("已恢复原版", 1, true) ~= nil
 key_bindings["e"]()
 flush_timers()
 local before_count = #overlays[1].data
+local function shows(label)
+    return overlays[1].data:find(label,1,true) ~= nil
+end
+local function scroll(key,n,delta)
+    for i=1,n do key_bindings[key]({event="press",scale=delta or 1}) end
+    flush_timers()
+end
+local function point(x,y)
+    mx,my=x*scale,y*scale
+    key_bindings["MOUSE_MOVE"]()
+    flush_timers()
+end
+local function click(event)
+    key_bindings["MBTN_LEFT"]({event=event})
+    flush_timers()
+end
+local function focus() return shows("&HE0F4C9&") end
+local checks = {}
+checks.initialKeyboardRing = focus()
+scroll("WHEEL_DOWN",1)
+checks.wheelMovesViewport = shows("08    Ep 8") and not shows("01    Ep 1") and not focus()
+scroll("WHEEL_DOWN",4,.25)
+checks.touchpad = shows("09    Ep 9") and not shows("02    Ep 2") and not focus()
+key_bindings["DOWN"]()
+flush_timers()
+checks.keyboard = focus()
+local top = H-83-14-7*58
+point(1153,top+8)
+checks.pointerHidesRing = not focus()
+scroll("WHEEL_UP",20)
+point(1148,top+8)
+click("down")
+point(450,top+386)
+checks.dragOutside = shows("512    Ep 512") and not focus()
+click("up")
+point(1153,top+40)
+checks.released = shows("512    Ep 512")
+click("press")
+checks.railPages = shows("505    Ep 505") and not shows("512    Ep 512") and not focus()
+scroll("WHEEL_DOWN",60)
+checks.bottom = shows("512    Ep 512") and not shows("01    Ep 1") and not focus()
+key_bindings["ESC"]()
+flush_timers()
+local tracks = {}
+for i=1,12 do
+    tracks[i]={choiceId="s"..i,title="Track "..i,lang="zh",codec="ASS",source="shared",versionLabel="AMZN WEB-DL"}
+end
+snap2.trackRev=3
+snap2.tracks=tracks
+script_msgs["mediary.snapshot"](utils.format_json(snap2))
+mp.set_property("sid","1")
+flush_timers()
+point(910,H-46)
+click("press")
+checks.versions = shows("影院共享 · ASS · AMZN WEB-DL")
+scroll("WHEEL_DOWN",1)
+checks.subWheel = shows("Track 7") and not shows("}Track 1") and not focus()
+scroll("WHEEL_DOWN",32)
+checks.subBottom = shows("关闭字幕") and shows("Track 12") and not focus() and props["sub-delay"]==0 and props.sid==1
+scroll("WHEEL_UP",1)
+checks.subReverse = not shows("关闭字幕") and shows("Track 12") and not focus()
 local out = io.open(${JSON.stringify(resultsFile)}, "w")
 out:write(utils.format_json({
   fallback = fallback_called,
@@ -1605,6 +1666,7 @@ out:write(utils.format_json({
   nextChoice = next_intent.choiceId,
   sawRestored = saw_restored,
   hudBytes = before_count,
+  checks = checks,
   osc = props.osc,
 }))
 out:close()
@@ -1615,7 +1677,7 @@ real_command("quit")
         timeout: 8000,
       });
       const out = JSON.parse(readFileSync(resultsFile, "utf8")) as {
-        fallback: boolean; nextKind: string; nextChoice: string; sawRestored: boolean; hudBytes: number; osc: boolean;
+        fallback: boolean; nextKind: string; nextChoice: string; sawRestored: boolean; hudBytes: number; osc: boolean; checks: Record<string, boolean>;
       };
       expect(out.fallback).toBe(false);
       expect(out.osc).toBe(false);
@@ -1623,6 +1685,11 @@ real_command("quit")
       expect(out.nextChoice).toBe("e2");
       expect(out.sawRestored).toBe(true);
       expect(out.hudBytes).toBeGreaterThan(0);
+      expect(out.checks).toEqual({
+        initialKeyboardRing: true, wheelMovesViewport: true, touchpad: true, keyboard: true, pointerHidesRing: true,
+        dragOutside: true, released: true, railPages: true, bottom: true, versions: true, subWheel: true,
+        subBottom: true, subReverse: true,
+      });
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
