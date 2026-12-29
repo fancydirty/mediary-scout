@@ -1,4 +1,4 @@
-import { SYNC_DRIVE_ALIASES_KEY, syncPortableDriveKey, type ConnectedStorage, type SyncProjectionRow, type WorkflowRepository } from "@media-track/workflow";
+import { SYNC_DRIVE_ALIASES_KEY, hasUsableCredential, syncPortableDriveKey, type ConnectedStorage, type SyncProjectionRow, type WorkflowRepository } from "@media-track/workflow";
 import { driveLogicalKey, sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "@media-track/workflow/sync";
 import type { SyncDriveCredentialMode, SyncDrivePolicyItem } from "../sync-types";
 
@@ -43,16 +43,7 @@ export function drivePolicy(drive: ConnectedStorage, modes: DriveModes): SyncDri
     singleSessionSensitive: drive.provider === "pan123" };
 }
 
-export function hasUsableCredential(provider: string, payload: unknown): boolean {
-  const blob = objectValue(payload);
-  const has = (key: string) => typeof blob[key] === "string" && blob[key].trim().length > 0;
-  switch (provider) {
-    case "guangya": case "tianyi": return has("accessToken") && has("refreshToken");
-    case "pan123": return has("token");
-    case "pan115": case "quark": case "uc": return has("cookie");
-    default: return false;
-  }
-}
+export { hasUsableCredential };
 
 const sessionFields = ["sessionKey", "sessionSecret", "familySessionKey"] as const;
 const tianyiDurable = (blob: Record<string, unknown>) => Object.fromEntries(["accessToken", "refreshToken", "sson", "meta"].flatMap(

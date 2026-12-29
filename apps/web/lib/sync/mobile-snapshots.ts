@@ -1,6 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID, isFreeLlmPreset, llmConfigError,
-  type TrackedSeasonState, type ConnectedStorage, type NotificationEvent, type WorkflowRepository, type WorkflowRunActivity,
+  loadEpisodeCopies, type ConnectedStorage, type NotificationEvent, type WorkflowRepository, type WorkflowRunActivity,
 } from "@media-track/workflow";
 import { normalizeCustomHeaders } from "@media-track/workflow/model-gate-shared";
 import {
@@ -19,6 +19,7 @@ import { cueEndpointScope, validModelEndpoint } from "../llm-endpoint-guard";
 import { CENTER_SETTING } from "../llm-vault";
 import { echoesCredential, echoesHeader, isMobileLlmCredential, sensitiveModelId } from "../llm-providers";
 import { canManageCinema } from "./access";
+import { closedNotices, deviceInventory, noticeScope, type DeviceInventory } from "../feed/inventory";
 import { replacementTarget } from "../replacement-target";
 import { portableDriveKey } from "./drive-policy";
 
@@ -123,22 +124,14 @@ const problemStatuses = new Set(["no_coverage", "partial", "failed", "retrying"]
 
 // Keep an outstanding gap separate from the seven-day notification history.
 // A later receipt or the union of confirmed copies closes it, including across drives.
-function retainGaps(previous: unknown, states: readonly TrackedSeasonState[], alerts: MobileFeedAttentionItem[],
-  start: string, landed: readonly MobileFeedLandedItem[]) {
+function retainGaps(previous: unknown, inventory: DeviceInventory, alerts: MobileFeedAttentionItem[], start: string) {
   const before = parseMobileFeedDigest(previous);
   if (!before) return;
-  const key = (a: MobileFeedAttentionItem) => `${a.titleKey}:${a.seasonNumber ?? "*"}`;
+  const key = (a: MobileFeedAttentionItem) => JSON.stringify([a.titleKey, a.seasonNumber, a.intent, a.intent && a.driveKey, a.targetSeasons, a.episodeTags]);
   const present = new Set(alerts.map(key));
   for (const item of before.attention) {
-    if (item.createdAt >= start || !item.titleKey || item.kind === "drive_frozen" || item.resolved || present.has(key(item))) continue;
-    const matching = states.filter(s => feedTitleKey(s.title.type,s.title.tmdbId) === item.titleKey &&
-      (item.seasonNumber === null || s.season.seasonNumber === item.seasonNumber));
-    const episodes = matching.flatMap(s => s.episodes);
-    const obtained = new Set(episodes.filter(ep => ep.obtained).map(ep => ep.episodeCode));
-    const filled = item.mediaType === "movie" ? obtained.size > 0 : episodes.some(ep => ep.airStatus === "aired") &&
-      episodes.every(ep => ep.airStatus !== "aired" || obtained.has(ep.episodeCode));
-    if (filled || (!matching.length && landed.some(l => l.titleKey === item.titleKey &&
-      (item.seasonNumber === null || l.seasonNumber === item.seasonNumber) && l.createdAt >= item.createdAt))) continue;
+    if (Date.parse(item.createdAt) >= Date.parse(start) || !item.titleKey || item.kind === "drive_frozen" ||
+        inventory.resolves(item) || present.has(key(item))) continue;
     alerts.push(item);
     present.add(key(item));
   }
@@ -153,7 +146,7 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
     accountId === DEFAULT_ACCOUNT_ID ? repo.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY) : null,
   ]);
   const notifications = rawNotices.filter(n => n.kind !== "daily_digest" && timestamp(n.createdAt))
-    .sort((a, b) => compareText(b.createdAt, a.createdAt) || compareText(a.id, b.id));
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || compareText(a.id, b.id));
   const noticesById = new Map(notifications.map(n => [n.id, n]));
   const driveLabels = buildNotificationDriveLookups(storages);
   const drivesById = new Map(storages.map(d => [d.id, d]));
@@ -163,7 +156,10 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
     ...notes.flatMap(({ report }) => report?.mediaType && report.tmdbId ? [{ mediaType: report.mediaType, tmdbId: report.tmdbId }] : []),
   ]);
   const backdrops = indexBackdrops(trackedStates, cache);
-  const days = buildFeedTimelineDays({ trackedStates, notifications: notes, nowMs: now, pastDays: FEED_DAYS,
+  const copies = await loadEpisodeCopies(repo, trackedStates.map(s => s.season.id));
+  const inventory = deviceInventory(trackedStates, storages, copies, true, now);
+  const days = buildFeedTimelineDays({ inventory, closed: await closedNotices(repo, accountId, notes),
+    trackedStates, notifications: notes, nowMs: now, pastDays: FEED_DAYS,
     episodeAirDateLookup: buildEpisodeAirDateLookup(cache), ...driveLabels });
   const patrol = patrolSummary(notifications, completedAt);
 
@@ -176,9 +172,10 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
       createdAt: timestamp(drive.frozenAt ?? drive.createdAt) ?? EPOCH }];
   });
   const driveOfNotice = (id: string | undefined) => {
-    const storageId = id ? noticesById.get(id)?.connectedStorageId : null;
+    const notice = id ? noticesById.get(id) : undefined;
+    const storageId = notice?.connectedStorageId;
     const drive = storageId ? drivesById.get(storageId) : undefined;
-    return { driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null,
+    return { ...(notice && noticeScope(notice)), driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null,
       driveLabel: storageId ? optionalText(driveLabels.driveLabelById.get(storageId)) : null };
   };
   const attention: MobileFeedAttentionItem[] = [];
@@ -204,7 +201,8 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
       const tmdbId = eligibleId(entry.tmdbId) ? entry.tmdbId : null;
       const titleKey = tmdbId !== null ? feedTitleKey(entry.mediaType, tmdbId) : null;
       const notice = noticesById.get(entry.notificationId);
-      attention.push({ id: entry.notificationId, ...(entry.resolved ? {resolved:true} : {}), kind: notice?.kind === "failed" || notice?.kind === "workflow_failed" ? "failed" : entry.kind,
+      attention.push({ id: entry.notificationId, ...(entry.resolved ? {resolved:true} : {}),
+        ...(entry.resolvedByInventory && { resolvedByInventory: true }), kind: notice?.kind === "failed" || notice?.kind === "workflow_failed" ? "failed" : entry.kind,
         tmdbId, titleKey, mediaType: entry.mediaType, title: text(entry.title) || "获取提醒", seasonNumber: validSeason(parseDisplaySeasonNumber(entry.seasonLabel)),
         posterPath: tmdbArtworkPath(entry.posterPath), backdropPath: titleKey ? backdrops.get(titleKey) ?? null : null,
         summary: text(entry.summary, 280) || "获取未完成", ...driveOfNotice(entry.notificationId), createdAt: timestamp(entry.createdAt) ?? EPOCH });
@@ -217,9 +215,9 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
     }
   }
 
-  retainGaps(previous, trackedStates, attention, start, landed);
-  const latestFirst = (a: { createdAt: string; id: string }, b: typeof a) => compareText(b.createdAt, a.createdAt) || compareText(a.id, b.id);
-  const digest: MobileFeedDigestPayload = { v: 1, generatedAt: EPOCH, patrol, attention: [...driveAlerts.sort(latestFirst), ...attention.sort(latestFirst)].slice(0, 20),
+  retainGaps(previous, inventory, attention, start);
+  const latestFirst = (a: { createdAt: string; id: string }, b: typeof a) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || compareText(a.id, b.id);
+  const digest: MobileFeedDigestPayload = { v: 1, generatedAt: EPOCH, patrol, attention: [...driveAlerts, ...attention].sort(latestFirst).slice(0, 20),
     landed: landed.sort(latestFirst).slice(0, 35), scheduled: scheduled.sort((a, b) =>
       Number(a.dateIso < today) - Number(b.dateIso < today) ||
       (a.dateIso < today ? compareText(b.dateIso, a.dateIso) : compareText(a.dateIso, b.dateIso)) ||

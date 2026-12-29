@@ -116,6 +116,18 @@ describe("explicit desktop editions", () => {
     if (missing) expect(repo.markEpisodeCopyFileMissing).toHaveBeenCalledWith(expect.objectContaining({ storageId: "second", fileId: "file2" }));
   });
 
+  it("reserves the automatic fallback marker for the exact edition, never a stale or denied probe", async () => {
+    const url = `http://${host}/api/playback/local/mov_123?ticket=${ticket}&MediaSourceId=${source}&strictSource=1`;
+    const head = () => HEAD(new NextRequest(url, { method: "HEAD", headers: { host } }), input);
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValue(new DriveFileNotFoundError("pan115", "unrelated"));
+    expect((await head()).headers.has("X-Mediary-Copy")).toBe(false);
+    expect(repo.markEpisodeCopyFileMissing).not.toHaveBeenCalled();
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValue(new DriveFileNotFoundError("pan115", "file2", "blocked", false));
+    expect((await head()).headers.has("X-Mediary-Copy")).toBe(false);
+    vi.mocked(proxy.resolveCachedDriveDownloadLink).mockRejectedValue(new DriveFileNotFoundError("pan115", "file2"));
+    expect((await head()).headers.get("X-Mediary-Copy")).toBe("missing");
+  });
+
   it("confirms missing twice before tombstoning an explicitly chosen proxy stream", async () => {
     vi.mocked(proxy.resolveCachedDriveDownloadLink)
       .mockResolvedValueOnce({ url: "https://example.org/f", headers: {}, supportsRedirect: false })

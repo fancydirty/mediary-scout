@@ -36,7 +36,8 @@ export async function confirmDriveFileMissing(input: {
     });
     return false;
   } catch (error) {
-    if (isDriveFileNotFoundError(error)) return true;
+    if (isDriveFileNotFoundError(error) && error.confirmedAbsent && error.provider === input.storage.provider &&
+        error.fileId === input.fileId) return true;
     throw error;
   }
 }
@@ -91,7 +92,11 @@ export async function proxyVideoOrRetry(
   try {
     return await streamOnce(result.link);
   } catch (error) {
-    if (isDriveFileNotFoundError(error)) {
+    if (isDriveFileNotFoundError(error) && error.confirmedAbsent && error.provider === result.storage.provider &&
+        error.fileId === result.fileId && !signal.aborted) {
+      if (!canMutateInventory) {
+        void import("./sync/copy-checks").then(m => m.reportMissingCopy(repository, result)).catch(() => {});
+      }
       if (canMutateInventory) {
         let confirmed: boolean;
         try {

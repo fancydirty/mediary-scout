@@ -101,6 +101,7 @@ export function desktopCinema(
           brandLabel: normalized.brandLabel,
           quality: normalized.quality,
           sizeBytes: normalized.sizeBytes,
+          ...(normalized.multipart && { multipart: true }),
           ...(normalized.codec ? { codec: normalized.codec } : {}),
           ...(normalized.hdr ? { hdr: normalized.hdr } : {}),
           ...(normalized.durationSeconds !== undefined ? { durationSeconds: normalized.durationSeconds } : {}),

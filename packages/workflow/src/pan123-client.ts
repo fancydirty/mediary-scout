@@ -280,7 +280,8 @@ export class Pan123Client {
     const data = parsed as Record<string, unknown>;
     const code = numOf(data["code"]);
     if (PAN123_AUTH_CODES.has(code)) throw new Pan123AuthError(`PAN123_AUTH_FAILED: ${strOf(data["message"])}`);
-    if (res.status === 404 || res.status === 429 || res.status >= 500) throw new Error(`PAN123_HTTP_FAILED: status=${res.status}`);
+    if (res.status === 401) throw new Pan123AuthError("PAN123_AUTH_FAILED: HTTP 401");
+    if (res.status < 200 || res.status >= 300) throw new Error(`PAN123_HTTP_FAILED: status=${res.status}`);
     if (code !== 0) throw new Pan123ApiError(path, code, strOf(data["message"]));
     return data;
   }
@@ -701,7 +702,7 @@ export class Pan123Client {
       throw new Error("PAN123_FILE_INFO_FAILED: response missing infoList array");
     }
     if (rawList.length === 0) {
-      return null;
+      throw new Error("PAN123_FILE_INFO_FAILED: no file verdict");
     }
     const first = rawList[0];
     if (!isPlainRecord(first)) {
@@ -898,9 +899,7 @@ class Pan123ApiError extends Error {
 }
 
 function isPan123NotFoundError(error: unknown): boolean {
-  if (!(error instanceof Pan123ApiError)) return false;
-  if (error.code === 5050 || error.code === 404 || error.code === 429 || error.code === 100011) return false;
-  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 5113);
+  return error instanceof Pan123ApiError && error.code === 5113 && (!error.apiMessage || confirmsFileAbsence(error.apiMessage));
 }
 
 /** 123Pan's DownloadUrl sometimes wraps the real dispatch URL inside a base64 `params` query arg.

@@ -106,6 +106,7 @@ export interface RunAcquisitionV2Request {
   /** Filters known-dead candidates from search results before the agent sees them,
    *  and records newly-proven-dead links from failed transfers (#15). */
   deadLinkStore?: DeadLinkStore;
+  repairBlocked?: ReadonlySet<string>;
   /** assrt token (Settings → 字幕来源). When set AND origin is non-CN AND a
    *  localSubtitlePort is configured, the orchestrator pre-warms a subtitle
    *  snapshot and the agent gets viewSubtitleSnapshot/transferSubtitle tools
@@ -442,6 +443,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.localSubtitlePort ? { localSubtitlePort: request.localSubtitlePort } : {}),
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
+    ...(request.repairBlocked && { repairBlocked: request.repairBlocked }),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
     ...(rejectedSource
       ? {
@@ -705,7 +707,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.maxSteps === undefined ? {} : { maxSteps: request.maxSteps }),
     ...(request.preferredLanguage === undefined ? {} : { preferredLanguage: request.preferredLanguage }),
     ...(request.originCountries === undefined ? {} : { originCountries: request.originCountries }),
-    ...(request.searchHints === undefined ? {} : { searchHints: request.searchHints }),
+    ...(request.repairBlocked ? { searchHints: (request.searchHints ?? "") +
+      "\n本轮补齐盘内失效文件。必须重新搜索、转存，按缺失季集核实新视频，使用 markObtained 的 episodes 和 videoFileIds 绑定。既有文件、单报集号均不算入库。找不到新版本请如实报告。" }
+      : request.searchHints === undefined ? {} : { searchHints: request.searchHints }),
     // A user-authored preference supersedes the built-in quality guidance: sending both
     // would give the model two competing ranking rules. Enforced HERE (the single choke
     // point) so no caller can reintroduce the conflict. Staging recovery reads/sorts only.

@@ -398,6 +398,7 @@ export interface VirtualEmbyContext {
   confirmFileMissing?: (input: VirtualEmbyDownloadResolverInput) => Promise<boolean>;
   /** Notify sync/caches when the host confirms and persists a missing-file tombstone. */
   onInventoryChanged?: (accountId: string) => void;
+  onMissingCopy?: (copy: Pick<PlayableCopy, "storage" | "trackedSeasonId" | "episodeCode" | "fileId">) => void;
 }
 
 export interface VirtualEmbyTmdbImageRef {
@@ -3626,8 +3627,10 @@ async function handleVideoStream(
       continue;
     } catch (error) {
       lastError = error;
-      if (isDriveFileNotFoundError(error)) {
-        // Viewers/standbys must NEVER delete household inventory; they only isolate this bad candidate.
+      if (isDriveFileNotFoundError(error) && error.confirmedAbsent &&
+          error.provider === copy.storage.provider && error.fileId === copy.fileId) {
+        // An explicit missing-file verdict is a lead, never permission for a viewer to edit inventory.
+        if (ctx.canMutateInventory === false) ctx.onMissingCopy?.(copy);
         if (ctx.canMutateInventory !== false) {
           let confirmed: boolean;
           if (ctx.confirmFileMissing) {
@@ -3666,9 +3669,8 @@ async function handleVideoStream(
               continue;
             }
           }
-          // Lazy invalidation: prune ONLY this missing fileId (or tombstone the row if it
-          // was the last fileId on this drive; never flips episode_states.obtained so patrol
-          // won't re-download user-deleted files), then automatically fail over to sibling copies!
+          // Invalidate only this binding. Ordered parts stay together, and
+          // episode_states.obtained remains the user's acquisition history.
           let mutated = false;
           if (ctx.repository.markEpisodeCopyFileMissing) {
             const res = await ctx.repository.markEpisodeCopyFileMissing({
@@ -3714,6 +3716,7 @@ async function handleVideoStream(
       kind: "json",
       status: 404,
       body: { error: "Media file no longer exists on any connected drive" },
+      headers: { "X-Mediary-Copy": "missing", "Cache-Control": "no-store" },
     };
   }
   const message = lastError instanceof Error ? lastError.message : String(lastError ?? "upstream error");

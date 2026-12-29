@@ -349,6 +349,8 @@ export interface TaskSandboxOptions {
    *  run (never deleted, moved, renamed or flattened away), without the replace
    *  tools. The sandbox has no file↔episode map, so it protects all of them. */
   protectExistingFiles?: boolean;
+  /** Set only for explicit repair. Old ids can still appear in stale directory listings. */
+  repairBlocked?: ReadonlySet<string>;
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
@@ -472,6 +474,7 @@ export class TaskSandbox {
   private readonly replace: TaskSandboxOptions["replace"];
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
+  private readonly repairBlocked: ReadonlySet<string> | undefined;
   private readonly stagingListDepth: number | undefined;
   /** Set once captureProtectedFiles has listed the target dirs (see assertRejectedFirst). */
   private protectedCaptured = false;
@@ -551,6 +554,7 @@ export class TaskSandbox {
     this.isRejected = options.isRejected;
     this.linkOf = options.linkOf;
     this.protectExistingFiles = options.protectExistingFiles === true;
+    this.repairBlocked = options.repairBlocked;
     this.stagingListDepth = options.stagingListDepth;
   }
 
@@ -743,6 +747,7 @@ export class TaskSandbox {
    *  close the transfer gate before this episode was ever replaced. */
   private countsAsObtained(token: string): boolean {
     if (!this.obtainedCodes.has(token)) return false;
+    if (this.repairBlocked && !this.episodeBindings.get(token)?.files.some(f => f.role === "video")) return false;
     return !this.replaceGuardedEpisodes().has(token) || this.reportedEpisodes.get(token) === "replaced";
   }
 
@@ -1462,6 +1467,9 @@ export class TaskSandbox {
     const episodes = input.episodes ?? [];
     if (codes.length === 0 && episodes.length === 0) throw new Error("SANDBOX_MARK_EMPTY: pass codes or episodes");
     const episodeCodes = episodes.map((episode) => episode.code);
+    if (this.repairBlocked && (codes.length || episodes.some(ep => !this.need.includes(ep.code) || !ep.videoFileIds.length))) {
+      throw new Error("SANDBOX_REPAIR_BINDING_REQUIRED: bind the missing episodes to newly transferred videoFileIds");
+    }
     if (this.replace?.episodeFiles) this.assertEpisodeTokens([...codes, ...episodeCodes]);
     const movie = this.isMovieRun();
     for (const code of episodeCodes) {
@@ -1496,6 +1504,9 @@ export class TaskSandbox {
       const videoIds = [...new Set(episode.videoFileIds)];
       const videos: SimTreeFile[] = [];
       for (const id of videoIds) {
+        if (this.repairBlocked && (!this.materializedBy.has(id) || this.protectedFiles.has(id) || this.repairBlocked.has(id))) {
+          throw new Error("SANDBOX_REPAIR_OLD_FILE: search for a new copy and verify the transferred file in the target");
+        }
         if (guarded.has(episode.code) && this.protectedFiles.has(id)) throw new Error(`SANDBOX_BINDING_OLD_FILE: ${id} cannot prove a replacement`);
         const file = scene.get(id);
         if (!file) throw new Error(`SANDBOX_BINDING_FILE_NOT_IN_TARGET: ${id}${this.unmovedFileIds.has(id) ? " (still in staging; moveToSeason first)" : " (still in staging? moveToSeason first)"}`);

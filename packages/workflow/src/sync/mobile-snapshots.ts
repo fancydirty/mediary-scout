@@ -1,4 +1,5 @@
 import { FREE_LLM_PRESET as sharedPreset, normalizeCustomHeaders } from "../model-gate-shared.js";
+import { attentionScope, type AttentionScope } from "./attention.js";
 import { HOST_REMOTE_ENDPOINTS_SETTING_KEY } from "./host-endpoints.js";
 import { titleLogicalKey, toMediaNamespace, type SyncMediaType } from "./identity.js";
 
@@ -32,7 +33,7 @@ interface MobileTitleIdentity {
   posterPath: string | null;
 }
 
-export interface MobileFeedAttentionItem {
+export interface MobileFeedAttentionItem extends AttentionScope {
   resolved?: boolean;
   id: string;
   kind: "no_coverage" | "partial" | "transfer_failed" | "failed" | "drive_frozen";
@@ -208,7 +209,7 @@ function parseAttention(row: Record<string, unknown>): MobileFeedAttentionItem |
   if (kind !== "no_coverage" && kind !== "partial" && kind !== "transfer_failed" && kind !== "failed" && kind !== "drive_frozen") return null;
   if (!nonempty(id) || !nonempty(title) || !nullableNumber(seasonNumber) || !nullableText(posterPath) || !nullableText(backdropPath) ||
       !nonempty(summary) || !nullableText(driveKey) || !nullableText(driveLabel) || !timestamp(createdAt)) return null;
-  return { id, kind, ...(row.resolved === true ? { resolved: true } : {}), titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
+  return { id, kind, ...attentionScope(row), ...(row.resolved === true ? { resolved: true } : {}), titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
     title, seasonNumber, posterPath, backdropPath, summary, driveKey, driveLabel, createdAt };
 }
 

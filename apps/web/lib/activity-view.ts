@@ -10,6 +10,7 @@ import {
   type WorkflowRepository,
   type WorkflowRunProgress,
 } from "@media-track/workflow";
+import { closedNotices, deviceInventory, existingVersion, noticeScope } from "./feed/inventory";
 import { replacementTarget } from "./replacement-target";
 import { activeRunLabel, distinctSeasons, seasonLabelText } from "./activity-season-label";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "./episode-ranges";
@@ -27,6 +28,7 @@ export interface ActivityActiveRun {
   queueLabel?: string;
   runId: string;
   connectedStorageId?: string | null;
+  repair?: true;
   /** What the run does. Cancelling a queued acquisition takes the title out of the
    *  library; cancelling a replace_request only drops that attempt (the feed says so). */
   kind: WorkflowKind;
@@ -61,6 +63,9 @@ export interface ActivityActiveRun {
 
 /** A recently-finished run. Legacy reports may lack a verified title identity. */
 export interface ActivityCompletedItem {
+  resolved?: boolean;
+  summary?: string;
+  needsAction?: boolean;
   remote?: true;
   workflowRunId: string;
   tmdbId?: number;
@@ -78,6 +83,7 @@ export interface ActivityCompletedItem {
 }
 
 export interface ActivityView {
+  frozenDrives?: { label: string; createdAt: string }[];
   catalogRevision?: number;
   cinemaDevices?: import("./sync/device-summary").DeviceSummary | null;
   active: ActivityActiveRun[];
@@ -134,7 +140,8 @@ export async function getActivityView(input: {
   repository: Pick<
     WorkflowRepository,
     "listActiveWorkflowRuns" | "listNotifications" | "listTrackedSeasonStates"
-  > & Partial<Pick<WorkflowRepository, "listConnectedStorages" | "listUserMessages">>;
+  > & Partial<Pick<WorkflowRepository, "listConnectedStorages" | "listUserMessages" | "listEpisodeCopiesForSeasons" | "getUserMessage">>;
+  allowProxyStreams?: boolean;
   /** Scope the queue/notifications to one account (§7). Omitted → default. */
   accountId?: string;
   /** Tree model: scope queue/completed to one drive. Omitted/null → account-wide. */
@@ -153,14 +160,27 @@ export async function getActivityView(input: {
     return report && notification.kind !== "already_current" ? [{ notification, report }] : [];
   });
   const needsGapCheck = completedNotices.some(({ report }) => report.status !== "complete" && reportedMissingEpisodes(report).length > 0);
+  const needsInventory = completedNotices.some(({ report }) => ["partial", "no_coverage", "failed"].includes(report.status));
   const needsPoster = completedNotices.some(({ report }) => report.posterPath === undefined || report.posterPath === null);
   const [trackedStates, storages] = await Promise.all([
     // Gaps use the account-wide library; poster-only backfill stays drive-scoped.
-    needsGapCheck || needsPoster ? input.repository.listTrackedSeasonStates(needsGapCheck ? input.accountId : scope) : [],
-    completedNotices.length > 0 ? input.repository.listConnectedStorages?.(input.accountId ?? DEFAULT_ACCOUNT_ID) ?? [] : [],
+    needsGapCheck || needsPoster || needsInventory ? input.repository.listTrackedSeasonStates(needsGapCheck || needsInventory ? input.accountId : scope) : [],
+    input.repository.listConnectedStorages?.(input.accountId ?? DEFAULT_ACCOUNT_ID) ?? [],
   ]);
   const activeRuns = snapshots.filter((snapshot) => isUserVisibleWorkflowKind(snapshot.workflowRun.kind));
   const driveLookups = buildNotificationDriveLookups(storages);
+  const affected = new Set(completedNotices.flatMap(({ report: r }) =>
+    r.tmdbId && r.mediaType && ["failed", "partial", "no_coverage"].includes(r.status)
+      ? [(r.mediaType === "movie" ? "movie:" : "tv:") + r.tmdbId] : []));
+  const scoped = trackedStates.filter(s => affected.has((s.title.type === "movie" ? "movie:" : "tv:") + s.title.tmdbId));
+  const copies = scoped.length && input.repository.listEpisodeCopiesForSeasons
+    ? await input.repository.listEpisodeCopiesForSeasons([...new Set(scoped.map(s => s.season.id))]) : [];
+  const inventory = deviceInventory(scoped, storages, copies, input.allowProxyStreams);
+  const frozenDrives = storages
+    .filter(d => d.status === "frozen" && (!scope?.connectedStorageId || d.id === scope.connectedStorageId))
+    .map(d => ({
+      label: driveLookups.driveLabelById.get(d.id) ?? "网盘", createdAt: d.frozenAt ?? d.createdAt,
+    }));
 
   // Backfill posters on older reports and index tracked seasons for missing-episode reconciliation.
   const posterByTmdb = new Map<number, string>();
@@ -206,6 +226,7 @@ export async function getActivityView(input: {
       runId: snapshot.workflowRun.id,
       connectedStorageId: snapshot.connectedStorageId ?? null,
       kind: snapshot.workflowRun.kind,
+      ...(snapshot.workflowRun.repair && { repair: true }),
       tmdbId: snapshot.title.tmdbId,
       title: snapshot.title.title,
       year: snapshot.title.year ?? null,
@@ -224,6 +245,7 @@ export async function getActivityView(input: {
   // recentCompleted = recent finished-run notifications (one per run), skipping
   // no-op patrol checks. No time filter: createdAt can be the start of a long run.
   const recentCompleted: ActivityCompletedItem[] = [];
+  const closed = await closedNotices(input.repository, input.accountId ?? DEFAULT_ACCOUNT_ID, notifications);
   for (const { notification, report } of completedNotices) {
     const size = landedSize(report);
     const posterPath =
@@ -233,7 +255,12 @@ export async function getActivityView(input: {
       null;
     const seriesId = report.tmdbId ?? seriesIdByName.get(report.titleName.trim());
     const series = report.mediaType !== "movie" && typeof seriesId === "number" ? seriesByTmdb.get(seriesId) : undefined;
+    const closure = closed.get(notification.id);
+    const fulfilled = ["no_coverage", "failed", "partial"].includes(report.status) && (closure || inventory.meets(notification));
+    const intent = noticeScope(notification).intent;
     recentCompleted.push({
+      ...(fulfilled && { resolved: true, summary: closure ?? (intent === "replace" ? "换源未完成 · 后续已有新版本" :
+        intent ? "获取未完成 · 目标网盘已有新版本" : existingVersion) }),
       workflowRunId: notification.workflowRunId,
       ...(report.tmdbId && report.mediaType ? { tmdbId: report.tmdbId, mediaType: report.mediaType } : {}),
       title: report.titleName,
@@ -250,7 +277,8 @@ export async function getActivityView(input: {
     });
   }
 
-  return { active, recentCompleted };
+  recentCompleted.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return { active, recentCompleted, ...(frozenDrives.length && { frozenDrives }) };
 }
 
 /** Why `POST /api/activity/retry` refused. Shared by the route and the activity

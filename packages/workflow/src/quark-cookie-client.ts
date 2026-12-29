@@ -645,11 +645,8 @@ class QuarkApiError extends Error {
   }
 }
 
-const FAMILY_NON_MISSING_CODES = new Set([31001, 32003, 23000, 23008, 23018, 404, 429, 41006, 41011, 41027, 41031]);
-
 function isFamilyNotFoundError(error: unknown): boolean {
-  if (!(error instanceof QuarkApiError) || FAMILY_NON_MISSING_CODES.has(error.code)) return false;
-  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 41008);
+  return error instanceof QuarkApiError && error.code === 41008 && (!error.apiMessage || confirmsFileAbsence(error.apiMessage));
 }
 
 function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
@@ -667,10 +664,13 @@ async function readQuarkJson(response: Response): Promise<unknown> {
     if (response.status === 401) throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
     throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
   }
-  if (response.status === 401 && (!isRecord(parsed) || !Number.isFinite(numberValue(parsed["code"])))) {
+  if (response.status === 401 && (!isRecord(parsed) || numberValue(parsed["code"]) !== FAMILY_AUTH_CODE)) {
     throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
   }
-  if (response.status === 404 || response.status === 429 || response.status >= 500) {
+  if (response.status === 403 && isRecord(parsed) && numberValue(parsed["code"]) === FAMILY_AUTH_CODE) {
+    return parsed;
+  }
+  if (!response.ok && response.status !== 401) {
     throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
   }
   return parsed;
@@ -684,17 +684,23 @@ async function readQuarkJson(response: Response): Promise<unknown> {
 function unwrap(response: unknown, genericPrefix: string): unknown {
   if (!isRecord(response) || Array.isArray(response)) throw new Error(`${genericPrefix}: malformed response`);
   const status = response["status"];
-  if (status === 404 || status === 429 || (typeof status === "number" && status >= 500)) {
+  if (Number(status) === 401 && numberValue(response["code"]) !== FAMILY_AUTH_CODE)
+    throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: HTTP 401`, 401);
+  const code = numberValue(recordValue(response, "code"));
+  const message = responseMessage(response);
+  if (code === FAMILY_AUTH_CODE) {
+    throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);
+  }
+  if (Number(status) === 403 || Number(status) === 404 || Number(status) === 408 ||
+      Number(status) === 425 || Number(status) === 429 || Number(status) >= 500) {
     throw new Error(`${familyOf(genericPrefix)}_HTTP_FAILED: ${String(status)}`);
   }
-  const code = numberValue(recordValue(response, "code"));
   if (!Number.isFinite(code)) {
     if (status === 401) throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: HTTP 401`, 401);
     throw new Error(`${genericPrefix}: missing numeric code`);
   }
   if (code === 0) return recordValue(response, "data");
-  const message = responseMessage(response);
-  if (isAuthFailure(code, message)) {
+  if (Number(status) === 401 || isAuthFailure(code, message)) {
     // One class for the whole family (see CloudDriveAuthError). The prefix's brand
     // half carries into the message, so logs read UC_AUTH_FAILED on a UC drive.
     throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);

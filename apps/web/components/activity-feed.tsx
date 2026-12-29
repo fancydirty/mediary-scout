@@ -263,7 +263,7 @@ function QueuedRow({ run }: { run: ActivityActiveRun }) {
         </div>
         {!run.remote && (
           <div className="shrink-0">
-            <CancelButton runId={run.runId} title={run.title} kind={run.kind} />
+            <CancelButton runId={run.runId} title={run.title} kind={run.kind} repair={run.repair === true} />
           </div>
         )}
       </div>
@@ -273,7 +273,7 @@ function QueuedRow({ run }: { run: ActivityActiveRun }) {
 
 function CompletedRow({ item }: { item: ActivityCompletedItem }) {
   const { ok, label } = activityCompletionStatus[item.status];
-  const failed = item.status === "failed";
+  const failed = item.status === "failed" && !item.resolved;
   const driveAndSize = [item.driveLabels.join(" / "), item.sizeText].filter(Boolean).join(" · ");
   return (
     <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
@@ -285,10 +285,11 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
             {item.seasonLabel ? <span className="text-xs text-[var(--m2-ink-2)]">{item.seasonLabel}</span> : null}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            {item.resolved && item.summary ? <span className="text-xs text-[var(--m2-ink-2)]">{item.summary}</span> :
             <span className={`m2-badge text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
               {ok ? <CheckCircle2 size={11} aria-hidden /> : <TriangleAlert size={11} aria-hidden />}
               {label}
-            </span>
+            </span>}
             <EpisodeRangePills ranges={item.addedRanges} tone="added" maxInline={4} />
             <EpisodeRangePills ranges={item.missingRanges} tone="missing" maxInline={4} />
             {driveAndSize ? (
@@ -362,16 +363,17 @@ function RetryButton({ runId, title }: { runId: string; title: string }) {
  *  library with it; a replace run only drops this attempt — the library stays, and the
  *  swap waits for the next patrol (a patrol-queued replace run may carry only 待换
  *  episodes and no message, so the note speaks of the swap). */
-export function cancelCopy(kind: RunKind): { action: string; confirm: string; note: string | null } {
+export function cancelCopy(kind: RunKind, repair = false): { action: string; confirm: string; note: string | null } {
+  if (repair) return { action: "取消补齐", confirm: "取消这次补齐", note: "保留片库和观看进度" };
   return kind === "replace_request"
     ? { action: "取消这次换源", confirm: "取消这次换源", note: "等下次巡检再换" }
     : { action: "取消获取", confirm: "取消并移出", note: null };
 }
 
-function CancelButton({ runId, title, kind }: { runId: string; title: string; kind: RunKind }) {
+function CancelButton({ runId, title, kind, repair }: { runId: string; title: string; kind: RunKind; repair: boolean }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const copy = cancelCopy(kind);
+  const copy = cancelCopy(kind, repair);
 
   const cancel = async () => {
     setBusy(true);

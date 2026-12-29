@@ -26,7 +26,7 @@ local brandColors = {
 }
 local speeds = {0.75, 1, 1.25, 1.5, 1.75, 2}
 local labels = {episode="选集", edition="版本", sub="字幕", audio="音轨", speed="倍速",
-    confirm="版本", stats="播放信息", keys="快捷键"}
+    confirm="版本", recovery="播放提示", stats="播放信息", keys="快捷键"}
 local chinese = ({darwin="Hiragino Sans GB", windows="Microsoft YaHei", win32="Microsoft YaHei"})[mp.get_property("platform")] or "sans-serif"
 local function clamp(n, lo, hi) return max(lo, min(hi, n)) end
 local function approxWidth(s, size)
@@ -611,6 +611,14 @@ local function rowsFor(name)
         for _,v in ipairs(speeds) do
             rows[#rows+1]={label=speedLabel(v)..(v==1 and "    标准" or ""),id=v,selected=props.speed==v}
         end
+    elseif name=="recovery" and scene.recovery then
+        if scene.recovery.kind=="promo" then
+            if #scene.editions>1 then rows[#rows+1]={label="切换其他版本",id="switch"} end
+            rows[#rows+1]={label="重试",id="retry"}
+        else
+            if scene.recovery.position>0 then rows[#rows+1]={label="按比例继续",id="current"} end
+            rows[#rows+1]={label="从头播放",id="restart"}
+        end
     elseif name=="confirm" and confirmation then
         rows={{label="保留原版",id="cancel"}, {label="从当前时间切换   "..clock(confirmation.position),id="current"},
             {label="从头切换",id="restart"}}
@@ -659,10 +667,10 @@ local function menuPanel()
     local seasonEps=isEpisode and (episodesBySeason[menu.season] or {}) or nil
     local rows=isEpisode and nil or rowsFor(name)
     local rowCount=isEpisode and #seasonEps or #rows
-    local w=({speed=190,audio=270,episode=320,edition=333,confirm=333})[name] or 320
+    local w=({speed=190,audio=270,episode=320,edition=333,confirm=333,recovery=424})[name] or 320
     local x=W-w-25
-    local rowH=(name=="speed" or name=="confirm") and 41 or 58
-    local header=isEpisode and 88 or name=="confirm" and 105 or 50
+    local rowH=(name=="speed" or name=="confirm" or name=="recovery") and 41 or 58
+    local header=isEpisode and 88 or (name=="confirm" or name=="recovery") and 105 or 50
     local footer=name=="sub" and 96 or 14
     local visibleRows=max(1,min(7,rowCount,floor((H-126-header-footer)/rowH)))
     local h=header+footer+visibleRows*rowH
@@ -683,6 +691,11 @@ local function menuPanel()
             addHit(id,tx,y+47,75,34,"season",n)
             tx=tx+79
         end
+    elseif name=="recovery" and scene.recovery then
+        local promo=scene.recovery.kind=="promo"
+        text(x+21,y+61,promo and "该网盘暂时没有返回正片" or "这个版本的片长不同",14.5,white,true)
+        local hint=scene.recovery.minute and "（返回了 60 秒提示视频，可能与网盘会员或播放额度有关）" or "请重试或切换其他版本"
+        text(x+21,y+84,promo and hint or "原进度可能对应不同画面",12.5,muted)
     elseif name=="confirm" then
         local label="还不能确认两个版本的片长"
         if confirmation.duration and props.duration then
@@ -1016,7 +1029,10 @@ local function applyRow(i)
         if name=="sub" and i<=#rows+3 then changeDelay(({-0.5,0.5,0})[i-#rows]) end
         return
     end
-    if name=="edition" then
+    if name=="recovery" and scene.recovery then
+        if row.id=="switch" then setMenu("edition",true)
+        else sendIntent(row.id=="retry" and "edition" or row.id,scene.selection.edition) end
+    elseif name=="edition" then
         if row.selected and not scene.selection.finished then closeMenu()
         else sendIntent(name,row.id) end
     elseif name=="confirm" and confirmation then
@@ -1125,7 +1141,8 @@ act=function(action,arg,keyboard)
             applyRow(menu.focus)
         end
     elseif action=="play" then
-        if scene.selection.finished then sendIntent("replay",scene.selection.episode)
+        if scene.recovery then menu=nil; setMenu("recovery",true)
+        elseif scene.selection.finished then sendIntent("replay",scene.selection.episode)
         else mp.commandv("cycle","pause") end
     elseif action=="back" or action=="forward" then
         local step=action=="back" and -1 or 1
@@ -1392,6 +1409,8 @@ mp.register_script_message("mediary.snapshot",guarded(function(json)
     local nextEpKey=episodeKey(value.selection)
     local epChanged=prevEpisodeKey~=nil and nextEpKey~=prevEpisodeKey
     local changed=not scene or value.trackRev~=scene.trackRev
+    local recovered=scene and scene.recovery and not value.recovery
+    local showRecovery=value.recovery and (changed or not scene.recovery)
     scene=value
     prevEpisodeKey=nextEpKey
     indexEpisodes()
@@ -1418,6 +1437,8 @@ mp.register_script_message("mediary.snapshot",guarded(function(json)
         pending=nil
         wake()
     else invalidate() end
+    if showRecovery then menu=nil; setMenu("recovery",true)
+    elseif recovered and menu and menu.name=="recovery" then menu=nil; wake() end
 end))
 mp.register_script_message("mediary.result",guarded(function(json)
     if not scene or not json or #json>1024 then return end

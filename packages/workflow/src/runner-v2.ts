@@ -1,4 +1,6 @@
 import { todayInShanghai } from "./episode-airing.js";
+import { copyRepairPlan } from "./copy-repair.js";
+import type { PersistedWorkflowRunSnapshot } from "./repository.js";
 import {
   DEFAULT_ACCOUNT_ID,
   episodePartsFromCode,
@@ -1155,8 +1157,14 @@ async function persistSingleSeason(input: {
     resourceSnapshots: input.bridged.resourceSnapshots,
     decisions: input.bridged.decisions,
     transferAttempts: input.bridged.transferAttempts,
-    notifications,
+    notifications: withDriveIntent(notifications, input.workflowRun),
   });
+}
+
+function withDriveIntent(notices: NotificationEvent[], run: WorkflowRunMetadata, targetSeasons?: number[]) {
+  if (!run.pinned) return notices;
+  return notices.map(n => !n.report ? n : ({ ...n, report: { ...n.report, intent: "explicit" as const,
+    requestedAt: Date.parse(run.startedAt), ...(targetSeasons?.length && { targetSeasons }) } }));
 }
 
 function seasonIntent(season: TrackedSeason, episodes: EpisodeState[] | undefined, startedAt: string) {
@@ -1177,6 +1185,109 @@ function seasonIntent(season: TrackedSeason, episodes: EpisodeState[] | undefine
     ...(checked.size && { checked }),
     ...(dates.size && { schedule: { today: todayInShanghai(new Date(startedAt)), dates } }),
   };
+}
+
+/** A repair reuses the normal search/transfer engine and lock, but updates
+ * only the verified bindings. A failed search must not initialize (replace)
+ * the existing season bucket or copy old ids out of a stale listing. */
+export async function runCopyRepairAndPersist(input: TvV2Common, claimed: PersistedWorkflowRunSnapshot) {
+  const { repository, title } = input;
+  const { accountId, connectedStorageId, workflowRun } = claimed;
+  const now = resolveNow(input);
+  const plan = await copyRepairPlan({ repository, accountId, tmdbId: title.tmdbId, mediaType: title.type,
+    ...workflowRun.repair, now });
+  if (!plan || !repository.upsertEpisodeCopies) throw new Error("片库记录已变化，未开始补齐。");
+  if (!plan.needed.size) {
+    await repository.saveWorkflowRunSnapshot({ ...claimed, keepCurrentEpisodes: true, expectedRunning: workflowRun,
+      workflowRun: { ...workflowRun, status: "succeeded", finishedAt: now(),
+        auditEvents: [...workflowRun.auditEvents, { type: "copy_already_restored", message: "副本已恢复，未重复获取" }] } });
+    return { status: "succeeded" as const };
+  }
+  const multi = (input.drives?.length ?? 0) > 1;
+  const single = input.drives?.[0]?.storageId ?? connectedStorageId;
+  const blocked = multi ? plan.blocked : new Set([...plan.blocked].filter(k => k.startsWith(single + "::"))
+    .map(k => k.slice((single?.length ?? 0) + 2)));
+  const common = {
+    title, resourceProvider: input.resourceProvider, storage: input.storage, model: input.model, workflowRunId: workflowRun.id, now,
+    ...passthrough(input, plan.seasons.map(s => s.season.seasonNumber)),
+    ...rejectedLookupOption(input),
+    repairBlocked: blocked, protectExisting: { episodes: "unknown" as const },
+    // A manual request gets a fresh search. Permanent deaths and explicit
+    // rejections remain binding. Leave the patrol's cooldown rows untouched.
+    deadLinkStore: { listDeadLinkKeys: () => repository.listDeadLinkKeys({ permanentOnly: true }),
+      recordDeadLink: repository.recordDeadLink.bind(repository) },
+    onProgress: progressAndTraceSink({ repository, workflowRunId: workflowRun.id, accountId,
+      neededHint: plan.needed.size, storage: input.storage }),
+  };
+  const result = title.type === "movie"
+    ? await runMovieAcquisitionV2({ ...common, moviesParentDirectoryId: input.categoryParentId })
+    : await runTvAcquisitionV2({ ...common, categoryParentId: input.categoryParentId, mode: "series",
+        seasons: plan.seasons.map(s => seasonIntent(s.season, s.episodes, now())), priorObtained: [...plan.present] });
+  const at = now();
+  const touched = result.touchedTargetDrives ?? [];
+  const known = new Set(touched.map(d => d.storageId));
+  const copies: EpisodeCopy[] = [];
+  for (const binding of result.episodeBindings ?? []) {
+    const state = plan.seasons.find(s => s.season.seasonNumber === (binding.season ?? 1));
+    if (!state || !plan.needed.has(binding.code)) continue;
+    const { byDrive } = groupBindingFilesByDrive(binding, known, multi ? null : single);
+    for (const [storageId, group] of byDrive) {
+      if (!group.videoIds.length || group.videoIds.some(id => plan.blocked.has(storageId + "::" + id))) continue;
+      const prior = plan.copies.find(c => c.trackedSeasonId === state.season.id && c.storageId === storageId &&
+        (title.type === "movie" ? /^(?:S01E01|E01|MOVIE)$/.test(c.episodeCode) : c.episodeCode === binding.code));
+      const code = title.type === "movie" ? prior?.episodeCode ?? "S01E01" : binding.code;
+      const subtitles = new Map([...(prior?.subtitleFiles ?? []), ...group.subtitles].map(s => [s.fileId, s]));
+      copies.push({ trackedSeasonId: state.season.id, episodeCode: code, storageId, fileIds: group.videoIds,
+        quality: resolveCopyQualityFromVideos(group.videoPaths.map(path => ({ path }))), sizeBytes: group.sizeBytes,
+        runId: workflowRun.id, recordedAt: at, verifiedAt: at, fileStatus: "present",
+        bindingSource: "agent", subtitleFiles: [...subtitles.values()] });
+    }
+  }
+  const delivered = new Set(copies.map(c => title.type === "movie" ? "MOVIE" : c.episodeCode));
+  if ((result.status === "succeeded" && delivered.size !== plan.needed.size) ||
+      (result.status === "partial" && !delivered.size)) throw new Error("未能核实新文件，原记录已保留。");
+
+  // Preserve every other episode, its metadata, and the independent playback
+  // and subtitle tables. Only create a drive row when a new binding landed.
+  const results = "seasons" in result ? result.seasons : [result];
+  for (const item of results) {
+    const original = plan.seasons.find(s => s.season.seasonNumber === item.season.seasonNumber)!;
+    const updates = copies.filter(c => c.trackedSeasonId === original.season.id);
+    for (const storageId of new Set(updates.map(c => c.storageId))) {
+      const previous = plan.scoped.find(s => s.connectedStorageId === storageId && s.season.id === original.season.id);
+      const drive = touched.find(d => d.storageId === storageId);
+      const dir = title.type === "movie" ? drive?.directoryIds[0] : drive?.seasonDirectoryIds[item.season.seasonNumber];
+      const season = { ...(previous?.season ?? original.season), status: item.season.status,
+        storageDirectoryId: dir || (!multi && item.season.storageDirectoryId) || previous?.season.storageDirectoryId || "" };
+      const rows = new Map((previous?.episodes ?? []).map(ep => [ep.episodeCode, ep]));
+      const onDrive = updates.filter(c => c.storageId === storageId);
+      for (const ep of item.episodes) {
+        const next = onDrive.find(c => title.type === "movie" || c.episodeCode === ep.episodeCode);
+        const code = next?.episodeCode ?? ep.episodeCode;
+        if (next || !rows.has(code)) rows.set(code, {
+          ...(rows.get(code) ?? ep), episodeCode: code, trackedSeasonId: season.id, obtained: !!next, verifiedFileIds: next?.fileIds ?? [],
+        });
+      }
+      await repository.saveWorkflowRunSnapshot({
+        accountId, connectedStorageId: storageId, title, season, episodes: [...rows.values()],
+        workflowRun: { id: workflowRun.id + "_s" + season.seasonNumber + "_drv_" + storageId.slice(-8), kind: workflowRun.kind,
+          trackedSeasonId: season.id, startedAt: workflowRun.startedAt, finishedAt: at, status: "succeeded", auditEvents: [] },
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        ...(previous && { requireTrackedSeason: true }),
+      });
+    }
+  }
+  if (copies.length) await repository.upsertEpisodeCopies(copies);
+  const notifications = appendMultiDriveBreakdownToNotifications(result.notifications, touched, copies);
+  await repository.saveWorkflowRunSnapshot({
+    accountId, connectedStorageId, title, season: claimed.season, episodes: claimed.episodes,
+    keepCurrentEpisodes: true, expectedRunning: workflowRun,
+    workflowRun: { ...workflowRun, status: result.status, finishedAt: at, auditEvents: [...workflowRun.auditEvents, ...result.auditEvents,
+      { type: "copy_repair_result", message: delivered.size ? "已核实本次新增文件" : "未找到可用的新版本",
+        data: { ...(copies[0] && { storageId: copies[0].storageId }), count: delivered.size } }] },
+    resourceSnapshots: result.resourceSnapshots, decisions: result.decisions, transferAttempts: result.transferAttempts, notifications,
+  });
+  return { status: result.status };
 }
 
 export async function runType2InitializationV2AndPersist(
@@ -1450,7 +1561,7 @@ export async function runSeriesInitializationV2AndPersist(
           : [],
       notifications:
         index === 0
-          ? enrichedNotifications.map((notification) => ({
+          ? withDriveIntent(enrichedNotifications, input.workflowRun, input.seasons.map(s => s.seasonNumber)).map((notification) => ({
               ...notification,
               id: notification.id.replace(input.workflowRun.id, seasonRunId),
               workflowRunId: seasonRunId,
@@ -2390,7 +2501,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     resourceSnapshots: result.resourceSnapshots,
     decisions: result.decisions,
     transferAttempts: result.transferAttempts,
-    notifications,
+    notifications: withDriveIntent(notifications, input.workflowRun),
   }));
   return { ...result, ...held };
 }

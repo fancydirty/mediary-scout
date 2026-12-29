@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { Children, isValidElement, type ComponentProps, type ReactElement, type ReactNode, type RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { requestTrackingAction } from "../app/actions";
+import { requestCopyRepairAction, requestTrackingAction } from "../app/actions";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { CinemaWebPlayer, type CinemaWebPlayerProps } from "./cinema-web-player";
 import type { MediaSheetTarget } from "./cinema-overlay-context";
@@ -17,7 +17,7 @@ vi.mock("next/dynamic", () => ({ default: () => "mock-player" }));
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
 vi.mock("./cinema-overlay-context", () => ({ useCinemaOverlay: () => overlay }));
 vi.mock("../app/actions", () => ({
-  requestTrackingAction: vi.fn(), requestSeriesAction: vi.fn(), requestSeasonAction: vi.fn(), untrackTitleAction: vi.fn(),
+  requestCopyRepairAction: vi.fn(), recheckTitleFilesAction: vi.fn(), requestTrackingAction: vi.fn(), requestSeriesAction: vi.fn(), requestSeasonAction: vi.fn(), untrackTitleAction: vi.fn(),
 }));
 
 // As in the search tests, drive the actual component handlers without needing a DOM.
@@ -174,6 +174,69 @@ afterEach(() => {
 });
 
 describe("Theater playback and acquisitions", () => {
+  it("keeps an ordinary resume on the same cut, but respects a manual source lock", async () => {
+    const payload = makePayload("movie");
+    if (payload.view.kind !== "movie") throw Error();
+    payload.view.driveBadges = [
+      { ...sourceBadges[0]!, label: "天翼", brandLabel: "天翼", playable: false, fileStatus: "missing_on_drive", durationSeconds: 7200 },
+      { ...sourceBadges[1]!, label: "UC", brandLabel: "UC", durationSeconds: 8120 },
+      { ...sourceBadges[1]!, storageId: "c", mediaSourceId: "c", label: "115", brandLabel: "115", quality: "4K", durationSeconds: 7201 },
+    ];
+    click(await open(payload), "立即播放");
+    const selected = playerElement(renderSheet()).props;
+    expect(selected.activeMediaSourceId).toBe("c");
+    expect(selected.fallback?.from).toBe("天翼");
+    selected.onSelectSource!("b");
+    expect(playerElement(renderSheet()).props.activeMediaSourceId).toBe("b");
+    expect(playerElement(renderSheet()).props.fallback).toBeUndefined();
+  });
+
+  it("keeps a 60s provider preview out of progress and auto-next, with immediate recovery actions", async () => {
+    const payload = makePayload("movie");
+    if (payload.view.kind !== "movie") throw Error();
+    payload.view.driveBadges = sourceBadges.map(b => ({ ...b, sizeBytes: 29 * 1024 ** 3 }));
+    click(await open(payload), "立即播放");
+    const onPlayback = vi.fn(), onSelectSource = vi.fn();
+    const props = { ...playerElement(renderSheet()).props, onPlayback, onSelectSource };
+    const video = { paused: false, ended: false, currentTime: 0, duration: 60.1, pause: vi.fn(), play: vi.fn(), textTracks: [] } as unknown as HTMLVideoElement;
+    const events = videoProps(renderPlayer(props));
+    events.ref.current = video;
+    fetchMock.mockClear();
+    events.onLoadedMetadata({ currentTarget: video });
+    video.currentTime = 59;
+    events.onPlaying();
+    events.onTimeUpdate();
+    events.onEnded();
+    events.onPause();
+    const banner = renderPlayer(props);
+    expect(video.pause).toHaveBeenCalled();
+    expect(onPlayback).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/playback/progress"))).toBe(false);
+    expect(find<ComponentProps<"button">>(banner, el => Children.toArray(el.props.children).includes("重试"))).toBeTruthy();
+    click(banner, "切换其他版本");
+    expect(onSelectSource).toHaveBeenCalledWith("b");
+  });
+
+  it("sends a repair intent without a carrier pin for a lost movie and a tracked episode", async () => {
+    const payload = makePayload("movie");
+    if (payload.view.kind !== "movie") throw Error();
+    payload.view.allMissingOnDrive = true;
+    payload.view.driveBadges = sourceBadges.map(b => ({ ...b, playable: false, fileStatus: "missing_on_drive" }));
+    delete payload.view.embyItemId;
+    vi.mocked(requestCopyRepairAction).mockResolvedValue({ status: "requested", message: "正在补齐" });
+    click(await open(payload), "立即补齐");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestTrackingAction).not.toHaveBeenCalled();
+    expect(requestCopyRepairAction).toHaveBeenCalledWith({ tmdbId: 42, mediaType: "movie", viewScope: undefined });
+    const series = makePayload("tv");
+    if (series.view.kind !== "tv") throw Error();
+    series.view.seasons[0]!.episodes[1]!.allMissingOnDrive = true;
+    const guide = find<ComponentProps<typeof EpisodeGuide>>(await open(series), ({ type }) => type === EpisodeGuide)!;
+    guide.props.onAcquireSeason(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestCopyRepairAction).toHaveBeenLastCalledWith({ tmdbId: 42, seasonNumber: 1, mediaType: "tv", viewScope: undefined });
+  });
+
   it("fills late stills without reopening, then reuses only artwork while new playback permissions are pending", async () => {
     const payload = makePayload("tv");
     if (payload.view.kind !== "tv") throw Error();

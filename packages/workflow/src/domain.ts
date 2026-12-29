@@ -132,6 +132,8 @@ export interface WorkflowRunProgress {
 }
 
 export interface WorkflowRun {
+  /** A manual gap fill owns no tracking rows, even when it is cancelled. */
+  repair?: { seasonNumber?: number };
   id: string;
   kind: WorkflowKind;
   status: WorkflowStatus;
@@ -333,6 +335,10 @@ export type NotificationReportStatus =
  * as emoji text — both are pure functions of this object.
  */
 export interface NotificationReport {
+  /** The workflow carrier does not imply a user pin. */
+  intent?: "explicit" | "replace";
+  requestedAt?: number;
+  targetSeasons?: readonly number[];
   titleName: string;
   /** "第 1 季" for a single season; null for a whole-series rollup or a movie. */
   seasonLabel: string | null;
@@ -363,6 +369,8 @@ export interface NotificationReport {
   /** Explicit causal metadata for replace-request continuations (R6.10).
    *  Never guess causality by title/day alone when linking a failed replace to a later copy. */
   replaceContext?: {
+    requestedAt?: number;
+    episodeTags?: readonly string[];
     requestId?: string;
     messageId?: string;
     originRunId?: string;
@@ -553,6 +561,7 @@ export interface PackageTreeFile {
 
 /** Identity + lifecycle timestamps a runner threads through a persisted workflow run. */
 export interface WorkflowRunMetadata {
+  pinned?: boolean;
   id: string;
   startedAt: string;
   finishedAt: string | null;
@@ -626,11 +635,17 @@ export function ownershipFileIds(copy: EpisodeCopy | undefined, episode: Episode
     ? [...copy.fileIds] : [...episode.verifiedFileIds];
 }
 
+/** Explicit video bindings form one ordered edition. Old unbound directory
+ * backfills can instead contain several independent candidate videos. */
+export function isMultipartBinding(copy: Pick<EpisodeCopy, "fileIds" | "bindingSource">) {
+  return copy.fileIds.length > 1 && (copy.bindingSource === "agent" || copy.bindingSource === "directory_mapper");
+}
+
 /** Compute a file-level invalidation from the current row, never the
  * player's stale candidate list. A last-file tombstone retains its ID so a
  * later restoration can be confirmed without parsing a new filename. */
 export function pruneMissingFile(
-  copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt"> | undefined,
+  copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt" | "bindingSource"> | undefined,
   episode: EpisodeState | undefined,
   fileId: string,
 ): { fileIds: string[]; fileStatus: EpisodeCopyFileStatus } | null {
@@ -640,6 +655,7 @@ export function pruneMissingFile(
     for (const id of episode.verifiedFileIds ?? []) if (id) ids.add(id);
   }
   if (!ids.delete(fileId)) return null;
+  if (copy && isMultipartBinding(copy)) return { fileIds: [...copy.fileIds], fileStatus: "missing_on_drive" };
   return ids.size ? { fileIds: [...ids], fileStatus: "present" } : { fileIds: [fileId], fileStatus: "missing_on_drive" };
 }
 

@@ -1061,10 +1061,10 @@ function testVideo(seconds: number) {
 describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)", () => {
   const videos = [testVideo(125), testVideo(144)];
   const drives = ["115","夸克","123","UC","天翼","光鸭"];
-  function setupMedia() {
+  function setupMedia(preview = false) {
     const requests: string[] = [];
     const editions = drives.map((brandLabel, i) => ({
-      brandLabel, storageId: "cs_" + i, mediaSourceId: "ms_" + i, quality: "1080p", sizeBytes: 1234567,
+      brandLabel, storageId: "cs_" + i, mediaSourceId: "ms_" + i, quality: "1080p", sizeBytes: preview && i === 0 ? 29 * 1024 ** 3 : 1234567,
     }));
     const episodes = [1,2,3].map(n => ({
       itemId: "ep_tv_42_1_" + n, title: "第 " + n + " 集", seasonNumber: 1, episodeNumber: n,
@@ -1090,7 +1090,7 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       if (held.id === id) await new Promise<void>(r => { held.release = r; });
       if (res.destroyed) return;
       if (id === denied) { res.writeHead(502).end(); return; }
-      const bytes = id === badFile ? Buffer.from("invalid") : videos[id === longer ? 1 : 0]!;
+      const bytes = id === badFile ? Buffer.from("invalid") : preview && id === "ms_0" ? testVideo(60) : videos[id === longer ? 1 : 0]!;
       if (id !== unknown) res.setHeader("Content-Duration", id === longer ? 144 : 125);
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Content-Type", "video/x-yuv4mpeg");
@@ -1106,10 +1106,10 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       bad: (source: string) => { badFile = source; }, refuse: (source: string) => { denied = source; },
       changeDuration: (source: string) => { longer = source; }, noDuration: (source: string) => { unknown = source; } };
   }
-  async function player(scriptDir = cinemaDir, autoplayNext = true, windowed = false) {
+  async function player(scriptDir = cinemaDir, autoplayNext = true, windowed = false, preview = false, changedCut = false) {
     const version = execFileSync(bundled,["--no-config","--load-scripts=no","--version"],{encoding:"utf8"});
     expect(version).toMatch(/mpv v?0\.42\.0/);
-    const media = setupMedia();
+    const media = setupMedia(preview);
     await new Promise<void>(resolve => { media.server.listen(0,"127.0.0.1",resolve); });
     const base = "http://127.0.0.1:" + (media.server.address() as net.AddressInfo).port + "/";
     const manager = new MpvPlayerManager(), monitor = new MpvIpcClient();
@@ -1122,7 +1122,8 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       embyItemId:"ep_tv_42_1_1",url:base+"api/playback/local/ep_tv_42_1_1?ticket=pt_local.sig&MediaSourceId=ms_0&strictSource=1",
       startSeconds: 38,
     };
-    const catalog = cinemaCatalog({ title: input.title, autoplayNext, episodes: media.episodes }, input, base)!;
+    const catalog = cinemaCatalog({ title: input.title, autoplayNext, episodes: media.episodes,
+      ...(changedCut && { fallback: { from: "天翼", duration: 360 } }) }, input, base)!;
     const close = async () => {
       media.held.release();
       monitor.close();
@@ -1172,6 +1173,34 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
         published, intents, until, args, socket };
     } catch (e) { await close(); throw e; }
   }
+
+  it("waits for a decision before writing progress for a different automatic cut", async () => {
+    const p = await player(cinemaDir, true, false, false, true);
+    try {
+      await p.until(() => p.published("mediary.snapshot").at(-1)?.recovery?.kind === "cut");
+      expect(p.writes).toEqual([]);
+      await p.key("ENTER");
+      await p.until(() => !p.published("mediary.snapshot").at(-1)?.recovery);
+      await p.until(async () => Math.abs(Number(await p.prop("time-pos")) - 38 * 125 / 360) < 2);
+    } finally { await p.close(); }
+  }, 16000);
+
+  it("stops an actual 60-second provider preview before any progress and opens a healthy edition from the HUD", async () => {
+    const p = await player(cinemaDir, true, false, true);
+    try {
+      await p.until(() => p.published("mediary.snapshot").at(-1)?.recovery?.kind === "promo");
+      expect(p.writes).toEqual([]);
+      expect(await p.prop("pause")).toBe(true);
+      await p.key("ENTER"); // 切换其他版本
+      await p.key("DOWN");
+      await p.key("ENTER");
+      await p.until(() => p.published("mediary.snapshot").at(-1)?.selection.edition === "v2");
+      expect(p.published("mediary.snapshot").at(-1)?.recovery).toBeUndefined();
+      expect(p.writes.every(w => w.durationSeconds !== 60)).toBe(true);
+      expect(await p.prop("path")).toContain("MediaSourceId=ms_1");
+    } finally { await p.close(); }
+    expect(p.writes.every(w => w.durationSeconds !== 60)).toBe(true);
+  }, 16000);
 
   it("handshakes, uses all six short references in one real window and preserves fractional seconds, pause, speed and writer", async () => {
     const p = await player();

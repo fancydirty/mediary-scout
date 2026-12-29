@@ -22,7 +22,7 @@ import { parseFiniteMetric } from "./domain.js";
 import type { DriveManualGet } from "./drive-http.js";
 import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
 import { hmacSha1HexUpper, randomUuid } from "./portable-bytes.js";
-import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 const WEB_BASE = "https://cloud.189.cn";
@@ -281,7 +281,7 @@ export class TianyiClient {
       throwIfAborted(signal);
       return retry();
     }
-    if (res.status === 403 || res.status === 404 || res.status === 429 || res.status >= 500) {
+    if (res.status === 403 || res.status === 404 || res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500) {
       throw new Error(`TIANYI_HTTP_FAILED: status=${res.status} ${message || res.text.slice(0, 120)}`);
     }
     // 非 2xx 且无可识别成功 envelope(code 仍 undefined/null)→ 失败 loud,
@@ -495,7 +495,7 @@ export class TianyiClient {
     return { url: finalUrl, headers: {}, supportsRedirect: true, ttlMs: 10 * 60 * 1000 };
   }
 
-  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal; requireDeletionEvidence?: boolean }): Promise<"present" | "missing" | "unknown"> {
     throwIfAborted(input.signal);
     const fileId = input.fileId.trim();
     if (!fileId) return "unknown";
@@ -504,11 +504,15 @@ export class TianyiClient {
       return "present";
     } catch (error) {
       if (input.signal?.aborted || isTianyiAuthError(error)) throw error;
-      if (error instanceof DriveFileNotFoundError) return "missing";
+      if (error instanceof DriveFileNotFoundError) {
+        // Scheduled playback eligibility also checks blacklists. A viewer's
+        // deletion report requires a literal, matching file-loss verdict.
+        return !input.requireDeletionEvidence || error.confirmedAbsent ? "missing" : "unknown";
+      }
       if (error instanceof TianyiApiError && !/频繁|TooMany|rate\s*limit|throttl|busy|系统繁忙/i.test(error.apiMessage) && !/TooMany|RateLimit/i.test(error.resCode)) {
         return "unknown";
       }
-      if (error instanceof Error && /^TIANYI_HTTP_FAILED: status=403\b/.test(error.message)) return "unknown";
+      if (error instanceof Error && /^TIANYI_HTTP_FAILED: status=(?:403|408|425|429|5\d\d)\b/.test(error.message)) return "unknown";
       if (error instanceof Error && error.message.startsWith("TIANYI_DOWNLOAD_FAILED:")) return "unknown";
       throw error;
     }
@@ -519,7 +523,10 @@ export class TianyiClient {
     if (!this.sessionSecret) { await this.renewSession(); throwIfAborted(signal); }
     if (!this.sessionSecret) throw new TianyiAuthError("TIANYI_DOWNLOAD_FAILED: sessionSecret unavailable after session renewal");
     const data = await this.pcSignedGet("/getFileDownloadUrl.action", [["fileId", fileId], ["dt", "3"], ["flag", "1"]], false, signal).catch((error: unknown) => {
-      if (!isTianyiAuthError(error) && isTianyiFileNotFoundError(error)) throw new DriveFileNotFoundError("tianyi", fileId, error.message);
+      if (!isTianyiAuthError(error) && isTianyiFileNotFoundError(error)) {
+        // A blacklisted file cannot play, but it is not proof of deletion for a viewer's report.
+        throw new DriveFileNotFoundError("tianyi", fileId, error.message, /^FileNot(?:Found|Exist)$/i.test(error.resCode));
+      }
       throw error;
     });
     const rawUrl = String(data["fileDownloadUrl"] ?? "").replace(/&amp;/g, "&").trim();
@@ -791,7 +798,6 @@ function isTianyiFileNotFoundError(error: unknown): error is TianyiApiError {
     if (error.inBlack === false) return false;
     return error.inBlack === true || isTianyiBlacklistMessage(error.apiMessage);
   }
-  if (confirmsFileAbsence(error.apiMessage)) return true;
   if (/^(?:FileNotFound|FileNotExist)$/i.test(error.resCode) && !TIANYI_NON_FILE_SCOPE.test(error.apiMessage)) return true;
   return false;
 }

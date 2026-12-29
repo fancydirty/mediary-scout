@@ -109,7 +109,7 @@ export class TianyiStorageExecutor implements StorageExecutor {
     return this.client.getDownloadUrl({ fileId: input.fileId, ...(input.signal ? { signal: input.signal } : {}) });
   }
 
-  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal; requireDeletionEvidence?: boolean }): Promise<"present" | "missing" | "unknown"> {
     return this.client.probeInventoryFile?.(input) ?? "unknown";
   }
 

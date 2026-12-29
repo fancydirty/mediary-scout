@@ -787,6 +787,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
    *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
+  verifyCopyStatus?(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean>;
   setEpisodeCopyFileStatus?(input: {
     trackedSeasonId: string;
     episodeCode: string;
@@ -1890,6 +1891,18 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return true;
   }
 
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    const key = this.episodeCopyKey(expected.trackedSeasonId, expected.episodeCode, expected.storageId);
+    const current = this.episodeCopies.get(key);
+    if (!current || current.runId !== expected.runId || current.recordedAt !== expected.recordedAt ||
+        (current.fileStatus ?? "present") !== (expected.fileStatus ?? "present") ||
+        (current.verifiedAt ?? null) !== (expected.verifiedAt ?? null) ||
+        JSON.stringify(current.fileIds) !== JSON.stringify(expected.fileIds)) return false;
+    const base = nextFileIds?.length ? { ...current, fileIds: [...nextFileIds] } : current;
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy(base, status, verifiedAt));
+    return true;
+  }
+
   async setEpisodeCopyFileStatus(input: {
     trackedSeasonId: string;
     episodeCode: string;
@@ -2645,10 +2658,10 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     const now = options?.now ?? new Date().toISOString();
     return [...this.deadLinks.values()]
-      .filter((link) => link.expiresAt === null || link.expiresAt > now)
+      .filter((link) => link.expiresAt === null || (!options?.permanentOnly && link.expiresAt > now))
       .map((link) => link.key);
   }
 
@@ -3375,7 +3388,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     // Only an init run owns its season's tracking. Anything else (a replace_request
     // on a library that already has files) is just removed — plus, for a replace
     // run, any messages it held go back to pending.
-    if (!tearsDownTrackingOnCancel(stored.workflowRun.kind)) {
+    if (stored.workflowRun.repair || !tearsDownTrackingOnCancel(stored.workflowRun.kind)) {
       if (stored.workflowRun.kind === "replace_request") {
         // The user cancelled: nothing of this work stays urgent, or the idle scan would
         // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -3744,7 +3757,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         episodes: [],
       });
       this.workflowRuns.set(expired.workflowRun.id, expired);
-      this.episodesBySeason.set(seasonScopeKey(expired.season.id, expired.connectedStorageId), []);
+      if (!expired.workflowRun.repair) this.episodesBySeason.set(seasonScopeKey(expired.season.id, expired.connectedStorageId), []);
     }
   }
 }

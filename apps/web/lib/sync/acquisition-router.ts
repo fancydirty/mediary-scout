@@ -221,7 +221,7 @@ async function executeClaim<T extends LocalAcquisitionResult>(runtime: OrderRunt
     await settle(runtime, key, held.claimNonce, "done", "already_tracked", "已在片库中");
   } else if (result.status === "already_completed") {
     // A replicated completion may refer to a run that only exists on its executor.
-    await settle(runtime, key, held.claimNonce, "done", "completed", "换源已处理", result.workflowRunId ?? undefined);
+    await settle(runtime, key, held.claimNonce, "done", "completed", ticket.op === "repair" ? "可播版本已恢复，未重复获取" : "换源已处理", result.workflowRunId ?? undefined);
   } else {
     await settle(runtime, key, held.claimNonce, "failed", "unsupported", result.status === "unsupported" ? result.message : "未能启动获取任务");
   }
@@ -295,7 +295,7 @@ export async function routeOrder<T extends LocalAcquisitionResult>(runtime: Orde
     const previous = await executeClaim(runtime, key, result.updated, () => runtime.execute(result.updated));
     // An earlier request to add a title can be a no-op on the host. Its
     // terminal receipt must not swallow a concurrent replacement request.
-    if (previous.status === "already_tracked" && result.updated.op !== "replace" && order.op === "replace") {
+    if (previous.status === "already_tracked" && result.updated.op !== "replace" && (order.op === "replace" || order.op === "repair")) {
       return routeOrder(runtime, driveKey, order, runLocal);
     }
     return { status: "already_queued", ticketKey: key };
@@ -373,10 +373,14 @@ export async function reconcileOrderTickets(runtime: OrderRuntime): Promise<bool
       // *before* the admission gate, which must not mistake it for standalone.
       if (status === "queued") await returnUnstartedOrder(runtime, key, held);
     } else if (status === "completed" || status === "succeeded") {
-      const actualDrive = snap?.connectedStorageId &&
-        (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === snap.connectedStorageId);
+      const landing = snap?.workflowRun.auditEvents.find(e => e.type === "copy_repair_result");
+      const storageId = landing?.data?.storageId ?? snap?.connectedStorageId;
+      const actualDrive = storageId &&
+        (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === storageId);
       const actualDriveKey = actualDrive ? portableDriveKey(actualDrive.provider, actualDrive.providerUid) : undefined;
-      publish = await settle(runtime, key, held.claimNonce, "done", "completed", "已完成获取", held.workflowRunId, actualDriveKey) || publish;
+      const restored = snap?.workflowRun.auditEvents.some(e => e.type === "copy_already_restored");
+      publish = await settle(runtime, key, held.claimNonce, "done", "completed",
+        restored ? "可播版本已恢复，未重复获取" : "已完成获取", held.workflowRunId, actualDriveKey) || publish;
     } else {
       const drive = snap?.connectedStorageId && (await runtime.repo.listConnectedStorages(runtime.accountId)).find(d => d.id === snap.connectedStorageId);
       const actualDriveKey = drive ? portableDriveKey(drive.provider, drive.providerUid) : undefined;

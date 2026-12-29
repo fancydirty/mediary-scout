@@ -1,7 +1,7 @@
 import {
   MAX_DEVICE_LEASE_MS, MAX_GROUP_DEVICES, NATIVE_CONTROL_SESSION_MS, base64UrlToBytes, bytesToBase64Url, cinemaProofFields,
   parseSubtitleQuery, readSubtitleUploadFrame, subtitleActivityKey, subtitleQueryKey, SYNC_ENVELOPE_OVERHEAD, type SubtitleUpload,
-  cinemaRequestKey, cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery,
+  COPY_CHECK_PREFIX, readCopyCheck, cinemaRequestKey, cueQueryKey, deriveCinemaKeys, installationNonce as nonce, openSyncRecord, parseCueQuery,
   resolveSyncOrigin, sha256Hex, type CinemaAccount, type CinemaKeys, type CinemaRoster, type CinemaSnapshot,
   type DeviceLeaseClaims, type SyncBatchWrite, type SyncCollection,
 } from "../sync/index.js";
@@ -361,7 +361,7 @@ export function createInProcessSyncWorker(options: {
     const { incarnation } = cinema;
     const canMerge = device.ownerVerified && device.kind === "desktop" && device.mergeAllowed;
     const common = { exists: true, serverTime, incarnation };
-    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, subtitleInteractionVersion: 1, orderScopeVersion: 1, cueMovieVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
+    if (route === "GET /v2/status") return reply({ ...common, subtitleVersion: 1, subtitleInteractionVersion: 1, orderScopeVersion: 1, cueMovieVersion: 1, copyRepairVersion: 1, nextSeq: box.nextSeq, recordCount: box.records.size,
       blobBytes: [...box.blobs.values()].reduce((n, b) => n + b.byteLength, 0),
       quota: { maxRecords: 50000, maxBlobBytes: 536870912 } });
     if (route === "GET /v2/changes") {
@@ -438,10 +438,10 @@ export function createInProcessSyncWorker(options: {
       items = [{ coll: "lease", ek: body.ek, expectedRev: 0, deleted: false, hlc: body.hlc, device: device.slot, ct: body.ct }];
     }
     else if (single && (method === "PUT" || method === "DELETE")) {
-      if (!host) return forbidden();
+      if (!host && (single[1] !== "setting" || method !== "PUT" || body.deleted)) return forbidden();
       items = [{ ...body, coll: single[1] as SyncCollection, ek: single[2]!, deleted: method === "DELETE" || body.deleted }];
     } else return reject(404, "not_found");
-    if (!host && batch) {
+    if (!host && (batch || single)) {
       for (const item of items) {
         if (canMerge && !item.deleted && !item.expectedRev &&
             ["title", "season", "episode", "copy", "subtitle", "workspace", "drive"].includes(item.coll)) continue;
@@ -452,7 +452,11 @@ export function createInProcessSyncWorker(options: {
         } catch {
           return reject(400, "bad_request");
         }
-        if (row.logicalKey === subtitleQueryKey(device.slot) || row.logicalKey === subtitleActivityKey(device.slot)) {
+        if (row.logicalKey.startsWith(COPY_CHECK_PREFIX)) {
+          if (row.deleted || row.coll !== "setting" || row.deviceId !== device.slot ||
+              !readCopyCheck(row.payload, row.logicalKey, device.slot, cinema.ownerSlot, cinema.hostEpoch, serverTime)) return forbidden();
+        } else if (single) return forbidden();
+        else if (row.logicalKey === subtitleQueryKey(device.slot) || row.logicalKey === subtitleActivityKey(device.slot)) {
           if (row.coll !== "setting") return forbidden();
           const q = parseSubtitleQuery(row.payload, subtitleHost, device.slot, serverTime);
           if (row.deviceId !== device.slot || (!row.deleted && (!q || q.op === "upload" ||

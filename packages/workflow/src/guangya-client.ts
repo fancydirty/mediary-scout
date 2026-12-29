@@ -709,12 +709,9 @@ class GuangYaApiError extends Error {
   }
 }
 
-const GUANGYA_NON_MISSING_CODES = new Set([110, 112, 117, 118, 200, 201, 203, 204, 209, 403, 404, 429]);
-
 function isGuangYaFileNotFoundError(error: unknown): error is GuangYaApiError {
   if (!(error instanceof GuangYaApiError) || error.status < 200 || error.status >= 300) return false;
-  if (error.code !== null && GUANGYA_NON_MISSING_CODES.has(error.code)) return false;
-  return confirmsFileAbsence(error.apiMessage) || (!error.apiMessage && error.code === 143);
+  return error.code === 143 && (!error.apiMessage || confirmsFileAbsence(error.apiMessage));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

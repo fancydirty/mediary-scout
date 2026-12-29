@@ -175,7 +175,7 @@ describe("pbt-inventory-file: single-file inventory probe & shared deletion clas
                     text: `{"code":0,"data":{"infoList":[{"FileId":${fileId},"FileName":"Ep01.mkv","Size":100,"Etag":"e","S3KeyFlag":"s","Type":0,"Trashed":1}]}}`,
                   };
                 }
-                return { status: 200, text: '{"code":0,"data":{"infoList":[]}}' };
+                return { status: 200, text: '{"code":5113,"message":"文件不存在"}' };
               },
               resolveRedirect: async () => {
                 downloadedBytes = true;

@@ -279,6 +279,7 @@ export interface RequestTrackingActionResult {
   queueLabel?: string;
   status:
     | "requested"
+    | "restored"
     | "already_tracked"
     | "active_workflow"
     | "reserved"
@@ -289,6 +290,46 @@ export interface RequestTrackingActionResult {
     | "llm_not_configured";
   message: string;
   code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode;
+}
+
+type CopyTarget = { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; viewScope?: string | undefined };
+
+async function checkedCopyTarget(input: CopyTarget) {
+  const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+  const { managedFor, mediaDenial } = await import("../lib/sync/v2-access");
+  const accountId = await requireAuthenticatedAccountId();
+  const repo = getWorkflowRepository();
+  if (!input || !Number.isSafeInteger(input.tmdbId) || input.tmdbId < 1 || !["movie", "tv", "anime"].includes(input.mediaType) ||
+      (input.seasonNumber !== undefined && (input.mediaType === "movie" || !Number.isSafeInteger(input.seasonNumber) || input.seasonNumber < 0)) ||
+      await mediaDenial(repo)) return null;
+  const service = managedFor(repo);
+  if ((service?.attached || input.viewScope) && input.viewScope !== service?.mediaScope) return null;
+  return { accountId, repo, target: { tmdbId: input.tmdbId, mediaType: input.mediaType,
+    ...(input.seasonNumber !== undefined && { seasonNumber: input.seasonNumber }) } };
+}
+
+export async function requestCopyRepairAction(input: CopyTarget): Promise<RequestTrackingActionResult> {
+  assertNotDemo();
+  const checked = await checkedCopyTarget(input);
+  if (!checked) return { status: "unsupported", message: "影院已切换，请重新打开详情。" };
+  const { repairTrackedTitle } = await import("../lib/workflow-runtime");
+  const result = await repairTrackedTitle(checked.accountId, checked.target);
+  if (isRemoteAcquisitionReceipt(result) || result.status === "unsupported") return trackingReceipt(result)!;
+  if (result.status === "not_tracked") return { status: "unsupported", message: "片库记录已变化，请刷新后再试。" };
+  if (result.status === "already_completed") return { status: "restored", message: "已有可播版本，无需重复获取。" };
+  if (result.status === "already_running") return { status: "active_workflow", message: "主机正在处理这部作品。" };
+  revalidatePath("/");
+  return { status: "requested", message: "已加入补齐队列，入库后会通知您。" };
+}
+
+export async function recheckTitleFilesAction(input: CopyTarget) {
+  assertNotDemo();
+  const checked = await checkedCopyTarget(input);
+  if (!checked) return { message: "影院已切换，请重新打开详情。" };
+  const { recheckTitleFiles } = await import("../lib/sync/copy-checks");
+  const result = await recheckTitleFiles(checked.repo, checked.accountId, checked.target);
+  if (result.changed) revalidatePath("/");
+  return { message: result.message };
 }
 
 export async function requestTrackingAction(input?: {
@@ -494,6 +535,7 @@ export async function requestRemainingAction(input: {
 }
 
 export async function untrackTitleAction(input: {
+  viewScope?: string | undefined;
   tmdbId: number;
   // Tree model: REQUIRED (value may be undefined = primary) so the active
   // workspace is always threaded — untrack must act on the drive being viewed.
@@ -509,9 +551,15 @@ export async function untrackTitleAction(input: {
   fileCleanup?: import("../lib/workflow-runtime").UntrackFileCleanupSummary;
 }> {
   assertNotDemo();
-  const { requireAuthenticatedAccountId, untrackTrackedTitle } = await import("../lib/workflow-runtime");
+  const { requireAuthenticatedAccountId, untrackTrackedTitle, getWorkflowRepository } = await import("../lib/workflow-runtime");
   const { formatUntrackMessage } = await import("../lib/untrack-summary");
-  await requireAuthenticatedAccountId();
+  const account = await requireAuthenticatedAccountId();
+  const repo = getWorkflowRepository();
+  const { managedFor } = await import("../lib/sync/v2-access");
+  const service = managedFor(repo);
+  if ((service?.attached || input.viewScope) && input.viewScope !== service?.mediaScope)
+    return { status: "not_found", message: "影院已切换，请重新打开详情。" };
+  if (!await canManageCinema(account, repo)) return { status: "not_found", message: CINEMA_MANAGED_MESSAGE };
   const deleteDriveFiles = input.deleteDriveFiles === true;
   const result = deleteDriveFiles
     ? await untrackTrackedTitle(

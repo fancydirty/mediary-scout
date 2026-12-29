@@ -1,6 +1,6 @@
 import type { ConnectedStorage } from "./account-credentials.js";
 import { INDEXED_VIDEO_RUN_ID, knownCopyQuality, resolveCopyQualityFromVideos, sameFileIdSet } from "./copy-resolution.js";
-import { episodeCode, supersedesLegacyFiles, type EpisodeCopy, type PackageTreeFile } from "./domain.js";
+import { episodeCode, isMultipartBinding, supersedesLegacyFiles, type EpisodeCopy, type PackageTreeFile } from "./domain.js";
 import { drivePacer } from "./drive-pacer.js";
 import { protectedDirectoryIdsFor } from "./library-cleanup.js";
 import { legacyMediaLibraryFolderName, tmdbIdFromMediaLibraryFolderName } from "./media-library-folder.js";
@@ -461,7 +461,9 @@ async function inspect(input: {
         if (!found.has(id) || input.protectedFiles.has(id)) continue;
         if ((await source.probe(id)) === "present") restored.push(id);
       }
-      if (restored.length) {
+      // Only explicit multipart bindings require the complete ordered sequence.
+      // Legacy independent candidate lists may recover with surviving files.
+      if (isMultipartBinding(c) ? restored.length === c.fileIds.length : restored.length > 0) {
         verified = true;
         const inferred = qualityFor(restored);
         const existingQuality = knownCopyQuality(c);
@@ -517,7 +519,8 @@ async function inspect(input: {
       }
     }
     if (removed) {
-      update(c, retained, retained.length ? { quality: qualityFor(retained) } : {});
+      if (isMultipartBinding(c)) update(c, []);
+      else update(c, retained, retained.length ? { quality: qualityFor(retained) } : {});
       removedFiles += removed;
     } else if (visibleRefreshed) {
       const inferred = qualityFor(retained);
@@ -545,6 +548,7 @@ async function inspect(input: {
       const prior = original.get(choice.code);
       const replacesLoss =
         filled.get(choice.code)?.fileStatus === "missing_on_drive" || input.lost.has(choice.code);
+      let verifiedFiles = choice.files;
       if (replacesLoss) {
         // A new file ID after a deletion needs independent confirmation too.
         // Never re-use subtitles or quality claims from the deleted version.
@@ -554,10 +558,11 @@ async function inspect(input: {
           if (verdict === "present") verifiedIds.push(id);
           if (verdict === "unknown") warn("新版本暂时无法核实");
         }
-        if (!verifiedIds.length) continue;
-        choice.files = verifiedIds;
+        const needAll = isMultipartBinding({ fileIds: choice.files, bindingSource: choice.via });
+        if (!verifiedIds.length || (needAll && verifiedIds.length !== choice.files.length)) continue;
+        verifiedFiles = needAll ? choice.files : verifiedIds;
       }
-      for (const id of choice.files) {
+      for (const id of verifiedFiles) {
         const oldCode = held.get(id);
         if (!oldCode || oldCode === choice.code) continue;
         const from = next.get(oldCode) ?? original.get(oldCode)!;
@@ -566,16 +571,16 @@ async function inspect(input: {
         update(from, keep, { quality: qualityFor(keep) });
         reassigned++;
       }
-      const subs = subtitleMatches(files, choice.files, listedSubs).map((f) => ({
+      const subs = subtitleMatches(files, verifiedFiles, listedSubs).map((f) => ({
         fileId: f.providerFileId,
         name: basename(f.path),
         sizeBytes: f.sizeBytes,
       }));
       subs.forEach((f) => listedSubs.add(f.fileId));
-      const inferred = qualityFor(choice.files);
-      const preserveExisting = !replacesLoss && Boolean(prior) && sameFileIdSet(choice.files, prior!.fileIds);
+      const inferred = qualityFor(verifiedFiles);
+      const preserveExisting = !replacesLoss && Boolean(prior) && sameFileIdSet(verifiedFiles, prior!.fileIds);
       const priorQuality = knownCopyQuality(prior);
-      update(prior ?? receipt(state, storageId, choice.code, copies, now), choice.files, {
+      update(prior ?? receipt(state, storageId, choice.code, copies, now), verifiedFiles, {
         bindingSource: choice.via,
         quality: preserveExisting ? priorQuality ?? inferred : inferred,
         subtitleFiles: replacesLoss ? subs : [...(prior?.subtitleFiles ?? []), ...subs],

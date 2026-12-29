@@ -42,6 +42,7 @@ import { episodePartsFromCode, isMovieUnreleased } from "./domain.js";
 import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
 import {
   runMovieAcquisitionV2AndPersist,
+  runCopyRepairAndPersist,
   runSeriesInitializationV2AndPersist,
   runType2InitializationV2AndPersist,
   runType3MonitoringV2AndPersist,
@@ -239,6 +240,10 @@ export type QueuedType2WorkerResult =
       errorMessage: string;
     };
 
+function explicitDrive(claimed: PersistedWorkflowRunSnapshot) {
+  return !!claimed.connectedStorageId && claimed.workflowRun.auditEvents.some(e => e.data?.pinnedStorageId === claimed.connectedStorageId);
+}
+
 function failureReport(
   claimed: PersistedWorkflowRunSnapshot,
   status: "failed" | "retrying",
@@ -246,6 +251,8 @@ function failureReport(
 ): NotificationReport {
   return {
     titleName: claimed.title.title,
+    ...(explicitDrive(claimed) && { intent: "explicit", requestedAt: Date.parse(claimed.workflowRun.startedAt) }),
+    ...(claimed.workflowRun.kind === "replace_request" && { intent: "replace", requestedAt: Date.parse(claimed.workflowRun.startedAt) }),
     // A replace_request covers every tracked season of the work and is only recorded
     // on its lowest one (the lock): naming that season would label an S02 request
     // 「第 1 季」. Title-level, like its success report (buildReplacementReport).
@@ -412,20 +419,33 @@ export async function handleWorkflowRunFailure(input: {
   // episode bucket. The claimed copy is from queue time on InMemory, and a user
   // run is allowed to mark episodes while this recovery sits queued.
   const silent = claimed.workflowRun.kind === "staging_recovery";
+  const isRepair = Boolean(claimed.workflowRun.repair);
   const keepEpisodes = willRetry || claimed.workflowRun.kind === "replace_request";
-  await repository.saveWorkflowRunSnapshot({
-    accountId: claimed.accountId,
-    connectedStorageId: claimed.connectedStorageId,
-    title: claimed.title,
-    season: claimed.season,
-    workflowRun,
-    episodes: keepEpisodes ? claimed.episodes : [],
-    resourceSnapshots: willRetry ? claimed.resourceSnapshots : [],
-    decisions: willRetry ? claimed.decisions : [],
-    transferAttempts: willRetry ? claimed.transferAttempts : [],
-    notifications: silent ? [] : [notification],
-    ...(silent ? { keepCurrentEpisodes: true } : {}),
-  });
+  try {
+    await repository.saveWorkflowRunSnapshot({
+      accountId: claimed.accountId,
+      connectedStorageId: claimed.connectedStorageId,
+      title: claimed.title,
+      season: claimed.season,
+      workflowRun,
+      episodes: keepEpisodes ? claimed.episodes : [],
+      resourceSnapshots: willRetry ? claimed.resourceSnapshots : [],
+      decisions: willRetry ? claimed.decisions : [],
+      transferAttempts: willRetry ? claimed.transferAttempts : [],
+      notifications: silent ? [] : [notification],
+      ...(isRepair ? { expectedRunning: claimed.workflowRun } : {}),
+      ...(silent || isRepair ? { keepCurrentEpisodes: true } : {}),
+    });
+  } catch (saveError) {
+    if (isRepair && saveError instanceof WorkflowRunReservationLostError) {
+      return {
+        status: willRetry ? "auto_requeued" : "failed",
+        workflowRunId: claimed.workflowRun.id,
+        errorMessage,
+      };
+    }
+    throw saveError;
+  }
   // Brand auth (dead cookie/token) — freeze the drive so the queue refuses more
   // work until re-bound. LLM Unauthorized is NOT a brand AuthError; only the
   // five *AuthError classes trigger this. Failures in the freeze hook are log-only.
@@ -536,6 +556,7 @@ export async function runQueuedType2Workflow(input: {
       // so it reflects actual completion, not the claim time.
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
@@ -1339,7 +1360,7 @@ export async function runQueuedMovieAcquisition(input: {
       input,
     );
     resolvedLlmConfig = deps.llmConfig;
-    const result = await runMovieAcquisitionV2AndPersist({
+    const request = {
       title: claimed.title,
       categoryParentId:
         deps.moviesParentDirectoryId ?? input.moviesParentDirectoryId,
@@ -1381,11 +1402,14 @@ export async function runQueuedMovieAcquisition(input: {
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
       now,
-    });
+    };
+    const result = claimed.workflowRun.repair ? await runCopyRepairAndPersist(request, claimed)
+      : await runMovieAcquisitionV2AndPersist(request);
     return {
       status: "ran",
       workflowRunId: claimed.workflowRun.id,
@@ -1462,7 +1486,7 @@ export async function runQueuedSeriesInitialization(input: {
         "Queued series initialization run is missing its season metadata",
       );
     }
-    const result = await runSeriesInitializationV2AndPersist({
+    const request = {
       title: claimed.title,
       seasons,
       categoryParentId: requireCategoryParent(
@@ -1511,11 +1535,17 @@ export async function runQueuedSeriesInitialization(input: {
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
       now,
-    });
+    };
+    if (claimed.workflowRun.repair) {
+      const result = await runCopyRepairAndPersist(request, claimed);
+      return { status: "ran", workflowRunId: claimed.workflowRun.id, workflowStatus: result.status };
+    }
+    const result = await runSeriesInitializationV2AndPersist(request);
     // Finalize the claimed lock run itself; it doubles as season 1's summary
     // record (same tracked season and episode state as the persisted _s1 run).
     const firstSeason = result.seasons[0];

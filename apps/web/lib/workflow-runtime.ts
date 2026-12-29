@@ -77,6 +77,7 @@ import {
   prepareSeriesTarget,
   prepareTrackingTarget,
   queueMovieAcquisition,
+  queueCopyRepair,
   queueSeriesInitialization,
   queueTrackingInitialization,
   reserveMovie,
@@ -1547,7 +1548,11 @@ export async function runNextQueuedWorkflow(claim?: QueueClaimOptions) {
         void runMediarySyncNow(account);
       });
     } finally {
-      if (claimedAccount) void runMediarySyncNow(claimedAccount);
+      if (claimedAccount) {
+        const { getVirtualEmbyCatalogCache } = await import("./virtual-emby-proxy");
+        getVirtualEmbyCatalogCache().invalidate(claimedAccount);
+        void runMediarySyncNow(claimedAccount);
+      }
     }
   });
 }
@@ -4792,6 +4797,34 @@ export async function enqueueMediaryUrgentReplaceRequests(repository: WorkflowRe
   return enqueueUrgentReplaceRequests({ repository, checkAcquisition, queueWork: ticketGuard });
 }
 
+type RepairTarget = { tmdbId: number; mediaType: MediaType; seasonNumber?: number };
+async function queueRepairLocal(repo: WorkflowRepository, accountId: string, target: RepairTarget, requestId?: string) {
+  const blocked = await checkQueueDiscovery(repo, accountId, await resolveQueueStorage(accountId, undefined, repo));
+  if (blocked) return blocked;
+  const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(accountId, repo) });
+  if (missing) return { status: "unsupported" as const, code: "llm_not_configured" as const, message: missing };
+  return queueCopyRepair({ repository: repo, accountId, tmdbId: target.tmdbId, mediaType: target.mediaType,
+    ...(target.seasonNumber !== undefined && { seasonNumber: target.seasonNumber }),
+    ...(requestId && { workflowRunId: "repair_" + requestId }) });
+}
+
+export async function repairTrackedTitle(accountId: string, target: RepairTarget) {
+  const repo = getWorkflowRepository();
+  const state = (await repo.listTrackedSeasonStates(accountId)).find(s => s.title.tmdbId === target.tmdbId &&
+    (s.title.type === "movie") === (target.mediaType === "movie") &&
+    (target.seasonNumber === undefined || s.season.seasonNumber === target.seasonNumber));
+  if (!state) return { status: "not_tracked" as const, workflowRunId: null };
+  const signal = managedFor(repo)?.signal;
+  return routeMediarySyncAcquisition({ accountId, repo,
+    prepare: () => signal?.aborted ? null : ({ op: "repair", targetMode: "auto",
+      target: { ...target, title: state.title.title, candidateId: state.title.id } }),
+    runLocal: async () => {
+      signal?.throwIfAborted();
+      return queueRepairLocal(repo, accountId, target);
+    },
+  });
+}
+
 export async function executeMediarySyncAcquisition(repo: WorkflowRepository, accountId: string,
   ticket: AcquireTicketPayload,
   refreshReplica: () => Promise<void | { ok: boolean; message?: string }> = () => runMediarySyncNow(accountId)): Promise<LocalAcquisitionResult> {
@@ -4802,6 +4835,9 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
   const scopedStorageId = isAutoTarget ? undefined : drive!.id;
   const track = (run: () => Promise<LocalAcquisitionResult>) => withTitleIntent(repo, accountId, target, ticket.note, run);
   switch (op) {
+    case "repair":
+      if (!isAutoTarget) return { status: "unsupported", message: "补齐请求的目标无效。" };
+      return queueRepairLocal(repo, accountId, target, ticket.requestId);
     case "track_movie":
     case "track_season": return track(() => queueCandidateTrackingLocal(target.candidateId, scopedStorageId, accountId));
     case "track_series": return track(() => queueCandidateSeriesLocal(target.candidateId, scopedStorageId, accountId));

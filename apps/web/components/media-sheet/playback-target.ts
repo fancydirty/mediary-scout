@@ -157,6 +157,7 @@ export function normalizePlayableSource(badge: EpisodeDriveBadge): MediaSourceOp
     brandLabel: brandLabel || label,
     quality,
     sizeBytes,
+    ...(badge.multipart && { multipart: true }),
     ...(codec ? { codec } : {}),
     ...(hdr ? { hdr } : {}),
     ...(typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0 ? { durationSeconds } : {}),

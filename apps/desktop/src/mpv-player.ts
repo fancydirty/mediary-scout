@@ -212,6 +212,7 @@ export interface MpvIpcMessage {
 }
 
 export interface MpvSessionState {
+  interruption?: { kind: "promo" | "cut"; position: number; reference: number; minute: boolean };
   fileLoaded: boolean;
   positionSeconds: number;
   durationSeconds: number;
@@ -663,6 +664,7 @@ export function applyMpvIpcLine(state: MpvSessionState, line: string): boolean {
 }
 
 export function computePlayedFlag(state: MpvSessionState): boolean {
+  if (state.interruption) return false;
   if (state.eofReached) return true;
   if (state.durationSeconds > 60 && state.positionSeconds / state.durationSeconds >= 0.9) {
     return true;
@@ -1048,6 +1050,7 @@ export class MpvPlayerManager {
 
   private queueProgress(session: ActiveSession, event: MpvProgressEvent["event"]): Promise<void> {
     const { state, currentTrack, clientSessionId } = session;
+    if (state.interruption) return Promise.resolve();
     session.lastTimestamp = Math.max(Date.now(), session.lastTimestamp + 1);
     const payload: MpvProgressEvent = {
       clientSessionId, clientTimestampMs: session.lastTimestamp, event, track: { ...currentTrack },
@@ -1520,7 +1523,7 @@ export class MpvPlayerManager {
     const maxRetries = options.maxUrlRefreshRetries ?? DEFAULT_MAX_URL_REFRESH_RETRIES;
 
     const emitPeriodic = (event: "timeupdate" | "pause" | "seek") => {
-      if (!state.fileLoaded || !session.clockSeen || state.seeking || session.finalFlushPromise) return;
+      if (state.interruption || !state.fileLoaded || !session.clockSeen || state.seeking || session.finalFlushPromise) return;
       const now = Date.now();
       // Reset URL-refresh retry budget ONLY after actual forward playback progress over >= 10s
       // (a stalled stream emitting periodic/pause events at the same position can NEVER reset it).
@@ -1536,6 +1539,7 @@ export class MpvPlayerManager {
           state.positionSeconds - progressAnchorPos >= 3
         ) {
           urlRefreshRetries = 0;
+      recoveryResumePos = null;
         }
       }
       // Wait until duration is confirmed > 60s before announcing Continue Watching clocks
@@ -1833,6 +1837,7 @@ export class MpvPlayerManager {
       await ipc.sendCommand(["set_property", "secondary-sid", "no"], 3_000);
     };
 
+    let recoveryResumePos: number | null = null;
     const attemptStreamRecovery = async () => {
       if (abortController.signal.aborted || !authorized()) return;
       if (urlRefreshRetries >= maxRetries || !ipc.connected) {
@@ -1858,6 +1863,7 @@ export class MpvPlayerManager {
       subtitlesAttached = false;
       audioAttached = false;
       const shouldReset = shouldResetResumeOnStartup(resumePos, state.durationSeconds);
+      recoveryResumePos = shouldReset ? 0 : resumePos;
       try {
         await ipc.sendCommand(
           ["set_property", "start", shouldReset ? "none" : String(resumePos)],
@@ -1911,6 +1917,7 @@ export class MpvPlayerManager {
       applyingAudio = false;
       automaticAid = undefined;
       urlRefreshRetries = 0;
+      recoveryResumePos = null;
       lastEmitAt = 0;
       lastSentPosition = 0;
       progressAnchorAtMs = 0;
@@ -1919,6 +1926,7 @@ export class MpvPlayerManager {
       seekSawPosition = false;
       seekHadClock = false;
       seekStartPosition = null;
+      delete state.interruption;
       Object.assign(state, createInitialSessionState(activeTrack.startSeconds));
     };
     let hasLoadfileIndex = true;
@@ -1985,8 +1993,8 @@ export class MpvPlayerManager {
         session.clockSeen = loaded.position > 0;
         options.onEvent?.({ type: "started", ...session.currentTrack });
         void attachSubtitlesViaIpc(loaded.subtitlesOff);
-        emitPeriodic("timeupdate");
       },
+      afterCommit: () => emitPeriodic("timeupdate"),
       fail: failStreamAndQuit,
     });
 
@@ -2061,7 +2069,22 @@ export class MpvPlayerManager {
           void attachSubtitlesViaIpc(undefined, tracks);
           void applyPreferredAudioViaIpc(tracks);
         }
+        const inspectPos = state.positionSeconds > 0
+          ? state.positionSeconds
+          : (recoveryResumePos ?? activeTrack.startSeconds ?? 0);
+        cinema.inspectDuration(inspectPos, activeTrack.knownDurationSeconds ?? 0);
         cinema.publish();
+        return;
+      }
+      if (state.fileLoaded && msg.name === "duration") {
+        const inspectPos = state.positionSeconds > 0
+          ? state.positionSeconds
+          : (recoveryResumePos ?? activeTrack.startSeconds ?? 0);
+        cinema.inspectDuration(inspectPos, activeTrack.knownDurationSeconds ?? 0);
+      }
+      if (state.interruption && kind !== "end_quit" && kind !== "end_error") {
+        if (msg.name === "pause" && !state.paused) void ipc.sendCommand(["set_property", "pause", true]).catch(() => {});
+        if (kind === "eof") state.eofReached = false;
         return;
       }
       if (!wasSeeking && state.seeking) {

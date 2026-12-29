@@ -365,7 +365,7 @@ async function dispatch(
         if (request.nextUrl.searchParams.get("strictSource") === "1") {
           return NextResponse.json(
             { error: "Selected media source is unavailable" },
-            { status: 404, headers: corsHeaders },
+            { status: 404, headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store", "X-Mediary-Copy": "missing" }) },
           );
         }
         continue;

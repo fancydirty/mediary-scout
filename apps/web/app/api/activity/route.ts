@@ -1,4 +1,6 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
+import { isRemoteRequest } from "../../../lib/request-boundary";
+import { allowsTailnetMedia } from "../../../lib/tailnet-media";
 import { shellSummary } from "../../../lib/sync/shell-summary";
 import { CinemaError, managedFor } from "../../../lib/sync/v2-access";
 import { mergeViewerActivity, readViewerActivity } from "../../../lib/sync/viewer-activity";
@@ -27,9 +29,10 @@ export async function GET(request: NextRequest) {
     }
     const { accountId, connectedStorageId } = requested ? await resolveGlobalWorkspace(requested) : base;
     if (requested && requested !== connectedStorageId) return reply({ active: [], recentCompleted: [] });
+    const allowProxyStreams = !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers);
     const [local, viewer] = await Promise.all([
-      getActivityView({ repository, accountId, connectedStorageId }),
-      readViewerActivity(repository, accountId, connectedStorageId),
+      getActivityView({ repository, accountId, connectedStorageId, allowProxyStreams }),
+      readViewerActivity(repository, accountId, connectedStorageId, false, allowProxyStreams),
     ]);
     const catalogRevision = getVirtualEmbyCatalogCache().currentVersion(accountId);
     return reply({ ...mergeViewerActivity(local, viewer), catalogRevision });

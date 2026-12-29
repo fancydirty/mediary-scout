@@ -1,3 +1,4 @@
+import { reportMissingCopy } from "../../../../../lib/sync/copy-checks";
 import { managedFor, mediaDenial, mediaSignal, wakeProgressSync } from "../../../../../lib/sync/v2-access";
 import { connection, type NextRequest } from "next/server";
 import { decodeEmbyMediaSourceId, encodeEmbyMediaSourceId, isDriveFileNotFoundError, resolveScopedPlayback } from "@media-track/workflow";
@@ -41,20 +42,22 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
     let targetFailure = 404;
     const metadata: Record<string, string> = {};
     const result = await resolveScopedPlayback({
-      ticket, itemId, mediaSourceId,
+      ticket, itemId, mediaSourceId, strictSource: strict,
       userAgent: request.headers.get("user-agent") ?? undefined, excludeCopyKeys,
     }, {
       repository, catalogCache: getVirtualEmbyCatalogCache(), allowProxyStreams: true,
       canMutateInventory: !service?.attached || service.role === "host",
       confirmFileMissing: input => confirmDriveFileMissing({ ...input, cache, signal, repository }),
       onInventoryChanged: accountId => wakeProgressSync(repository, accountId),
+      onMissingCopy: copy => { void reportMissingCopy(repository, copy).catch(() => {}); },
       resolveDownloadLink: async input => {
         if (target && (input.storage.id !== target.storageId || input.fileId !== target.fileId)) {
           // Not a missing-file verdict. Never invalidate an unrequested copy.
           throw new Error("Different playback edition");
         }
         const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository, permitScopeKey: ticket }).catch(error => {
-          targetFailure = isDriveFileNotFoundError(error) ? 404 : 502;
+          targetFailure = isDriveFileNotFoundError(error) && error.confirmedAbsent &&
+            error.provider === input.storage.provider && error.fileId === input.fileId ? 404 : 502;
           throw error;
         });
         if (target && request.method === "HEAD" && link.durationSeconds && link.durationSeconds > 0 &&
@@ -68,7 +71,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
     if (refused || signal.aborted) return refused ?? new Response(null, { status: 403, headers: noStore });
     if (result.kind === "json") {
       const status = target && result.status === 502 ? targetFailure : result.status;
-      return new Response(null, { status, headers: noStore });
+      return new Response(null, { status, headers: { ...noStore, ...result.headers } });
     }
     if (result.kind === "redirect") {
       return new Response(null, { status: 302, headers: { ...noStore, ...metadata, Location: result.location } });
@@ -81,7 +84,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ ite
       const revoked = await mediaDenial(repository);
       if (revoked) return revoked;
       if (signal.aborted) return new Response(null, { status: 403, headers: noStore });
-      return new Response(null, { status: response === null ? 404 : 502, headers: noStore });
+      return response === null
+        ? new Response(null, { status: 404, headers: { ...noStore, "X-Mediary-Copy": "missing" } })
+        : new Response(null, { status: 502, headers: noStore });
     }
     if (response) return response;
   }

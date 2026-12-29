@@ -429,7 +429,8 @@ export async function runQueuedReplaceRequest(
       ...pendingRows.map((p) => p.messageId),
     ].filter((id) => id.trim().length > 0))];
     const replaceContext: NonNullable<NotificationReport["replaceContext"]> = {
-      requestId: runId,
+      requestId: runId, requestedAt: Date.parse(claimed.workflowRun.startedAt),
+      ...(requestedEpisodeCodes.length && requestedEpisodeCodes.length <= 200 && { episodeTags: requestedEpisodeCodes }),
       ...(distinctMessageIds.length === 1 ? { messageId: distinctMessageIds[0]! } : {}),
       // Never assume the original copy survives until post-execution verification completes.
       originalStatus: "unverified",

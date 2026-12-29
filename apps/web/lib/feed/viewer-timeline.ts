@@ -1,5 +1,6 @@
 import type { TrackedSeasonState } from "@media-track/workflow";
 import type { MobileFeedDigestPayload } from "@media-track/workflow/sync";
+import { existingVersion, type DeviceInventory } from "./inventory";
 import { parseDisplaySeasonNumber } from "../episode-ranges";
 import { feedTitleKey } from "./artwork";
 import type { FeedTimelineDay } from "./feed-server-data";
@@ -11,8 +12,10 @@ export function mergeViewerTimeline(
   digest: MobileFeedDigestPayload,
   states: readonly TrackedSeasonState[],
   dateOf: (at: string) => string | null,
+  inventory?: DeviceInventory,
 ) {
   function playable(key: string, season?: number | null, episode?: number) {
+    if (inventory) return inventory.has(key, season, episode);
     return states.some((state) => {
       if (feedTitleKey(state.title.type, state.title.tmdbId) !== key) return false;
       if (state.title.type === "movie") return state.episodes.some((e) => e.obtained);
@@ -78,6 +81,7 @@ export function mergeViewerTimeline(
     for (const row of alerts) {
       if (row.kind === "drive_frozen" || ids.has(row.id) || arrivals.some((a) => a.id + ":partial" === row.id)) continue;
       const key = `host:${date}:attention:${day.attention.length}`;
+      const resolved = inventory ? inventory.resolves(row) : row.resolved;
       day.attention.push({
         key,
         notificationId: key,
@@ -88,12 +92,12 @@ export function mergeViewerTimeline(
         title: row.title,
         seasonLabel: row.seasonNumber ? `第 ${row.seasonNumber} 季` : null,
         posterPath: row.posterPath,
-        summary: row.summary,
+        summary: resolved && !row.intent && !row.resolved ? existingVersion : !resolved && row.resolvedByInventory ? "获取未完成，暂无可播版本" : row.summary,
         missingBadge: null,
         missingRanges: [],
         agentLines: [],
         createdAt: row.createdAt,
-        ...(row.resolved ? { resolved: true } : {}),
+        ...(resolved ? { resolved: true } : {}),
       });
     }
     for (const row of schedule) {

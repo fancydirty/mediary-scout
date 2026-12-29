@@ -67,6 +67,9 @@ export function ticketCoversOrder(
   },
 ): boolean {
   if (existing.op === "replace" || existing.op === "patrol" || order.op === "replace" || order.op === "patrol") return false;
+  if (order.op === "repair" || existing.op === "repair") {
+    return existing.op === order.op && (existing.target.seasonNumber === undefined || existing.target.seasonNumber === order.target.seasonNumber);
+  }
   if (order.op === "track_movie") return existing.op === "track_movie";
   if (existing.op === "track_series") return true;
   if (order.op === "track_series") return false;
@@ -158,7 +161,7 @@ export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileA
     throw new TypeError("Missing acquisition title");
   }
   const namespace = toMediaNamespace(mediaType);
-  if (op !== "replace" && (op === "track_movie") !== (namespace === "movie")) throw new TypeError("Acquisition operation does not match media type");
+  if (op !== "replace" && op !== "repair" && (op === "track_movie") !== (namespace === "movie")) throw new TypeError("Acquisition operation does not match media type");
   const titleKey = titleLogicalKey(namespace, tmdbId);
   // The canonical ticket key also rejects whitespace and NUL in the drive UID.
   const logicalKey = acquireTicketLogicalKey(driveKey, titleKey);
@@ -167,6 +170,15 @@ export function buildMobileAcquireOrder(input: MobileAcquireOrderInput): MobileA
   const tvCandidate = (season: number) => `tmdb_tv_${tmdbId}_s${season}`;
   let target: AcquireTicketTarget;
   switch (op) {
+    case "repair": {
+      if (targetMode !== "auto" || input.seasonNumbers != null || input.episodeTags != null || input.note != null ||
+          input.existingTitleId != null || input.replaceMessageId != null || input.anchorSeasonNumber != null ||
+          (namespace === "movie" && input.seasonNumber != null)) throw new TypeError("Invalid repair scope");
+      const seasonNumber = input.seasonNumber == null ? undefined : checkedSeason(input.seasonNumber);
+      target = { ...base, candidateId: namespace === "movie" ? movieCandidate : tvCandidate(seasonNumber ?? 1),
+        ...(seasonNumber === undefined ? {} : { seasonNumber }) };
+      break;
+    }
     case "track_movie": target = { ...base, candidateId: movieCandidate }; break;
     case "track_season": {
       const seasonNumber = checkedSeason(input.seasonNumber);

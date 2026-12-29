@@ -22,6 +22,7 @@ export * from "./postgres.js";
 export { SqliteWorkflowRepository, createSqliteWorkflowRepository } from "./sqlite.js";
 export * from "./worker.js";
 export * from "./commands.js";
+export * from "./copy-repair.js";
 export * from "./prowlarr-provider.js";
 export * from "./connector-protocol.js";
 export * from "./discovery-endpoint.js";

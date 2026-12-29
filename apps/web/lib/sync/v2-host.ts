@@ -1,6 +1,6 @@
 import type { WorkflowRepository } from "@media-track/workflow";
 import {
-  acquireTicketLogicalKey, buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
+  COPY_CHECK_PREFIX, acquireTicketLogicalKey, buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
   isTicketClaimLive, parseAcquireTicket, supportsOrderScopeV1, ticketCoversOrder, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
   type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope, type SyncVaultStatus,
 } from "@media-track/workflow/sync";
@@ -19,6 +19,7 @@ export interface HostTicket {
   holderDeviceId: string; hostEpoch: number; expiresAt: number; orderId: string;
   orderScopeVersion?: 1;
   cueMovieVersion?: 1;
+  copyRepairVersion?: 1;
   subtitlePokeOrigins?: string[];
   drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
 }
@@ -51,7 +52,7 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   const orderScopeVersion = status.orderScopeVersion === 1 ? 1 : undefined;
   if (ticket && ticket.expiresAt > serverTime && !own) return null;
   if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion &&
-      ticket.cueMovieVersion === status.cueMovieVersion &&
+      ticket.cueMovieVersion === status.cueMovieVersion && ticket.copyRepairVersion === status.copyRepairVersion &&
       JSON.stringify(ticket.subtitlePokeOrigins) === JSON.stringify(pokeOrigins)) return ticket;
   const payload: HostTicket = {
     holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
@@ -59,6 +60,7 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
     expiresAt: update?.drainedTo ? serverTime : Math.min(serverTime + WRITE_TTL, grant.verifiedLease.exp),
     ...(orderScopeVersion === 1 ? { orderScopeVersion: 1 as const } : {}),
     ...(status.cueMovieVersion === 1 ? { cueMovieVersion: 1 } : {}),
+    ...(status.copyRepairVersion === 1 ? { copyRepairVersion: 1 } : {}),
     ...(pokeOrigins ? { subtitlePokeOrigins: pokeOrigins } : {}),
     completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
   };
@@ -78,6 +80,9 @@ Promise<RemoteAcquisitionReceipt | AcquisitionRefusal> {
   if (op === "patrol" || order.automatic) throw new CinemaError("host_required", 403);
   const { ticket: patrol } = await readHostTicket(repo, accountId);
   const negotiated = supportsOrderScopeV1(patrol, grant.ownerSlot, grant.hostEpoch);
+  if (op === "repair" && (!negotiated || patrol?.copyRepairVersion !== 1)) {
+    return { status: "unsupported", code: "host_upgrade_required", message: "请先更新影院主机，再补齐缺失文件。" };
+  }
   if (!negotiated && op !== "replace" && order.targetMode === "auto") {
     return { status: "unsupported", code: "host_upgrade_required", message: HOST_UPGRADE_REQUIRED_MESSAGE };
   }
@@ -194,9 +199,14 @@ const PERMANENT_UNSUPPORTED_CODES = new Set(["drive_not_on_primary", "no_connect
 const UNSUPPORTED_RETRY_MS = 30_000;
 const unsupportedCooldowns = new WeakMap<WorkflowRepository, Map<string, number>>();
 
-export async function acceptRequests(runtime: OrderRuntime) {
+export async function acceptRequests(runtime: OrderRuntime, review?: (rows: { logicalKey: string; envelopeJson: string }[]) => void) {
   const { repo, accountId, hostEpoch } = runtime;
   const rows = await repo.listSyncStateRecords!(accountId);
+  if (review) {
+    const hints = rows.filter(r => r.coll === "setting" && r.logicalKey.startsWith(COPY_CHECK_PREFIX) &&
+      r.remoteRev > 0 && r.localHash === r.pushedHash);
+    if (hints.length) review(hints);
+  }
   let publish = false;
   const seen = new Set(rows.filter(r => r.coll === "request_receipt").map(r => r.logicalKey));
   const activeKeysByTitle = new Map<string, Set<string>>();

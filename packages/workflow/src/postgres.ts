@@ -1119,7 +1119,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
       // Only an init run owns its season's tracking; a cancelled replace_request is
       // just removed, and any messages it held go back to pending.
-      if (!tearsDownTrackingOnCancel(run.kind)) {
+      if (run.repair || !tearsDownTrackingOnCancel(run.kind)) {
         if (run.kind === "replace_request") {
           // The user cancelled: nothing of this work stays urgent, or the idle scan would
           // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -2461,8 +2461,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
       const state = await client.query<{payload: EpisodeState}>(
         "SELECT payload FROM episode_states WHERE tracked_season_id=$1 AND episode_code=$2 AND connected_storage_id=$3 FOR SHARE", params);
-      const { rows } = await client.query<Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt">>(
-        'SELECT file_ids AS "fileIds", file_status AS "fileStatus", verified_at AS "verifiedAt" FROM episode_copies ' +
+      const { rows } = await client.query<Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt" | "bindingSource">>(
+        'SELECT file_ids AS "fileIds", file_status AS "fileStatus", verified_at AS "verifiedAt", binding_source AS "bindingSource" FROM episode_copies ' +
         "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3 FOR UPDATE", params);
       const next = pruneMissingFile(rows[0], state.rows[0]?.payload, input.fileId);
       if (!next) return;
@@ -2478,6 +2478,24 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
     });
     return changed;
+  }
+
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    await this.ensureSchema();
+    const updated = nextFileIds?.length
+      ? await this.pool.query(
+          "UPDATE episode_copies SET file_status=$1, verified_at=$2, file_ids=$11::jsonb WHERE tracked_season_id=$3 AND episode_code=$4 AND storage_id=$5 " +
+          "AND file_ids=$6::jsonb AND run_id=$7 AND recorded_at=$8 AND file_status=$9 AND verified_at IS NOT DISTINCT FROM $10",
+          [status, verifiedAt, expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+            expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null, JSON.stringify([...nextFileIds])],
+        )
+      : await this.pool.query(
+          "UPDATE episode_copies SET file_status=$1, verified_at=$2 WHERE tracked_season_id=$3 AND episode_code=$4 AND storage_id=$5 " +
+          "AND file_ids=$6::jsonb AND run_id=$7 AND recorded_at=$8 AND file_status=$9 AND verified_at IS NOT DISTINCT FROM $10",
+          [status, verifiedAt, expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+            expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null],
+        );
+    return updated.rowCount === 1;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -3660,14 +3678,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     await this.ensureSchema();
     // Permanent deaths (expires_at NULL) always filter; soft ones only until their
     // own expiry (so an unresolvable magnet's longer TTL is honored per-record).
     const now = options?.now ?? new Date().toISOString();
     const result = await this.pool.query(
       "SELECT key FROM dead_links WHERE expires_at IS NULL OR expires_at > $1",
-      [now],
+      [options?.permanentOnly ? null : now],
     );
     return result.rows.map((row) => String(row.key));
   }
@@ -4330,6 +4348,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     for (const staleRun of staleRuns) {
       const expiredRun = expireWorkflowRun(staleRun, input.staleFinishedAt ?? snapshot.workflowRun.startedAt);
       await this.upsertWorkflowRun(client, expiredRun);
+      if (staleRun.repair) continue;
       await client.query(
         "DELETE FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2",
         [snapshot.season.id, connectedStorageId],

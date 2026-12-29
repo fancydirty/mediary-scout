@@ -68,6 +68,7 @@ export type SheetEpisodeDisplayState =
   | "unaired";
 
 export interface EpisodeDriveBadge {
+  multipart?: boolean;
   storageId: string;
   brandLabel?: string;
   label: string;
@@ -357,6 +358,7 @@ export function createDetailSourceInventory(input: {
       ...(brandLabel ? { brandLabel } : {}),
       label: driveBadgeLabel(storage?.provider, storage?.label),
       sizeBytes: copy.sizeBytes,
+      ...(copy.fileIds.length > 1 && { multipart: true }),
       quality: copy.quality,
       ...(codec ? { codec } : {}),
       ...(hdr ? { hdr } : {}),

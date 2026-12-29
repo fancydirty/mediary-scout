@@ -43,6 +43,7 @@ function cookieDelta(base: string, effective: string): NonNullable<VolatileOverl
 
 function parseReply(reply: DirectPlayHttpResponse, parse: (text: string) => unknown = JSON.parse): unknown {
   if (reply.status === 401) throw safePlayError("auth", "Drive rejected its credential");
+  if (reply.status >= 400) throw safePlayError("protocol", "Drive API refused the request");
   try {
     return parse(reply.text);
   } catch {
@@ -204,7 +205,9 @@ export async function resolveDirectLink(options: ResolveDirectLinkOptions): Prom
     if (isQuarkAuthError(error) || isPan115AuthError(error) || isGuangYaAuthError(error) || isPan123AuthError(error) || isTianyiAuthError(error)) {
       throw new DirectPlayError("auth", "Drive rejected its credential");
     }
-    if (isDriveFileNotFoundError(error)) throw new DirectPlayError("file_not_found", "Drive file no longer exists");
+    if (isDriveFileNotFoundError(error) && error.fileId === options.fileId) {
+      throw new DirectPlayError("file_not_found", "Drive file no longer exists", error.confirmedAbsent);
+    }
     throw new DirectPlayError("protocol", "Could not resolve a playable drive link");
   }
 }

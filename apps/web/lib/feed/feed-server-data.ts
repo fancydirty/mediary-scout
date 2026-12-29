@@ -17,6 +17,7 @@ import {
 } from "../cinema-library";
 import { readViewerFeedDigest } from "../sync/viewer-activity";
 import { canManageCinema } from "../sync/access";
+import { closedNotices, deviceInventory, existingVersion, noticeIntent, noticeScope, type DeviceInventory } from "./inventory";
 import { mergeViewerTimeline } from "./viewer-timeline";
 import { formatReplaceOutcomeCopy, indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import type { CueNotice } from "@media-track/workflow/sync";
@@ -117,6 +118,7 @@ export interface FeedLandedItem extends FeedPosition {
 
 export interface FeedAttentionItem {
   resolved?: boolean;
+  resolvedByInventory?: boolean;
   key: string;
   notificationId: string;
   workflowRunId: string;
@@ -326,6 +328,8 @@ function mentionsAnyDriveName(line: string, driveLabel: string | undefined): boo
 }
 
 export interface BuildFeedTimelineInput {
+  inventory?: DeviceInventory | undefined;
+  closed?: ReadonlyMap<string, string>;
   trackedStates: readonly TrackedSeasonState[];
   posterEntries?: readonly Pick<
     CinemaPosterEntry,
@@ -404,7 +408,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
   for (const state of input.trackedStates) {
     const key = mediaNamespaceKey(state.title.type, state.title.tmdbId);
-    const hasObtained = state.episodes.some((ep) => ep.obtained);
+    const hasObtained = input.inventory?.has(key) ?? state.episodes.some((ep) => ep.obtained);
     const prev = metaByKey.get(key);
     const yearMatch = state.title.releaseDate ? /^(\d{4})/.exec(state.title.releaseDate) : null;
     const merged: MediaLookupMeta = {
@@ -423,9 +427,8 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
     if (state.title.type !== "movie") {
       for (const ep of state.episodes) {
-        if (!ep.obtained) continue;
         const { episodeNumber } = parseEpisodeCodeParts(ep.episodeCode);
-        if (episodeNumber !== null) {
+        if (episodeNumber !== null && (input.inventory?.has(key, state.season.seasonNumber, episodeNumber) ?? ep.obtained)) {
           unifiedObtainedEpisodeKeys.add(`${key}|s${state.season.seasonNumber}|e${episodeNumber}`);
         }
       }
@@ -540,13 +543,14 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     activeSubjectKeysByDate.set(dateKey, dayActiveSubjects);
     activeWholeTitleIdentitiesByDate.set(dateKey, dayWholeIdentities);
 
-    // Group notifications on the same day across ALL drives by (mediaType, tmdbId | titleName, seasonNumber)
+    // An inventory-aware view can close a normal request independently of
+    // an explicit target. Without inventory retain the combined failure narrative.
     const groups = new Map<string, NotificationEvent[]>();
     for (const notif of dayNotifs) {
       const subjectKey =
         notif.kind === "foreign_work_detected"
           ? `foreign:${notif.workflowRunId || notif.id}`
-          : resolveSubject(notif).subjectKey;
+          : resolveSubject(notif).subjectKey + (input.inventory ? noticeIntent(notif) : "");
       const list = groups.get(subjectKey) ?? [];
       list.push(notif);
       groups.set(subjectKey, list);
@@ -590,7 +594,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         continue;
       }
 
-      dayActiveSubjects.add(subjectKey);
+      dayActiveSubjects.add(subj.subjectKey);
       if (seasonKey === "s0") {
         dayWholeIdentities.add(identity);
       }
@@ -967,8 +971,16 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
       }
 
       const recovered = history.recoveryFor(latest.id);
-      const resolved = recovered && latestPerDrive.every(n => n === latest || history.recoveryFor(n.id));
-      if (resolved && recovered) {
+      const closure = input.closed?.get(latest.id) ?? (latest.report?.replaceContext?.withdrawn ? "换源请求已撤回" : null);
+      const inventorySatisfied = input.inventory && latestPerDrive.every(n => input.inventory!.meets(n));
+      const resolved = closure || inventorySatisfied ||
+        (!input.inventory && recovered && latestPerDrive.every(n => n === latest || history.recoveryFor(n.id)));
+      if (closure || (inventorySatisfied && !recovered)) {
+        const intent = noticeScope(latest).intent;
+        agentLines = [closure ?? (intent === "replace" ? "换源未完成 · 后续已有新版本" :
+          intent ? "获取未完成 · 目标网盘已有新版本" : existingVersion)];
+        retriableRunId = undefined;
+      } else if (resolved && recovered) {
         const replaceResolved = formatReplaceOutcomeCopy(recovered, { miss: latest, complete: true });
         if (replaceResolved) {
           agentLines = [replaceResolved];
@@ -1000,6 +1012,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         ...(selectionPreference ? { selectionPreference } : {}),
         kind: attKind,
         ...(resolved ? { resolved: true } : {}),
+        ...(inventorySatisfied && !closure && { resolvedByInventory: true }),
         ...(retriableRunId ? { retriableRunId } : {}),
         createdAt: latest.createdAt,
       });
@@ -1272,7 +1285,9 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       })()
     : feedNotifications;
 
+  const inventory = lib.rawEpisodeCopies && deviceInventory(lib.rawTrackedStates, lib.rawStorages, lib.rawEpisodeCopies, allowProxyStreams, nowMs);
   const timelineDays = buildFeedTimelineDays({
+    inventory, closed: await closedNotices(repo, accountId, reconciledNotifications),
     trackedStates: lib.rawTrackedStates,
     posterEntries: lib.posterEntries,
     notifications: reconciledNotifications,
@@ -1282,7 +1297,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     driveBrandByNickname,
     episodeAirDateLookup, nowMs,
   });
-  if (viewerFeed) mergeViewerTimeline(timelineDays,viewerFeed,lib.rawTrackedStates,shanghaiDateKeyFromIso);
+  if (viewerFeed) mergeViewerTimeline(timelineDays,viewerFeed,lib.rawTrackedStates,shanghaiDateKeyFromIso,inventory);
 
   const collections = resolveCollectionLiveStatus(
     storedCollections,

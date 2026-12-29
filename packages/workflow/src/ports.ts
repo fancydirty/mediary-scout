@@ -87,7 +87,7 @@ export interface DriveDownloadLink {
 export class DriveFileNotFoundError extends Error {
   readonly provider: string;
   readonly fileId: string;
-  constructor(provider: string, fileId: string, detail?: string) {
+  constructor(provider: string, fileId: string, detail?: string, readonly confirmedAbsent = true) {
     super(`DRIVE_FILE_NOT_FOUND(${provider} fileId=${fileId})${detail ? `: ${detail}` : ""}`);
     this.name = "DriveFileNotFoundError";
     this.provider = provider;
@@ -177,5 +177,5 @@ export interface StorageExecutor {
     signal?: AbortSignal;
   }): Promise<DriveDownloadLink>;
   /** Read-only single-file inventory check when directory listing missed a known fileId. */
-  probeInventoryFile?(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown">;
+  probeInventoryFile?(input: { fileId: string; signal?: AbortSignal; requireDeletionEvidence?: boolean }): Promise<"present" | "missing" | "unknown">;
 }

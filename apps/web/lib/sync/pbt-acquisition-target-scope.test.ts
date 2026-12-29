@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SqliteWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, type StorageProvider, type WorkflowRepository } from "@media-track/workflow";
+import { createEpisodeStates, movieAnchorSeason, SqliteWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, type StorageProvider, type WorkflowRepository } from "@media-track/workflow";
 import { buildMobileAcquireOrder, deriveCinemaKeys, parseAcquireTicket, type AcquireTicketPayload, type SyncBatchWrite } from "@media-track/workflow/sync";
 import { managedFixture } from "./test-worker";
 import { setLlmEndpointTestHooksForTests } from "../llm-endpoint-guard";
@@ -139,6 +139,44 @@ async function seedSixDrives(repo: SqliteWorkflowRepository, accountId: string, 
 }
 
 describe("R4.03 acquisition targetMode scope across transport and execution", () => {
+  it("P4 desktop repair reaches the host once through an automatic ticket and never writes viewer inventory", async () => {
+    const { replica } = await makeHousehold();
+    const host = replica("主机"), viewer = replica("观影端");
+    const ids = await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    const now = new Date().toISOString();
+    const season = movieAnchorSeason({ titleId: movie.id, qualityPreference: "4K", storageDirectoryId: "original" });
+    await host.repo.saveWorkflowRunSnapshot({
+      accountId: host.accountId, connectedStorageId: ids.uc!, title: movie, season,
+      episodes: createEpisodeStates({ ...season, trackedSeasonId: season.id }).map(e => ({ ...e, obtained: true, verifiedFileIds: ["old"] })),
+      workflowRun: { id: "old-run", kind: "movie_init", status: "succeeded", trackedSeasonId: season.id,
+        startedAt: now, finishedAt: now, auditEvents: [] },
+      resourceSnapshots: [], transferAttempts: [], decisions: [], notifications: [],
+    });
+    await host.repo.upsertEpisodeCopies([{ trackedSeasonId: season.id, episodeCode: "S01E01", storageId: ids.uc!,
+      fileStatus: "missing_on_drive", verifiedAt: now, fileIds: ["old"], sizeBytes: 3e9, quality: "4K", runId: "old-run", recordedAt: now }]);
+    await host.run(() => host.start());
+    await host.cycle();
+    await viewer.join();
+    await viewer.cycle();
+    const intent = { mediaType: movie.type, tmdbId: movie.tmdbId };
+    const ticket = await viewer.run(() => workflowRuntime.repairTrackedTitle(viewer.accountId, intent));
+    expect(ticket).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(await viewer.active()).toHaveLength(0);
+    await host.cycle();
+    await host.cycle();
+    await viewer.cycle();
+    const runs = await host.active(), tickets = await viewer.allTickets();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.workflowRun.repair).toEqual({});
+    expect(workflowRuntime.extractPinnedStorageId(runs[0]!.workflowRun)).toBeUndefined();
+    expect(tickets).toHaveLength(1);
+    expect(tickets[0]?.ticket).toMatchObject({ op: "repair", targetMode: "auto", state: "claimed" });
+    expect(runs[0]?.workflowRun.id).toEqual("repair_" + tickets[0]?.ticket.requestId);
+    expect(await viewer.active()).toHaveLength(0);
+    const [copy] = await viewer.repo.listEpisodeCopies((await viewer.repo.listTrackedSeasonStates(viewer.accountId))[0]!.season.id);
+    expect(copy).toMatchObject({ fileIds: ["old"], fileStatus: "missing_on_drive" });
+  });
+
   it("keeps auto viewer acquisitions unpinned (multi-drive) while explicit drives pin exact target across all six brands", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...SIX_PROVIDERS),

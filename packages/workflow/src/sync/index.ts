@@ -11,6 +11,8 @@ export {
   type Kind, type OtpChallenge, type TvPairingDecision, type TvPairingLookup, type TvPairingPreview, type V2Options,
 } from "./v2-client.js";
 export * from "./cinema-records.js";
+export * from "./copy-check.js";
+export * from "./attention.js";
 export * from "./host-endpoints.js";
 export * from "./subtitle-limits.js";
 export * from "./subtitle.js";

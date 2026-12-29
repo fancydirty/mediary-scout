@@ -25,6 +25,7 @@ export interface SyncVaultStatus {
   subtitleInteractionVersion?: 1;
   orderScopeVersion?: 1;
   cueMovieVersion?: 1;
+  copyRepairVersion?: 1;
   exists: boolean;
   incarnation?: string | null;
   serverTime: number;

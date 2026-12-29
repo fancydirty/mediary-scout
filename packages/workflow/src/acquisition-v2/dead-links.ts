@@ -55,7 +55,7 @@ export interface DeadLinkStore {
   /** The keys to filter out of a search RIGHT NOW: every permanent dead-link plus
    *  every soft one still within its TTL. Expired soft links are omitted (the
    *  resource gets another chance). */
-  listDeadLinkKeys(options?: { now?: string }): Promise<string[]>;
+  listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]>;
 }
 
 /** 光鸭 share death, from the EXECUTOR's loud messages (guangya-storage-executor):

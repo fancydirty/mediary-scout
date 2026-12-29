@@ -83,6 +83,7 @@ it("shows the peer's retry status before generic refusal copy", () => {
 describe("cancelCopy — what cancelling a queued run says it does", () => {
   it("an acquisition goes with its title: 取消并移出", () => {
     expect(cancelCopy("type2_init")).toEqual({ action: "取消获取", confirm: "取消并移出", note: null });
+    expect(cancelCopy("movie_init", true)).toEqual({ action: "取消补齐", confirm: "取消这次补齐", note: "保留片库和观看进度" });
     expect(cancelCopy("movie_init")).toEqual({ action: "取消获取", confirm: "取消并移出", note: null });
   });
 

@@ -70,5 +70,11 @@ it("ages receipts out at Shanghai midnight but keeps a still-open gap until a se
   expect(older.landed).toEqual([]);
   expect(older.attention.map(n=>n.id)).toEqual(["gap"]);
   list.mockResolvedValue([copy,{...copy,connectedStorageId:"second",episodes:episodes.map(e=>({...e,obtained:e.airStatus==="aired"}))}]);
+  // A historical obtained mark alone is not physical coverage.
+  expect((await read(now+12*day,older)).attention.map(n => n.id)).toEqual(["gap"]);
+  await repo.upsertConnectedStorage({ id: "second", provider: "uc", providerUid: "two", payload: { cookie: "test" },
+    accountId, createdAt: dates[0]! });
+  await repo.upsertEpisodeCopies(episodes.slice(0, 2).map(e => ({ trackedSeasonId: "s1", episodeCode: e.episodeCode,
+    storageId: "second", fileIds: [e.episodeCode], quality: null, sizeBytes: null, runId: "repair", recordedAt: dates[0]! })));
   expect((await read(now+12*day,older)).attention).toEqual([]);
 });

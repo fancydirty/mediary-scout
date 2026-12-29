@@ -969,6 +969,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         input.staleFinishedAt ?? snapshot.workflowRun.startedAt,
       );
       this.upsertWorkflowRun(expiredRun);
+      if (staleRun.repair) continue;
       this.db
         .prepare("DELETE FROM episode_states WHERE tracked_season_id = ? AND connected_storage_id = ?")
         .run(snapshot.season.id, connectedStorageId);
@@ -1269,7 +1270,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
       // Only an init run owns its season's tracking; a cancelled replace_request is
       // just removed, and any messages it held go back to pending.
-      if (!tearsDownTrackingOnCancel(run.kind)) {
+      if (run.repair || !tearsDownTrackingOnCancel(run.kind)) {
         if (run.kind === "replace_request") {
           // The user cancelled: nothing of this work stays urgent, or the idle scan would
           // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -2581,9 +2582,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
       const state = this.db.prepare("SELECT payload FROM episode_states WHERE tracked_season_id=? AND episode_code=? AND connected_storage_id=?")
         .get(...params) as { payload: string } | undefined;
-      const row = this.db.prepare("SELECT file_ids, file_status, verified_at FROM episode_copies WHERE tracked_season_id=? AND episode_code=? AND storage_id=?")
-        .get(...params) as { file_ids: string; file_status: EpisodeCopyFileStatus; verified_at: string | null } | undefined;
-      const next = pruneMissingFile(row && { fileIds: JSON.parse(row.file_ids), fileStatus: row.file_status, verifiedAt: row.verified_at },
+      const row = this.db.prepare("SELECT file_ids, file_status, verified_at, binding_source FROM episode_copies WHERE tracked_season_id=? AND episode_code=? AND storage_id=?")
+        .get(...params) as { file_ids: string; file_status: EpisodeCopyFileStatus; verified_at: string | null;
+          binding_source: NonNullable<EpisodeCopy["bindingSource"]> | null } | undefined;
+      const next = pruneMissingFile(row && { fileIds: JSON.parse(row.file_ids), fileStatus: row.file_status, verifiedAt: row.verified_at,
+        bindingSource: row.binding_source },
         state && JSON.parse(state.payload), input.fileId);
       if (!next) return;
       changed = true;
@@ -2593,6 +2596,18 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         .run(...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt, input.verifiedAt);
     }).immediate();
     return changed;
+  }
+
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    const ids = nextFileIds?.length ? JSON.stringify([...nextFileIds]) : null;
+    return this.db.prepare(
+      ids
+        ? "UPDATE episode_copies SET file_status=?, verified_at=?, file_ids=? WHERE tracked_season_id=? AND episode_code=? AND storage_id=? " +
+          "AND json(file_ids)=json(?) AND run_id=? AND recorded_at=? AND file_status=? AND verified_at IS ?"
+        : "UPDATE episode_copies SET file_status=?, verified_at=? WHERE tracked_season_id=? AND episode_code=? AND storage_id=? " +
+          "AND json(file_ids)=json(?) AND run_id=? AND recorded_at=? AND file_status=? AND verified_at IS ?",
+    ).run(...(ids ? [status, verifiedAt, ids] : [status, verifiedAt]), expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+      expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null).changes === 1;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -4156,13 +4171,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     // Permanent deaths (expires_at NULL) always filter; soft ones only until their
     // own expiry (so an unresolvable magnet's longer TTL is honored per-record).
     const now = options?.now ?? new Date().toISOString();
     const rows = this.db
       .prepare("SELECT key FROM dead_links WHERE expires_at IS NULL OR expires_at > ?")
-      .all(now) as { key: string }[];
+      .all(options?.permanentOnly ? null : now) as { key: string }[];
     return rows.map((row) => String(row.key));
   }
 }

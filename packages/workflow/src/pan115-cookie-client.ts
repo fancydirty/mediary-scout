@@ -672,7 +672,7 @@ function isPan115NotFoundResponse(response: unknown): boolean {
   if (!isRecord(response) || responseState(response) || isAuthFailure(response)) return false;
   const msg = responseMessage(response);
   const errno = response["errno"] ?? response["errNo"] ?? response["errcode"];
-  return confirmsFileAbsence(msg) || (!msg && [50003, 50004, 990009].includes(Number(errno)));
+  return [50003, 50004, 990009].includes(Number(errno)) && (!msg || confirmsFileAbsence(msg));
 }
 
 /** Throw a Pan115AuthError when the failure is a dead cookie, else the generic

@@ -1,6 +1,7 @@
 // Data-only addition to playWithMpv. No tickets, URLs, local files or mpv commands.
 // Every item is independently checked against the local inventory when opened.
 export interface CinemaEdition {
+  multipart?: boolean;
   mediaSourceId: string;
   storageId: string;
   brandLabel: string;
@@ -28,6 +29,7 @@ export interface CinemaEpisode {
 }
 
 export interface CinemaInput {
+  fallback?: { from: string; duration: number };
   title: string;
   autoplayNext: boolean;
   preferredStorageId?: string;

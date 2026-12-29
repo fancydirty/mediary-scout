@@ -174,6 +174,7 @@ function CinemaShellFrame({
 }) {
   const [scrolled, setScrolled] = useState(false);
   const snapshot = useActivityPoll(storageId);
+  const [pendingUnread, setPendingUnread] = useState<boolean>();
   const { openSearch, searchOpen, mediaTarget } = useCinemaOverlay();
   const { observe, summary, screen } = useCinemaAccount();
   const [island, setIsland] = useState<"activity" | "devices" | null>(null);
@@ -225,7 +226,7 @@ function CinemaShellFrame({
 
   const navItems: Array<{ id: CinemaNavTab; label: string; href: string; dot?: boolean }> = [
     { id: "library", label: "片库", href: libraryHref },
-    { id: "feed", label: "动态", href: feedHref, dot: hasSpaceAttention },
+    { id: "feed", label: "动态", href: feedHref, dot: snapshot ? pendingUnread ?? hasSpaceAttention : hasSpaceAttention },
     { id: "cue", label: "影伴", href: cueHref },
     { id: "settings", label: "设置", href: settingsHref },
   ];
@@ -292,7 +293,7 @@ function CinemaShellFrame({
 
             <CinemaDevices storageId={storageId} visible={island === "devices"} toggle={value => setIsland(current =>
               value ? "devices" : current === "devices" ? null : current)} />
-            <ActivityIsland storageId={storageId} snapshot={snapshot} open={island === "activity"} onOpenChange={value =>
+            <ActivityIsland onPendingUnread={setPendingUnread} storageId={storageId} snapshot={snapshot} open={island === "activity"} onOpenChange={value =>
               setIsland(current => value ? "activity" : current === "activity" ? null : current)} />
           </div>
         </div>

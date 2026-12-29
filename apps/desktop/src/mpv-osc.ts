@@ -376,7 +376,7 @@ export class CinemaOsc {
     return d;
   }
 
-  async snapshot(payload: ReturnType<typeof cinemaSnapshot>) {
+  async snapshot(payload: ReturnType<typeof cinemaSnapshot> & { recovery?: import("./mpv-player.js").MpvSessionState["interruption"] }) {
     if (!this.script) return;
     await this.send("mediary.snapshot", payload);
   }

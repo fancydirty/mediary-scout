@@ -13,6 +13,7 @@ import {
   VolumeSlider,
 } from "@videojs/react";
 import { Video, VideoPlayer } from "@videojs/react/video";
+import { backupEdition, differentCut, isProviderPromoStub, PROVIDER_PROMO, switchedVersion, type Fallback } from "../lib/cinema-recovery";
 import {
   computeResumeFloorSeconds,
   hasReachedWatchedThreshold,
@@ -86,6 +87,7 @@ const SAVE_STATUS_STYLES: Record<"saved" | "retrying" | "failed", { className: s
 const PROGRESS_POST_TIMEOUT_MS = 10_000;
 
 export interface MediaSourceOption {
+  multipart?: boolean;
   mediaSourceId: string;
   storageId: string;
   label: string;
@@ -119,6 +121,8 @@ export interface CinemaWebPlayerProps {
   subtitleManager?: ReactNode;
   sources?: MediaSourceOption[];
   activeMediaSourceId?: string | undefined;
+  fallback?: Fallback | undefined;
+  knownDurationSeconds?: number;
   onSelectSource?: (mediaSourceId: string) => void;
   preferredSubSelection?: { id: string; seq: number } | null | undefined;
   isDemo: boolean;
@@ -189,6 +193,8 @@ export function CinemaWebPlayer({
   subtitleManager,
   sources,
   activeMediaSourceId,
+  fallback,
+  knownDurationSeconds = 0,
   onSelectSource,
   preferredSubSelection,
   isDemo,
@@ -200,6 +206,20 @@ export function CinemaWebPlayer({
   onToast,
 }: CinemaWebPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const source = sources?.find(s => s.mediaSourceId === activeMediaSourceId) ?? sources?.[0];
+  const reference = fallback?.duration || knownDurationSeconds || source?.durationSeconds || 0;
+  const hold = useRef<"promo" | "cut" | null>(null);
+  const [interruption, setInterruption] = useState<"promo" | "cut" | null>(null);
+  const promoFailedRef = useRef<Set<string>>(new Set());
+  const [promoFailedIds, setPromoFailedIds] = useState<string[]>([]);
+  const acceptedCutRef = useRef<Set<string>>(new Set());
+  const prevItemIdRef = useRef(itemId);
+  const [announcement, announce] = useState<string | null>(null);
+  useEffect(() => {
+    if (!announcement) return;
+    const timer = setTimeout(() => announce(null), 3600);
+    return () => clearTimeout(timer);
+  }, [announcement]);
   const trackRef = useRef<HTMLTrackElement | null>(null);
   const assOverlayRef = useRef<HTMLDivElement | null>(null);
   const fullscreenShellRef = useRef<HTMLDivElement | null>(null);
@@ -406,6 +426,15 @@ export function CinemaWebPlayer({
 
   useLayoutEffect(() => {
     clearTransientTimers();
+    hold.current = null;
+    setInterruption(null);
+    announce(null);
+    if (prevItemIdRef.current !== itemId) {
+      prevItemIdRef.current = itemId;
+      promoFailedRef.current.clear();
+      setPromoFailedIds([]);
+      acceptedCutRef.current.clear();
+    }
     const pendingSwitch = pendingSourceSwitchRef.current;
     const isSourceSwitch = pendingSwitch?.itemId === itemId && pendingSwitch.mediaSourceId === activeMediaSourceId;
     if (hideTimerRef.current) {
@@ -482,8 +511,8 @@ export function CinemaWebPlayer({
     if (mediaSourceId === (pendingSourceSwitchRef.current?.mediaSourceId ?? activeMediaSourceId ?? sources[0]?.mediaSourceId)) return true;
     const video = videoRef.current;
     const pending = pendingSourceSwitchRef.current;
-    const livePos = pendingRecoverySeekRef.current ?? pendingInitialSeekRef.current ?? getLiveSeconds();
-    const wasPlaying = pending?.wasPlaying ?? Boolean(video && !video.paused && !video.ended);
+    const livePos = hold.current ? lastKnownGoodPosRef.current : pendingRecoverySeekRef.current ?? pendingInitialSeekRef.current ?? getLiveSeconds();
+    const wasPlaying = !!hold.current || (pending?.wasPlaying ?? Boolean(video && !video.paused && !video.ended));
     pendingSourceSwitchRef.current = { itemId, mediaSourceId, wasPlaying };
     pendingRecoverySeekRef.current = livePos;
     lastKnownGoodPosRef.current = livePos;
@@ -496,7 +525,8 @@ export function CinemaWebPlayer({
   const sendProgress = useCallback(
     (event: "timeupdate" | "pause" | "seek" | "ended" | "close") => {
       const v = videoRef.current;
-      if (isDemo || revokedRef.current || !v || !readyToSyncRef.current || v.seeking) return;
+      if (isDemo || revokedRef.current || !v || hold.current || !readyToSyncRef.current || v.seeking ||
+          isProviderPromoStub(source, v.duration, reference)) return;
       const positionSeconds = Number.isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
       const durationSeconds = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
       const clientSessionId = sessionRef.current;
@@ -648,7 +678,7 @@ export function CinemaWebPlayer({
       };
       void attemptPost(0);
     },
-    [episodeNumber, isDemo, mediaType, seasonNumber, tmdbId, viewGeneration, viewScope],
+    [episodeNumber, isDemo, mediaType, seasonNumber, tmdbId, viewGeneration, viewScope, source, reference],
   );
 
   useImperativeHandle(ref, () => ({
@@ -1064,6 +1094,43 @@ export function CinemaWebPlayer({
         ? "[&_video::cue]:text-[24px]"
         : "[&_video::cue]:text-[19px]";
 
+  const stopForPreview = (video: HTMLVideoElement) => {
+    if (!isProviderPromoStub(source, video.duration, reference)) return false;
+    if (source && !promoFailedRef.current.has(source.mediaSourceId)) {
+      promoFailedRef.current.add(source.mediaSourceId);
+      setPromoFailedIds([...promoFailedRef.current]);
+    }
+    hold.current = "promo";
+    readyToSyncRef.current = false;
+    clearTransientTimers();
+    setAutoAdvanceCountdown(null);
+    setInterruption("promo");
+    setErrorBanner(null);
+    video.pause();
+    return true;
+  };
+
+  const resumeCut = (restart: boolean) => {
+    const video = videoRef.current;
+    if (!video || hold.current !== "cut" || revokedRef.current) return;
+    if (source) acceptedCutRef.current.add(source.mediaSourceId);
+    hold.current = null;
+    setInterruption(null);
+    const at = restart || !reference ? 0 : Math.min(video.duration - 0.1, startSeconds * video.duration / reference);
+    pendingInitialSeekRef.current = at > 0 ? at : null;
+    readyToSyncRef.current = at === 0;
+    video.currentTime = at;
+    void video.play().catch(() => undefined);
+  };
+
+  const failedPromoSet = new Set(promoFailedIds);
+  if (source) failedPromoSet.add(source.mediaSourceId);
+  const remainingSources = sources?.filter(s => !failedPromoSet.has(s.mediaSourceId)) ?? [];
+  const excludedDrives = new Set(sources?.filter(s => failedPromoSet.has(s.mediaSourceId)).map(s => s.storageId) ?? []);
+  if (source) excludedDrives.add(source.storageId);
+  const alternative = source && remainingSources.length && onSelectSource
+    ? backupEdition(remainingSources, excludedDrives, reference) ?? remainingSources[0]
+    : undefined;
   const srcWithReload = reload?.url === url ? `${url}${url.includes("?") ? "&" : "?"}_r=${reload.nonce}` : url;
 
   useLayoutEffect(() => {
@@ -1101,6 +1168,17 @@ export function CinemaWebPlayer({
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               v.playbackRate = playbackRate;
+              if (stopForPreview(v)) return;
+              if (fallback && source) {
+                if (differentCut(reference, v.duration) && !acceptedCutRef.current.has(source.mediaSourceId)) {
+                  hold.current = "cut";
+                  readyToSyncRef.current = false;
+                  setInterruption("cut");
+                  v.pause();
+                  return;
+                }
+                announce(switchedVersion(fallback.from, source));
+              }
               const sourceSwitch = pendingSourceSwitchRef.current;
               if (sourceSwitch && sourceSwitch.mediaSourceId !== activeMediaSourceId) return;
               const desiredPosition = pendingRecoverySeekRef.current ?? startSeconds;
@@ -1152,11 +1230,14 @@ export function CinemaWebPlayer({
               }
               if (sourceSwitch?.wasPlaying) void v.play().catch(() => undefined);
             }}
+            onDurationChange={e => { if (!revokedRef.current) stopForPreview(e.currentTarget); }}
             onPlay={() => {
+              if (hold.current) { videoRef.current?.pause(); return; }
               if (!pendingSourceSwitchRef.current) setShouldAutoPlay(true);
               setAutoAdvanceCountdown(null);
             }}
             onPlaying={() => {
+              if (hold.current) { videoRef.current?.pause(); return; }
               startedRef.current = true;
               sendProgress("timeupdate");
               autoRetryCountRef.current = 0;
@@ -1166,6 +1247,7 @@ export function CinemaWebPlayer({
               setAutoAdvanceCountdown(null);
             }}
             onSeeked={() => {
+              if (hold.current) return;
               const v = videoRef.current;
               if (!v) return;
               if (pendingInitialSeekRef.current !== null) {
@@ -1184,6 +1266,7 @@ export function CinemaWebPlayer({
               sendProgress("seek");
             }}
             onTimeUpdate={() => {
+              if (hold.current) return;
               const v = videoRef.current;
               if (v && readyToSyncRef.current && Number.isFinite(v.currentTime) && v.currentTime > 0) {
                 lastKnownGoodPosRef.current = Math.floor(v.currentTime);
@@ -1195,6 +1278,7 @@ export function CinemaWebPlayer({
               sendProgress("pause");
             }}
             onEnded={() => {
+              if (hold.current || (videoRef.current && stopForPreview(videoRef.current))) return;
               setControlsVisible(true);
               sendProgress("ended");
               if (nextEpisodeRef.current && readWebPlaybackPreferences().autoplayNext) {
@@ -1202,6 +1286,7 @@ export function CinemaWebPlayer({
               }
             }}
             onError={(e) => {
+              if (hold.current) return;
               const code = e.currentTarget.error?.code;
               setControlsVisible(true);
               if (code === 2) {
@@ -1727,6 +1812,38 @@ export function CinemaWebPlayer({
               </div>
             </div>
           </div>
+          {announcement && !interruption && (
+            <div className="pointer-events-none absolute top-[18%] left-1/2 z-40 w-max max-w-[90%] -translate-x-1/2 rounded-2xl bg-black/75 px-4 py-2 text-center text-[13px] font-medium text-white backdrop-blur-md" role="status">
+              {announcement}
+            </div>
+          )}
+          {interruption && (
+            <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black/85 px-5 text-center text-white"
+              role="alert" onKeyDown={stopPlayerEvent}>
+              <p className="m-0 max-w-[28em] text-[15px] leading-relaxed text-balance @max-[460px]/player:text-[13px]">
+                {interruption === "cut" ? "这个版本的片长不同，原进度可能对应不同画面。" :
+                  !alternative && (sources?.length ?? 0) > 1 ? "其他版本也暂时没有返回正片，请稍后重试。" :
+                  Math.abs((videoRef.current?.duration ?? 0) - 60) <= 5 ? PROVIDER_PROMO : "该网盘暂时没有返回正片，请重试或切换其他版本。"}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {interruption === "promo" ? <>
+                  {alternative && <Button size="sm" onClick={() => selectPlaybackSource(alternative.mediaSourceId)}>切换其他版本</Button>}
+                  <Button size="sm" variant={alternative ? "secondary" : "primary"} onClick={() => {
+                    if (revokedRef.current) return;
+                    hold.current = null;
+                    setInterruption(null);
+                    pendingRecoverySeekRef.current = lastKnownGoodPosRef.current;
+                    setShouldAutoPlay(true);
+                    reloadStream();
+                  }}>重试</Button>
+                </> : <>
+                  {startSeconds > 0 && <Button size="sm" onClick={() => resumeCut(false)}>按比例继续</Button>}
+                  <Button size="sm" variant="secondary" onClick={() => resumeCut(true)}>从头播放</Button>
+                </>}
+                <Button size="sm" variant="ghost" onClick={onClose}>返回</Button>
+              </div>
+            </div>
+          )}
         </Container>
       </VideoPlayer>
 

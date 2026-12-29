@@ -1,4 +1,5 @@
 import {
+  loadEpisodeCopies,
   normalizeGenreIds,
   type EpisodeCopy,
   type PlaybackProgress,
@@ -12,6 +13,7 @@ import {
   getWorkflowRepository,
   notificationWindowSince,
 } from "./workflow-runtime";
+import { deviceInventory } from "./feed/inventory";
 import { continuation, episodeInSeason, recentFirst, resumeSeconds, type SeasonEvidence } from "./episode-continuation";
 import { isCinemaEntryPlayable } from "./library-wall";
 import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./library-catalog";
@@ -455,7 +457,8 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     })
     .slice(0, HOME_RAIL_MAX_ITEMS);
 
-  const hasSpaceAttention = computeHasSpaceAttention(storages, notifications);
+  const inventory = deviceInventory(states, storages, episodeCopies);
+  const hasSpaceAttention = computeHasSpaceAttention(storages, notifications.filter(n => !inventory.meets(n)));
 
   return {
     continueWatching,
@@ -492,5 +495,12 @@ export async function getHasSpaceAttention(storageId?: string): Promise<boolean>
       since: notificationWindowSince(),
     }),
   ]);
-  return computeHasSpaceAttention(storages, notifications);
+  if (storages.some(s => s.status === "frozen")) return true;
+  const candidates = notifications.filter(n => isSpaceAttentionNotice(n));
+  if (!candidates.length) return false;
+  if (candidates.some(n => n.kind === "foreign_work_detected")) return true;
+  const ids = new Set(candidates.map(n => n.report?.tmdbId));
+  const states = (await repository.listTrackedSeasonStates(accountId)).filter(s => ids.has(s.title.tmdbId));
+  const inventory = deviceInventory(states, storages, await loadEpisodeCopies(repository, states.map(s => s.season.id)));
+  return candidates.some(n => !inventory.meets(n));
 }

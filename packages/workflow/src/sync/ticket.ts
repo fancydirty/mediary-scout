@@ -12,7 +12,7 @@ export const DISPATCH_GRACE_MS = 180_000;
 export const QUEUED_TICKET_MAX_AGE_MS = 7 * 86_400_000;
 export const TERMINAL_TICKET_GC_MS = 86_400_000;
 
-export type AcquireOp = "track_movie" | "track_season" | "track_series" | "track_remaining" | "replace" | "patrol";
+export type AcquireOp = "track_movie" | "track_season" | "track_series" | "track_remaining" | "repair" | "replace" | "patrol";
 export type TicketState = "queued" | "claimed" | "done" | "failed" | "cancelled";
 export type TicketOutcomeCode = "queued_locally" | "already_tracked" | "completed" | "no_coverage" | "drive_frozen" | "failed" | "unsupported" | "abandoned";
 
@@ -55,7 +55,7 @@ export interface AcquireTicketPayload {
   };
 }
 
-const OPS: readonly AcquireOp[] = ["track_movie", "track_season", "track_series", "track_remaining", "replace", "patrol"];
+const OPS: readonly AcquireOp[] = ["track_movie", "track_season", "track_series", "track_remaining", "repair", "replace", "patrol"];
 const OUTCOMES: readonly TicketOutcomeCode[] = ["queued_locally", "already_tracked", "completed", "no_coverage", "drive_frozen",
   "failed", "unsupported", "abandoned"];
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -88,6 +88,7 @@ export function parseAcquireTicket(envelope: SyncEnvelope): AcquireTicketPayload
       !(OPS as readonly unknown[]).includes(ticket.op) || !nonEmptyString(ticket.driveKey) || !nonEmptyString(ticket.titleKey) ||
       (ticket.targetMode !== undefined && ticket.targetMode !== "auto" && ticket.targetMode !== "explicit") ||
       (ticket.op === "replace" && ticket.targetMode === "auto") ||
+      (ticket.op === "repair" && ticket.targetMode !== "auto") ||
       !nonEmptyString(ticket.requestedBy) || !Number.isSafeInteger(ticket.requestedAt) ||
       (ticket.targetDeviceId !== null && !nonEmptyString(ticket.targetDeviceId)) || !nonNegativeInt(ticket.attempt) ||
       (ticket.note !== undefined && typeof ticket.note !== "string") || !isTarget(ticket.target) ||

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { SYNC_LOCAL_CONFIG_KEY, type SyncStateRow, type WorkflowRepository } from "@media-track/workflow";
+import { deviceInventory, existingVersion, type DeviceInventory } from "../feed/inventory";
+import { loadEpisodeCopies, SYNC_LOCAL_CONFIG_KEY, type SyncStateRow, type WorkflowRepository } from "@media-track/workflow";
 import {
   isTicketClaimLive, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY,
   parseMobileActiveRuns, parseMobileFeedDigest, titleLogicalKey, toMediaNamespace,
@@ -57,22 +58,24 @@ function receipt(row: Subject, id: string, createdAt: string, status: ActivityCo
 }
 
 function snapshotReceipts(digest: MobileFeedDigestPayload | null, storageId: string | null | undefined,
-  drives: Map<string, string>): ActivityCompletedItem[] {
+  drives: Map<string, string>, inventory: DeviceInventory): ActivityCompletedItem[] {
   if (!digest) return [];
   const items: ActivityCompletedItem[] = [];
   // Landings carry display labels only. Never infer a scoped drive from a label.
   const landed = new Set<string>();
   if (!storageId) for (const row of digest.landed) {
-    const partial = digest.attention.some(a => !a.resolved && a.kind === "partial" && a.id === row.id + ":partial" && a.titleKey === row.titleKey);
+    const partial = digest.attention.some(a => !inventory.resolves(a) && a.kind === "partial" && a.id === row.id + ":partial" && a.titleKey === row.titleKey);
     items.push({ ...receipt(row, row.id, row.createdAt, partial ? "partial" : "acquired"),
       driveLabels: row.driveLabels, sizeText: row.sizeLabel });
-    if (partial) landed.add(row.id + ":partial");
+    landed.add(row.id + ":partial");
   }
   for (const row of digest.attention) {
     if (!row.tmdbId || !row.mediaType || row.kind === "drive_frozen" || landed.has(row.id) ||
-        row.resolved || (storageId && (!row.driveKey || drives.get(row.driveKey) !== storageId))) continue;
-    items.push(receipt({ ...row, tmdbId: row.tmdbId, mediaType: row.mediaType }, row.id, row.createdAt,
-      row.kind === "transfer_failed" ? "failed" : row.kind));
+        (storageId && (!row.driveKey || drives.get(row.driveKey) !== storageId))) continue;
+    const fulfilled = inventory.resolves(row);
+    items.push({ ...receipt({ ...row, tmdbId: row.tmdbId, mediaType: row.mediaType }, row.id, row.createdAt,
+      row.kind === "transfer_failed" ? "failed" : row.kind),
+      ...(fulfilled && { resolved: true, summary: row.resolved ? row.summary : row.intent ? "后续已有新版本" : existingVersion }) });
   }
   return items;
 }
@@ -102,7 +105,7 @@ function activeRow(id: string, connectedStorageId: string | null, ticket: Acquir
 /** Local replica reads only. A queued ticket and its host run share one identity
  * across polls, including the interval before the executor publishes its queue. */
 export async function readViewerActivity(repo: WorkflowRepository, accountId: string,
-  storageId?: string | null, activeOnly = false): Promise<ActivityView | null> {
+  storageId?: string | null, activeOnly = false, allowProxyStreams = true): Promise<ActivityView | null> {
   const source = await viewer(repo, accountId);
   if (!source) return null;
   const [orders, activeSetting, digestSetting, storages] = await Promise.all([
@@ -115,7 +118,20 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
     if (key) drives.set(key, drive.id);
   }
   const matches = (key: string | null) => !storageId || (key && drives.get(key) === storageId);
-  const notices = snapshotReceipts(parseMobileFeedDigest(digestSetting), storageId, drives);
+  const digest = parseMobileFeedDigest(digestSetting);
+  const runs = (parseMobileActiveRuns(activeSetting)?.runs ?? []).filter(run => matches(run.driveKey));
+  const affected = new Set<string | null>(digest?.attention.map(a => a.titleKey));
+  if (!activeOnly) {
+    for (const run of runs) if (run.status === "failed" || run.status === "no_coverage") affected.add(run.titleKey);
+    for (const row of orders) {
+      const ticket = localTicket(row);
+      if (ticket?.state === "failed") affected.add(ticket.titleKey);
+    }
+  }
+  const states = affected.size ? (await repo.listTrackedSeasonStates(accountId))
+    .filter(s => affected.has(titleLogicalKey(toMediaNamespace(s.title.type), s.title.tmdbId))) : [];
+  const inventory = deviceInventory(states, storages, await loadEpisodeCopies(repo, states.map(s => s.season.id)), allowProxyStreams);
+  const notices = snapshotReceipts(digest, storageId, drives, inventory);
   const recentCompleted = [...notices];
   const reported = (title: Subject, since: number, failedOnly = false) => notices.some(row =>
     row.tmdbId === title.tmdbId && row.mediaType && toMediaNamespace(row.mediaType) === toMediaNamespace(title.mediaType) &&
@@ -124,7 +140,6 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
     Date.parse(row.createdAt) >= since);
   const active = new Map<string, ActivityActiveRun>();
   const tickets = new Map<string, AcquireTicketPayload>();
-  const runs = (parseMobileActiveRuns(activeSetting)?.runs ?? []).filter(run => matches(run.driveKey));
   const roots = new Map(runs.map(run => [run.runId, run.titleKey]));
 
   for (const row of orders) {
@@ -144,8 +159,17 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
     if (outcome.workflowRunId) roots.set(outcome.workflowRunId, ticket.titleKey);
     if (activeOnly || (ticket.op === "patrol" && ticket.state === "done") ||
         !Number.isFinite(new Date(outcome.at).getTime()) || reported(ticket.target, ticket.requestedAt)) continue;
-    recentCompleted.push(receipt(ticket.target, ticket.requestId, new Date(outcome.at).toISOString(),
-      ticket.state === "done" ? "processed" : outcome.code === "no_coverage" ? "no_coverage" : "failed"));
+    const createdAt = new Date(outcome.at).toISOString();
+    const constrained = ticket.op === "replace" || ticket.targetMode === "explicit";
+    const fulfilled = ticket.state === "failed" && inventory.satisfied({
+      titleKey: ticket.titleKey, createdAt, seasonNumber: ticket.target.seasonNumber ?? null, driveKey: ticket.driveKey,
+      requestedAt: ticket.requestedAt, ...(constrained && { intent: ticket.op === "replace" ? "replace" : "explicit" }),
+      ...(ticket.target.seasonNumbers && { targetSeasons: ticket.target.seasonNumbers }),
+      ...(ticket.target.episodeTags && { episodeTags: ticket.target.episodeTags }),
+    });
+    recentCompleted.push({ ...receipt(ticket.target, ticket.requestId, createdAt,
+      ticket.state === "done" ? "processed" : outcome.code === "no_coverage" ? "no_coverage" : "failed"),
+      ...(fulfilled && { resolved: true, summary: constrained ? "后续已有新版本" : existingVersion }) });
   }
   for (const run of runs) {
     // runner-v2 persists a per-drive or per-season record alongside the parent.
@@ -166,7 +190,12 @@ export async function readViewerActivity(repo: WorkflowRepository, accountId: st
       return Number.isFinite(started) ? started : updatedAt;
     })(), run.status !== "succeeded")) {
       // A finished workflow can mean "already current". Only the digest proves a landing.
-      recentCompleted.push(receipt(run, run.runId, run.updatedAt, run.status === "succeeded" ? "processed" : run.status));
+      const constrained = run.kind === "replace" || ticket?.targetMode === "explicit";
+      const fulfilled = run.status !== "succeeded" && inventory.satisfied({ ...run, createdAt: run.updatedAt,
+        ...(constrained && { intent: run.kind === "replace" ? "replace" : "explicit" }),
+        ...(run.startedAt && { requestedAt: Date.parse(run.startedAt) }) });
+      recentCompleted.push({ ...receipt(run, run.runId, run.updatedAt, run.status === "succeeded" ? "processed" : run.status),
+        ...(fulfilled && { resolved: true, summary: constrained ? "后续已有新版本" : existingVersion }) });
     }
   }
   return { active: [...active.values()], recentCompleted: recentCompleted.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 30) };
@@ -177,6 +206,6 @@ export function mergeViewerActivity(local: ActivityView, viewer: ActivityView | 
   const remote = viewer.active.filter(run => !local.active.some(other =>
     other.connectedStorageId === run.connectedStorageId && other.tmdbId === run.tmdbId &&
     toMediaNamespace(other.type) === toMediaNamespace(run.type)));
-  return { active: [...local.active, ...remote], recentCompleted: [...local.recentCompleted, ...viewer.recentCompleted]
+  return { ...local, active: [...local.active, ...remote], recentCompleted: [...local.recentCompleted, ...viewer.recentCompleted]
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 30) };
 }

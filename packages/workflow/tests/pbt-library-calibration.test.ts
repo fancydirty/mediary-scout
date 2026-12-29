@@ -172,6 +172,20 @@ describe("library calibration", () => {
     );
   });
 
+  it("keeps a multipart binding missing until every part has independently returned", async () => {
+    const original = { ...copy("a", "S01E01", "one", "two"), bindingSource: "agent" as const };
+    const run = async (current: EpisodeCopy, files: string[], missing: string) => changes(await planLibraryCalibration({
+      ...base, states: [season("a", 1)], copies: [current],
+      createReader: () => reader(files.map(id => video(id, "S01E01." + id)),
+        async ({ fileId }) => fileId === missing ? "missing" : "present"),
+    }));
+    expect(await run(original, ["one"], "two")).toMatchObject([{ fileStatus: "missing_on_drive", fileIds: ["one", "two"] }]);
+    const lost = { ...original, fileStatus: "missing_on_drive" as const };
+    expect(await run(lost, ["one"], "two")).toEqual([]);
+    expect(await run(lost, ["one", "two"], "two")).toEqual([]);
+    expect(await run(lost, ["one", "two"], "")).toMatchObject([{ fileStatus: "present", fileIds: ["one", "two"] }]);
+  });
+
   it("does not scan roots, ambiguous folders, unknown titles or frozen devices", async () => {
     for (const listing of [
       [{ id: "movies", name: "spring {tmdb-42}" }],

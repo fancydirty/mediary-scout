@@ -44,7 +44,7 @@ export interface DirectPlayLink extends DriveDownloadLink {
 export type DirectPlayErrorCode = "auth" | "file_not_found" | "transport" | "protocol";
 export class DirectPlayError extends Error {
   override name = "DirectPlayError";
-  constructor(readonly code: DirectPlayErrorCode, message: string) { super(message); }
+  constructor(readonly code: DirectPlayErrorCode, message: string, readonly confirmedAbsent = false) { super(message); }
 }
 
 export type RotatingDriveCredential = Extract<SyncedDriveCredential, { provider: "guangya" | "tianyi" }>;

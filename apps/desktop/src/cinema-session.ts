@@ -29,6 +29,7 @@ type Hooks = {
     newEpisode: boolean,
     appliedAid?: number | undefined,
   ) => void;
+  afterCommit?: () => void;
   fail: (reason: string) => void;
 };
 
@@ -40,6 +41,7 @@ export class CinemaSession {
   private confirmation: { id: string; target: CinemaSelection; frozen: Frozen } | undefined;
   private readonly durations = new Map<string, number>();
   private readonly episodeProgress = new Map<string, SessionEpisodeProgress>();
+  private checkedFallback = false;
   private rawTracks: unknown = [];
   private tracks: ReturnType<typeof displayTracks> = [];
   private readonly stills: CinemaStills | undefined;
@@ -63,10 +65,41 @@ export class CinemaSession {
     }
   }
 
+  inspectDuration(position: number, knownDuration: number) {
+    const { state, catalog, ipc, osc } = this.h;
+    const current = this.selection;
+    if (!current || !catalog || !state.fileLoaded || state.interruption || state.durationSeconds <= 0) return;
+    const seconds = state.durationSeconds;
+    const fallback = !this.checkedFallback && catalog.initial === current ? catalog.fallback : undefined;
+    const reference = fallback?.duration || knownDuration || current.edition.durationSeconds || 0;
+    // The Electron main process ships without the web runtime.
+    const size = current.edition.sizeBytes ?? 0;
+    const promo = !current.edition.multipart && seconds <= 180 &&
+      (size >= 1024 ** 3 || (size >= 512 * 1024 ** 2 && reference >= 900));
+    if (promo) {
+      state.interruption = { kind: "promo", position, reference, minute: Math.abs(seconds - 60) <= 5 };
+      void ipc.sendCommand(["set_property", "pause", true]).catch(() => {});
+      if (!osc.enabled) this.h.fail("该网盘暂时没有返回正片，请重试或切换其他版本。");
+      else this.publish();
+      return;
+    }
+    this.checkedFallback = true;
+    if (fallback && ((reference > 0 && needsCutChoice(reference, seconds)) || position >= seconds)) {
+      state.interruption = { kind: "cut", position, reference: reference || seconds, minute: Math.abs(seconds - 60) <= 5 };
+      void ipc.sendCommand(["set_property", "pause", true]).catch(() => {});
+      if (!osc.enabled) this.h.fail("当前版本的片长不同，请重新选择版本。");
+      else this.publish();
+    } else if (fallback) {
+      const label = [current.edition.brandLabel, current.edition.quality].filter(Boolean).join(" · ");
+      void ipc.sendCommand(["show-text", fallback.from + "版本已失效，已自动切换至 " + label, 3500]).catch(() => {});
+    }
+  }
+
   publish() {
     const { osc, catalog, title } = this.h;
     if (!osc.enabled || !this.h.live()) return;
-    void osc.snapshot(cinemaSnapshot(catalog, this.selection, title(), this.tracks, this.finished, this.episodeProgress))
+    const snapshot = cinemaSnapshot(catalog, this.selection, title(), this.tracks, this.finished, this.episodeProgress);
+    void osc.snapshot({ ...snapshot, ...(this.h.state.interruption && { recovery: this.h.state.interruption }) })
       .catch(() => this.h.fail("播放器控制器已断开，请重新打开。"));
   }
 
@@ -130,6 +163,18 @@ export class CinemaSession {
     if (this.loading || !state.fileLoaded || (state.seeking && !this.finished)) {
       return osc.result(requestId, { state: "failed", code: "busy" });
     }
+    const recovery = state.interruption;
+    if (recovery?.kind === "cut" && (kind === "current" || kind === "restart") &&
+        current.episode.editions[index] === current.edition && choiceId.startsWith("v")) {
+      const at = kind === "current" ? recovery.position * state.durationSeconds / recovery.reference : 0;
+      await ipc.sendCommand(["seek", Math.max(0, Math.min(at, state.durationSeconds - 0.1)), "absolute+exact"]);
+      if (!this.h.live() || state.interruption !== recovery) return;
+      delete state.interruption;
+      state.positionSeconds = Math.max(0, Math.min(at, state.durationSeconds - 0.1));
+      this.publish();
+      await ipc.sendCommand(["set_property", "pause", false]);
+      return osc.result(requestId, { state: "applied" });
+    }
     let target: CinemaSelection;
     let frozen: Frozen = {
       position: state.positionSeconds,
@@ -157,10 +202,10 @@ export class CinemaSession {
     }
     this.cancel();
     const sameEpisode = target.episode === current.episode;
-    if (!this.finished && sameEpisode && (target.edition === current.edition || kind === "episode")) {
+    if (!recovery && !this.finished && sameEpisode && (target.edition === current.edition || kind === "episode")) {
       return osc.result(requestId, { state: "applied" });
     }
-    if (frozen.duration > 0) this.durations.set(current.edition.mediaSourceId, frozen.duration);
+    if (!recovery && frozen.duration > 0) this.durations.set(current.edition.mediaSourceId, frozen.duration);
     const controller = this.resolving = new AbortController();
     const cancel = AbortSignal.any([signal, controller.signal]);
     const live = () => !cancel.aborted && intent.trackRev === osc.trackRev && this.h.live();
@@ -173,7 +218,7 @@ export class CinemaSession {
     if (!requested) return osc.result(requestId, { state: "failed", code: "unavailable" });
 
     const known = requested.track.knownDurationSeconds ?? this.durations.get(target.edition.mediaSourceId);
-    if (kind === "edition" && !this.finished && (frozen.position > 0 || known) && needsCutChoice(frozen.duration, known)) {
+    if (kind === "edition" && !recovery && !this.finished && (frozen.position > 0 || known) && needsCutChoice(frozen.duration, known)) {
       requested.onCleanup?.();
       this.confirmation = { id: choiceId, target, frozen };
       return osc.result(requestId, { state: "needs_choice", code: known && frozen.duration > 0 ? "duration" : "unknown",
@@ -237,7 +282,7 @@ export class CinemaSession {
         if (!live() || watch.signal.aborted) throw new Error("Inactive playback");
         await ipc.sendCommand(["set_property", "speed", frozen.speed]);
         if (!live() || watch.signal.aborted) throw new Error("Inactive playback");
-        const paused = this.finished ? false : frozen.paused;
+        const paused = (restored && recovery) ? true : this.finished ? false : frozen.paused;
         await ipc.sendCommand(["set_property", "pause", paused]);
         if (!live() || watch.signal.aborted) throw new Error("Inactive playback");
         loaded.assertLive();
@@ -245,11 +290,14 @@ export class CinemaSession {
           this.recordEpisodeProgress(current.episode.itemId, frozen.position, frozen.duration, false);
         }
         this.h.commit(resolved, loaded, paused, newEpisode, appliedAid);
+        if (restored && recovery) state.interruption = recovery;
         if (!restored) {
           target.episode.preferredSourceId = target.edition.mediaSourceId;
           if (isEditionSwitch) catalog.preferredStorageId = target.edition.storageId;
         }
         this.adopt(restored ? current : target);
+        this.inspectDuration(start, resolved.track.knownDurationSeconds ?? 0);
+        this.h.afterCommit?.();
         this.loading = false;
         this.rawTracks = loaded.tracks;
         this.tracks = displayTracks(loaded.tracks, this.h.subtitleSourceHints?.());
@@ -263,7 +311,9 @@ export class CinemaSession {
     try {
       // Capture actual position, duration, pause state, and controls at the
       // pause boundary so slow lookups or confirmation waits never rewind playback.
-      if (!this.finished) {
+      if (recovery) {
+        frozen = { ...frozen, paused: false, position: recovery.position, duration: recovery.reference };
+      } else if (!this.finished) {
         if (state.seeking) {
           requested.onCleanup?.();
           return osc.result(requestId, { state: "failed", code: "busy" });
@@ -315,7 +365,12 @@ export class CinemaSession {
       } else {
         position = requested.track.startSeconds ?? 0;
       }
-      if (known && position >= known) {
+      if (known && position >= known && !fromStart) {
+        if (recovery) {
+          requested.onCleanup?.();
+          this.confirmation = { id: choiceId, target, frozen };
+          return osc.result(requestId, { state: "needs_choice", code: "duration", position: frozen.position, duration: known });
+        }
         if (pausedForSwitch && !frozen.paused) {
           await ipc.sendCommand(["set_property", "pause", false]).catch(() => {});
         }

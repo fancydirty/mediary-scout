@@ -86,6 +86,7 @@ export function cinemaCatalog(raw: CinemaInput | undefined, launch: MpvQueueTrac
         storageId: source.storageId,
         brandLabel: drives.get(source.brandLabel) ?? "网盘",
         quality: cinemaLabel(source.quality, 28) || null,
+        ...(source.multipart === true && { multipart: true }),
         sizeBytes: positive(source.sizeBytes) && Number.isSafeInteger(source.sizeBytes) ? source.sizeBytes : null,
         ...(cinemaLabel(source.codec, 20) ? { codec: cinemaLabel(source.codec, 20) } : {}),
         ...(cinemaLabel(source.hdr, 20) ? { hdr: cinemaLabel(source.hdr, 20) } : {}),
@@ -120,7 +121,9 @@ export function cinemaCatalog(raw: CinemaInput | undefined, launch: MpvQueueTrac
   if (!episode || !edition) return;
   episode.preferredSourceId = edition.mediaSourceId;
   const preferredStorageId = validStorageId(raw.preferredStorageId) ? raw.preferredStorageId : edition.storageId;
+  const from = cinemaLabel(raw.fallback?.from, 20);
   return { title: cinemaLabel(raw.title) || "巡影播放", autoplayNext: raw.autoplayNext === true,
+    ...(from && { fallback: { from, duration: positive(raw.fallback?.duration) ? raw.fallback.duration : 0 } }),
     preferredStorageId, tmdbId, mediaType, episodes, initial: { episode, edition } };
 }
 

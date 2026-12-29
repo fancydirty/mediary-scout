@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Bell, Film, X } from "lucide-react";
+import { Bell, ChevronRight, Film, X } from "lucide-react";
 import type { ActivityActiveRun, ActivityCompletedItem } from "../lib/activity-view";
 import type { ActivitySnapshot } from "../lib/activity-observation";
 import { activityCompletionStatus } from "../lib/activity-completion-status";
+import { notificationGroups, notificationTime, readNotificationCursor } from "../lib/notifications-seen";
 import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
@@ -39,11 +40,12 @@ function resolveSummaryLabel(input: {
   if (input.leadRun) return `正在找《${input.leadRun.title}》`;
   if (input.leadDemo) return `正在找《${input.leadDemo.title}》`;
   if (input.firstQueued) return `排队中《${input.firstQueued.title}》`;
-  if (input.completedCount > 0) return `刚完成 ${input.completedCount} 部`;
+  if (input.completedCount > 0) return `${input.completedCount} 条未读`;
   return "查看获取记录";
 }
 
-export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenChange }: {
+export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenChange, onPendingUnread }: {
+  onPendingUnread?: (unread: boolean) => void;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   storageId?: string | undefined;
@@ -54,27 +56,45 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
   const setOpen = onOpenChange ?? setLocal;
   const view = snapshot ?? { active: [], recentCompleted: [] };
   const [cancellingId, setCancellingId] = useState<string | null>(null);
-  const [dismissedDoneIds, setDismissedDoneIds] = useState<Set<string>>(() => new Set());
-  const { openMediaSheet, showToast, refreshActivity } = useCinemaOverlay();
-  useEffect(() => setDismissedDoneIds(new Set()), [storageId]);
+  const { openMediaSheet, showToast, refreshActivity, viewScope } = useCinemaOverlay();
+  const [expanded, setExpanded] = useState(false);
+  const cursorKey = "mediary:activity:" + (viewScope ?? "local") + ":" + (storageId ?? "*");
+  const [cursor, setCursor] = useState({ seen: 0, cleared: 0 });
+  useEffect(() => {
+    const refresh = () => setCursor(readNotificationCursor(cursorKey));
+    refresh();
+    window.addEventListener("storage", refresh);
+    return () => window.removeEventListener("storage", refresh);
+  }, [cursorKey]);
 
   const demoAcq = useDemoAcquisitions();
   const demoActive = demoInProgressActivityItems(useDemoInProgress());
   const isDemo = isDemoModeClient();
   const demoDone = isDemo ? demoCompletedItems(demoAcq) : [];
-  const unseenDemoDone = demoDone.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
+
 
   const running = view.active.filter((r) => r.status === "running");
   const queued = view.active
     .filter((r) => r.status === "queued")
     .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
-  const completed: ActivityCompletedItem[] = view.recentCompleted.filter((item) =>
-    snapshot?.sessionIds.has(item.workflowRunId),
-  );
-  const unseenCompleted = completed.filter((item) => !dismissedDoneIds.has(item.workflowRunId));
-
+  const frozen = (snapshot?.frozenDrives ?? []).map((d, i): ActivityCompletedItem => ({
+    title: d.label, workflowRunId: `frozen:${i}:${d.createdAt}`, createdAt: d.createdAt,
+    status: "failed", seasonLabel: null, summary: "登录已失效，请重新登录网盘", needsAction: true,
+    posterPath: null, addedRanges: [], missingRanges: [], driveLabels: [], sizeText: null,
+  }));
+  const inbox = notificationGroups([...demoDone, ...view.recentCompleted, ...frozen], Date.now(), cursor.seen, cursor.cleared);
   const totalActive = running.length + queued.length + demoActive.length;
-  const totalUnseenCompleted = unseenCompleted.length + unseenDemoDone.length;
+  const totalUnseenCompleted = inbox.unread;
+  const pendingUnread = inbox.pending.some(item => inbox.unreadIds.has(item.workflowRunId));
+  useEffect(() => { if (snapshot) onPendingUnread?.(pendingUnread); }, [snapshot, pendingUnread, onPendingUnread]);
+  const advance = (clear: boolean) => {
+    const stored = readNotificationCursor(cursorKey);
+    const seen = Math.max(cursor.seen, stored.seen, inbox.latest);
+    const next = { seen, cleared: clear ? seen : Math.max(cursor.cleared, stored.cleared) };
+    setCursor(next);
+    try { localStorage.setItem(cursorKey, JSON.stringify(next)); }
+    catch { showToast("浏览器无法保存已读状态，仅在本次浏览生效。"); }
+  };
 
   const leadRun = running[0];
   const leadDemo = demoActive[0];
@@ -89,14 +109,7 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
     if (nextOpen) refreshActivity();
-    if (!nextOpen && (completed.length > 0 || demoDone.length > 0)) {
-      setDismissedDoneIds((prev) => {
-        const next = new Set(prev);
-        for (const item of completed) next.add(item.workflowRunId);
-        for (const item of demoDone) next.add(item.workflowRunId);
-        return next;
-      });
-    }
+    if (!nextOpen) setExpanded(false);
   };
 
   const cancelRun = async (runId: string) => {
@@ -136,7 +149,13 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
 
       <PopoverContent align="end" sideOffset={10} collisionPadding={12} onCloseAutoFocus={returnTopbarFocus}>
         <div className="flex items-center justify-between border-b border-[var(--m2-rule-subtle)] px-5 py-3.5">
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--m2-ink)]">通知与获取队列</h2>
+          <h2 className="m-0 mr-auto text-[13px] font-semibold text-[var(--m2-ink)]">通知与获取队列</h2>
+          {inbox.unread > 0 ? (
+            <button type="button" className="mr-3 min-h-8 text-xs text-accent-text" onClick={() => advance(false)}>全部标为已读</button>
+          ) : inbox.history.length > 0 && (
+            <button type="button" className="mr-3 min-h-8 text-xs text-[var(--m2-ink-2)]" onClick={() => advance(true)}
+              title="仅清空这里的已读通知，保留动态记录">清空已读</button>
+          )}
           <button
             type="button"
             onClick={() => handleOpenChange(false)}
@@ -147,7 +166,23 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
           </button>
         </div>
 
-        <div className="max-h-[420px] overflow-y-auto">
+        <div className="max-h-[min(520px,calc(100dvh-218px))] overflow-y-auto overscroll-contain">
+          {inbox.pending.length > 0 && (
+            <div className="border-b border-[var(--m2-rule-subtle)]">
+              <button type="button" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}
+                className="flex min-h-12 w-full cursor-pointer items-center gap-2 px-5 text-[13px] font-medium text-[var(--m2-warn)] hover:bg-[var(--m2-ghost-bg)]">
+                有 {inbox.pending.length} 项需要处理
+                <ChevronRight aria-hidden size={16} className={`ml-auto transition-transform ${expanded ? "rotate-90" : ""}`} />
+              </button>
+              <div hidden={!expanded}>
+                {inbox.pending.map(item => <RecentlyCompletedRow key={item.workflowRunId} item={item}
+                  onOpen={() => {
+                    handleOpenChange(false);
+                    if (item.tmdbId && item.mediaType) openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.mediaType });
+                  }} />)}
+              </div>
+            </div>
+          )}
           {running.length > 0 || demoActive.length > 0 ? (
             <>
               <div className="px-5 pt-3 pb-1.5 text-[11px] font-semibold text-[var(--m2-ink-3)]">
@@ -248,16 +283,14 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
             </>
           ) : null}
 
-          {view.recentCompleted.length > 0 || demoDone.length > 0 ? (
-            <>
-              <div className="px-5 pt-3 pb-1.5 text-[11px] font-semibold text-[var(--m2-ink-3)]">最近完成</div>
-              {[...demoDone, ...view.recentCompleted].slice(0, 4).map((item) => (
-                <RecentlyCompletedRow key={item.workflowRunId} item={item} />
-              ))}
-            </>
-          ) : null}
+          {inbox.history.map(group => (
+            <section key={group.day} aria-label={`最近完成 · ${group.label}`}>
+              <h3 className="m-0 px-5 pt-3 pb-1 text-xs font-medium text-[var(--m2-ink-3)]">{group.label}</h3>
+              {group.items.map(item => <RecentlyCompletedRow key={item.workflowRunId} item={item} />)}
+            </section>
+          ))}
 
-          {totalActive === 0 && view.recentCompleted.length === 0 && demoDone.length === 0 ? (
+          {totalActive === 0 && !inbox.pending.length && !inbox.history.length ? (
             <div className="px-5 py-8 text-center text-xs text-[var(--m2-ink-3)]">暂时没有获取记录</div>
           ) : null}
         </div>
@@ -283,9 +316,9 @@ function compactRanges(ranges: readonly string[]): string {
   return ranges.length > maxInline ? `${visible} +${ranges.length - maxInline} 段` : visible;
 }
 
-function RecentlyCompletedRow({ item }: { item: ActivityCompletedItem }) {
+function RecentlyCompletedRow({ item, onOpen }: { item: ActivityCompletedItem; onOpen?: () => void }) {
   const { ok, label } = activityCompletionStatus[item.status];
-  const subtitle = [
+  const subtitle = item.summary ?? [
     item.seasonLabel,
     item.addedRanges.length > 0 ? `新增 ${compactRanges(item.addedRanges)}` : null,
     item.missingRanges.length > 0 ? `缺 ${compactRanges(item.missingRanges)}` : null,
@@ -293,16 +326,23 @@ function RecentlyCompletedRow({ item }: { item: ActivityCompletedItem }) {
     item.sizeText,
     ok && item.status !== "processed" ? label : null,
   ].filter(Boolean).join(" · ");
+  const frozen = item.workflowRunId.startsWith("frozen:");
   return (
-    <div className="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
+    <div className="relative grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
       <PosterThumb src={tmdbImageUrl(item.posterPath, "w342")} title={item.title} />
       <div className="min-w-0">
         <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</div>
         {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-[var(--m2-ink-2)]">{subtitle}</div> : null}
       </div>
-      <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
-        {ok && item.status !== "processed" ? "就绪" : label}
-      </span>
+      <div className="flex flex-col items-end gap-1">
+        <time className="m2-tabular text-[11px] text-[var(--m2-ink-3)]" dateTime={item.createdAt}>{notificationTime(item.createdAt)}</time>
+        {!item.resolved && <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
+          {frozen ? "重新登录" : ok && item.status !== "processed" ? "就绪" : label}
+        </span>}
+      </div>
+      {frozen ? <Link href="/settings?tab=drives" onClick={() => onOpen?.()} aria-label={`管理${item.title}`} className="absolute inset-0" /> :
+        onOpen && item.tmdbId && item.mediaType && <button type="button" className="absolute inset-0 cursor-pointer hover:bg-[var(--m2-ghost-bg)]"
+          aria-label={`查看《${item.title}》`} onClick={onOpen} />}
     </div>
   );
 }

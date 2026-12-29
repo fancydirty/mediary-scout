@@ -10,7 +10,7 @@ import { isIP } from "node:net";
 import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
-  HOST_REMOTE_ENDPOINTS_SETTING_KEY, readHostEndpoints, type HostEndpoint, type HostEndpointKind, type HostEndpointSnapshot,
+  CopyCheckSender, type CopyCheckTarget, HOST_REMOTE_ENDPOINTS_SETTING_KEY, readHostEndpoints, type HostEndpoint, type HostEndpointKind, type HostEndpointSnapshot,
   type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, canonicalJsonStringify, checkDeviceLease, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   isClientUpgradeRequired as needsUpgrade,
@@ -246,6 +246,9 @@ export class ManagedCinema {
   private controlTouched: { token: string; elapsed: number } | undefined;
   private controlTouchInFlight: Promise<void> | undefined;
   private readonly profile: string;
+  private readonly copyChecks = new CopyCheckSender();
+  private hostChecks?: import("./copy-checks").HostCopyChecks;
+  private checkingCopies = false;
 
   constructor(private readonly options: Options) {
     this.profile = options.profile;
@@ -2109,7 +2112,21 @@ export class ManagedCinema {
       if (context.grant.role === "host" && !this.auth.draining) {
         await this.renewHostAndServeSubtitles(context, checkOnly);
         if (this.ticket && !checkOnly) {
-          const changed = await acceptRequests(await hostOrders(context, t => this.execute(t)));
+          const changed = await acceptRequests(await hostOrders(context, t => this.execute(t)), rows => {
+            if (this.checkingCopies || this.ticket?.copyRepairVersion !== 1) return;
+            const { slot: hostId, hostEpoch } = context.grant;
+            const signal = this.signal;
+            const peers = new Set(this.auth?.devices?.filter(d => d.kind === "desktop" || d.kind === "mobile").map(d => d.slot));
+            this.checkingCopies = true;
+            // Never hold the sync mutex across cloud I/O. gate() rechecks the
+            // current host ticket before probing and again before committing.
+            void import("./copy-checks").then(async ({ HostCopyChecks }) => {
+              this.hostChecks ??= new HostCopyChecks();
+              await this.hostChecks.review({ repo: this.repository, accountId: this.profile, hostId, hostEpoch, signal,
+                peers, now: () => this.estimatedServerNow(), canWrite: async () => !signal.aborted &&
+                  this.epoch === hostEpoch && await this.gate() && this.inspect().decision.mayRunCinemaJobs }, rows);
+            }).catch(() => {}).finally(() => { this.checkingCopies = false; });
+          });
           const { answerCueQueries } = await import("./viewer-answer");
           if (await answerCueQueries({ repo: this.repository, accountId: this.profile }, { deviceId: context.grant.slot,
             hostEpoch: context.grant.hostEpoch, peers: this.auth.devices?.map(d => d.slot) ?? [], signal: this.signal,
@@ -2121,6 +2138,19 @@ export class ManagedCinema {
       if (!retryable(err)) await this.failure(err);
       throw err;
     }
+  }
+
+  async sendCopyCheck(target: CopyCheckTarget, signal: AbortSignal) {
+    if (signal.aborted || signal !== this.signal || this.options.surface !== "desktop" || !this.attached ||
+        (this.role !== "viewer" && this.role !== "standby")) return false;
+    const { grant, repo, accountId, client } = await this.context();
+    const { ticket } = await readHostTicket(repo, accountId);
+    if (ticket?.copyRepairVersion !== 1 || ticket.holderDeviceId !== grant.ownerSlot || ticket.hostEpoch !== grant.hostEpoch ||
+        !(ticket.expiresAt > this.estimatedServerNow())) return false;
+    return this.copyChecks.send(grant, client, target, this.estimatedServerNow(), () => {
+      signal.throwIfAborted();
+      if (this.inspect().decision.access.view !== "cinema" || this.epoch !== grant.hostEpoch) throw unavailable();
+    });
   }
 
   private async execute(ticket: AcquireTicketPayload) {

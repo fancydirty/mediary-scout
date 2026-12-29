@@ -180,10 +180,10 @@ export function TrackingTimeline({
         </div>
       ) : (
         <div className="m2-day-list" key={activeDay.dateIso}>
-          {activeDay.landed.map((item) => {
+          {[...activeDay.landed, ...activeDay.attention].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).map((item) => {
             const retrying = Boolean(item.retriableRunId && retryingRunIds.has(item.retriableRunId));
             const retried = Boolean(item.retriableRunId && retriedRunIds.has(item.retriableRunId));
-            return (
+            return !("kind" in item) ? (
               <LandedRow
                 key={item.key}
                 item={item}
@@ -201,13 +201,7 @@ export function TrackingTimeline({
                     : undefined
                 }
               />
-            );
-          })}
-
-          {activeDay.attention.map((item) => {
-            const retrying = Boolean(item.retriableRunId && retryingRunIds.has(item.retriableRunId));
-            const retried = Boolean(item.retriableRunId && retriedRunIds.has(item.retriableRunId));
-            return (
+            ) : (
               <AttentionRow
                 key={item.key}
                 item={item}
