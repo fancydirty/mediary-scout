@@ -5,6 +5,7 @@ import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, M
   ScanLine, Server, Smartphone, TvMinimal, X } from "lucide-react";
 import { CLIENT_UPGRADE_MESSAGE, deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
+import { HostLinks } from "./host-links";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
 import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
 
@@ -39,13 +40,14 @@ export function deadline(s: DeviceSummary) {
   return left > 86_400_000 ? "同步还剩 " + Math.ceil(left / 86_400_000) + " 天" : localDate(s.passEnd!) + " 到期";
 }
 
-function Row({ row, showPresence }: { row: DeviceRow; showPresence: boolean }) {
+function Row({ row, showPresence, summary }: { row: DeviceRow; showPresence: boolean; summary: DeviceSummary }) {
   const Icon = deviceIcon(row.kind, row.role);
   return <li className={"m2-device-row" + (row.self ? " is-self" : "")}>
     <span className="m2-device-icon"><Icon size={21} strokeWidth={1.8} aria-hidden /></span>
     <div className="min-w-0"><strong>{row.label || "未命名设备"}</strong>
       <p>{roleLabel(row.kind, row.role)}{row.self && row.role !== "standalone" ? " · 本机" : ""}</p>
     </div>
+    {row.role === "host" && <HostLinks summary={summary} />}
     {showPresence && <span className="m2-device-presence" data-state={row.presence}>{presenceLabel[row.presence]}</span>}
   </li>;
 }
@@ -202,7 +204,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <button type="button" aria-label="收起影院设备" onClick={() => toggle(false)}><X size={14} /></button>
       </header>
       <div className="m2-devices-body">
-        <ul>{rows.map((row, index) => <Row key={index} row={row} showPresence={showPresence} />)}</ul>
+        <ul>{s && rows.map((row, index) => <Row key={index} row={row} showPresence={showPresence} summary={s} />)}</ul>
         {renderBody()}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>

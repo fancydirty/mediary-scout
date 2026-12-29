@@ -73,6 +73,8 @@ const updates: DesktopUpdateBridge = {
 contextBridge.exposeInMainWorld("mediaryDesktop", {
   isDesktop: true,
   ...updates,
+  openHostEndpoint: (scope: string, origin: string): Promise<boolean> =>
+    ipcRenderer.invoke("mediary:open-host-endpoint", scope, origin),
   getDevicePreferences: async (): Promise<DevicePreferences> =>
     ipcRenderer.invoke("mediary:get-device-preferences"),
   setDevicePreference: async (

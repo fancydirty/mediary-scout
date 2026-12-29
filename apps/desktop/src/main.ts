@@ -43,7 +43,7 @@ import {
   writeAgentManifest,
 } from "./agent-manifest.js";
 import { APP_ID } from "./app-identity.js";
-import { linkTarget, mayOpenExternal } from "./external-links.js";
+import { linkTarget, mayOpenExternal, openCinemaHost } from "./external-links.js";
 import { attachPlaybackAuthority, isLocalPlaybackUrl } from "./playback-cutoff.js";
 import { attachProtectedKeys } from "./sync-keys.js";
 import { decideUpdateNotice, shouldCheckForUpdate, type LatestRelease } from "./update-check.js";
@@ -256,6 +256,23 @@ function requireAppWindow(event: Electron.IpcMainInvokeEvent) {
 }
 
 function registerDevicePreferenceIpcHandlers(): void {
+  ipcMain.handle("mediary:open-host-endpoint", async (event, scope: unknown, target: unknown) => {
+    requireAppWindow(event);
+    const base = serverBaseUrl;
+    const cutoff = playback?.cutoff;
+    if (!cutoff?.allowed() || !isLoopbackBaseUrl(base) || typeof scope !== "string" || !/^[a-f0-9]{32}$/.test(scope)) return false;
+    const signal = cutoff.signal;
+    return openCinemaHost(target, async () => {
+      const res = await fetch(base + "api/sync/host-endpoints", { redirect: "error", cache: "no-store",
+        headers: { "X-Mediary-View": scope }, signal: AbortSignal.timeout(4000) });
+      return res.ok ? res.json() : null;
+    }, url => {
+      requireAppWindow(event);
+      if (serverBaseUrl !== base || signal.aborted || !cutoff.allowed()) throw new Error("Cinema changed");
+      return shell.openExternal(url);
+    });
+  });
+
   ipcMain.handle("mediary:get-device-preferences", (event): DevicePreferences => {
     requireAppWindow(event);
     return {

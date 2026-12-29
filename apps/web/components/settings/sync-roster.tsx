@@ -6,6 +6,7 @@ import { classifyDevicePresence, PRESENCE_ONLINE_WINDOW_MS, type PresenceTier } 
 import type { AccountView } from "../../lib/sync/v2-actions";
 import { deviceLabels, deviceSummary } from "../../lib/sync/device-summary";
 import { presenceLabel } from "../cinema-devices";
+import { HostLinks } from "../host-links";
 import { useCinemaAccount } from "./sync-client";
 import { SyncConfirm, SyncLine, SyncPage, SyncSheet } from "./sync-ui";
 
@@ -110,11 +111,12 @@ export function SyncRoster({ status }: { status: AccountView }) {
         return <li key={d.slot}>
           <SyncLine name={<bdi>{labelOf(d)}</bdi>} icon={rosterIcon(d.kind)} chevron={false} disabled={!!busy}
             hint={<>{role}{d.self && " · 本机"}{d.role === "host" && d.self && status.mayRunCinemaJobs && s.active && fresh && !s.draining && " · 正在负责追更"}</>}
-            onClick={editable(d) ? event => {
+            onClick={d.role !== "host" && editable(d) ? event => {
               trigger.current = event.currentTarget;
               clearMessage();
               select({ slot: d.slot });
             } : undefined}>
+            {d.role === "host" && !prejoin && (d.self ? s.role === "host" : detailsAligned) && <HostLinks summary={s} />}
             <span className="sync-presence" data-state={presence}><i />{lastSeen(presence, d.lastSeenAt, s.serverNow)}</span>
           </SyncLine>
         </li>;

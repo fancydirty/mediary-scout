@@ -7,7 +7,7 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
-  MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
+  HOST_REMOTE_ENDPOINTS_SETTING_KEY, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
   type DevicePayload, type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type PlaybackProgressPayload, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
   type SyncStorageAdapter, type SyncVersion, type WorkspacePayload, type SeasonPayload,
@@ -130,6 +130,7 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       managed?: { role: "host" | "viewer" | "standby"; now: () => number; pullOnly?: boolean; ownerVerified?: boolean; surface?: "desktop" | "nas" };
       onAccountChange?: () => void;
       onSubtitleChange?: () => void;
+      onHostEndpointChange?: () => void;
       primaryMobileSettings?: (previousRuns: unknown, previousFeed?: unknown) => Promise<ReadonlyMap<string, string>> }) {
     if (!repo.readSyncProjection || !repo.commitSyncProjection || !repo.listSyncStateRecords || !repo.markSyncStatePushed) {
       throw new Error("Repository does not support Mediary Sync");
@@ -686,11 +687,16 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     if (!next) {
       throw new SyncLocalRaceError();
     }
+    const changedEndpoints = states.some(row => row.coll === "setting" && row.logicalKey === HOST_REMOTE_ENDPOINTS_SETTING_KEY &&
+      row.localHash !== this.states.get(entity("setting", row.logicalKey))?.localHash);
     for (const row of states) this.states.set(entity(row.coll as SyncCollection, row.logicalKey), row);
     if (refs.length) this.origins.push(...referencesOf(refs).filter(r => r.coll === "drive"));
     this.checkpoint = checkpoint;
     this.projection = new Projection(this.accountId, next);
     for (const row of states) this.indexState(entity(row.coll as SyncCollection, row.logicalKey), row);
+    if (changedEndpoints) {
+      try { this.options?.onHostEndpointChange?.(); } catch { /* Best-effort notification only. */ }
+    }
     if (states.some(row => row.coll === "subtitle" && row.remoteRev > 0 && row.localHash === row.pushedHash)) {
       try { this.options?.onSubtitleChange?.(); } catch { /* Best-effort notification only. */ }
     }

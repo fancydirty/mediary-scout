@@ -5,6 +5,7 @@ import { PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { CLIENT_UPGRADE_MESSAGE, deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
+import { hostPreference } from "../../lib/sync/host-links-client";
 
 export type SyncScreen = "email" | "scan" | "consent" | "account" | "quick" | "tv" | "checkout" | "leave" | "retain" |
   "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster" | "sharing";
@@ -14,6 +15,12 @@ export type Reply = { ok: true; status: AccountView | null } | { ok: false; code
 
 export const SYNC_STATUS_ENDPOINT = "/api/sync/status";
 const PREPARING_UPLOAD_NOTICE = "已在后台继续加密上传片库…";
+
+function resolveEntranceScope(summary: Status): string | null | undefined {
+  if (summary === undefined) return undefined;
+  if (summary?.enabled && !summary.expired) return summary.scope;
+  return null;
+}
 
 export async function fetchSyncStatus(scope: string, signal: AbortSignal): Promise<Response> {
   return fetch(SYNC_STATUS_ENDPOINT, {
@@ -227,6 +234,9 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     syncPreparingNotice(next);
   }, [clearMessage, router, syncPreparingNotice]);
   useEffect(() => { observe(initial); }, [initial, observe]);
+  // Also erase a retired browser preference while the devices menu is closed.
+  const entranceScope = resolveEntranceScope(summary);
+  useEffect(() => { if (typeof window !== "undefined" && entranceScope !== undefined) hostPreference(entranceScope); }, [entranceScope]);
 
   // An existing activity refresh supplies updates. A one-shot local cutoff
   // also protects a viewer while the browser is disconnected or suspended.

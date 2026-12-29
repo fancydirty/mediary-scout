@@ -47,6 +47,20 @@ export function isCheckoutUrl(url: string) {
   } catch { return false; }
 }
 
+/** A private host is not a general renderer allowlist entry. Fetch the active
+ * installation's approved roots again, without following a redirect. */
+export async function openCinemaHost(target: unknown, current: () => Promise<unknown>, open: (url: string) => Promise<void>) {
+  if (typeof target !== "string" || target.length > 280) return false;
+  try {
+    const url = new URL(target);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== target) return false;
+    const view = await current() as { endpoints?: unknown } | null;
+    if (!Array.isArray(view?.endpoints) || !view.endpoints.some(item => item?.origin === target)) return false;
+    await open(target);
+    return true;
+  } catch { return false; }
+}
+
 /** Renderer navigation is limited to the approved checkout origins, this
  * project's release/docs pages, settings configuration links and independently
  * authorized media players. */

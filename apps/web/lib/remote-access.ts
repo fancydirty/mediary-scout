@@ -8,6 +8,7 @@ import { resolveIsDesktop } from "./playback-mode";
 import { advertisedLanOrigin, authorizeRemoteRequest, browserLabel, revokeRemoteBrowsers } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
 import { canManageRemoteAccess } from "./sync/access";
+import { managedFor } from "./sync/v2-access";
 import { clearSingleUserPassword, getWorkflowRepository, loginAccount, logoutSession, resolveSessionAccountId } from "./workflow-runtime";
 
 export type RemotePhase = "off" | "starting" | "online" | "reconnecting" | "error";
@@ -76,6 +77,12 @@ export class RemoteAccess {
     this.config = loadConfig(this.file);
   }
 
+  private setPhase(next: RemotePhase) {
+    if (next === this.phase) return;
+    this.phase = next;
+    managedFor(this.deps.repo)?.hostEndpointsChanged();
+  }
+
   private store(next: LocalConfig) {
     mkdirSync(this.deps.directory, { recursive: true, mode: 0o700 });
     const pending = this.file + "." + randomBytes(6).toString("hex");
@@ -123,10 +130,10 @@ export class RemoteAccess {
     if (!this.config?.enabled || this.live || this.phase === "starting") return;
     clearTimeout(this.retryTimer);
     const gen = ++this.generation;
-    this.phase = "starting";
+    this.setPhase("starting");
     this.work = this.work.then(() => this.connect(gen)).catch(() => {
       if (gen !== this.generation || !this.config?.enabled) return;
-      this.phase = "error";
+      this.setPhase("error");
       this.retryTimer = setTimeout(() => this.restore(), Math.min(300_000, 15_000 * 2 ** this.failures++));
       this.retryTimer.unref?.();
     });
@@ -196,15 +203,15 @@ export class RemoteAccess {
           connection.urls[c.route] !== "https://" + target) throw new Error("unexpected tunnel identity");
       if (!c.hostname) this.store({ ...this.config!, hostname: identity });
       hostname = target;
-      this.phase = "online";
+      this.setPhase("online");
       this.failures = 0;
       // v0.7 queues every per-connection event even when onEvent is provided.
       // Consume its stream so a long-lived server doesn't retain the queue.
       const monitor = async () => {
         for await (const event of connection!.events) {
           if (!current()) break;
-          if (event.type === "disconnected" || event.type === "reconnecting") this.phase = "reconnecting";
-          if (event.type === "connected") this.phase = "online";
+          if (event.type === "disconnected" || event.type === "reconnecting") this.setPhase("reconnecting");
+          if (event.type === "connected") this.setPhase("online");
         }
       };
       await Promise.all([connection.closed, monitor()]);
@@ -232,6 +239,7 @@ export class RemoteAccess {
       const next = this.config ?? { enabled: false, route: randomBytes(16).toString("hex") };
       const lan = advertisedLanOrigin(origin);
       this.store({ ...next, enabled: true, ...(lan && { lan }) });
+      if (lan && lan !== next.lan) managedFor(this.deps.repo)?.hostEndpointsChanged();
       this.restore();
     });
   }
@@ -277,7 +285,7 @@ export class RemoteAccess {
   async shutdown() {
     this.generation++;
     clearTimeout(this.retryTimer);
-    this.phase = "off";
+    this.setPhase("off");
     const live = this.live;
     this.live = null;
     await live?.dismiss();

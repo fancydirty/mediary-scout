@@ -10,6 +10,7 @@ import { resolveIsDesktop } from "./playback-mode";
 import { advertisedLanOrigin } from "./remote-identity";
 import { openRemoteIngress } from "./remote-ingress";
 import { canManageRemoteAccess } from "./sync/access";
+import { managedFor } from "./sync/v2-access";
 import type { TailnetPath } from "./tailnet-media";
 import { getWorkflowRepository } from "./workflow-runtime";
 
@@ -138,6 +139,13 @@ export class TailnetAccess {
   private async authorized() {
     return !!await this.deps.repo.getAccountById(owner) && await canManageRemoteAccess(owner, this.deps.repo);
   }
+  private setState(next: State) {
+    const prior = this.state;
+    this.state = next;
+    if (prior.phase !== next.phase || prior.address !== next.address || prior.ipAddress !== next.ipAddress) {
+      managedFor(this.deps.repo)?.hostEndpointsChanged();
+    }
+  }
   async reconcile() {
     return this.serial(async () => {
       if (this.config.enabled && !(await this.authorized())) await this.turnOff();
@@ -149,10 +157,10 @@ export class TailnetAccess {
     if (!this.config.enabled || this.active || this.state.phase === "starting") return;
     clearTimeout(this.retry);
     const gen = ++this.generation;
-    this.state = { phase: "starting" };
+    this.setState({ phase: "starting" });
     void this.connect(gen).catch(() => {
       if (gen !== this.generation || !this.config.enabled) return;
-      this.state = { phase: "error" };
+      this.setState({ phase: "error" });
       this.retry = setTimeout(() => this.restore(), Math.min(120000, 3000 * 2 ** this.failures++));
       this.retry.unref?.();
     });
@@ -218,9 +226,9 @@ export class TailnetAccess {
       try {
         const next = decodeTailnetState(line, https);
         if (next.address || next.ipAddress) this.failures = 0;
-        this.state = next;
+        this.setState(next);
       } catch {
-        this.state = { phase: "error" };
+        this.setState({ phase: "error" });
         child.kill();
       }
     });
@@ -251,7 +259,7 @@ export class TailnetAccess {
     this.generation++;
     clearTimeout(this.retry);
     this.last = undefined;
-    this.state = { phase: "off" };
+    this.setState({ phase: "off" });
     const active = this.active;
     this.active = undefined;
     await active?.stop();

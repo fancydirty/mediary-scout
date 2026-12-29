@@ -13,9 +13,11 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
 import { advertisedLanOrigin, authorizeRemoteRequest, localControlOrigin, revokeRemoteBrowsers, remoteBrowsers } from "./remote-identity";
 import { RemoteAccess, supportsRemoteAccess } from "./remote-access";
+import { managedFixture } from "./sync/test-worker";
 import type { OpenTunnelClientEvent, OpenTunnelPromiseClient } from "@opentunnel/client";
 
 const request = vi.hoisted(() => ({ headers: new Headers() }));
+vi.mock("server-only", () => ({}));
 vi.mock("next/headers", () => ({ headers: async () => request.headers }));
 vi.mock("next/server", async load => ({ ...await load<typeof import("next/server")>(), connection: async () => undefined }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
@@ -143,6 +145,32 @@ async function fixture(repo: WorkflowRepository = new InMemoryWorkflowRepository
   };
   return { repo, directory, make, ingress, closeGate, connect, ensure, event:(e:OpenTunnelClientEvent)=>stream.emit("event",e), lose:()=>{identity=null;} };
 }
+
+it("P3 publishes the verified OpenTunnel identity on connect, reconnect and off without waiting for a periodic tick", async () => {
+  const t = await managedFixture();
+  try {
+    const nas = t.device("nas"), viewer = t.device();
+    await nas.start();
+    await viewer.joinCinema();
+    const f = await fixture(nas.repo), access = f.make();
+    await f.repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "fixture-password");
+    vi.stubEnv("MEDIA_TRACK_REMOTE_ACCESS", "1");
+    vi.spyOn(tunnel, "remoteAccess").mockReturnValue(access);
+    const expectReplica = (endpoints: unknown[]) => vi.waitFor(async () => {
+      await viewer.s.action({ op: "check" });
+      expect((await viewer.s.hostEndpoints(viewer.s.mediaScope))?.endpoints).toEqual(endpoints);
+    }, { timeout: 2500, interval: 150 });
+    await access.enable(null);
+    await nextTurn();
+    const origin = access.status().address;
+    expect(origin).toMatch(/opentunnel\.xyz$/);
+    await expectReplica([{ kind: "opentunnel", origin }]);
+    f.event({ type: "disconnected", reason: "transport" });
+    await expectReplica([{ kind: "opentunnel", origin, reconnecting: true }]);
+    await access.disable();
+    await expectReplica([]);
+  } finally { await t.close(); }
+}, 12_000);
 
 it("consent starts one bridge, reuses the original identity, rejects late events, and never silently changes hostname", async () => {
   const f=await fixture();

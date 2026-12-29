@@ -1,4 +1,5 @@
 import { FREE_LLM_PRESET as sharedPreset, normalizeCustomHeaders } from "../model-gate-shared.js";
+import { HOST_REMOTE_ENDPOINTS_SETTING_KEY } from "./host-endpoints.js";
 import { titleLogicalKey, toMediaNamespace, type SyncMediaType } from "./identity.js";
 
 export const MOBILE_SYNCED_LLM_SETTING_KEY = "cue:mobile:llm_v1";
@@ -7,7 +8,8 @@ export const MOBILE_ACTIVE_RUNS_SETTING_KEY = "mobile:runs:active_v1";
 export const FREE_LLM_PRESET = { baseUrl: sharedPreset.baseURL, model: sharedPreset.modelId } as const;
 
 export function isPrimaryMobileSettingKey(key: string): boolean {
-  return key === MOBILE_SYNCED_LLM_SETTING_KEY || key === MOBILE_FEED_DIGEST_SETTING_KEY || key === MOBILE_ACTIVE_RUNS_SETTING_KEY;
+  return key === HOST_REMOTE_ENDPOINTS_SETTING_KEY || key === MOBILE_SYNCED_LLM_SETTING_KEY ||
+    key === MOBILE_FEED_DIGEST_SETTING_KEY || key === MOBILE_ACTIVE_RUNS_SETTING_KEY;
 }
 
 export interface MobileSyncedLlmPayload {

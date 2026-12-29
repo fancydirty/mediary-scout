@@ -15,6 +15,7 @@ import {
 import { remoteBrowsers, revokeRemoteBrowsers } from "./remote-identity";
 import type { RemoteIngressOptions } from "./remote-ingress";
 import { TailnetAccess, decodeTailnetState, supportsTailnet } from "./tailnet-access";
+import { managedSession } from "./sync/v2-access";
 
 const lan = "http://192.168.0.55:3300";
 const ip = "http://100.77.55.1";
@@ -155,6 +156,24 @@ it("does not store auth links or accept stale updates after local cancellation o
     }),
     { examples: [["cancel"], ["handoff"], ["password"], ["eviction"]], numRuns: 6 },
   );
+});
+
+it("P3 wakes the local sync queue when a verified Tailscale address changes or is withdrawn", async () => {
+  const { service, repo, launch } = await fixture();
+  const helper = await launch();
+  const changed = vi.fn();
+  Object.defineProperty(repo, managedSession, { value: { hostEndpointsChanged: changed } });
+  helper.state({ phase: "online", address: ip });
+  await tick();
+  expect(changed).toHaveBeenCalledOnce();
+  helper.state({ phase: "online", address: ip });
+  await tick();
+  expect(changed).toHaveBeenCalledOnce();
+  helper.state({ phase: "online", address: "http://100.90.10.42" });
+  await tick();
+  expect(changed).toHaveBeenCalledTimes(2);
+  await service.disable();
+  expect(changed).toHaveBeenCalledTimes(3);
 });
 
 it("HTTPS needs explicit permission and a helper-approved certificate name", async () => {

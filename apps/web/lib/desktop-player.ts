@@ -38,6 +38,7 @@ export interface DevicePreferences {
 }
 
 interface DesktopMpvBridge extends Partial<DesktopUpdateBridge> {
+  openHostEndpoint?: (scope: string, origin: string) => Promise<boolean>;
   getDevicePreferences?: () => Promise<DevicePreferences>;
   setDevicePreference?: (key: keyof DevicePreferences, value: boolean | number | string) => Promise<DevicePreferences>;
   isDesktop?: boolean;
