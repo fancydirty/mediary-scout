@@ -1,9 +1,16 @@
 "use client";
 
 import { useEffect, useId, useState } from "react";
-import { BookOpenText, ChevronDown, Globe2, ShieldCheck, ThumbsDown, ThumbsUp } from "lucide-react";
-import { cueWhisperLine, type CueClue } from "../../lib/cue/tool-step-blocks";
+import { BookOpenText, Check, ChevronDown, Copy, Globe2, ShieldCheck, ThumbsDown, ThumbsUp } from "lucide-react";
+import {
+  cueWhisperLine,
+  dedupeCueWebSources,
+  safePublicWebUrl,
+  type CueClue,
+  type CueWebSource,
+} from "../../lib/cue/tool-step-blocks";
 import type { CueMessageMetadata } from "../../lib/cue/shared";
+import { CueFace } from "../mediary-brand";
 import { Button } from "../ui/button";
 import { CompanionDialog, Row } from "../settings/companion-ui";
 
@@ -63,6 +70,104 @@ function RecallFeedback({ feedback, value, onVoted }: {
   );
 }
 
+/** Prototype `.assistant` + `.whisper` waiting row for submitted/empty streaming turns. */
+export function CueThinkingWhisper({
+  label,
+  expression = "thinking",
+}: {
+  label: string;
+  expression?: "thinking" | "working";
+}) {
+  return (
+    <div className="assistant" data-testid="cue-thinking-whisper">
+      <CueFace size={33} expression={expression} />
+      <div className="answer">
+        <div className="whisper" role="status" aria-live="polite" aria-atomic="true">
+          <i aria-hidden="true" className="motion-safe:animate-pulse" />
+          <span className="min-w-0 truncate">{label || "正在思考…"}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Single public web citation rendered inside the `#6f8a7b50` left rail (parity with mobile `CueSources.tsx`). */
+export function CueSourceItem({ source }: { source: CueWebSource }) {
+  const [unfolded, setUnfolded] = useState(false);
+  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+
+  useEffect(() => {
+    if (status === "idle") return;
+    const timer = window.setTimeout(() => setStatus("idle"), 2200);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  const copy = async () => {
+    const url = safePublicWebUrl(source.url);
+    if (!url) {
+      setStatus("failed");
+      return;
+    }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setStatus("copied");
+        return;
+      }
+      const textarea = document.createElement("textarea");
+      textarea.value = url;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      setStatus(ok ? "copied" : "failed");
+    } catch {
+      setStatus("failed");
+    }
+  };
+
+  const domain = source.domain.replace(/^www\./i, "");
+  const title = source.title && source.title !== domain ? source.title : domain;
+  const showDomain = title !== domain;
+
+  return (
+    <div className="cue-source-item" data-cue-source-domain={domain}>
+      <div className="cue-source-head">
+        <div className="cue-source-meta">
+          <span className="cue-source-title">{title}</span>
+          {showDomain ? <span className="cue-source-domain">{domain}</span> : null}
+        </div>
+        <button
+          type="button"
+          className="cue-source-copy"
+          data-act="copy-source-url"
+          data-status={status}
+          aria-label={`复制${domain}的链接`}
+          onClick={() => void copy()}
+        >
+          {status === "copied" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+          <span aria-live="polite">
+            {status === "copied" ? "已复制" : status === "failed" ? "复制失败" : "复制链接"}
+          </span>
+        </button>
+      </div>
+      {source.snippet ? (
+        <button
+          type="button"
+          className={`cue-source-snippet${unfolded ? "" : " is-clamped"}`}
+          aria-expanded={unfolded}
+          onClick={() => setUnfolded((v) => !v)}
+        >
+          {source.snippet}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 /** R4.01: Streaming whisper line (>350ms or >=2 milestones) plus TWO independent
  * capsule buttons once clues or recalled preferences actually exist. */
 export function CueWhisper({
@@ -91,6 +196,14 @@ export function CueWhisper({
   }, [waiting, running]);
 
   const clueLabel = steps.length ? cueWhisperLine(steps, streaming) : "";
+  const webSources = dedupeCueWebSources(
+    steps.flatMap((step) => (step.status === "done" && step.sources ? step.sources : [])),
+  );
+  const internalSteps = steps.filter(
+    (step) =>
+      step.status === "error" ||
+      (step.status === "done" && step.hasEvidence !== false && !(step.sources && step.sources.length > 0)),
+  );
   const hasPrefs = preferences.length > 0;
   const hasSpoiler = preferences.some((p) => p.kind === "spoiler");
   const hasAvoid = preferences.some((p) => p.kind === "avoid");
@@ -114,7 +227,7 @@ export function CueWhisper({
   }
 
   const hasCatalogue = steps.some((s) => /影视资料|片库/.test(s.label));
-  const hasWeb = steps.some((s) => /公开|网页/.test(s.label));
+  const hasWeb = webSources.length > 0 || steps.some((s) => /公开|网页/.test(s.label));
 
   return (
     <div className="max-w-full min-w-0">
@@ -159,14 +272,19 @@ export function CueWhisper({
 
       {clueLabel ? (
         <div id={detailsId} hidden={!proofOpen} className="clues">
-          {proofOpen
-            ? steps.map((step) => (
+          {proofOpen ? (
+            <>
+              {webSources.map((source) => (
+                <CueSourceItem key={source.url} source={source} />
+              ))}
+              {internalSteps.map((step) => (
                 <div key={step.id}>
                   <b>{step.label}</b>
                   {step.detail ? <span>{step.detail}</span> : null}
                 </div>
-              ))
-            : null}
+              ))}
+            </>
+          ) : null}
         </div>
       ) : null}
 

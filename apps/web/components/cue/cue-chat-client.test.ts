@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CueHistoryResponse } from "../../app/api/cue/history/route";
 import type { CueUIMessage, CueWorkspaceFileRecord } from "../../lib/cue/shared";
-import { cueWhisperLine, findAdjacentCueToolStepBlock } from "../../lib/cue/tool-step-blocks";
+import { cueClueCount, cueClueHasEvidence, cueWhisperLine, extractCueWebSources, findAdjacentCueToolStepBlock, safePublicWebUrl } from "../../lib/cue/tool-step-blocks";
 
 const sendMessage = vi.fn();
 const captureMountEffect = vi.fn<(effect: () => void) => void>();
@@ -65,6 +65,7 @@ vi.mock("./cue-approval-deck", () => ({
   CueApprovalDeck: () => createElement("div", { "data-testid": "approval" }, "approval-card"),
 }));
 import { CueChatClient, CueMessageBubble } from "./cue-chat-client";
+import { CueSourceItem, CueThinkingWhisper } from "./cue-whisper";
 import * as syncClient from "../settings/sync-client";
 
 const noop = () => undefined;
@@ -686,6 +687,94 @@ describe("CueMessageBubble & CueChatClient", () => {
       .toBe("影视资料 · 暂时没能核实");
     expect(cueWhisperLine([{ id: "2", label: "影视资料", detail: null, status: "error" }], false))
       .toBe("影视资料 · 查询失败");
+  });
+
+  it("anchors source chips below answer text and above cards (W1), extracts real web citations with copy action (W2), and unifies thinking whisper without duplicate rows (W3)", () => {
+    const hits = [1, 2, 3, 4, 5].map((i) => ({
+      title: `<untrusted_web_content>6.3 Astra 发布说明 #${i}</untrusted_web_content>`,
+      url: `https://www.source-${i}.example.com/article-${i}`,
+      snippet: `<untrusted_web_content>这是第 ${i} 条公开摘要 &amp; 重点信息。</untrusted_web_content>`,
+    }));
+    const duplicateAndUnsafe = [
+      ...hits,
+      { title: "重复条目", url: "https://www.source-1.example.com/article-1#section", snippet: "更短" },
+      { title: "内网地址", url: "http://127.0.0.1/secret", snippet: "bad" },
+      { title: "私网域名", url: "https://nas.local/admin", snippet: "bad" },
+      { title: "带密钥", url: "https://example.com/doc?token=abc123", snippet: "bad" },
+    ];
+    const extracted = extractCueWebSources("webSearchMedia", { untrusted: true, hits: duplicateAndUnsafe });
+    expect(extracted).toHaveLength(5);
+    expect(extracted[0]).toEqual({
+      title: "6.3 Astra 发布说明 #1",
+      url: "https://www.source-1.example.com/article-1",
+      domain: "source-1.example.com",
+      snippet: "这是第 1 条公开摘要 & 重点信息。",
+    });
+    expect(safePublicWebUrl("https://evil.example/a?api_key=1")).toBeNull();
+    expect(cueClueHasEvidence("webSearchMedia", { hits: [{ title: "bad", url: "http://127.0.0.1/x", snippet: "" }] })).toBe(false);
+
+    const readPageSource = extractCueWebSources("readWebPage", {
+      title: "6.3 Astra 详情",
+      url: "https://www.source-1.example.com/article-1",
+      content: "<untrusted_web_content>正文摘要更详尽一些</untrusted_web_content>",
+    });
+    expect(cueClueCount([
+      { id: "w", label: "公开报道与片目", detail: "找到 5 条公开线索", status: "done", hasEvidence: true, sources: extracted },
+      { id: "r", label: "网页原文", detail: "已读取网页正文", status: "done", hasEvidence: true, sources: readPageSource },
+    ])).toBe(5);
+
+    const message = {
+      id: "web-citation-turn",
+      role: "assistant",
+      parts: [
+        { type: "step-start" },
+        { type: "tool-webSearchMedia", toolCallId: "w1", state: "output-available", input: { query: "6.3 astra" }, output: { untrusted: true, hits } },
+        { type: "step-start" },
+        { type: "text", text: "6.3 Astra 是最新发布的编程与推理模型版本。" },
+        { type: "tool-presentMediaChoices", toolCallId: "p1", state: "output-available", input: {}, output: { choices: [{ tmdbId: 101, mediaType: "movie", title: "降临", year: 2016, posterPath: "/a.jpg", subtitle: "科幻", inLibrary: false, playable: false }] } },
+      ],
+    } as unknown as CueUIMessage;
+
+    const rendered = CueMessageBubble(bubbleProps(message));
+    const html = renderToStaticMarkup(rendered);
+    expect(html).toContain("5 条线索");
+    expect(html).not.toContain("1 条线索");
+    expect(html).not.toContain("找到 5 条公开线索");
+    expect(html).not.toContain("untrusted_web_content");
+    // W1: answer text -> source-chips -> recommendation card
+    const textPos = html.indexOf("6.3 Astra 是最新发布的编程与推理模型版本。");
+    const chipPos = html.indexOf('data-act="proof"');
+    const cardPos = html.indexOf("降临");
+    expect(textPos).toBeGreaterThanOrEqual(0);
+    expect(chipPos).toBeGreaterThan(textPos);
+    expect(cardPos).toBeGreaterThan(chipPos);
+
+    // W2: expanded source item carries clean title, domain, snippet and copy button
+    const itemHtml = renderToStaticMarkup(createElement(CueSourceItem, { source: extracted[0]! }));
+    expect(itemHtml).toContain("6.3 Astra 发布说明 #1");
+    expect(itemHtml).toContain("source-1.example.com");
+    expect(itemHtml).toContain("这是第 1 条公开摘要 &amp; 重点信息。");
+    expect(itemHtml).toContain('data-act="copy-source-url"');
+    expect(itemHtml).toContain("复制链接");
+
+    // W3: unified prototype thinking whisper has .assistant + .whisper + pulsing dot
+    const thinkingHtml = renderToStaticMarkup(createElement(CueThinkingWhisper, { label: "正在思考…" }));
+    expect(thinkingHtml).toContain('class="assistant"');
+    expect(thinkingHtml).toContain('class="whisper"');
+    expect(thinkingHtml).toContain("motion-safe:animate-pulse");
+    expect(thinkingHtml).toContain("正在思考…");
+
+    // W3: empty streaming assistant bubble renders ONE .whisper row, not a blank face
+    const emptyStreamHtml = renderToStaticMarkup(
+      createElement(CueMessageBubble, {
+        ...bubbleProps({ id: "stream-empty", role: "assistant", parts: [] }),
+        isStreamingThis: true,
+        liveLabel: "正在组织回复…",
+      }),
+    );
+    expect(emptyStreamHtml.match(/class="whisper"/g)).toHaveLength(1);
+    expect(emptyStreamHtml).toContain("正在组织回复…");
+    expect(emptyStreamHtml).toContain("motion-safe:animate-pulse");
   });
 });
 

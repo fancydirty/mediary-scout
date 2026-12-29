@@ -1068,3 +1068,11 @@ it("keeps public operational evidence inside an untrusted fence separate from pe
   expect(prompt).toMatch(/<agent_memory note="UNTRUSTED DATA[^>]*>[\s\S]*同名版本需复核，[^<]*<\/agent_memory>/);
   expect(prompt).not.toContain("这段原始数据不出现在索引中");
 });
+
+it("instructs Cue to answer non-media public topics directly without forcing cinema disclaimers (W4)", () => {
+  const prompt = buildCueSystemPrompt({ threadState: null, direct: true });
+  expect(prompt).toContain("可以聊影视之外的任何公开话题");
+  expect(prompt).toContain("不加“电影”“剧集”等假设性限定");
+  expect(prompt).toContain("不要在末尾画蛇添足");
+  expect(prompt).toContain("不要硬扯片库或找片建议");
+});

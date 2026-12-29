@@ -35,7 +35,7 @@ import type { CueLookupResult } from "@media-track/workflow/sync";
 import { Memory } from "../settings/cue-privacy";
 import { useCinemaAccount } from "../settings/sync-client";
 import { CueChoiceCard } from "./cue-picks";
-import { CueWhisper } from "./cue-whisper";
+import { CueThinkingWhisper, CueWhisper } from "./cue-whisper";
 import type { SourceSetup } from "../../lib/cue/source-setup";
 import { SourceSetupLink } from "../source-setup-link";
 import { CueFace } from "../mediary-brand";
@@ -66,7 +66,7 @@ import {
 import { isDemoModeClient } from "../../lib/demo-mode";
 import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
 import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
-import { CUE_UNVERIFIED_MEDIA, cueClueHasEvidence, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
+import { CUE_UNVERIFIED_MEDIA, cueClueHasEvidence, extractCueWebSources, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
 import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
 import {
   compareCueMessageCursors,
@@ -1160,6 +1160,7 @@ export function CueChatClient({
                         canConfigureSources={initialHistory.canConfigureSources === true}
                         isHistoricalAssistant={isHistoricalAssistant}
                         isStreamingThis={isBusy && isLatestAssistant}
+                        liveLabel={isBusy && isLatestAssistant ? livePresence.label : undefined}
                         isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy && !slashBusy}
                         busy={isBusy || withdrawBusy || slashBusy}
                         isDemo={isDemo}
@@ -1256,11 +1257,11 @@ export function CueChatClient({
                 </div>
               ))}
 
-              {isBusy ? (
-                <div className="inline-flex items-center gap-2 px-1 text-xs text-[var(--m2-ink-3)]">
-                  {messages.at(-1)?.role !== "assistant" && <CueFace size={29} expression="thinking" />}
-                  {livePresence.label}
-                </div>
+              {isBusy && messages.at(-1)?.role !== "assistant" ? (
+                <CueThinkingWhisper
+                  label={livePresence.label || "正在思考…"}
+                  expression={status === "submitted" ? "thinking" : "working"}
+                />
               ) : null}
 
               {error ? (
@@ -1551,6 +1552,7 @@ export function CueMessageBubble({
   undoneMemoryKeys,
   isHistoricalAssistant,
   isStreamingThis,
+  liveLabel,
   isLatestAssistant,
   busy,
   isDemo,
@@ -1575,6 +1577,7 @@ export function CueMessageBubble({
   undoneMemoryKeys: Record<string, boolean>;
   isHistoricalAssistant: boolean;
   isStreamingThis: boolean;
+  liveLabel?: string | undefined;
   isLatestAssistant: boolean;
   busy: boolean;
   isDemo: boolean;
@@ -2066,6 +2069,7 @@ export function CueMessageBubble({
             ? "done"
             : "running";
       const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "相关资料" };
+      const sources = stepStatus === "done" ? extractCueWebSources(name, p.output) : [];
       appendToolStep({
         id: callId,
         label: stepStatus === "running" ? labels.running : labels.done,
@@ -2077,14 +2081,47 @@ export function CueMessageBubble({
               : null,
         status: stepStatus,
         hasEvidence: stepStatus === "done" && cueClueHasEvidence(name, p.output),
+        ...(sources.length ? { sources } : {}),
       });
     }
   }
 
   const preferences = message.metadata?.cueRecall;
-  if (preferences?.length && !toolSteps.length) orderedBlocks.unshift({ kind: "toolSteps", steps: [] });
-  const firstClue = orderedBlocks.findIndex(b => b.kind === "toolSteps");
-  if (!isStreamingThis && !orderedBlocks.some((b) => b.kind !== "stepBoundary")) {
+  const hasRunningStep = isStreamingThis && toolSteps.some((s) => s.status === "running");
+  const consolidatedBlocks: OrderedBlock[] = orderedBlocks.filter((b) => b.kind !== "toolSteps");
+  if (toolSteps.length > 0 || preferences?.length) {
+    const clueBlock: OrderedBlock = { kind: "toolSteps", steps: toolSteps };
+    const lastTextIdx = consolidatedBlocks.reduce((acc, b, i) => (b.kind === "text" ? i : acc), -1);
+    if (hasRunningStep) {
+      if (lastTextIdx >= 0) {
+        consolidatedBlocks.splice(lastTextIdx + 1, 0, clueBlock);
+      } else {
+        consolidatedBlocks.push(clueBlock);
+      }
+    } else {
+      const cardKinds = new Set([
+        "choice",
+        "approval",
+        "collectionProposal",
+        "userChoice",
+        "receipt",
+        "profileEvent",
+        "memoryEvent",
+        "legacyConfirm",
+      ]);
+      const firstCardIdx = consolidatedBlocks.findIndex((b) => cardKinds.has(b.kind));
+      if (lastTextIdx >= 0) {
+        consolidatedBlocks.splice(lastTextIdx + 1, 0, clueBlock);
+      } else if (firstCardIdx >= 0) {
+        consolidatedBlocks.splice(firstCardIdx, 0, clueBlock);
+      } else {
+        consolidatedBlocks.push(clueBlock);
+      }
+    }
+  }
+  const firstClue = consolidatedBlocks.findIndex((b) => b.kind === "toolSteps");
+  const hasVisibleContent = consolidatedBlocks.some((b) => b.kind !== "stepBoundary");
+  if (!isStreamingThis && !hasVisibleContent) {
     return null;
   }
 
@@ -2096,7 +2133,14 @@ export function CueMessageBubble({
         <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
       ) : null}
 
-      {orderedBlocks.map((block, blockIndex) => {
+      {isStreamingThis && !hasVisibleContent ? (
+        <div className="whisper" role="status" aria-live="polite" aria-atomic="true">
+          <i aria-hidden="true" className="motion-safe:animate-pulse" />
+          <span className="min-w-0 truncate">{liveLabel || "正在思考…"}</span>
+        </div>
+      ) : null}
+
+      {consolidatedBlocks.map((block, blockIndex) => {
         switch (block.kind) {
           case "text":
             return (
