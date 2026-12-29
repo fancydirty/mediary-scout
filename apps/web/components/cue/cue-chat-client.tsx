@@ -328,10 +328,11 @@ export function CueChatClient({
     };
   }, []);
 
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll } = useStickToBottom({
     resize: "instant",
     initial: "instant",
   });
+  const [disclosureHold, setDisclosureHold] = useState(false);
 
   // Auto-resize single-row composer textarea smoothly up to 168px
   useEffect(() => {
@@ -616,6 +617,7 @@ export function CueChatClient({
     }
     if (isAtBottom) {
       setUnseenCount(0);
+      setDisclosureHold(false);
     } else if (newlyArrived > 0) {
       setUnseenCount((c) => c + newlyArrived);
     }
@@ -1108,7 +1110,12 @@ export function CueChatClient({
               </button>
             </div>
           </div>
-          <div ref={scrollRef} className={`cue-scroll relative ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}>
+          <div
+            ref={scrollRef}
+            onWheel={() => setDisclosureHold(false)}
+            onTouchMove={() => setDisclosureHold(false)}
+            className={`cue-scroll relative ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}
+          >
             <div
               ref={contentRef}
               className={`cue-stream${welcome ? " is-welcome" : ""}`}
@@ -1223,6 +1230,10 @@ export function CueChatClient({
                         onWithdraw={canWithdrawCueMessage(msg, segmentBoundary) ? () => void handleWithdrawMessage(msg.id) : undefined}
                         withdrawDisabled={withdrawBusy || slashBusy}
                         onManageMemory={() => toggleMemory(true)}
+                        onToggle={() => {
+                          stopScroll();
+                          setDisclosureHold(true);
+                        }}
                         onToast={showToast}
                       />
                       {segmentAfterLabel ? <SegmentBoundaryDivider label={segmentAfterLabel} /> : null}
@@ -1290,7 +1301,7 @@ export function CueChatClient({
 
             {/* Floating Stick-To-Bottom Pill with Live Unread Count & Spring Motion */}
             <AnimatePresence>
-              {!isAtBottom && messages.length > 2 ? (
+              {!isAtBottom && messages.length > 2 && (unseenCount > 0 || !disclosureHold) ? (
                 <motion.div
                   key="cue-scroll-pill"
                   initial={{ opacity: 0, y: 10, scale: 0.94 }}
@@ -1568,6 +1579,7 @@ export function CueMessageBubble({
   onWithdraw,
   withdrawDisabled,
   onManageMemory,
+  onToggle,
   onToast,
 }: {
   message: CueUIMessage;
@@ -1593,6 +1605,7 @@ export function CueMessageBubble({
   onWithdraw?: (() => void) | undefined;
   withdrawDisabled?: boolean;
   onManageMemory?: (() => void) | undefined;
+  onToggle?: (() => void) | undefined;
   onToast: (msg: string) => void;
 }) {
   const channel = message.metadata?.channel;
@@ -2157,7 +2170,7 @@ export function CueMessageBubble({
             return <CueReceipt key={`receipt-${blockIndex}`} {...block} storageId={storageId} />;
           case "toolSteps":
             return <CueWhisper key={`steps-${blockIndex}`} steps={block.steps} streaming={isStreamingThis && !approvalCards.length}
-              preferences={blockIndex === firstClue ? preferences : undefined} onManageMemory={onManageMemory} />;
+              preferences={blockIndex === firstClue ? preferences : undefined} onManageMemory={onManageMemory} onToggle={onToggle} />;
           case "userChoice": {
             const card = userChoiceCards[block.index]!;
             return (

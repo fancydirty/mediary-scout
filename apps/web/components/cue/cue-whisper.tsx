@@ -92,7 +92,7 @@ export function CueThinkingWhisper({
 }
 
 /** Single public web citation rendered inside the `#6f8a7b50` left rail (parity with mobile `CueSources.tsx`). */
-export function CueSourceItem({ source }: { source: CueWebSource }) {
+export function CueSourceItem({ source, onToggle }: { source: CueWebSource; onToggle?: (() => void) | undefined }) {
   const [unfolded, setUnfolded] = useState(false);
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
 
@@ -159,7 +159,10 @@ export function CueSourceItem({ source }: { source: CueWebSource }) {
           type="button"
           className={`cue-source-snippet${unfolded ? "" : " is-clamped"}`}
           aria-expanded={unfolded}
-          onClick={() => setUnfolded((v) => !v)}
+          onClick={() => {
+            onToggle?.();
+            setUnfolded((v) => !v);
+          }}
         >
           {source.snippet}
         </button>
@@ -175,11 +178,13 @@ export function CueWhisper({
   streaming,
   preferences = [],
   onManageMemory,
+  onToggle,
 }: {
   steps: CueClue[];
   streaming: boolean;
   preferences?: CueMessageMetadata["cueRecall"];
   onManageMemory?: (() => void) | undefined;
+  onToggle?: (() => void) | undefined;
 }) {
   const detailsId = useId();
   const [proofOpen, setProofOpen] = useState(false);
@@ -238,7 +243,10 @@ export function CueWhisper({
             data-act="proof"
             aria-expanded={proofOpen}
             aria-controls={detailsId}
-            onClick={() => setProofOpen((v) => !v)}
+            onClick={() => {
+              onToggle?.();
+              setProofOpen((v) => !v);
+            }}
           >
             {hasCatalogue || hasWeb ? (
               <>
@@ -275,7 +283,7 @@ export function CueWhisper({
           {proofOpen ? (
             <>
               {webSources.map((source) => (
-                <CueSourceItem key={source.url} source={source} />
+                <CueSourceItem key={source.url} source={source} onToggle={onToggle} />
               ))}
               {internalSteps.map((step) => (
                 <div key={step.id}>

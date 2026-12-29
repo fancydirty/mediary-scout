@@ -115,7 +115,16 @@ function cleanCueWebText(raw: unknown, maxLen: number): string {
     if (next === out) break;
     out = next;
   }
-  out = out.replace(RESERVED_FENCE_RE, "").replace(CONTROL_BIDI_RE, " ").replace(/\s+/g, " ").trim();
+  out = out
+    .replace(RESERVED_FENCE_RE, "")
+    .replace(/^\s*---\s+[\w-]+:[\s\S]{1,800}?\s+---\s+/g, "")
+    .replace(/!?\[([^\]\n]{1,300})\]\([^)\s]*\)/g, "$1")
+    .replace(/(?:^|\s)(?:>+|#{1,6})\s+/g, " ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`\n]{1,120})`/g, "$1")
+    .replace(CONTROL_BIDI_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return out.length > maxLen ? `${out.slice(0, maxLen).trimEnd()}…` : out;
 }
 

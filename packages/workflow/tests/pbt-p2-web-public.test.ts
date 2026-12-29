@@ -222,4 +222,12 @@ it("keeps full Exa timeout when fallback=false, filters before Parallel limit, v
     timeoutSpy.mockRestore();
   }
   expect(capturedTimeout).toContain(10_000);
+
+  // 6. strips YAML frontmatter, markdown headings/blockquotes/bold/links/backticks from snippets
+  const mdFetch = vi.fn<typeof fetch>(async () => rpc(
+    "Title: Using GPT-6.3 | OpenAI API\nURL: " + article + "\nHighlights:\n" +
+    "--- latestModelInfo: model: gpt-6.3-astra migrationGuide: /docs/migrate --- # GPT-6.3 ## Overview > **Latest** [Try now](https://openai.com/try) `gpt-6.3-astra` ready",
+  ));
+  const mdRes = await searchPublicWeb("6.3 astra", { fetch: mdFetch });
+  expect(mdRes.hits[0]?.snippet).toBe("GPT-6.3 Overview Latest Try now gpt-6.3-astra ready");
 });

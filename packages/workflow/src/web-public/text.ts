@@ -70,7 +70,11 @@ export function cleanPageText(value: string): string {
   add(value.length);
   const decoded = decodeWebEntities(article.join("").trim() || main.join("").trim() || all.join(""));
   const cleaned = stripReservedFences(decoded)
+    .replace(/^\s*---\s+[\w-]+:[\s\S]{1,800}?\s+---\s+/g, "")
     .replace(/!?(?:\[([^\]\n]{1,300})\])\(https?:\/\/[^\s)]*\)/gi, "$1")
+    .replace(/(?:^|\s)(?:>+|#{1,6})\s+/g, " ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`\n]{1,120})`/g, "$1")
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
