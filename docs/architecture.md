@@ -1,21 +1,23 @@
 # 架构速览
 
-网页端只负责入队；常驻的 worker 驱动一个沙盒里的 agent。agent 只有少量、会被记录的权限，所有真正改动网盘的动作都由确定的流程执行，做完再读回网盘上的真实状态来验证。
+巡影 2.0 由**影院主机**（NAS Docker 或 Mac / Windows 桌面端）、可选的**加密同步服务（Mediary Sync）**与**跨平台观影端**（Mac / Windows 原生 `mpv`、Android 手机、Android TV 电视及第三方虚拟 Emby 播放器）组成：
 
 ```mermaid
 flowchart LR
-    UI["网页<br/>(Next.js)"] -->|入队| Q["Postgres / SQLite<br/>队列 + 任务状态"]
-    Q --> W["进程内 worker"]
-    W --> AG["沙盒 agent"]
-    AG -->|搜索| SRC["PanSou / Prowlarr"]
-    AG -->|转存| DR["夸克 / 115 / 光鸭 / 123 / 天翼"]
-    AG -->|读回| DR
-    AG -->|验证并标记| Q
-    Q -->|实时| UI
-    CRON["定时巡检"] -->|只补缺集| Q
+    subgraph Host["影院主机（Docker / 桌面端）"]
+        UI["Web / 桌面界面<br/>(Next.js 16)"] -->|入队| DB["PostgreSQL / SQLite<br/>片库 + 进度 + 任务队列"]
+        DB --> WK["进程内 Worker"]
+        WK -->|查源 / 字幕| SRC["自有连接器 / 搜索服务"]
+        WK -->|转存与读回核实| DR["六大网盘 API<br/>115 / 夸克 / UC / 光鸭 / 123 / 天翼"]
+        CRON["单主定时巡检"] -->|按季补缺集| DB
+    end
+
+    Host <-->|AES-256-GCM 密文同步| SYNC["Mediary Sync<br/>(元数据 / 进度 / 字幕 / 共享授权)"]
+    CLIENTS["观影设备<br/>Mac & Win mpv · Android · Android TV"] <-->|拉取密文快照与下单| SYNC
+    CLIENTS -->|本机解析或本机可撤销代理拉流| CDN["网盘官方 CDN"]
+    EMBY["网页播放 / Infuse / 爆米花 / VidHub"] -->|虚拟 Emby (/emby)| Host
 ```
 
-- 状态存在 **Postgres**（Docker）或 **SQLite**（桌面版），worker 重启后任务能接着跑：agent 按网盘和数据库里的真实状态重来，不靠缓存的对话记录。
-- 影视信息来自 **TMDB**（内置代理兜底，开箱即用）；资源搜索用 **PanSou**，可选再接 **Prowlarr**（磁力 / 种子索引器）。
-
-更细的模块拆解见 [架构深度分析](architecture-deep-dive.md)（2026-06 的快照，部分细节已变）。
+- **确定性写盘与读回验证**：观影端与网页界面只提交订单意图，由唯一影院主机的进程内 Worker 互斥执行寻源、余量检查与转存，并在写入后读回网盘真实目录状态核实验收；任务状态落在 **PostgreSQL**（Docker）或 **SQLite**（桌面端），重启后按真实状态续跑。
+- **零公网中转的端侧播放路径**：Android 手机与 Android TV 在本机解析直链直接向网盘 CDN 拉流；Mac / Windows 桌面端通过私有 IPC 驱动独立原生 `mpv`（单机或主机态下 115、123、光鸭、天翼走 302 直连、夸克与 UC 走本机代理；观影端与备机态下六盘统一走本机 `127.0.0.1` 可撤销 Range 代理，收到撤权即刻断流）；Docker 主机的内置虚拟 Emby 支撑网页播放与外部 Emby 客户端（四盘 302 直连，夸克、UC 仅限局域网与经验证的 Tailscale 私网零缓冲分片代理）。
+- **分区隐私与加密同步**：单机版无需注册同步账号（影视元数据默认走内置 `tmdb-proxy.mediaryscout.app` 代理，也可配置自有 TMDB 令牌）。开启多端同步后，片库、进度、首选共享字幕、Cue 偏好记忆、逐盘明确设为「组内共用」的网盘登录以及分配给 Cue 且已保存的公网 HTTPS 模型配置经端侧加密同步；设为「仅本机登录」的网盘、本机/内网模型、私网连接器及 Cue 原始聊天记录始终留在本机。

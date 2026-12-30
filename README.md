@@ -1,89 +1,89 @@
 <p align="center">
-  <img src="docs/images/hero.svg" alt="巡影 · Mediary Scout" width="600">
-</p>
-
-<p align="center">
-  <b>巡影 · Mediary Scout</b><br>
-  <b>自部署的私人网盘影院。</b>
+  <img src="docs/images/hero.svg" alt="巡影 Mediary 2.0" width="640">
 </p>
 
 <p align="center">
   <a href="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml"><img src="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/fancydirty/mediary-scout/releases/latest"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="最新版本"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="license"></a>
+  <a href="https://github.com/fancydirty/mediary-scout/releases"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="最新版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-35D477?labelColor=121c18" alt="0BSD License"></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=121c18" alt="认可 LINUX DO"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/fancydirty/mediary-scout/releases/latest">📥 下载</a> ·
+  <a href="#安装与下载">📥 客户端直下</a> ·
   <a href="https://mediaryscout.app">🌐 官网</a> ·
   <a href="https://demo.mediaryscout.app">🔭 在线 Demo</a> ·
+  <a href="https://sync.mediaryscout.app/checkout">🎫 同步通行证</a> ·
   <a href="README.en.md">English</a>
 </p>
 
-把自己网盘里的电影、剧集和动画整理成一座私人影院。用 TMDB 维护片库，用 **Cue** 聊电影、找片单；网页支持 HTTP 302 网盘直连播放，[虚拟 Emby](docs/virtual-emby.md)可接网易爆米花、Infuse、Yamby 或 VidHub，无需挂载或生成 STRM。
+把自己网盘里的电影、剧集和动漫整理成一座跨设备私人影院。支持 **115、夸克、UC、光鸭、123、天翼** 六大网盘同时接入同一个片库——无需挂载 FUSE、无需生成 STRM、无需等待媒体库扫库。
 
-点击前往下载：[GitHub Releases](https://github.com/fancydirty/mediary-scout/releases/latest)（macOS / Windows 桌面版）
+- **真原生直连播放**：Mac / Windows 桌面端内置独立原生 `mpv` 播放窗口（4K HDR / 杜比视界 / ASS 特效双语字幕）；Android 手机与 Android TV 客户端直接从网盘 CDN 拉流播放，不经第三方服务器中转；Docker 实例内置[虚拟 Emby 服务](docs/virtual-emby.md)（在「设置 → 播放」中开启「启用私人影院直连」后，即可支持网页直连播放，并接入 Infuse、VidHub、网易爆米花、Yamby 等播放器）。
+- **影伴 Cue 陪伴找片**：接入你自己的大模型（内置 14 家主流平台预设与自定义网关，「测试并使用」一步生效），支持公开网页实时联网查证新剧排期、按剧情模糊找片与按需补查片源；接入自有[搜索服务](docs/sources.md)后，可进一步获得稳定查源与按季定时自动追更。
+- **单机永久免费，多端按需同步**：电脑桌面端与 NAS Docker 单机功能永久免费。可选开通 **[多端同步（Mediary Sync）](https://sync.mediaryscout.app/checkout)**，不用手抄密钥，同一个邮箱即可让 **1 台影院主机 + 最多 4 台观影设备** 实时同步片库、看到哪一集、作品首选双语字幕、Cue 的偏好记忆与授权组内共用的网盘登录。
 
-交流：本项目积极参与并认可 [LINUX DO 社区](https://linux.do)，许多用户在那里自部署、交流网盘经验，部署问题也能很快得到回应。 [![认可 LINUX DO](https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=1f1f1f)](https://linux.do)
+交流：本项目积极参与并认可 [LINUX DO 社区](https://linux.do)，许多用户在社区交流自部署与网盘经验，部署疑问也能很快得到回应。
 
-![巡影媒体库与可选自动化流程演示](docs/images/demo.gif)
+---
 
-## 安装
+## 安装与下载
 
-### 桌面版（最省事）
+### 1. 原生客户端（点击直接下载安装包，国内直连）
 
-| 平台 | 下载 | 说明 |
+| 平台 | 一键直下 | 说明 |
 |---|---|---|
-| macOS（Apple 芯片） | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | 已签名公证，直接打开 |
-| Windows（x64） | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | 未签名，SmartScreen 弹窗时点「仍要运行」 |
+| **macOS**（Apple 芯片，macOS 15+） | [**下载 `.dmg`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg) | Apple 公证签名，内置独立原生 `mpv` 窗口，支持后台静默验签更新 |
+| **Windows**（64 位 x64） | [**下载 `.exe`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe) | 内置独立原生 `mpv` 窗口（安装包未签名，SmartScreen 提示时点「仍要运行」） |
+| **Android 手机**（ARM64） | [**下载 `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | 观影设备客户端（登录同步账号或扫主机二维码接入影院），六盘直连 + 联网 Cue |
+| **Android TV 电视**（ARM64 / ARMv7） | [**下载 `.apk`**](https://updates.mediaryscout.app/tv/Mediary-TV.apk) | 客厅电视客户端（扫码或输入配对短码加入影院），遥控器选版、切字幕与直连播放 |
 
-2.0 首次打开可[连接已有影院或在本机开始](docs/deploy.md#连接已有影院)。独立使用时，在设置里连接网盘并导入已有媒体。
+> 历史版本归档于 [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases)。暂不提供 iOS 直装包；iPhone / iPad / Apple TV 用户可通过 Docker 主机的[内置虚拟 Emby](docs/virtual-emby.md) 搭配 Infuse、VidHub 或网易爆米花直连播放。
 
-本分支的 2.0 桌面版在独立窗口播放，支持选集、续看和外挂字幕。「设置 → 播放」可关闭自动连播。内置播放器适用于 Apple 芯片的 macOS 15 及以上和 Windows x64。上方下载链接指向已发布版本。
-
-### Docker（NAS / 软路由 / 服务器）
+### 2. Docker 自部署（NAS / 软路由 / Linux 服务器）
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
+# 中国大陆网络若拉不动 Docker Hub，先写一行镜像源：
+# echo 'DOCKER_MIRROR=docker.1ms.run' >> .env
 docker compose up -d
 ```
 
-打开 `http://<主机IP>:3000`，在设置里配置。以后在 **设置 → 更新与安全** 里一键升级，也可以设成每天自动更新。国内构建加速、OpenTunnel 公网访问、Tailscale 私有组网、访问密码、备份，以及让 AI agent 替你部署的提示词，都在 **[部署指南](docs/deploy.md)**。
+打开 `http://<主机局域网IP>:3000` 即可使用。后续在 **设置 → 系统与更新** 里可一键升级或开启每日自动更新。远程管理支持 **内置 Tailscale 私网**、**OpenTunnel 公网 HTTPS**（自动分配域名并由实例访问密码保护）和自建反代；在客户端的「影院设备」里也能一键复制主机远程链接直达后台。完整教程与 AI 辅助部署提示词见 **[部署指南](docs/deploy.md)**。
 
-| | 桌面版 | Docker |
+### 3. 桌面版主机 vs Docker 主机怎么选？
+
+| 维度 | 桌面版（macOS / Windows） | Docker 版（NAS / 软路由 / 服务器） |
 |---|---|---|
-| 适合 | 自己用，Mac / Windows | NAS、服务器，常开 |
-| 播放 | 本机播放器 | 网页、外部播放器、可选虚拟 Emby |
-| 定时追踪 | 启动时合并补跑当天已错过的巡检 | 可全天运行 |
-| 手机、出门访问 | 仅本机 | OpenTunnel 密码解锁或[内置 Tailscale 私网](docs/deploy.md#tailscale-私有组网) |
+| **适合场景** | 主力电脑即装即用，不想折腾 Docker | 家里有 24 小时常开的 NAS 或主机 |
+| **数据存储** | 本地 SQLite | 容器内 PostgreSQL |
+| **播放体验** | 内置独立原生 `mpv` 播放窗口 | 开启[虚拟 Emby](docs/virtual-emby.md)后支持网页直连，并可接 Infuse / 爆米花 / VidHub |
+| **定时追更** | 运行期间按点巡检，唤醒自动合并补跑当日漏检 | 全天 24 小时自动巡检补缺集 |
+| **手机 / 电视 / 异地观看** | 开通[多端同步](https://sync.mediaryscout.app/checkout)后可作为影院主机，手机、电视与另一台电脑随时连入 | 局域网 / Tailscale / OpenTunnel 浏览器直连；开通多端同步后四端原生客户端无缝接入 |
 
-**本分支的 2.0 连好网盘就能让 Cue 找片、交办获取。** 按需使用 [Exa 免密联网补查](docs/web-research.md)，公共额度有限。定时追更需要[接入自己的搜索服务](docs/sources.md)。整理、播放已有媒体无需配置片源。
+---
 
-AI 功能可接入自己的 OpenAI 兼容模型。开启同步后，公网模型的配置和密钥会加密共享给影院内的设备，内网模型留在本机。使用 Kilo Code 免费模型池时，相关上下文会发送给 Kilo 及其上游模型提供商。
+## 2.0 核心能力
 
-## 支持的网盘
+- **六大网盘同库管理与无感容灾**：支持 **115、夸克、UC、光鸭、123、天翼** 全部扫码登录（光鸭、123、天翼同时提供网页令牌手动填写教程，见 [部署指南](docs/deploy.md)）。同一部作品在多块网盘都有副本时，遇到单盘文件失效会自动切换至其他健康网盘续播；网盘登录过期会在「需要处理」中明确提醒重登。
+- **跨设备首选字幕与进度合并**：在观影端打开字幕面板即可由在线影院主机并行查找字幕，合集压缩包一包一行、默认只收录所选的那一份。在电脑上选好的双语或特效字幕会自动同步为该片首选，拿起手机接着看自动挂载同一份字幕；播放进度按作品季集跨网盘自动合并。
+- **多服务商模型中心与联网 Cue**：仅走标准 OpenAI Chat Completions 协议，内置 DeepSeek、Kimi、通义千问、火山方舟、智谱、硅基流动、OpenRouter、OpenAI 等 14 家常用平台预设与支持加密自定义请求头的自定义网关。分配给 Cue 且已保存的公网 HTTPS 模型会自动加密同步给整座影院（手机端 Cue 无需重复填 Key），本机 Ollama 与内网模型仅留本机；原始聊天记录与附件不进入多端同步（调用公网模型时，当轮对话上下文与附图会发送至你所选的模型服务商）。
+- **纯净开源边界与自定义片源**：主仓遵循 `0BSD` 许可，不内置任何公共影视搜索源或免 Key 字幕爬虫。网盘已有媒体可直接整理归库（桌面端开箱即播，Docker 网页端开启[私人影院直连](docs/virtual-emby.md)即可播放）；按需找片可借助公开网页联网补查，需要稳定查源或按季定时追更时，在影院主机接入你自己的[搜索服务与连接器](docs/sources.md)（支持一键复制提示词交给 Claude Code / Codex 自动完成调研与接入）。
 
-可以同时连接多个网盘，在一个片库中浏览；使用可选自动化时，巡影会检查网盘余量再执行写入：
-
-- **夸克 / UC / 115**：扫码连接。
-- **123网盘**：[连接教程](docs/deploy.md#123网盘连接)。
-- **光鸭云盘**：[连接教程](docs/deploy.md#光鸭云盘guangyapan连接)。
-- **天翼云盘**：[连接教程](docs/deploy.md#天翼云盘连接)。
-
-选型参考：[六大网盘功能对比](https://mediaryscout.app/guides/which-cloud-drive/)。
+---
 
 ## 更多文档
 
-- [官网指南中心](https://mediaryscout.app/guides/)：[NAS / Docker 部署教程](https://mediaryscout.app/guides/docker-nas-deploy/) · [网盘与搜索源配置](https://mediaryscout.app/guides/cloud-drive-setup/) · [与 MoviePilot / Sonarr 对比](https://mediaryscout.app/compare/mediary-scout-vs-moviepilot-sonarr/)
-- [内置虚拟 Emby](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，播放器直连六大网盘与外挂字幕
-- [部署指南](docs/deploy.md)
-- [Agent API](https://mediaryscout.app/features/agent-api/)（[仓库文档](docs/agent-api.md)）：让 Claude Code、Codex、OpenClaw 等 agent 直接操作巡影
-- [AI 选源与外挂字幕](https://mediaryscout.app/features/smart-search-and-subtitles/) · [搜索与网页查证](docs/web-research.md)：描述也能找片；官方不分季的作品怎么对集号
+- [部署指南](docs/deploy.md)：Docker Compose 部署、国内镜像加速、六大网盘登录、Tailscale / OpenTunnel / 自建反代远程访问、1.x 自动快照升级与备份恢复
+- [内置虚拟 Emby 服务端](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，网页与第三方播放器直连六大网盘与外挂字幕
+- [接入搜索服务与连接器](docs/sources.md) · [公开网页联网查证](docs/web-research.md)：自定义来源协议与 AI 编程助手自动接入流程
+- [Agent API](docs/agent-api.md)：让 Claude Code、Codex、OpenClaw 等编程助手直接调用巡影
+- [官网首页](https://mediaryscout.app) · [在线只读 Demo](https://demo.mediaryscout.app)
 - [架构速览](docs/architecture.md)
 
 ## 免责声明
 
-巡影是开源、自部署的软件，不托管或分发影视内容。请仅管理你有权访问的媒体和服务。巡影与网盘服务商、TMDB 及其他服务提供商均无隶属关系。
+巡影是开源、自部署的软件，不托管或分发影视内容。请仅管理你有权访问的媒体和服务。巡影与各网盘服务商、TMDB 及其他第三方服务提供商均无隶属关系。
 
 ## 致谢
 
@@ -94,6 +94,7 @@ AI 功能可接入自己的 OpenAI 兼容模型。开启同步后，公网模型
 - [TMDB](https://www.themoviedb.org/)：影视元数据（本产品未获 TMDB 认证或背书）
 
 ## Star History
+
 <a href="https://www.star-history.com/?repos=fancydirty%2Fmediary-scout&type=date&legend=top-left">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=fancydirty/mediary-scout&type=date&theme=dark&legend=top-left&sealed_token=SyhZxdVgoG8rffU_0ypYi7eroHlPNo9kj1V0_4F2L1vJ_C_Yw_DBBmDqGADi7kl916TTZJ8nmCCIK6osu_tfo__vf8AfSlwqk176hnpqc_oIg_PcmKuulA" />

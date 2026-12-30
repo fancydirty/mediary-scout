@@ -1,98 +1,99 @@
 <p align="center">
-  <img src="docs/images/hero.svg" alt="Mediary Scout" width="600">
-</p>
-
-<p align="center">
-  <b>A self-hosted personal cinema for your cloud drives.</b>
+  <img src="docs/images/hero.svg" alt="Mediary 2.0" width="640">
 </p>
 
 <p align="center">
   <a href="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml"><img src="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/fancydirty/mediary-scout/releases/latest"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="license"></a>
+  <a href="https://github.com/fancydirty/mediary-scout/releases"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-35D477?labelColor=121c18" alt="0BSD License"></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-endorsed-2ecc71?style=flat&labelColor=121c18" alt="LINUX DO"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/fancydirty/mediary-scout/releases/latest">📥 Download</a> ·
-  <a href="https://mediaryscout.app/en/">🌐 Website</a> ·
-  <a href="https://demo.mediaryscout.app">🔭 Live demo</a> ·
+  <a href="#install--direct-downloads">📥 Direct Downloads</a> ·
+  <a href="https://mediaryscout.app">🌐 Website</a> ·
+  <a href="https://demo.mediaryscout.app">🔭 Live Demo</a> ·
+  <a href="https://sync.mediaryscout.app/checkout">🎫 Sync Pass</a> ·
   <a href="README.md">中文</a>
 </p>
 
-Organize the movies, shows, and anime already on your drives with TMDB metadata. Talk about films and find something to watch with **Cue**, your AI cinema companion. Stream directly from your drive via HTTP 302 redirects, or connect Infuse, VidHub, and other players through [Virtual Emby](docs/virtual-emby.md) without mounting drives or generating STRM files.
+Turn the movies, shows, and anime on your personal cloud drives into a cross-device private cinema. Connect **115, Quark, UC Drive, GuangYaPan, 123Pan, and Tianyi** in one unified TMDB-powered library — with zero FUSE mounts, zero STRM file generation, and zero library scan waits.
 
-Download: [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases/latest) (macOS / Windows desktop app)
+- **Direct native playback**: macOS and Windows desktop apps bundle a standalone native `mpv` cinema window (4K HDR, Dolby Vision, ASS/bilingual subtitles); Android phone and Android TV clients stream directly from your drive's CDN without server relays; Docker hosts include a built-in [Virtual Emby server](docs/virtual-emby.md) (enable **启用私人影院直连** in **设置 → 播放** for browser streaming and external players such as Infuse, VidHub, NetEase Filmly, and Yamby).
+- **Cue, your cinema companion**: bring your own OpenAI Chat Completions model (14 mainstream provider presets + custom gateway with one-click verification), search live public web sources for release schedules, plot clues, or on-demand lookups, and connect [your own search service](docs/sources.md) for dedicated indexing and automated season tracking.
+- **Free standalone forever, optional multi-device sync**: standalone Desktop and Docker installations are free forever. Optionally enable **[Mediary Sync](https://sync.mediaryscout.app/checkout)** with email sign-in (no manual recovery keys to write down) to keep **1 cinema host + up to 4 viewing devices** in sync across your library, playback progress, preferred subtitles, Cue's taste memory, and drive credentials you explicitly share.
 
-Community: this project takes part in and endorses the [LINUX DO community](https://linux.do), where many users self-host, share drive tips, and get deployment questions answered fast. [![认可 LINUX DO](https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=1f1f1f)](https://linux.do)
+Community: this project participates in and endorses the [LINUX DO community](https://linux.do), where self-hosters share cloud-drive tips and deployment help.
 
-![Mediary Scout media library and optional automation demo](docs/images/demo.gif)
+---
 
-## Install
+## Install & Direct Downloads
 
-### Desktop app (easiest)
+### 1. Native Clients (1-click direct binary downloads via Cloudflare R2)
 
-| Platform | Download | Notes |
+| Platform | Direct Download | Notes |
 |---|---|---|
-| macOS (Apple Silicon) | [.dmg](https://github.com/fancydirty/mediary-scout/releases/latest) | Signed and notarized |
-| Windows (x64) | [.exe](https://github.com/fancydirty/mediary-scout/releases/latest) | Unsigned: when SmartScreen prompts, click "Run anyway" |
+| **macOS** (Apple Silicon, macOS 15+) | [**Download `.dmg`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg) | Apple signed & notarized, bundled native `mpv` window, verified background updates |
+| **Windows** (64-bit x64) | [**Download `.exe`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe) | Bundled native `mpv` window (unsigned installer: click "Run anyway" if SmartScreen prompts) |
+| **Android Phone** (ARM64) | [**Download `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | Viewing client (sign in with your Sync email or scan host QR), direct 6-drive CDN playback + web-enabled Cue |
+| **Android TV** (ARM64 / ARMv7) | [**Download `.apk`**](https://updates.mediaryscout.app/tv/Mediary-TV.apk) | Living-room TV client (pair via QR or short code), D-pad edition switching, bilingual/ASS subtitles & direct playback |
 
-On first launch in 2.0, [join an existing cinema or start on this machine](docs/deploy.md#连接已有影院). For standalone use, connect a drive in Settings and import your media.
+> Historical releases are archived on [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases). We do not currently ship a standalone iOS installer; on iPhone, iPad, and Apple TV, connect Infuse, VidHub, or NetEase Filmly to your Docker host's [built-in Virtual Emby](docs/virtual-emby.md) for direct playback.
 
-Desktop 2.0 on this branch opens a separate player window with resume, continuous playback, and external subtitles. Turn off automatic episode changes under **Settings → 播放**. The bundled player supports Apple Silicon on macOS 15 or later and Windows x64. The links above point to the latest public release.
-
-### Docker (NAS / router / server)
+### 2. Docker Compose (NAS / Home Server / Linux)
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
+# Optional Docker Hub mirror for Mainland China networks:
+# echo 'DOCKER_MIRROR=docker.1ms.run' >> .env
 docker compose up -d
 ```
 
-Open `http://<host>:3000` and configure it in Settings. Later updates are one click in **Settings → 更新与安全**, or daily on a schedule you set. Build mirrors for mainland China, OpenTunnel browser sign-in, Tailscale access, passwords, backups, and a prompt that lets an AI agent deploy it for you are all in the **[deploy guide](docs/deploy.md)** (Chinese).
+Open `http://<host-lan-ip>:3000` in your browser. Future updates are one click in **Settings → 系统与更新**, or scheduled automatically every day. Remote administration supports **built-in Tailscale**, **OpenTunnel HTTPS** (auto-assigned domain protected by your instance password), and custom reverse proxies — and any paired client can copy the host's remote URL in one click from **Cinema Devices**. Full instructions and an AI-assisted deployment prompt are in the **[Deploy Guide](docs/deploy.md)** (Chinese).
 
-| | Desktop app | Docker |
+### 3. Desktop Host vs. Docker Host
+
+| Dimension | Desktop App (macOS / Windows) | Docker Compose (NAS / Server) |
 |---|---|---|
-| Best for | Personal use on Mac / Windows | NAS or server, always on |
-| Playback | Native player | Web, external players, optional Virtual Emby |
-| Scheduled tracking | On startup, runs one check for missed times today | 24/7 |
-| Phone / remote access | This machine only | OpenTunnel or [built-in Tailscale](docs/deploy.md#tailscale-私有组网) |
+| **Best for** | Instant setup on your Mac or PC, zero Docker needed | 24/7 always-on home NAS or server |
+| **Database** | Local SQLite | Containerized PostgreSQL |
+| **Playback** | Bundled standalone native `mpv` window | Browser stream & external players after enabling [built-in Virtual Emby](docs/virtual-emby.md) |
+| **Scheduled tracking** | Runs scheduled checks while open; catches up missed slots on wake | 24/7 automated episode patrol |
+| **Phones / TV / Away from home** | Can act as your Cinema Host with [Mediary Sync](https://sync.mediaryscout.app/checkout) for phones, TV, and secondary computers | LAN / Tailscale / OpenTunnel web access + full 4-platform native client access with Mediary Sync |
 
-**On the 2.0 development branch, connect a drive and ask Cue to find a film or start an acquisition.** On-demand lookups can use [keyless Exa web search](docs/web-research.md) within its free rate limits. Scheduled tracking requires [your own search service](docs/sources.md). Organizing and playing your existing library requires neither.
+---
 
-AI features can use your own OpenAI-compatible endpoint. With sync enabled, the cinema shares public model settings and keys in encrypted form. Private network endpoints stay local. When you use Kilo Code's free model pool, the relevant context goes to Kilo and its upstream providers.
+## Highlights in 2.0
 
-## Supported drives
+- **Six cloud drives with automatic failover**: connect **115, Quark, UC Drive, GuangYaPan, 123Pan, and Tianyi** via QR login (manual token steps included in the [Deploy Guide](docs/deploy.md)). When a title exists on multiple drives and one copy becomes unavailable, playback fails over automatically to a healthy drive.
+- **Cross-device preferred subtitles & unified progress**: viewing clients delegate subtitle search and single-file package import to your online cinema host. Pick a bilingual or ASS subtitle on your Mac and your phone or TV automatically loads that same subtitle when you resume; watch progress merges per episode across drives.
+- **Model Center & web-grounded Cue**: standard OpenAI Chat Completions across 14 provider presets plus custom gateways with encrypted custom headers. The saved public HTTPS model assigned to Cue syncs encrypted across the cinema so mobile Cue works immediately without re-entering API keys; localhost/LAN models (such as Ollama) stay on the host. Raw chat transcripts and attachments never enter Mediary Sync (when calling a cloud LLM, the active turn's conversation context and attached images are sent to your chosen model provider).
+- **Clean `0BSD` open-source boundary**: the repository ships zero built-in public media scrapers or keyless subtitle crawlers. Organizing media already on your drives works out of the box (Desktop plays immediately via bundled `mpv`; Docker browser playback works once [Virtual Emby](docs/virtual-emby.md) is enabled). On-demand lookups can use public web search, while scheduled episode tracking uses [your own search service or connector](docs/sources.md) on the cinema host.
 
-Connect multiple drives to browse them in a single library. Optional automation checks available space before writing.
+---
 
-- **Quark / UC Drive / 115**: connect with a QR code.
-- **123Pan**: [setup](docs/deploy.md#123网盘连接).
-- **GuangYaPan (光鸭)**: [setup](docs/deploy.md#光鸭云盘guangyapan连接).
-- **Tianyi (天翼)**: [setup](docs/deploy.md#天翼云盘连接).
+## More Docs
 
-See the [cloud drive comparison](https://mediaryscout.app/guides/which-cloud-drive/) for supported features (Chinese).
-
-## More docs
-
-- [Official Website (English)](https://mediaryscout.app/en/) · [Guides & Tutorials Hub](https://mediaryscout.app/guides/) · [Mediary Scout vs. MoviePilot / Sonarr](https://mediaryscout.app/compare/mediary-scout-vs-moviepilot-sonarr/)
-- [Built-in Virtual Emby](docs/virtual-emby.md) (Chinese): zero STRM, zero FUSE mounts, zero library scans — stream all six drives and external subtitles directly
-- [Deploy guide](https://mediaryscout.app/guides/docker-nas-deploy/) ([repo docs](docs/deploy.md))
-- [Agent API](https://mediaryscout.app/features/agent-api/) ([repo docs](docs/agent-api.md)): let coding agents such as Claude Code, Codex, or OpenClaw drive Mediary Scout
-- [Smart Search & Subtitles](https://mediaryscout.app/features/smart-search-and-subtitles/) · [Search and web research](docs/web-research.md) (Chinese): describe a plot, or how shows without official seasons map to episode numbers
-- [Architecture overview](docs/architecture.md)
+- [Deploy Guide](docs/deploy.md) (Chinese) · [Official Website](https://mediaryscout.app) · [Live Demo](https://demo.mediaryscout.app)
+- [Built-in Virtual Emby](docs/virtual-emby.md) (Chinese): zero STRM, zero FUSE mounts, zero library scans
+- [Connecting Search Services & Connectors](docs/sources.md) · [Public Web Research](docs/web-research.md) (Chinese)
+- [Agent API](docs/agent-api.md): let coding agents such as Claude Code, Codex, or OpenClaw operate Mediary
+- [Architecture Overview](docs/architecture.md)
 
 ## Disclaimer
 
-Mediary Scout is open-source, self-hosted software. It does not host or distribute media. Only manage media and services that you are authorized to access. Mediary Scout is not affiliated with the cloud drive providers, TMDB, or other services it integrates with.
+Mediary Scout is open-source, self-hosted software. It does not host or distribute media content. Only manage media and services that you are authorized to access. Mediary Scout is not affiliated with any cloud drive provider, TMDB, or third-party service.
 
 ## Credits
 
 - [p115client](https://github.com/ChenyangGao/p115client): 115 API reference
-- [p123client](https://github.com/ChenyangGao/p123client): 123 API reference
+- [p123client](https://github.com/ChenyangGao/p123client): 123Pan API reference
 - [AList](https://github.com/AlistGo/alist): GuangYaPan API reference (`drivers/guangyapan`)
 - [cloud189-auto-save](https://github.com/1307super/cloud189-auto-save) / [cloudpan189-api](https://github.com/tickstep/cloudpan189-api): Tianyi API references
-- [TMDB](https://www.themoviedb.org/): metadata (this product is not endorsed or certified by TMDB)
+- [TMDB](https://www.themoviedb.org/): film and TV metadata (this product is not endorsed or certified by TMDB)
 
 ## Star History
+
 <a href="https://www.star-history.com/?repos=fancydirty%2Fmediary-scout&type=date&legend=top-left">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=fancydirty/mediary-scout&type=date&theme=dark&legend=top-left&sealed_token=SyhZxdVgoG8rffU_0ypYi7eroHlPNo9kj1V0_4F2L1vJ_C_Yw_DBBmDqGADi7kl916TTZJ8nmCCIK6osu_tfo__vf8AfSlwqk176hnpqc_oIg_PcmKuulA" />
