@@ -1,3 +1,5 @@
+import { officialInstaller, UPDATES_ORIGIN } from "./release-distribution.js";
+
 /**
  * Allowed external media player URI schemes launched via `shell.openExternal`
  * from Mediary Desktop (IINA / Infuse / PotPlayer fallback options).
@@ -114,6 +116,7 @@ export function mayOpenExternal(url: string, allowPlayer: boolean) {
   if (isCheckoutUrl(url)) return true;
   try {
     const parsed = new URL(url);
+    if (parsed.hostname === new URL(UPDATES_ORIGIN).hostname) return officialInstaller(url);
     if (allowPlayer && ALLOWED_EXTERNAL_PLAYER_SCHEMES.has(parsed.protocol)) return true;
     // A configured mirror authorizes only that exact installer URL, never
     // arbitrary navigation on the same host or any update installation.

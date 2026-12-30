@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  fetchClientDownloads,
   fetchCommitRelation,
   fetchLatestDesktopRelease,
   fetchReleaseFeed,
@@ -76,7 +77,7 @@ describe("fetchReleaseFeed", () => {
       fetchReleaseFeed(fetchImpl),
       fetchReleaseFeed(fetchImpl),
     ]);
-    expect(fetchImpl).toHaveBeenCalledTimes(2); // tags + one notes file
+    expect(fetchImpl).toHaveBeenCalledTimes(3); // R2 + tags + one notes file
     expect(second).toEqual(first);
     expect(third).toEqual(first);
   });
@@ -107,7 +108,39 @@ describe("fetchReleaseFeed", () => {
     }) as unknown as typeof fetch;
     expect(await fetchReleaseFeed(fetchImpl)).toEqual([]);
     expect(await fetchReleaseFeed(fetchImpl)).toEqual([]);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2); // R2 + GitHub history
+  });
+
+  it("ignores an R2 entry when its tag conflicts with a GitHub tag pointing to a different commit", async () => {
+    const r2Latest = "https://updates.mediaryscout.app/desktop/latest.json";
+    const r2Manifest = {
+      tag: "v2026.10.02",
+      version: "2026.1002.0",
+      date: "2026-10-02",
+      commit: "9".repeat(40),
+      notes: "- 修复 冲突版本",
+      dmgAsset: { name: "a.dmg", url: "https://updates.mediaryscout.app/releases/v2026.10.02/a.dmg", size: 10, sha256: "a".repeat(64) },
+      exeAsset: { name: "a.exe", url: "https://updates.mediaryscout.app/releases/v2026.10.02/a.exe", size: 10, sha256: "b".repeat(64) },
+    };
+    const fetchImpl = fakeFetch({
+      [r2Latest]: { status: 200, body: JSON.stringify(r2Manifest) },
+      [TAGS]: { status: 200, body: JSON.stringify([ref("v2026.10.02", "c".repeat(40))]) },
+      [notes("v2026.10.02")]: { status: 200, body: "- 新增 原始标签" },
+    });
+    const feed = await fetchReleaseFeed(fetchImpl);
+    expect(feed).toEqual([{ tag: "v2026.10.02", date: "2026-10-02", commit: "c".repeat(40), notes: [{ kind: "add", text: "原始标签" }] }]);
+  });
+
+  it("rejects github.com blob/raw HTML paths in mirror overrides and falls back to fixed R2 links", async () => {
+    const fetchImpl = fakeFetch({});
+    const links = await fetchClientDownloads(fetchImpl, {
+      MEDIARY_DOWNLOAD_ANDROID_URL: "https://github.com/fancydirty/mediary-scout/blob/main/Mediary.apk",
+      MEDIARY_DOWNLOAD_ANDROID_TV_URL: "https://github.com/fancydirty/mediary-scout/raw/main/Mediary-TV.apk",
+      MEDIARY_DOWNLOAD_MACOS_URL: "https://github.com/fancydirty/mediary-scout/releases/download/v2026.10.02/Mediary.dmg",
+    });
+    expect(links.android).toBe("https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk");
+    expect(links.androidTv).toBe("https://updates.mediaryscout.app/tv/Mediary-TV.apk");
+    expect(links.macos).toBe("https://github.com/fancydirty/mediary-scout/releases/download/v2026.10.02/Mediary.dmg");
   });
 });
 
@@ -199,7 +232,7 @@ describe("fetchLatestDesktopRelease", () => {
       },
     });
     const [first, second] = await Promise.all([fetchLatestDesktopRelease(fetchImpl), fetchLatestDesktopRelease(fetchImpl)]);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(second).toEqual(first);
   });
 
@@ -254,7 +287,7 @@ describe("fetchLatestDesktopRelease", () => {
       expect(await fetchLatestDesktopRelease(fetchImpl)).toBeNull();
       vi.setSystemTime(new Date(start.getTime() + failTtl - 1));
       expect(await fetchLatestDesktopRelease(fetchImpl)).toBeNull();
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(fetchImpl).mock.calls.filter(([url]) => url === LATEST)).toHaveLength(1);
       body = both;
       vi.setSystemTime(new Date(start.getTime() + failTtl));
       expect(await fetchLatestDesktopRelease(fetchImpl)).toEqual({
@@ -263,7 +296,7 @@ describe("fetchLatestDesktopRelease", () => {
         dmgUrl: asset("Mediary.Scout-2026.1002.0-arm64.dmg").browser_download_url,
         exeUrl: asset("Mediary.Scout.Setup.2026.1002.0.exe").browser_download_url,
       });
-      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(fetchImpl).mock.calls.filter(([url]) => url === LATEST)).toHaveLength(2);
     } finally {
       vi.useRealTimers();
     }
@@ -275,6 +308,34 @@ describe("fetchLatestDesktopRelease", () => {
     }) as unknown as typeof fetch;
     expect(await fetchLatestDesktopRelease(fetchImpl)).toBeNull();
     expect(await fetchLatestDesktopRelease(fetchImpl)).toBeNull();
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-checks R2 when cache invalidation advances generation during the initial lookup", async () => {
+    const r2Latest = "https://updates.mediaryscout.app/desktop/latest.json";
+    const r2Manifest = {
+      tag: "v2026.12.28",
+      version: "2026.1228.0",
+      date: "2026-12-28",
+      commit: "e".repeat(40),
+      notes: "- 新增 测试",
+      dmgAsset: { name: "a.dmg", url: "https://updates.mediaryscout.app/releases/v2026.12.28/a.dmg", size: 10, sha256: "a".repeat(64) },
+      exeAsset: { name: "a.exe", url: "https://updates.mediaryscout.app/releases/v2026.12.28/a.exe", size: 10, sha256: "b".repeat(64) },
+    };
+    let calls = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url === r2Latest) {
+        calls++;
+        if (calls === 1) {
+          invalidateReleaseFeedCache();
+          return new Response(null, { status: 404 });
+        }
+        return Response.json(r2Manifest);
+      }
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    const latest = await fetchLatestDesktopRelease(fetchImpl);
+    expect(latest?.tag).toBe("v2026.12.28");
+    expect(calls).toBe(2);
   });
 });

@@ -2,9 +2,9 @@
 
 import { useEffect, useState, type MouseEventHandler } from "react";
 import Image from "next/image";
-import { ArrowUpRight, Check, Copy, Download, Laptop, Loader2, Monitor, Smartphone, Tv } from "lucide-react";
+import { Check, Copy, Download, Laptop, Loader2, Monitor, Smartphone, Tv } from "lucide-react";
 import type { ClientDownloads } from "../lib/release-feed-server";
-import { PUBLIC_RELEASES_LATEST_PAGE } from "../lib/release-version";
+import { CLIENT_INSTALLERS } from "../../desktop/src/release-distribution";
 import { copyText } from "../lib/copy-text";
 import { SyncPage } from "./settings/sync-ui";
 
@@ -23,8 +23,7 @@ const platforms = {
 };
 type Platform = keyof ClientDownloads;
 type Links = ClientDownloads & { androidQr: string | null };
-const fallback: Links = { macos: PUBLIC_RELEASES_LATEST_PAGE, windows: PUBLIC_RELEASES_LATEST_PAGE,
-  android: PUBLIC_RELEASES_LATEST_PAGE, androidTv: PUBLIC_RELEASES_LATEST_PAGE, androidQr: null };
+const fallback: Links = { ...CLIENT_INSTALLERS, androidQr: null };
 
 // Resolve only when the sheet, TV form or playback limitation is visible.
 // The existing release cache coalesces lookups without slowing down the shell.
@@ -34,7 +33,7 @@ function useDownloads() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     let active = true;
-    void fetch("/api/client-downloads", { signal: controller.signal, redirect: "error" })
+    void fetch("/api/client-downloads", { signal: controller.signal, redirect: "error", cache: "no-store" })
       .then(res => res.ok ? res.json() : fallback)
       .then(data => { if (active) show(data); })
       .catch(() => { if (active) show(fallback); })
@@ -51,9 +50,9 @@ function CopyLink({ platform, url }: { platform: Platform; url: string | undefin
     const timer = setTimeout(() => set(""), 2200);
     return () => clearTimeout(timer);
   }, [result]);
-  return <button type="button" className="m2-client-copy" disabled={!url} aria-live="polite"
+  return <button type="button" className="m2-client-copy" aria-live="polite"
     aria-label={`${result || "复制链接"} · ${platforms[platform].name}`}
-    onClick={async () => { if (url) set(await copyText(url).catch(() => false) ? "已复制" : "复制失败"); }}>
+    onClick={async () => { set(await copyText(url ?? fallback[platform]).catch(() => false) ? "已复制" : "复制失败"); }}>
     {result === "已复制" ? <Check size={15} aria-hidden /> : <Copy size={15} aria-hidden />}
     {result || "复制链接"}
   </button>;
@@ -61,12 +60,10 @@ function CopyLink({ platform, url }: { platform: Platform; url: string | undefin
 
 function DownloadLink({ platform, url, compact }: { platform: Platform; url: string | undefined; compact?: boolean }) {
   const { name, file } = platforms[platform];
-  const direct = url && url !== PUBLIC_RELEASES_LATEST_PAGE;
-  const Icon = !url ? Loader2 : direct ? Download : ArrowUpRight;
-  return <a className="m2-client-link" href={url} target="_blank" rel="noopener noreferrer"
-    aria-label={name + (direct ? " · 下载 " + file : " · 查看发布页")} aria-disabled={!url}>
-    <Icon aria-hidden size={15} className={!url ? "animate-spin motion-reduce:animate-none" : undefined} />
-    {compact ? name : direct ? "下载 " + file : "查看发布页"}
+  return <a className="m2-client-link" href={url ?? fallback[platform]} rel="noopener noreferrer"
+    aria-label={name + " · 下载 " + file}>
+    <Download aria-hidden size={15} />
+    {compact ? name : "下载 " + file}
   </a>;
 }
 

@@ -6,7 +6,7 @@ import { ReleaseBanner } from "./settings/release-banner";
 import { Switch } from "./ui/switch";
 import type { DesktopUpdateState } from "../../desktop/src/update-check";
 import { getDesktopBridge } from "../lib/desktop-player";
-import { PUBLIC_RELEASES_LATEST_PAGE } from "../lib/release-version";
+import { CLIENT_INSTALLERS } from "../../desktop/src/release-distribution";
 import type { UpdateView } from "../lib/update-state";
 import { Button } from "./ui/button";
 
@@ -15,7 +15,6 @@ const restarting = "正在保存进度并重启…";
 const installHint = {
   dmg: "下载后打开 .dmg，先从菜单栏图标退出巡影，再把新版拖进「应用程序」替换。数据和设置都会保留。",
   exe: "Windows 安装包尚未签名，请手动下载。下载后运行安装包，它会先关掉正在运行的巡影再安装。数据和设置都会保留。",
-  page: "在发布页下载对应系统的安装包。数据和设置都会保留。",
 };
 
 function installFailedFallback(prev: DesktopUpdateState | null): DesktopUpdateState {
@@ -47,9 +46,10 @@ export function resolveDesktopUpdateView(input: {
   const verificationFailed = state?.status === "manual" && state.reason === "verification";
   const downloadFailed = state?.status === "manual" && state.reason === "download";
   const latest = state?.status === "latest" || ((!state || state.status === "idle") && status === "latest");
-  const asset = latest || checking || downloading || verifying || applying || ready || failedCheck || verificationFailed
+  const rawAsset = latest || checking || downloading || verifying || applying || ready || failedCheck || verificationFailed
     ? null
     : state?.download ?? download;
+  const asset = rawAsset?.file ? rawAsset : null;
   const version = failedCheck ? undefined : state?.tag ?? tag;
   let message = status === "unknown" ? "无法确认是否最新" : "暂时查不到新版本";
   if (applying) message = restarting;
@@ -216,20 +216,21 @@ function renderDesktopUpdateActions(
   vm: ReturnType<typeof resolveDesktopUpdateView>,
   source: ReturnType<typeof useUpdateSource> | null,
   active: boolean,
+  platform: "macos" | "windows" | null,
 ) {
   if (vm.ready || vm.applying) {
     return <Button className="button" disabled={vm.applying} onClick={() => void source?.apply()}>
       {vm.applying ? "正在重启…" : "重启并完成更新"}
     </Button>;
   }
-  if (vm.asset) {
+  if (vm.asset?.file) {
     return <Button className="button" asChild>
-      <a href={vm.asset.url} target="_blank" rel="noopener noreferrer">下载新版本</a>
+      <a href={vm.asset.url} rel="noopener noreferrer">{vm.asset.file === "dmg" ? "下载 DMG" : "下载 EXE"}</a>
     </Button>;
   }
-  const fallback = vm.showFallbackLink ? (
+  const fallback = vm.showFallbackLink && platform ? (
     <Button className="button" variant={source?.canCheck ? "ghost" : undefined} asChild>
-      <a href={PUBLIC_RELEASES_LATEST_PAGE} target="_blank" rel="noopener noreferrer">查看发布页</a>
+      <a href={CLIENT_INSTALLERS[platform]} rel="noopener noreferrer">{platform === "windows" ? "下载 EXE" : "下载 DMG"}</a>
     </Button>
   ) : null;
   if (!source?.canCheck) return fallback;
@@ -241,7 +242,8 @@ function renderDesktopUpdateActions(
   </>;
 }
 
-export function DesktopUpdateControls({ label, status, tag, download }: {
+export function DesktopUpdateControls({ label, status, tag, download, platform }: {
+  platform: "macos" | "windows" | null;
   label: string; status: UpdateView["status"]; tag: string | undefined; download: UpdateView["download"];
 }) {
   const source = useContext(UpdateContext);
@@ -251,10 +253,10 @@ export function DesktopUpdateControls({ label, status, tag, download }: {
   const active = vm.downloading || vm.verifying || vm.checking;
   return <>
     <ReleaseBanner version={state?.currentVersion ?? label} status={vm.message}>
-      {renderDesktopUpdateActions(vm, source, active)}
+      {renderDesktopUpdateActions(vm, source, active, platform)}
     </ReleaseBanner>
     {vm.downloading && <progress className="mb-3 h-1.5 w-full accent-accent" max={100} value={state?.percent} aria-label="新版本下载进度" />}
-    {vm.asset && <p className="m2-pref-note">{installHint[vm.asset.file ?? "page"]}
+    {vm.asset?.file && <p className="m2-pref-note">{installHint[vm.asset.file]}
       {source?.canCheck && <button type="button" className="textbtn ml-2" onClick={() => void source.check()}>重新检查</button>}</p>}
     {source?.applyError && <p className="notice warn" role="alert">{source.applyError}</p>}
   </>;

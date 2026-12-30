@@ -1,8 +1,8 @@
-import { appVersionFromTag, isNewerAppVersion } from "./release-version.js";
+import { appVersionFromTag, isNewerAppVersion } from "./release-version";
+import { DESKTOP_MANIFEST_URL, officialInstaller, UPDATES_ORIGIN } from "./release-distribution";
 
 export const RELEASES_REPO = "fancydirty/mediary-scout";
 export const RELEASES_LATEST_URL = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`;
-export const PUBLIC_RELEASES_LATEST_PAGE = `https://github.com/${RELEASES_REPO}/releases/latest`;
 export const PUBLIC_RELEASE_NOTES_PAGE = `https://github.com/${RELEASES_REPO}/tree/main/release-notes`;
 /** Wall-clock time between successful checks. */
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -43,8 +43,70 @@ export interface DesktopUpdateBridge {
   onDesktopUpdateState(cb: (state: DesktopUpdateState) => void): () => void;
 }
 
-/** Installers are only trusted from this repo's own release downloads. */
+/** Never accept an R2 URL in GitHub metadata or vice versa. */
 const DOWNLOAD_PREFIX = `https://github.com/${RELEASES_REPO}/releases/download/`;
+
+export const MAX_INSTALLER_BYTES = 1024 ** 3;
+export type R2Manifest = Record<string, unknown>;
+
+/** Bound decoded bytes even when Content-Length is absent or the response is compressed. */
+export async function readR2Manifest(request: (url: string, init: RequestInit) => Promise<Response>): Promise<R2Manifest | null> {
+  const res = await request(DESKTOP_MANIFEST_URL, { credentials: "omit", cache: "no-store", redirect: "error",
+    headers: { accept: "application/json" }, signal: AbortSignal.timeout(2500) });
+  if (res.status !== 200 || res.redirected || (res.url && res.url !== DESKTOP_MANIFEST_URL) || !res.body) {
+    await res.body?.cancel();
+    return null;
+  }
+  const bytes = new Uint8Array(16 * 1024 - 1);
+  let size = 0;
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.length > bytes.length) return null;
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+  return data && typeof data === "object" && !Array.isArray(data) ? data as R2Manifest : null;
+}
+
+export function isR2ReleaseAsset(tag: string, asset: ReleaseAsset) {
+  const { name, url, size, sha256 } = asset;
+  const version = appVersionFromTag(tag);
+  if (!version || !/^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,175}\.(?:dmg|exe)$/.test(name) ||
+      !officialInstaller(url) || !Number.isSafeInteger(size) || !size || size < 0 || size > MAX_INSTALLER_BYTES ||
+      typeof sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(sha256)) return false;
+  return ["desktop", "releases/" + tag, "releases/" + version].some(dir =>
+    url === UPDATES_ORIGIN + "/" + dir + "/" + encodeURIComponent(name));
+}
+
+function r2Asset(value: unknown, tag: string, extension: string): ReleaseAsset | null {
+  if (!value || typeof value !== "object") return null;
+  const asset = value as ReleaseAsset;
+  if (typeof asset.name !== "string" || !asset.name.endsWith(extension) || !isR2ReleaseAsset(tag, asset)) return null;
+  return { name: asset.name, url: asset.url, size: asset.size, sha256: asset.sha256!.toLowerCase() };
+}
+
+export function parseR2Release(data: R2Manifest | null) {
+  if (!data) return null;
+  const { tag, version, date, commit, notes } = data;
+  if (typeof tag !== "string" || tag.length > 32 || typeof version !== "string" || version !== appVersionFromTag(tag) ||
+      !version.split(".").every(part => Number.isSafeInteger(Number(part))) || date !== tag.slice(1, 11).replaceAll(".", "-") ||
+      typeof commit !== "string" || !/^[a-f0-9]{40}$/i.test(commit) || data.draft || data.prerelease) return null;
+  if (typeof notes !== "string" && (!Array.isArray(notes) ||
+      !notes.every(note => note && ["add", "improve", "fix"].includes(note.kind) && typeof note.text === "string"))) return null;
+  const dmgAsset = r2Asset(data.dmgAsset, tag, ".dmg");
+  const exeAsset = r2Asset(data.exeAsset, tag, ".exe");
+  if (!dmgAsset || !exeAsset) return null;
+  return { tag, version, date, commit: commit.toLowerCase(), notes, dmgAsset, exeAsset,
+    pageUrl: `https://github.com/${RELEASES_REPO}/releases/tag/${tag}` };
+}
 
 /** GitHub's releases/latest body → the release, or null when it is not a date release (v1.4.1)
  *  or it does not yet include both a .dmg and an .exe from this repo. The release is created

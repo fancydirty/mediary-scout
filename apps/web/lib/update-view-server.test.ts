@@ -81,6 +81,18 @@ describe("loadUpdateView", () => {
     expect(view.updater).toBe(idle);
   });
 
+  it("P5.7 displays R2 notes but never offers an untagged desktop build to the NAS updater", async () => {
+    const desktop = { tag: "v2026.12.30", date: "2026-12-30", commit: "b".repeat(40), notes: [], desktopOnly: true as const };
+    vi.mocked(fetchReleaseFeed).mockResolvedValue([desktop, ...feed]);
+    const view = await loadUpdateView();
+    expect(view.releases[0]?.tag).toBe(desktop.tag);
+    expect(view.releases[0]?.isCurrent).toBe(false);
+    expect(view.releases.find(r => r.tag === "v2026.09.28")?.isCurrent).toBe(true);
+    expect(view.available?.tag).toBe(feed[0]?.tag);
+    vi.mocked(fetchReleaseFeed).mockResolvedValue([desktop]);
+    expect((await loadUpdateView()).available).toBeNull();
+  });
+
   it("skips the updater status when the caller asks, and still uses a stamped commit", async () => {
     const view = await loadUpdateView({ updaterStatus: false });
     expect(getUpdaterStatus).not.toHaveBeenCalled();

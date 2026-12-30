@@ -27,6 +27,13 @@ const installer = (name: string, size = dmg.length) => ({ name, size, browser_do
 const exe = installer("Mediary.Scout.Setup." + version + ".exe");
 const release = (asset: object, ...extra: object[]) => ({ tag_name: tag, assets: [asset, exe, ...extra] });
 const mac = { ...installer(name), digest: "sha256:" + sha(dmg) };
+const r2Base = "https://updates.mediaryscout.app";
+const r2Latest = r2Base + "/desktop/latest.json";
+const r2 = {
+  tag, version, commit: "e".repeat(40), date: "2026-12-25", notes: [],
+  dmgAsset: { name, size: dmg.length, url: r2Base + "/releases/" + tag + "/" + name, sha256: sha(dmg) },
+  exeAsset: { name: exe.name, size: 127, url: r2Base + "/desktop/" + exe.name, sha256: "a".repeat(64) },
+};
 const bundle = "Mediary Scout.app";
 const signer = "P8GK36YA6D";
 let dir: string, target: string, execPath: string, userData: string;
@@ -44,17 +51,18 @@ afterEach(async () => {
 });
 
 function scenario(options: {
-  platform?: NodeJS.Platform; packaged?: boolean; current?: string; release?: object;
+  platform?: NodeJS.Platform; packaged?: boolean; current?: string; release?: object; r2?: object;
   content?: Uint8Array; manifest?: string; redirect?: string; fail?: string;
   team?: string; sourceTeam?: string; adHoc?: boolean; appId?: string; version?: string;
 } = {}) {
   const states: DesktopUpdateState[] = [];
   const stage = path.join(userData, ".desktop-updates", tag);
-  const fetch = vi.fn(async (url: string) => {
+  const fetch = vi.fn(async (url: string, _init: RequestInit) => {
+    if (url === r2Latest) return options.r2 ? Response.json(options.r2) : new Response(null, { status: 404 });
     if (url === RELEASES_LATEST_URL) return Response.json(options.release ?? release(mac));
     if (url === prefix + "SHA256SUMS.txt") return new Response(options.manifest ?? sums);
-    if (options.redirect && url === mac.browser_download_url) return new Response(null, { status: 302, headers: { location: options.redirect } });
-    if (url !== mac.browser_download_url && url !== options.redirect) throw new Error("unexpected URL");
+    if (options.redirect && url !== options.redirect) return new Response(null, { status: 302, headers: { location: options.redirect } });
+    if (url !== mac.browser_download_url && url !== r2.dmgAsset.url && url !== options.redirect) throw new Error("unexpected URL");
     const bytes = options.content ?? dmg;
     return new Response(new ReadableStream({
       start(controller) {
@@ -99,6 +107,23 @@ function scenario(options: {
 }
 
 describe("release boundary", () => {
+  it("P5.7 prefers R2 with both digests, never auto-runs the EXE and falls back only to official GitHub metadata", async () => {
+    const win = scenario({ platform: "win32", r2 });
+    expect(await win.updater.check()).toMatchObject({ status: "manual", reason: "unsigned", canRestartToUpdate: false,
+      download: { file: "exe", url: r2.exeAsset.url } });
+    expect(win.fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest]);
+    expect(win.run).not.toHaveBeenCalled();
+    for (const bad of [{ ...r2, version: "2026.1224.0" }, { ...r2, notes: "x".repeat(16384) },
+      { ...r2, exeAsset: { ...r2.exeAsset, sha256: undefined } },
+      { ...r2, dmgAsset: { ...r2.dmgAsset, sha256: "1".repeat(63) } },
+      { ...r2, dmgAsset: { ...r2.dmgAsset, url: mac.browser_download_url } },
+      { ...r2, dmgAsset: { ...r2.dmgAsset, url: r2.dmgAsset.url.replace(tag, "v2026.12.20") } }]) {
+      const check = scenario({ platform: "win32", r2: bad });
+      expect(await check.updater.check()).toMatchObject({ download: { url: exe.browser_download_url } });
+      expect(check.fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest, RELEASES_LATEST_URL]);
+    }
+  });
+
   it("never offers or stages the public 1.x v2026.11.29 over the checked-in desktop build", async () => {
     const current = JSON.parse(await readFile(path.resolve("apps/desktop/package.json"), "utf8")).version;
     const legacy = JSON.parse(JSON.stringify(release(mac)).replaceAll(tag, "v2026.11.29").replaceAll(version, "2026.1129.0"));
@@ -107,7 +132,7 @@ describe("release boundary", () => {
     expect(decideUpdateNotice({ latest, currentVersion: current, notifiedTag: null })).toEqual({ offer: null, notify: false });
     const { updater, fetch, run, states } = scenario({ current, release: legacy });
     expect(await updater.check()).toMatchObject({ status: "latest", canRestartToUpdate: false });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual([RELEASES_LATEST_URL]);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest, RELEASES_LATEST_URL]);
     expect(states.some(s => s.canRestartToUpdate || s.status === "downloading")).toBe(false);
     expect(run).not.toHaveBeenCalled();
   });
@@ -135,7 +160,7 @@ describe("release boundary", () => {
       const state = await updater.check();
       expect(state).toMatchObject({ status, canRestartToUpdate: false });
       if (status === "manual") expect(state).toMatchObject({ reason: "unsigned", download: { file: "exe", url: exe.browser_download_url } });
-      expect(fetch.mock.calls.every(([url]) => url === RELEASES_LATEST_URL)).toBe(true);
+      expect(fetch.mock.calls.every(([url]) => url === r2Latest || url === RELEASES_LATEST_URL)).toBe(true);
       expect(run).not.toHaveBeenCalled();
       const install = vi.fn();
       await updater.apply(install);
@@ -149,6 +174,92 @@ describe("release boundary", () => {
 });
 
 describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
+  it("P5.7 streams one R2 DMG and applies the same bundle identity, Developer ID and Gatekeeper verification", async () => {
+    const check = scenario({ r2 });
+    expect(await check.updater.check()).toMatchObject({ status: "ready", tag, canRestartToUpdate: true });
+    expect(check.fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest, r2.dmgAsset.url]);
+    expect(check.fetch.mock.calls[0]?.[1]).toMatchObject({ redirect: "error", credentials: "omit" });
+    expect(check.fetch.mock.calls[1]?.[1]).toMatchObject({ redirect: "manual", credentials: "omit" });
+    expect(check.run.mock.calls.filter(([, args]) => args.some(arg => arg.includes("anchor apple generic")))).toHaveLength(2);
+    expect(check.run.mock.calls.some(([file, args]) => file === "/usr/sbin/spctl" && args.includes("execute"))).toBe(true);
+    expect(check.states.some(state => state.status === "downloading" && state.percent === 100)).toBe(true);
+  });
+
+  it("P5.7 never falls through to GitHub, mounts a tampered DMG, or follows redirects once an R2 asset is chosen", async () => {
+    const redirected = scenario({ r2, redirect: "https://release-assets.githubusercontent.com/assets/123" });
+    expect(await redirected.updater.check()).toMatchObject({ status: "manual", reason: "verification", canRestartToUpdate: false });
+    expect(redirected.updater.state.download).toBeUndefined();
+    expect(redirected.fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest, r2.dmgAsset.url]);
+    expect(redirected.run).not.toHaveBeenCalled();
+    expect(existsSync(redirected.stage)).toBe(false);
+
+    for (const options of [{ content: Buffer.alloc(dmg.length) }, { content: dmg.subarray(1) }, { content: Buffer.concat([dmg, dmg]) }]) {
+      const check = scenario({ r2, ...options });
+      expect(await check.updater.check()).toMatchObject({ status: "manual", canRestartToUpdate: false });
+      expect(check.fetch.mock.calls.map(([url]) => url)).toEqual([r2Latest, r2.dmgAsset.url]);
+      expect(check.run).not.toHaveBeenCalled();
+      expect(existsSync(check.stage)).toBe(false);
+    }
+    for (const options of [{ fail: "codesign" }, { fail: "spctl" }, { team: "XXXXXXXXXX" }]) {
+      const check = scenario({ r2, ...options });
+      expect(await check.updater.check()).toMatchObject({ status: "manual", reason: "verification", canRestartToUpdate: false });
+      expect(check.updater.state.download).toBeUndefined();
+      expect(existsSync(check.stage)).toBe(false);
+    }
+  });
+
+  it("P5.7 preserves a verified ready R2 stage when R2 times out and falls back to an older GitHub release", async () => {
+    const r2Tag = "v2026.12.28";
+    const r2Version = "2026.1228.0";
+    const r2New = {
+      tag: r2Tag,
+      version: r2Version,
+      commit: "f".repeat(40),
+      date: "2026-12-28",
+      notes: [],
+      dmgAsset: { name, size: dmg.length, url: r2Base + "/releases/" + r2Tag + "/" + name, sha256: sha(dmg) },
+      exeAsset: { name: exe.name, size: 127, url: r2Base + "/desktop/" + exe.name, sha256: "a".repeat(64) },
+    };
+    const oldGithub = JSON.parse(JSON.stringify(release(mac)).replaceAll(tag, "v2026.11.29").replaceAll(version, "2026.1129.0"));
+    let r2Available = true;
+    const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) {
+        if (r2Available) return Response.json(r2New);
+        throw new Error("timeout");
+      }
+      if (url === RELEASES_LATEST_URL) return Response.json(oldGithub);
+      return new Response(dmg);
+    });
+    const run = vi.fn(async (file: string, args: string[]) => {
+      const cmd = path.basename(file);
+      let stdout = "", stderr = "";
+      if (cmd === "hdiutil" && args[0] === "attach") {
+        await mkdir(path.join(args.at(-2)!, bundle));
+      } else if (cmd === "hdiutil" && args[0] === "detach") {
+        await rm(path.join(args.at(-1)!, bundle), { recursive: true, force: true });
+      } else if (cmd === "ditto") {
+        const contents = path.join(args[1]!, "Contents");
+        await mkdir(contents, { recursive: true });
+        await writeFile(path.join(contents, "Info.plist"), "test");
+      } else if (cmd === "plutil") {
+        stdout = (args[1] === "CFBundleIdentifier" ? APP_ID : r2Version) + "\n";
+      } else if (cmd === "codesign" && args[0] === "-dv") {
+        stderr = "Identifier=" + APP_ID + "\nTeamIdentifier=" + signer + "\nAuthority=Developer ID Application: Example (" + signer + ")";
+      }
+      return { stdout, stderr };
+    });
+    const updater = new DesktopUpdater({
+      platform: "darwin", isPackaged: true, currentVersion: "2026.1101.0", execPath, userData, fetch, run,
+    }, () => {}, () => {});
+    const staged = path.join(userData, ".desktop-updates", r2Tag);
+
+    expect(await updater.check()).toMatchObject({ status: "ready", tag: r2Tag, canRestartToUpdate: true });
+    expect(existsSync(staged)).toBe(true);
+
+    r2Available = false;
+    expect(await updater.check()).toMatchObject({ status: "ready", tag: r2Tag, canRestartToUpdate: true });
+    expect(existsSync(staged)).toBe(true);
+  });
   it("refuses a read-only or translocated target before any artifact download", async () => {
     expect(writableApp("/Volumes/Release/" + bundle + "/Contents/MacOS/Mediary Scout")).toBeNull();
     const relocated = path.join(dir, "AppTranslocation", "id", bundle, "Contents", "MacOS", "app");
@@ -158,7 +269,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
       await chmod(target, 0o555);
       const { updater, fetch } = scenario();
       expect(await updater.check()).toMatchObject({ status: "manual", reason: "location", canRestartToUpdate: false });
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
     }
   });
 
@@ -171,7 +282,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
     expect(a).toBe(b);
     expect(a).toMatchObject({ status: "ready", canRestartToUpdate: true, tag });
     expect(JSON.stringify(a)).not.toContain(dir);
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch).toHaveBeenCalledTimes(5);
     expect(states.some(s => s.status === "downloading" && s.percent! > 0 && s.percent! < 100)).toBe(true);
     expect(states.filter(s => s.canRestartToUpdate).map(s => s.status)).toEqual(["ready"]);
     const calls = run.mock.calls;
@@ -230,6 +341,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
   it("distinguishes transient download failures from verification failures", async () => {
     const states: DesktopUpdateState[] = [];
     const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(release(mac));
       return new Response("upstream down", { status: 503 });
     });
@@ -256,6 +368,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
     let downloadCount = 0;
     let currentVersion = version;
     const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(currentRelease);
       downloadCount++;
       return new Response(currentBytes);
@@ -316,6 +429,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
     const started = new Promise<void>(resolve => { dittoStarted = resolve; });
     const detachSignals: Array<AbortSignal | undefined> = [];
     const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(release(mac));
       return new Response(dmg);
     });
@@ -368,6 +482,7 @@ describe.skipIf(process.platform === "win32")("signed macOS staging", () => {
     let currentBytes = dmg;
     let downloadCount = 0;
     const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(currentRelease);
       downloadCount++;
       return new Response(currentBytes);
@@ -620,7 +735,7 @@ it("keeps an opt-out through restart, checks manually without assets and resumes
   const restart = scenario();
   for (const check of [first, restart]) {
     expect(await check.updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
-    expect(check.fetch.mock.calls.map(c => c[0])).toEqual([RELEASES_LATEST_URL]);
+    expect(check.fetch.mock.calls.map(c => c[0])).toEqual([r2Latest, RELEASES_LATEST_URL]);
     expect(check.run).not.toHaveBeenCalled();
     expect(existsSync(check.stage)).toBe(false);
   }
@@ -634,11 +749,12 @@ it("refuses automatic downloads on malformed preference JSON and invokes checked
   await writeFile(file, '{"autoDownloadUpdates":');
   const corrupt = scenario();
   expect(await corrupt.updater.check()).toMatchObject({ status: "manual", reason: "preference", canRestartToUpdate: false });
-  expect(corrupt.fetch.mock.calls.map(c => c[0])).toEqual([RELEASES_LATEST_URL]);
+  expect(corrupt.fetch.mock.calls.map(c => c[0])).toEqual([r2Latest, RELEASES_LATEST_URL]);
 
   await writeFile(file, '{"autoDownloadUpdates":true}');
   const checked = vi.fn();
   const fetch = vi.fn(async (url: string) => {
+    if (url === r2Latest) return new Response(null, { status: 404 });
     if (url === RELEASES_LATEST_URL) return Response.json(release(mac));
     updater.stopAutomaticDownload();
     return new Response(new ReadableStream({
@@ -686,6 +802,7 @@ it("checks autoDownloadUpdates before manifest fetches, cancels in-flight checks
     const manifestRelease = release(installer(name), checksumAsset);
     let updater!: DesktopUpdater;
     const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(manifestRelease);
       if (url === checksumAsset.browser_download_url) {
         sumCalls++;
@@ -750,6 +867,7 @@ it("checks autoDownloadUpdates before manifest fetches, cancels in-flight checks
     let dmgDownloads = 0;
     const noDigestRelease = release({ name, size, browser_download_url: mac.browser_download_url });
     const fetch = vi.fn(async (url: string) => {
+      if (url === r2Latest) return new Response(null, { status: 404 });
       if (url === RELEASES_LATEST_URL) return Response.json(noDigestRelease);
       dmgDownloads++;
       return new Response(dmg);

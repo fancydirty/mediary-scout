@@ -1,23 +1,29 @@
 name: Release Desktop
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2026.09.28)"
+        description: "Date version, e.g. v2026.12.28"
         required: true
+        type: string
       dry_run:
-        description: "Build the branch selected in Run workflow, not the tag's commit. The tag only sets the version number and which release-notes file to check. Does not publish a Release."
+        description: "Build and check artifacts only. No publishing."
+        type: boolean
+        default: false
+      publish_r2:
+        description: "Publish the signed DMG and checked EXE to mediary-releases"
+        type: boolean
+        default: true
+      publish_github_release:
+        description: "P6 only. Publish a public GitHub Release for an existing lightweight tag."
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-# Releases publish one at a time. If tags are pushed faster than a release takes (~40 min), only the newest waiting one runs, so the newest tag ends up as Latest.
+# One writer for the desktop manifest.
 concurrency:
   group: release-desktop
   cancel-in-progress: false
@@ -37,40 +43,49 @@ jobs:
       - name: Resolve tag and commit
         id: resolve
         env:
-          EVENT: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
+          PUBLISH_R2: ${{ inputs.publish_r2 }}
+          PUBLIC: ${{ inputs.publish_github_release }}
           DRY_RUN: ${{ inputs.dry_run }}
+          P6_UNLOCKED: ${{ vars.MEDIARY_P6_PUBLIC_RELEASE_UNLOCKED }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="$INPUT_TAG"; else TAG="$GITHUB_REF_NAME"; fi
-          if ! printf '%s' "$TAG" | grep -Eq '^v20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(\.([2-9]|[1-9][0-9]+))?$'; then
-            echo "::error::$TAG is not a release tag (vYYYY.MM.DD or vYYYY.MM.DD.N)"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(\.([2-9]|[1-9][0-9]+))?$ || ${#TAG} -gt 32 ]]; then
+            echo "::error::Invalid release tag"
             exit 1
           fi
-          # GNU date rejects a day that does not exist; a rollover would print a different date.
-          YYYY=${TAG:1:4} MM=${TAG:6:2} DD=${TAG:9:2}
-          if [ "$(date -u -d "$YYYY-$MM-$DD" +%F 2>/dev/null || true)" != "$YYYY-$MM-$DD" ]; then
-            echo "::error::$TAG is not a release tag (vYYYY.MM.DD or vYYYY.MM.DD.N)"
+          DAY="${TAG:1:4}-${TAG:6:2}-${TAG:9:2}"
+          test "$(date -u -d "$DAY" +%F)" = "$DAY"
+          if [[ "$PUBLIC" = true && "$DRY_RUN" != true && "$P6_UNLOCKED" != "1" ]]; then
+            echo "::error::Stage P6 public GitHub Release is locked until MEDIARY_P6_PUBLIC_RELEASE_UNLOCKED=1"
             exit 1
           fi
-          # A dry run builds the dispatched branch, which has no tag. A real release's ref must
-          # point at a commit: an annotated tag is invisible to the 「更新」 feed.
-          if [ "$DRY_RUN" != "true" ]; then
-            TYPE=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.type)
-            if [ "$TYPE" != "commit" ]; then
-              echo "::error::$TAG is an annotated tag. Release tags must be lightweight: git tag -d $TAG && git push origin :refs/tags/$TAG, then git tag $TAG <commit> && git push origin $TAG"
+          if [[ ( "$PUBLISH_R2" = true || "$PUBLIC" = true ) && "$DRY_RUN" != true ]]; then
+            if [[ "$GITHUB_REF_NAME" != "feat/mediary-2" && "$GITHUB_REF_NAME" != "main" ]]; then
+              echo "::error::Publishing is only allowed from feat/mediary-2 or main (got $GITHUB_REF_NAME)"
               exit 1
             fi
           fi
-          # A dry run builds the dispatched branch; a release builds the tag.
-          if [ "$DRY_RUN" = "true" ]; then REF="$GITHUB_SHA"; else REF="$TAG"; fi
+          # A version label for R2 or a rehearsal does not require or create a public tag.
+          REF="$GITHUB_SHA"
+          if [[ "$PUBLIC" = true && "$DRY_RUN" != true ]]; then
+            REF=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq 'select(.object.type == "commit") | .object.sha')
+            [[ "$REF" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::A lightweight release tag is required"; exit 1; }
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "Building $TAG from $REF"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ steps.resolve.outputs.ref }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node --test --test-concurrency=1 scripts/r2-publish.test.mjs
 
       - name: Require release notes
         env:
@@ -90,11 +105,12 @@ jobs:
     needs: preflight
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -179,15 +195,16 @@ jobs:
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         run: |
           KC="$RUNNER_TEMP/build.keychain-db"
+          umask 077
           KC_PASS=$(uuidgen)
-          echo "$MAC_CERT_P12_BASE64" | base64 -D -o /tmp/cert.p12
+          echo "$MAC_CERT_P12_BASE64" | base64 -D -o "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "$KC_PASS" "$KC"
           security unlock-keychain -p "$KC_PASS" "$KC"
           security set-keychain-settings -t 3600 -u "$KC"
-          security import /tmp/cert.p12 -k "$KC" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
           security list-keychains -s "$KC"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC"
-          rm /tmp/cert.p12
+          rm "$RUNNER_TEMP/cert.p12"
 
       - name: Package + sign + notarize DMG
         env:
@@ -254,8 +271,14 @@ jobs:
           [ -n "$found" ] || { echo "::error::no .dmg named with $APP_VERSION"; exit 1; }
           echo "STAMP OK: $GOT_VERSION $GOT_COMMIT"
 
+      - name: Remove temporary Apple credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          if [[ -f "$RUNNER_TEMP/build.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/build.keychain-db"; fi
+
       - name: Upload DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
           path: apps/desktop/dist-app/*.dmg
@@ -266,11 +289,12 @@ jobs:
     needs: preflight
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -308,6 +332,9 @@ jobs:
           Write-Host "Downloading $url"
           $tmpFile = Join-Path $env:TEMP "bsq.tar.gz"
           Invoke-WebRequest -Uri $url -OutFile $tmpFile
+          if ((Get-FileHash $tmpFile -Algorithm SHA256).Hash -ne "ef294bd3bc46ed90ecc544de43a833d7e0eef78b1cfba2369bbdc5670c1fa78a") {
+            throw "Unexpected Windows SQLite prebuild digest"
+          }
           $extractDir = Join-Path $env:TEMP "bsq-extract"
           New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
           tar -xzf $tmpFile -C $extractDir
@@ -382,7 +409,8 @@ jobs:
           $installer = Get-ChildItem -Path "apps/desktop/dist-app" -Filter "*.exe" | Select-Object -First 1
           if (-not $installer) { throw "no installer exe found in dist-app" }
           Write-Host "Installing $($installer.FullName)"
-          Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
           # electron-builder's per-user NSIS always installs under
           # LOCALAPPDATA\Programs — bounded-depth search there only; if the
           # install location ever changes this fails loud and we update it.
@@ -433,7 +461,7 @@ jobs:
           Write-Host "STAMP OK: $productVersion $got"
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-installer
           path: apps/desktop/dist-app/*.exe
@@ -448,37 +476,23 @@ jobs:
   release:
     needs: [preflight, build-macos, build-windows]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Compose release notes
-        env:
-          TAG: ${{ needs.preflight.outputs.tag }}
-        run: |
-          BODY="$RUNNER_TEMP/release-body.md"
-          # The Release title carries the version: drop the file's "# vYYYY.MM.DD" heading.
-          sed '1{/^# /d;}' "release-notes/$TAG.md" > "$BODY"
-          cat >> "$BODY" <<'EOF'
-
-          ---
-
-          **桌面版**：macOS（Apple 芯片）下载 `.dmg`，Windows 下载 `.exe`。覆盖安装，数据和设置都会保留。
-
-          **Docker 自部署**：按[升级说明](https://github.com/fancydirty/mediary-scout/blob/main/docs/deploy.md#升级)更新。
-          EOF
-          cat "$BODY"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
 
       - name: Download platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Hash final signed DMG and Windows installer
+      - name: Normalize and check both platform artifacts
         working-directory: dist
         run: |
           set -euo pipefail
@@ -502,14 +516,136 @@ jobs:
             echo "::error::Expected exactly 1 .exe artifact, found ${#exes[@]}: ${exes[*]-none}"
             exit 1
           fi
-          sha256sum -- "${dmgs[0]}" "${exes[0]}" > SHA256SUMS.txt
+
+      - name: Stage R2 distribution and checksums
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          node scripts/publish-r2-release.mjs --dry-run --tag "$TAG" --commit "$(git rev-parse HEAD)" \
+            --dmg dist/*.dmg --exe dist/*.exe --out "$RUNNER_TEMP/r2-stage"
+
+      - name: Check staged digests
+        working-directory: dist
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          cp "$RUNNER_TEMP/r2-stage/releases/$TAG/SHA256SUMS.txt" .
           sha256sum --check SHA256SUMS.txt
+
+      - name: Publish desktop installers and update manifest to R2
+        if: ${{ inputs.publish_r2 && !inputs.dry_run }}
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node scripts/publish-r2-release.mjs --upload --transport s3 --tag "$TAG" --commit "$(git rev-parse HEAD)" \
+            --dmg dist/*.dmg --exe dist/*.exe --out "$RUNNER_TEMP/r2"
+          rm -rf "$RUNNER_TEMP/r2-stage"
+          mv "$RUNNER_TEMP/r2" "$RUNNER_TEMP/r2-stage"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-distribution
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/r2-stage/desktop/latest.json
+            ${{ runner.temp }}/r2-stage/upload-plan.json
+            ${{ runner.temp }}/r2-stage/releases/*/SHA256SUMS.txt
+
+      - name: Verify mobile and TV assets before public release
+        if: ${{ inputs.publish_github_release && !inputs.dry_run }}
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          EXPECTED_CERT_SHA256: ${{ vars.MEDIARY_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ ! -x "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found on runner"
+            exit 1
+          fi
+          sed '1{/^# /d;}' "release-notes/$TAG.md" > dist/release-body.md
+          cd dist
+          for key in mobile/Mediary-Android-arm64.apk tv/Mediary-TV.apk; do
+            name=${key##*/}
+            manifest=${key%/*}/manifest.json
+            meta="$RUNNER_TEMP/$name.json"
+            test "$(curl -fsS --max-time 30 --max-filesize 16383 -w '%{http_code}' -o "$meta" "https://updates.mediaryscout.app/$manifest")" = 200
+            if [[ "$key" = mobile/* ]]; then
+              prop='.channels["android-direct"]'
+              url=$(jq -er "$prop.releaseUrl" "$meta")
+              [[ "$url" =~ ^https://updates\.mediaryscout\.app/mobile/(Mediary-Android-arm64\.apk|releases/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}/[a-zA-Z0-9]([a-zA-Z0-9_.-]|%20){0,175}\.apk)$ ]]
+            else
+              prop=''
+              url=$(jq -er .apkUrl "$meta")
+              [[ "$url" =~ ^https://updates\.mediaryscout\.app/(tv/Mediary-TV\.apk|releases/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}/[a-zA-Z0-9]([a-zA-Z0-9_.-]|%20){0,175}\.apk)$ ]]
+              test "$(jq -er .packageName "$meta")" = "com.mediary.tv"
+            fi
+            size=$(jq -er "$prop.sizeBytes" "$meta")
+            digest=$(jq -er "$prop.sha256" "$meta")
+            [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+            test "$(curl -fsS --max-time 300 --max-filesize "$size" -w '%{http_code}' -o "$name" "$url")" = 200
+            test "$(stat -c %s "$name")" = "$size"
+            report=$("$APKSIGNER" verify --print-certs --verbose "$name")
+            grep -Eq '^Verified using v[23](\.[0-9]+)? scheme .*: true$' <<< "$report"
+            if grep -Eqi 'certificate DN:[[:space:]]*.*CN[[:space:]]*=[[:space:]]*"?Android Debug\b' <<< "$report" || \
+               grep -Eqi 'certificate SHA-256 digest:[[:space:]]*fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c\b' <<< "$report"; then
+              echo "::error::$name is signed with Android Debug certificate"
+              exit 1
+            fi
+            signers=$(grep -Eoi 'certificate SHA-256 digest:[[:space:]]*[a-f0-9]{64}' <<< "$report" | awk '{print tolower($NF)}' || true)
+            test -n "$signers"
+            if [[ -n "${EXPECTED_CERT_SHA256:-}" ]]; then
+              expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+              [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || { echo "::error::Invalid MEDIARY_ANDROID_CERT_SHA256"; exit 1; }
+              while IFS= read -r signer; do
+                if [[ "$signer" != "$expected" ]]; then
+                  echo "::error::$name signer digest $signer does not match expected $expected"
+                  exit 1
+                fi
+              done <<< "$signers"
+            fi
+            printf '%s  %s\n' "$digest" "$name" >> SHA256SUMS.txt
+          done
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        if: ${{ inputs.publish_github_release && !inputs.dry_run }}
+        with:
+          name: public-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The build and R2 jobs do not receive a write-capable GitHub token.
+  public-release:
+    needs: [preflight, release]
+    if: ${{ inputs.publish_github_release && !inputs.dry_run && vars.MEDIARY_P6_PUBLIC_RELEASE_UNLOCKED == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: public-release
+          path: dist
+      - name: Recheck tag and package hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.ref }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq 'select(.object.type == "commit") | .object.sha')" = "$COMMIT"
+          cd dist && sha256sum --check SHA256SUMS.txt
 
       # A newly created Release becomes Latest unless we say otherwise. Re-publishing an
       # older tag must not steal Latest from a newer date release.
       - name: Decide whether this release is Latest
         id: latest
-        if: ${{ !inputs.dry_run }}
+        if: ${{ inputs.publish_github_release && !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -525,17 +661,19 @@ jobs:
           echo "make_latest=$MAKE_LATEST (current: ${CURRENT:-none})"
           echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
 
-      - name: Upload DMG + installer to GitHub Release
-        if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v2
+      - name: Publish verified desktop, Android and TV installers to GitHub
+        if: ${{ inputs.publish_github_release && !inputs.dry_run }}
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
           name: 巡影 ${{ needs.preflight.outputs.tag }}
-          body_path: ${{ runner.temp }}/release-body.md
+          body_path: dist/release-body.md
           make_latest: ${{ steps.latest.outputs.make_latest }}
           files: |
             dist/*.dmg
             dist/*.exe
+            dist/Mediary-Android-arm64.apk
+            dist/Mediary-TV.apk
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: false

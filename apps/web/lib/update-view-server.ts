@@ -1,5 +1,5 @@
 import { readBuildCommit } from "./deployment-update-server";
-import { fetchCommitRelation, fetchLatestDesktopRelease, fetchReleaseFeed } from "./release-feed-server";
+import { fetchCommitRelation, fetchLatestDesktopRelease, fetchReleaseFeed, type ReleaseEntry } from "./release-feed-server";
 import { buildUpdateView, desktopDownload, desktopFeed, desktopView, type UpdateView } from "./update-state";
 import { getUpdaterStatus, isUpdaterInstalled, servingRepoCommit } from "./updater-client";
 import { resolveIsDesktop } from "./workflow-runtime";
@@ -25,7 +25,16 @@ export async function loadUpdateView(options: { updaterStatus?: boolean } = {}):
   // with a checkout left to restore, the folder may be on the new tag. No status (asked
   // not to fetch it, desktop, or no answer) means the version is unknown.
   const currentCommit = buildCommit ?? servingRepoCommit(updater);
-  const feed = desktop && published ? desktopFeed(releases, published.tag) : releases;
+  // Docker installs from Git tags. An R2-only desktop release can appear
+  // in the changelog, but must never trigger a NAS checkout or daily update.
+  let feed: ReleaseEntry[];
+  if (!desktop) {
+    feed = releases.filter(release => !release.desktopOnly);
+  } else if (published) {
+    feed = desktopFeed(releases, published.tag);
+  } else {
+    feed = releases;
+  }
   const newest = feed[0];
   const tagged = feed.some((release) => release.commit === currentCommit);
   const relation =
@@ -33,7 +42,15 @@ export async function loadUpdateView(options: { updaterStatus?: boolean } = {}):
   const built = buildUpdateView({ currentCommit, feed, updater, relation });
   // Tells an old compose file (run deploy.sh once) apart from an updater that is down.
   const view = { ...built, updaterInstalled: updater !== null || (!desktop && (await isUpdaterInstalled())) };
-  if (!desktop) return view;
+  if (!desktop) {
+    return {
+      ...view,
+      releases: releases.map(release => ({
+        ...release,
+        isCurrent: view.current.tag !== null && release.tag === view.current.tag,
+      })),
+    };
+  }
   const settled = desktopView(view, published);
   return published && settled.available ? { ...settled, download: desktopDownload(published, process.platform) } : settled;
 }

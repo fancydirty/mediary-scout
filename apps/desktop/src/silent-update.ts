@@ -11,11 +11,10 @@ import { promisify } from "node:util";
 import { APP_ID } from "./app-identity.js";
 import { appVersionFromTag, isNewerAppVersion } from "./release-version.js";
 import {
-  isReleaseAsset, parseLatestRelease, RELEASES_LATEST_URL,
+  isReleaseAsset, isR2ReleaseAsset, MAX_INSTALLER_BYTES, parseLatestRelease, parseR2Release, readR2Manifest, RELEASES_LATEST_URL,
   type DesktopUpdateState, type LatestRelease, type ReleaseAsset,
 } from "./update-check.js";
 
-const MAX_DMG_BYTES = 1024 ** 3;
 const APP_NAME = "Mediary Scout.app";
 const CDN_HOSTS = new Set(["release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"]);
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -39,6 +38,8 @@ export interface PreparedUpdate {
   requirement: string;
   assetSha256?: string;
   assetSize?: number | null;
+  download?: NonNullable<DesktopUpdateState["download"]>;
+  fromR2?: boolean;
 }
 
 class UpdateFailure extends Error {
@@ -71,19 +72,21 @@ function allowedCdn(url: string) {
 }
 
 async function fetchAsset(runtime: UpdateRuntime, tag: string, asset: ReleaseAsset, max: number) {
-  requireUpdate(isReleaseAsset(tag, asset.name, asset.url) && (asset.size ?? 0) <= max, "Invalid release asset");
+  const r2 = isR2ReleaseAsset(tag, asset);
+  requireUpdate((r2 || isReleaseAsset(tag, asset.name, asset.url)) && (asset.size ?? 0) <= max, "Invalid release asset");
   const options: RequestInit = { credentials: "omit", cache: "no-store", redirect: "manual",
-    signal: AbortSignal.timeout(max === MAX_DMG_BYTES ? 15 * 60_000 : 15_000) };
+    signal: AbortSignal.timeout(max === MAX_INSTALLER_BYTES ? 15 * 60_000 : 15_000) };
   let response = await runtime.fetch(asset.url, options);
   // GitHub release downloads use a short-lived redirect to the asset CDN.
   if ([301, 302, 303, 307, 308].includes(response.status)) {
     await response.body?.cancel();
     const location = response.headers.get("location");
-    requireUpdate(location && allowedCdn(location), "Untrusted release redirect");
+    requireUpdate(!r2 && location && allowedCdn(location), "Untrusted release redirect");
     response = await runtime.fetch(location, { ...options, redirect: "error" });
   }
-  if (response.status !== 200 || !response.body || (response.url && response.url !== asset.url && !allowedCdn(response.url))) {
-    const trustedUrl = !response.url || response.url === asset.url || allowedCdn(response.url);
+  const trustedUrl = r2 ? !response.redirected && (!response.url || response.url === asset.url)
+    : !response.url || response.url === asset.url || allowedCdn(response.url);
+  if (response.status !== 200 || !response.body || !trustedUrl) {
     await response.body?.cancel();
     throw new UpdateFailure(trustedUrl ? "download" : "verification", trustedUrl ? "Release asset unavailable" : "Untrusted release redirect");
   }
@@ -243,12 +246,17 @@ async function prepare(runtime: UpdateRuntime, release: LatestRelease, targetApp
   try {
     const asset = await dmgWithChecksum(runtime, release);
     const file = path.join(stage, asset.name);
-    const response = await fetchAsset(runtime, tag, asset, MAX_DMG_BYTES);
-    await pipeline(chunks(response, MAX_DMG_BYTES, asset, progress),
+    const response = await fetchAsset(runtime, tag, asset, MAX_INSTALLER_BYTES);
+    await pipeline(chunks(response, MAX_INSTALLER_BYTES, asset, progress),
       createWriteStream(file, { flags: "wx", mode: 0o600, flush: true }));
     requireUpdate(!signal?.aborted, "Update cancelled", "download");
     phase = "verification";
     verifying();
+    // The R2 pipeline staples both the DMG and the app. Gatekeeper is available
+    // on end-user Macs without installing the Xcode command-line tools.
+    if (isR2ReleaseAsset(tag, asset)) {
+      await run("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", file], signal);
+    }
     await extractBundle(run, file, stagedApp, signal);
     await rm(file);
     const requirement = await verifyBundle(runtime, targetApp, stagedApp, version, signal);
@@ -318,8 +326,13 @@ export class DesktopUpdater {
     const r: UpdateRuntime = { ...this.runtime, fetch: (url, init) =>
       this.runtime.fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, closing]) : closing }) };
     this.set({ status: "checking", canRestartToUpdate: false });
-    let release: LatestRelease | null;
-    try {
+    // Fallback is confined to metadata. A failed asset hash/signature must
+    // never turn into another download from a different release.
+    let fromFallback = false;
+    let release: LatestRelease | null = await readR2Manifest(r.fetch).then(parseR2Release).catch(() => null);
+    if (closing.aborted) return this.current;
+    if (!release) try {
+      fromFallback = true;
       const response = await r.fetch(RELEASES_LATEST_URL, { signal: AbortSignal.timeout(10_000), credentials: "omit",
         cache: "no-store", redirect: "error", headers: { accept: "application/vnd.github+json",
           "user-agent": "mediary-scout-desktop/" + r.currentVersion } });
@@ -328,6 +341,20 @@ export class DesktopUpdater {
       requireUpdate(release, "Incomplete release", "download");
     } catch {
       return this.set({ status: "error", canRestartToUpdate: false });
+    }
+    if (
+      fromFallback &&
+      previous?.fromR2 &&
+      isNewerAppVersion(previous.version, r.currentVersion) &&
+      isNewerAppVersion(previous.version, release.version) &&
+      await stageExists(previous.stagedApp)
+    ) {
+      return this.set({
+        tag: previous.tag,
+        ...(previous.download ? { download: previous.download } : {}),
+        status: "ready",
+        canRestartToUpdate: true,
+      });
     }
     if (!isNewerAppVersion(release.version, r.currentVersion)) {
       if (previous) {
@@ -407,10 +434,14 @@ export class DesktopUpdater {
         await removeStage(path.dirname(previous.stagedApp)).catch(() => {});
       }
       this.set({ ...info, status: "downloading" });
-      this.prepared = await prepare(transferRuntime, release, target,
-        percent => this.set({ ...info, status: "downloading", percent }),
-        () => this.set({ ...info, status: "verifying" }),
-        signal);
+      this.prepared = {
+        ...await prepare(transferRuntime, release, target,
+          percent => this.set({ ...info, status: "downloading", percent }),
+          () => this.set({ ...info, status: "verifying" }),
+          signal),
+        download: info.download,
+        fromR2: !fromFallback,
+      };
       if (transfer.signal.aborted) {
         const stage = path.dirname(this.prepared.stagedApp);
         this.prepared = undefined;

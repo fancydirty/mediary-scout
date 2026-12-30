@@ -56,6 +56,7 @@ it.each([["quick", "手机还没装巡影？", "Android"], ["tv", "电视还没�
     expect(html).toContain(text);
     expect(html).toContain(platform);
     expect(html).not.toMatch(/iPhone|iOS|App Store|TestFlight/);
+    if (screen === "tv") expect(html).toContain('href="https://updates.mediaryscout.app/tv/Mediary-TV.apk"');
   },
 );
 
@@ -63,6 +64,10 @@ it("P5.6 offers just the four approved platforms in the device sheet", () => {
   enter("standalone", "downloads");
   const html = renderToStaticMarkup(createElement(SyncDialogs));
   for (const label of ["下载客户端", "macOS", "Windows", "Android", "Android TV"]) expect(html).toContain(label);
+  for (const field of ["desktop/Mediary-Scout-macOS-arm64.dmg", "desktop/Mediary-Scout-Windows-x64.exe",
+    "mobile/Mediary-Android-arm64.apk", "tv/Mediary-TV.apk"]) expect(html).toContain(`href="https://updates.mediaryscout.app/${field}"`);
+  for (const label of ["下载 DMG", "下载 EXE", "下载 APK"]) expect(html).toContain(label);
+  expect(html).not.toMatch(/releases\/latest|查看发布页|<a [^>]*(?:target=|\sdownload\b)/);
   expect(html).not.toMatch(/iPhone|iOS|App Store|TestFlight|<select|\/api\/sync\//);
 });
 
@@ -70,5 +75,7 @@ it("P5.6 offers desktop and phone clients for restricted Web playback without a 
   const { PlaybackDownloads } = await import("./client-downloads");
   const html = renderToStaticMarkup(createElement(PlaybackDownloads));
   for (const label of ["macOS", "Windows", "Android"]) expect(html).toContain(label);
+  expect(html.match(/href="https:\/\/updates\.mediaryscout\.app\//g)).toHaveLength(3);
+  expect(html).not.toMatch(/releases\/latest|查看发布页|target=|\sdownload\b/);
   expect(html).not.toMatch(/Android TV|iPhone|iOS|TestFlight|ticket=|\/emby\//);
 });

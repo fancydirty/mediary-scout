@@ -984,9 +984,9 @@ function registerUpdateIpcHandlers() {
   }, latest => {
     lastUpdateCheckAt = Date.now();
     const notice = decideUpdateNotice({ latest, currentVersion: app.getVersion(), notifiedTag: readNotifiedTag() });
-    offeredUpdate = notice.offer;
+    offeredUpdate = updater.state.reason === "verification" ? null : notice.offer;
     refreshTray();
-    if (updater.state.status === "manual" && updater.state.reason !== "verification" && notice.notify && notice.offer) {
+    if (updater.state.status === "manual" && updater.state.reason !== "verification" && updater.state.download?.file && notice.notify && notice.offer) {
       showUpdateNotification(notice.offer);
     }
   });
@@ -1042,7 +1042,11 @@ async function applyDesktopUpdate() {
 function showUpdateNotification(update: LatestRelease): void {
   if (!Notification.isSupported()) return;
   updateNotification = new Notification({ title: "巡影有新版本", body: `${update.tag} 已发布，点这里查看和下载。` });
-  updateNotification.on("click", () => void shell.openExternal(update.pageUrl).catch(() => undefined));
+  updateNotification.on("click", () => {
+    if (offeredUpdate?.tag === update.tag && updater.state.status === "manual" && updater.state.download?.file) {
+      void shell.openExternal(updater.state.download.url).catch(() => undefined);
+    }
+  });
   updateNotification.show();
   writeNotifiedTag(update.tag);
 }

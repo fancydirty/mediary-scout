@@ -141,7 +141,8 @@ export function UpdateTab({ view, desktop, autoUpdate, manager = true }: {
   const status = updateStatusLabel({ running, recovery, available, status: view.status });
   return <section id="system-update"><ActiveSettingsContent persist>
     <div className="setting-heading between"><h2>系统与更新</h2><small>{desktop ? "桌面版" : "自部署版"}</small></div>
-    {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={available} download={view.download} /> : <>
+    {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={available} download={view.download}
+      platform={process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : null} /> : <>
       <ReleaseBanner version={view.current.label} status={status}>
         {renderUpdateBannerAction({ manager, updater, running, recovery, available, needsInstall })}
       </ReleaseBanner>

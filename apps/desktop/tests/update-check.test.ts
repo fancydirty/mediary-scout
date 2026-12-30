@@ -3,7 +3,6 @@ import {
   decideUpdateNotice,
   parseLatestRelease,
   PUBLIC_RELEASE_NOTES_PAGE,
-  PUBLIC_RELEASES_LATEST_PAGE,
   RELEASES_REPO,
   shouldCheckForUpdate,
   UPDATE_CHECK_INTERVAL_MS,
@@ -57,7 +56,6 @@ describe("parseLatestRelease", () => {
       tag_name: "v2026.10.02",
       assets: [{ ...asset("a.dmg"), digest: 123 }, asset("a.exe")],
     })).toBeNull();
-    expect(PUBLIC_RELEASES_LATEST_PAGE).toBe(`https://github.com/${RELEASES_REPO}/releases/latest`);
     expect(PUBLIC_RELEASE_NOTES_PAGE).toBe(`https://github.com/${RELEASES_REPO}/tree/main/release-notes`);
   });
 });

@@ -216,7 +216,7 @@ it("treats an unreachable release manifest as offline/error, never as expired, u
     userData: "/tmp/unused-manifest-unreachable",
     currentVersion: "2026.1201.0",
     fetch: async url => {
-      expect(url).toBe(RELEASES_LATEST_URL);
+      expect([RELEASES_LATEST_URL, "https://updates.mediaryscout.app/desktop/latest.json"]).toContain(url);
       throw new TypeError("fetch failed");
     },
   }, () => {}, () => {});

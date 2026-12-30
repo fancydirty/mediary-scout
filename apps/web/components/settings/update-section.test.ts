@@ -55,7 +55,8 @@ describe("UpdateTab on desktop", () => {
   it("offers a one-click download of this platform's installer, and says how to install it", () => {
     const html = render({ desktop: true, view: view({ available: newer, status: "available", download: { url: DMG, file: "dmg" } }) });
     expect(html).toContain(`href="${DMG}"`);
-    expect(html).toContain("下载新版本");
+    expect(html).toContain("下载 DMG");
+    expect(html).not.toContain('target="_blank"');
     expect(html).toContain("先从菜单栏图标退出巡影，再把新版拖进「应用程序」替换");
   });
 
@@ -66,23 +67,27 @@ describe("UpdateTab on desktop", () => {
     });
     expect(html).toContain("下载后运行安装包，它会先关掉正在运行的巡影再安装");
     expect(html).toContain("Windows 安装包尚未签名，请手动下载");
+    expect(html).toContain("下载 EXE");
     expect(html).not.toContain("重启并完成更新");
   });
 
   it("shows nothing extra when already on the newest release", () => {
     const html = render({ desktop: true, view: view({}) });
-    expect(html).not.toContain("下载新版本");
+    expect(html).not.toMatch(/下载 (DMG|EXE)/);
     expect(html).not.toContain("releases/latest");
   });
 
-  it("points to the release page when it cannot tell", () => {
-    expect(render({ desktop: true, view: view({ status: "offline" }) })).toContain("releases/latest");
-    expect(render({ desktop: true, view: view({ status: "unknown" }) })).toContain("releases/latest");
+  it("P5.7 offers an installer directly when the version cannot be determined", () => {
+    for (const status of ["offline", "unknown"] as const) {
+      const html = render({ desktop: true, view: view({ status }) });
+      expect(html).toContain("https://updates.mediaryscout.app/desktop/");
+      expect(html).not.toMatch(/releases\/latest|查看发布页|target="_blank"/);
+    }
   });
 
   it("never shows the desktop download on a Docker instance", () => {
     const html = render({ desktop: false, view: view({ available: newer, status: "available" }) });
-    expect(html).not.toContain("下载新版本");
+    expect(html).not.toMatch(/下载 (DMG|EXE)/);
     expect(html).not.toContain("releases/latest");
   });
 
@@ -309,7 +314,8 @@ describe("UpdateTab one-click update", () => {
         updater: updater({ phase: "idle", finishedAt: FINISHED }),
       }),
     });
-    expect(html).toContain("下载新版本");
+    expect(html).toContain("下载 DMG");
+    expect(html).not.toContain('target="_blank"');
     expect(html).toContain("先从菜单栏图标退出巡影，再把新版拖进「应用程序」替换");
     expect(html).not.toContain(UPDATE_BUTTON);
     expect(html).not.toContain("检查更新");
@@ -416,7 +422,7 @@ it("shows pause and direct recovery for the failing release while blocking the p
   expect(recoveringPaused).not.toContain("点「立即更新」重试并恢复");
 });
 
-it("keeps the manual releases fallback link alongside retry when a desktop update check fails", async () => {
+it("keeps a direct installer link alongside retry when a desktop update check fails", async () => {
   const bridge = {
     isDesktop: true, supportsVerifiedUpdates: true,
     onDesktopUpdateState: vi.fn(() => () => undefined),
@@ -451,8 +457,8 @@ it("keeps the manual releases fallback link alongside retry when a desktop updat
     vi.restoreAllMocks();
     const html = renderToStaticMarkup(source);
     expect(html).toContain("重新检查");
-    expect(html).toContain("查看发布页");
-    expect(html).toContain("releases/latest");
+    expect(html).toContain("https://updates.mediaryscout.app/desktop/");
+    expect(html).not.toMatch(/查看发布页|releases\/latest|target="_blank"/);
     if (typeof cleanup === "function") cleanup();
   } finally { vi.unstubAllGlobals(); vi.restoreAllMocks(); }
 });
