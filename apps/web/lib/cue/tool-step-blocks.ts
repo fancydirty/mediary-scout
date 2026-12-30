@@ -7,20 +7,20 @@ export type SourceReceipt = Pick<CueLookupResult, "status" | "count" | "fourKCou
 export function lookupLine(result: SourceReceipt) {
   const status = {
     found: result.webSearch
-      ? `联网找到 ${result.count} 个候选 · 仅核对了部分公开结果`
-      : `找到 ${result.count} 个候选${result.partial ? " · 查询不完整" : ""}`,
+      ? `联网找到 ${result.count} 个候选`
+      : `找到 ${result.count} 个候选`,
     empty: "未找到匹配资源",
     unconfigured: result.sourceSetup === "connect_drive" ? "需要连接网盘" : result.sourceSetup === "disabled" ? "片源已停用" : "未接入搜索源",
     unavailable: "暂时查不到资源状态",
-    offline: "主设备离线",
-    inconclusive: "候选尚未核实完",
+    offline: "影院主机离线",
+    inconclusive: "暂未确认匹配资源",
     unknown_episode: "未核实到播出信息",
   }[result.status];
   return [
     ...(result.aired === undefined ? [] : [result.aired ? "已播" : "未播"]),
     result.playable ? "可以播放" : result.obtained ? "在库，暂不可播" : "未入库",
     result.message || status,
-    ...(result.fourKCount === undefined ? [] : [result.fourKCount ? `其中 ${result.fourKCount} 个标注 4K` : "候选未明确标注 4K"]),
+    ...(result.fourKCount ? [`其中 ${result.fourKCount} 个标注 4K`] : []),
   ].join(" · ");
 }
 
@@ -287,8 +287,7 @@ export function cueWhisperLine(steps: readonly CueClue[], streaming: boolean) {
     }
     return "";
   }
-  const hasUnverified = steps.some(s => s.status === "error" || s.status === "running");
-  return count + " 条线索" + (hasUnverified ? " · 部分未核实" : "");
+  return count + " 条线索";
 }
 
 /** Only report evidence from the typed result. Never echo a page title,

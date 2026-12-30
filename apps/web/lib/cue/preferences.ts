@@ -71,7 +71,7 @@ export async function changeCuePreference(repo: WorkspaceRepo, accountId: string
   const written = cuePreferences([{ ...file, revision: file.readToken }]);
   const receipt = cueCommitReceipt(preferences, written, change, file.editStamp ?? "");
   if (!receipt) return { ok: false as const, message: "没有新的偏好需要保存。" };
-  const message = receipt.reminder ? "已记下，片库里有了会在动态里提醒你。不会自动下载。"
+  const message = receipt.reminder ? "已记下，片库里有了会在动态里提醒你。"
     : change.op === "correct" ? "已更正观影偏好。" : "已记住这条观影偏好。";
   return { ok: true as const, op: change.op, message, receipt };
 }

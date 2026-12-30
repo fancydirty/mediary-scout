@@ -448,7 +448,7 @@ export function buildMovieReport(
     titleName,
     seasonLabel: null,
     status: "acquired",
-    lines: subtitleFallback ? ["已获取入库", "⚠️ 可能无中文字幕(兜底)"] : ["已获取入库"],
+    lines: subtitleFallback ? ["已获取入库", "⚠️ 可能无中文字幕"] : ["已获取入库"],
     newlyObtained: [],
     realMissing: [],
     ...sizeFields(size ?? {}),

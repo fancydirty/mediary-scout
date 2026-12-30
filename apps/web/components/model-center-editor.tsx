@@ -465,14 +465,14 @@ export function ModelCenterEditor({
   }
 
   const hintText = needsChoice
-    ? "服务地址已变，请重新填写或清除密钥与请求头。"
+    ? "服务地址已变更，请重新填写或清除密钥与请求头。"
     : invalidHeaders && !headerValidation.ok
       ? headerValidation.error
       : manual.trim()
-        ? "点击加号将模型 ID 加入列表。"
+        ? "请按回车将刚填写的模型加入上方列表。"
         : !active.length
           ? "请勾选至少一个模型。"
-          : "测试会消耗少量额度";
+          : "";
 
   return <CompanionDialog
     className="provider-edit"
@@ -485,7 +485,7 @@ export function ModelCenterEditor({
       {notice ? <p className="notice warn" role="status">{notice}</p> :
         !feedback && (passed && saved && !dirty ? <div className="probe-ok" role="status"><span className="state"><i />连接正常</span>
           <small>{active.length} 个可用</small></div> :
-        <small className="probe-note">{hintText}</small>)}
+        hintText ? <small className="probe-note">{hintText}</small> : null)}
       <div className="actions">
         {saved && <button type="button" className="icon remove-provider" aria-label="移除服务商"
           disabled={locked || used} title={used ? "使用中，请先切换当前模型或对应用途" : "移除服务商"}
@@ -531,7 +531,7 @@ export function ModelCenterEditor({
         <div className="credential"><KeyRound size={17} /><div>
           <b>{credential === "clear" ? "保存后清除密钥" : newKey ? "使用新密钥" : same && saved?.hasApiKey ? "••••　••••　已保存" :
             preset.keyOptional || custom ? "可不填密钥" : "尚未设置密钥"}</b>
-          <small>{needsChoice ? "地址已变化，原密钥不会带到新地址。" : "仅显示状态，原密钥不会回填。"}</small>
+          {needsChoice ? <small>服务地址已变更，原密钥不会带到新地址。</small> : null}
         </div>
           {credential !== "keep" && <Button size="sm" variant="ghost" className="button slim" onClick={() => changeKey("keep")}>撤销</Button>}
           {!newKey && <Button size="sm" variant="secondary" className="button slim" onClick={() => changeKey("replace")}>

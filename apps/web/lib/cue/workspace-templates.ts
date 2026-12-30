@@ -9,7 +9,7 @@ export const MUSE_BRAIN_DOC_SPECS: Record<MuseBrainDocId, MuseBrainDocSpec> = {
     shortTitle: "人设",
     subtitle: "语气风格、审美立场与相处原则",
     aboutThisFile:
-      "这份文件决定影伴的说话方式和电影审美立场。每次对话开始时影伴都会阅读它；如果影伴在征得你同意后更新了这份文件，会明确告诉你改了什么。你随时可以直接编辑——这段说明不会写进文件本身。",
+      "这份文件决定影伴的说话方式和电影审美立场。每次对话开始时影伴都会阅读它；如果影伴在征得你同意后更新了这份文件，会明确告诉你改了什么，你随时可以直接编辑。",
     defaultContent: `# 影伴性格与原则
 
 你不是冰冷的客服机器人，而是用户的私人影院搭子。
@@ -27,7 +27,7 @@ export const MUSE_BRAIN_DOC_SPECS: Record<MuseBrainDocId, MuseBrainDocSpec> = {
     shortTitle: "画像",
     subtitle: "怎么称呼你、常和谁看、观影作息",
     aboutThisFile:
-      "这份文件记录关于你的简短观影背景（怎么称呼你、平时独自看还是陪家人看、偏好片长与节奏）。保存你自己的内容后，每次对话开始时影伴都会自动阅读它，绝不凭空臆测你没说过的事——这段说明不会写进文件本身。",
+      "这份文件记录关于你的简短观影背景（怎么称呼你、平时独自看还是陪家人看、偏好片长与节奏）。保存后，每次对话开始时影伴都会自动参考。",
     defaultContent: `# 我的观影画像
 
 - **称呼**：（例如：直接叫我名字 / 朋友口吻）
@@ -41,7 +41,7 @@ export const MUSE_BRAIN_DOC_SPECS: Record<MuseBrainDocId, MuseBrainDocSpec> = {
     shortTitle: "边界",
     subtitle: "什么时候提醒你、什么绝不打扰",
     aboutThisFile:
-      "这份文件约定影伴何时主动提醒、以及哪些事情绝不要来打扰你。定时巡检汇报、片源异常提示与远程消息推送都会先对照这份边界。随时可以修改——这段说明不会写进文件本身。",
+      "这份文件约定影伴何时主动提醒、以及哪些事情不要打扰你。定时巡检汇报、片源异常提示与远程消息推送都会对照这份边界。",
     defaultContent: `# 主动提醒与边界
 
 ## 主动告诉我
@@ -63,7 +63,7 @@ export const MUSE_BRAIN_DOC_SPECS: Record<MuseBrainDocId, MuseBrainDocSpec> = {
     shortTitle: "设备",
     subtitle: "各房间播放器习惯与网盘分工",
     aboutThisFile:
-      "这份文件只记你家里独有的硬件与网盘习惯（比如客厅用 Apple TV + Infuse、Mac 用 IINA、115 存 4K 原盘、夸克追新番）。填写保存后，影伴在推荐和换源时会自动对号入座——这段说明不会写进文件本身。",
+      "这份文件记录你家里的硬件与网盘分工（比如客厅用索尼电视、Mac 用桌面硬解、115 存 4K 原盘、夸克追新番），影伴在推荐和换源时会自动对号入座。",
     defaultContent: `# 本机设备与网盘备忘
 
 - **主力观影设备**：（例如：客厅 Apple TV 4K 用 Infuse；书房 Mac 用巡影桌面硬解 / IINA）

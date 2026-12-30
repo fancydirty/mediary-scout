@@ -522,7 +522,7 @@ export function LlmConfigForm({ initialView, onBack }: { initialView?: ModelCent
         <div className="provider-row m-head"><span>服务商</span><span>模型</span><span>状态</span><span /></div>
         {connections.map(provider => <ProviderRow key={provider.connectionId} provider={provider} routing={routing} disabled={busy}
           open={() => edit(presets.find(p => p.id === provider.presetId) ?? presets[0]!, provider)} />)}
-        {!connections.length && <p className="empty-state">尚未添加服务商。点击「添加服务商」接入自己的模型。</p>}
+        {!connections.length && <p className="empty-state">尚未添加服务商。</p>}
       </div>
     </section>}
     {center && routing && <div className="role-entry">

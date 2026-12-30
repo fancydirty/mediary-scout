@@ -693,8 +693,8 @@ local function menuPanel()
         end
     elseif name=="recovery" and scene.recovery then
         local promo=scene.recovery.kind=="promo"
-        text(x+21,y+61,promo and "该网盘暂时没有返回正片" or "这个版本的片长不同",14.5,white,true)
-        local hint=scene.recovery.minute and "（返回了 60 秒提示视频，可能与网盘会员或播放额度有关）" or "请重试或切换其他版本"
+        text(x+21,y+61,promo and "网盘仅返回了试看短片" or "这个版本的片长不同",14.5,white,true)
+        local hint=scene.recovery.minute and "请检查网盘会员状态，或切换其他版本" or "请重试或切换其他版本"
         text(x+21,y+84,promo and hint or "原进度可能对应不同画面",12.5,muted)
     elseif name=="confirm" then
         local label="还不能确认两个版本的片长"

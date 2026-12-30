@@ -914,7 +914,7 @@ export function CinemaWebPlayer({
         if (silentWebkit || silentMoz || silentSafari) {
           setErrorBanner({
             kind: "silent",
-            message: "检测到视频无声（浏览器不支持 AC3 / DTS / TrueHD 音轨），点右侧按钮无缝带进度切换播放器。",
+            message: "当前浏览器不支持该音轨解码（AC3 / DTS / TrueHD），可切换外部播放器继续观看。",
           });
         }
       }

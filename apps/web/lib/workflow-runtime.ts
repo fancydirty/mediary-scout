@@ -4831,7 +4831,7 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
   const isAutoTarget = ticket.op !== "replace" && ticket.targetMode === "auto";
   const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === ticket.driveKey);
   const { op, target } = ticket;
-  if (!isAutoTarget && !drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
+  if (!isAutoTarget && !drive) return { status: "unsupported", message: "影院主机未连接该网盘。" };
   const scopedStorageId = isAutoTarget ? undefined : drive!.id;
   const track = (run: () => Promise<LocalAcquisitionResult>) => withTitleIntent(repo, accountId, target, ticket.note, run);
   switch (op) {
@@ -4846,7 +4846,7 @@ export async function executeMediarySyncAcquisition(repo: WorkflowRepository, ac
       return queueRemainingSeasonsLocal(target.tmdbId, scopedStorageId, accountId, target.seasonNumbers);
     });
     case "replace": {
-      if (!drive) return { status: "unsupported", message: "主处理设备未连接该网盘。" };
+      if (!drive) return { status: "unsupported", message: "影院主机未连接该网盘。" };
       const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).filter(s =>
         s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
       const requestedTags = normalizeEpisodeTags(target.episodeTags);

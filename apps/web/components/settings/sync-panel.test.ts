@@ -630,7 +630,7 @@ describe("v2 account and device controls", () => {
 
   it("explains who may scan the QR and which permissions it grants", () => {
     const html = render(active, createElement(Dialog, { open: true }, createElement(QuickLoginCode)));
-    expect(html).toContain("在手机巡影的登录页选择「扫码加入影院」（支持扫一扫或从相册选图）。扫码后与邮箱登录权限一致，请只给本人或信任的设备扫描。");
+    expect(html).toContain("在手机巡影登录页点击「扫码加入影院」，直接扫描或从相册选取二维码即可加入。");
   });
   it("keeps a host's pass date after the email session expires without offering a payment action", () => {
     const state = { ...active, mayRequestOwnDeletion: false, mayBill: false, needsEmail: true };

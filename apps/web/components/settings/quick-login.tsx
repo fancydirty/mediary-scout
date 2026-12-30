@@ -202,7 +202,7 @@ export function QuickLoginCode() {
   let hintText = "收起后立即撤销";
   if (qr && left) hintText = "仅限一次，" + left + " 秒后失效";
   else if (failed) hintText = revokeFailed ? "请重试撤销后再获取新二维码" : "请稍后重试";
-  return <SyncPage title="快捷登录" body="在手机巡影的登录页选择「扫码加入影院」（支持扫一扫或从相册选图）。扫码后与邮箱登录权限一致，请只给本人或信任的设备扫描。" footer={<Button variant="secondary" onClick={close}>收起二维码</Button>}>
+  return <SyncPage title="快捷登录" body="在手机巡影登录页点击「扫码加入影院」，直接扫描或从相册选取二维码即可加入。" footer={<Button variant="secondary" onClick={close}>收起二维码</Button>}>
     {(!error || revokeFailed) && <div className="m2-sync-code">
       {qr && left ? <Image unoptimized width={224} height={224} src={qr.image} alt="一次性快捷登录二维码" /> :
         <span>{statusText}</span>}

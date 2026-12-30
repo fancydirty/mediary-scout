@@ -77,9 +77,9 @@ describe("POST /api/activity/retry", () => {
 
   it.each([
     [{ status: "already_running_on_peer", peer: { deviceId: "peer", label: "客厅" }, since: 1 }, 200, "设备「客厅」正在处理中，无需重复提交。"],
-    [{ status: "already_queued", ticketKey: "key" }, 200, "这项任务已在同步组队列中，无需重复提交。"],
-    [{ status: "dispatched_to_peer", peer: { deviceId: "peer", label: "客厅" }, ticketKey: "key" }, 202, "已交给主处理设备「客厅」处理。"],
-    [{ status: "queued_waiting_for_peer", waitingFor: [], ticketKey: "key" }, 202, "主处理设备当前离线，已排入同步组队列，上线后自动接手。"],
+    [{ status: "already_queued", ticketKey: "key" }, 200, "这项任务已在队列中，无需重复提交。"],
+    [{ status: "dispatched_to_peer", peer: { deviceId: "peer", label: "客厅" }, ticketKey: "key" }, 202, "已交给影院主机「客厅」处理。"],
+    [{ status: "queued_waiting_for_peer", waitingFor: [], ticketKey: "key" }, 202, "影院主机当前离线，上线后自动接手。"],
   ] as const)("reports remote receipt %j with the correct admission result", async (receipt, status, message) => {
     getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
     vi.mocked(routeMediarySyncAcquisition).mockResolvedValueOnce(receipt.status === "queued_waiting_for_peer" ? { ...receipt, waitingFor: [] } : receipt);

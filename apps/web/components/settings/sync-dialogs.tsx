@@ -859,8 +859,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       if (remove) confirmTitle = final ? "永久注销这个账号？" : "注销巡影同步账号？";
       else if (final) confirmTitle = "确认永久清空？";
       if (final) confirmLabel = remove ? "确认永久注销" : "确认清空云端数据";
-      let confirmNote = "需要重新验证邮箱，再由你最后确认。";
-      if (final && remove) confirmNote = "仅依法保留必要的结算凭证。";
+      const confirmNote = final ? null : "需要重新验证邮箱，再由你最后确认。";
       const confirmEffect = remove
         ? <>将永久删除同步账号和云端片库副本，<br />解绑全部设备，剩余同步时长作废。<br /></>
         : <>所有设备将断开，云端片库、进度、偏好和共享登录会被删除。账号与剩余时长保留。<br /></>;
@@ -870,7 +869,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
           <strong>网盘原片和电脑本地片库不受影响。</strong>
         </>}>
         <div className="m2-sync-decision">
-          <p className="m2-pref-note">{confirmNote}</p>
+          {confirmNote ? <p className="m2-pref-note">{confirmNote}</p> : null}
           <Button className="w-full" variant={final ? "danger" : "secondary"} disabled={disabled || !s.holder || account?.scope !== s.scope || !account.mayRequestOwnDeletion || (!remove && s.role !== "host")}
             onClick={() => void (final ? confirm() : send())}>
             {confirmLabel}
@@ -885,7 +884,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       <SyncLine name="仅在主机" hint="私有连接器、局域网模型、字幕服务密钥。" />
     </Summary>;
     case "help": return <Summary title="登录同一座影院"
-      body="使用影院持有人的邮箱登录，或扫描主机「影院设备」中的快捷登录二维码。二维码仅用于登录。">
+      body="使用影院持有人的邮箱登录，或用手机巡影扫描影院主机「影院设备」中的快捷登录二维码。">
       <Button onClick={close} className="w-full"><ShieldCheck size={16} />知道了</Button>
     </Summary>;
     default: return null;

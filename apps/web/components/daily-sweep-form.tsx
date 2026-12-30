@@ -131,7 +131,7 @@ export function PresetTimes({ index, select, limit, times, busy, error, close, s
 }) {
   const preset = presets[index]!;
   return <SettingsDialog title={"改成" + preset.name + "？"} confirm onClose={close} body={
-    "当前时间表将替换为 " + preset.times.join("、") + "。手动巡检不受影响。"
+    "每日自动巡检时间将设为 " + preset.times.join("、") + "。"
   } footer={<>
     <Button data-safe variant="ghost" disabled={busy} onClick={close}>取消</Button>
     <Button disabled={busy || times.join() === preset.times.join()} onClick={() => save(preset.times)}>

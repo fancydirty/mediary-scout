@@ -258,8 +258,8 @@ export function Memory({ readOnly = false, posters = [], onCountsChange, onBusyC
       </button>}
     </> : <div className="sleep">
       <div className="sleep-sky"><Moon size={31} /><div>
-        <h3>{locked ? "由影院主机整理" : busy ? "正在整理…" : preview ? "睡眠整理预览" : "只在你想整理时开始"}</h3>
-        <p>只处理已保存的口味，不读取聊天。锁定项、雷区和到片提醒保持不变。</p>
+        <h3>{locked ? "由影院主机整理" : busy ? "正在整理…" : preview ? "睡眠整理预览" : "归纳重复与相近的观影口味"}</h3>
+        <p>自动梳理已保存的观影口味，锁定项、雷区和到片提醒保持不变。</p>
       </div></div>
       {!locked && (preview ? <div className="merge">
         {!preview.plan.groups.length && <p>没有发现可以直接合并的口味。</p>}
@@ -269,10 +269,9 @@ export function Memory({ readOnly = false, posters = [], onCountsChange, onBusyC
           <h4><ArrowDown size={13} />合并后</h4><p>{group.after}</p>
         </div>)}
         {preview.model && <div>
-          <p>可将以下 {preview.model.fragments.length} 条口味交给 {preview.model.label} 核对一次。
-            最多输出 {preview.model.maxOutputTokens} 个词元，可能消耗模型额度。不会发送聊天记录。</p>
+          <p>交给 {preview.model.label} 进一步归并以下 {preview.model.fragments.length} 条相近口味：</p>
           {preview.model.fragments.map((text, i) => <p key={i}>{text}</p>)}
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void organize("preview", preview.model?.consent)}>允许模型核对这次预览</Button>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void organize("preview", preview.model?.consent)}>继续深度整理</Button>
         </div>}
         <div className="actions">
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => setPreview(undefined)}>保留原样</Button>

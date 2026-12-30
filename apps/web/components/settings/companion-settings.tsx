@@ -100,10 +100,10 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
         <Row id="model-center-entry" href="#llm" icon={Boxes} name="模型中心" hint={host.model.label}>
           <small>{host.model.count !== null ? host.model.count + " 个连接" : "待检查"}</small>
         </Row>
-        <Row icon={SlidersHorizontal} name="Jev 候选预筛" hint="选用后会将候选发给预筛服务，可能产生费用。" onClick={() => open("jev")}>
+        <Row icon={SlidersHorizontal} name="Jev 候选预筛" hint="用轻量判断模型高速过滤错片与无关资源。" onClick={() => open("jev")}>
           <small>{jevStatusLabel(host.jev)}</small>
         </Row>
-        <Row icon={Brain} name="找片经验记忆" hint="只记录转存经验，和观影口味分开。" onClick={() => open("experience")}>
+        <Row icon={Brain} name="找片经验记忆" hint="根据过往转存结果优化选源策略。" onClick={() => open("experience")}>
           <small>{host.experience.enabled && stats ? (stats.titleEntries + stats.globalEntries) + " 条经验" : "已关闭"}</small>
         </Row>
       </section>
@@ -113,7 +113,7 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
       </section>
     </>}
     <section className="companion-section"><h3>隐私</h3>
-      <Row icon={Trash2} name="清空本机聊天" hint="不会影响长期偏好与已交办的任务。" onClick={() => open("history")} />
+      <Row icon={Trash2} name="清空本机聊天" hint="清理这台设备上的本地对话记录。" onClick={() => open("history")} />
       {host && <Row icon={FileLock} name="清除长期偏好" hint="影响影院内共享偏好，包含锁定项。" onClick={() => open("clear")} />}
       {receipt && <p role="status" className="accent">{receipt}</p>}
     </section>
@@ -127,7 +127,7 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
         setReceipt(text); close(); router.refresh();
       }} />}
     {host && panel === "jev" && <CompanionDialog title="Jev 候选预筛" onClose={close}>
-      <p className="jev-note">只预筛找片候选，服务商可能按调用收费。地址留空沿用实例配置。
+      <p className="jev-note">在正式选源前用判断模型预筛找片候选。地址留空时沿用实例配置。
         可用 <a href="https://openrouter.ai/typesafe/jev-latest" target="_blank" rel="noreferrer">OpenRouter <ExternalLink size={12} /></a>
         或 <a href="https://console.typesafe.ai/keys" target="_blank" rel="noreferrer">TypeSafe <ExternalLink size={12} /></a> 的密钥。
         TypeSafe 官方地址为 https://api.typesafe.ai/v1/systemone。

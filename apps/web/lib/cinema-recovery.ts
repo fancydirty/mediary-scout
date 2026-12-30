@@ -1,5 +1,5 @@
 export type Fallback = { from: string; duration: number };
-export const PROVIDER_PROMO = "该网盘暂时没有返回正片（返回了 60 秒提示视频，可能与网盘会员或播放额度有关）";
+export const PROVIDER_PROMO = "网盘仅返回了试看短片，请检查网盘会员状态或切换其他版本。";
 
 export function isProviderPromoStub(
   source: { sizeBytes: number | null; multipart?: boolean } | undefined,

@@ -521,7 +521,7 @@ export class TelegramMuseBot {
     this.bot.command("start", async (ctx) => {
       await ctx.reply(
         [
-          "<b>影伴（Muse）已连线 🎬</b>",
+          "<b>巡影影伴 Cue 已连线 🎬</b>",
           "",
           "你可以直接像发微信一样告诉我：",
           "• 「帮我找一部今晚适合看的科幻片」",
@@ -540,7 +540,7 @@ export class TelegramMuseBot {
           "<b>影伴快捷指南</b>",
           "• 直接发文字即可找片、查片库、追更或补字幕",
           "• 涉及入库、换源或下载字幕时，我会发出确认按钮，点「确认执行」后才会真正执行",
-          "• /queue — 直接查看当前后台找片队列（不消耗大模型额度）",
+          "• /queue — 查看当前后台获取进度",
           "• /cancel — 取消当前未确认的操作",
         ].join("\n"),
         { parse_mode: "HTML" },

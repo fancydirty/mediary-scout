@@ -296,7 +296,7 @@ describe("OCR Batch B regressions (apps/web/lib/sync)", () => {
     }));
     const { loadCueSyncTelemetrySection: loadFresh } = await import("../cue/sync-telemetry");
     const section = await loadFresh("acct_default");
-    expect(section).not.toContain("本机已被移出同步组");
+    expect(section).not.toContain("本机已移出影院");
     expect(section).toContain("重新确认");
     vi.doUnmock("../sync");
     vi.resetModules();

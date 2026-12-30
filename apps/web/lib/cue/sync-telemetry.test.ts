@@ -29,7 +29,7 @@ it("distinguishes temporary lock from confirmed eviction in telemetry", async ()
     drives: [],
   });
   const temporary = await loadCueSyncTelemetrySection("acct");
-  expect(temporary).not.toContain("本机已被移出同步组");
+  expect(temporary).not.toContain("本机已移出影院");
   expect(temporary).toContain("重新确认");
 
   mocks.status.mockResolvedValueOnce({
@@ -47,5 +47,5 @@ it("distinguishes temporary lock from confirmed eviction in telemetry", async ()
     notice: { kind: "evicted", byLabel: null, at: "2026-01-01T00:00:00.000Z", quarantined: true },
   });
   const evicted = await loadCueSyncTelemetrySection("acct");
-  expect(evicted).toContain("本机已被移出同步组");
+  expect(evicted).toContain("本机已移出影院");
 });

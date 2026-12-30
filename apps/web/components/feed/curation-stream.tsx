@@ -145,7 +145,7 @@ export function CurationStream({
         return;
       }
       if (resolvedSource === "fallback") {
-        showToast("当前模型暂不可用，已切换基础关联简版");
+        showToast("影伴暂未选出新片，先看看相关作品");
       } else {
         showToast("已为你换上一期新选片");
       }

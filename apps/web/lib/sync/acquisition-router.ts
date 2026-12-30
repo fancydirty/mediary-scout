@@ -32,19 +32,19 @@ export function isRemoteAcquisitionReceipt(result: { status: string }): result i
 
 export function describeAcquisitionReceipt(receipt: RemoteAcquisitionReceipt): string {
   switch (receipt.status) {
-    case "dispatched_to_peer": return `已交给主处理设备「${receipt.peer.label}」处理。`;
-    case "queued_waiting_for_peer": return "主处理设备当前离线，已排入同步组队列，上线后自动接手。";
+    case "dispatched_to_peer": return `已交给影院主机「${receipt.peer.label}」处理。`;
+    case "queued_waiting_for_peer": return "影院主机当前离线，上线后自动接手。";
     case "already_running_on_peer": return `设备「${receipt.peer.label}」正在处理中，无需重复提交。`;
-    case "already_queued": return "这项任务已在同步组队列中，无需重复提交。";
+    case "already_queued": return "这项任务已在队列中，无需重复提交。";
   }
 }
 
-export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已被移出同步组，请先在「设置 → 多端同步」中恢复为本机独立使用或重新加入同步组。";
+export const QUARANTINED_ACQUISITION_MESSAGE = "这台设备已移出影院，请在「设置 → 多端同步」重新加入或切回单机使用。";
 export const HOST_UPGRADE_REQUIRED_MESSAGE = "主机需要更新后才能自动选盘，或先指定目标网盘。";
 const unavailable: Record<AcquisitionUnavailableCode, string> = {
-  no_primary: "同步组里还没有主处理设备，请先将常开的那台电脑或主路由设为「主处理设备」。",
-  no_connector_in_group: "同步组的主处理设备尚未配置可用的资源连接器。",
-  drive_not_on_primary: "主处理设备尚未连接该网盘或缺少对应搜索渠道。",
+  no_primary: "当前尚未指定影院主机，请先将常开的电脑或 NAS 设为「影院主机」。",
+  no_connector_in_group: "影院主机尚未配置可用的片源连接器。",
+  drive_not_on_primary: "影院主机尚未连接该网盘或缺少对应搜索源。",
   host_upgrade_required: HOST_UPGRADE_REQUIRED_MESSAGE,
 };
 

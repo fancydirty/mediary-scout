@@ -56,14 +56,13 @@ export async function submitAccessPasswordRequest(input: {
 
 type Browser = Awaited<ReturnType<typeof remoteBrowsers>>[number];
 type PasswordDialogAction = "password" | "clear" | "lock" | Browser;
-const lockNote = "只锁住当前浏览器，不影响云端同步和播放器。";
 const label = (entry: Browser["entry"]) => entry === "opentunnel" ? "OpenTunnel" : "自建反代";
 
 function passwordDialogCopy(popup: PasswordDialogAction, passwordSet: boolean): { title: string; description: string } {
   if (popup === "lock") {
     return {
       title: "锁定此浏览器？",
-      description: lockNote + "下次访问时需重新输入密码。",
+      description: "锁定后，当前浏览器下次访问需重新输入密码。",
     };
   }
   if (popup === "clear") {
@@ -76,13 +75,13 @@ function passwordDialogCopy(popup: PasswordDialogAction, passwordSet: boolean): 
     return {
       title: passwordSet ? "重设访问密码" : "设置访问密码",
       description: passwordSet
-        ? "所有公网浏览器都将重新上锁。云端同步和播放器密钥不受影响。"
+        ? "更新后，所有公网浏览器都需使用新密码重新登录。"
         : "OpenTunnel 与自建反代共用这个密码。局域网和 Tailscale 仍可直接进入。",
     };
   }
   return {
     title: "撤销访问？",
-    description: popup.label + " 下次访问时需要重新输入密码。其他浏览器和同步设备不受影响。",
+    description: popup.label + " 下次访问时需要重新输入密码。",
   };
 }
 

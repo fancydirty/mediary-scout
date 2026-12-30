@@ -143,7 +143,7 @@ export function Pan123QrConnect({ expected }: LoginTarget) {
         </Button>
       </div>
       <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
-        用 123网盘 App 扫码登录（约 90 天有效）；凭证持久化到本机数据库，自动用于后续转存。
+        用 123网盘 App 扫码连接，登录后即可直接播放与自动转存。
       </p>
       {session?.qrcodeContent && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
         <LoginCode src={`/api/pan123/qrcode/image?content=${encodeURIComponent(session.qrcodeContent)}`} alt="123网盘登录二维码" busy={phase === "confirming"}>

@@ -128,8 +128,8 @@ export function UntrackFooter({
           className="mt-1 mb-0 text-xs leading-relaxed text-[var(--m2-ink-2)]"
         >
           {untrackDeleteFiles
-            ? "将删除本片在各网盘中的影片文件夹（含字幕），大多数网盘可在回收站中恢复"
-            : "仅移除巡影片库中的追踪记录，网盘里的视频文件会安全保留（后续重新获取可快速恢复）。"}
+            ? "将删除本片在各网盘中的影片文件夹（含字幕），大多数网盘可在回收站中恢复。"
+            : "仅从巡影片库移除记录，网盘里的原文件保留。"}
         </p>
       </div>
 
@@ -246,8 +246,8 @@ export function UntrackFooter({
     <div className="mt-5 border-t border-[var(--m2-rule-subtle)] pt-4">
       {untrackConfirming ? confirmation : (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-[var(--m2-ink-3)]">
-            {untrackError ?? "移除追踪不会删除网盘内的已有视频文件"}
+          <span className="text-xs text-[var(--m2-danger)]">
+            {untrackError ?? ""}
           </span>
           <Button
             variant="ghost"

@@ -19,7 +19,7 @@ export function describeCalibration(job: Job | null) {
   }
   if (job?.status === "failed") return job.fatalError?.includes("中断") ? "上次校准已中止，原记录保留。" : "上次校准未完成，稍后可重试。";
   const report = job?.summary;
-  if (!report) return "每日巡检后自动轮查。校准只核对已有文件，不删除、不重新下载。";
+  if (!report) return "每日巡检后自动校对网盘目录与片库索引。";
   if (!job.totalSeasons) return "当前没有可校准的片源。";
   const changes = [
     report.correctedFolders && "修正 " + report.correctedFolders + " 个目录",
@@ -132,7 +132,7 @@ export function LibraryCalibrationPanel({ initial }: { initial: Job | null }) {
         {calibrationStartLabel(starting, running, job?.status)}
       </Button>
     </>}>
-      <p className="text-ink-2">核对已有目录和可播文件，修正片库引用，不删除网盘文件，也不会重新下载。</p>
+      <p className="text-ink-2">核对网盘目录与可播文件，自动修复失效或错位的片库索引。</p>
       {job && job.status !== "idle" && <p role="status" className={"notice " +
         (job.status === "failed" || summary?.uncertain ? "warn" : running ? "" : "ok")}>{describeCalibration(job)}</p>}
       {running && job.totalSeasons > 0 && <progress aria-label="片库校准" className="mt-4 h-1.5 w-full accent-accent"

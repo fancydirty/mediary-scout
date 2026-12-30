@@ -457,7 +457,7 @@ describe("formatDailyDigestPushText", () => {
     const text = formatDailyDigestPushText([
       { id: "n_dune", workflowRunId: "run_dune", kind: "movie_init", title: "沙丘", body: "", createdAt: "2026-10-01T22:10:00.000Z", trigger: "scheduled", report },
     ]);
-    expect(text).toContain("- **沙丘** — 已获取入库 · ⚠️ 可能无中文字幕(兜底) · 5.2 GB");
+    expect(text).toContain("- **沙丘** — 已获取入库 · ⚠️ 可能无中文字幕 · 5.2 GB");
   });
 
   it("a film the patrol still cannot find reads as not found yet", () => {

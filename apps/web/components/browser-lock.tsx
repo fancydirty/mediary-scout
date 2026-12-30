@@ -203,7 +203,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
             <h1>{LOCK_HEADINGS[phase]}</h1>
             {phase === "retry" && (
               <>
-                <p>页面已遮挡。重新连接后，请重试以撤销网页会话。</p>
+                <p>未能完成锁定，请点击下方按钮重试。</p>
                 <Button onClick={() => lockBrowser()}>重试锁定</Button>
               </>
             )}

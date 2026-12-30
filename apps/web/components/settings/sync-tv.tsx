@@ -139,7 +139,7 @@ export function TvPairingDialog({ verify }: { verify: () => void }) {
     body={summary?.canAddTv ? "请先验证影院持有人的邮箱，再核对电视短码。" : "请确认主机在线且同步已启用。"}
     footer={<Button onClick={summary?.canAddTv ? verify : close}>{summary?.canAddTv ? "验证邮箱" : "关闭"}</Button>} />;
   if (!preview) return <SyncPage title={summary.used >= summary.limit ? "替换电视" : "添加电视"}
-    body="请只批准眼前的电视。核对名称和数字后，电视可访问片库、共享网盘和播放进度。"
+    body="输入电视屏幕上的 8 位字母短码，核对 4 位数字后即可接入影院。"
     footer={<Button type="submit" form="tv-lookup" disabled={disabled || !valid}>{disabled ? "正在查询…" : "核对设备"}</Button>}>
     <form id="tv-lookup" onSubmit={e => { e.preventDefault(); void lookup(); }}>
       <label className="m2-field-label" htmlFor="tv-code">电视上的 8 位字母短码</label>

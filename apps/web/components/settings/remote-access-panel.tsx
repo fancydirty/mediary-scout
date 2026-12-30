@@ -71,12 +71,12 @@ function dialogCopy(opts: {
     case "https":
       return {
         title: "启用 HTTPS 域名？",
-        description: interrupt + "设备域名将永久出现在公开的证书透明度日志中。原私网 IP 仍可使用。",
+        description: interrupt + "将为此节点签发 Tailscale HTTPS 证书，原私网 IP 仍可使用。",
       };
     case "private-ip":
       return {
         title: "关闭 HTTPS 域名？",
-        description: interrupt + "私网 IP 仍可使用，已签发证书的公开记录会保留。",
+        description: interrupt + "关闭后仍可通过 Tailscale 私网 IP 访问。",
       };
   }
 }
@@ -324,7 +324,6 @@ export function RemoteAccessPanel({ initial, current, passwordSet, kind, onPhase
       {privateEntry && state.lastPath && <Row name="最近访问" hint={paths[state.lastPath]} />}
       {showHttpsGuidance && <p className="notice">如需 HTTPS 域名，请在 Tailscale 管理台开启 MagicDNS 和 HTTPS。</p>}
     </>}
-    {privateEntry && enabled && <p className="notice"><Info size={16} aria-hidden />请只将可信设备加入私网。与他人共享时，请用 Tailscale ACL 限制巡影端口的访问。</p>}
     {!privateEntry && !address && <p className="notice"><Info size={16} aria-hidden />连接后会自动分配 opentunnel.xyz 地址，可在这里一键复制。</p>}
     {!popup && (actionError || pollError) && <p className="notice warn" role="alert">{actionError || pollError}</p>}
     {copy && <SettingsDialog title={copy.title} body={copy.description} confirm onClose={() => { if (!pending) { setPopup(null); setActionError(""); } }}>

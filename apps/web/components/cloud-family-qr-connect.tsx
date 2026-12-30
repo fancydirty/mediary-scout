@@ -154,7 +154,7 @@ function FamilyQrConnectBody({ brand, expected }: { brand: keyof typeof BRANDS }
         </Button>
       </div>
       <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
-        用手机{config.app}扫码登录；凭证持久化到本机数据库，自动用于后续转存。
+        用手机 {config.app} 扫码连接，登录后即可直接播放与自动转存。
       </p>
       {session && (phase === "waiting" || phase === "scanned" || phase === "confirming") ? (
         <LoginCode src={`${config.api}/image?content=${encodeURIComponent(session.qrcodeContent)}`} alt={`${config.label}登录二维码`} busy={phase === "confirming"}>

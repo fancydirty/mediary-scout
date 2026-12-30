@@ -462,7 +462,7 @@ function abortedInFlightResult(): DurableMuseToolCallUncertainResult {
     ok: false,
     status: "aborted_in_flight",
     httpStatus: 503,
-    message: "还不能确认这次操作的结果。已暂停重试，避免重复派单，请在动态或片库中查看。",
+    message: "暂时未能确认执行结果，请在动态或片库查看。",
   };
 }
 
@@ -809,7 +809,7 @@ async function performMuseAction(
       } else if (totalSkipped > 0) {
         message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕；${totalSkipped} 个文件未匹配或已跳过。`;
       } else {
-        message = `已为${scopeLabel}挂载 ${totalLanded} 个字幕文件（全网盘通用，网页与桌面端均可加载）。`;
+        message = `已为${scopeLabel}挂载 ${totalLanded} 份字幕。`;
       }
       return {
         ok: true,
@@ -969,7 +969,7 @@ async function performMuseAction(
         landedCount: landed.landedCount,
         message:
           landed.landedCount > 0
-            ? `已为《${title}》自动下载并保存 ${landed.landedCount} 份${savedLabel}（全网盘通用，网页与桌面端均可加载）。`
+            ? `已为《${title}》收录 ${landed.landedCount} 份${savedLabel}。`
             : `《${title}》已存在相同字幕文件，无需重复下载。`,
       };
     }

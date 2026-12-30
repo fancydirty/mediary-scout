@@ -145,7 +145,7 @@ export function GuangYaQrConnect({ expected }: LoginTarget) {
         </Button>
       </div>
       <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
-        用光鸭 App 扫码登录；凭证持久化到本机数据库，过期时自动续期并保存。
+        用光鸭 App 扫码连接，登录后即可直接播放与自动转存。
       </p>
       {session && phase === "waiting" ? (
         <LoginCode src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`} alt="光鸭云盘登录二维码">
