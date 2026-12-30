@@ -12,13 +12,11 @@ directories:
 
 afterPack: ./after-pack.js
 
-# The Electron app itself: compiled main/preload from tsc + the native deps
-# main.js loads (better-sqlite3 is a dep of this package; electron loads it via
-# the child only, but node_modules must be present for the rebuild + trace).
+# Only the standalone child loads SQLite. The shell uses Electron and Node built-ins.
 files:
-  - dist/**
+  - dist/**/*.js
+  - "!dist/**/*.{test,spec}.js"
   - package.json
-  - node_modules/**
 
 # The Next standalone server bundle, mapped so main.ts's resolveServerEntry
 # finds it at <resourcesPath>/app/apps/web/server.js.
@@ -76,3 +74,11 @@ win:
   target:
     - nsis
   icon: build/icon.ico
+
+dmg:
+  format: UDBZ
+
+# Windows updates download the complete installer. No blockmap is published.
+# Allow 7z to use solid compression instead of a 1 MiB dictionary per file.
+nsis:
+  differentialPackage: false

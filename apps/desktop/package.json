@@ -9,10 +9,8 @@
     "start": "electron .",
     "dist": "node scripts/verify-cinema.cjs && node scripts/prepare-mpv.cjs && electron-builder --config electron-builder.yml"
   },
-  "dependencies": {
-    "better-sqlite3": "^12.11.1"
-  },
   "devDependencies": {
+    "better-sqlite3": "^12.11.1",
     "electron": "^33.0.0",
     "electron-builder": "^25.0.0",
     "@electron/rebuild": "^3.6.0",
