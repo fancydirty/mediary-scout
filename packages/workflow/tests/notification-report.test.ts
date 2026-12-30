@@ -92,6 +92,24 @@ function codes(seasonNumber: number, from: number, to: number): string[] {
   return result;
 }
 
+it("P4.5 names only aired gaps once in the report, direct push and daily digest", () => {
+  const s = season({ totalEpisodes: 36, latestAiredEpisode: 32 });
+  const input = { titleName: "广州风云", season: s, episodes: episodes({ season: s, obtained: codes(1, 1, 30) }), noCoverage: true };
+  const report = buildSeasonReport(input);
+  const line = "第 31–32 集暂未找到可用资源 · 将持续尝试";
+  expect(report).toMatchObject({ realMissing: ["E31", "E32"], lines: [line] });
+  expect(formatReportPushText(report)).toContain(line);
+  expect(formatReportPushText(report)).not.toContain("缺集：");
+  expect(formatDailyDigestPushText([{ id: "n", workflowRunId: "patrol", kind: "no_coverage", title: input.titleName,
+    body: "", createdAt: "2026-12-30T06:00:00+08:00", trigger: "scheduled", report }])).toContain(line);
+  expect(buildSeasonReport({ ...input, onDemandOnly: true }).lines).toEqual(["第 31–32 集本次联网未找到可用资源，可以稍后再试"]);
+  expect(buildSeasonReport({ ...input, searchSourceFaultReason: "搜索源不可用" }).lines).toEqual(["搜索源不可用"]);
+  input.episodes[31]!.obtained = true;
+  expect(buildSeasonReport(input).lines[0]).toBe("第 31 集暂未找到可用资源 · 将持续尝试");
+  for (const n of [1, 2, 4, 7, 8, 9]) input.episodes[n - 1]!.obtained = false;
+  expect(buildSeasonReport(input).lines[0]).toBe("第 1–2、4、7–9 集等 7 集暂未找到可用资源 · 将持续尝试");
+});
+
 describe("on-demand discovery", () => {
   it("distinguishes current coverage from scheduled follow-up on an airing show or replacement", () => {
     const current = season();

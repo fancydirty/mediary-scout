@@ -59,6 +59,72 @@ async function setup() {
 }
 
 describe("managed Sync service", { timeout: 15000 }, () => {
+  it.each(["pan123", "quark"])("P4.5 freezes a host's %s only on a provider login rejection and publishes the reminder", async provider => {
+    const { home, repo, driveFetch } = await setup();
+    const { resolveCachedDriveDownloadLink } = await import("../virtual-emby-proxy");
+    await repo.upsertConnectedStorage({ accountId, id: "p45", provider, providerUid: "test", createdAt: time,
+      payload: provider === "pan123" ? { token: "expired" } : { cookie: "__uid=test" } });
+    await home.start();
+    const drive = async () => (await repo.listConnectedStorages(accountId))[0]!;
+    const storage = await drive();
+    const play = () => resolveCachedDriveDownloadLink({ repository: repo, storage, fileId: "123" });
+    const wake = vi.spyOn(home.s, "wakeProgressSync");
+    for (const status of [403, 404, 429, 0]) {
+      driveFetch(async () => {
+        if (!status) throw new DOMException("timeout", "TimeoutError");
+        return Response.json({ code: status, message: "请求受限" }, { status });
+      });
+      await expect(play()).rejects.toThrow();
+      expect((await drive()).status).toBe("active");
+    }
+    expect(wake).not.toHaveBeenCalled();
+    driveFetch(async () => Response.json({ code: provider === "pan123" ? 20101 : 31001, message: "未登录" }));
+    await expect(play()).rejects.toMatchObject({ name: provider === "pan123" ? "Pan123AuthError" : "QuarkAuthError" });
+    expect(await drive()).toMatchObject({ status: "frozen", frozenReason: "网盘登录已失效" });
+    expect(wake).toHaveBeenCalledWith(accountId);
+    await home.s.action({ op: "sync" });
+    const digest = await repo.getSyncStateRecord!({ accountId, coll: "setting", logicalKey: MOBILE_FEED_DIGEST_SETTING_KEY });
+    expect(parseMobileFeedDigest(JSON.parse(digest!.envelopeJson).payload.value)?.attention[0]?.kind).toBe("drive_frozen");
+  });
+
+  it("P4.5 keeps a newer login active if the original playback request fails after re-login", async () => {
+    const { repo, driveFetch } = await setup();
+    const { resolveCachedDriveDownloadLink } = await import("../virtual-emby-proxy");
+    await repo.upsertConnectedStorage({ accountId, id: "drive", provider: "pan123", providerUid: "test",
+      payload: { token: "old", meta: { credentialEpoch: 1 } }, createdAt: time });
+    const drive = async () => (await repo.listConnectedStorages(accountId))[0]!;
+    const storage = await drive();
+    driveFetch(async () => {
+      await repo.upsertConnectedStorage({ ...storage, payload: { token: "new", meta: { credentialEpoch: 2 } } });
+      return Response.json({ code: 20101, message: "未登录" });
+    });
+    await expect(resolveCachedDriveDownloadLink({ repository: repo, storage, fileId: "123" })).rejects.toMatchObject({ name: "Pan123AuthError" });
+    expect(await drive()).toMatchObject({ status: "active", payload: { token: "new" } });
+  });
+
+  it("P4.5 protects a viewer's shared login, then freezes only the independent local login", async () => {
+    const { home, repo, test, driveFetch } = await setup();
+    const host = test.device("nas");
+    await host.local.upsertConnectedStorage({ accountId, id: "p45", provider: "pan123", providerUid: "test",
+      payload: { token: "shared" }, createdAt: time });
+    await host.start();
+    await home.joinCinema();
+    driveFetch(async () => Response.json({ code: 20101, message: "未登录" }));
+    const { resolveCachedDriveDownloadLink } = await import("../virtual-emby-proxy");
+    const drive = async () => (await repo.listConnectedStorages(accountId))[0]!;
+    const shared = await drive();
+    const play = async () => resolveCachedDriveDownloadLink({ repository: repo, storage: await drive(), fileId: "123" });
+    await expect(play()).rejects.toMatchObject({ name: "Pan123AuthError" });
+    expect((await drive()).status).toBe("active");
+    await home.s.action({ op: "drive", storageId: shared.id, mode: "local_override" });
+    await home.s.registerLogin({ ...shared, payload: { token: "local" } });
+    await expect(play()).rejects.toMatchObject({ name: "Pan123AuthError" });
+    expect((await drive()).status).toBe("frozen");
+    await home.s.action({ op: "sync" });
+    await host.s.action({ op: "sync" });
+    expect((await host.repo.listConnectedStorages(accountId))[0]?.status).toBe("active");
+  });
+
   it("publishes host-only mobile snapshots through the encrypted v2 mailbox and keeps idle cycles read-only", async () => {
     const { service, runtime, repo, home, test } = await setup();
     const now = Date.parse(time);
@@ -314,6 +380,18 @@ describe("managed Sync service", { timeout: 15000 }, () => {
       write.mockRestore();
       prune.mockRestore();
     }
+  });
+
+  it("P4.5 renews the host write ticket during a slow patrol with no acquisition progress to wake sync", async () => {
+    const { home, service, test } = await setup();
+    await home.start();
+    const schedule = await home.s.schedule(["06:00"]);
+    const original = home.s.writeDeadline!;
+    test.f.advance(service.PATROL_LEASE_TTL_MS / 2);
+    expect((await service.canCurrentDeviceRunScheduledPatrol()).allowed).toBe(true);
+    expect(home.s.writeDeadline!).toBeGreaterThan(original);
+    test.f.advance(service.PATROL_LEASE_TTL_MS / 2 + 1);
+    expect(await home.s.completeSchedule(schedule!, "2026-03-11", ["06:00"])).toBe(true);
   });
 
   it("heartbeats during forced patrol and stops when its deadline passes before renewal completes", async () => {

@@ -2,6 +2,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   isUserVisibleWorkflowKind,
   landedSize,
+  seasonGapLine,
   type MediaType,
   type NotificationReport,
   type NotificationReportStatus,
@@ -129,7 +130,8 @@ function completedEpisodeRanges(report: NotificationReport, series?: TrackedActi
     const { seasonNumber, episodeNumber } = parseEpisodeCodeParts(code);
     return seasonNumber !== null || episodeNumber === null || !addedNumbers.has(episodeNumber);
   });
-  return { addedRanges, missingRanges: rangeLabels(unresolved) };
+  const summary = unresolved.length ? seasonGapLine(report, unresolved) : undefined;
+  return summary ? { addedRanges, missingRanges: [], summary } : { addedRanges, missingRanges: rangeLabels(unresolved) };
 }
 
 /**
@@ -259,6 +261,7 @@ export async function getActivityView(input: {
     const fulfilled = ["no_coverage", "failed", "partial"].includes(report.status) && (closure || inventory.meets(notification));
     const intent = noticeScope(notification).intent;
     recentCompleted.push({
+      ...completedEpisodeRanges(report, series),
       ...(fulfilled && { resolved: true, summary: closure ?? (intent === "replace" ? "换源未完成 · 后续已有新版本" :
         intent ? "获取未完成 · 目标网盘已有新版本" : existingVersion) }),
       workflowRunId: notification.workflowRunId,
@@ -267,7 +270,6 @@ export async function getActivityView(input: {
       seasonLabel: report.seasonLabel,
       status: report.status,
       posterPath,
-      ...completedEpisodeRanges(report, series),
       // Unlike a day-level feed group, this row can only attribute files to
       // a drive if this particular report has evidence of a landing.
       driveLabels: hasLandedContent(notification, driveLookups.driveBrandByNickname)

@@ -33,6 +33,7 @@ import {
   DEFAULT_DOWNLOAD_LINK_TTL_MS,
   DriveDirectoryTreeCache,
   DriveDownloadLinkCache,
+  isBrandStorageAuthError,
   MAX_VIRTUAL_EMBY_SUBTITLE_BYTES,
   VirtualEmbyCatalogCache,
   type ConnectedStorage, type WorkflowRepository,
@@ -40,7 +41,7 @@ import {
   type PackageTreeFile,
 } from "@media-track/workflow";
 import { resolveIsDesktop } from "./playback-mode";
-import { createPlaybackExecutorForStorage } from "./workflow-runtime";
+import { createPlaybackExecutorForStorage, freezePlaybackDrive } from "./workflow-runtime";
 
 const PROXY_CONNECT_TIMEOUT_MS = 25_000;
 const SUBTITLE_FETCH_TIMEOUT_MS = 15_000;
@@ -421,6 +422,15 @@ export async function resolveCachedDriveDownloadLink(input: {
         fileId: input.fileId,
         ...(input.userAgent ? { userAgent: input.userAgent } : {}),
         signal: sharedSignal,
+      }).catch(async error => {
+        // Only the authenticated drive API can reject a login. CDN failures
+        // remain in the existing signed-link refresh and failover path.
+        if (input.repository && !signal?.aborted && !sharedSignal.aborted && isBrandStorageAuthError(error)) {
+          if (await freezePlaybackDrive(input.repository, input.storage).catch(() => false)) {
+            getVirtualEmbyCatalogCache().invalidate(input.storage.accountId);
+          }
+        }
+        throw error;
       });
       return { ...link, [issuedAt]: Date.now() };
     },

@@ -27,7 +27,7 @@ import { type AccountView, type ManagedAction, type ManagedReply, type ManagedSu
 import { erasePartition, openPartition, partitionDir } from "./v2-database";
 import { createInstallationBox, installationProof, newKeyId, seal, unseal, type ProtectedKeys } from "./v2-protection";
 import { changeMode, changeModes, pendingShareKeys, profileRepository, reconcileCloudDrives, reconcilePendingShares } from "./v2-profile";
-import { acceptRequests, checkOrder, dispatchRequest, hostOrders, hostTicket, readHostTicket, type HostTicket } from "./v2-host";
+import { acceptRequests, checkOrder, dispatchRequest, hostOrders, hostTicket, readHostTicket, WRITE_TTL, type HostTicket } from "./v2-host";
 import { legacyBinding, retainLegacyLibrary } from "./legacy";
 import { clearReceipt, keepReceipt, receiptStatus } from "./v2-deletion";
 import { safeDeviceName } from "./device-summary";
@@ -2635,6 +2635,12 @@ export class ManagedCinema {
       if (!decision.mayRunCinemaJobs) return false;
       const ctx = await this.context();
       if (runId && !await checkOrder(await hostOrders(ctx, t => this.execute(t)), runId, now)) return false;
+      // The worker awaits the sweep, so a quiet acquisition may see no regular
+      // replica tick. Renew only a still-authorized host's half-spent ticket.
+      if (!runId && this.ticket && this.ticket.expiresAt - now <= WRITE_TTL / 2) {
+        this.ticket = await hostTicket(ctx);
+        return !stale() && !!this.ticket && await this.maySchedule();
+      }
       const status = await ctx.client.status();
       if (stale()) return false;
       return status.incarnation === ctx.grant.incarnation && status.serverTime < (this.ticket?.expiresAt ?? 0) &&
@@ -2685,7 +2691,8 @@ export class ManagedCinema {
       const scope = this.viewScope();
       const ctx = await this.context();
       try {
-        return await dispatchRequest(ctx, driveKey, order, now);
+        const host = this.auth?.devices?.find(d => d.slot === ctx.grant.ownerSlot && d.role === "host");
+        return await dispatchRequest(ctx, driveKey, order, now, host);
       } catch (err) {
         if (needsUpgrade(err)) {
           await this.pauseForUpgradeIfCurrent(scope);
@@ -2739,25 +2746,29 @@ export class ManagedCinema {
   }
 
   async schedule(times: readonly string[]) {
-    if (!await this.gate() || !this.ticket) return null;
-    if (!this.ticket.times || JSON.stringify(this.ticket.times) !== JSON.stringify(times)) {
-      this.ticket = await hostTicket(await this.context(), { times });
-    }
-    const member = this.auth?.member;
-    if (!member || !this.ticket) return null;
-    return { vaultId: member.vaultId, deviceId: member.slot, generation: member.hostEpoch,
-      times, completed: this.ticket.completed ?? null };
+    await this.start();
+    const signal = this.signal;
+    return this.exclusive(async () => {
+      if (signal.aborted || !await this.checkGate() || !this.ticket) return null;
+      if (JSON.stringify(this.ticket.times) !== JSON.stringify(times)) {
+        this.ticket = await hostTicket(await this.context(), { times });
+      }
+      const member = this.auth?.member;
+      if (!member || !this.ticket) return null;
+      return { vaultId: member.vaultId, deviceId: member.slot, generation: member.hostEpoch,
+        times, completed: this.ticket.completed ?? null };
+    });
   }
   async completeSchedule(expected: { vaultId: string; deviceId: string; generation: number }, date: string, slots: string[]) {
-    const member = this.auth?.member;
-    if (!member || member.vaultId !== expected.vaultId || member.slot !== expected.deviceId ||
-        member.hostEpoch !== expected.generation) return false;
-    if (!await this.gate() || !this.ticket) return false;
-    const old = this.ticket.completed;
-    if (old && old.date > date) return true;
-    const completed = { date, slots: [...new Set([...(old?.date === date ? old.slots : []), ...slots])] };
-    this.ticket = await hostTicket(await this.context(), { completed });
-    return !!this.ticket;
+    await this.start();
+    return this.exclusive(async () => {
+      const member = this.auth?.member;
+      if (!member || member.vaultId !== expected.vaultId || member.slot !== expected.deviceId ||
+          member.hostEpoch !== expected.generation || !await this.checkGate() || !this.ticket) return false;
+      if (this.ticket.completed && this.ticket.completed.date > date) return true;
+      this.ticket = await hostTicket(await this.context(), { completed: { date, slots } });
+      return !!this.ticket;
+    });
   }
   async close() {
     this.stopped = true;

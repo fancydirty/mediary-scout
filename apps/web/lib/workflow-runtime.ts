@@ -3445,22 +3445,19 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
   // then not complete, and its slots must stay open for the new version.
   let heldBack = false;
   let lostLease = false;
-  let renewing = false;
+  let renewing: Promise<void> | undefined;
   // Force bypasses schedule slots, not ownership. The synchronous deadline
   // gates new work even while a heartbeat is blocked or the cloud is offline.
   const leaseExpired = () => syncEnabled && Date.now() >= currentLeaseDeadlineMs;
   const heartbeat = setInterval(() => {
     if (renewing || lostLease) return;
-    renewing = true;
-    // A renewal can outlive the sweep that started it; keep the updater busy
-    // until its remote and local writes have both settled.
-    void whileInFlight(() => canCurrentDeviceRunScheduledPatrol()).then(result => {
+    renewing = whileInFlight(() => canCurrentDeviceRunScheduledPatrol()).then(result => {
       if (!result.allowed || leaseExpired() || (syncEnabled && result.leaseDeadlineMs === undefined)) lostLease = true;
       else if (result.leaseDeadlineMs !== undefined) {
         syncEnabled = true;
         currentLeaseDeadlineMs = result.leaseDeadlineMs;
       }
-    }, () => { lostLease = true; }).finally(() => { renewing = false; });
+    }, () => { lostLease = true; }).finally(() => { renewing = undefined; });
   }, PATROL_LEASE_TTL_MS / 4);
   const mayContinuePatrol = () => !lostLease && !leaseExpired() && mayStartRun();
   const mayStartPatrolWork = () => {
@@ -3680,6 +3677,8 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
     }
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
+    clearInterval(heartbeat);
+    await renewing;
     if (heldBack || !mayContinuePatrol()) return await stopForUpdate();
     if (schedule?.cinema && !await completeCinemaSchedule(schedule.cinema, claimDate, claimedNow)) {
       lostLease = true;
@@ -3745,6 +3744,7 @@ export function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
     });
     return {
       ...(target.airDates && { airDates: target.airDates }),
+      ...(target.episodeTitles && { episodeTitles: target.episodeTitles }),
       latestAiredEpisode: target.season.latestAiredEpisode,
       ...(target.season.summaryAiredEpisode !== undefined && { summaryAiredEpisode: target.season.summaryAiredEpisode }),
       totalEpisodes: target.season.totalEpisodes,
@@ -4937,11 +4937,20 @@ export function buildReplacementDiscoveryGuard(repo: WorkflowRepository, origin:
   };
 }
 
-/** Marks a drive frozen — its cookie died. Called when a worker/probe hits a
- *  Pan115AuthError. Resolves the run/drive's owning connected_storage id. */
-async function freezeConnectedStorage(storageId: string, reason: string, failedEpoch?: number, accountId?: string): Promise<boolean> {
+/** A viewer can manage an independent login, never the host's shared one. */
+export async function freezePlaybackDrive(repo: WorkflowRepository, drive: ConnectedStorage) {
+  const { accountId, id } = drive;
+  const signal = managedFor(repo)?.signal;
+  if (isDemoMode() || drive.status === "frozen" || !hasUsableStorageCredential(drive) || !await canRefreshCinemaDrive(accountId, id, repo)) return;
+  const epoch = credentialEpoch(drive.payload);
+  if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(id, epoch, { repo, accountId }) || signal?.aborted) return;
+  return freezeConnectedStorage(id, "网盘登录已失效", epoch, accountId, repo);
+}
+
+async function freezeConnectedStorage(storageId: string, reason: string, failedEpoch?: number, accountId?: string,
+  repository = getWorkflowRepository()): Promise<boolean> {
   try {
-    const repository = getWorkflowRepository();
+    const signal = managedFor(repository)?.signal;
     const accounts = accountId ? [accountId] : [...new Set([DEFAULT_ACCOUNT_ID, ...(await repository.listAccounts()).map(a => a.id)])];
     for (const owner of accounts) {
       const drive = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
@@ -4949,10 +4958,10 @@ async function freezeConnectedStorage(storageId: string, reason: string, failedE
       const epoch = failedEpoch ?? credentialEpoch(drive.payload);
       // Background callers let the next run test a newly pulled credential.
       // The explicit connection test already pulled and probed its candidate.
-      if (failedEpoch === undefined) await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, epoch);
+      if (failedEpoch === undefined) await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, epoch, { repo: repository, accountId: owner });
       return await withMediarySyncAccountLock(owner, async () => {
         const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
-        if (!latest || credentialEpoch(latest.payload) > epoch) return false;
+        if (!latest || latest.status === "frozen" || credentialEpoch(latest.payload) !== epoch || signal?.aborted) return false;
         await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
         wakeProgressSync(repository, owner);
         console.warn("[media-track] 网盘认证失效，已暂停使用。");

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import {
   DEFAULT_ACCOUNT_ID,
   InMemoryWorkflowRepository,
@@ -15,6 +16,7 @@ import {
   isTmdbEnrichmentFresh,
   mapTmdbSeriesStatusToEmby,
   warmLibraryTmdbEnrichment,
+  type TmdbEpisodeEnrichment,
   type TmdbEnrichmentProviderLike,
 } from "../src/index.js";
 
@@ -772,6 +774,42 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
   });
 });
 
+it("P4.5 refreshes missing stills and default episode names after two hours, retaining the cache on timeout", async () => {
+  const repository = new InMemoryWorkflowRepository();
+  const target = { tmdbKind: "tv" as const, tmdbId: 42, seasonNumber: 1 };
+  const fetchedAt = "2026-12-30T00:00:00Z", due = Date.parse(fetchedAt) + 7_200_000;
+  const episode: TmdbEpisodeEnrichment = { episodeNumber: 32, name: "重逢", overview: "", airDate: "2026-12-30",
+    stillPath: "/new.jpg", runtimeMinutes: 45, voteAverage: null };
+  const season = { name: "", overview: "", airDate: null, posterPath: null, seasonNumber: 1 };
+  const record = (change: Partial<typeof episode>) => ({ ...target, fetchedAt, seasonData: { ...season, episodes: [{ ...episode, ...change }] } });
+  for (const change of [{ name: "第 32 集" }, { name: "Episode 32" }, { stillPath: null }, { name: "", airDate: "2027-01-02" }]) {
+    expect(isTmdbEnrichmentFresh(record(change), due - 1)).toBe(true);
+    expect(isTmdbEnrichmentFresh(record(change), due, { seasonSettled: true })).toBe(false);
+  }
+  expect(isTmdbEnrichmentFresh(record({}), due)).toBe(true);
+  expect(isTmdbEnrichmentFresh(record({}), due, { activeSchedule: true })).toBe(false);
+  expect(isTmdbEnrichmentFresh(record({ airDate: "2020-01-01", stillPath: null }), due)).toBe(true);
+  await repository.upsertTmdbEnrichment(record({ stillPath: null }));
+  const getTvSeasonEnrichment = vi.fn().mockRejectedValueOnce(new Error("timeout")).mockResolvedValue(record({}).seasonData);
+  const getProvider = async () => ({ getTvSeasonEnrichment, getTvEnrichment: vi.fn(), getMovieEnrichment: vi.fn() });
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const read = (nowMs: number) => coordinator.ensureOne({ repository, target, getProvider, nowMs });
+  expect((await read(due))?.fetchedAt).toBe(fetchedAt);
+  expect((await read(due + 300_001))?.seasonData?.episodes[0]?.stillPath).toBe("/new.jpg");
+  expect(getTvSeasonEnrichment).toHaveBeenCalledTimes(2);
+
+  // A recently completed season still needs its missing stills. Exercise
+  // the lightweight warm-pass scan as well as the direct cache read above.
+  const base = workflowPersistenceFixture();
+  await repository.saveWorkflowRunSnapshot({ ...base, title: { ...base.title, tmdbId: target.tmdbId },
+    season: { ...base.season, status: "completed" } });
+  await repository.upsertTmdbEnrichment({ ...target, seasonNumber: 0, fetchedAt,
+    titleData: { status: "Ended", people: [], genres: [], studios: [] } });
+  await repository.upsertTmdbEnrichment(record({ name: "第 32 集" }));
+  expect((await warmLibraryTmdbEnrichment({ repository, getProvider, nowMs: due })).fetched).toBe(1);
+  expect((await repository.getTmdbEnrichment(target))?.seasonData?.episodes[0]?.name).toBe("重逢");
+});
+
 it("retains a changed or withdrawn release date across warm passes without adding phantom episodes",async()=>{
   const repo=new InMemoryWorkflowRepository();
   const target={tmdbKind:"tv" as const,tmdbId:55,seasonNumber:1,activeSchedule:true};
@@ -786,7 +824,7 @@ it("retains a changed or withdrawn release date across warm passes without addin
   await read(start);
   getTvSeasonEnrichment.mockResolvedValue({seasonNumber:1,name:"",overview:"",airDate,posterPath:null,
     episodes:[{...initial[0]!,airDate:"2026-12-16"}]});
-  await read(start+day-1);
+  await read(start+7_200_000-1);
   expect(getTvSeasonEnrichment).toHaveBeenCalledTimes(1);
   for(const offset of [1,2]) {
     const result=await read(start+day*offset);

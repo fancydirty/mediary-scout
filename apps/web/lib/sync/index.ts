@@ -257,10 +257,10 @@ export async function canStartMediarySyncWorkflowRunUnderLock(accountId: string,
   return service?.attached ? service.gate(workflowRunId) : await getCinemaRole(accountId, ctx.repo) === "standalone";
 }
 
-export async function tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId: string, failedEpoch?: number): Promise<boolean> {
+export async function tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId: string, failedEpoch?: number, source?: AccountContext): Promise<boolean> {
   if (isDemoMode()) return false;
   try {
-    const ctx = await context(DEFAULT_ACCOUNT_ID);
+    const ctx = source ?? await context(DEFAULT_ACCOUNT_ID);
     const service = await serviceFor(ctx);
     if (!service?.attached) return false;
     const { repo, accountId } = ctx;

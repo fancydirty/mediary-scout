@@ -19,12 +19,9 @@ function seasonLabel(seasonNumber: number): string {
   return `第 ${seasonNumber} 季`;
 }
 
-/** [1,2,3,5] -> "1–3、5". Consecutive runs collapse to a dashed range. */
-function formatSeasonRange(seasons: number[]): string {
-  const sorted = [...seasons].sort((a, b) => a - b);
-  if (sorted.length === 0) {
-    return "";
-  }
+/** [1,2,3,5] -> ["1–3", "5"]. */
+function numberRanges(numbers: number[]): string[] {
+  const sorted = [...numbers].sort((a, b) => a - b);
   const groups: string[] = [];
   let start = sorted[0]!;
   let prev = sorted[0]!;
@@ -40,7 +37,32 @@ function formatSeasonRange(seasons: number[]): string {
       prev = current;
     }
   }
-  return groups.join("、");
+  return groups;
+}
+
+const NO_COVERAGE = "暂未找到可用资源 · 将持续尝试";
+const ON_DEMAND_MISS = "本次联网未找到可用资源，可以稍后再试";
+
+function episodePrefix(codes: readonly string[]) {
+  const numbers = [...new Set(codes.map(code => {
+    const match = /^(?:s\d+e|e|\d+x)(\d+)$/i.exec(code.trim());
+    return match ? Number(match[1]) : Number(shortCode(code).slice(1));
+  }))];
+  if (!numbers.length || !numbers.every(n => Number.isSafeInteger(n) && n > 0)) return "";
+  const groups = numberRanges(numbers);
+  return `第 ${groups.slice(0, 3).join("、")} 集${groups.length > 3 ? `等 ${numbers.length} 集` : ""}`;
+}
+
+/** Reconcile our two stock lines (including older, unnumbered receipts) without rewriting custom explanations. */
+export function seasonGapLine(report: NotificationReport, missing: readonly string[]) {
+  if (report.status !== "no_coverage" || !report.seasonLabel || !report.realMissing?.length) return;
+  const line = report.lines[0];
+  const original = episodePrefix(report.realMissing);
+  const text = [NO_COVERAGE, ON_DEMAND_MISS].find(t => line === t || (Boolean(original) && line === original + t));
+  if (!text) return;
+  if (!missing.length) return text;
+  const prefix = episodePrefix(missing);
+  return prefix ? prefix + text : undefined;
 }
 
 interface SeasonFacts {
@@ -132,7 +154,7 @@ export function emptyRunOutcome(
     // 看一眼就该知道去修配置/等源恢复,而不是以为片源不存在。
     return { status: "failed", lines: [searchSourceFaultReason.trim()] };
   }
-  return { status: "no_coverage", lines: [onDemandOnly ? "本次联网未找到可用资源，可以稍后再试" : "暂未找到可用资源 · 将持续尝试"] };
+  return { status: "no_coverage", lines: [onDemandOnly ? ON_DEMAND_MISS : NO_COVERAGE] };
 }
 
 /**
@@ -150,10 +172,12 @@ export function buildSeasonReport(input: SeasonReportInput): NotificationReport 
   const label = seasonLabel(input.season.seasonNumber);
 
   if (input.noCoverage) {
+    const outcome = emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason, input.onDemandOnly);
+    if (outcome.status === "no_coverage" && realMissing.length) outcome.lines[0] = episodePrefix(realMissing) + outcome.lines[0];
     return {
       titleName: input.titleName,
       seasonLabel: label,
-      ...emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason, input.onDemandOnly),
+      ...outcome,
       newlyObtained: [],
       realMissing,
       ...(input.meta ?? {}),
@@ -257,7 +281,7 @@ export function buildSeriesReport(input: {
     lines.push(
       isContiguousFromOne
         ? `全 ${complete.length} 季已完整获取`
-        : `第 ${formatSeasonRange(complete)} 季已完整获取`,
+        : `第 ${numberRanges(complete).join("、")} 季已完整获取`,
     );
   }
   for (const entry of airing) {
@@ -457,7 +481,7 @@ export function formatReportPushText(report: NotificationReport): string {
   if (report.newlyObtained.length > 0) {
     parts.push(`✅ 本次新增：${report.newlyObtained.join("、")}`);
   }
-  if (report.realMissing.length > 0) {
+  if (report.realMissing.length > 0 && report.status !== "no_coverage") {
     parts.push(`🔴 缺集：${report.realMissing.join("、")}`);
   }
   const size = landedSize(report);
@@ -533,7 +557,7 @@ export function formatDailyDigestPushText(
       // so a single push carries real information, not just "追完".
       const gained = report.newlyObtained.length > 0 ? `（补齐 ${report.newlyObtained.join("、")}）` : "";
       detail = `🎉 追完，全部获取${gained}${sizeSuffix}`;
-    } else if (report.status === "acquired") {
+    } else if (report.status === "acquired" || report.status === "no_coverage") {
       // A film the patrol landed has no episodes: its own lines (入库, a 字幕兜底
       // warning) and its size, as its single push would have said.
       detail = `${report.lines.join(" · ")}${sizeSuffix}`;

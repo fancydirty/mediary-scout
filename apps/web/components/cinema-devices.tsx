@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
   ScanLine, Server, Smartphone, TvMinimal, X } from "lucide-react";
 import { CLIENT_UPGRADE_MESSAGE, deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
@@ -79,8 +79,9 @@ function devicesFooterLabel(input: {
 export function CinemaDevices({ visible, toggle, storageId }: {
   visible: boolean; toggle: (next: boolean) => void; storageId?: string | undefined;
 }) {
-  const { summary: s, run, error, notice, busy, open, clearMessage } = useCinemaAccount();
+  const { summary: s, run, refreshPresence, error, notice, busy, open, clearMessage } = useCinemaAccount();
   const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (visible) void refreshPresence(); }, [visible, refreshPresence]);
   if (s === null) return null;
   const host = s?.role === "host";
   const warning = s && deviceWarning(s);

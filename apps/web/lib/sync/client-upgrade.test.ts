@@ -187,7 +187,7 @@ it("pauses viewer route() on 426, keeps pending_request requestId, and re-sends 
   expect(resumed).toMatchObject({ enabled: true, online: true, mayDispatch: true });
 
   const receipt = await viewer.s.route(driveKey, order, async () => ({ status: "queued" as const, workflowRunId: null }));
-  expect(receipt.status).toBe("queued_waiting_for_peer");
+  expect(receipt.status).toBe("dispatched_to_peer");
   expect(submittedRequestBodies).toBe(1);
   const afterIntent = JSON.parse((await viewer.repo.getSyncStateRecord!({
     accountId, coll: "pending_request", logicalKey: pendingRows[0]!.logicalKey,

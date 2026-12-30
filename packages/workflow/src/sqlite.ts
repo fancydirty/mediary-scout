@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
+import { siblingSchedule } from "./season-sync.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
@@ -709,6 +710,21 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       }
 
       this.replaceWorkflowRunSnapshot(snapshot);
+      if (input.refreshSiblingSchedules) {
+        const siblings = this.db.prepare(`SELECT payload, connected_storage_id FROM tracked_seasons
+          WHERE account_id = ? AND media_title_id = ? AND json_extract(payload, '$.seasonNumber') = ? AND connected_storage_id <> ?`)
+          .all(accountId, snapshot.season.mediaTitleId, snapshot.season.seasonNumber, connectedStorageId) as
+          Array<{ payload: string; connected_storage_id: string }>;
+        const saveEpisode = this.db.prepare(`INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload)
+          VALUES (?, ?, ?, ?) ON CONFLICT (tracked_season_id, connected_storage_id, episode_code)
+          DO UPDATE SET payload = excluded.payload WHERE episode_states.payload <> excluded.payload`);
+        for (const { payload, connected_storage_id: drive } of siblings) {
+          const prior = JSON.parse(payload) as TrackedSeason;
+          const next = siblingSchedule(prior, this.selectEpisodeStates(prior.id, drive), snapshot);
+          this.upsertTrackedSeason(next.season, accountId, drive);
+          for (const ep of next.episodes) saveEpisode.run(prior.id, drive, ep.episodeCode, JSON.stringify(ep));
+        }
+      }
       return {
         status: "reserved",
         snapshot: withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)),

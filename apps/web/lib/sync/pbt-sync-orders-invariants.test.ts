@@ -369,7 +369,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     }
     const storage = await requester.storage();
     const result = await requester.run(() => queueCandidateSeries(rawId, storage, requester.accountId));
-    expect(result).toMatchObject({ status: origin === "primary" ? "queued" : "queued_waiting_for_peer" });
+    expect(result).toMatchObject({ status: origin === "primary" ? "queued" : "dispatched_to_peer" });
     if (origin === "follower") {
       expect(await b.active()).toHaveLength(0);
       expect(await a.cycle()).toMatchObject({ ok: true });
@@ -395,8 +395,8 @@ describe("Mediary sync group across real SQLite replicas", () => {
       : op === "series" ? await b.run(() => queueCandidateSeries(tvCandidate, storage, b.accountId))
       : op === "remaining" ? await b.run(() => queueRemainingSeasons(1396, storage))
       : await b.run(async () => queueReplaceForWork(b.repo, await replacementWork(b)));
-    expect(result).toMatchObject({ status: "queued_waiting_for_peer" });
-    if (result.status !== "queued_waiting_for_peer") throw new Error("no request receipt");
+    expect(result).toMatchObject({ status: "dispatched_to_peer" });
+    if (result.status !== "dispatched_to_peer") throw new Error("no request receipt");
     expect(await b.active()).toHaveLength(0);
     expect(await b.ticket(result.ticketKey)).toBeNull(); // A viewer never authors a ticket.
     const viewerRows = () => readViewerActivity(b.repo, b.accountId);

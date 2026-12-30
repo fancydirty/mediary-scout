@@ -659,7 +659,7 @@ it("drains before handoff, fences the old host, accepts a viewer order exactly o
   await expect(viewer.remove()).rejects.toMatchObject({ code: "write_ticket_required" });
   expect((await guest.s.route("115:cloud", { op: "track_movie",
     target: { tmdbId: 73, mediaType: "movie", title: "订单", candidateId: "tmdb_movie_73" } },
-  async () => { throw new Error("Viewer executed an order"); })).status).toBe("queued_waiting_for_peer");
+  async () => { throw new Error("Viewer executed an order"); })).status).toBe("dispatched_to_peer");
   await host.s.action({ op: "sync" });
   await host.s.action({ op: "sync" });
   expect(host.orders).toHaveLength(1);

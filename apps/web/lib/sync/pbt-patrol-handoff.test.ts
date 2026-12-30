@@ -8,7 +8,8 @@ import {
 
   type WorkflowRepository,
 } from "@media-track/workflow";
-import { PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
+import { casLeaseRecord, PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
+import { readHostTicket } from "./v2-host";
 import { managedFixture } from "./test-worker";
 
 const BEIJING_DATE = "2026-12-13";
@@ -172,6 +173,31 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+it("P4.5 merges a same-host renewal at completion and skips the finished 06:00 slot on the next tick", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(beijingEpochMs(360) - 60_000);
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+  const test = await managedFixture();
+  try {
+    const host = test.device("nas");
+    activeRepo = host.repo;
+    await host.local.setSetting("daily_sweep_times", '["06:00"]');
+    await host.start();
+    const schedule = await host.s.schedule(["06:00"]);
+    const { grant, client } = await host.s["context"]();
+    const { row, ticket } = await readHostTicket(host.repo, host.profile);
+    // A renewal reached the mailbox before its local checkpoint was visible.
+    expect((await casLeaseRecord({ client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",
+      expectedRev: row!.remoteRev, expectedIncarnation: grant.incarnation,
+      next: { payload: { ...ticket, completed: { date: BEIJING_DATE, slots: ["00:00"] } } } })).ok).toBe(true);
+    expect(await host.s.completeSchedule(schedule!, BEIJING_DATE, ["06:00"])).toBe(true);
+    expect((await readHostTicket(host.repo, host.profile)).ticket?.completed?.slots.sort()).toEqual(["00:00", "06:00"]);
+    const rt = await import("../workflow-runtime");
+    expect(await rt.runScheduledType3()).toMatchObject({ skipped: "already_swept_today", outcomes: [] });
+  } finally { await test.close(); }
 });
 
 describe("Mediary Sync 双主备巡检租约接管属性测试", () => {

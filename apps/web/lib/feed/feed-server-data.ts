@@ -4,6 +4,7 @@ import {
   isUserVisibleWorkflowKind,
   isTmdbEnrichmentFresh,
   landedSize,
+  seasonGapLine,
   userMessageDrive,
   type NotificationEvent,
   type TmdbEnrichmentRecord,
@@ -743,6 +744,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         anyReportlessLanded;
 
       // Helper to collect and sanitize real agent lines without overwriting human explanations
+      let gapsInSummary = false;
       const collectProblemLines = (items: readonly NotificationEvent[]): string[] => {
         const out: string[] = [];
         const seen = new Set<string>();
@@ -750,9 +752,12 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           const driveLabel = item.connectedStorageId
             ? driveLabelById.get(item.connectedStorageId)
             : undefined;
+          // A landing already has episode pills. A miss names only the gaps still open across drives.
+          const gapLine = item.report && seasonGapLine(item.report, isLanded ? [] : unresolvedMissingCodes);
+          if (gapLine && !isLanded) gapsInSummary = true;
           const rawCandidates =
             item.report && item.report.lines.length > 0
-              ? item.report.lines
+              ? gapLine ? [gapLine, ...item.report.lines.slice(1)] : item.report.lines
               : item.body.trim()
                 ? [item.body]
                 : [];
@@ -1006,8 +1011,8 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         seasonLabel,
         posterPath: resolvedPoster,
         summary,
-        missingBadge: !resolved && missingBadge ? `仍缺 ${missingBadge}` : null,
-        missingRanges: resolved ? [] : missingRanges,
+        missingBadge: !resolved && !gapsInSummary && missingBadge ? `仍缺 ${missingBadge}` : null,
+        missingRanges: resolved || gapsInSummary ? [] : missingRanges,
         agentLines,
         ...(selectionPreference ? { selectionPreference } : {}),
         kind: attKind,
@@ -1135,7 +1140,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
   const seenTvIds = new Set<number>();
   const trackedTvSeasons = new Map<
     string,
-    { tmdbId: number; seasonNumber: number; active: boolean }
+    { tmdbId: number; seasonNumber: number; active: boolean; activeSchedule: boolean }
   >();
 
   for (const state of lib.rawTrackedStates) {
@@ -1154,6 +1159,8 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       tmdbId,
       seasonNumber,
       active: Boolean(prev?.active || isActive),
+      activeSchedule: Boolean(prev?.activeSchedule || (state.season.status === "active" &&
+        state.season.latestAiredEpisode < state.season.totalEpisodes)),
     });
   }
 
@@ -1174,13 +1181,10 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     for (const [seasonKey, item] of trackedTvSeasons) {
       if (!item.active) continue;
       const existing = cachedSeasonRecordByKey.get(seasonKey);
-      if (!existing || !isTmdbEnrichmentFresh(existing, nowMs, { seasonSettled: false })) {
-        warmTargets.push({
-          tmdbKind: "tv",
-          tmdbId: item.tmdbId,
-          seasonNumber: item.seasonNumber,
-          seasonSettled: false,
-        });
+      const target = { tmdbKind: "tv" as const, tmdbId: item.tmdbId, seasonNumber: item.seasonNumber,
+        seasonSettled: false, ...(item.activeSchedule && { activeSchedule: true }) };
+      if (!existing || !isTmdbEnrichmentFresh(existing, nowMs, target)) {
+        warmTargets.push(target);
         if (warmTargets.length >= MAX_FEED_SEASON_ENRICHMENT_WARM) break;
       }
     }

@@ -1,7 +1,7 @@
 import type { WorkflowRepository } from "@media-track/workflow";
 import {
   COPY_CHECK_PREFIX, acquireTicketLogicalKey, buildMobileAcquireOrder, canonicalJsonStringify, casLeaseRecord, cinemaExecutorsV2, cinemaRequest, cinemaRequestKey, installationNonce,
-  isTicketClaimLive, parseAcquireTicket, supportsOrderScopeV1, ticketCoversOrder, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
+  classifyDevicePresence, isTicketClaimLive, parseAcquireTicket, supportsOrderScopeV1, ticketCoversOrder, type AcquireTicketPayload, type CinemaDataClient, type DeviceGrant,
   type MobileAcquireOrderInput, type RosterDevice, type SyncEnvelope, type SyncVaultStatus,
 } from "@media-track/workflow/sync";
 import { subtitlePokeOrigins } from "./subtitle-activity";
@@ -13,6 +13,7 @@ import {
   type AcquisitionOrder, type AcquisitionRefusal, type HeldTicket, type LocalAcquisitionResult, type OrderRuntime, type RemoteAcquisitionReceipt,
 } from "./acquisition-router";
 import { CinemaError } from "./v2-access";
+import { safeDeviceName } from "./device-summary";
 
 export const WRITE_TTL = 90_000;
 export interface HostTicket {
@@ -26,6 +27,13 @@ export interface HostTicket {
 interface HostContext {
   repo: WorkflowRepository; accountId: string; grant: DeviceGrant; client: CinemaDataClient;
 }
+
+function mergeCompleted(prior: HostTicket["completed"], next: HostTicket["completed"]) {
+  if (!next || (prior && prior.date > next.date)) return prior ?? null;
+  if (prior?.date !== next.date) return next;
+  return { date: next.date, slots: [...new Set([...prior.slots, ...next.slots])] };
+}
+
 export async function readHostTicket(repo: WorkflowRepository, accountId: string) {
   const row = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: "patrol" });
   let envelope: SyncEnvelope<HostTicket> | undefined;
@@ -62,19 +70,35 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
     ...(status.cueMovieVersion === 1 ? { cueMovieVersion: 1 } : {}),
     ...(status.copyRepairVersion === 1 ? { copyRepairVersion: 1 } : {}),
     ...(pokeOrigins ? { subtitlePokeOrigins: pokeOrigins } : {}),
-    completed: ticket?.completed ?? null, ...(ticket?.times ? { times: ticket.times } : {}), ...update,
+    ...(ticket?.times ? { times: ticket.times } : {}), ...update, completed: mergeCompleted(ticket?.completed, update?.completed),
   };
-  const result = await casLeaseRecord({ client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",
-    expectedRev: row?.remoteRev ?? 0, expectedIncarnation: grant.incarnation, next: { payload }, serverTimeHint: serverTime });
-  if (!result.ok) return null; // Pull the winner on the next cycle.
+  const write = { client, deviceId: grant.slot, keys: grant.keys, logicalKey: "patrol",
+    expectedIncarnation: grant.incarnation, next: { payload } };
+  let result = await casLeaseRecord({ ...write, expectedRev: row?.remoteRev ?? 0, serverTimeHint: serverTime });
+  if (!result.ok) {
+    const current = result.current;
+    const winner = current?.envelope.payload as HostTicket | null;
+    if (!current || current.envelope.deleted || current.envelope.deviceId !== grant.slot ||
+        winner?.holderDeviceId !== grant.slot || winner.hostEpoch !== grant.hostEpoch || winner.drainedTo ||
+        result.serverTime >= grant.verifiedLease.exp) return null;
+    // Another renewal won the same host's CAS. Preserve its schedule and retry once.
+    payload.completed = mergeCompleted(winner.completed, payload.completed);
+    if (!update?.times && winner.times) payload.times = winner.times;
+    if (winner.expiresAt > result.serverTime) payload.orderId = winner.orderId;
+    if (!update?.drainedTo) payload.expiresAt = Math.min(result.serverTime + WRITE_TTL, grant.verifiedLease.exp);
+    result = await casLeaseRecord({ ...write, expectedRev: current.rev, prevHlc: current.envelope.hlc, serverTimeHint: result.serverTime });
+    if (!result.ok) return null;
+  }
+  const latestRow = await repo.getSyncStateRecord!({ accountId, coll: "lease", logicalKey: "patrol" });
   const expectedConfig = await repo.getAccountSetting(accountId, CONFIG_KEY);
   if (!expectedConfig) throw new CinemaError("local_changed");
-  await commitRuntimeRecord({ repo, accountId, expectedConfig, coll: "lease", prior: row ?? undefined, remoteRev: result.rev,
+  await commitRuntimeRecord({ repo, accountId, expectedConfig, coll: "lease", prior: latestRow ?? undefined, remoteRev: result.rev,
     acknowledged: true, envelope: { logicalKey: "patrol", deviceId: grant.slot, hlc: result.hlc, deleted: false, payload } });
   return payload;
 }
 
-export async function dispatchRequest({ client, grant, repo, accountId }: HostContext, driveKey: string, order: AcquisitionOrder, now: number):
+export async function dispatchRequest({ client, grant, repo, accountId }: HostContext, driveKey: string, order: AcquisitionOrder, now: number,
+  host?: { lastSeenAt: number; displayName?: string }):
 Promise<RemoteAcquisitionReceipt | AcquisitionRefusal> {
   const { target, op } = order;
   if (op === "patrol" || order.automatic) throw new CinemaError("host_required", 403);
@@ -145,7 +169,12 @@ Promise<RemoteAcquisitionReceipt | AcquisitionRefusal> {
       expectedLocalHash: latest?.localHash ?? null,
     });
   }
-  return { status: "queued_waiting_for_peer", ticketKey: ticketKeyFor(driveKey, target), waitingFor: [] };
+  const ticketKey = ticketKeyFor(driveKey, target);
+  if (classifyDevicePresence(host?.lastSeenAt, result.serverTime) === "online" ||
+      (patrol?.holderDeviceId === grant.ownerSlot && patrol.hostEpoch === grant.hostEpoch && patrol.expiresAt > result.serverTime)) {
+    return { status: "dispatched_to_peer", ticketKey, peer: { deviceId: grant.ownerSlot, label: safeDeviceName(host?.displayName) ?? "影院主机" } };
+  }
+  return { status: "queued_waiting_for_peer", ticketKey, waitingFor: [] };
 }
 
 /** One executor and one epoch per order. The immutable request cannot name a

@@ -1202,7 +1202,7 @@ describe("GET /api/media/[tmdbId] subtitle formatting & progress alignment", () 
       expect(ensureTmdbEnrichmentMock).toHaveBeenCalledTimes(1);
       expect(ensureTmdbEnrichmentMock).toHaveBeenCalledWith([
         { tmdbKind: "tv", tmdbId: 99001, seasonNumber: 0 },
-        { tmdbKind: "tv", tmdbId: 99001, seasonNumber: 1, seasonSettled: false },
+        { tmdbKind: "tv", tmdbId: 99001, seasonNumber: 1, seasonSettled: false, activeSchedule: true },
       ]);
 
       const json = (await res.json()) as {

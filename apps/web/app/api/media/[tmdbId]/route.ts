@@ -19,6 +19,7 @@ import {
   isTmdbEnrichmentFresh,
   countUnindexedSeasonsFromLoadedData,
   parseSubtitleMetadata,
+  normalizeRealEpisodeTitle,
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
   subtitleDefaultsSettingKey,
@@ -106,23 +107,6 @@ export interface MediaSheetResponse {
   credits?: TmdbEnrichedPerson[];
   voteAverage?: number | null;
   playbackIndex: { obtainedEpisodes: number; indexedEpisodes: number; unindexedEpisodes: number; repairable: boolean };
-}
-
-export function normalizeRealEpisodeTitle(
-  rawTitle: string | null | undefined,
-  episodeNumber: number,
-  episodeCode: string,
-): string | null {
-  if (!rawTitle) return null;
-  const trimmed = rawTitle.trim();
-  if (!trimmed) return null;
-  if (trimmed.toUpperCase() === episodeCode.trim().toUpperCase()) return null;
-  if (/^S\d{1,3}E\d{1,4}$/i.test(trimmed)) return null;
-  if (/^E\d{1,4}$/i.test(trimmed)) return null;
-  if (/^(?:episode|ep\.?)\s*#?\s*0*\d+$/i.test(trimmed)) return null;
-  if (/^第\s*(?:[0-9]+|[零〇一二三四五六七八九十百千两]+)\s*[集话話回幕期]$/u.test(trimmed)) return null;
-  if (/^0*\d+$/.test(trimmed) && Number(trimmed) === episodeNumber) return null;
-  return trimmed;
 }
 
 export async function GET(
@@ -412,6 +396,7 @@ export async function GET(
             tmdbId,
             seasonNumber: season.seasonNumber,
             seasonSettled: season.status === "completed",
+            ...(season.status === "active" && season.latestAiredEpisode < season.totalEpisodes && { activeSchedule: true }),
           })),
         ];
   const enrichmentLookupKeys = enrichmentTargets.map((target) => ({

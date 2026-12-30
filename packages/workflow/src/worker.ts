@@ -47,7 +47,7 @@ import {
   runType2InitializationV2AndPersist,
   runType3MonitoringV2AndPersist,
 } from "./runner-v2.js";
-import { syncSeasonAgainstMetadata } from "./season-sync.js";
+import { airedThrough, normalizeRealEpisodeTitle, syncSeasonAgainstMetadata } from "./season-sync.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
@@ -175,7 +175,8 @@ export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
   accountId?: string;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number; airDates?: ReadonlyMap<number, string> } | null>;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number;
+  airDates?: ReadonlyMap<number, string>; episodeTitles?: ReadonlyMap<number, string> } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -980,15 +981,21 @@ async function patrolTrackedState(args: {
     // The general season sync protects legacy obtained marks with a floor.
     // For a patrol ownership cannot establish whether an episode has aired.
     const synced = syncSeasonAgainstMetadata({ season, episodes, totalEpisodes, latestAiredEpisode: cursor });
-    season = { ...synced.season, latestAiredEpisode: Math.min(cursor, totalEpisodes) };
+    const summary = Math.min(cursor, totalEpisodes);
+    season = { ...synced.season, latestAiredEpisode: airedThrough(summary, dates, today) };
+    if (live) season.latestAiredSource = "metadata";
     delete season.summaryAiredEpisode;
+    if (season.latestAiredEpisode !== summary) season.summaryAiredEpisode = summary;
+    const cachedTitles = new Map(cached?.seasonData?.episodes.map(ep => [ep.episodeNumber, ep.name]));
     episodes = synced.episodes.map(ep => {
       const n = episodePartsFromCode(ep.episodeCode).episodeNumber;
       const airDate = dates.get(n) ?? null;
       const airDateCheckedAt = checked.get(n);
       if (n > totalEpisodes) return { ...ep, airDate };
-      const aired = isEpisodeAired(airDate, today, n <= season.latestAiredEpisode);
-      return { ...ep, airDate, ...(airDateCheckedAt && { airDateCheckedAt }), airStatus: aired ? "aired" : "unaired",
+      const aired = isEpisodeAired(airDate, today, n <= summary);
+      const title = normalizeRealEpisodeTitle(live?.episodeTitles?.get(n), n, ep.episodeCode)
+        ?? normalizeRealEpisodeTitle(cachedTitles.get(n), n, ep.episodeCode) ?? ep.title;
+      return { ...ep, title, airDate, ...(airDateCheckedAt && { airDateCheckedAt }), airStatus: aired ? "aired" : "unaired",
         metadataStatus: broadcastMetadataStatus(ep.metadataStatus, ep.obtained, aired) };
     });
 
@@ -1005,6 +1012,7 @@ async function patrolTrackedState(args: {
       accountId: state.accountId,
       connectedStorageId: state.connectedStorageId,
       title: state.title,
+      refreshSiblingSchedules: live !== null,
       season,
       workflowRun: {
         id: workflowRunId,

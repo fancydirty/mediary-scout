@@ -16,6 +16,8 @@ import type {
   TmdbSeasonEnrichment,
 } from "./domain.js";
 import type { WorkflowRepository } from "./repository.js";
+import { normalizeRealEpisodeTitle } from "./season-sync.js";
+import { todayInShanghai } from "./episode-airing.js";
 import { normalizeGenreIds } from "./sync/genres.js";
 import { TmdbHttpError, TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
 
@@ -28,6 +30,7 @@ export const TMDB_ENRICHMENT_NOT_FOUND_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 ho
 export const DEFAULT_ON_DEMAND_ENRICHMENT_TIMEOUT_MS = 2_500;
 export const DEFAULT_WARM_PASS_BUDGET_MS = 15_000;
 const MAX_COOLDOWN_ENTRIES = 2_000;
+const AIRING_SEASON_TTL_MS = 2 * 60 * 60 * 1000;
 
 export interface TmdbEnrichmentTarget {
   tmdbKind: TmdbEnrichmentKind;
@@ -105,10 +108,9 @@ export function isTmdbEnrichmentFresh(
   if (record.tmdbKind === "movie") {
     return ageMs < TMDB_MOVIE_ENRICHMENT_TTL_MS;
   }
-  // Only the metadata for unfinished broadcasts needs a daily refresh. This
-  // shares the bounded library warmer and never starts an acquisition.
+  // The title's broadcast summary changes less frequently than season details.
   if (options?.activeSchedule) {
-    if (ageMs >= 86_400_000) return false;
+    if (ageMs >= (record.seasonNumber === 0 ? 86_400_000 : AIRING_SEASON_TTL_MS)) return false;
     if (record.seasonNumber === 0) {
       const checked = "titleData" in record ? record.titleData?.lastEpisodeToAir !== undefined
         : "broadcastChecked" in record && record.broadcastChecked;
@@ -120,6 +122,11 @@ export function isTmdbEnrichmentFresh(
       "titleData" in record && record.titleData ? record.titleData.status : "status" in record ? record.status : undefined;
     const ttl = isTmdbSeriesStatusEnded(rawStatus) ? TMDB_ENDED_TV_ENRICHMENT_TTL_MS : TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS;
     return ageMs < ttl;
+  }
+  if (ageMs >= AIRING_SEASON_TTL_MS && "seasonData" in record && record.seasonData) {
+    const today = Date.parse(todayInShanghai(new Date(nowMs)));
+    if (record.seasonData.episodes.some(ep => ep.airDate && Math.abs(Date.parse(ep.airDate) - today) <= 14 * 86_400_000 &&
+        (!ep.stillPath || !normalizeRealEpisodeTitle(ep.name, ep.episodeNumber)))) return false;
   }
   // Evaluate episode-air-date evidence relative to `fetchedMs` (NOT `nowMs`) so a snapshot
   // fetched while a season was actively airing cannot quietly self-promote to a 60-day TTL
@@ -599,7 +606,7 @@ export async function warmLibraryTmdbEnrichment(input: {
       const ageMs = nowMs - Date.parse(existing.fetchedAt);
       const inSeasonTtlBand =
         Number.isFinite(ageMs) &&
-        ageMs >= TMDB_ACTIVE_TV_ENRICHMENT_TTL_MS &&
+        !targetWithHint.activeSchedule && ageMs >= AIRING_SEASON_TTL_MS &&
         ageMs < TMDB_ENDED_TV_ENRICHMENT_TTL_MS;
       if (inSeasonTtlBand) {
         // Reconcile against full seasonData episode dates before queuing so the warm pass

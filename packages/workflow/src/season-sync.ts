@@ -1,6 +1,23 @@
-import { isEpisodeAired } from "./episode-airing.js";
+import { broadcastMetadataStatus, isEpisodeAired } from "./episode-airing.js";
 import { createEpisodeStates, episodeCode, episodePartsFromCode } from "./domain.js";
 import type { EpisodeState, TrackedSeason } from "./domain.js";
+
+export function normalizeRealEpisodeTitle(
+  rawTitle: string | null | undefined,
+  episodeNumber: number,
+  episodeCode = "",
+): string | null {
+  if (!rawTitle) return null;
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return null;
+  if (trimmed.toUpperCase() === episodeCode.trim().toUpperCase()) return null;
+  if (/^S\d{1,3}E\d{1,4}$/i.test(trimmed)) return null;
+  if (/^E\d{1,4}$/i.test(trimmed)) return null;
+  if (/^(?:episode|ep\.?)\s*#?\s*0*\d+$/i.test(trimmed)) return null;
+  if (/^第\s*(?:[0-9]+|[零〇一二三四五六七八九十百千两]+)\s*[集话話回幕期]$/u.test(trimmed)) return null;
+  if (/^0*\d+$/.test(trimmed) && Number(trimmed) === episodeNumber) return null;
+  return trimmed;
+}
 
 /** Dated episodes can advance a lagging summary or correct a postponed
  * finale. Undated episodes still use the season-local summary. */
@@ -11,6 +28,37 @@ export function airedThrough(cursor: number, dates: ReadonlyMap<number, string>,
     if (n > latest && isEpisodeAired(date, today, false)) latest = n;
   }
   return latest;
+}
+
+/** Apply a single broadcast schedule to an existing drive. File bindings,
+ * directory, quality, and the tracking lifecycle stay with that drive. */
+export function siblingSchedule(prior: TrackedSeason, local: EpisodeState[],
+  source: { season: TrackedSeason; episodes: EpisodeState[] }) {
+  const { totalEpisodes, latestAiredEpisode, latestAiredSource, summaryAiredEpisode } = source.season;
+  const season = { ...prior, totalEpisodes: Math.max(prior.totalEpisodes, totalEpisodes), latestAiredEpisode, latestAiredSource };
+  if (summaryAiredEpisode === undefined) delete season.summaryAiredEpisode;
+  else season.summaryAiredEpisode = summaryAiredEpisode;
+  const byCode = new Map(local.map(ep => [ep.episodeCode, ep]));
+  for (const ep of source.episodes) {
+    const { episodeNumber } = episodePartsFromCode(ep.episodeCode);
+    if (episodeNumber > totalEpisodes) continue; // A provider-ahead file is not a new scheduled row.
+    const old = byCode.get(ep.episodeCode);
+    const obtained = old?.obtained ?? false;
+    const realTitle = normalizeRealEpisodeTitle(ep.title, episodeNumber, ep.episodeCode)
+      ?? (old ? normalizeRealEpisodeTitle(old.title, episodeNumber, old.episodeCode) : null)
+      ?? ep.title;
+    byCode.set(ep.episodeCode, {
+      ...ep, trackedSeasonId: prior.id, obtained, verifiedFileIds: old?.verifiedFileIds ?? [],
+      title: realTitle,
+      metadataStatus: broadcastMetadataStatus(old?.metadataStatus ?? "confirmed", obtained, ep.airStatus === "aired"),
+    });
+  }
+  return {
+    season,
+    episodes: [...byCode.values()].sort(
+      (a, b) => episodePartsFromCode(a.episodeCode).episodeNumber - episodePartsFromCode(b.episodeCode).episodeNumber,
+    ),
+  };
 }
 
 /**

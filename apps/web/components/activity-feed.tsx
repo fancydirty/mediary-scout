@@ -285,7 +285,7 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
             {item.seasonLabel ? <span className="text-xs text-[var(--m2-ink-2)]">{item.seasonLabel}</span> : null}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            {item.resolved && item.summary ? <span className="text-xs text-[var(--m2-ink-2)]">{item.summary}</span> :
+            {item.summary ? <span className="text-xs text-[var(--m2-ink-2)]">{item.summary}</span> :
             <span className={`m2-badge text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
               {ok ? <CheckCircle2 size={11} aria-hidden /> : <TriangleAlert size={11} aria-hidden />}
               {label}

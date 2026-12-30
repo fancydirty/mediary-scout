@@ -331,7 +331,9 @@ function RecentlyCompletedRow({ item, onOpen }: { item: ActivityCompletedItem; o
     <div className="relative grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
       <PosterThumb src={tmdbImageUrl(item.posterPath, "w342")} title={item.title} />
       <div className="min-w-0">
-        <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{item.title}</div>
+        <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">
+          {item.title}{item.summary && item.status === "no_coverage" && item.seasonLabel ? ` · ${item.seasonLabel}` : ""}
+        </div>
         {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-[var(--m2-ink-2)]">{subtitle}</div> : null}
       </div>
       <div className="flex flex-col items-end gap-1">

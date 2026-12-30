@@ -14,6 +14,7 @@ import { getTrackedSeasonStatusView } from "../src/queries.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import { queueReplaceRequest } from "../src/replace-request.js";
 import { handleWorkflowRunFailure } from "../src/worker.js";
+import { createStubAcquisitionModel, FakeResourceProvider, FakeStorageExecutor, runScheduledType3Monitoring } from "../src/index.js";
 
 /** A factory that yields a FRESH, empty repository and a teardown. Postgres/SQLite
  *  return async; InMemory is sync — accept both. */
@@ -37,6 +38,48 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       opened.push(repo);
       return repo;
     }
+
+    it("P4.5 refreshes one schedule across three drives without copying ownership, even on a no-coverage patrol", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = title.id + "_s1";
+      const drives = ["115", "quark", "guangya", "other"];
+      for (const drive of drives) {
+        const s = { ...season, id: trackedSeasonId, totalEpisodes: drive === "guangya" ? 28 : 32, latestAiredEpisode: 28,
+          storageDirectoryId: "dir_" + drive };
+        const episodes = createEpisodeStates({ ...s, trackedSeasonId });
+        for (const [index, ep] of episodes.entries()) {
+          if (drive === "115" && index < 28 || drive === "quark" && [28, 29].includes(index)) {
+            Object.assign(ep, { obtained: true, verifiedFileIds: [drive + ep.episodeCode] });
+          }
+        }
+        await repository.saveWorkflowRunSnapshot({ title, season: s, episodes, connectedStorageId: drive,
+          accountId: drive === "other" ? "acct_other" : "acct_default",
+          workflowRun: { ...workflowRun, id: "seed_" + drive, trackedSeasonId },
+          notifications: [], transferAttempts: [], decisions: [], resourceSnapshots: [] });
+      }
+      const results = await runScheduledType3Monitoring({ repository, storage: new FakeStorageExecutor(),
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        storageParentDirectoryId: "root", now: () => "2026-12-30T00:00:00Z",
+        isPatrolPaused: async ({ accountId }) => accountId !== "acct_default",
+        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31,
+          airDates: new Map([[32, "2026-12-30"], [33, "2026-12-31"]]), episodeTitles: new Map([[32, "重逢"]]) }),
+      });
+      expect(results).toMatchObject([{ status: "ran", workflowStatus: "no_coverage" }]);
+      expect((await repository.listNotifications())[0]?.report?.realMissing).toEqual(["E31", "E32"]);
+      const rows = await repository.listAllTrackedSeasonStates();
+      expect(rows).toHaveLength(4);
+      expect(rows.filter(r => r.accountId === "acct_default").map(r => r.season.latestAiredEpisode)).toEqual([32, 32, 32]);
+      for (const { season, episodes, connectedStorageId: drive } of rows) {
+        if (drive === "other") { expect(season.latestAiredEpisode).toBe(28); continue; }
+        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31 });
+        if (drive !== "115") expect(season.storageDirectoryId).toBe("dir_" + drive);
+        expect(episodes[31]).toMatchObject({ airDate: "2026-12-30", airStatus: "aired", title: "重逢", obtained: false });
+        expect(episodes[32]).toMatchObject({ airDate: "2026-12-31", airStatus: "unaired", verifiedFileIds: [] });
+        expect(episodes.filter(e => e.obtained)).toHaveLength(drive === "115" ? 28 : drive === "quark" ? 2 : 0);
+        for (const e of episodes) expect(e.verifiedFileIds).toEqual(e.obtained ? [drive + e.episodeCode] : []);
+      }
+    });
 
     it("uses the freshest airing evidence across drives without mixing pinned inventories", async () => {
       const repository = await fresh();

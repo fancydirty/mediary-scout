@@ -5,6 +5,8 @@ import { getActivityView } from "../activity-view";
 import { buildFeedTimelineDays } from "./feed-server-data";
 import { closedNotices, deviceInventory } from "./inventory";
 import { notificationGroups } from "../notifications-seen";
+import { loadPrimaryMobileSettings } from "../sync/mobile-snapshots";
+import { MOBILE_FEED_DIGEST_SETTING_KEY, parseMobileFeedDigest } from "@media-track/workflow/sync";
 
 vi.mock("server-only", () => ({}));
 const at = (time: string) => "2026-12-" + time + "+08:00";
@@ -14,6 +16,23 @@ const movie = { type: "movie" as const, title: "沙丘2", id: "tmdb_movie_693134
 const notice: NotificationEvent = { id: "attempt", kind: "transfer_failed", workflowRunId: "attempt", createdAt, connectedStorageId: "uc",
   title: "沙丘2", body: "获取失败", trigger: "user", report: { titleName: "沙丘2", tmdbId: movie.tmdbId, mediaType: "movie",
     seasonLabel: null, status: "failed", realMissing: [], newlyObtained: [], lines: ["获取失败"] } };
+
+it("P4.5 shows one numbered miss in the bell, timeline and phone digest, including previous generic reports", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const line = "第 31–32 集暂未找到可用资源 · 将持续尝试";
+  for (const raw of [line, "暂未找到可用资源 · 将持续尝试"]) {
+    const n: NotificationEvent = { ...notice, kind: "no_coverage", trigger: "scheduled", title: "广州风云",
+      report: { titleName: "广州风云", seasonLabel: "第 1 季", mediaType: "tv", tmdbId: 123,
+        status: "no_coverage", realMissing: ["E31", "E32"], newlyObtained: [], lines: [raw] } };
+    vi.spyOn(repo, "listNotifications").mockResolvedValue([n]);
+    const view = await getActivityView({ repository: repo, accountId });
+    expect(view.recentCompleted[0]?.summary).toBe(line);
+    const days = buildFeedTimelineDays({ nowMs: now, trackedStates: [], notifications: [n] });
+    expect(days.flatMap(d => d.attention)[0]).toMatchObject({ summary: line, missingBadge: null, missingRanges: [], agentLines: [line] });
+    const settings = await loadPrimaryMobileSettings(repo, accountId, undefined, now);
+    expect(parseMobileFeedDigest(settings.get(MOBILE_FEED_DIGEST_SETTING_KEY))?.attention[0]?.summary).toBe(line);
+  }
+});
 
 async function setup() {
   const repo = new InMemoryWorkflowRepository();

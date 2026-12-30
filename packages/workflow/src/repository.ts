@@ -1,4 +1,5 @@
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { siblingSchedule } from "./season-sync.js";
 import { isSyncDriveProvider } from "./sync/drive.js";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -276,6 +277,8 @@ export interface TrackedSeasonState {
 }
 
 export interface ReserveWorkflowRunInput extends PersistWorkflowRunSnapshotInput {
+  /** Commit a fresh patrol schedule to existing sibling drives in the same transaction. */
+  refreshSiblingSchedules?: boolean;
   blockIfEpisodeStatesExist?: boolean;
   /**
    * Title-level mutual exclusion: refuse the reservation if any user-visible run
@@ -3161,6 +3164,18 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       cloned.title = this.preserveTitleGenres(cloned.title);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
+      if (input.refreshSiblingSchedules) {
+        for (const row of this.workflowRuns.values()) {
+          if (row.accountId !== cloned.accountId || row.connectedStorageId === storageValue ||
+              row.season.mediaTitleId !== cloned.season.mediaTitleId || row.season.seasonNumber !== cloned.season.seasonNumber ||
+              this.latestSeasonRecordSync(row.season.id, row.connectedStorageId) !== row) continue;
+          const key = seasonScopeKey(row.season.id, row.connectedStorageId);
+          const updated = siblingSchedule(row.season, this.episodesBySeason.get(key) ?? [], cloned);
+          row.season = updated.season;
+          row.episodes = cloneWorkflowValue(updated.episodes);
+          this.episodesBySeason.set(key, updated.episodes);
+        }
+      }
     }
 
     return {
@@ -3884,6 +3899,7 @@ export function findStagingRecoveryIn(
 
 export function workflowSnapshotFromReservation(input: ReserveWorkflowRunInput): PersistWorkflowRunSnapshotInput {
   const {
+    refreshSiblingSchedules: _refreshSiblingSchedules,
     blockIfEpisodeStatesExist: _blockIfEpisodeStatesExist,
     requireTrackedSeason: _requireTrackedSeason,
     keepCurrentEpisodes: _keepCurrentEpisodes,

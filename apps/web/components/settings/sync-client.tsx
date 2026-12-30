@@ -108,6 +108,7 @@ interface AccountActions {
   trigger: () => HTMLElement | null;
   clearMessage: () => void;
   refresh: () => void;
+  refreshPresence: () => Promise<void>;
 }
 const Context = createContext<AccountActions | null>(null);
 export const useCinemaAccount = () => useContext(Context)!;
@@ -238,26 +239,13 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
   const entranceScope = resolveEntranceScope(summary);
   useEffect(() => { if (typeof window !== "undefined" && entranceScope !== undefined) hostPreference(entranceScope); }, [entranceScope]);
 
-  // An existing activity refresh supplies updates. A one-shot local cutoff
-  // also protects a viewer while the browser is disconnected or suspended.
+  // Access must end even while the tab is hidden or a presence read is in flight.
   useEffect(() => {
     if (!summary || summary.access.view !== "cinema") return;
     const { until } = summary.access;
-    const captured = Date.now();
-    const end = captured + Math.max(0, until - summary.serverNow);
-    const stale = summary.fresh && summary.observedAt != null
-      ? captured + Math.max(1, summary.observedAt + PRESENCE_ONLINE_WINDOW_MS + 1 - summary.serverNow) : Infinity;
+    const end = Date.now() + Math.max(0, until - summary.serverNow);
     const cutoff = () => {
-      if (current.current !== summary) return;
-      if (Date.now() < end) {
-        if (Date.now() >= stale) {
-          const next: DeviceSummary = { ...summary, serverNow: summary.serverNow + Date.now() - captured, fresh: false,
-            canIssue: false, canAddTv: false, roster: summary.roster.map(r => ({ ...r, presence: "unknown" })) };
-          current.current = next;
-          setSummary(next);
-        }
-        return;
-      }
+      if (current.current !== summary || Date.now() < end) return;
       const expired = summary.passEnd != null && until >= summary.passEnd;
       const host = summary.role === "host";
       const next: DeviceSummary = { ...summary, active: false, fresh: false, canIssue: false, canAddTv: false, expired,
@@ -269,7 +257,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       setAccount(null);
       show(null);
     };
-    const timer = setTimeout(cutoff, Math.max(0, Math.min(stale, end) - Date.now()) + 1);
+    const timer = setTimeout(cutoff, Math.max(0, end - Date.now()) + 1);
     document.addEventListener("visibilitychange", cutoff);
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", cutoff); };
   }, [summary]);
@@ -366,6 +354,46 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     }
   }, [clearMessage, observe, router, syncPreparingNotice]);
 
+  const lastPresence = useRef<{ scope: string; at: number; read: Promise<void> } | null>(null);
+  const refreshPresence = useCallback(async () => {
+    const live = current.current;
+    if (!live?.enabled || live.phase !== "mounted" || document.hidden || navigator.onLine === false) return;
+    const last = lastPresence.current;
+    if (last?.scope === live.scope && (silentPending.current || Date.now() - last.at < 1000)) return last.read;
+    const read = run({ op: "read" }, { silent: true, signal: AbortSignal.timeout(8000) }).then(() => {});
+    lastPresence.current = { scope: live.scope, at: Date.now(), read };
+    await read;
+  }, [run]);
+
+  useEffect(() => {
+    if (!summary?.enabled || summary.phase !== "mounted") return;
+    const captured = Date.now();
+    const stale = summary.fresh && summary.observedAt != null
+      ? captured + Math.max(0, summary.observedAt + PRESENCE_ONLINE_WINDOW_MS - summary.serverNow) : Infinity;
+    const check = () => {
+      if (document.hidden || current.current !== summary) return;
+      void refreshPresence().then(() => {
+        // A successful read (or activity snapshot) installs its own server-clock
+        // verdict. Only age out the unchanged snapshot on failure.
+        if (current.current !== summary || Date.now() <= stale || pending.current || silentPending.current) return;
+        const next: DeviceSummary = { ...summary, serverNow: summary.serverNow + Date.now() - captured, fresh: false,
+          canIssue: false, canAddTv: false, roster: summary.roster.map(r => ({ ...r, presence: "unknown" })) };
+        current.current = next;
+        setSummary(next);
+      });
+    };
+    const timer = Number.isFinite(stale) ? setTimeout(check, stale - captured + 1) : undefined;
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    window.addEventListener("online", check);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("online", check);
+    };
+  }, [summary, refreshPresence]);
+
   function open(next: SyncScreen, trigger?: HTMLElement | null, status?: AccountView) {
     const live = current.current;
     if (status && live && status.scope === live.scope &&
@@ -396,7 +424,7 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
   }
 
   return <Context.Provider value={{ summary, account, screen, busy, error, notice, observe, open, close, back, clearMessage,
-    run, trigger: () => origin.current, refresh: router.refresh }}>
+    run, refreshPresence, trigger: () => origin.current, refresh: router.refresh }}>
     {children}
   </Context.Provider>;
 }

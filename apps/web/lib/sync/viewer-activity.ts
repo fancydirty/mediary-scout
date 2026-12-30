@@ -75,6 +75,7 @@ function snapshotReceipts(digest: MobileFeedDigestPayload | null, storageId: str
     const fulfilled = inventory.resolves(row);
     items.push({ ...receipt({ ...row, tmdbId: row.tmdbId, mediaType: row.mediaType }, row.id, row.createdAt,
       row.kind === "transfer_failed" ? "failed" : row.kind),
+      ...(row.kind === "no_coverage" && !row.resolved && { summary: row.summary }),
       ...(fulfilled && { resolved: true, summary: row.resolved ? row.summary : row.intent ? "后续已有新版本" : existingVersion }) });
   }
   return items;

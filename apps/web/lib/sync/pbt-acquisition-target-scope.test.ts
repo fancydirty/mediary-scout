@@ -160,7 +160,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     await viewer.cycle();
     const intent = { mediaType: movie.type, tmdbId: movie.tmdbId };
     const ticket = await viewer.run(() => workflowRuntime.repairTrackedTitle(viewer.accountId, intent));
-    expect(ticket).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(ticket).toMatchObject({ status: "dispatched_to_peer" });
     expect(await viewer.active()).toHaveLength(0);
     await host.cycle();
     await host.cycle();
@@ -197,7 +197,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
           ? (await viewer.repo.listConnectedStorages(viewer.accountId)).find(d => d.provider === provider)!.id
           : undefined;
         const result = await viewer.run(() => queueCandidateTracking(movie.id, explicitStorageId, viewer.accountId, { title: movie.title }));
-        expect(result).toMatchObject({ status: "queued_waiting_for_peer" });
+        expect(result).toMatchObject({ status: "dispatched_to_peer" });
         expect(await viewer.active()).toHaveLength(0);
 
         await host.cycle();
@@ -270,13 +270,13 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     const qId = (await v3.repo.listConnectedStorages(v3.accountId)).find(d => d.provider === "quark")!.id;
     // 1. Explicit request on pan115 arrives first.
     const rExplicitA = await v1.run(() => queueCandidateSeries(seriesCandidate, pId, v1.accountId, { title: "并发测试剧" }));
-    expect(rExplicitA).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(rExplicitA).toMatchObject({ status: "dispatched_to_peer" });
     await host.cycle();
     expect(await host.active()).toHaveLength(1);
 
     // 2. Auto request must be deduped against active pan115 ticket.
     const rAuto = await v2.run(() => queueCandidateSeries(seriesCandidate, undefined, v2.accountId, { title: "并发测试剧" }));
-    expect(rAuto).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(rAuto).toMatchObject({ status: "dispatched_to_peer" });
     await host.cycle();
     expect(await host.active()).toHaveLength(1);
     const activeAfterAuto = (await host.allTickets()).filter(t => t.ticket.state === "queued" || t.ticket.state === "claimed");
@@ -284,7 +284,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
 
     // 3. Explicit request on quark must NOT be deferred indefinitely by pan115's queued ticket.
     const rExplicitB = await v3.run(() => queueCandidateSeries(seriesCandidate, qId, v3.accountId, { title: "并发测试剧" }));
-    expect(rExplicitB).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(rExplicitB).toMatchObject({ status: "dispatched_to_peer" });
     await host.cycle();
     expect(await host.active()).toHaveLength(2);
   });
@@ -701,6 +701,23 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     expect(movieRun.workflowRun.auditEvents[0]?.data?.pinnedStorageId).toBeUndefined();
   });
 
+  it("P4.5 distinguishes a present host from a queued order after both presence and the lease expire", async () => {
+    const test = await managedFixture();
+    cleanup.push(test.close);
+    const host = test.device("nas"), viewer = test.device();
+    await host.start();
+    await viewer.joinCinema();
+    const slot = await host.slot();
+    const submit = () => viewer.s.route("115:home", { op: "track_movie",
+      target: { mediaType: "movie", tmdbId: movie.tmdbId, title: movie.title, candidateId: movie.id } },
+    async () => { throw new Error("viewer must not acquire"); });
+    test.f.advance(91_000); // The write lease is shorter than the presence window.
+    expect(await submit()).toMatchObject({ status: "dispatched_to_peer", peer: { deviceId: slot },
+      ticketKey: "acquire:115:home:movie:1311031" });
+    test.f.advance(90_000);
+    expect(await submit()).toMatchObject({ status: "queued_waiting_for_peer" });
+  });
+
   it("B2: negotiates orderScopeVersion via lease/patrol across host epochs and falls back safely when unnegotiated", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
@@ -775,9 +792,14 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     });
     viewerClient.request.mockClear();
     const okAuto = await dispatchRequest({ repo: viewer.repo, accountId: viewer.accountId, grant: viewerGrant, client: viewerClient as never }, "115:uid_pan115", order, now);
-    expect(okAuto).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(okAuto).toMatchObject({ status: "dispatched_to_peer", peer: { deviceId: "host-slot", label: "影院主机" } });
     const sentAuto = await openSyncRecord(keys, { ...viewerClient.request.mock.calls[0]![0], rev: 1 });
     expect((sentAuto.payload as { order: { targetMode?: string } }).order.targetMode).toBe("auto");
+    for (const [displayName, label] of [[" 家庭 NAS ", "家庭 NAS"], ["https://example.org/", "影院主机"]] as const) {
+      const receipt = await dispatchRequest({ repo: viewer.repo, accountId: viewer.accountId, grant: viewerGrant,
+        client: viewerClient as never }, "115:uid_pan115", order, now, { lastSeenAt: now, displayName });
+      expect(receipt).toMatchObject({ status: "dispatched_to_peer", peer: { deviceId: "host-slot", label } });
+    }
   });
 
   it("B3: cross-drive auto dedup checks season/op coverage instead of swallowing S2, full series, or S2+S3 behind S1", async () => {
@@ -881,7 +903,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     const viewerUc = (await viewer.repo.listConnectedStorages(viewer.accountId)).find(d => d.provider === "uc")!.id;
     // Viewer submits explicit UC request BEFORE seeing host freeze UC.
     const ordered = await viewer.run(() => queueCandidateTracking(movie.id, viewerUc, viewer.accountId, { title: movie.title }));
-    expect(ordered).toMatchObject({ status: "queued_waiting_for_peer" });
+    expect(ordered).toMatchObject({ status: "dispatched_to_peer" });
 
     // Host freezes UC (use the mounted partition's drive ID) while keeping pan115 active.
     const hostUc = (await host.repo.listConnectedStorages(host.accountId)).find(d => d.provider === "uc")!;

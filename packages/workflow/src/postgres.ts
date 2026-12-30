@@ -1,4 +1,5 @@
 import pg from "pg";
+import { siblingSchedule } from "./season-sync.js";
 import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
 export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
@@ -827,6 +828,23 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
 
       await this.replaceWorkflowRunSnapshot(client, snapshot);
+      if (input.refreshSiblingSchedules) {
+        const siblings = await client.query<{ payload: TrackedSeason; connected_storage_id: string }>(
+          `SELECT payload, connected_storage_id FROM tracked_seasons
+           WHERE account_id = $1 AND media_title_id = $2 AND payload->>'seasonNumber' = $3 AND connected_storage_id <> $4
+           ORDER BY connected_storage_id FOR NO KEY UPDATE`,
+          [accountId, snapshot.season.mediaTitleId, String(snapshot.season.seasonNumber), connectedStorageId]);
+        for (const { payload: prior, connected_storage_id: drive } of siblings.rows) {
+          const local = await this.selectMany<EpisodeState>(client,
+            "SELECT payload FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2 FOR UPDATE", [prior.id, drive]);
+          const next = siblingSchedule(prior, local, snapshot);
+          await this.upsertTrackedSeason(client, next.season, accountId, drive);
+          await client.query(`INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload)
+            SELECT $1, $2, ep->>'episodeCode', ep FROM jsonb_array_elements($3::jsonb) ep
+            ON CONFLICT (tracked_season_id, connected_storage_id, episode_code)
+            DO UPDATE SET payload = excluded.payload WHERE episode_states.payload <> excluded.payload`, [prior.id, drive, json(next.episodes)]);
+        }
+      }
       return {
         status: "reserved",
         snapshot: withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)),

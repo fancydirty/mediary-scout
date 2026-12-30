@@ -216,6 +216,7 @@ export interface TvTrackingTargetInput {
 
 export interface PreparedTrackingTarget {
   airDates?: ReadonlyMap<number, string>;
+  episodeTitles?: ReadonlyMap<number, string>;
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
@@ -246,6 +247,7 @@ interface TmdbSeasonDetails {
   season_number: number;
   episodes?: Array<{
     episode_number?: number;
+    name?: string;
     air_date?: string | null;
   }>;
 }
@@ -543,9 +545,12 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   const title = normalizeTitle(details.name);
   let totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
   const airDates = new Map<number, string>();
+  const episodeTitles = new Map<number, string>();
   for (const ep of seasonDetails.episodes ?? []) {
     const n = ep.episode_number;
-    if (n && Number.isSafeInteger(n) && n > 0 && n <= 50_000 && ep.air_date && airDateParts(ep.air_date)) {
+    if (!n || !Number.isSafeInteger(n) || n < 1 || n > 50_000) continue;
+    if (input.includeAirDates && ep.name) episodeTitles.set(n, ep.name);
+    if (ep.air_date && airDateParts(ep.air_date)) {
       totalEpisodes = Math.max(totalEpisodes, n);
       airDates.set(n, ep.air_date.trim());
     }
@@ -557,6 +562,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
 
   return {
     ...(input.includeAirDates && { airDates }),
+    ...(episodeTitles.size && { episodeTitles }),
     title: {
       ...(details.genres ? { genres: details.genres } : {}),
       id: titleId,
@@ -1101,20 +1107,13 @@ function optionalSeasonSummary(value: Record<string, unknown>): {
   return summary;
 }
 
-function optionalSeasonEpisode(value: Record<string, unknown>): {
-  episode_number?: number;
-  air_date?: string | null;
-} {
-  const episode: {
-    episode_number?: number;
-    air_date?: string | null;
-  } = {};
+function optionalSeasonEpisode(value: Record<string, unknown>) {
   const episodeNumber = optionalNumberValue(value["episode_number"]);
-  if (episodeNumber !== undefined) {
-    episode.episode_number = episodeNumber;
-  }
-  episode.air_date = typeof value["air_date"] === "string" ? value["air_date"] : null;
-  return episode;
+  return {
+    ...(episodeNumber !== undefined && { episode_number: episodeNumber }),
+    ...(typeof value["name"] === "string" && { name: value["name"].trim() }),
+    air_date: typeof value["air_date"] === "string" ? value["air_date"] : null,
+  };
 }
 
 function totalEpisodesForSeason(

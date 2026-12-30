@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { CinemaAccountProvider, useCinemaAccount } from "../../components/settings/sync-client";
 import { QuickLoginCode } from "../../components/settings/quick-login";
 import { Dialog } from "../../components/ui/dialog";
+import { CinemaDevices } from "../../components/cinema-devices";
 import { BrowserLock } from "../../components/browser-lock";
 import { SyncPanel } from "../../components/settings/sync-panel";
 import { startActivityPoll } from "../activity-poll";
@@ -201,6 +202,7 @@ it("R1.01 never treats stale, paused or expired presence as a live assertion", (
 });
 
 function mountedView(initialStatus: AccountView, child?: ReactNode) {
+  if (typeof window === "undefined") vi.stubGlobal("window", new EventTarget());
   const effects: React.EffectCallback[] = [];
   const spy = vi.spyOn(React, "useEffect").mockImplementation(effect => { effects.push(effect); });
   let api!: ReturnType<typeof useCinemaAccount>;
@@ -220,6 +222,51 @@ function mountedView(initialStatus: AccountView, child?: ReactNode) {
 const view = (patch: Partial<AccountView> = {}): AccountView => ({
   ...sample(), access: { view: "cinema", role: "host", epoch: 2, until: now + 86_400_000 },
   epoch: 2, mayDispatch: true, mayRunCinemaJobs: true, drives: [], ...patch,
+});
+
+it.each(["open", "visible", "focus", "stale", "server-offline", "failed", "offline", "expired"])("P4.5 refreshes device presence without flashing unknown on %s", async reason => {
+  vi.useFakeTimers();
+  vi.setSystemTime(now);
+  const doc = Object.assign(new EventTarget(), { hidden: reason === "visible" });
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("navigator", { onLine: reason !== "offline" });
+  vi.stubGlobal("localStorage", { getItem: () => null });
+  const initial = view({ access: { view: "cinema", role: "host", epoch: 2, until: now + (reason === "expired" ? 120_000 : 600_000) } });
+  const set = vi.fn();
+  vi.spyOn(React, "useState").mockImplementationOnce((value?: unknown) => [value, set]);
+  const read = vi.fn(async () => {
+    if (reason === "failed") throw new Error("unreachable");
+    const at = Date.now();
+    return Response.json({ ok: true, status: { ...initial, revision: 2, observedAt: at, serverNow: at,
+      devices: initial.devices!.map(d => ({ ...d, lastSeenAt: at })), online: reason !== "server-offline" } });
+  });
+  vi.stubGlobal("fetch", read);
+  function Probe() {
+    CinemaDevices({ visible: reason === "open", toggle: vi.fn() });
+    return null;
+  }
+  const { dispose } = mountedView(initial, createElement(Probe));
+  try {
+    if (reason === "focus") window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(reason === "open" || reason === "focus" ? 10 : 180_100);
+    if (reason === "visible") {
+      expect(read).not.toHaveBeenCalled();
+      expect(set.mock.calls.some(([s]) => !s.fresh)).toBe(false);
+      doc.hidden = false;
+      doc.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(read).toHaveBeenCalledTimes(["expired", "offline"].includes(reason) ? 0 : 1);
+    const latest = set.mock.calls.at(-1)?.[0];
+    if (reason === "expired") expect(latest.access.view).toBe("solo");
+    else if (reason === "failed" || reason === "offline" || reason === "server-offline") expect(latest.roster[0].presence).toBe("unknown");
+    else {
+      expect(latest).toMatchObject({ revision: 2, fresh: true });
+      expect(set.mock.calls.some(([s]) => !s.fresh)).toBe(false);
+    }
+  } finally { dispose(); }
 });
 
 it("R1.07 ignores silent replies that finish after a user action even with a larger revision, or another scope", async () => {

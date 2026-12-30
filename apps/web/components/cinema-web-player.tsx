@@ -1152,7 +1152,7 @@ export function CinemaWebPlayer({
     <div
       ref={fullscreenShellRef}
       data-testid="cinema-web-player"
-      className={`overflow-hidden bg-black outline-none ${cueSizeClass}`}
+      className={`relative overflow-hidden bg-black outline-none ${cueSizeClass}`}
       onMouseMove={bumpControls}
       onKeyDown={handleKeyDown}
       tabIndex={0}
@@ -1314,15 +1314,16 @@ export function CinemaWebPlayer({
                   kind: "codec",
                   message: "当前浏览器不支持此视频封装或编码（如 MKV / 杜比视界 / 高码率无损音轨），请切换桌面硬解或外部播放器。",
                 });
-                // Probe stream status so 401 token expiry or 403 proxy denial is reported honestly
-                // instead of being mislabeled as a codec incompatibility.
+                // A failed stream request can surface as a browser codec error.
                 if (!isDemo && url) {
+                  const failedSrc = e.currentTarget.src;
                   void fetch(url, {
                     method: "HEAD",
                     cache: "no-store",
                     redirect: "manual",
                   })
                     .then((res) => {
+                      if (videoRef.current?.src !== failedSrc) return;
                       if (res.status === 401) {
                         setErrorBanner({
                           kind: "network",
@@ -1332,6 +1333,11 @@ export function CinemaWebPlayer({
                         setErrorBanner({
                           kind: "network",
                           message: "当前连接无法播放此片源。" + PRIVATE_PLAYBACK_HINT,
+                        });
+                      } else if (res.status === 502) {
+                        setErrorBanner({
+                          kind: "network",
+                          message: "暂时无法读取片源，请检查网络和网盘登录状态后重试。",
                         });
                       }
                     })
@@ -1849,7 +1855,9 @@ export function CinemaWebPlayer({
 
       {/* Codec / Silent Audio / Network Health Banner */}
       {errorBanner ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-warn)]/30 bg-[var(--m2-warn)]/12 px-4 py-3 text-xs text-[var(--m2-ink)]">
+        <div role={errorBanner.kind === "network" ? "alert" : undefined} className={errorBanner.kind === "network"
+          ? "absolute inset-x-0 top-1/2 z-40 flex -translate-y-1/2 flex-col items-center gap-2 bg-black/80 px-3 py-2 text-center text-xs text-white"
+          : "flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-warn)]/30 bg-[var(--m2-warn)]/12 px-4 py-3 text-xs text-[var(--m2-ink)]"}>
           <span className="inline-flex items-center gap-2">
             <AlertTriangle size={14} className="shrink-0 text-[var(--m2-warn)]" aria-hidden="true" />
             {errorBanner.message}

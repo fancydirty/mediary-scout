@@ -706,7 +706,7 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     const cookies = vi.fn(() => { throw new Error("no request context"); });
     vi.doMock("next/headers", () => ({ headers, cookies }));
     const fetch = vi.fn<typeof globalThis.fetch>(async (input) => Response.json(String(input).includes("/season/")
-      ? { season_number: 1, episodes: [{ episode_number: 1, air_date: "2026-06-01" }] }
+      ? { season_number: 1, episodes: [{ episode_number: 1, air_date: "2026-06-01", name: "重逢" }] }
       : { id: 42, name: "演示剧集", first_air_date: "2026-06-01", seasons: [{ season_number: 1, episode_count: 2 }] }));
     vi.stubGlobal("fetch", fetch);
     const repo = await boot({ [TMDB_API_KEY_SETTING_KEY]: "fixture-default" }, "2026-07-09T06:30");
@@ -720,6 +720,7 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
       fetch.mockClear();
       await expect(syncSeasonMetadata!({ tmdbId: 42, seasonNumber: 1, ...scope })).resolves.toEqual({
         latestAiredEpisode: 1, summaryAiredEpisode: 0, totalEpisodes: 2, airDates: new Map([[1, "2026-06-01"]]),
+        episodeTitles: new Map([[1, "重逢"]]),
       });
       expect(fetch).toHaveBeenCalledTimes(2);
       for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${key}`);

@@ -75,7 +75,7 @@ const render = (s: AccountView, child?: ReactNode) => renderToStaticMarkup(creat
 function renderScreen(account: AccountView, screen: SyncScreen, busy = "") {
   const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
     account: busy === "read" ? null : account, summary: deviceSummary(account), screen, busy, error: "", notice: "",
-    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
   });
   try { return renderToStaticMarkup(createElement(SyncDialogs)); }
   finally { hook.mockRestore(); }
@@ -104,7 +104,7 @@ function dialogSession(initial: AccountView, screen: SyncScreen) {
     run, close: vi.fn(() => { slots.length = 0; }), back: vi.fn(), open: vi.fn((next: SyncScreen) => {
       if (next !== api.screen) slots.length = 0;
       api.screen = next;
-    }), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+    }), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
   };
   vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue(api);
   vi.spyOn(syncClient, "usePreparingPoll").mockImplementation(() => {});
@@ -487,7 +487,7 @@ describe("v2 account and device controls", () => {
     const run = vi.fn();
     const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
       account: active, summary: deviceSummary(active), screen: "sharing", busy: "", error: "", notice: "",
-      run, close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+      run, close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
     });
     try {
       for (const mode of ["synced", "local_override"] as const) {
@@ -675,7 +675,7 @@ describe("v2 account and device controls", () => {
     const poll = vi.spyOn(syncClient, "usePreparingPoll").mockImplementation(() => {});
     const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
       account: active, summary: deviceSummary(active), screen: null, busy: "sync", error: "", notice: "",
-      run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+      run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
     });
     try {
       const html = renderToStaticMarkup(createElement(SyncPanel, { initialStatus: active }));
@@ -1001,7 +1001,7 @@ it("lets a pure device desktop viewer reach email verification from its own rost
   });
   const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
     account: viewer, summary: deviceSummary(viewer), screen: null, busy: "", error: "", notice: "",
-    run: vi.fn(), close: vi.fn(), back: vi.fn(), open, observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage,
+    run: vi.fn(), close: vi.fn(), back: vi.fn(), open, observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage,
   });
   try {
     const selfSlot = viewer.devices!.find(d => d.self)!.slot;
@@ -1103,7 +1103,7 @@ it("checks live summary freshness for prejoin roster and disables handoff when m
   const offlineSummary = deviceSummary({ ...prejoin, revision: 2, online: false, observedAt: now, serverNow: now });
   const hook1 = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
     account: prejoin, summary: offlineSummary, screen: null, busy: "", error: "", notice: "",
-    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
   });
   try {
     const html = renderToStaticMarkup(createElement(SyncRoster, { status: prejoin }));
@@ -1135,7 +1135,7 @@ it("checks live summary freshness for prejoin roster and disables handoff when m
   });
   const hook2 = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
     account: mountedStatus, summary: newerSummary, screen: null, busy: "", error: "", notice: "",
-    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
+    run: vi.fn(), close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage: vi.fn(),
   });
   try {
     slots[0] = { slot: mountedStatus.devices![2]!.slot };
@@ -1193,7 +1193,7 @@ it("consumes DriveSharing draft before awaiting so double failure never reopens 
   });
   const hook = vi.spyOn(syncClient, "useCinemaAccount").mockReturnValue({
     account: acct, summary: deviceSummary(acct), screen: "sharing", busy: "", error: "share_pending", notice: "",
-    run, close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage,
+    run, close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage,
   });
   const draw = () => { cursor = 0; return DriveSharing({ account: acct }); };
   try {
@@ -1271,7 +1271,7 @@ it("clears stale error on QuickLoginCode retry and cancels cross-tab retry DELET
       const reply = await submitSyncRequest(action, scope, opts);
       return reply.ok ? reply.status : null;
     },
-    close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refresh: vi.fn(), clearMessage,
+    close: vi.fn(), back: vi.fn(), open: vi.fn(), observe: vi.fn(), trigger: vi.fn(), refreshPresence: vi.fn(), refresh: vi.fn(), clearMessage,
   });
   try {
     cursor = 0;
