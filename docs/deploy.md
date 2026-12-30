@@ -301,7 +301,7 @@ unset PW
 
 ## 国内构建加速(Docker Hub 常年不稳定)
 
-内置 Tailscale 由独立 Go 构建阶段编译，运行镜像只带可执行文件。若 `go mod download` 无法访问默认模块代理，可在部署目录的 `.env` 用 `GOPROXY` 指定自己信任的 Go 模块镜像后重新构建。
+内置 Tailscale 由独立 Go 构建阶段编译，运行镜像只带可执行文件（默认已配置 `https://goproxy.cn|https://proxy.golang.org,direct` 双源自动容错，国内与海外网络均可直连拉取；如需自定义也可在部署目录的 `.env` 中通过 `GOPROXY` 覆写）。
 
 Docker Hub 在国内可能不稳定，导致首次 `docker compose up` 构建或拉取失败。以下镜像加速仅适用于 Docker Hub。典型报错：
 

@@ -28,8 +28,8 @@ ARG NODE_IMAGE=node:22-slim
 ARG DOCKER_MIRROR
 FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}golang:1.27.5-alpine AS tailnet
 WORKDIR /src
-ARG GOPROXY=https://proxy.golang.org,direct
-ENV CGO_ENABLED=0 GOMAXPROCS=2
+ARG GOPROXY="https://goproxy.cn|https://proxy.golang.org,direct"
+ENV CGO_ENABLED=0 GOMAXPROCS=2 GOPROXY="${GOPROXY}"
 COPY services/tailnet/go.mod services/tailnet/go.sum ./
 RUN go mod download
 COPY services/tailnet/*.go ./

@@ -51,7 +51,7 @@ services:
     build:
       context: .
       args:
-        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        GOPROXY: "${GOPROXY:-https://goproxy.cn|https://proxy.golang.org,direct}"
         MEDIA_TRACK_ALLOWED_ORIGINS: ${MEDIA_TRACK_ALLOWED_ORIGINS:-}
         # Per-commit build stamp (+ source-COPY cache-bust). scripts/deploy.sh sets
         # GIT_SHA=$(git rev-parse HEAD); the Dockerfile stamps it into the image as
