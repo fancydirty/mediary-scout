@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canShallowSettingsHashNav, restoreSettingsPosition, SettingsTabs } from "./settings-tabs";
+import { ActiveSettingsContent, canShallowSettingsHashNav, restoreSettingsPosition, SettingsTabs } from "./settings-tabs";
 
 const nav = vi.hoisted(() => ({
   pathname: "/settings",
@@ -60,6 +60,16 @@ function fakePanel(opts: { scrollHeight?: number; innerHeight?: number; elements
 }
 
 describe("SettingsTabs restoration and keyboard visibility", () => {
+  it.each([true, false])("P5.6 streams the selected sync panel on a direct link when the server reports availability=%s", syncAvailable => {
+    nav.search = "tab=sync";
+    const html = renderToStaticMarkup(createElement(SettingsTabs, {
+      drives: "drive controls", playback: null, cue: null, patrol: null, update: null, syncAvailable,
+      sync: createElement("section", { id: "mediary-sync" }, createElement(ActiveSettingsContent, { children: "download entry" })),
+    }));
+    expect(html.includes('id="settings-tab-sync"')).toBe(syncAvailable);
+    expect(html.includes('<section id="mediary-sync">download entry</section>')).toBe(syncAvailable);
+    expect(html.includes("drive controls")).toBe(!syncAvailable);
+  });
   it("keeps Back restoration pending until a delayed target mounts and page height grows", () => {
     const target = { focus: vi.fn(), scrollIntoView: vi.fn(), tabIndex: 0, hasAttribute: () => true } as unknown as HTMLElement;
     const { panel, scrollTo, elements, doc } = fakePanel({ scrollHeight: 400, innerHeight: 900 });

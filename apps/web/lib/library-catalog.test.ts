@@ -145,12 +145,13 @@ describe("getInProgressTitles", () => {
     await repo.setAccountSetting(scope.accountId, "drive_order", '["cs_quark","cs_primary"]');
     const lan = await hub.getTitleHubView(42, scope.connectedStorageId);
     expect(lan?.seasons[0]?.episodes[0]?.driveBadges?.map((badge) => badge.storageId)).toEqual(["cs_quark", "cs_primary"]);
+    expect(lan?.seasons[0]?.episodes[0]?.driveBadges?.some(b => b.privateNetworkRequired)).toBe(false);
     const view = await hub.getTitleHubView(42, scope.connectedStorageId, { allowProxyStreams: false });
     expect(view?.seasons[0]?.episodes[0]).toMatchObject({
       episodeCode: "S01E01",
       embyItemId: expect.any(String),
       driveBadges: [
-        { brandLabel: "夸克", mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "quark"), playable: false },
+        { brandLabel: "夸克", mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "quark"), playable: false, privateNetworkRequired: true },
         { brandLabel: "115", mediaSourceId: encodeEmbyMediaSourceId(scope.connectedStorageId, "primary"), playable: true },
       ],
     });

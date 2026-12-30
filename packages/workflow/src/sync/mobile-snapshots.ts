@@ -34,6 +34,8 @@ interface MobileTitleIdentity {
 }
 
 export interface MobileFeedAttentionItem extends AttentionScope {
+  /** Older digests do not identify who initiated a search. */
+  trigger?: "user" | "scheduled";
   resolved?: boolean;
   id: string;
   kind: "no_coverage" | "partial" | "transfer_failed" | "failed" | "drive_frozen";
@@ -51,6 +53,7 @@ export interface MobileFeedAttentionItem extends AttentionScope {
 }
 
 export interface MobileFeedLandedItem extends MobileTitleIdentity {
+  complete?: true;
   followUp?: string;
   id: string;
   dateIso: string;
@@ -85,12 +88,16 @@ export interface MobileFeedDigestPayload {
 }
 
 export interface MobileActiveRunItem extends MobileTitleIdentity {
+  /** A background continuation can still have kind=replace. */
+  trigger?: "user" | "scheduled";
   runId: string;
   seasonNumber: number | null;
   driveKey: string | null;
   driveLabel: string | null;
   kind: "acquire" | "replace" | "patrol";
-  status: "queued" | "running" | "succeeded" | "failed" | "no_coverage";
+  status: "queued" | "running" | "succeeded" | "failed" | "no_coverage" | "partial";
+  /** Wire-compatibility flag: older v1 clients only accept "failed" for partial runs. */
+  partial?: boolean;
   phase: "queued" | "searching" | "transferring" | "verifying" | "completed" | "failed";
   phaseLabel: string;
   percent: number;
@@ -209,7 +216,8 @@ function parseAttention(row: Record<string, unknown>): MobileFeedAttentionItem |
   if (kind !== "no_coverage" && kind !== "partial" && kind !== "transfer_failed" && kind !== "failed" && kind !== "drive_frozen") return null;
   if (!nonempty(id) || !nonempty(title) || !nullableNumber(seasonNumber) || !nullableText(posterPath) || !nullableText(backdropPath) ||
       !nonempty(summary) || !nullableText(driveKey) || !nullableText(driveLabel) || !timestamp(createdAt)) return null;
-  return { id, kind, ...attentionScope(row), ...(row.resolved === true ? { resolved: true } : {}), titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
+  return { id, kind, ...attentionScope(row), ...(row.trigger === "user" || row.trigger === "scheduled" ? { trigger: row.trigger } : {}),
+    ...(row.resolved === true ? { resolved: true } : {}), titleKey: subject?.titleKey ?? null, tmdbId: subject?.tmdbId ?? null, mediaType: subject?.mediaType ?? (mediaType(row.mediaType) ? row.mediaType : null),
     title, seasonNumber, posterPath, backdropPath, summary, driveKey, driveLabel, createdAt };
 }
 
@@ -226,7 +234,8 @@ function parseLanded(row: Record<string, unknown>): MobileFeedLandedItem | null 
   if (!title || !nonempty(id) || !date(dateIso) || !nullableNumber(seasonNumber) || !nullableText(addedBadge) || !nullableText(backdropPath) ||
       !nonempty(summary) || !Array.isArray(driveLabels) || driveLabels.length > 16 || !Array.from(driveLabels).every(nonempty) ||
       !nullableText(sizeLabel) || !timestamp(createdAt)) return null;
-  return { ...title, id, dateIso, seasonNumber, ...(nonempty(row.followUp) ? { followUp: row.followUp } : {}), ...feedPosition(row), addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
+  return { ...title, id, dateIso, seasonNumber, ...(row.complete === true && { complete: true }),
+    ...(nonempty(row.followUp) ? { followUp: row.followUp } : {}), ...feedPosition(row), addedBadge, backdropPath, summary, driveLabels: [...driveLabels], sizeLabel, createdAt };
 }
 
 function parseScheduled(row: Record<string, unknown>): MobileFeedScheduledItem | null {
@@ -241,10 +250,13 @@ function parseRun(row: Record<string, unknown>): MobileActiveRunItem | null {
   const { runId, seasonNumber, driveKey, driveLabel, kind, status, phase, phaseLabel, percent, updatedAt } = row;
   if (!title || !nonempty(runId) || !nullableNumber(seasonNumber) || !nullableText(driveKey) || !nullableText(driveLabel) ||
       (kind !== "acquire" && kind !== "replace" && kind !== "patrol") ||
-      (status !== "queued" && status !== "running" && status !== "succeeded" && status !== "failed" && status !== "no_coverage") ||
+      (status !== "queued" && status !== "running" && status !== "succeeded" && status !== "failed" && status !== "no_coverage" && status !== "partial") ||
       (phase !== "queued" && phase !== "searching" && phase !== "transferring" && phase !== "verifying" && phase !== "completed" && phase !== "failed") ||
       !nonempty(phaseLabel) || typeof percent !== "number" || !Number.isFinite(percent) || !timestamp(updatedAt)) return null;
-  return { ...title, runId, seasonNumber, driveKey, driveLabel, kind, status, phase, phaseLabel, percent: Math.max(0, Math.min(100, percent)),
+  return { ...title, runId, seasonNumber, driveKey, driveLabel, kind, status,
+    ...(row.partial === true && (status === "failed" || status === "partial") ? { partial: true } : {}),
+    phase, phaseLabel, percent: Math.max(0, Math.min(100, percent)),
+    ...(row.trigger === "user" || row.trigger === "scheduled" ? { trigger: row.trigger } : {}),
     ...(timestamp(row.startedAt) ? { startedAt: row.startedAt } : {}), updatedAt };
 }
 

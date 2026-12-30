@@ -20,6 +20,7 @@ import {
   handleSourceMenuNavigation,
   pickPlaybackSource,
   playableMediaSources,
+  requiresPrivateNetwork,
   resolveEpisodeRowState,
   seasonSpansPastOrMultipleYears,
   sourceLabelParts,
@@ -377,6 +378,7 @@ export function EpisodeGuide({
               if (!needsAcquisition && !playbackEnabled) {
                 return <Button variant="ghost" size="sm" onClick={onEnablePlayback}>开启直连</Button>;
               }
+              if (requiresPrivateNetwork(badges)) return null;
               return (
                 <Button
                   variant="secondary"

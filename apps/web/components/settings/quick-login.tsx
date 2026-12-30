@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import { Download } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SyncPage } from "./sync-ui";
 import { Button } from "../ui/button";
@@ -74,7 +75,7 @@ async function revokeQuick(scope: string, issueId?: string): Promise<boolean> {
   }
 }
 
-export function QuickLoginCode() {
+export function QuickLoginCode({ onDownload }: { onDownload?: () => void } = {}) {
   const { run, summary, busy, close, clearMessage, error } = useCinemaAccount();
   const [qr, setQr] = useState<AccountView["qr"]>();
   const [left, tick] = useState(120);
@@ -208,6 +209,12 @@ export function QuickLoginCode() {
         <span>{statusText}</span>}
     </div>}
     <p className="m2-pref-note m2-tabular text-center">{hintText}</p>
+    {onDownload && <div className="m2-pair-install">
+      <span>手机还没装巡影？</span>
+      <button type="button" className="m2-client-link" onClick={() => { clearMessage(); onDownload(); }}>
+        <Download size={15} aria-hidden />下载 Android 客户端
+      </button>
+    </div>}
     {(failed || (!qr && !busy && !left)) && <Button className="mt-4 w-full" disabled={!!busy} onClick={() => {
       clearMessage();
       setRevokeFailed(false);

@@ -6,6 +6,7 @@ import type { AccountView } from "../../lib/sync/v2-actions";
 import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
+import { ClientDownloadEntry } from "../client-downloads";
 import { LocalDriveLogins } from "./drive-settings";
 import { SyncLine } from "./sync-ui";
 import { SyncShowcase } from "./sync-showcase";
@@ -166,7 +167,10 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
 
   if (restricted || summary === null) return <p role="status">正在更新设备信息…</p>;
   return <div className="m2-sync-panel" aria-busy={disabled}>
-    <div className="setting-heading"><h2>多端同步</h2></div>
+    <div className="setting-heading">
+      <h2>多端同步</h2>
+      <ClientDownloadEntry solo={!s.enabled} onClick={e => open("downloads", e.currentTarget)} />
+    </div>
     {s.upgradeRequired && <p role="status" className="m2-pref-note">{CLIENT_UPGRADE_MESSAGE}。本机片库和待同步的播放进度已保留。</p>}
     {s.deletionPending && <button className="m2-sync-safe" disabled={disabled} onClick={() => open("receipt")}>查看注销清理进度</button>}
     {status.remoteReleasePending && <p role="status" className="m2-pref-note">本机已退出。尚未确认远端席位释放。</p>}

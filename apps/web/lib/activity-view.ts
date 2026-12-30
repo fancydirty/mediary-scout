@@ -4,6 +4,7 @@ import {
   landedSize,
   seasonGapLine,
   type MediaType,
+  type NotificationTrigger,
   type NotificationReport,
   type NotificationReportStatus,
   type TrackedSeasonState,
@@ -11,7 +12,9 @@ import {
   type WorkflowRepository,
   type WorkflowRunProgress,
 } from "@media-track/workflow";
-import { closedNotices, deviceInventory, existingVersion, noticeScope } from "./feed/inventory";
+import { closedNotices, deviceInventory, existingVersion, laterSeasonCompletion, noticeScope } from "./feed/inventory";
+import { readViewerDriveAccess, readViewerFeedDigest, viewerFrozenDrives } from "./sync/viewer-activity";
+import { settingsDriveId, settingsDriveLabel } from "./settings-drive";
 import { replacementTarget } from "./replacement-target";
 import { activeRunLabel, distinctSeasons, seasonLabelText } from "./activity-season-label";
 import { collapseToRanges, formatDisplayEpisodeCode, parseDisplaySeasonNumber, parseEpisodeCodeParts, reportedMissingEpisodes } from "./episode-ranges";
@@ -66,7 +69,9 @@ export interface ActivityActiveRun {
 export interface ActivityCompletedItem {
   resolved?: boolean;
   summary?: string;
-  needsAction?: boolean;
+  trigger?: NotificationTrigger;
+  intent?: "explicit" | "replace";
+  frozenDriveId?: string;
   remote?: true;
   workflowRunId: string;
   tmdbId?: number;
@@ -84,7 +89,7 @@ export interface ActivityCompletedItem {
 }
 
 export interface ActivityView {
-  frozenDrives?: { label: string; createdAt: string }[];
+  frozenDrives?: { id: string; label: string; createdAt: string }[];
   catalogRevision?: number;
   cinemaDevices?: import("./sync/device-summary").DeviceSummary | null;
   active: ActivityActiveRun[];
@@ -142,7 +147,7 @@ export async function getActivityView(input: {
   repository: Pick<
     WorkflowRepository,
     "listActiveWorkflowRuns" | "listNotifications" | "listTrackedSeasonStates"
-  > & Partial<Pick<WorkflowRepository, "listConnectedStorages" | "listUserMessages" | "listEpisodeCopiesForSeasons" | "getUserMessage">>;
+  > & Partial<Pick<WorkflowRepository, "listConnectedStorages" | "listUserMessages" | "listEpisodeCopiesForSeasons" | "getUserMessage" | "getAccountSetting" | "getSyncStateRecord">>;
   allowProxyStreams?: boolean;
   /** Scope the queue/notifications to one account (§7). Omitted → default. */
   accountId?: string;
@@ -177,12 +182,28 @@ export async function getActivityView(input: {
   const scoped = trackedStates.filter(s => affected.has((s.title.type === "movie" ? "movie:" : "tv:") + s.title.tmdbId));
   const copies = scoped.length && input.repository.listEpisodeCopiesForSeasons
     ? await input.repository.listEpisodeCopiesForSeasons([...new Set(scoped.map(s => s.season.id))]) : [];
-  const inventory = deviceInventory(scoped, storages, copies, input.allowProxyStreams);
-  const frozenDrives = storages
-    .filter(d => d.status === "frozen" && (!scope?.connectedStorageId || d.id === scope.connectedStorageId))
-    .map(d => ({
-      label: driveLookups.driveLabelById.get(d.id) ?? "网盘", createdAt: d.frozenAt ?? d.createdAt,
-    }));
+  const viewerDigest = needsInventory
+    ? await readViewerFeedDigest(input.repository, input.accountId ?? DEFAULT_ACCOUNT_ID).catch(() => null)
+    : null;
+  const shared = needsInventory
+    ? await readViewerDriveAccess(input.repository, input.accountId ?? DEFAULT_ACCOUNT_ID, storages, viewerDigest).catch(() => undefined)
+    : undefined;
+  const inventory = deviceInventory(scoped, storages, copies, input.allowProxyStreams, Date.now(), shared);
+  const completedLater = laterSeasonCompletion(notifications, inventory);
+  const frozenMap = new Map<string, { id: string; label: string; createdAt: string }>();
+  for (const d of storages) {
+    if (d.status !== "frozen" || (scope?.connectedStorageId && d.id !== scope.connectedStorageId)) continue;
+    const id = settingsDriveId(d.id, d.providerUid);
+    frozenMap.set(id, {
+      id,
+      label: settingsDriveLabel(driveLookups.driveLabelById.get(d.id) ?? null, d.providerUid) || "网盘",
+      createdAt: d.frozenAt ?? d.createdAt,
+    });
+  }
+  for (const d of viewerFrozenDrives(viewerDigest, storages, scope?.connectedStorageId)) {
+    if (!frozenMap.has(d.id)) frozenMap.set(d.id, d);
+  }
+  const frozenDrives = [...frozenMap.values()];
 
   // Backfill posters on older reports and index tracked seasons for missing-episode reconciliation.
   const posterByTmdb = new Map<number, string>();
@@ -257,7 +278,7 @@ export async function getActivityView(input: {
       null;
     const seriesId = report.tmdbId ?? seriesIdByName.get(report.titleName.trim());
     const series = report.mediaType !== "movie" && typeof seriesId === "number" ? seriesByTmdb.get(seriesId) : undefined;
-    const closure = closed.get(notification.id);
+    const closure = closed.get(notification.id) ?? (completedLater(notification) ? "全季已收齐" : undefined);
     const fulfilled = ["no_coverage", "failed", "partial"].includes(report.status) && (closure || inventory.meets(notification));
     const intent = noticeScope(notification).intent;
     recentCompleted.push({
@@ -265,6 +286,8 @@ export async function getActivityView(input: {
       ...(fulfilled && { resolved: true, summary: closure ?? (intent === "replace" ? "换源未完成 · 后续已有新版本" :
         intent ? "获取未完成 · 目标网盘已有新版本" : existingVersion) }),
       workflowRunId: notification.workflowRunId,
+      ...(notification.trigger && { trigger: notification.trigger }),
+      ...(intent && { intent }),
       ...(report.tmdbId && report.mediaType ? { tmdbId: report.tmdbId, mediaType: report.mediaType } : {}),
       title: report.titleName,
       seasonLabel: report.seasonLabel,

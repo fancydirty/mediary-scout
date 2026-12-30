@@ -20,6 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
+import { PRIVATE_PLAYBACK_HINT } from "../lib/emby-endpoints";
+import { PlaybackDownloads } from "./client-downloads";
 import { isPlaybackCutoffForView, PLAYBACK_CUTOFF_EVENT, withSavedProgress } from "../lib/playback-updates";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import {
@@ -55,6 +57,7 @@ import {
   formatSourceLabel,
   pickPlaybackSource,
   playableMediaSources,
+  requiresPrivateNetwork,
   resolveConsecutivePlayableQueueAfter,
   resolveNextConsecutivePlayableEpisode,
   resolvePrimaryPlaybackTarget,
@@ -1366,6 +1369,15 @@ export function MediaDetailSheet({
   })() : null;
 
   const showMissingMenu = allObtainedMissingOnDrive && !payload?.isDemo;
+  const restrictedEpisodes = !desktop && playbackEnabled && !payload?.isDemo
+    ? currentSeasonObj?.episodes.filter(ep => requiresPrivateNetwork(ep.driveBadges)) : undefined;
+  const restrictedMovie = !desktop && playbackEnabled && !payload?.isDemo && requiresPrivateNetwork(movieBadges);
+  const restrictedPrimary = restrictedMovie || Boolean(
+    primaryTarget &&
+    primaryTarget.status !== "choose_episode" &&
+    primaryTarget.seasonNumber === currentSeasonObj?.seasonNumber &&
+    restrictedEpisodes?.some(ep => primaryTarget.episodeNumber === episodeNumFromCode(ep.episodeCode)),
+  );
   const removal = view && isTracked && (showMissingMenu || payload?.canConfigureSources || payload?.isDemo) ? (
     <UntrackFooter
       missingMenu={showMissingMenu ? { canRemove: payload?.canConfigureSources === true, checking: !!busyAction,
@@ -1538,6 +1550,8 @@ export function MediaDetailSheet({
                         </Popover.Portal>
                       </Popover.Root>
                     </>
+                  ) : restrictedPrimary ? (
+                    <span className="text-sm text-[var(--m2-ink-2)]">{PRIVATE_PLAYBACK_HINT}</span>
                   ) : primaryTarget?.status === "preparing" ? (
                     <Button variant="primary" className="m2-launch-btn" disabled>
                       <Loader2 size={15} className="shrink-0 animate-spin" aria-hidden="true" />
@@ -1608,10 +1622,15 @@ export function MediaDetailSheet({
                     <span className="m2-launch-label">问 Cue</span>
                   </Button>
                 </div>
+                {!webPlayItem && restrictedPrimary && <PlaybackDownloads />}
               </div>
             </div>
 
             <div className="m2-title-body">
+              {!webPlayItem && !restrictedPrimary && !!restrictedEpisodes?.length && <>
+                <p className="text-sm text-[var(--m2-ink-2)]">{PRIVATE_PLAYBACK_HINT}</p>
+                <PlaybackDownloads />
+              </>}
               {setup && (
                 <div role="status" className="mt-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">
                   <span>{setup.state === "connect_drive" ? setup.message : setup.state === "disabled" ? "片源已停用。" :

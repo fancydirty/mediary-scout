@@ -51,6 +51,7 @@ import { rankPlaybackSubtitles, subtitleLabel, subtitleMenu } from "../lib/subti
 import { positionDialogue, showSingleTrack, useEmbeddedTracks } from "./media-sheet/browser-captions";
 import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
+import { PlaybackDownloads } from "./client-downloads";
 
 const SUB_OFFSETS_KEY = "mediary.webPlayer.subOffsets.v1";
 const SUB_OFFSET_MIN = -180;
@@ -330,6 +331,7 @@ export function CinemaWebPlayer({
   const [errorBanner, setErrorBanner] = useState<{
     kind: "network" | "codec" | "silent" | "black";
     message: string;
+    restricted?: true;
   } | null>(null);
 
   const selectedSub = useMemo(
@@ -1332,6 +1334,7 @@ export function CinemaWebPlayer({
                       } else if (res.status === 403) {
                         setErrorBanner({
                           kind: "network",
+                          restricted: true,
                           message: "当前连接无法播放此片源。" + PRIVATE_PLAYBACK_HINT,
                         });
                       } else if (res.status === 502) {
@@ -1855,14 +1858,13 @@ export function CinemaWebPlayer({
 
       {/* Codec / Silent Audio / Network Health Banner */}
       {errorBanner ? (
-        <div role={errorBanner.kind === "network" ? "alert" : undefined} className={errorBanner.kind === "network"
-          ? "absolute inset-x-0 top-1/2 z-40 flex -translate-y-1/2 flex-col items-center gap-2 bg-black/80 px-3 py-2 text-center text-xs text-white"
-          : "flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m2-warn)]/30 bg-[var(--m2-warn)]/12 px-4 py-3 text-xs text-[var(--m2-ink)]"}>
-          <span className="inline-flex items-center gap-2">
+        <div role={errorBanner.kind === "network" || errorBanner.kind === "codec" ? "alert" : "status"}
+          className="m2-player-issue" onKeyDown={stopPlayerEvent}>
+          <span className="inline-flex items-center gap-2 text-left text-pretty">
             <AlertTriangle size={14} className="shrink-0 text-[var(--m2-warn)]" aria-hidden="true" />
             {errorBanner.message}
           </span>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
             {errorBanner.kind === "network" ? (
               <Button
                 variant="secondary"
@@ -1900,6 +1902,7 @@ export function CinemaWebPlayer({
               </button>
             ) : null}
           </div>
+          {!isDemo && (errorBanner.kind !== "network" || errorBanner.restricted) && <PlaybackDownloads />}
         </div>
       ) : null}
     </div>

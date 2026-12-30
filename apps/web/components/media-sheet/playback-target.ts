@@ -174,6 +174,10 @@ export function playableMediaSources(badges?: readonly EpisodeDriveBadge[]): Med
   });
 }
 
+export function requiresPrivateNetwork(badges?: readonly EpisodeDriveBadge[]) {
+  return Boolean(badges?.some(b => b.privateNetworkRequired) && !badges.some(b => b.playable));
+}
+
 export function pickPlaybackSource(
   sources: readonly MediaSourceOption[],
   preferredStorageId?: string,

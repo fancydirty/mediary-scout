@@ -256,7 +256,7 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
           {initialData.frozenDrives?.length ? (
             <section aria-label="需要重新连接的网盘">
               {initialData.frozenDrives.map(({ id, label }) => (
-                <Link key={id} href={`/settings?tab=drives#drive-${encodeURIComponent(id)}`}
+                <Link key={id} href={initialData.canConfigureSources === false ? "/settings?tab=sync" : `/settings?tab=drives#drive-${encodeURIComponent(id)}`}
                   className="flex min-h-12 items-center gap-3 text-sm text-[var(--m2-ink)] no-underline hover:underline">
                   <CloudOff size={18} className="shrink-0 text-[var(--m2-warn)]" aria-hidden />
                   <span className="min-w-0 flex-1 truncate">{label}已掉线</span>

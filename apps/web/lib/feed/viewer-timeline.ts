@@ -1,9 +1,43 @@
 import type { TrackedSeasonState } from "@media-track/workflow";
 import type { MobileFeedDigestPayload } from "@media-track/workflow/sync";
-import { existingVersion, type DeviceInventory } from "./inventory";
+import { digestResolved, existingVersion, type DeviceInventory } from "./inventory";
 import { parseDisplaySeasonNumber } from "../episode-ranges";
+import { notificationTarget, patrolTarget, requiresAction } from "../notifications-seen";
 import { feedTitleKey } from "./artwork";
 import type { FeedTimelineDay } from "./feed-server-data";
+
+/** Recompute after merging receipts from a host and a local standby. Keep
+ * older attempts in their own day without another warning or retry button. */
+export function markTimelineActions(days: FeedTimelineDay[]) {
+  const active = new Set<string>();
+  const newest = (a: { createdAt: string }, b: typeof a) => Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  for (const day of days) {
+    const completed = new Map<string, number>();
+    for (const row of day.landed) {
+      if (!row.complete) continue;
+      const target = notificationTarget(row);
+      const ts = Date.parse(row.createdAt);
+      if (!Number.isFinite(ts)) continue;
+      completed.set(target, Math.max(completed.get(target) ?? 0, ts));
+    }
+    const daily = new Set<string>();
+    day.attention = day.attention.sort(newest).filter(row => {
+      if (row.kind !== "no_coverage" || row.trigger === "user") return true;
+      const key = patrolTarget(row);
+      if (daily.has(key) || (completed.get(notificationTarget(row)) ?? 0) > Date.parse(row.createdAt)) return false;
+      daily.add(key);
+      return true;
+    });
+    day.badgeCount = day.landed.length + day.attention.length + day.scheduled.length;
+  }
+  const rows = days.flatMap(day => [...day.attention, ...day.landed.filter(item => item.missingRanges.length || item.partial)]).sort(newest);
+  for (const row of rows) {
+    const key = notificationTarget(row);
+    const kind = "kind" in row ? row.kind : "partial";
+    row.needsAction = !("resolved" in row && row.resolved) && !active.has(key) && requiresAction(kind, row.trigger);
+    if (row.needsAction) active.add(key);
+  }
+}
 
 // The host owns acquisition receipts. Playback remains a local decision: a
 // receipt can precede the copy projection or refer to a non-shared drive.
@@ -56,6 +90,8 @@ export function mergeViewerTimeline(
     day.routineChecked = day.routineChecked.filter((row) => !matches(row));
     for (const row of arrivals) {
       if (ids.has(row.id)) continue;
+      const gap = alerts.find(a => a.kind === "partial" && a.id === row.id + ":partial" && a.titleKey === row.titleKey);
+      const missing = gap && !digestResolved(gap, digest, inventory);
       day.landed.push({
         key: `host:${date}:landed:${day.landed.length}`,
         tmdbId: row.tmdbId,
@@ -68,7 +104,11 @@ export function mergeViewerTimeline(
         addedEpisodeBadge: row.addedBadge,
         addedRanges: [],
         missingRanges: [],
-        agentLines: [],
+        ...(missing && { partial: true }),
+        ...(gap?.trigger && { trigger: gap.trigger }),
+        ...(gap?.intent && { intent: gap.intent }),
+        ...(row.complete && { complete: true }),
+        agentLines: missing ? [gap.summary] : [],
         driveLabels: row.driveLabels,
         sizeLabel: row.sizeLabel,
         createdAt: row.createdAt,
@@ -81,12 +121,14 @@ export function mergeViewerTimeline(
     for (const row of alerts) {
       if (row.kind === "drive_frozen" || ids.has(row.id) || arrivals.some((a) => a.id + ":partial" === row.id)) continue;
       const key = `host:${date}:attention:${day.attention.length}`;
-      const resolved = inventory ? inventory.resolves(row) : row.resolved;
+      const resolved = digestResolved(row, digest, inventory);
       day.attention.push({
         key,
         notificationId: key,
         workflowRunId: key,
         kind: row.kind,
+        ...(row.trigger && { trigger: row.trigger }),
+        ...(row.intent && { intent: row.intent }),
         tmdbId: row.tmdbId,
         mediaType: row.mediaType ?? "tv",
         title: row.title,
@@ -114,6 +156,6 @@ export function mergeViewerTimeline(
         ...(row.episodeNumber ? { episodeNumber: row.episodeNumber } : {}),
       });
     }
-    day.badgeCount = day.landed.length + day.scheduled.length + day.attention.length;
   }
+  markTimelineActions(days);
 }

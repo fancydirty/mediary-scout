@@ -19,6 +19,7 @@ import type {
   RetryRefusalReason,
 } from "../lib/activity-view";
 import { activityCompletionStatus } from "../lib/activity-completion-status";
+import { notificationGroups } from "../lib/notifications-seen";
 import { activeRunLabel } from "../lib/activity-season-label";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
@@ -46,7 +47,11 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
   const isDemo = isDemoModeClient();
   const demoDone = isDemo ? demoCompletedItems(demoAcq) : [];
   const demoActive = demoInProgressActivityItems(useDemoInProgress());
-  const allCompleted = [...demoDone, ...completed];
+  const rawCompleted = [...demoDone, ...completed];
+  const inbox = notificationGroups(rawCompleted, Date.now(), 0, 0);
+  const pending = new Set(inbox.pending);
+  const allCompleted = rawCompleted
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 
   const activeCount = running.length + demoActive.length;
 
@@ -103,7 +108,7 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
         ) : (
           <div className="divide-y divide-[var(--m2-rule-subtle)]">
             {allCompleted.map((item) => (
-              <CompletedRow item={item} key={item.workflowRunId} />
+              <CompletedRow item={item} key={item.workflowRunId} pending={pending.has(item)} />
             ))}
           </div>
         )}
@@ -271,13 +276,13 @@ function QueuedRow({ run }: { run: ActivityActiveRun }) {
   );
 }
 
-function CompletedRow({ item }: { item: ActivityCompletedItem }) {
+function CompletedRow({ item, pending }: { item: ActivityCompletedItem; pending: boolean }) {
   const { ok, label } = activityCompletionStatus[item.status];
   const failed = item.status === "failed" && !item.resolved;
   const driveAndSize = [item.driveLabels.join(" / "), item.sizeText].filter(Boolean).join(" · ");
   return (
     <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
-      <PosterThumb posterPath={item.posterPath} title={item.title} tone={ok ? "success" : "warn"} />
+      <PosterThumb posterPath={item.posterPath} title={item.title} tone={ok ? "success" : pending ? "warn" : "muted"} />
       <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-2">
@@ -286,12 +291,12 @@ function CompletedRow({ item }: { item: ActivityCompletedItem }) {
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             {item.summary ? <span className="text-xs text-[var(--m2-ink-2)]">{item.summary}</span> :
-            <span className={`m2-badge text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
-              {ok ? <CheckCircle2 size={11} aria-hidden /> : <TriangleAlert size={11} aria-hidden />}
+            <span className={`m2-badge text-[11px] ${ok ? "m2-badge-ok" : pending ? "m2-badge-warn" : ""}`}>
+              {ok ? <CheckCircle2 size={11} aria-hidden /> : pending && <TriangleAlert size={11} aria-hidden />}
               {label}
             </span>}
             <EpisodeRangePills ranges={item.addedRanges} tone="added" maxInline={4} />
-            <EpisodeRangePills ranges={item.missingRanges} tone="missing" maxInline={4} />
+            <EpisodeRangePills ranges={item.missingRanges} tone={pending ? "missing" : "quiet"} maxInline={4} />
             {driveAndSize ? (
               <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">{driveAndSize}</span>
             ) : null}

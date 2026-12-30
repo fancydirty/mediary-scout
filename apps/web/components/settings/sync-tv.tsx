@@ -6,6 +6,7 @@ import { deviceLabels } from "../../lib/sync/device-summary";
 import { localDate } from "../cinema-devices";
 import { rosterIcon } from "./sync-roster";
 import { Button } from "../ui/button";
+import { TvDownload } from "../client-downloads";
 import { SyncPage } from "./sync-ui";
 import { useCinemaAccount } from "./sync-client";
 
@@ -151,6 +152,7 @@ export function TvPairingDialog({ verify }: { verify: () => void }) {
         <p role="alert" className="m2-sync-error">请按电视上的 {TV_CODE_LEN} 位字母输入，不要填写核对数字。</p>}
       {error && <button type="button" className="m2-sync-safe" disabled={disabled} onClick={verify}>重新验证邮箱</button>}
     </form>
+    <TvDownload />
   </SyncPage>;
   return <TvReview preview={preview} selected={selected} select={select} disabled={disabled} decide={d => void decide(d)} />;
 }

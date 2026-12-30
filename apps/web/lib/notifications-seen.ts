@@ -20,6 +20,49 @@ export function setLastSeen(value: string): void {
 }
 
 import type { ActivityCompletedItem } from "./activity-view";
+import { parseDisplaySeasonNumber } from "./episode-ranges";
+
+type NoticeTarget = {
+  frozenDriveId?: string;
+  tmdbId?: number | null;
+  mediaType?: string;
+  seasonLabel: string | null;
+  intent?: "explicit" | "replace";
+  workflowRunId?: string | undefined;
+  driveLabels?: readonly string[];
+  summary?: string;
+};
+
+const normalizeMediaType = (type: string) => type === "movie" ? "movie" : "tv";
+const normalizedSeason = (label: string | null) => parseDisplaySeasonNumber(label) ?? label;
+
+export function notificationTarget(row: NoticeTarget) {
+  if (row.frozenDriveId) return "drive:" + row.frozenDriveId;
+  if (!row.tmdbId || !row.mediaType) return "run:" + row.workflowRunId;
+  const scopeDetail = row.intent
+    ? [row.driveLabels?.length ? [...row.driveLabels].sort() : null, row.intent === "replace" ? row.summary?.trim() || null : null]
+    : null;
+  return JSON.stringify([
+    normalizeMediaType(row.mediaType),
+    row.tmdbId,
+    normalizedSeason(row.seasonLabel),
+    row.intent,
+    ...(scopeDetail?.some(Boolean) ? scopeDetail : []),
+  ]);
+}
+
+export function patrolTarget(row: NoticeTarget) {
+  return row.tmdbId && row.mediaType
+    ? JSON.stringify([normalizeMediaType(row.mediaType), row.tmdbId, normalizedSeason(row.seasonLabel)])
+    : notificationTarget(row);
+}
+
+/** A replicated patrol also has remote=true. Only the trigger or an actual
+ * order proves a human asked for a result. Unknown legacy gaps stay quiet. */
+export function requiresAction(status: string, trigger?: "user" | "scheduled") {
+  return status === "failed" || status === "transfer_failed" || status === "drive_frozen" ||
+    (trigger === "user" && (status === "no_coverage" || status === "partial"));
+}
 
 const chinaTime = (ms: number) => new Date(ms + 8 * 3_600_000).toISOString();
 export function notificationGroups(rows: readonly ActivityCompletedItem[], now: number, seenThrough: number, clearedThrough: number) {
@@ -28,19 +71,32 @@ export function notificationGroups(rows: readonly ActivityCompletedItem[], now: 
   const pending: ActivityCompletedItem[] = [];
   const groups = new Map<string, ActivityCompletedItem[]>();
   const unreadIds = new Set<string>();
+  const active = new Set<string>();
+  const daily = new Set<string>();
   let latest = 0;
   const valid = rows.filter(item => Number.isFinite(Date.parse(item.createdAt)));
   for (const item of valid.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))) {
     const at = Date.parse(item.createdAt);
     latest = Math.max(latest, at);
-    if (!item.resolved && at > seenThrough) unreadIds.add(item.workflowRunId);
-    if (!item.resolved && (item.needsAction ?? ["no_coverage", "failed", "partial"].includes(item.status))) {
+    const target = notificationTarget(item);
+    const day = chinaTime(at).slice(0, 10);
+    if (item.status === "complete") daily.add(day + target);
+    const action = !item.resolved && requiresAction(item.status, item.trigger) && !active.has(target);
+    if (action) {
+      active.add(target);
       pending.push(item);
     } else if (at > clearedThrough) {
-      const day = chinaTime(at).slice(0, 10);
+      if (item.status === "no_coverage" && item.trigger !== "user") {
+        const key = day + patrolTarget(item);
+        if (daily.has(day + target) || daily.has(key)) continue;
+        daily.add(key);
+      }
       const list = groups.get(day) ?? [];
       list.push(item);
       groups.set(day, list);
+    }
+    if (at > seenThrough && !item.resolved && (action || ["complete", "acquired", "airing", "replaced", "processed"].includes(item.status))) {
+      unreadIds.add(item.workflowRunId);
     }
   }
   return { pending, unreadIds, unread: unreadIds.size, latest, history: [...groups].map(([day, items]) => ({

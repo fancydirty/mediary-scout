@@ -144,6 +144,7 @@ export function SettingsTabs(props: {
     window.addEventListener("popstate", onBack);
     const observers: MutationObserver[] = [];
     for (const id of OBSERVED_SETTINGS_TABS) {
+      if (id === "sync" && props.syncAvailable !== undefined) continue;
       const node = observedRefs.current.get(id);
       if (!node) continue;
       // 函数式更新：多个 observer 各自异步触发，读闭包里的旧 state 会互相覆盖。
@@ -167,13 +168,16 @@ export function SettingsTabs(props: {
       window.removeEventListener("popstate", onBack);
       for (const observer of observers) observer.disconnect();
     };
-  }, [showModels]);
+  }, [showModels, props.syncAvailable]);
 
   const requested = searchParams.get("check") === "sources" ? "drives" : searchParams.get("tab");
-  const active = resolveSettingsTab(requested, observedVisible, hash, props.viewer);
+  // The server already knows whether SyncSection is available. Waiting for
+  // its streamed marker can switch the active panel during hydration.
+  const visibility = props.syncAvailable === undefined ? observedVisible : { ...observedVisible, sync: props.syncAvailable };
+  const active = resolveSettingsTab(requested, visibility, hash, props.viewer);
   const isDesktopRail = useIsDesktop(941);
 
-  const visibleTabs = visibleSettingsTabs(observedVisible, props.viewer);
+  const visibleTabs = visibleSettingsTabs(visibility, props.viewer);
 
   useEffect(() => {
     if (showModels) {

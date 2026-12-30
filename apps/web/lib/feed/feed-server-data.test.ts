@@ -876,7 +876,7 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
     try {
       const pageData = await getFeedPageData();
 
-      expect(libSpy).toHaveBeenCalledWith(undefined);
+      expect(libSpy).toHaveBeenCalledWith(undefined, false);
       expect(listNotifsSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           accountId: "acct_1",

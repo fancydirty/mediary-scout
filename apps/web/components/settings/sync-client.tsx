@@ -7,7 +7,7 @@ import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 import { hostPreference } from "../../lib/sync/host-links-client";
 
-export type SyncScreen = "email" | "scan" | "consent" | "account" | "quick" | "tv" | "checkout" | "leave" | "retain" |
+export type SyncScreen = "email" | "scan" | "consent" | "account" | "downloads" | "quick" | "tv" | "checkout" | "leave" | "retain" |
   "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster" | "sharing";
 export type RequestAction = ManagedAction | { op: "read" };
 export type Status = DeviceSummary | null | undefined;

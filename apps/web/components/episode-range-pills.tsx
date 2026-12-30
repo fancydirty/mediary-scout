@@ -8,7 +8,7 @@ export function EpisodeRangePills({
   maxInline = 6,
 }: {
   ranges: readonly string[];
-  tone: "added" | "missing";
+  tone: "added" | "missing" | "quiet";
   maxInline?: number;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -18,8 +18,8 @@ export function EpisodeRangePills({
   const visible = expanded ? ranges : ranges.slice(0, maxInline);
   const added = tone === "added";
   const label = added ? "本次新增" : "仍缺集";
-  const labelToneClass = added ? "text-[var(--m2-ok)]" : "text-[var(--m2-warn)]";
-  const pillToneClass = added
+  const labelToneClass = tone === "quiet" ? "text-[var(--m2-ink-3)]" : added ? "text-[var(--m2-ok)]" : "text-[var(--m2-warn)]";
+  const pillToneClass = tone === "quiet" ? "bg-[var(--m2-paper-2)] text-[var(--m2-ink-2)]" : added
     ? "bg-[var(--m2-ok-soft)] text-[var(--m2-ok)]"
     : "bg-[var(--m2-warn-soft)] text-[var(--m2-warn)]";
 

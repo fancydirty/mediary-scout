@@ -19,6 +19,7 @@ import type {
   FeedTimelineDay,
 } from "../../lib/feed/feed-server-data";
 import { parseDisplaySeasonNumber } from "../../lib/episode-ranges";
+import { requiresAction } from "../../lib/notifications-seen";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { useCinemaOverlay } from "../cinema-overlay-context";
 import { EpisodeRangePills } from "../episode-range-pills";
@@ -35,6 +36,11 @@ function timelineTarget(item: FeedLandedItem | FeedScheduledItem | FeedAttention
 
 function canPlay(item: FeedLandedItem | FeedScheduledItem) {
   return item.tmdbId != null && item.playable && (item.mediaType === "movie" || !!(item.seasonNumber && item.episodeNumber));
+}
+
+function actionable(item: FeedAttentionItem | FeedLandedItem) {
+  if ("kind" in item) return !item.resolved && (item.needsAction ?? requiresAction(item.kind, item.trigger));
+  return item.needsAction;
 }
 
 // Only scroll the calendar. A window resize or rotation can hide a previously visible selection.
@@ -150,8 +156,8 @@ export function TrackingTimeline({
       >
         {days.map(day => {
           const selected = day.dateIso === activeDay.dateIso;
-          const needsReview = day.attention.some(item =>
-            !item.resolved && (item.kind === "foreign_work" || item.kind === "transfer_failed" || item.retriableRunId));
+          const needsReview = day.attention.some(item => actionable(item) || (!item.resolved && item.kind === "foreign_work")) ||
+            day.landed.some(actionable);
           const label = [day.dateIso, day.weekdayLabel, needsReview && "有待处理作品",
             day.badgeCount > 0 && `${day.badgeCount} 条动态`].filter(Boolean).join("，");
           return (
@@ -190,7 +196,7 @@ export function TrackingTimeline({
                 retrying={retrying}
                 retried={retried}
                 onRetry={
-                  item.retriableRunId
+                  actionable(item) && item.retriableRunId
                     ? () => void handleRetryRun(item.retriableRunId!, item.title)
                     : undefined
                 }
@@ -208,7 +214,7 @@ export function TrackingTimeline({
                 retrying={retrying}
                 retried={retried}
                 onRetry={
-                  item.retriableRunId
+                  actionable(item) && item.retriableRunId
                     ? () => void handleRetryRun(item.retriableRunId!, item.title)
                     : undefined
                 }
@@ -347,7 +353,7 @@ function LandedRow({
           {hasPills ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <EpisodeRangePills ranges={addedRanges} tone="added" />
-              <EpisodeRangePills ranges={missingRanges} tone="missing" />
+              <EpisodeRangePills ranges={missingRanges} tone={actionable(item) ? "missing" : "quiet"} />
               {inlineTail ? (
                 <span className="m2-tabular text-xs text-[var(--m2-ink-3)]">
                   {inlineTail}
@@ -431,7 +437,8 @@ function AttentionRow({
         <PosterThumb posterPath={item.posterPath} title={item.title} onClick={onOpenDetail} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.resolved ? "bg-[var(--m2-ok)]" : "bg-[var(--m2-warn)]"}`} aria-hidden="true" />
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.resolved ? "bg-[var(--m2-ok)]" :
+              actionable(item) || item.kind === "foreign_work" ? "bg-[var(--m2-warn)]" : "bg-[var(--m2-ink-3)]"}`} aria-hidden="true" />
             {onOpenDetail ? (
               <button
                 type="button"
@@ -449,7 +456,7 @@ function AttentionRow({
 
           {missingRanges.length > 0 ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <EpisodeRangePills ranges={missingRanges} tone="missing" />
+              <EpisodeRangePills ranges={missingRanges} tone={actionable(item) ? "missing" : "quiet"} />
             </div>
           ) : null}
 

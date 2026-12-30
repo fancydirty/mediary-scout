@@ -16,10 +16,10 @@ import {
   isCinemaEntryPlayable,
   type CinemaPosterEntry,
 } from "../cinema-library";
-import { readViewerFeedDigest } from "../sync/viewer-activity";
+import { readViewerDriveAccess, readViewerFeedDigest, viewerFrozenDrives } from "../sync/viewer-activity";
 import { canManageCinema } from "../sync/access";
-import { closedNotices, deviceInventory, existingVersion, noticeIntent, noticeScope, type DeviceInventory } from "./inventory";
-import { mergeViewerTimeline } from "./viewer-timeline";
+import { closedNotices, deviceInventory, existingVersion, laterSeasonCompletion, noticeIntent, noticeScope, type DeviceInventory } from "./inventory";
+import { markTimelineActions, mergeViewerTimeline } from "./viewer-timeline";
 import { formatReplaceOutcomeCopy, indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import type { CueNotice } from "@media-track/workflow/sync";
 import { readyCueNotice } from "../cue/ready-notice";
@@ -92,7 +92,15 @@ function feedPosition(season: number | null, codes: readonly string[]): FeedPosi
   return { seasonNumber, episodeNumber: [...episodes][0]! };
 }
 
-export interface FeedLandedItem extends FeedPosition {
+interface FeedProblem {
+  needsAction?: boolean;
+  trigger?: "user" | "scheduled";
+  intent?: "explicit" | "replace";
+}
+
+export interface FeedLandedItem extends FeedPosition, FeedProblem {
+  complete?: true;
+  partial?: true;
   key: string;
   notificationId?: string | undefined;
   workflowRunId?: string | undefined;
@@ -117,7 +125,7 @@ export interface FeedLandedItem extends FeedPosition {
   createdAt: string;
 }
 
-export interface FeedAttentionItem {
+export interface FeedAttentionItem extends FeedProblem {
   resolved?: boolean;
   resolvedByInventory?: boolean;
   key: string;
@@ -133,7 +141,7 @@ export interface FeedAttentionItem {
   missingRanges: string[];
   agentLines: string[];
   selectionPreference?: string | null | undefined;
-  kind: "partial" | "no_coverage" | "transfer_failed" | "failed" | "foreign_work";
+  kind: "partial" | "no_coverage" | "transfer_failed" | "failed" | "retrying" | "foreign_work";
   retriableRunId?: string | undefined;
   foreignWorkHref?: string | undefined;
   createdAt: string;
@@ -532,6 +540,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
   }
 
   const history = indexOutcomes([...eventNotifsByDate.values()].flat(), shanghaiDateKeyFromIso);
+  const completedLater = laterSeasonCompletion(sortedAllNotifs, input.inventory);
   const activeSubjectKeysByDate = new Map<string, Set<string>>();
   const activeWholeTitleIdentitiesByDate = new Map<string, Set<string>>();
 
@@ -548,11 +557,17 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
     // an explicit target. Without inventory retain the combined failure narrative.
     const groups = new Map<string, NotificationEvent[]>();
     for (const notif of dayNotifs) {
+      // A later background search must not swallow an actual order or transfer error.
+      const patrolMiss = notif.trigger === "scheduled" && notif.report?.status === "no_coverage";
+      const manualAttempt = notif.trigger === "user" && (notif.report?.status === "no_coverage" ||
+        notif.report?.status === "partial" || notif.report?.status === "failed");
+      const suffix = patrolMiss ? ":patrol" : manualAttempt ? ":request:" + notif.workflowRunId : "";
       const subjectKey =
         notif.kind === "foreign_work_detected"
           ? `foreign:${notif.workflowRunId || notif.id}`
-          : resolveSubject(notif).subjectKey + (input.inventory ? noticeIntent(notif) : "");
+          : resolveSubject(notif).subjectKey + (input.inventory ? noticeIntent(notif) : "") + suffix;
       const list = groups.get(subjectKey) ?? [];
+      if (patrolMiss && list.length) continue;
       list.push(notif);
       groups.set(subjectKey, list);
     }
@@ -649,10 +664,11 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
       // 2. Cross-check `realMissing` against unified `trackedStates` & same-day `newlyObtained`
       const anySeasonComplete = latestPerDrive.some((it) => it.report?.status === "complete");
+      const complete = completedLater(latest);
       const unresolvedMissingCodes: string[] = [];
       const seenMissingCodes = new Set<string>();
 
-      if (!anySeasonComplete) {
+      if (!anySeasonComplete && !complete) {
         for (const item of latestPerDrive) {
           for (const rawMissing of reportedMissingEpisodes(item.report)) {
             const clean = rawMissing.trim();
@@ -900,8 +916,12 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
           summary = summary.replace(/^新增 /, closed ? "已补齐 " : "补到 ");
           if (!anySeasonComplete) statusNote = closed ? "已补齐" : "部分补齐";
         }
+        const { intent } = noticeScope(arrival);
         day.landed.push({
           ...focus,
+          ...(anySeasonComplete && { complete: true }),
+          ...(arrival.trigger && { trigger: arrival.trigger }),
+          ...(intent && { intent }),
           key: `${dateKey}:${subjectKey}`,
           notificationId: arrival.id,
           workflowRunId: arrival.workflowRunId,
@@ -932,9 +952,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
       // Otherwise classify as `attention` (`partial` / `no_coverage` / `transfer_failed` / `failed`)
       const hasTransferFailed = latestPerDrive.some((it) => it.kind === "transfer_failed");
-      const hasFailedOrRetrying = latestPerDrive.some(
-        (it) => it.report?.status === "failed" || it.report?.status === "retrying",
-      );
+      const hasFailed = latestPerDrive.some(it => it.report?.status === "failed" || it.kind === "failed" || it.kind === "workflow_failed");
       const hasPartial =
         missingRanges.length > 0 &&
         latestPerDrive.some((it) => it.report?.status === "partial");
@@ -944,8 +962,9 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
       const attKind: FeedAttentionItem["kind"] = hasTransferFailed
         ? "transfer_failed"
-        : hasFailedOrRetrying
+        : hasFailed
           ? "failed"
+          : latest.report?.status === "retrying" ? "retrying"
           : hasPartial
             ? "partial"
             : hasNoCoverage
@@ -977,12 +996,12 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
 
       const recovered = history.recoveryFor(latest.id);
       const closure = input.closed?.get(latest.id) ?? (latest.report?.replaceContext?.withdrawn ? "换源请求已撤回" : null);
-      const inventorySatisfied = input.inventory && latestPerDrive.every(n => input.inventory!.meets(n));
+      const { intent } = noticeScope(latest);
+      const inventorySatisfied = complete || input.inventory && latestPerDrive.every(n => input.inventory!.meets(n));
       const resolved = closure || inventorySatisfied ||
         (!input.inventory && recovered && latestPerDrive.every(n => n === latest || history.recoveryFor(n.id)));
       if (closure || (inventorySatisfied && !recovered)) {
-        const intent = noticeScope(latest).intent;
-        agentLines = [closure ?? (intent === "replace" ? "换源未完成 · 后续已有新版本" :
+        agentLines = [closure ?? (complete ? "全季已收齐" : intent === "replace" ? "换源未完成 · 后续已有新版本" :
           intent ? "获取未完成 · 目标网盘已有新版本" : existingVersion)];
         retriableRunId = undefined;
       } else if (resolved && recovered) {
@@ -1005,6 +1024,8 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
         key: `${dateKey}:${subjectKey}`,
         notificationId: latest.id,
         workflowRunId: latest.workflowRunId,
+        ...(latest.trigger && { trigger: latest.trigger }),
+        ...(intent && { intent }),
         tmdbId: resolvedTmdbId,
         mediaType: resolvedMediaType,
         title: resolvedTitle,
@@ -1073,9 +1094,7 @@ export function buildFeedTimelineDays(input: BuildFeedTimelineInput): FeedTimeli
   populateReleaseCalendar({states: input.trackedStates, lookup: input.episodeAirDateLookup, days: dayByIso,
     history, today: shanghaiDateIso(nowMs,0).dateIso, dateOf: shanghaiDateKeyFromIso});
 
-  for (const day of days) {
-    day.badgeCount = day.landed.length + day.attention.length + day.scheduled.length;
-  }
+  markTimelineActions(days);
 
   return days;
 }
@@ -1100,7 +1119,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     viewerFeed,
     canConfigureSources,
   ] = await Promise.all([
-    getCinemaLibraryData(undefined),
+    getCinemaLibraryData(undefined, allowProxyStreams),
     isAuth
       ? repo
           .listNotifications({
@@ -1289,7 +1308,8 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       })()
     : feedNotifications;
 
-  const inventory = lib.rawEpisodeCopies && deviceInventory(lib.rawTrackedStates, lib.rawStorages, lib.rawEpisodeCopies, allowProxyStreams, nowMs);
+  const inventory = lib.rawEpisodeCopies && deviceInventory(lib.rawTrackedStates, lib.rawStorages, lib.rawEpisodeCopies, allowProxyStreams, nowMs,
+    await readViewerDriveAccess(repo, accountId, lib.rawStorages, viewerFeed));
   const timelineDays = buildFeedTimelineDays({
     inventory, closed: await closedNotices(repo, accountId, reconciledNotifications),
     trackedStates: lib.rawTrackedStates,
@@ -1369,6 +1389,13 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     editionView?.generatedAt, editionView?.units.map(u => mediaNamespaceKey(u.mediaType, u.tmdbId)),
   ])).digest("hex").slice(0, 16);
 
+  const frozen = new Map(viewerFrozenDrives(viewerFeed, lib.rawStorages).map(({ id, label }) => [id, { id, label }]));
+  for (const drive of lib.rawStorages) {
+    if (drive.status !== "frozen") continue;
+    const id = settingsDriveId(drive.id, drive.providerUid);
+    const label = settingsDriveLabel(drive.label?.trim() || driveLabelById.get(drive.id) || "网盘", drive.providerUid) || "网盘";
+    frozen.set(id, { id, label });
+  }
   return {
     canConfigureSources,
     cueNotice: isAuth && !demo ? readyCueNotice(lib, workspaceFiles, allowProxyStreams) : null,
@@ -1376,11 +1403,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     libraryStatus,
     libraryCount: lib.libraryCount,
     hasSpaceAttention: lib.hasSpaceAttention,
-    frozenDrives: lib.rawStorages.filter((drive) => drive.status === "frozen")
-      .map(({ id, label, providerUid }) => ({
-        id: settingsDriveId(id, providerUid),
-        label: settingsDriveLabel(label?.trim() || driveLabelById.get(id) || "网盘", providerUid) || "网盘",
-      })),
+    frozenDrives: [...frozen.values()],
     timelineDays,
     collections,
     edition: editionView,

@@ -78,6 +78,7 @@ export interface EpisodeDriveBadge {
   fileId?: string;
   mediaSourceId?: string;
   playable?: boolean;
+  privateNetworkRequired?: true;
   codec?: string | null;
   hdr?: string | null;
   durationSeconds?: number | null;
@@ -366,6 +367,8 @@ export function createDetailSourceInventory(input: {
       ...(audioSummary ? { audioSummary } : {}),
       ...(copy.fileStatus ? { fileStatus: copy.fileStatus } : {}),
       ...(fileId ? { fileId, mediaSourceId: encodeEmbyMediaSourceId(copy.storageId, fileId) } : {}),
+      ...(fileId && copy.fileStatus !== "missing_on_drive" && storage?.status === "active" &&
+        !input.allowProxyStreams && (storage.provider === "quark" || storage.provider === "uc") && { privateNetworkRequired: true }),
       playable: Boolean(fileId && copy.fileStatus !== "missing_on_drive" && isStoragePlayable(copy.storageId)),
     };
   };

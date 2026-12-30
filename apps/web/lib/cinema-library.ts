@@ -14,6 +14,7 @@ import {
   notificationWindowSince,
 } from "./workflow-runtime";
 import { deviceInventory } from "./feed/inventory";
+import { readViewerDriveAccess, readViewerFeedDigest, viewerFrozenDrives } from "./sync/viewer-activity";
 import { continuation, episodeInSeason, recentFirst, resumeSeconds, type SeasonEvidence } from "./episode-continuation";
 import { isCinemaEntryPlayable } from "./library-wall";
 import { getInProgressTitles, getLibraryWall, type InProgressTitle, type LibraryWallEntry } from "./library-catalog";
@@ -142,7 +143,7 @@ export { isCinemaEntryPlayable };
  * repository: tracked titles, backdrops/overviews, playback progress (including Up Next),
  * recently added timestamps, active runs and issues needing attention in the feed.
  */
-export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLibraryData> {
+export async function getCinemaLibraryData(storageId?: string, allowProxyStreams = true): Promise<CinemaLibraryData> {
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
   const scope = await getActiveWorkspaceScope(storageId);
@@ -457,8 +458,18 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
     })
     .slice(0, HOME_RAIL_MAX_ITEMS);
 
-  const inventory = deviceInventory(states, storages, episodeCopies);
-  const hasSpaceAttention = computeHasSpaceAttention(storages, notifications.filter(n => !inventory.meets(n)));
+  const viewerDigest = accountId && accountId !== "acct_unauthenticated"
+    ? await readViewerFeedDigest(repository, accountId).catch(() => null)
+    : null;
+  const shared = notifications.some(n => isSpaceAttentionNotice(n))
+    ? await readViewerDriveAccess(repository, accountId, storages, viewerDigest).catch(() => undefined)
+    : undefined;
+  const inventory = deviceInventory(states, storages, episodeCopies, allowProxyStreams, Date.now(), shared);
+  const frozenFromViewer = viewerFrozenDrives(viewerDigest, storages, scope.connectedStorageId);
+  const hasSpaceAttention = computeHasSpaceAttention(
+    frozenFromViewer.length ? [...storages, ...frozenFromViewer.map(() => ({ status: "frozen" }))] : storages,
+    notifications.filter(n => !inventory.meets(n)),
+  );
 
   return {
     continueWatching,
@@ -480,7 +491,7 @@ export async function getCinemaLibraryData(storageId?: string): Promise<CinemaLi
  * `/foreign-work`) so the top-nav `影伴` dot never disappears when navigating away
  * from `/` or `/feed`.
  */
-export async function getHasSpaceAttention(storageId?: string): Promise<boolean> {
+export async function getHasSpaceAttention(storageId?: string, allowProxyStreams = true): Promise<boolean> {
   const accountId = await getCurrentAccountId();
   if (!accountId || accountId === "acct_unauthenticated") return false;
   const repository = getWorkflowRepository();
@@ -495,12 +506,18 @@ export async function getHasSpaceAttention(storageId?: string): Promise<boolean>
       since: notificationWindowSince(),
     }),
   ]);
-  if (storages.some(s => s.status === "frozen")) return true;
+  const viewerDigest = await readViewerFeedDigest(repository, accountId).catch(() => null);
+  if (storages.some(s => s.status === "frozen") ||
+      viewerFrozenDrives(viewerDigest, storages, scope.connectedStorageId).length > 0) return true;
   const candidates = notifications.filter(n => isSpaceAttentionNotice(n));
   if (!candidates.length) return false;
   if (candidates.some(n => n.kind === "foreign_work_detected")) return true;
   const ids = new Set(candidates.map(n => n.report?.tmdbId));
   const states = (await repository.listTrackedSeasonStates(accountId)).filter(s => ids.has(s.title.tmdbId));
-  const inventory = deviceInventory(states, storages, await loadEpisodeCopies(repository, states.map(s => s.season.id)));
+  const [copies, shared] = await Promise.all([
+    loadEpisodeCopies(repository, states.map(s => s.season.id)),
+    readViewerDriveAccess(repository, accountId, storages, viewerDigest).catch(() => undefined),
+  ]);
+  const inventory = deviceInventory(states, storages, copies, allowProxyStreams, Date.now(), shared);
   return candidates.some(n => !inventory.meets(n));
 }

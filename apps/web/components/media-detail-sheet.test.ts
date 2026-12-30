@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestCopyRepairAction, requestTrackingAction } from "../app/actions";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import { CinemaWebPlayer, type CinemaWebPlayerProps } from "./cinema-web-player";
+import { PlaybackDownloads } from "./client-downloads";
 import type { MediaSheetTarget } from "./cinema-overlay-context";
 import { ACTIVITY_CHANGE_EVENT } from "../lib/activity-observation";
 import { PLAYBACK_CUTOFF_EVENT } from "../lib/playback-updates";
@@ -174,6 +175,36 @@ afterEach(() => {
 });
 
 describe("Theater playback and acquisitions", () => {
+  it.each(["movie", "tv"] as const)("P5.6 offers apps instead of re-acquiring a public Web proxy-only %s", async kind => {
+    const payload = makePayload(kind);
+    const rows = payload.view.kind === "movie" ? [payload.view] : payload.view.seasons[0]!.episodes;
+    for (const row of rows) {
+      delete row.embyItemId;
+      row.driveBadges = [{ ...sourceBadges[0]!, playable: false, privateNetworkRequired: true }];
+    }
+    payload.playbackTokens = {};
+    const tree = await open(payload);
+    expect(find(tree, node => node.type === PlaybackDownloads)).toBeDefined();
+    expect(find<ComponentProps<"button">>(tree, node => node.type === Button && /重抓|立即补齐/.test(String(node.props.children)))).toBeUndefined();
+    expect(requestCopyRepairAction).not.toHaveBeenCalled();
+  });
+
+  it.each([[403, true], [401, false], [502, false]] as const)(
+    "P5.6 keeps the native playback exit for browser decoding and proxy refusal but respects HEAD %i", async (status, offer) => {
+      const detail = await open(makePayload("movie"));
+      expect(find(detail, node => node.type === PlaybackDownloads)).toBeUndefined();
+      click(detail, "立即播放");
+      const props = playerElement(renderSheet()).props;
+      const video = { src: props.url, textTracks: [], error: { code: 4 } } as unknown as HTMLVideoElement;
+      const tree = player.render(() => CinemaWebPlayer(props), node => { videoProps(node).ref.current = video; });
+      fetchMock.mockResolvedValueOnce(new Response(null, { status }));
+      videoProps(tree).onError({ currentTarget: video });
+      expect(find(renderPlayer(props), node => node.type === PlaybackDownloads)).toBeDefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(Boolean(find(renderPlayer(props), node => node.type === PlaybackDownloads))).toBe(offer);
+    },
+  );
+
   it("keeps an ordinary resume on the same cut, but respects a manual source lock", async () => {
     const payload = makePayload("movie");
     if (payload.view.kind !== "movie") throw Error();

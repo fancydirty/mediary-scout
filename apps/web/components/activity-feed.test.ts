@@ -63,7 +63,7 @@ const landed: ActivityCompletedItem = {
   sizeText: "每集 约 4.2 GB", createdAt: "2026-12-08T08:00:00Z",
 };
 const noCoverage: ActivityCompletedItem = {
-  ...landed, workflowRunId: "r_missing", title: "待补剧", status: "no_coverage",
+  ...landed, workflowRunId: "r_missing", title: "待补剧", status: "no_coverage", trigger: "user",
   addedRanges: [], missingRanges: ["E05"], driveLabels: [], sizeText: null,
 };
 
@@ -193,6 +193,29 @@ describe("ActivityFeed surface & /feed route links", () => {
     expect(html).toContain('href="/feed"');
     expect(html).toContain("通知与获取队列");
     expect(html).not.toContain("有任务时自动出现，空闲自动隐藏");
+  });
+
+  it("keeps scheduled misses in quiet history on both surfaces, even from a remote host", () => {
+    for (const component of [ActivityIsland, ActivityFeed]) {
+      const html = renderCompleted(component, [{ ...noCoverage, trigger: "scheduled", remote: true }]);
+      expect(html).toContain("E05");
+      expect(html).not.toMatch(/需要处理|条未读|m2-badge-warn|--m2-warn/);
+    }
+  });
+
+  it("keeps all recentCompleted rows and retry button on an older unresolved failure shadowed by no_coverage", () => {
+    const failedOlder: ActivityCompletedItem = {
+      ...noCoverage, workflowRunId: "r_failed_old", status: "failed", trigger: "user",
+      missingRanges: [], createdAt: "2026-12-08T07:00:00Z",
+    };
+    const newerMiss: ActivityCompletedItem = {
+      ...noCoverage, workflowRunId: "r_miss_new", status: "no_coverage", trigger: "user",
+      missingRanges: ["E05"], createdAt: "2026-12-08T09:00:00Z",
+    };
+    const html = renderCompleted(ActivityFeed, [failedOlder, newerMiss]);
+    expect(html).toContain("重试获取 待补剧");
+    expect(html).toContain("暂无资源");
+    expect(html).toContain("获取失败");
   });
 
   it("bounds long range lists in the capsule so one completion cannot crowd out the queue", () => {

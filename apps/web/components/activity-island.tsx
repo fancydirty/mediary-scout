@@ -77,9 +77,10 @@ export function ActivityIsland({ storageId, snapshot, open: controlled, onOpenCh
   const queued = view.active
     .filter((r) => r.status === "queued")
     .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
-  const frozen = (snapshot?.frozenDrives ?? []).map((d, i): ActivityCompletedItem => ({
-    title: d.label, workflowRunId: `frozen:${i}:${d.createdAt}`, createdAt: d.createdAt,
-    status: "failed", seasonLabel: null, summary: "登录已失效，请重新登录网盘", needsAction: true,
+  const frozen = (snapshot?.frozenDrives ?? []).map((d): ActivityCompletedItem => ({
+    title: d.label, frozenDriveId: d.id, workflowRunId: `frozen:${d.id}:${d.createdAt}`, createdAt: d.createdAt,
+    ...((snapshot?.cinemaDevices?.role === "viewer" || snapshot?.cinemaDevices?.role === "standby") && { remote: true }),
+    status: "failed", seasonLabel: null, summary: "登录已失效，请重新登录网盘",
     posterPath: null, addedRanges: [], missingRanges: [], driveLabels: [], sizeText: null,
   }));
   const inbox = notificationGroups([...demoDone, ...view.recentCompleted, ...frozen], Date.now(), cursor.seen, cursor.cleared);
@@ -326,7 +327,7 @@ function RecentlyCompletedRow({ item, onOpen }: { item: ActivityCompletedItem; o
     item.sizeText,
     ok && item.status !== "processed" ? label : null,
   ].filter(Boolean).join(" · ");
-  const frozen = item.workflowRunId.startsWith("frozen:");
+  const frozen = Boolean(item.frozenDriveId);
   return (
     <div className="relative grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-3 border-b border-[var(--m2-rule-subtle)] px-5 py-3 last:border-b-0">
       <PosterThumb src={tmdbImageUrl(item.posterPath, "w342")} title={item.title} />
@@ -334,15 +335,15 @@ function RecentlyCompletedRow({ item, onOpen }: { item: ActivityCompletedItem; o
         <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">
           {item.title}{item.summary && item.status === "no_coverage" && item.seasonLabel ? ` · ${item.seasonLabel}` : ""}
         </div>
-        {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-[var(--m2-ink-2)]">{subtitle}</div> : null}
+        {subtitle ? <div className="m2-tabular mt-0.5 text-xs break-words text-balance text-[var(--m2-ink-2)]">{subtitle}</div> : null}
       </div>
       <div className="flex flex-col items-end gap-1">
         <time className="m2-tabular text-[11px] text-[var(--m2-ink-3)]" dateTime={item.createdAt}>{notificationTime(item.createdAt)}</time>
-        {!item.resolved && <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : "m2-badge-warn"}`}>
+        {!item.resolved && (ok || onOpen || !item.summary) && <span className={`m2-badge whitespace-nowrap text-[11px] ${ok ? "m2-badge-ok" : onOpen ? "m2-badge-warn" : "text-[var(--m2-ink-3)]"}`}>
           {frozen ? "重新登录" : ok && item.status !== "processed" ? "就绪" : label}
         </span>}
       </div>
-      {frozen ? <Link href="/settings?tab=drives" onClick={() => onOpen?.()} aria-label={`管理${item.title}`} className="absolute inset-0" /> :
+      {frozen ? <Link href={item.remote ? "/settings?tab=sync" : "/settings?tab=drives"} onClick={() => onOpen?.()} aria-label={`管理${item.title}`} className="absolute inset-0" /> :
         onOpen && item.tmdbId && item.mediaType && <button type="button" className="absolute inset-0 cursor-pointer hover:bg-[var(--m2-ghost-bg)]"
           aria-label={`查看《${item.title}》`} onClick={onOpen} />}
     </div>

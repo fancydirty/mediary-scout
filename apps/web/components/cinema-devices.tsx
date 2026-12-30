@@ -6,6 +6,7 @@ import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, M
 import { CLIENT_UPGRADE_MESSAGE, deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
 import { HostLinks } from "./host-links";
+import { ClientDownloadEntry } from "./client-downloads";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
 import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
 
@@ -210,6 +211,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>
       {s && <footer className={intro ? "is-intro" : undefined}>
+        <ClientDownloadEntry solo={standalone} onClick={() => action("downloads")} />
         {standalone && !s.holder && !s.legacy ? <>
           {intro && s.surface === "mobile" && <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} aria-hidden />扫码加入家里的影院</button>}
           <button onClick={manage}>多端同步 <ChevronRight size={15} aria-hidden /></button>

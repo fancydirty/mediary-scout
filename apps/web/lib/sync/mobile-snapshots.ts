@@ -131,6 +131,7 @@ function retainGaps(previous: unknown, inventory: DeviceInventory, alerts: Mobil
   const present = new Set(alerts.map(key));
   for (const item of before.attention) {
     if (Date.parse(item.createdAt) >= Date.parse(start) || !item.titleKey || item.kind === "drive_frozen" ||
+        (item.trigger === "scheduled" && (item.kind === "no_coverage" || item.kind === "partial")) ||
         inventory.resolves(item) || present.has(key(item))) continue;
     alerts.push(item);
     present.add(key(item));
@@ -175,7 +176,8 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
     const notice = id ? noticesById.get(id) : undefined;
     const storageId = notice?.connectedStorageId;
     const drive = storageId ? drivesById.get(storageId) : undefined;
-    return { ...(notice && noticeScope(notice)), driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null,
+    return { ...(notice && noticeScope(notice)), ...(notice?.trigger && { trigger: notice.trigger }),
+      driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null,
       driveLabel: storageId ? optionalText(driveLabels.driveLabelById.get(storageId)) : null };
   };
   const attention: MobileFeedAttentionItem[] = [];
@@ -190,14 +192,14 @@ async function buildFeed(repo: WorkflowRepository, accountId: string, storages: 
         seasonNumber: entry.seasonNumber ?? null, ...(entry.episodeNumber ? { episodeNumber: entry.episodeNumber } : {}),
         posterPath: tmdbArtworkPath(entry.posterPath),
         backdropPath: backdrops.get(titleKey) ?? null, createdAt: timestamp(entry.createdAt) ?? EPOCH };
-      landed.push({ ...common, id: entry.notificationId ?? entry.key, dateIso: day.dateIso, summary: text(entry.summary, 280) || "已入库",
+      landed.push({ ...common, ...(entry.complete && { complete: true }), id: entry.notificationId ?? entry.key, dateIso: day.dateIso, summary: text(entry.summary, 280) || "已入库",
         ...(entry.followUp ? {followUp: text(entry.followUp,240)} : {}), addedBadge: optionalText(entry.addedEpisodeBadge), driveLabels: entry.driveLabels.slice(0, 6).map(label => text(label, 64)), sizeLabel: optionalText(entry.sizeLabel) });
       // Newly landed files and a remaining aired gap are both real evidence.
       if (entry.missingRanges.length) attention.push({ ...common, ...driveOfNotice(entry.notificationId),
         id: `${entry.notificationId ?? entry.key}:partial`, kind: "partial", summary: text(`仍缺 ${entry.missingRanges.join(" · ")}`, 280) });
     }
     for (const entry of day.attention) {
-      if (entry.kind === "foreign_work") continue;
+      if (entry.kind === "foreign_work" || entry.kind === "retrying") continue;
       const tmdbId = eligibleId(entry.tmdbId) ? entry.tmdbId : null;
       const titleKey = tmdbId !== null ? feedTitleKey(entry.mediaType, tmdbId) : null;
       const notice = noticesById.get(entry.notificationId);
@@ -237,7 +239,8 @@ function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, Connect
   const { workflowRun: run, title, connectedStorageId } = row;
   if (!eligibleId(title.tmdbId) || run.status === "reserved") return null;
   const drive = connectedStorageId ? drives.get(connectedStorageId) : undefined;
-  const status = run.status === "partial" ? "failed" : run.status;
+  const isPartial = run.status === "partial";
+  const status = isPartial ? "failed" : run.status;
   const phase = status === "queued" ? "queued" : status === "succeeded" ? "completed" : status !== "running" ? "failed"
     : run.progress?.phase === "transfer" ? "transferring"
       : run.progress?.phase && ["verify", "organize", "mark", "finalize"].includes(run.progress.phase) ? "verifying" : "searching";
@@ -251,11 +254,14 @@ function runToItem(row: WorkflowRunActivity, drives: ReadonlyMap<string, Connect
   const percent = status === "succeeded" ? 100 : status === "queued" || !Number.isFinite(fraction) ? 0 : Math.min(100, Math.max(0, fraction));
   const startedAt = timestamp(run.startedAt);
   const updatedAt = timestamp(run.finishedAt) ?? newest([timestamp(run.progress?.updatedAt), startedAt]) ?? EPOCH;
+  const scheduled = run.kind === "type3_monitor" || run.auditEvents.some(e =>
+    e.type === "movie_patrol_scheduled" || e.type === "replace_request_queued" && e.data?.origin === "patrol");
   return { runId: run.id, titleKey: feedTitleKey(title.type, title.tmdbId), tmdbId: title.tmdbId, mediaType: title.type,
     title: text(title.title) || "影视作品", seasonNumber: title.type === "movie" ? null : validSeason(seasonNumber), posterPath: tmdbArtworkPath(title.posterPath),
     driveKey: drive ? portableDriveKey(drive.provider, drive.providerUid) ?? null : null, driveLabel: drive ? optionalText(labels.get(drive.id)) : null,
-    kind: run.kind === "replace_request" ? "replace" : run.kind === "type3_monitor" || run.auditEvents.some(e => e.type === "movie_patrol_scheduled") ? "patrol" : "acquire",
-    status, phase, phaseLabel, percent, ...(startedAt ? { startedAt } : {}), updatedAt };
+    kind: run.kind === "replace_request" ? "replace" : scheduled ? "patrol" : "acquire",
+    trigger: scheduled ? "scheduled" : "user",
+    status, ...(isPartial ? { partial: true } : {}), phase, phaseLabel, percent, ...(startedAt ? { startedAt } : {}), updatedAt };
 }
 
 async function buildRuns(repo: WorkflowRepository, accountId: string, storages: ConnectedStorage[], now: number, previous: unknown): Promise<MobileActiveRunsPayload> {

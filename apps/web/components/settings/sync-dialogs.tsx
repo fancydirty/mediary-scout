@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Check, ChevronRight, Mail, MonitorSmartphone, RefreshCw, ShieldCheck } from "lucide-react";
 import { classifyDevicePresence, PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
 import { Button } from "../ui/button";
+import { ClientDownloadsPage } from "../client-downloads";
 import { SyncLine, SyncPage as Summary, SyncSheet } from "./sync-ui";
 import { DriveChoices, DriveSharing, ManageCinema } from "./sync-management";
 import type { AccountView, DriveChoice, ManagedAction } from "../../lib/sync/v2-actions";
@@ -88,7 +89,7 @@ function Receipt() {
   </Summary>;
 }
 
-type Step = SyncScreen | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
+type Step = SyncScreen | "android-download" | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
 
 export function resolveUnjoinedHostAction(
   data: Pick<AccountView, "enabled" | "hasCinema" | "phase" | "role" | "surface" | "accountState" | "hasLocalLibrary" | "hasLocalDrives" | "drives" | "preparingError" | "epoch" | "mergePending">,
@@ -523,6 +524,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     disabled={disabled} onClick={() => void cancel()}>{title}</button>;
   const safeAction = remove ? "保留账号" : "取消";
   switch (step) {
+    case "downloads": return <ClientDownloadsPage />;
+    // Leaving QuickLoginCode unmounts it and revokes the old ticket. Going
+    // back still requires the current host permission and a fresh issue.
+    case "android-download": return <ClientDownloadsPage back={() => change("quick")} />;
     case "account": return <ManageCinema s={s} />;
     case "sharing": {
       if (!s.holder || !account || account.scope !== s.scope || !account.mayRequestOwnDeletion) {
@@ -535,7 +540,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
     case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
     case "quick": {
-      if (s.canIssue) return <QuickLoginCode />;
+      if (s.canIssue) return <QuickLoginCode onDownload={() => change("android-download")} />;
       const verify = s.canAddTv && s.used < s.limit && !s.holder;
       let quickBody = "请确认主机在线且同步已启用。";
       if (verify) quickBody = "请先验证影院持有人的邮箱，再显示二维码。";
@@ -901,7 +906,7 @@ export function SyncDialogs() {
   useEffect(() => { setStep(screen); }, [screen]);
   if (!screen) return null;
   const dismiss = async () => {
-    if (busy && step !== "quick" && !(step === "scan" && busy !== "redeem")) return;
+    if (busy && step !== "quick" && step !== "android-download" && step !== "downloads" && !(step === "scan" && busy !== "redeem")) return;
     if (summary?.phase === "preview" && (step === "merge" || step === "consent") && !await run({ op: "cancel" })) return;
     back();
   };
