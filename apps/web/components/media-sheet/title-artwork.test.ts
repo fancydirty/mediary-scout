@@ -153,8 +153,10 @@ describe("Credits stale-response race guard", () => {
         },
       }),
     );
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      const readyTree = render();
+      expect(find<ComponentProps<"p">>(readyTree, (n) => n.type === "p" && n.props.children === "悠木 碧 · 演员")).toBeDefined();
+    });
 
     // Now deliver stale actor 0 response — must NEVER overwrite actor 1!
     resolvers.get(url0)!(
@@ -175,8 +177,7 @@ describe("Credits stale-response race guard", () => {
         },
       }),
     );
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 15));
 
     const finalTree = render();
     const modalName = find<ComponentProps<"h2"> & { "data-testid"?: string }>(

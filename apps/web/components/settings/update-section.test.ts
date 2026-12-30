@@ -48,7 +48,12 @@ const view = (overrides: Partial<UpdateView>): UpdateView => ({
 });
 const newer = { tag: "v2026.10.02", date: "2026-10-02", commit: "c".repeat(40), notes: [] };
 const DMG = "https://github.com/fancydirty/mediary-scout/releases/download/v2026.10.02/a.dmg";
-const render = (props: { view: UpdateView; desktop: boolean; autoUpdate?: { enabled: boolean; time: string; paused?: boolean } }) =>
+const render = (props: {
+  view: UpdateView;
+  desktop: boolean;
+  platform?: "macos" | "windows" | null;
+  autoUpdate?: { enabled: boolean; time: string; paused?: boolean };
+}) =>
   renderToStaticMarkup(createElement(UpdateTab, { autoUpdate: { enabled: false, time: "04:00" }, ...props }));
 
 describe("UpdateTab on desktop", () => {
@@ -79,9 +84,16 @@ describe("UpdateTab on desktop", () => {
 
   it("P5.7 offers an installer directly when the version cannot be determined", () => {
     for (const status of ["offline", "unknown"] as const) {
-      const html = render({ desktop: true, view: view({ status }) });
-      expect(html).toContain("https://updates.mediaryscout.app/desktop/");
-      expect(html).not.toMatch(/releases\/latest|查看发布页|target="_blank"/);
+      const macHtml = render({ desktop: true, platform: "macos", view: view({ status }) });
+      expect(macHtml).toContain("https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg");
+      expect(macHtml).not.toMatch(/releases\/latest|查看发布页|target="_blank"/);
+
+      const winHtml = render({ desktop: true, platform: "windows", view: view({ status }) });
+      expect(winHtml).toContain("https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe");
+      expect(winHtml).not.toMatch(/releases\/latest|查看发布页|target="_blank"/);
+
+      const linuxHtml = render({ desktop: true, platform: null, view: view({ status }) });
+      expect(linuxHtml).not.toMatch(/下载 (DMG|EXE)|releases\/latest|查看发布页/);
     }
   });
 
@@ -438,7 +450,12 @@ it("keeps a direct installer link alongside retry when a desktop update check fa
   const draw = () => {
     cursor = 0;
     return DesktopUpdateProvider({
-      children: createElement(UpdateTab, { desktop: true, view: view({ status: "offline" }), autoUpdate: { enabled: false, time: "04:00" } }),
+      children: createElement(UpdateTab, {
+        desktop: true,
+        platform: "macos",
+        view: view({ status: "offline" }),
+        autoUpdate: { enabled: false, time: "04:00" },
+      }),
     });
   };
   vi.stubGlobal("window", { mediaryDesktop: bridge });

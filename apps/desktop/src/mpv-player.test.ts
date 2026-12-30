@@ -2132,7 +2132,7 @@ describe("Stage 3 desktop regression checks", () => {
     expect(mac23).toBeNull();
   });
 
-  it("renders real cache-speed / demuxer-cache-state rate and paused-for-cache status in mediary-osc.lua", () => {
+  it.runIf(supportedPlatform)("renders real cache-speed / demuxer-cache-state rate and paused-for-cache status in mediary-osc.lua", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-rate-"));
     try {
       const luaScript = path.join(cinemaDir, "mediary-osc.lua");
@@ -2363,7 +2363,7 @@ real_command("quit")
     }
   }, 15000);
 
-  it("preserves positive/negative sub-delay across same-episode edition switches and resets on episode/movie change in mediary-osc.lua", () => {
+  it.runIf(supportedPlatform)("preserves positive/negative sub-delay across same-episode edition switches and resets on episode/movie change in mediary-osc.lua", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mediary-lua-subdelay-"));
     try {
       const luaScript = path.join(cinemaDir, "mediary-osc.lua");

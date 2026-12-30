@@ -125,11 +125,12 @@ function renderUpdateBannerAction(opts: {
   return null;
 }
 
-export function UpdateTab({ view, desktop, autoUpdate, manager = true }: {
+export function UpdateTab({ view, desktop, autoUpdate, manager = true, platform }: {
   view: UpdateView;
   desktop: boolean;
   autoUpdate: { enabled: boolean; time: string; paused?: boolean };
   manager?: boolean;
+  platform?: "macos" | "windows" | null;
 }) {
   const updater = !desktop && manager ? view.updater : null;
   const running = !!updater && ACTIVE_UPDATER_PHASES.has(updater.phase);
@@ -139,10 +140,16 @@ export function UpdateTab({ view, desktop, autoUpdate, manager = true }: {
   const needsInstall = !!available && manager && !view.updaterInstalled && !updater;
   const canManualRetry = Boolean(updater && !running && available && !recovery);
   const status = updateStatusLabel({ running, recovery, available, status: view.status });
+  let resolvedPlatform = platform;
+  if (resolvedPlatform === undefined) {
+    if (process.platform === "win32") resolvedPlatform = "windows";
+    else if (process.platform === "darwin") resolvedPlatform = "macos";
+    else resolvedPlatform = null;
+  }
   return <section id="system-update"><ActiveSettingsContent persist>
     <div className="setting-heading between"><h2>系统与更新</h2><small>{desktop ? "桌面版" : "自部署版"}</small></div>
     {desktop ? <DesktopUpdateControls label={view.current.label} status={view.status} tag={available} download={view.download}
-      platform={process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : null} /> : <>
+      platform={resolvedPlatform} /> : <>
       <ReleaseBanner version={view.current.label} status={status}>
         {renderUpdateBannerAction({ manager, updater, running, recovery, available, needsInstall })}
       </ReleaseBanner>

@@ -189,6 +189,7 @@ async function run() {
         }
         stage = "installed source in settings";
         assert.equal(await panelCopy.count(), 0);
+        assert.doesNotMatch(await panel.innerText(), /pansou|haisou/i);
         await panel.getByRole("button", { name: /影院连接器/ }).click();
         const row = dialog.locator("li").filter({ hasText: "自定义搜索服务" });
         const fixtureB = dialog.locator("li").filter({ hasText: "Fixture B" });
@@ -197,7 +198,6 @@ async function run() {
         assert.equal(await row.count(), 1);
         assert.equal(await fixtureB.count(), 1);
         assert.equal(await dialog.locator("li").filter({ hasText: "已查到候选" }).count(), 2);
-        assert.doesNotMatch(await panel.innerText(), /pansou|haisou/i);
         assert.doesNotMatch(await dialog.innerText(), /pansou|haisou/i);
         assert.equal(await copy.count(), 0);
         const ready = await cli("doctor");
