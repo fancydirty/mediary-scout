@@ -33,7 +33,7 @@ chmod 600 ~/.mediary/agent.json
 只读检索、制作或接入来源用 [mediary-sources](../skills/mediary-sources/SKILL.md)。管理影院用 [mediary-scout](../skills/mediary-scout/SKILL.md)。复制所需目录到编程工具的技能目录。下面以安装来源接入 Skill 为例。
 
 ```bash
-git clone --depth 1 --branch feat/mediary-2 https://github.com/fancydirty/mediary-scout /tmp/mediary-scout
+git clone --depth 1 https://github.com/fancydirty/mediary-scout /tmp/mediary-scout
 mkdir -p ~/.claude/skills/ && cp -r /tmp/mediary-scout/skills/mediary-sources ~/.claude/skills/      # 或 ~/.codex/skills/、~/.config/opencode/skills/
 ```
 

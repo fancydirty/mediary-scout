@@ -666,7 +666,7 @@ jobs:
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
-          name: 巡影 ${{ needs.preflight.outputs.tag }}
+          name: 巡影 Mediary 2.0（${{ needs.preflight.outputs.tag }}）
           body_path: dist/release-body.md
           make_latest: ${{ steps.latest.outputs.make_latest }}
           files: |

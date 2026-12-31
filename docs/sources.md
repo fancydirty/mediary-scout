@@ -36,7 +36,7 @@
 
 ## 手动安装 Skill 和只读查源
 
-从 2.0 分支复制整个 [skills/mediary-sources](../skills/mediary-sources) 目录，保留 `references`、`assets` 和 `scripts`。例如在 dsh 中可放在当前项目的 `.dsh/skills/mediary-sources`，然后在输入框选择 `/mediary-sources`。其他工具见[安装说明](agent-api.md#装上-skill)。脚本需要 Node.js 22.13 以上。
+从本仓库复制整个 [skills/mediary-sources](../skills/mediary-sources) 目录，保留 `references`、`assets` 和 `scripts`。例如在 dsh 中可放在当前项目的 `.dsh/skills/mediary-sources`，然后在输入框选择 `/mediary-sources`。其他工具见[安装说明](agent-api.md#装上-skill)。脚本需要 Node.js 22.13 以上。
 
 可以直接这样交代。
 
