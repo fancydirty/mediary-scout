@@ -808,3 +808,53 @@ it("P1 replays HTTP 200 for completed multi-episode receipts without selectedId 
   expect(errJson).toMatchObject({ ok: false, code: "quota" });
   expect(errJson.pending).toBeUndefined();
 }, 10000);
+
+it("P1 deduplicates a search completed by poke right before a concurrent sync cycle drains subtitles", async () => {
+  const { home, viewer, requests, slot, f } = await family(true);
+  const { openSyncRecord, subtitlePokeProof } = await import("@media-track/workflow/sync");
+  await home.s.action({ op: "check" });
+  const { grant } = await (viewer.s as unknown as { context(): Promise<{ grant: import("@media-track/workflow/sync").DeviceGrant }> }).context();
+  const target = home.s.subtitleHost!;
+  let pokeDrainDone: Promise<void> | undefined;
+  let releaseSyncDrain!: () => void;
+  const syncDrainGate = new Promise<void>(resolve => { releaseSyncDrain = resolve; });
+  const hostInternal = home.s as unknown as { drainHostSubtitles(): Promise<void> };
+  const origDrain = hostInternal.drainHostSubtitles.bind(home.s);
+  let drainCalls = 0;
+  vi.spyOn(hostInternal, "drainHostSubtitles").mockImplementation(async () => {
+    const callIndex = ++drainCalls;
+    if (callIndex === 1) {
+      pokeDrainDone = origDrain();
+      await pokeDrainDone;
+      releaseSyncDrain();
+      return;
+    }
+    if (callIndex === 2) {
+      await syncDrainGate;
+    }
+    return origDrain();
+  });
+
+  let syncTick: Promise<unknown> | undefined;
+  test.transport.mockImplementation(async (reqUrl, init) => {
+    const device = new Headers(init?.headers).get("X-Mediary-Device");
+    const response = await f.transport(reqUrl, init);
+    if (device === slot && response.ok && String(reqUrl).endsWith("records:batch")) {
+      const { items } = JSON.parse(String(init?.body));
+      for (const item of items) {
+        const opened = await openSyncRecord<{ value: string }>(grant.keys, { ...item, rev: item.expectedRev + 1 });
+        if (opened.deleted || opened.logicalKey !== subtitleQueryKey(slot)) continue;
+        const { requestId } = JSON.parse(opened.payload!.value);
+        const proof = await subtitlePokeProof(grant.keys, target, slot, requestId, viewer.s.estimatedServerNow());
+        expect(await home.s.receiveSubtitlePoke(proof)).toBe(true);
+        syncTick = home.s.action({ op: "sync" });
+      }
+    }
+    return response;
+  });
+
+  const found = await (await lookup()).json();
+  expect(found.candidates).toHaveLength(2);
+  await syncTick;
+  expect(requests.filter(r => r.path === "/subtitles/search")).toHaveLength(1);
+}, 15000);

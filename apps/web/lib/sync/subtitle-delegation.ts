@@ -482,6 +482,7 @@ export class SubtitleHostBroker {
         const raw = await confirmedSetting(locked.repo, locked.accountId, subtitleQueryKey(slot), slot);
         const query = parseSubtitleQuery(raw, host, slot, locked.now());
         if (!query || query.op === "wake" || !locked.authorized()) continue;
+        if (this.inFlight.has(`${slot}:${query.requestId}`)) continue;
         if (query.op !== "upload") locked.activate?.(query.deadline - SUBTITLE_REQUEST_TTL + 5000);
         const prior = await confirmedSetting(locked.repo, locked.accountId, subtitleAnswerKey(slot), locked.grant.slot);
         if (finished(prior, query, locked.now())) continue;
@@ -490,7 +491,7 @@ export class SubtitleHostBroker {
       return items;
     });
 
-    await Promise.all(pending.map(async ({ slot, query }) => {
+    const settled = await Promise.allSettled(pending.map(async ({ slot, query }) => {
       const cacheKey = `${slot}:${query.requestId}`;
       if (this.inFlight.has(cacheKey)) return;
       this.inFlight.add(cacheKey);
@@ -505,6 +506,9 @@ export class SubtitleHostBroker {
       const answer = async (locked: HostRuntime, result: SubtitleResult) => {
         if (!valid(locked)) return;
         await put(locked, subtitleAnswerKey(slot), { ...subtitleRequest(query), ...result }, locked.now());
+        if (!(result.status === "candidates" && result.pending) && !this.completed.has(cacheKey)) {
+          this.recordCompleted(slot, query, result, locked.now());
+        }
         if (result.status === "published" && query.op === "import") {
           this.candidates.delete(query.ref);
           this.versionCandidates.delete(query.ref);
@@ -515,6 +519,8 @@ export class SubtitleHostBroker {
           if (!await current(locked)) return;
           const done = this.completed.get(cacheKey);
           if (done) {
+            await locked.replicate(true);
+            if (!await current(locked)) return;
             await answer(locked, done.queryKey === queryKey ? done.result : {status:"error",code:"candidate_expired"});
             return;
           }
@@ -624,6 +630,8 @@ export class SubtitleHostBroker {
         this.inFlight.delete(cacheKey);
       }
     }));
+    const rejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
+    if (rejected) throw rejected.reason;
   }
 
   private async confirmImport(ctx: HostRuntime, q: ImportQuery, receipt: ImportReceipt,

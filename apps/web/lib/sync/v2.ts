@@ -198,11 +198,13 @@ export class ManagedCinema {
   private preparingFailure: string | null = null;
   private cutoff: ReturnType<typeof setTimeout> | undefined;
   private progressWake: ReturnType<typeof setTimeout> | undefined;
+  private readonly lifecycle = new AbortController();
   private bucket = new AbortController();
   private snapshotPublication = new AbortController();
   private activeWrites = 0;
   private activeCredentialRotations = 0;
   private pendingDriveCredentials = 0;
+  private readonly activeWriteTasks = new Set<Promise<unknown>>();
   private destructiveInFlight = false;
   private syncProgress: ManagedSummary["syncProgress"];
   private joiningFrom: string | undefined;
@@ -229,6 +231,7 @@ export class ManagedCinema {
   private readonly subtitleDownloads = new Map<string, Promise<Uint8Array>>();
   private readonly subtitlePathWrites = new Map<string, Promise<void>>();
   private readonly subtitleWrites = new Set<Promise<void>>();
+  private readonly subtitleDrains = new Set<Promise<void>>();
   private counts: { pulled: number; pushed: number; remainingConflicts: number; skippedOversized: number } | undefined;
   get lastCycle() { return this.counts; }
   private lastView = "";
@@ -475,6 +478,7 @@ export class ManagedCinema {
     return JSON.stringify(["mediary-v2", this.profile, this.options.surface, this.options.audience, phase, partition]);
   }
   private async save(next: Disk = this.disk) {
+    if (this.stopped) throw unavailable();
     const disk = { ...next };
     // account_settings(key,value) is a btree on both backends. Bound every
     // ciphertext entry and commit its pointer and all parts in a single CAS.
@@ -498,7 +502,7 @@ export class ManagedCinema {
     }
     this.disk = disk;
     this.raw = raw;
-    this.publish();
+    if (!this.stopped) this.publish();
   }
 
   private async install() {
@@ -524,7 +528,8 @@ export class ManagedCinema {
 
   private async client(hostPreview = false, publication?: AbortSignal) {
     const { keys, clock, audience, publicKeys, transport, surface } = this.options;
-    if (!this.auth || !this.disk.installId) throw unavailable();
+    const lifecycle = this.lifecycle.signal;
+    if (this.stopped || lifecycle.aborted || !this.auth || !this.disk.installId) throw unavailable();
     const key = await keys("get", this.disk.installId);
     try {
       if (!this.installKey?.equals(key)) throw unavailable();
@@ -532,8 +537,9 @@ export class ManagedCinema {
         surface, audience, publicKeys, clock, installation: await installationProof(key, this.auth.installation),
         timeFloor: () => Math.max(this.auth?.floor ?? 0, this.auth?.member?.evidence.anchor?.floor ?? 0),
         transport: async (target, init) => {
+          if (this.stopped || lifecycle.aborted) throw new Offline();
           const timeout = AbortSignal.timeout(syncRequestTimeoutMs(target));
-          let signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+          let signal = init?.signal ? AbortSignal.any([init.signal, timeout, lifecycle]) : AbortSignal.any([timeout, lifecycle]);
           const headers = new Headers(init?.headers);
           const path = requestPathname(target);
           const batchWithPublication = Boolean(publication && path === SYNC_BATCH_PATH);
@@ -543,10 +549,31 @@ export class ManagedCinema {
             headers.set("X-Mediary-Device-Names", "1");
             if (hostPreview && path === "/v2/devices") headers.set("X-Mediary-Host-Preview", "1");
           }
-          try { return await (transport ?? fetch)(target, { ...init, headers, cache: "no-store", signal }); }
+          try {
+            const call = (transport ?? fetch)(target, { ...init, headers, cache: "no-store", signal });
+            return await new Promise<Response>((resolve, reject) => {
+              if (lifecycle.aborted) {
+                void call.catch(() => {});
+                reject(new Offline());
+                return;
+              }
+              const onClose = () => reject(new Offline());
+              lifecycle.addEventListener("abort", onClose, { once: true });
+              call.then(
+                res => {
+                  lifecycle.removeEventListener("abort", onClose);
+                  resolve(res);
+                },
+                err => {
+                  lifecycle.removeEventListener("abort", onClose);
+                  reject(err);
+                },
+              );
+            });
+          }
           catch (err) {
             if (needsUpgrade(err)) throw err;
-            if (batchWithPublication && publication?.aborted) throw new SyncLocalRaceError();
+            if (batchWithPublication && publication?.aborted && !lifecycle.aborted) throw new SyncLocalRaceError();
             throw new Offline();
           }
         },
@@ -627,6 +654,7 @@ export class ManagedCinema {
     clearTimeout(this.cutoff);
     this.bumpRevision();
     const { decision, now } = this.inspect();
+    if (this.stopped) return decision;
     const { access } = decision;
     const scope = this.attached ? this.partitionId ?? this.disk.phase : "local";
     const view = scope + "/" + (access.view === "locked" ? "locked" : this.role) + "/" + this.epoch;
@@ -1002,7 +1030,7 @@ export class ManagedCinema {
   }
 
   private async failure(err: unknown, expectedScope?: string) {
-    if (!this.auth?.member || this.disk.phase === "purge_pending" || this.disk.hostRestorePending || retryable(err)) return;
+    if (this.stopped || !this.auth?.member || this.disk.phase === "purge_pending" || this.disk.hostRestorePending || retryable(err)) return;
     if (expectedScope && this.viewScope() !== expectedScope) return;
     if (needsUpgrade(err)) return this.pauseForUpgrade();
     this.ticket = null;
@@ -1218,6 +1246,16 @@ export class ManagedCinema {
   }
 
   private async drainHostSubtitles(): Promise<void> {
+    const task = this.runDrainHostSubtitles();
+    this.subtitleDrains.add(task);
+    try {
+      await task;
+    } finally {
+      this.subtitleDrains.delete(task);
+    }
+  }
+
+  private async runDrainHostSubtitles(): Promise<void> {
     const signal = this.signal;
     if (signal.aborted || this.stopped || this.disk.phase !== "mounted" || this.auth?.draining) return;
     const hostEpoch = this.epoch;
@@ -1894,7 +1932,7 @@ export class ManagedCinema {
    * credential nor a cinema session is an admissible standalone login. */
   private async keepHostWork(skipRemoteCheck = false, required = false, preSnapshot?: SyncProjection) {
     const m = this.auth?.member;
-    if (this.role !== "host" || !m || this.disk.phase !== "mounted" || this.auth?.status === "needs-host") return;
+    if (this.stopped || this.role !== "host" || !m || this.disk.phase !== "mounted" || this.auth?.status === "needs-host") return;
     if (!this.directory) {
       if (required) throw unavailable();
       return;
@@ -1911,6 +1949,7 @@ export class ManagedCinema {
   }
 
   private async purge(removed = false, remoteReleasePending = false) {
+    if (this.stopped) throw unavailable();
     const { installId, partition } = this.disk;
     this.online = false;
     this.ticket = null;
@@ -2164,11 +2203,13 @@ export class ManagedCinema {
     request: ManagedAction,
     expectedScope?: string,
   ): Promise<{ task: Promise<ManagedReply>; tracker: PreparingTracker }> {
+    if (this.stopped) throw unavailable();
     try {
       await this.start();
     } catch (err) {
       if ((request.op !== "leave" && request.op !== "cancel") || this.disk.phase === "standalone") throw err;
     }
+    if (this.stopped) throw unavailable();
     if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
     if (["leave", "switch", "drain", "wipe", "delete-account", "verify"].includes(request.op)) this.cancelSnapshotPublication();
     if (this.activePreparing && this.preparingHost) {
@@ -2179,6 +2220,7 @@ export class ManagedCinema {
     const tracker = createPreparingTracker();
     let entry!: { task: Promise<ManagedReply>; tracker: PreparingTracker };
     const task = this.exclusive(async () => {
+      if (this.stopped) throw unavailable();
       if (expectedScope && expectedScope !== this.viewScope()) throw new CinemaError("partition_changed");
       this.currentTask = entry;
       if (["join-viewer", "preview", "join", "redeem"].includes(request.op)) this.joiningFrom = this.viewScope();
@@ -2657,7 +2699,7 @@ export class ManagedCinema {
   /** A failed token write may still be retried on this host. Do not hand
    * the next host a spent grant. Leaving or revocation still aborts it. */
   holdCredentialHandoff() {
-    if (this.auth?.draining || this.destructiveInFlight) throw new CinemaError("busy");
+    if (this.stopped || this.auth?.draining || this.destructiveInFlight) throw new CinemaError("busy");
     this.pendingDriveCredentials++;
     return () => { this.pendingDriveCredentials--; };
   }
@@ -2665,22 +2707,32 @@ export class ManagedCinema {
   // Explicit handoff, leave and deletion already wait for active drive
   // writes. A single-use grant remains in flight through its durable write.
   async duringCredentialRotation<T>(invoke: () => Promise<T>, signal: AbortSignal): Promise<T> {
-    if (signal.aborted || this.destructiveInFlight || this.auth?.draining) throw new CinemaError("busy");
+    if (this.stopped || signal.aborted || this.destructiveInFlight || this.auth?.draining) throw new CinemaError("busy");
     ++this.activeWrites;
     ++this.activeCredentialRotations;
-    try { return await invoke(); }
+    const task = invoke();
+    this.activeWriteTasks.add(task);
+    try { return await task; }
     finally {
+      this.activeWriteTasks.delete(task);
       --this.activeCredentialRotations;
       --this.activeWrites;
     }
   }
 
   async write<T>(invoke: () => Promise<T>, signal: AbortSignal, runId?: string): Promise<T> {
-    if (this.destructiveInFlight || signal.aborted || !await this.gate(runId) || signal.aborted || this.destructiveInFlight) {
+    if (this.stopped || this.destructiveInFlight || signal.aborted || !await this.gate(runId) ||
+        this.stopped || signal.aborted || this.destructiveInFlight) {
       throw new CinemaError("write_ticket_required", 403);
     }
     ++this.activeWrites;
-    try { return await invoke(); } finally { --this.activeWrites; }
+    const task = invoke();
+    this.activeWriteTasks.add(task);
+    try { return await task; }
+    finally {
+      this.activeWriteTasks.delete(task);
+      --this.activeWrites;
+    }
   }
 
   async route<T extends LocalAcquisitionResult>(driveKey: string, order: AcquisitionOrder, run: () => Promise<T>) {
@@ -2774,6 +2826,21 @@ export class ManagedCinema {
     this.stopped = true;
     clearTimeout(this.cutoff);
     this.invalidate();
+    this.lifecycle.abort();
+    await Promise.allSettled([
+      this.started,
+      this.pending,
+      this.controlTouchInFlight,
+      ...this.activeWriteTasks,
+      ...this.subtitleDrains,
+      ...this.subtitleWrites,
+    ]);
+    await Promise.allSettled([
+      this.pending,
+      ...this.activeWriteTasks,
+      ...this.subtitleDrains,
+      ...this.subtitleWrites,
+    ]);
     this.installKey?.fill(0);
     await this.unmount();
   }

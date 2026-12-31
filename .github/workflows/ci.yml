@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -74,7 +78,7 @@ jobs:
       - run: npx vitest run packages/workflow/tests/repository-contract-postgres.test.ts packages/workflow/src/postgres-schema-init.test.ts
 
   windows-desktop-sources:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/mediary-2' && github.repository == 'fancydirty/mediary-scout' && github.event.repository.private == false
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/mediary-2') && github.repository == 'fancydirty/mediary-scout' && github.event.repository.private == false
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:

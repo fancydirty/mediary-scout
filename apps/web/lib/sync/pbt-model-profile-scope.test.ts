@@ -484,3 +484,38 @@ it("never displays a complete header value as the viewer model label", () => {
   } });
   expect(label).toBe("主机共享模型");
 });
+
+it("closing a host while a background progress wake refresh is in flight never corrupts the reopened profile", async () => {
+  const site = await managedFixture();
+  try {
+    const host = site.device();
+    const routing = await install(host.repo);
+    await host.start();
+    const refreshEntered = signal();
+    const releaseRefresh = signal();
+    let trapRefresh = true;
+    site.transport.mockImplementation(async (target, init) => {
+      if (trapRefresh && new URL(String(target)).pathname === "/v2/devices/refresh") {
+        trapRefresh = false;
+        refreshEntered.resolve();
+        await releaseRefresh.promise;
+      }
+      return site.f.transport(target, init);
+    });
+    host.s.wakeProgressSync(account);
+    await refreshEntered.promise;
+    await host.s.close();
+    const resumed = host.open();
+    await resumed.start();
+    releaseRefresh.resolve();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await resumed.action({ op: "sync" });
+    await checkProfile(resumed.repository, routing);
+    await resumed.close();
+    const third = host.open();
+    await third.action({ op: "check" });
+    await checkProfile(third.repository, routing);
+  } finally {
+    await site.close();
+  }
+});
