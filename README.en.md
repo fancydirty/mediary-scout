@@ -6,7 +6,6 @@
   <a href="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml"><img src="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/fancydirty/mediary-scout/releases"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-35D477?labelColor=121c18" alt="0BSD License"></a>
-  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-endorsed-2ecc71?style=flat&labelColor=121c18" alt="LINUX DO"></a>
 </p>
 
 <p align="center">
@@ -24,8 +23,6 @@ Traditional acquisition bots dump files onto cloud drives and leave playback to 
 - **End-to-end AI Agent acquisition, season patrol & single-episode replacement**: **Cue** researches release schedules, fuzzy plot clues, and on-demand candidates via live public web search (asking "is it out?" only checks without writing; explicit confirmation dispatches the job). Once you connect [your own search service](docs/sources.md) on the cinema host (with a one-click prompt for Claude Code / Codex to set up and verify automatically), the Agent pools multiple drives, runs scheduled episode patrols, reconciles community anime arc names against absolute episode numbers, and replaces individual episodes on request.
 - **Direct native playback across four platforms**: macOS and Windows desktop apps bundle a standalone native `mpv` cinema window (4K HDR, Dolby Vision, ASS/bilingual subtitles); Android phone and Android TV clients stream directly from your drive's official CDN without server relays; Docker hosts include a built-in [Virtual Emby server](docs/virtual-emby.md) (enable **启用私人影院直连** in **设置 → 播放** for browser streaming and external players such as Infuse, VidHub, NetEase Filmly, and Yamby).
 - **Free standalone forever, optional multi-device sync**: standalone Desktop and Docker installations are free forever. Optionally enable **[Mediary Sync](https://sync.mediaryscout.app/checkout)** with email sign-in (no manual recovery keys to write down) to keep **1 cinema host + up to 4 viewing devices** in sync across your library, playback progress, preferred subtitles, Cue's taste memory, and drive credentials you explicitly share — queue a title from your phone outside, and your home cinema host acquires it automatically.
-
-Community: this project participates in and endorses the [LINUX DO community](https://linux.do), where self-hosters share cloud-drive tips and deployment help.
 
 ---
 

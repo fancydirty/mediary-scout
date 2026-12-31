@@ -6,7 +6,6 @@
   <a href="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml"><img src="https://github.com/fancydirty/mediary-scout/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/fancydirty/mediary-scout/releases"><img src="https://img.shields.io/github/v/release/fancydirty/mediary-scout?display_name=tag" alt="最新版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-35D477?labelColor=121c18" alt="0BSD License"></a>
-  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-认可-2ecc71?style=flat&labelColor=121c18" alt="认可 LINUX DO"></a>
 </p>
 
 <p align="center">
@@ -24,8 +23,6 @@
 - **AI Agent 全自动收片、追更与单集换源**：影伴 **Cue** 支持公开网页实时联网查证排期、按剧情模糊找片与按需补查片源（问「有没有」只查不写盘，明确确认才动手交办）；在影院主机接入自有[搜索服务](docs/sources.md)（支持一键复制提示词交给 Claude Code / Codex 自动部署验收）后，Agent 即可跨多盘联合寻源、按季定时巡检补缺集、自动对齐动漫民间季名与连续集号，并支持精确到单集的定向换源。
 - **四端原生原画直连播放**：Mac / Windows 桌面端内置独立原生 `mpv` 播放窗口（4K HDR / 杜比视界 / ASS 特效双语字幕）；Android 手机与 Android TV 客户端直接从网盘官方 CDN 拉流，不经第三方服务器中转；Docker 实例内置[虚拟 Emby 服务](docs/virtual-emby.md)（在「设置 → 播放」中开启「启用私人影院直连」后，即可支持网页直连播放，并接入 Infuse、VidHub、网易爆米花、Yamby 等播放器）。
 - **单机永久免费，多端按需同步**：电脑桌面端与 NAS Docker 单机功能永久免费。可选开通 **[多端同步（Mediary Sync）](https://sync.mediaryscout.app/checkout)**，不用手抄密钥，同一个邮箱即可让 **1 台影院主机 + 最多 4 台观影设备** 实时同步片库、播放进度、作品首选双语字幕、Cue 的偏好记忆与授权组内共用的网盘登录；在手机或另一台电脑上随时下单，家里的影院主机自动收片入库。
-
-交流：本项目积极参与并认可 [LINUX DO 社区](https://linux.do)，许多用户在社区交流自部署与网盘经验，部署疑问也能很快得到回应。
 
 ---
 
