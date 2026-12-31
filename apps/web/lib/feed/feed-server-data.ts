@@ -23,6 +23,7 @@ import { markTimelineActions, mergeViewerTimeline } from "./viewer-timeline";
 import { formatReplaceOutcomeCopy, indexOutcomes, populateReleaseCalendar, recoveryNote } from "./episode-outcomes";
 import type { CueNotice } from "@media-track/workflow/sync";
 import { readyCueNotice } from "../cue/ready-notice";
+import { readCueAutoRecommendations } from "./cue-auto-recommendations";
 import { legacyBrainDocs } from "../cue/brain-files";
 import { loadCueWorkspace } from "../cue/cue-workspace";
 import { curationNotes } from "../cue/workspace-memory";
@@ -200,6 +201,8 @@ export interface FeedPageData {
   edition: CueEditionView | null;
   editionNeedsLazyLoad: boolean;
   editionRevision?: string;
+  /** 设置 → 自动选片推荐. When false the feed never shows or fetches Cue's picks. */
+  autoRecommendationsEnabled?: boolean;
   proactiveDoc: ReturnType<typeof curationNotes>;
   isDemo: boolean;
 }
@@ -1118,6 +1121,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     rawDismissedEdition,
     viewerFeed,
     canConfigureSources,
+    autoRecommendationsEnabled,
   ] = await Promise.all([
     getCinemaLibraryData(undefined, allowProxyStreams),
     isAuth
@@ -1148,6 +1152,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       : Promise.resolve(null),
     isAuth && !demo ? readViewerFeedDigest(repo,accountId).catch(() => null) : null,
     isAuth && !demo ? canManageCinema(accountId, repo).catch(() => false) : false,
+    isAuth && !demo ? readCueAutoRecommendations(repo, accountId) : true,
   ]);
   const brainDocs = legacyBrainDocs(workspaceFiles);
 
@@ -1331,9 +1336,9 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
 
   // Instant 0ms edition when cached & grounded! When uncached, emptied by withdrawals, or invalidated by
   // preference edits in production, let client fetch `/api/feed/edition` asynchronously so `/feed` SSR never blocks.
-  const cachedEdition = parseStoredCueEdition(rawCachedEdition);
+  const cachedEdition = autoRecommendationsEnabled ? parseStoredCueEdition(rawCachedEdition) : null;
   const validCachedEdition =
-    isAuth && !demo
+    isAuth && !demo && autoRecommendationsEnabled
       ? reconcileCachedCueEditionForRead({
           cached: cachedEdition,
           workspaceFiles,
@@ -1363,7 +1368,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
       skipLlm: true,
     });
     editionView = resolveEditionLiveStatus(demoEdition, lib.posterEntries, activeRunTmdbKeys);
-  } else if (isAuth) {
+  } else if (isAuth && autoRecommendationsEnabled) {
     editionNeedsLazyLoad = true;
   }
 
@@ -1387,6 +1392,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     lib.posterEntries.map(entry => [mediaNamespaceKey(entry.type, entry.tmdbId), entry.title, isCinemaEntryPlayable(entry)]).sort(),
     [...new Set(lib.rawProgressRows.filter(hasSubstantivePlaybackProgress).map(p => mediaNamespaceKey(p.mediaType, p.tmdbId)))].sort(),
     editionView?.generatedAt, editionView?.units.map(u => mediaNamespaceKey(u.mediaType, u.tmdbId)),
+    autoRecommendationsEnabled,
   ])).digest("hex").slice(0, 16);
 
   const frozen = new Map(viewerFrozenDrives(viewerFeed, lib.rawStorages).map(({ id, label }) => [id, { id, label }]));
@@ -1409,6 +1415,7 @@ export async function getFeedPageData(allowProxyStreams = false): Promise<FeedPa
     edition: editionView,
     editionRevision,
     editionNeedsLazyLoad,
+    autoRecommendationsEnabled,
     proactiveDoc,
     isDemo: demo,
   };

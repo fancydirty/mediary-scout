@@ -1,5 +1,5 @@
 import { SYNC_LOCAL_CONFIG_KEY, type WorkflowRepository } from "@media-track/workflow";
-import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm, type SyncEnvelope } from "@media-track/workflow/sync";
+import { MOBILE_SYNCED_LLM_SETTING_KEY, parseMobileSyncedLlm, supportsCuePreferenceV1, type SyncEnvelope } from "@media-track/workflow/sync";
 import type { CinemaRole } from "../sync-types";
 import { readHostTicket } from "./v2-host";
 import { legacyBinding } from "./legacy";
@@ -100,6 +100,26 @@ export async function canRefreshCinemaDrive(accountId: string, storageId: string
   try { remote = JSON.parse(row.envelopeJson) as SyncEnvelope; }
   catch { return false; }
   return !!remote && !remote.deleted && remote.logicalKey === key;
+}
+
+export const CUE_PREFERENCE_UPGRADE_MESSAGE = "请先更新影院主机，再在这台设备上切换。";
+
+/** 自动选片推荐 is one switch for the whole cinema, written per seat. A viewer
+ * may publish its seat record only once the current host has negotiated the
+ * Worker rule, so an older Worker never rejects (and stalls) its sync batch. */
+export async function canSetCueAutoRecommendations(accountId: string, repo?: WorkflowRepository): Promise<boolean> {
+  const db = await repository(repo);
+  const managed = managedFor(db);
+  await managed?.start();
+  if (!managed?.attached) return (await getCinemaRole(accountId, db)) === "standalone";
+  // The host owns the household projection on this machine, even while locked.
+  if (managed.role === "host") return true;
+  const decision = await managed.decision();
+  if (!permits(decision)) return false;
+  const owner = managed.modelHost(accountId);
+  if (!owner?.slot || !db.getSyncStateRecord) return false;
+  const { ticket } = await readHostTicket(db, accountId);
+  return supportsCuePreferenceV1(ticket, owner.slot, owner.epoch);
 }
 
 /** Use only the model published by the current host. No instance-wide or

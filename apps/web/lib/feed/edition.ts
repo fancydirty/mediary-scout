@@ -27,6 +27,7 @@ import {
   resolveAgentModelConfig,
 } from "../workflow-runtime";
 import { indexBackdrops, readFeedEnrichment, tmdbArtworkPath } from "./artwork";
+import { readCueAutoRecommendations } from "./cue-auto-recommendations";
 import { hiddenByFeedback } from "./edition-feedback";
 import type { CollectionItemLiveStatus } from "./collections";
 
@@ -1777,6 +1778,8 @@ export async function generateCueEdition(
   };
 }
 
+const emptyCueEdition = (): StoredCueEdition => ({ generatedAt: new Date().toISOString(), stateFingerprint: "", source: "fallback", units: [] });
+
 /**
  * Frozen cross-slice background hook (§0.2 / §3.5):
  * Checks if daily Shanghai issueDate / coarse library title-set / brain / skill / memory
@@ -1791,6 +1794,8 @@ export async function regenerateCueEditionIfDirty(
   if (!accountId || accountId === "acct_unauthenticated" || isDemoMode()) {
     return;
   }
+  // 设置 → 自动选片推荐 off: zero reads of the library, zero model calls.
+  if (!(await readCueAutoRecommendations(repo, accountId))) return;
 
   const [trackedStates, workspaceFiles, rawCached, rawDismissed] = await Promise.all([
     options?.trackedStates
@@ -1827,6 +1832,8 @@ export async function regenerateCueEditionIfDirty(
   const ctrl = new AbortController();
   activeEditionControllers.set(accountId, ctrl);
   try {
+    // The switch may have been turned off while the cache was being checked.
+    if (ctrl.signal.aborted || !(await readCueAutoRecommendations(repo, accountId)) || ctrl.signal.aborted) return;
     const generated = await generateCueEdition({
       repo,
       accountId,
@@ -1834,7 +1841,8 @@ export async function regenerateCueEditionIfDirty(
       ...options,
     });
 
-    if (!ctrl.signal.aborted && generated.units.length > 0 && generated.source === "llm") {
+    if (!ctrl.signal.aborted && generated.units.length > 0 && generated.source === "llm" &&
+        await readCueAutoRecommendations(repo, accountId) && !ctrl.signal.aborted) {
       await repo.setAccountSetting(
         accountId,
         CUE_FEED_EDITION_SETTING_KEY,
@@ -1874,6 +1882,7 @@ export async function loadOrGenerateCueEdition(options: {
       units: [],
     };
   }
+  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return emptyCueEdition();
 
   const rawCached = !demo
     ? await repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null)
@@ -1922,6 +1931,8 @@ export async function loadOrGenerateCueEdition(options: {
   }
 
   let bgCtrl: AbortController | null = null;
+  // Re-check right before any TMDB / model work: the cache read above takes time.
+  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return emptyCueEdition();
   if (!demo && !options.forceRefresh) {
     cancelBackgroundEditionForLiveTurn(accountId);
     bgCtrl = new AbortController();
@@ -1950,6 +1961,9 @@ export async function loadOrGenerateCueEdition(options: {
       activeEditionControllers.delete(accountId);
     }
   }
+
+  // Switched off mid-generation: neither store nor show what was just generated.
+  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return emptyCueEdition();
 
   // Never resurrect a stale-preference or ungrounded `cached` row when regeneration produces 0 units!
   // Only persist grounded `"llm"` editions into `CUE_FEED_EDITION_SETTING_KEY`.

@@ -209,6 +209,10 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
     [enqueueSingleTarget, showToast],
   );
 
+  // Another device switched Cue's picks off: re-read the page so a later
+  // switch back on arrives as a fresh server value.
+  const handleAutoRecommendationsOff = useCallback(() => router.refresh(), [router]);
+
   const handleCollectionSaved = useCallback((saved: CollectionView) => {
     setCollections((prev) => {
       const idx = prev.findIndex((c) => c.slug === saved.slug);
@@ -270,33 +274,33 @@ export function FeedClient({ initialData }: { initialData: FeedPageData }) {
           <ActiveRequests />
           <TrackingTimeline key={today} days={initialData.timelineDays} isDemo={isDemo} />
 
-          <div className="border-t border-[var(--m2-rule-subtle)] pt-10">
-            <CurationStream
-              initialEdition={initialData.edition}
-              editionRevision={initialData.editionRevision}
-              editionNeedsLazyLoad={initialData.editionNeedsLazyLoad}
-              collections={collections}
-              proactiveDoc={demoDoc ?? initialData.proactiveDoc}
-              storageId={storageId}
-              isDemo={isDemo}
-              busyAcquireKeys={busyAcquireKeys}
-              queuedAcquireKeys={queuedAcquireKeys}
-              libraryStatus={initialData.libraryStatus}
-              onAcquireSingle={handleAcquireSingle}
-              onAcquireBatch={handleAcquireBatch}
-              onOpenCreateCollection={() => {
-                setEditingCollection(null);
-                setDrawerOpen(true);
-              }}
-              onOpenEditCollection={(col) => {
-                setEditingCollection(col);
-                setDrawerOpen(true);
-              }}
-              onDeleteCollection={handleDeleteCollection}
-              onProactiveDocSaved={doc => isDemo ? setDemoDoc(doc) : router.refresh()}
-              onOpenSideChat={setSideChatTopic}
-            />
-          </div>
+          <CurationStream
+            initialEdition={initialData.edition}
+            editionRevision={initialData.editionRevision}
+            editionNeedsLazyLoad={initialData.editionNeedsLazyLoad}
+            autoRecommendationsEnabled={initialData.autoRecommendationsEnabled !== false}
+            collections={collections}
+            proactiveDoc={demoDoc ?? initialData.proactiveDoc}
+            storageId={storageId}
+            isDemo={isDemo}
+            busyAcquireKeys={busyAcquireKeys}
+            queuedAcquireKeys={queuedAcquireKeys}
+            libraryStatus={initialData.libraryStatus}
+            onAcquireSingle={handleAcquireSingle}
+            onAcquireBatch={handleAcquireBatch}
+            onOpenCreateCollection={() => {
+              setEditingCollection(null);
+              setDrawerOpen(true);
+            }}
+            onOpenEditCollection={(col) => {
+              setEditingCollection(col);
+              setDrawerOpen(true);
+            }}
+            onDeleteCollection={handleDeleteCollection}
+            onProactiveDocSaved={doc => isDemo ? setDemoDoc(doc) : router.refresh()}
+            onOpenSideChat={setSideChatTopic}
+            onAutoRecommendationsOff={handleAutoRecommendationsOff}
+          />
         </div>
 
         <FeedSideChat

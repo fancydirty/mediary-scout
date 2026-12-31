@@ -2,6 +2,7 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { getCinemaLibraryData } from "../../../../lib/cinema-library";
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { readCueAutoRecommendations } from "../../../../lib/feed/cue-auto-recommendations";
 import {
   CUE_FEED_EDITION_SETTING_KEY,
   isEditionRefreshExhausted,
@@ -41,6 +42,10 @@ function editionSnapshot(lib: Awaited<ReturnType<typeof getCinemaLibraryData>>) 
   return { trackedStates: lib.rawTrackedStates, progressRows: lib.rawProgressRows, libraryEntries: lib.posterEntries };
 }
 
+/** 设置 → 自动选片推荐 is off: no library read, no model call, nothing to show. */
+const switchedOff = () =>
+  NextResponse.json({ ok: true, enabled: false, edition: null }, { headers: { "Cache-Control": "no-store" } });
+
 export async function GET(request: NextRequest) {
   await connection();
   const demo = isDemoMode();
@@ -51,6 +56,8 @@ export async function GET(request: NextRequest) {
   if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
     return NextResponse.json({ ok: false, error: "请先登录" }, { status: 401 });
   }
+  // Switched off in 设置: never read the library or call a model.
+  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return switchedOff();
 
   const storageId = request.nextUrl.searchParams.get("w")?.trim() || undefined;
   const scope = await getActiveWorkspaceScope(storageId);
@@ -81,6 +88,8 @@ export async function GET(request: NextRequest) {
     notifications: lib.rawNotifications,
     forceRefresh: false,
   });
+  // Switched off while this request was generating: show nothing.
+  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return switchedOff();
 
   const edition = resolveEditionLiveStatus(stored, lib.posterEntries, activeRunKeys);
   return NextResponse.json(
@@ -114,6 +123,8 @@ export async function POST(request: NextRequest) {
   }
 
   const repo = getWorkflowRepository();
+  // Picks feedback and 「换一期」 both belong to the switched-off picks.
+  if (!(await readCueAutoRecommendations(repo, accountId))) return switchedOff();
 
   if (parsed.data.action === "feedback") {
     const feedback = await recordCueEditionFeedback({
@@ -160,6 +171,7 @@ export async function POST(request: NextRequest) {
     forceRefresh: true,
     currentKeys: parsed.data.currentKeys,
   });
+  if (!(await readCueAutoRecommendations(repo, accountId))) return switchedOff();
 
   const exhausted = isEditionRefreshExhausted({
     nextUnits: refreshed.units,

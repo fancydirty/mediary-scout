@@ -7,6 +7,7 @@ import {
 } from "@media-track/workflow";
 import {
   advanceHlcLocal, appendWorkspaceAncestor, canonicalJsonStringify, compareHlc, isHlc, isPrimaryMobileSettingKey, isSyncCollection, mergeSyncEnvelope,
+  CUE_AUTO_RECOMMENDATIONS_PREFERENCE, cinemaPreferenceKey, isCueAutoRecommendationsKey, leaseLogicalKey, supportsCuePreferenceV1,
   HOST_REMOTE_ENDPOINTS_SETTING_KEY, MOBILE_ACTIVE_RUNS_SETTING_KEY, MOBILE_FEED_DIGEST_SETTING_KEY, cueQueryKey, normalizeGenreIds, parseCueQuery,
   type DevicePayload, type DrivePayload, type EpisodePayload, type LeaseGrant, type LeasePayload, type LocalSyncRecord, type PlaybackProgressPayload, type ProgressPayload,
   type SyncApplyBatch, type SyncCheckpoint, type SyncCollection, type SyncEnvelope, type SyncPushReceipt,
@@ -80,8 +81,10 @@ const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, seas
 const UNPROJECTED = null;
 const retiredPreferences = new Set(["daily_sweep_times", "patrol_concurrency", "subtitle_preference", "virtual_emby_enabled"]);
 const primaryMobileRecord = (coll: string, key: string) => coll === "setting" && isPrimaryMobileSettingKey(key);
-const personal = (coll: string, key: string) => coll === "progress" || (coll === "setting" &&
-  (householdKey(key) === "quality_preference" || householdKey(key) === "preferred_language"));
+// Each seat writes these under its own `personal:<slot>:` key. The household
+// value is the newest one by HLC, so a phone, a desktop and the host converge.
+const personalSettings = new Set(["quality_preference", "preferred_language", "cue_auto_recommendations"]);
+const personal = (coll: string, key: string) => coll === "progress" || (coll === "setting" && personalSettings.has(householdKey(key)));
 const ownerMergeCollections = new Set<SyncCollection>(["title", "season", "episode", "copy", "subtitle", "workspace", "drive"]);
 const hostPublished = (coll: string, key: string) =>
   coll === "drive" || coll === "connector" || coll === "connector_secret" || coll === "memory" ||
@@ -363,6 +366,10 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const add = (coll: string, value: SyncEnvelope, baseline?: string | null) => {
       if (coll !== "progress" && coll !== "setting" || !personal(coll, value.logicalKey)) return;
       const logicalKey = householdKey(value.logicalKey);
+      // Same rule as the portable `resolveCueAutoRecommendations`: only a live
+      // seat record counts; a left seat's tombstone or a bare key never wins.
+      if (coll === "setting" && logicalKey === CUE_AUTO_RECOMMENDATIONS_PREFERENCE &&
+          (value.deleted || !isCueAutoRecommendationsKey(value.logicalKey))) return;
       const id = entity(coll, logicalKey);
       const prior = view.get(id)?.envelope;
       const next = { ...(coll === "progress" ? progressForMerge(value) : value), logicalKey };
@@ -417,6 +424,11 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
         if (typeof hostId !== "string" || !hostId || hostId === this.deviceId ||
             !parseCueQuery(value, hostId, this.options.managed.now())) continue;
       }
+      // An older Worker answers 403 for a viewer's seat switch and would fail
+      // the whole batch (progress included). Hold it until the current host's
+      // live ticket advertises the rule again, e.g. after a handoff or downgrade.
+      if (this.options?.managed && this.options.managed.role !== "host" && row.coll === "setting" &&
+          row.logicalKey === cinemaPreferenceKey(this.deviceId, CUE_AUTO_RECOMMENDATIONS_PREFERENCE) && !this.hostSupportsCuePreference()) continue;
       // A pre-upgrade dirty row must not leak credentials even if it no longer
       // has a projection baseline from which to author a tombstone.
       if (!record.envelope.deleted && (row.coll === "connector" || row.coll === "connector_secret")) {
@@ -427,6 +439,16 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
       dirty.push(record);
     }
     return dirty;
+  }
+
+  private hostSupportsCuePreference(): boolean {
+    const config = this.config();
+    const hostId = objectValue(config.cinema).hostId;
+    const epoch = this.options?.configGeneration ?? config.configGeneration;
+    const lease = this.states.get(entity("lease", leaseLogicalKey("patrol")));
+    if (typeof hostId !== "string" || !hostId || typeof epoch !== "number" || !lease) return false;
+    const ticket = decode(lease);
+    return !ticket.deleted && supportsCuePreferenceV1(ticket.payload, hostId, epoch);
   }
 
   async markPushed(receipt: SyncPushReceipt): Promise<void> {
@@ -554,7 +576,9 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
     const household = batch.records.some(r => personal(r.coll, r.envelope.logicalKey)) ? this.household(batch) : null;
     for (const { coll, envelope } of incoming.values()) if (this.options?.managed && personal(coll, envelope.logicalKey)) {
       const id = entity(coll, householdKey(envelope.logicalKey));
-      this.projection.apply(coll, household!.get(id)!.envelope, current.get(id));
+      // With no live seat left (e.g. only tombstones), clear the projection.
+      const merged = household!.get(id)?.envelope ?? { ...envelope, logicalKey: householdKey(envelope.logicalKey), deleted: true, payload: null };
+      this.projection.apply(coll, merged, current.get(id));
     }
     const projected = this.projection.collect();
     // Several slots can land on one episode in either order. Only a peer

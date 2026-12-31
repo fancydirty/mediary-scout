@@ -1086,6 +1086,14 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       expect(ssr1.editionNeedsLazyLoad).toBe(false);
       expect(ssr1.edition?.units.map((u) => u.tmdbId)).toEqual([792307]);
 
+      // A still-valid cached edition never surfaces while 自动选片推荐 is off.
+      await repo.setAccountSetting("acct_1", "cue_auto_recommendations", "0");
+      const ssrOff = await getFeedPageData();
+      expect(ssrOff).toMatchObject({ edition: null, editionNeedsLazyLoad: false, autoRecommendationsEnabled: false });
+      await repo.setAccountSetting("acct_1", "cue_auto_recommendations", "1");
+      const ssrOn = await getFeedPageData();
+      expect(ssrOn.edition?.units.map((u) => u.tmdbId)).toEqual([792307]);
+
       // Edit topic memory (memories/taste-profile.md) without changing issueDate -> SSR withdraws stale cached edition and triggers lazy load!
       await editWorkspaceFromUser(repo, "acct_1", {
         path: "memories/taste-profile.md",
@@ -1096,6 +1104,17 @@ describe("feed-server-data — 11-day Asia/Shanghai timeline & war-report aggreg
       const ssr2 = await getFeedPageData();
       expect(ssr2.edition).toBeNull();
       expect(ssr2.editionNeedsLazyLoad).toBe(true);
+      expect(ssr2.autoRecommendationsEnabled).toBe(true);
+
+      // 自动选片推荐 off (here or synced from another seat): no cached picks, no lazy request,
+      // while the timeline and the user's own data stay.
+      await repo.setAccountSetting("acct_1", "cue_auto_recommendations", "0");
+      const ssr3 = await getFeedPageData();
+      expect(ssr3.autoRecommendationsEnabled).toBe(false);
+      expect(ssr3.edition).toBeNull();
+      expect(ssr3.editionNeedsLazyLoad).toBe(false);
+      expect(ssr3.timelineDays.length).toBe(ssr2.timelineDays.length);
+      expect(ssr3.editionRevision).not.toBe(ssr2.editionRevision);
     } finally {
       getRepoSpy.mockRestore();
       getAccountSpy.mockRestore();

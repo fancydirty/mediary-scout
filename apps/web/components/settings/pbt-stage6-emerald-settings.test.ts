@@ -287,7 +287,12 @@ describe("request-time settings surface", () => {
     expect(cue).toContain('data-cue-face="idle"');
     expect(cue).toContain("0 条口味");
     expect(cue).toContain("0 条雷区");
-    expect(cue).not.toMatch(/<form|<details|<select|<input|主模型|找片笔记样本|微信与 Telegram|LLM API Key|Bot Token|>保存<|生成绑定二维码|确认清除/);
+    // 自动选片推荐 is a Radix switch. During SSR it renders one aria-hidden,
+    // unnamed bubble checkbox that hydration removes; it is not a form field.
+    expect(cue).toMatch(/role="switch" aria-checked="true"[^>]*>/);
+    const bubble = /<input type="checkbox" aria-hidden="true" tabindex="-1" style="[^"]*" checked="" value="on"\/>/g;
+    expect(cue.match(bubble)).toHaveLength(1);
+    expect(cue.replace(bubble, "")).not.toMatch(/<form|<details|<select|<input|主模型|找片笔记样本|微信与 Telegram|LLM API Key|Bot Token|>保存<|生成绑定二维码|确认清除/);
     expect(cue.indexOf("模型中心")).toBeLessThan(cue.indexOf("Jev 候选预筛"));
     expect(cue.indexOf("Jev 候选预筛")).toBeLessThan(cue.indexOf("找片经验记忆"));
     expect(cue.indexOf("微信影伴")).toBeLessThan(cue.indexOf("Telegram 影伴"));

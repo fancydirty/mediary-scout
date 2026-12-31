@@ -21,6 +21,7 @@ export interface HostTicket {
   orderScopeVersion?: 1;
   cueMovieVersion?: 1;
   copyRepairVersion?: 1;
+  cuePreferenceVersion?: 1;
   subtitlePokeOrigins?: string[];
   drainedTo?: string; completed?: { date: string; slots: string[] } | null; times?: readonly string[];
 }
@@ -61,6 +62,7 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
   if (ticket && ticket.expiresAt > serverTime && !own) return null;
   if (own && !update && ticket.expiresAt > serverTime + WRITE_TTL / 2 && ticket.orderScopeVersion === orderScopeVersion &&
       ticket.cueMovieVersion === status.cueMovieVersion && ticket.copyRepairVersion === status.copyRepairVersion &&
+      ticket.cuePreferenceVersion === status.cuePreferenceVersion &&
       JSON.stringify(ticket.subtitlePokeOrigins) === JSON.stringify(pokeOrigins)) return ticket;
   const payload: HostTicket = {
     holderDeviceId: grant.slot, hostEpoch: grant.hostEpoch,
@@ -69,6 +71,7 @@ export async function hostTicket(ctx: HostContext, update?: Partial<Pick<HostTic
     ...(orderScopeVersion === 1 ? { orderScopeVersion: 1 as const } : {}),
     ...(status.cueMovieVersion === 1 ? { cueMovieVersion: 1 } : {}),
     ...(status.copyRepairVersion === 1 ? { copyRepairVersion: 1 } : {}),
+    ...(status.cuePreferenceVersion === 1 ? { cuePreferenceVersion: 1 } : {}),
     ...(pokeOrigins ? { subtitlePokeOrigins: pokeOrigins } : {}),
     ...(ticket?.times ? { times: ticket.times } : {}), ...update, completed: mergeCompleted(ticket?.completed, update?.completed),
   };
