@@ -3,12 +3,41 @@ import { sealSyncRecord, type SyncEnvelope } from "./codec.js";
 import { advanceHlcLocal, deriveEntityKey, progressLogicalKey, toMediaNamespace, type SyncCollection, type SyncMediaType } from "./identity.js";
 import { installationNonce } from "./installation.js";
 import type { CinemaKeys } from "./key.js";
+import { mergeSyncEnvelope } from "./merge.js";
 import { buildMobileAcquireOrder, type MobileAcquireOrderInput } from "./mobile-helpers.js";
 
 /** Viewer writes live under the authenticated slot. The host can project
  * them into the household progress view without granting cross-slot CAS. */
-export type CinemaPreference = "preferred_language" | "quality_preference";
+export type CinemaPreference = "preferred_language" | "quality_preference" | "cue_auto_recommendations";
 export const cinemaPreferenceKey = (slot: string, preference: CinemaPreference) => `personal:${slot}:${preference}`;
+
+/** Cinema-wide switch for Cue's unprompted feed picks. Each seat writes only
+ * its own `personal:<slot>:` record; readers take the newest one by HLC. */
+export const CUE_AUTO_RECOMMENDATIONS_PREFERENCE = "cue_auto_recommendations" as const;
+const CUE_AUTO_RECOMMENDATIONS_KEY = /^personal:[\w-]{43}:cue_auto_recommendations$/;
+export const isCueAutoRecommendationsKey = (key: string) => CUE_AUTO_RECOMMENDATIONS_KEY.test(key);
+
+/** Only an explicit "0" / "false" turns the picks off. Absent means on. */
+export function isCueAutoRecommendationsEnabled(raw: unknown): boolean {
+  if (typeof raw !== "string") return true;
+  const value = raw.trim().toLowerCase();
+  return value !== "0" && value !== "false";
+}
+
+/** The household value across every live seat, or null when no seat has set it.
+ * A seat's tombstone (left or cleared seat) never masks another seat's value. */
+export function resolveCueAutoRecommendations(envelopes: Iterable<SyncEnvelope>): boolean | null {
+  let winner: SyncEnvelope | undefined;
+  for (const envelope of envelopes) {
+    if (!envelope || typeof envelope !== "object" || envelope.deleted || !isCueAutoRecommendationsKey(envelope.logicalKey)) continue;
+    const next = { ...envelope, logicalKey: CUE_AUTO_RECOMMENDATIONS_PREFERENCE };
+    winner = winner ? mergeSyncEnvelope("setting", winner, next) : next;
+  }
+  if (!winner) return null;
+  const payload = winner.payload;
+  const value = payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as { value?: unknown }).value : undefined;
+  return isCueAutoRecommendationsEnabled(value);
+}
 export const cinemaProgressKey = (slot: string, id: {
   mediaType: SyncMediaType; tmdbId: number; seasonNumber: number; episodeNumber: number;
 }) => `personal:${slot}:${progressLogicalKey(toMediaNamespace(id.mediaType), id.tmdbId, id.seasonNumber, id.episodeNumber)}`;

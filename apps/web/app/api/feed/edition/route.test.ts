@@ -90,6 +90,58 @@ describe("/api/feed/edition route — Cache Read, Refresh, Feedback, & Security 
     });
   });
 
+  it("answers enabled:false with no library read and no model call while 自动选片推荐 is off", async () => {
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+    await mockRepo.setAccountSetting("acct_default", "cue_auto_recommendations", "0");
+    await mockRepo.setAccountSetting("acct_default", CUE_FEED_EDITION_SETTING_KEY, JSON.stringify({
+      generatedAt: "2026-12-03T12:00:00Z", stateFingerprint: "stale", source: "llm",
+      units: [{ tmdbId: 1, mediaType: "movie", title: "旧选片", year: 2020, posterPath: null, anchorLabel: "旧", reason: "旧缓存" }],
+    }));
+    vi.mocked(getCinemaLibraryData).mockClear();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const get = await GET(new NextRequest("http://localhost:3300/api/feed/edition"));
+      expect(await get.json()).toEqual({ ok: true, enabled: false, edition: null });
+      const refresh = await POST(makeJsonPost("http://localhost:3300/api/feed/edition", { action: "refresh", currentKeys: [] }));
+      expect(refresh.status).toBe(200);
+      expect(await refresh.json()).toEqual({ ok: true, enabled: false, edition: null });
+      // Feedback on a pick belongs to the switched-off picks too: nothing is remembered.
+      const feedback = await POST(makeJsonPost("http://localhost:3300/api/feed/edition", {
+        action: "feedback", tmdbId: 1, mediaType: "movie", title: "旧选片", sentiment: "dislike" }));
+      expect(await feedback.json()).toEqual({ ok: true, enabled: false, edition: null });
+      expect(await mockRepo.getAccountSetting("acct_default", "cue:feed:dismissed")).toBeNull();
+      expect(getCinemaLibraryData).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    // Same-origin and demo guards still run first.
+    const crossOrigin = await POST(makeJsonPost("http://localhost:3300/api/feed/edition", { action: "refresh" }, "https://attacker.tld"));
+    expect(crossOrigin.status).toBe(403);
+    await mockRepo.setAccountSetting("acct_default", "cue_auto_recommendations", "1");
+    const resumed = await GET(new NextRequest("http://localhost:3300/api/feed/edition"));
+    expect((await resumed.json()).enabled).toBeUndefined();
+    expect(getCinemaLibraryData).toHaveBeenCalled();
+  });
+
+  it("answers enabled:false when 自动选片推荐 is switched off while the request is already running", async () => {
+    const { getCinemaLibraryData } = await import("../../../../lib/cinema-library");
+    const library = await vi.mocked(getCinemaLibraryData)();
+    for (const request of [
+      () => GET(new NextRequest("http://localhost:3300/api/feed/edition")),
+      () => POST(makeJsonPost("http://localhost:3300/api/feed/edition", { action: "refresh", currentKeys: [] })),
+    ]) {
+      await mockRepo.setAccountSetting("acct_default", "cue_auto_recommendations", "1");
+      vi.mocked(getCinemaLibraryData).mockImplementationOnce(async () => {
+        await mockRepo.setAccountSetting("acct_default", "cue_auto_recommendations", "0");
+        return library;
+      });
+      const response = await request();
+      expect(await response.json()).toEqual({ ok: true, enabled: false, edition: null });
+      expect(await mockRepo.getAccountSetting("acct_default", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+    }
+  });
+
   it("enforces CSRF, auth, demo, and body validation on edition endpoints", async () => {
     const crossOrigin = await POST(
       makeJsonPost("http://localhost:3300/api/feed/edition", { action: "refresh" }, "https://attacker.tld"),

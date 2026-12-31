@@ -1420,6 +1420,46 @@ export async function setAgentMemoryEnabledAction(enabled: boolean): Promise<Pus
   }
 }
 
+/** 设置 → 自动选片推荐. Any seat in a cinema may switch it; Sync carries the
+ * newest choice to the host, desktops and phones. Off also stops a pick in flight. */
+export async function setCueAutoRecommendationsAction(enabled: boolean): Promise<PushSettingsActionResult & { enabled?: boolean }> {
+  assertNotDemo();
+  if (typeof enabled !== "boolean") return { success: false, message: "设置值无效。" };
+  let saved: { accountId: string; repository: import("@media-track/workflow").WorkflowRepository };
+  let modules: {
+    readCueAutoRecommendations: typeof import("../lib/feed/cue-auto-recommendations").readCueAutoRecommendations;
+    cancelBackgroundEditionForLiveTurn: typeof import("../lib/feed/edition").cancelBackgroundEditionForLiveTurn;
+    wakeProgressSync: typeof import("../lib/sync/v2-access").wakeProgressSync;
+  };
+  try {
+    // Load every follow-up first: once the value is stored, a failed side
+    // effect must never be reported as a failed save.
+    const [{ getWorkflowRepository, requireAuthenticatedAccountId }, preference, access, edition, sync] = await Promise.all([
+      import("../lib/workflow-runtime"), import("../lib/feed/cue-auto-recommendations"), import("../lib/sync/access"),
+      import("../lib/feed/edition"), import("../lib/sync/v2-access"),
+    ]);
+    modules = { readCueAutoRecommendations: preference.readCueAutoRecommendations,
+      cancelBackgroundEditionForLiveTurn: edition.cancelBackgroundEditionForLiveTurn, wakeProgressSync: sync.wakeProgressSync };
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (!(await access.canSetCueAutoRecommendations(accountId, repository))) {
+      return { success: false, message: access.CUE_PREFERENCE_UPGRADE_MESSAGE };
+    }
+    await repository.setAccountSetting(accountId, preference.CUE_AUTO_RECOMMENDATIONS_SETTING_KEY, enabled ? "1" : "0");
+    saved = { accountId, repository };
+  } catch {
+    return { success: false, message: "未能保存，请重试。" };
+  }
+  const { accountId, repository } = saved;
+  if (!enabled) {
+    try { modules.cancelBackgroundEditionForLiveTurn(accountId); } catch { /* The write-back re-checks the switch. */ }
+  }
+  try { modules.wakeProgressSync(repository, accountId); } catch { /* The next sync cycle carries it. */ }
+  try { revalidatePath("/feed"); } catch { /* The next visit reads the stored value. */ }
+  const effective = await modules.readCueAutoRecommendations(repository, accountId).catch(() => enabled);
+  return { success: true, enabled: effective };
+}
+
 /** Load the selected scope only, after the owner opens the experience sheet. */
 export async function getAgentMemoryNotesAction(address: MemoryAddressInput) {
   assertNotDemo();

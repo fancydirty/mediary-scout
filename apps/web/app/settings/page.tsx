@@ -18,7 +18,8 @@ import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import { CompanionSettings, type CompanionHost } from "../../components/settings/companion-settings";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { resolveRequestOrigin } from "../../lib/request-origin";
-import { canManageCinema, canManageRemoteAccess, getCinemaRole } from "../../lib/sync/access";
+import { canManageCinema, canManageRemoteAccess, canSetCueAutoRecommendations, CUE_PREFERENCE_UPGRADE_MESSAGE, getCinemaRole } from "../../lib/sync/access";
+import { readCueAutoRecommendations } from "../../lib/feed/cue-auto-recommendations";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { headers } from "next/headers";
@@ -246,10 +247,12 @@ async function CompanionSection({ viewer, searchParams }: { viewer: boolean; sea
   if (!accountId || accountId === "acct_unauthenticated" || isDemoMode()) return null;
   const repo = getWorkflowRepository();
   const scope = managedFor(repo)?.mediaScope;
-  const [{ w }, files, paths, host] = await Promise.all([
+  const [{ w }, files, paths, host, autoEnabled, toggle] = await Promise.all([
     searchParams, loadCueSleepSnapshot(repo, accountId).catch(() => null),
     repo.listCuePosterPaths(accountId).catch(() => []),
     !viewer && await canManageCinema(accountId, repo) ? companionHost(accountId) : null,
+    readCueAutoRecommendations(repo, accountId),
+    canSetCueAutoRecommendations(accountId, repo).then(ok => ({ ok, unverified: false }), () => ({ ok: false, unverified: true })),
   ]);
   const workspace = w && (await repo.listConnectedStorages(accountId)).find(d => d.id === w);
   const chatWorkspace = workspace ? settingsDriveId(workspace.id, workspace.providerUid) : w;
@@ -257,6 +260,8 @@ async function CompanionSection({ viewer, searchParams }: { viewer: boolean; sea
   const counts = preferences && countCueMemoryPreferences(preferences);
   const posters = paths.flatMap(path => tmdbImageUrl(path, "w342", scope) ?? []);
   return <CompanionSettings key={scope} host={host} counts={counts} posters={posters}
+    autoRecommendations={{ enabled: autoEnabled, canToggle: toggle.ok,
+      blockedHint: toggle.unverified ? "暂时无法核实同步状态，请刷新后重试。" : CUE_PREFERENCE_UPGRADE_MESSAGE }}
     chatHref={chatWorkspace ? "/cue?w=" + encodeURIComponent(chatWorkspace) : "/cue"} />;
 }
 

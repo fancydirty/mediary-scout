@@ -42,17 +42,24 @@ export function normalizeEpisodeTags(tags: readonly string[] | null | undefined)
 
 export type AcquireTargetMode = "auto" | "explicit";
 
+/** The live patrol ticket, when it was signed by `ownerSlot` for the current host epoch. */
+function currentHostTicket(patrolPayload: unknown, ownerSlot: string | null, hostEpoch: number): Record<string, unknown> | null {
+  if (!patrolPayload || typeof patrolPayload !== "object" || Array.isArray(patrolPayload)) return null;
+  if (!ownerSlot || !Number.isSafeInteger(hostEpoch) || hostEpoch <= 0) return null;
+  const ticket = patrolPayload as Record<string, unknown>;
+  return ticket.holderDeviceId === ownerSlot && ticket.hostEpoch === hostEpoch ? ticket : null;
+}
+
 /** Verify that both the Sync Worker and the current host epoch advertised `orderScopeVersion: 1`
  * on the replicated `lease/patrol` ticket before sending `targetMode` on `/v2/requests`. */
 export function supportsOrderScopeV1(patrolPayload: unknown, ownerSlot: string | null, hostEpoch: number): boolean {
-  if (!patrolPayload || typeof patrolPayload !== "object" || Array.isArray(patrolPayload)) return false;
-  if (!ownerSlot || !Number.isSafeInteger(hostEpoch) || hostEpoch <= 0) return false;
-  const ticket = patrolPayload as Record<string, unknown>;
-  return (
-    ticket.holderDeviceId === ownerSlot &&
-    ticket.hostEpoch === hostEpoch &&
-    ticket.orderScopeVersion === 1
-  );
+  return currentHostTicket(patrolPayload, ownerSlot, hostEpoch)?.orderScopeVersion === 1;
+}
+
+/** An older Worker rejects a viewer's `cue_auto_recommendations` record with 403.
+ * Viewers write it only after the current host advertised `cuePreferenceVersion: 1`. */
+export function supportsCuePreferenceV1(patrolPayload: unknown, ownerSlot: string | null, hostEpoch: number): boolean {
+  return currentHostTicket(patrolPayload, ownerSlot, hostEpoch)?.cuePreferenceVersion === 1;
 }
 
 /** True when an active acquisition ticket already covers the full op and season/episode scope of `order`. */

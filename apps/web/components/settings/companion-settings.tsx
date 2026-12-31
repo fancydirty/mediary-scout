@@ -2,11 +2,12 @@
 
 import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { ArrowUpRight, Boxes, Brain, ChevronRight, ExternalLink, FileLock, MessageSquare, SlidersHorizontal, Trash2 } from "lucide-react";
-import { getAgentMemoryNotesAction } from "../../app/actions";
+import { getAgentMemoryNotesAction, setCueAutoRecommendationsAction } from "../../app/actions";
 import { AgentMemoryNotes, AgentMemoryStats } from "../agent-memory-panel";
 import { JevPrefilterForm } from "../jev-prefilter-form";
 import { CueFace } from "../mediary-brand";
 import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
 import { useRouter } from "../../lib/use-router";
 import { CompanionDialog, Row } from "./companion-ui";
 import { CompanionChannel } from "./companion-channels-section";
@@ -21,6 +22,7 @@ export type CompanionHost = {
   telegram: string;
 };
 type Panel = "memory" | "history" | "clear" | "jev" | "experience" | "wechat" | "telegram";
+export type AutoRecommendations = { enabled: boolean; canToggle: boolean; blockedHint?: string | undefined };
 type Notes = NonNullable<Awaited<ReturnType<typeof getAgentMemoryNotesAction>>>;
 type Work = Notes["works"][number];
 
@@ -64,8 +66,47 @@ function Experience({ initial, close }: { initial: CompanionHost["experience"]; 
   </CompanionDialog>;
 }
 
-export function CompanionSettings({ host, counts: initial, posters, chatHref }: {
+export function AutoRecommendationsRow({ initial }: { initial: AutoRecommendations }) {
+  // A local value only stands in while the server snapshot it was based on is
+  // still the one on screen. Any refreshed snapshot (including one where
+  // another seat's newer choice won) takes over again.
+  const [local, setLocal] = useState<{ value: boolean; snapshot: boolean } | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const router = useRouter();
+  const [seen, setSeen] = useState(initial.enabled);
+  if (seen !== initial.enabled) { setSeen(initial.enabled); setLocal(null); }
+  const enabled = local && local.snapshot === initial.enabled ? local.value : initial.enabled;
+  async function change(next: boolean) {
+    if (pending || next === enabled || !initial.canToggle) return;
+    const snapshot = initial.enabled;
+    setError("");
+    setLocal({ value: next, snapshot });
+    setPending(true);
+    try {
+      const result = await setCueAutoRecommendationsAction(next);
+      if (!result.success) { setLocal(null); setError(result.message ?? "未能保存，请重试。"); return; }
+      setLocal({ value: result.enabled ?? next, snapshot });
+      router.refresh();
+    } catch {
+      setLocal(null);
+      setError("未能保存，请重试。");
+    } finally {
+      setPending(false);
+    }
+  }
+  return <section className="companion-section" aria-busy={pending}>
+    <Row name="自动选片推荐" hint={initial.canToggle ? "在「动态」中自动生成 Cue 的每日选片推荐。关闭后仍可随时找 Cue 对话。" : initial.blockedHint}>
+      <Switch id="cue-auto-recommendations" aria-label="自动选片推荐" checked={enabled}
+        disabled={pending || !initial.canToggle} onCheckedChange={value => void change(value)} />
+    </Row>
+    {error && <p role="alert" className="notice warn">{error}</p>}
+  </section>;
+}
+
+export function CompanionSettings({ host, counts: initial, posters, chatHref, autoRecommendations }: {
   host: CompanionHost | null; counts: MemoryCounts | null; posters: string[]; chatHref: string;
+  autoRecommendations?: AutoRecommendations | null | undefined;
 }) {
   const [panel, setPanel] = useState<Panel>();
   const cinema = useCinemaAccount()?.summary;
@@ -92,6 +133,7 @@ export function CompanionSettings({ host, counts: initial, posters, chatHref }: 
         <small>{counts ? `${counts.taste} 条口味　·　${counts.avoid} 条雷区` : "暂时无法读取，点击重试"}</small></span>
       <MemoryArt posters={posters} /><ChevronRight size={18} />
     </button>
+    {autoRecommendations && <AutoRecommendationsRow initial={autoRecommendations} />}
     {!host && viewerModel && <section className="companion-section">
       <Row icon={Boxes} name="影伴模型" hint={viewerModel} />
     </section>}

@@ -43,10 +43,25 @@ function mediaNamespaceKey(mediaType: string, tmdbId: number): string {
   return `${mediaType === "movie" ? "movie" : "tv"}:${tmdbId}`;
 }
 
+type CurationLocal = { revision: string; edition: CueEditionView | null; off?: boolean };
+
+/** Picks show only while the server says on and this revision has not
+ * learned from `/api/feed/edition` that another device switched them off. */
+export function showsCuePicks(local: CurationLocal | null, revision: string, enabled: boolean): boolean {
+  return enabled && !(local?.revision === revision && local.off);
+}
+
+/** A new server value for the switch supersedes an "off" learned locally, so
+ * switching back on is never masked by the previous round's leftover. */
+export function afterServerSwitch<T extends CurationLocal>(local: T | null, previous: boolean, enabled: boolean): T | null {
+  return previous !== enabled && local?.off ? null : local;
+}
+
 export function CurationStream({
   initialEdition,
   editionRevision = "",
   editionNeedsLazyLoad,
+  autoRecommendationsEnabled = true,
   collections,
   proactiveDoc,
   storageId,
@@ -61,10 +76,13 @@ export function CurationStream({
   onDeleteCollection,
   onProactiveDocSaved,
   onOpenSideChat,
+  onAutoRecommendationsOff,
 }: {
   initialEdition: CueEditionView | null;
   editionRevision?: string | undefined;
   editionNeedsLazyLoad: boolean;
+  /** 设置 → 自动选片推荐. Off: no picks section and no `/api/feed/edition` request. */
+  autoRecommendationsEnabled?: boolean | undefined;
   collections: readonly CollectionView[];
   proactiveDoc: FeedPageData["proactiveDoc"];
   storageId?: string | undefined;
@@ -79,12 +97,21 @@ export function CurationStream({
   onDeleteCollection: (slug: string, title: string) => Promise<void>;
   onProactiveDocSaved: (doc: FeedPageData["proactiveDoc"]) => void;
   onOpenSideChat: (topic: SideChatTopic) => void;
+  /** The API reported the switch off while this page still showed it on. */
+  onAutoRecommendationsOff?: (() => void) | undefined;
 }) {
   const { openMediaSheet, showToast } = useCinemaOverlay();
-  const [local, setLocal] = useState<{ revision: string; edition: CueEditionView | null } | null>(null);
+  const [local, setLocal] = useState<CurationLocal | null>(null);
+  const [seenEnabled, setSeenEnabled] = useState(autoRecommendationsEnabled);
+  if (seenEnabled !== autoRecommendationsEnabled) {
+    setSeenEnabled(autoRecommendationsEnabled);
+    setLocal(current => afterServerSwitch(current, seenEnabled, autoRecommendationsEnabled));
+  }
   const hasLocal = local?.revision === editionRevision;
+  // Another device may switch the picks off before this page refreshes.
+  const showPicks = showsCuePicks(local, editionRevision, autoRecommendationsEnabled);
   const edition = hasLocal ? local.edition : initialEdition;
-  const loadingInitialEdition = !hasLocal && editionNeedsLazyLoad && !initialEdition;
+  const loadingInitialEdition = showPicks && !hasLocal && editionNeedsLazyLoad && !initialEdition;
   const [savingFeedback, setSavingFeedback] = useState(false);
   const [refreshingEdition, setRefreshingEdition] = useState(false);
   const [likedKeys, setLikedKeys] = useState<Set<string>>(new Set());
@@ -97,15 +124,17 @@ export function CurationStream({
     if (!loadingInitialEdition) return;
     const ctrl = new AbortController();
     const qs = storageId ? `?w=${encodeURIComponent(storageId)}` : "";
-    const received = (edition: CueEditionView | null) => {
-      if (!ctrl.signal.aborted) setLocal({ revision: editionRevision, edition });
+    const received = (edition: CueEditionView | null, off = false) => {
+      if (ctrl.signal.aborted) return;
+      setLocal({ revision: editionRevision, edition, off });
+      if (off) onAutoRecommendationsOff?.();
     };
     void fetch(`/api/feed/edition${qs}`, { cache: "no-store", signal: ctrl.signal })
       .then(res => res.ok ? res.json() : null)
-      .then(data => received(data?.ok ? data.edition ?? null : null))
+      .then(data => received(data?.ok ? data.edition ?? null : null, data?.ok === true && data.enabled === false))
       .catch(() => received(null));
     return () => ctrl.abort();
-  }, [editionRevision, loadingInitialEdition, storageId]);
+  }, [editionRevision, loadingInitialEdition, storageId, onAutoRecommendationsOff]);
 
   const visibleUnits = (edition?.units ?? []).filter(unit => !hiddenByFeedback(unit, dismissedKeys));
 
@@ -129,11 +158,18 @@ export function CurationStream({
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        enabled?: boolean;
         edition?: CueEditionView;
         exhausted?: boolean;
         source?: "llm" | "fallback";
         error?: string;
       };
+      if (res.ok && json.ok && json.enabled === false) {
+        setLocal({ revision: editionRevision, edition: null, off: true });
+        showToast("已关闭自动选片推荐");
+        onAutoRecommendationsOff?.();
+        return;
+      }
       if (!res.ok || !json.ok || !json.edition) {
         showToast(json.error ?? "换一期暂时失败，请稍后重试");
         return;
@@ -173,6 +209,12 @@ export function CurationStream({
             title: unit.title, sentiment }),
         });
         const data = response.ok && await response.json();
+        if (data?.ok === true && data.enabled === false) {
+          setLocal({ revision: editionRevision, edition: null, off: true });
+          showToast("已关闭自动选片推荐");
+          onAutoRecommendationsOff?.();
+          return;
+        }
         if (!data?.ok || data.sentiment !== sentiment || data.mediaKey !== key) throw new Error();
         remembered = data.remembered === true;
       }
@@ -217,9 +259,9 @@ export function CurationStream({
   };
 
   return (
-    <div className="flex flex-col gap-12">
+    <div className="flex flex-col gap-12 border-t border-[var(--m2-rule-subtle)] pt-10">
       {/* Part 1 — 本期为你挑的 (Borderless Editorial Stream) */}
-      <section aria-label="本期为你挑的" className="flex flex-col gap-4">
+      {showPicks ? <section aria-label="本期为你挑的" className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
             <h2 className="flex items-center gap-2 text-[22px] font-semibold tracking-tight">
@@ -450,10 +492,11 @@ export function CurationStream({
             })}
           </div>
         )}
-      </section>
+      </section> : null}
 
       {/* Part 2 — 活体片单 (Living Collections) */}
-      <section aria-label="活体片单" className="flex flex-col gap-5 border-t border-[var(--m2-rule-subtle)] pt-10">
+      <section aria-label="活体片单" className={showPicks
+        ? "flex flex-col gap-5 border-t border-[var(--m2-rule-subtle)] pt-10" : "flex flex-col gap-5"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-[22px] font-semibold tracking-tight">
             活体片单
@@ -666,7 +709,7 @@ export function CurationStream({
         )}
       </section>
 
-      {prefsModalOpen ? (
+      {showPicks && prefsModalOpen ? (
         <CurationPreferences
           doc={proactiveDoc}
           isDemo={isDemo}

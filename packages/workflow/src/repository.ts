@@ -390,7 +390,7 @@ export interface SyncStateResetGuard {
   settings?: ReadonlyArray<{ key: string; value: string }>;
 }
 export const SYNC_PREFERENCE_KEYS = ["quality_preference", "preferred_language", "selection_preference",
-  "patrol_paused_tv_ids", "agent_memory_enabled", "drive_order", "cue:feed:edition"] as const;
+  "patrol_paused_tv_ids", "agent_memory_enabled", "drive_order", "cue:feed:edition", "cue_auto_recommendations"] as const;
 export type SyncProjectionTable = keyof typeof SYNC_PROJECTION_TABLES;
 export type SyncProjectionRow = Record<string, unknown>;
 export type SyncProjection = Record<SyncProjectionTable, SyncProjectionRow[]>;
