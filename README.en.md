@@ -48,10 +48,12 @@ Community: this project participates in and endorses the [LINUX DO community](ht
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
 # Optional Docker Hub mirror for Mainland China networks:
 # echo 'DOCKER_MIRROR=docker.1ms.run' >> .env
+# Default port is 3000; if 3000 is already in use on your host, override it:
+# echo 'WEB_PORT=3300' >> .env
 docker compose up -d
 ```
 
-Open `http://<host-lan-ip>:3000` in your browser. Future updates are one click in **Settings → 系统与更新**, or scheduled automatically every day. Remote administration supports **built-in Tailscale**, **OpenTunnel HTTPS** (auto-assigned domain protected by your instance password), and custom reverse proxies — and paired phone or desktop clients can copy the host's remote URL in one click from **Cinema Devices**. Full instructions and an AI-assisted deployment prompt are in the **[Deploy Guide](docs/deploy.md)** (Chinese).
+Open `http://<host-lan-ip>:3000` (or your `WEB_PORT`) in your browser. Future updates are one click in **Settings → 系统与更新**, or scheduled automatically every day. Remote administration supports **built-in Tailscale**, **OpenTunnel HTTPS** (auto-assigned domain protected by your instance password), and custom reverse proxies — and paired phone or desktop clients can copy the host's remote URL in one click from **Cinema Devices**. Full instructions and an AI-assisted deployment prompt are in the **[Deploy Guide](docs/deploy.md)** (Chinese).
 
 ### 3. Desktop Host vs. Docker Host
 

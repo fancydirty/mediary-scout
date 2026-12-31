@@ -48,10 +48,12 @@
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
 # 中国大陆网络若拉不动 Docker Hub，先写一行镜像源：
 # echo 'DOCKER_MIRROR=docker.1ms.run' >> .env
+# 默认端口 3000；若宿主机 3000 已被占用，可改端口（如 3300）：
+# echo 'WEB_PORT=3300' >> .env
 docker compose up -d
 ```
 
-打开 `http://<主机局域网IP>:3000` 即可使用。后续在 **设置 → 系统与更新** 里可一键升级或开启每日自动更新。远程管理支持 **内置 Tailscale 私网**、**OpenTunnel 公网 HTTPS**（自动分配域名并由实例访问密码保护）和自建反代；在手机或桌面客户端的「影院设备」里也能一键复制主机远程链接直达后台。完整教程与 AI 辅助部署提示词见 **[部署指南](docs/deploy.md)**。
+打开 `http://<主机局域网IP>:3000`（若设了 `WEB_PORT` 则用对应端口）即可使用。后续在 **设置 → 系统与更新** 里可一键升级或开启每日自动更新。远程管理支持 **内置 Tailscale 私网**、**OpenTunnel 公网 HTTPS**（自动分配域名并由实例访问密码保护）和自建反代；在手机或桌面客户端的「影院设备」里也能一键复制主机远程链接直达后台。完整教程与 AI 辅助部署提示词见 **[部署指南](docs/deploy.md)**。
 
 ### 3. 桌面版主机 vs Docker 主机怎么选？
 

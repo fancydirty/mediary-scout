@@ -85,6 +85,8 @@ Mediary Scout 有两种部署方式:
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
+# 若宿主机 3000 端口已被其他服务占用，可改用其他端口（如 3300）：
+# echo 'WEB_PORT=3300' >> .env
 docker compose up -d        # 首次会构建 web 镜像,几分钟
 ```
 
@@ -147,7 +149,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 | 服务 | 镜像 | 说明 |
 |---|---|---|
-| `web` | 本仓库 `Dockerfile` | Next.js + 进程内 worker(`instrumentation.ts` 自启),`:3000` |
+| `web` | 本仓库 `Dockerfile` | Next.js + 进程内 worker（`instrumentation.ts` 自启），宿主机默认映射 `:3000`（可在 `.env` 设 `WEB_PORT=3300` 改端口） |
 | `postgres` | `postgres:16-alpine` | 持久卷 `pgdata`;表首次查询自建,无需迁移 |
 | `updater` | `updater/Dockerfile` | 网页更新助手 |
 
