@@ -16,6 +16,8 @@ interface HoldState {
 
 interface Slot {
   hold: HoldState | null;
+  /** Shared by the instrumentation worker and separately bundled routes. */
+  background?: AbortController | undefined;
   /** Work in this process that must finish before a swap: a worker tick (claiming and
    *  reserving runs) or a patrol (reservations, staging cleanup). */
   inFlight: number;
@@ -46,12 +48,22 @@ export function inFlightCount(): number {
   return slot().inFlight;
 }
 
+/** Work that can be abandoned on update uses this signal instead of blocking
+ *  the swap. A release or expiry must never revive an abandoned generation. */
+export function updateHoldSignal(): AbortSignal {
+  if (isUpdateHoldActive(Date.now())) return AbortSignal.abort();
+  return (slot().background ??= new AbortController()).signal;
+}
+
 /** Take or refresh the hold. A refresh keeps the original start time. */
 export function setUpdateHold(now: number, ms: number = UPDATE_HOLD_MAX_MS): void {
-  const current = slot().hold;
+  const state = slot();
+  const current = state.hold;
   const until = now + Math.min(Math.max(ms, 0), UPDATE_HOLD_MAX_MS);
   const startedAt = current && current.until > now ? current.startedAt : now;
-  slot().hold = { startedAt, until };
+  state.hold = { startedAt, until };
+  state.background?.abort();
+  state.background = undefined;
 }
 
 export function clearUpdateHold(): void {

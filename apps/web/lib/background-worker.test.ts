@@ -241,6 +241,72 @@ describe("startBackgroundWorker — the in-process worker loop (auto-drive)", ()
     expect(runtime.autoUpdate).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps ticking while a slow edition runs once outside the updater's in-flight count", async () => {
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    const runtime = {
+      recover: async () => 0,
+      runNext: vi.fn(async () => ({ status: "idle" })),
+      runScheduled: async () => undefined,
+      refreshCueEdition: vi.fn(async () => { await waiting; }),
+    };
+    startBackgroundWorker({ pollMs: 1000, runtime });
+    try {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(runtime.refreshCueEdition).toHaveBeenCalledTimes(1);
+      expect(inFlightCount()).toBe(0);
+      expect(runtime.runNext).toHaveBeenCalledTimes(4);
+    } finally {
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(runtime.refreshCueEdition).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for a slow sync before admission without reporting an acquisition, then rechecks the hold", async () => {
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    const runtime = {
+      recover: async () => 0,
+      sync: vi.fn(() => waiting),
+      runNext: vi.fn(async () => ({ status: "idle" })),
+      runScheduled: vi.fn(async () => undefined),
+      refreshCueEdition: vi.fn(async () => undefined),
+    };
+    startBackgroundWorker({ pollMs: 1000, runtime });
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(runtime.sync).toHaveBeenCalledTimes(1);
+      expect(inFlightCount()).toBe(0);
+      setUpdateHold(Date.now());
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runtime.runNext).not.toHaveBeenCalled();
+      expect(runtime.runScheduled).not.toHaveBeenCalled();
+      expect(runtime.refreshCueEdition).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      clearUpdateHold();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  });
+
+  it("skips edition refresh if a hold was taken during the tick", async () => {
+    const refreshCueEdition = vi.fn(async () => undefined);
+    try {
+      await drainQueueOnce({
+        runNext: async () => ({ status: "idle" }),
+        runScheduled: async () => undefined,
+        autoUpdate: async () => setUpdateHold(Date.now()),
+        refreshCueEdition,
+      });
+      expect(refreshCueEdition).not.toHaveBeenCalled();
+    } finally {
+      clearUpdateHold();
+    }
+  });
+
   it("keeps draining on each poll interval after the first tick", async () => {
     const runtime = {
       recover: vi.fn(async () => 0),
@@ -403,7 +469,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
   it("refreshCueEdition → regenerateCueEditionIfDirty across active accounts", async () => {
     const editionSpy = vi.fn(async () => undefined);
     const fakeRepo = {
-      listAccounts: vi.fn(async () => [{ id: "acct_default" }]),
+      listAccounts: vi.fn(async () => [{ id: "acct_default" }, { id: "acct_other" }]),
     };
     vi.resetModules();
     vi.doMock("./workflow-runtime", () => ({
@@ -423,6 +489,13 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     const runtime = await defaultRuntime();
     await runtime.refreshCueEdition?.();
     expect(editionSpy).toHaveBeenCalledWith(fakeRepo, "acct_default");
+    expect(editionSpy).toHaveBeenCalledWith(fakeRepo, "acct_other");
+    editionSpy.mockClear().mockImplementationOnce(async () => {
+      setUpdateHold(Date.now());
+      clearUpdateHold();
+    });
+    await runtime.refreshCueEdition?.();
+    expect(editionSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -467,6 +540,25 @@ async function settle(): Promise<void> {
 }
 
 describe("drainQueueOnce — several queued runs at once (the 同时处理 setting)", () => {
+  it("keeps counting a running job but not a ticket renewal that outlasts it", async () => {
+    const q = fakeQueue([{ id: "one", drive: "cs_115" }]);
+    let release!: () => void;
+    const renewal = new Promise<void>(resolve => { release = resolve; });
+    const sync = vi.fn(async () => {}).mockImplementationOnce(async () => {}).mockImplementationOnce(() => renewal);
+    const drain = drainQueueOnce({ runNext: q.runNext, sync, runScheduled: async () => undefined, sleep: poll });
+    try {
+      await until(() => sync.mock.calls.length === 2);
+      expect(inFlightCount()).toBe(1);
+      q.finish("one");
+      await poll();
+      expect(q.events).toContain("finish one");
+      expect(inFlightCount()).toBe(0);
+    } finally {
+      release();
+      await drain;
+    }
+  });
+
   it("ticks sync while a claimed run is still draining", async () => {
     const q = fakeQueue([{ id: "long", drive: "cs_115" }]);
     const sync = vi.fn(async () => { q.events.push("sync"); });

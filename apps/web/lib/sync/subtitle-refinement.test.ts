@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { NextRequest } from "next/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { addOrUpdateConnector, resetConnectorProbeRateLimitForTests } from "../connector-registry";
 import {
   DEFAULT_ACCOUNT_ID as accountId,
@@ -13,6 +13,8 @@ import {
   canonicalJsonStringify,
   installationNonce,
   parseSubtitleAnswer,
+  sealSubtitleUpload,
+  sha256Hex,
   subtitleAnswerKey,
   subtitleQueryKey,
   SyncHttpError,
@@ -32,6 +34,7 @@ import {
   SubtitleSessionQuotaError,
 } from "../subtitle-session";
 import { managedFixture, type ManagedFixture } from "./test-worker";
+import { clearUpdateHold, inFlightCount, setUpdateHold } from "../update-hold";
 import { subtitlePermissions, subtitleTracks } from "../subtitle-service";
 import { delegatedSubtitleResponse } from "../subtitle-api-auth";
 import { GET as searchRoute } from "../../app/api/subtitles/assrt/route";
@@ -56,6 +59,7 @@ vi.mock("../workflow-runtime", async orig => ({
 }));
 
 afterEach(async () => {
+  clearUpdateHold();
   await fixture?.close();
   fixture = undefined;
   vi.unstubAllGlobals();
@@ -93,7 +97,7 @@ async function seedLibrary(repo: WorkflowRepository) {
 }
 
 describe("Stage 2 subtitle refinement regressions", () => {
-  it("retries lost answer CAS without re-fetching or expiring candidate ref (High #1)", async () => {
+  async function prepareImport() {
     vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
     fixture = await managedFixture();
     const home = fixture.device();
@@ -102,7 +106,9 @@ describe("Stage 2 subtitle refinement regressions", () => {
     await home.start();
 
     const viewerSlot = installationNonce();
-    let detailCalls = 0;
+    const counts: Record<"fetch" | "receipt" | "file" | "confirm" | "answer", number[]> = {
+      fetch: [], receipt: [], file: [], confirm: [], answer: [],
+    };
     const server: Server = createServer(async (req, res) => {
       res.setHeader("Content-Type", "application/json");
       if (req.url === "/manifest.json") {
@@ -116,25 +122,28 @@ describe("Stage 2 subtitle refinement regressions", () => {
           results: [{ ref: "ref_item_1", title: "Show.S01E01.srt", lang: "简体中文" }],
         }));
       } else if (req.url === "/subtitles/fetch") {
-        detailCalls++;
+        counts.fetch.push(inFlightCount());
         res.end(JSON.stringify({ filename: "Show.S01E01.srt", text: srtText }));
       } else {
         res.writeHead(404).end();
       }
     });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    try {
-      resetConnectorProbeRateLimitForTests();
-      const added = await addOrUpdateConnector(home.repo, accountId, {
-        baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
-        bearerToken: "conn_secret_123",
-      });
-      expect(added.ok).toBe(true);
+    onTestFinished(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    resetConnectorProbeRateLimitForTests();
+    const added = await addOrUpdateConnector(home.repo, accountId, {
+      baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      bearerToken: "conn_secret_123",
+    });
+    expect(added.ok).toBe(true);
 
     const ctxBase = await (home.s as unknown as { context: () => Promise<{ client: CinemaDataClient & CinemaSubtitleInbox; grant: DeviceGrant; repo: WorkflowRepository; accountId: string }> }).context();
     const host = { v: 1 as const, hostId: ctxBase.grant.slot, hostEpoch: ctxBase.grant.hostEpoch, incarnation: ctxBase.grant.incarnation };
     const broker = new SubtitleHostBroker();
-    let nowMs = home.s.estimatedServerNow();
+    const nowMs = home.s.estimatedServerNow();
     const stateRecords = new Map<string, { remoteRev: number; envelopeJson: string; localHash: string; pushedHash: string }>();
     const savedSubs: LocalSubtitle[] = [];
 
@@ -162,6 +171,7 @@ describe("Stage 2 subtitle refinement regressions", () => {
         const opened = await openSyncRecord<{ value?: string }>(ctxBase.grant.keys, { ...item, rev: item.expectedRev + 1 } as Parameters<typeof openSyncRecord>[1]);
         if (opened.logicalKey === subtitleAnswerKey(viewerSlot)) {
           const decoded = JSON.parse(String(opened.payload?.value));
+          if (decoded.status === "published") counts.answer.push(inFlightCount());
           if (failAnswerOnce) {
             failAnswerOnce = false;
             if (decoded.status !== "published") {
@@ -200,8 +210,15 @@ describe("Stage 2 subtitle refinement regressions", () => {
           };
         }
         if (prop === "listLocalSubtitles") return async () => savedSubs;
+        if (prop === "setAccountSetting") {
+          return async (id: string, key: string, value: string) => {
+            if (key === "subtitle_receipt:v1:" + viewerSlot) counts.receipt.push(inFlightCount());
+            await target.setAccountSetting(id, key, value);
+          };
+        }
         if (prop === "upsertLocalSubtitle") {
           return async (sub: LocalSubtitle) => {
+            counts.file.push(inFlightCount());
             savedSubs.push(sub);
             return { subtitle: sub, deduplicated: false };
           };
@@ -221,7 +238,9 @@ describe("Stage 2 subtitle refinement regressions", () => {
       signal: new AbortController().signal,
       now: () => nowMs,
       authorized: () => true,
-      replicate: async () => {},
+      replicate: async (pullOnly = false) => {
+        if (!pullOnly) counts.confirm.push(inFlightCount());
+      },
     };
 
     await storeQuery({
@@ -233,20 +252,76 @@ describe("Stage 2 subtitle refinement regressions", () => {
     expect(searchAnswer.status).toBe("candidates");
     const ref = searchAnswer.candidates[0]!.ref;
 
-    // Import query: first serve publishes files & caches result, then answer CAS fails 503.
-    failAnswerOnce = true;
     const importQuery: SubtitleQuery = {
       ...host, slot: viewerSlot, op: "import", ref, ...series,
       requestId: installationNonce(), deadline: nowMs + 30_000,
     };
     await storeQuery(importQuery);
+    return { broker, runtime, importQuery, nowMs, storeQuery, counts, answers, failAnswer: () => { failAnswerOnce = true; } };
+  }
+
+  it("defers a staged import without a receipt, file or terminal answer when the updater takes the hold during the pull", async () => {
+    const { broker, runtime, counts, answers } = await prepareImport();
+    const updateHold = await import("../update-hold");
+    const checkHold = updateHold.isUpdateHoldActive;
+    let countAtCheck = 0;
+    vi.spyOn(updateHold, "isUpdateHoldActive").mockImplementation(now => {
+      const held = checkHold(now);
+      if (held) countAtCheck = inFlightCount();
+      return held;
+    });
+    vi.spyOn(runtime, "replicate").mockImplementationOnce(async () => { setUpdateHold(Date.now()); });
+    await broker.serve(runtime);
+    expect(countAtCheck).toBeGreaterThan(0);
+    expect(counts).toEqual({ fetch: [0], receipt: [], file: [], confirm: [], answer: [] });
+    expect(answers).toEqual([]);
+    expect(inFlightCount()).toBe(0);
+    clearUpdateHold();
+    await broker.serve(runtime);
+    expect(answers).toMatchObject([{ status: "published" }]);
+    expect(counts).toEqual({ fetch: [0, 0], receipt: [1], file: [1], confirm: [1], answer: [1] });
+    expect(inFlightCount()).toBe(0);
+  });
+
+  it("protects a one-shot upload from inbox consumption through publication, even if a hold arrives after admission", async () => {
+    const { broker, runtime, importQuery, storeQuery, counts, answers } = await prepareImport();
+    const { ref: _ref, ...request } = importQuery;
+    const bytes = Buffer.from(srtText);
+    const upload = { ...request, op: "upload" as const, fileName: "Show.S01E01.srt", sizeBytes: bytes.length, sha256: await sha256Hex(bytes) };
+    await storeQuery(upload);
+    const take = vi.spyOn(runtime.client, "takeSubtitleUpload").mockImplementation(async () => {
+      counts.fetch.push(inFlightCount());
+      setUpdateHold(Date.now());
+      return sealSubtitleUpload(runtime.grant.keys, upload, bytes);
+    });
+    setUpdateHold(Date.now());
+    await broker.serve(runtime);
+    expect(take).not.toHaveBeenCalled();
+    expect(answers).toEqual([]);
+    clearUpdateHold();
+    await broker.serve(runtime);
+    expect(answers).toMatchObject([{ status: "published" }]);
+    expect(counts).toEqual({ fetch: [1], receipt: [1], file: [1], confirm: [1], answer: [1] });
+    expect(inFlightCount()).toBe(0);
+  });
+
+  it("retries lost answer CAS without re-fetching or expiring candidate ref (High #1)", async () => {
+    const { broker, runtime, importQuery, nowMs, storeQuery, counts, answers, failAnswer } = await prepareImport();
+    // Import query: first serve publishes files & caches result, then answer CAS fails 503.
+    failAnswer();
     const firstErr = await broker.serve(runtime).then(() => null, e => e);
     expect(firstErr, String(firstErr)).toBeInstanceOf(SyncHttpError);
-    expect(detailCalls).toBe(1);
+    expect(counts.fetch).toHaveLength(1);
+    expect(inFlightCount()).toBe(0);
 
     // Next tick retries answer CAS directly without re-fetching or returning candidate_expired.
+    setUpdateHold(Date.now());
     await broker.serve(runtime);
-    expect(detailCalls).toBe(1);
+    expect(answers).toEqual([]);
+    clearUpdateHold();
+    await broker.serve(runtime);
+    expect(counts.fetch).toHaveLength(1);
+    expect(counts.answer).toEqual([1, 1]);
     expect(answers).toHaveLength(1);
     expect(parseSubtitleAnswer({ value: JSON.stringify(answers[0]) }, importQuery, nowMs)).toMatchObject({ status: "published" });
 
@@ -255,14 +330,26 @@ describe("Stage 2 subtitle refinement regressions", () => {
       ...importQuery, requestId: installationNonce(), deadline: nowMs + 30_000,
     };
     await storeQuery(replayQuery);
-      await broker.serve(runtime);
-      expect(parseSubtitleAnswer({ value: JSON.stringify(answers[1]) }, replayQuery, nowMs)).toMatchObject({
-        status: "error", code: "candidate_expired",
-      });
-    } finally {
-      server.closeAllConnections();
-      server.close();
-    }
+    await broker.serve(runtime);
+    expect(parseSubtitleAnswer({ value: JSON.stringify(answers[1]) }, replayQuery, nowMs)).toMatchObject({
+      status: "error", code: "candidate_expired",
+    });
+  }, 15_000);
+
+  it("guards confirmation from a durable import receipt after losing the in-memory result", async () => {
+    const { broker, runtime, counts, answers, failAnswer } = await prepareImport();
+    failAnswer();
+    await expect(broker.serve(runtime)).rejects.toBeInstanceOf(SyncHttpError);
+    broker.clear();
+    setUpdateHold(Date.now());
+    await broker.serve(runtime);
+    expect(answers).toEqual([]);
+    expect(counts.confirm).toEqual([1]);
+    clearUpdateHold();
+    await broker.serve(runtime);
+    expect(answers).toMatchObject([{ status: "published" }]);
+    expect(counts).toEqual({ fetch: [0], receipt: [1], file: [1], confirm: [1, 1], answer: [1, 1] });
+    expect(inFlightCount()).toBe(0);
   }, 15_000);
 
   it("uses shared upload deadline and throws unavailable when cancel outcome is unknown (High #2 & Medium #6)", async () => {

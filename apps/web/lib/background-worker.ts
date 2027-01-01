@@ -1,5 +1,5 @@
 import type { QueueClaimOptions } from "@media-track/workflow";
-import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+import { isUpdateHoldActive, updateHoldSignal, whileInFlight } from "./update-hold";
 
 /**
  * In-process queue drainer.
@@ -76,14 +76,19 @@ async function runWarmEnrichment(deps: DrainDeps): Promise<void> {
   }
 }
 
+let refreshingEdition = false;
+
 async function runCueEditionRefresh(deps: DrainDeps): Promise<void> {
-  if (!deps.refreshCueEdition) return;
+  if (!deps.refreshCueEdition || refreshingEdition || isUpdateHoldActive(Date.now())) return;
+  refreshingEdition = true;
   try {
     await deps.refreshCueEdition();
   } catch (error) {
     console.error(
       `[background-worker] cue edition refresh failed: ${error instanceof Error ? error.message : String(error)}`,
     );
+  } finally {
+    refreshingEdition = false;
   }
 }
 
@@ -96,26 +101,30 @@ async function runCueEditionRefresh(deps: DrainDeps): Promise<void> {
  * sweep never starves the auto-update check either.
  */
 export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
-  // A fresh follower may get its first drive from this pull.
+  // Sync may supply the first drive or enqueue work, but cannot claim it.
+  // Await it outside the execution counter and recheck the hold before admission.
+  const hold = updateHoldSignal();
+  if (hold.aborted) return 0;
   await checkSync(deps);
+  if (hold.aborted) return 0;
   // Fresh instance, no 网盘 connected yet → nothing the worker can do. Skip QUIETLY
   // (don't call runNext/runScheduled, which would build a drive client and throw
   // every poll). Resumes automatically once the user connects a drive.
-  if (deps.isDriveConfigured && !(await deps.isDriveConfigured())) {
-    await checkAutoUpdate(deps);
-    return 0;
+  const configured = !deps.isDriveConfigured || await deps.isDriveConfigured();
+  const drained = configured && !hold.aborted ? await drainQueue(deps, hold) : 0;
+  if (drained > 0 && !hold.aborted) await checkSync(deps);
+  if (configured && !hold.aborted) {
+    try {
+      await whileInFlight(() => deps.runScheduled());
+    } catch (error) {
+      console.error(
+        `[background-worker] daily sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
-  const drained = await drainQueue(deps);
-  if (drained > 0) await checkSync(deps);
-  try {
-    await deps.runScheduled();
-  } catch (error) {
-    console.error(
-      `[background-worker] daily sweep failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  await checkAutoUpdate(deps);
-  await runCueEditionRefresh(deps);
+  if (!hold.aborted) await whileInFlight(() => checkAutoUpdate(deps));
+  if (!configured || hold.aborted) return drained;
+  void runCueEditionRefresh(deps);
   // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
   // and must never delay queued acquisitions or daily patrols if TMDB is slow.
   void runWarmEnrichment(deps);
@@ -147,7 +156,7 @@ async function readConcurrency(deps: DrainDeps): Promise<number> {
  * on an out-of-date skip list. A throw stops new claims for this
  * drain; the runs already going finish. Returns how many runs were started.
  */
-async function drainQueue(deps: DrainDeps): Promise<number> {
+async function drainQueue(deps: DrainDeps, hold: AbortSignal): Promise<number> {
   const maxDrains = deps.maxDrains ?? 50;
   const pollMs = deps.pollMs ?? 3000;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -168,9 +177,12 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
       const excludeUnbound = running.size > 0;
       let claimedDrive: string | null | undefined;
       let ran = false;
+      // Count each claim through completion, independently of a slow sync
+      // renewal that might still be pending after the last job finishes.
       const job: Promise<void> = Promise.resolve()
-        .then(() =>
-          deps.runNext({
+        .then(() => {
+          if (hold.aborted) return { status: "idle" };
+          return whileInFlight(() => deps.runNext({
             excludeConnectedStorageIds,
             excludeUnbound,
             onClaimed: ({ connectedStorageId }) => {
@@ -179,8 +191,8 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
               else busyDrives.add(connectedStorageId);
               settleClaim("claimed");
             },
-          }),
-        )
+          }));
+        })
         .then(
           (result) => {
             ran = result.status !== "idle";
@@ -204,7 +216,7 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
 
   for (;;) {
     const limit = await readConcurrency(deps);
-    while (!failed && !unboundRunning && running.size < limit && started < maxDrains) {
+    while (!failed && !unboundRunning && running.size < limit && started < maxDrains && !hold.aborted) {
       const outcome = await claimOne();
       if (outcome === "idle") break;
       if (outcome === "claimed") started += 1;
@@ -268,6 +280,8 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     autoUpdate: () => runAutoUpdateIfDue(),
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
     refreshCueEdition: async () => {
+      const signal = updateHoldSignal();
+      if (signal.aborted) return;
       const wf = (await import("./workflow-runtime")) as {
         getWorkflowRepository?: () => import("@media-track/workflow").WorkflowRepository;
       };
@@ -283,6 +297,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
           ? [...new Set(["acct_default", ...accounts.map((a) => a.id)])]
           : ["acct_default"];
       for (const accountId of accountIds) {
+        if (signal.aborted) break;
         await regenerateCueEditionIfDirty(repo, accountId);
       }
     },
@@ -294,6 +309,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
 /** Test-only: clear the singleton guard so a fresh loop can be started. */
 export function __resetBackgroundWorkerForTests(): void {
   started = false;
+  refreshingEdition = false;
 }
 
 /**
@@ -326,25 +342,11 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
     }
     running = true;
     try {
-      // In flight for the updater's busy check: a tick may be between its hold check
-      // and claiming a run, or cleaning staging at the end of a patrol.
-      await whileInFlight(async () => {
-        const runtime = await loadRuntime();
-        const drained = await drainQueueOnce({
-          runNext: runtime.runNext,
-          runScheduled: runtime.runScheduled,
-          sync: runtime.sync,
-          isDriveConfigured: runtime.isDriveConfigured,
-          autoUpdate: runtime.autoUpdate,
-          warmEnrichment: runtime.warmEnrichment,
-          refreshCueEdition: runtime.refreshCueEdition,
-          concurrency: runtime.concurrency,
-          pollMs,
-        });
-        if (drained > 0) {
-          console.log(`[background-worker] drained ${drained} queued run(s) this tick`);
-        }
-      });
+      const runtime = await loadRuntime();
+      const drained = await drainQueueOnce({ ...runtime, pollMs });
+      if (drained > 0) {
+        console.log(`[background-worker] drained ${drained} queued run(s) this tick`);
+      }
     } finally {
       running = false;
     }

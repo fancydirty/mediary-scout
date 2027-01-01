@@ -18,6 +18,7 @@ import {
   confirmedSetting, hostDeclaration, isConfirmedSubtitleEnvelope, localSubtitleConfig, searchSubtitleSources, supportsSubtitleType, trackedSubtitleTarget,
 } from "../subtitle-service";
 import { ingestViewerFile } from "../subtitle-session";
+import { isUpdateHoldActive, whileInFlight } from "../update-hold";
 import { wireHash } from "./projection";
 import { sendSubtitlePoke } from "./subtitle-activity";
 import { publishSubtitlePreference } from "./subtitle-preference";
@@ -348,6 +349,15 @@ const finished = (prior: unknown, q: SubtitleQuery, now: number) => {
   return a && !(a.status === "candidates" && a.pending);
 };
 
+// Count first so an updater cannot observe idle between admission and the
+// first irreversible write. Leave a held request unanswered for the next host.
+function withSubtitleCommit(work: () => Promise<void>) {
+  return whileInFlight(async () => {
+    if (isUpdateHoldActive(Date.now())) return;
+    await work();
+  });
+}
+
 // Partition-local, bounded to the most recent command per slot. No provider
 // URL, file contents or private reference is persisted here or projected to Sync.
 const receiptKey = (q: ImportQuery) => "subtitle_receipt:v1:" + q.slot;
@@ -521,7 +531,9 @@ export class SubtitleHostBroker {
           if (done) {
             await locked.replicate(true);
             if (!await current(locked)) return;
-            await answer(locked, done.queryKey === queryKey ? done.result : {status:"error",code:"candidate_expired"});
+            const replay = () => answer(locked, done.queryKey === queryKey ? done.result : { status: "error", code: "candidate_expired" });
+            if (query.op === "search" || query.op === "versions") await replay();
+            else await withSubtitleCommit(replay);
             return;
           }
           if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
@@ -531,18 +543,20 @@ export class SubtitleHostBroker {
           if (query.op === "prefer") {
             await locked.replicate(true);
             if (!await current(locked)) return;
-            const ok = await publishSubtitlePreference(locked, query, query.sha256, query.enabled, locked.now(), () => valid(locked));
-            const result: SubtitleResult = ok
-              ? { status: "published", hashes: [query.sha256], deduplicatedCount: 0, skippedCount: 0 }
-              : { status: "error", code: "unavailable" };
-            this.recordCompleted(slot, query, result, locked.now());
-            await answer(locked, result);
+            await withSubtitleCommit(async () => {
+              const ok = await publishSubtitlePreference(locked, query, query.sha256, query.enabled, locked.now(), () => valid(locked));
+              const result: SubtitleResult = ok
+                ? { status: "published", hashes: [query.sha256], deduplicatedCount: 0, skippedCount: 0 }
+                : { status: "error", code: "unavailable" };
+              this.recordCompleted(slot, query, result, locked.now());
+              await answer(locked, result);
+            });
             return;
           }
           if (query.op === "import" || query.op === "upload") {
             const saved = await loadImportReceipt(locked, query);
             if (saved) {
-              await this.confirmImport(locked, query, saved, () => current(locked), answer);
+              await withSubtitleCommit(() => this.confirmImport(locked, query, saved, () => current(locked), answer));
               return;
             }
           }
@@ -584,20 +598,7 @@ export class SubtitleHostBroker {
           return;
         }
         if (query.op === "prefer") return;
-        let staged: StagedImport;
-        try {
-          staged = await this.stageImport(plan.ctx, query, cfg, hit, bounded, () => valid(ctx));
-        } catch (error) {
-          if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
-          if (error instanceof SyncHttpError && error.status !== 404 || error instanceof Error &&
-              ["Offline", "SyncDeviceEvictedError", "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
-          staged = { kind: "error", result: { status: "error", code: query.op === "upload" ? "invalid_file" : "source_failed" } };
-        }
-        if (bounded.aborted) return;
-        await runLocked(async locked => {
-          if (!valid(locked)) return;
-          await locked.replicate(true);
-          if (!await current(locked)) return;
+        const commit = async (locked: HostRuntime, staged: StagedImport) => {
           if (staged.kind === "error") return answer(locked, staged.result);
           if (!await trackedSubtitleTarget(locked.repo, locked.accountId, query)) {
             return answer(locked, { status: "error", code: "not_in_library" });
@@ -625,7 +626,30 @@ export class SubtitleHostBroker {
             return answer(locked, { status: "error", code });
           }
           await this.confirmImport(locked, query, receipt, () => current(locked), answer);
-        });
+        };
+        const stageAndCommit = async () => {
+          let staged: StagedImport;
+          try {
+            staged = await this.stageImport(plan.ctx, query, cfg, hit, bounded, () => valid(ctx));
+          } catch (error) {
+            if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
+            if (error instanceof SyncHttpError && error.status !== 404 || error instanceof Error &&
+                ["Offline", "SyncDeviceEvictedError", "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
+            staged = { kind: "error", result: { status: "error", code: query.op === "upload" ? "invalid_file" : "source_failed" } };
+          }
+          if (bounded.aborted) return;
+          await runLocked(async locked => {
+            if (!valid(locked)) return;
+            await locked.replicate(true);
+            if (!await current(locked)) return;
+            if (query.op === "upload") return commit(locked, staged);
+            return withSubtitleCommit(() => commit(locked, staged));
+          });
+        };
+        // Taking an upload consumes the one-shot inbox entry. Admit it once
+        // before staging. Provider downloads are retryable and stay uncounted.
+        if (query.op === "upload") await withSubtitleCommit(stageAndCommit);
+        else await stageAndCommit();
       } finally {
         this.inFlight.delete(cacheKey);
       }

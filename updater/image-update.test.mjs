@@ -181,6 +181,38 @@ function fixture(fault = "") {
 }
 
 describe("image update transaction", () => {
+  it("retries early, reports only changed wait reasons and swaps only on explicit idle", async () => {
+    const f = fixture();
+    const answers = [new Response("", { status: 500 }), new Response("login"), Response.json({ busy: true }),
+      Response.json({ busy: true }), Response.json({ busy: true }), Response.json({ busy: false })];
+    const waits = [], logs = [];
+    const runner = createImageRunner({
+      ...f.deps,
+      fetch: async (url, opts) => url.endsWith("/busy") ? answers.shift() : f.deps.fetch(url, opts),
+      sleep: async ms => { waits.push(ms); await f.deps.sleep(ms); },
+    });
+    expect(await runner.update(tag, (patch, line) => {
+      f.report(patch);
+      if (line) logs.push(line);
+    })).toBe(0);
+    expect(waits).toEqual([2000, 3000, 5000, 5000, 30000]);
+    expect(f.history.filter(p => p.phase === "waiting").map(p => p.message)).toEqual([
+      expect.stringContaining("重试"), expect.stringContaining("重试"), expect.stringContaining("有任务在进行"),
+    ]);
+    expect(logs).toEqual(["==> BUSY_CHECK unreachable", "==> BUSY_CHECK unexpected", "==> BUSY_CHECK busy"]);
+  });
+
+  it("swaps an idle instance without a waiting phase or a sleep", async () => {
+    const f = fixture();
+    const runner = createImageRunner({
+      ...f.deps,
+      fetch: async (url, opts) => url.endsWith("/busy") ? Response.json({ busy: false }) : f.deps.fetch(url, opts),
+    });
+    expect(await runner.update(tag, f.report)).toBe(0);
+    expect(f.deps.now()).toBe(0);
+    expect(f.history.some(p => p.phase === "waiting")).toBe(false);
+  });
+
   it("backs up, pulls, drains and swaps only web, persisting both sides of the swap", async () => {
     const f = fixture();
     expect(await f.run()).toBe(0);

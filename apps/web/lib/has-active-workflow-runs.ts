@@ -2,9 +2,16 @@ import { DEFAULT_ACCOUNT_ID, type WorkflowRepository } from "@media-track/workfl
 
 type BusyRepository = Pick<WorkflowRepository, "listAccounts" | "listActiveWorkflowRuns">;
 
-/** After the hold is taken, a worker tick that checked the hold a moment earlier may
- *  still be about to mark a claimed run `running`. Stay busy this long to cover it. */
+/** Only an external worker can have a claim outside this process's in-flight
+ *  counter. Keep the existing grace window for that deployment mode. */
 export const HOLD_GRACE_MS = 15_000;
+
+type Hold = { holdStartedAt: number | null; now: number };
+
+export function inHoldGrace({ holdStartedAt, now }: Hold): boolean {
+  return process.env.MEDIA_TRACK_INPROCESS_WORKER === "0" &&
+    holdStartedAt !== null && now - holdStartedAt < HOLD_GRACE_MS;
+}
 
 /** True when any account has a queued or running run of any kind, including hidden
  *  `staging_recovery`. `listActiveWorkflowRuns()` with no scope only sees the default
@@ -12,14 +19,14 @@ export const HOLD_GRACE_MS = 15_000;
  *  repository, which does not seed accounts, still sees that account's runs.
  *
  *  While the update hold is on (`holdStartedAt` set), nothing new starts, so queued
- *  runs wait for the new version and only `running` ones count — plus a short grace
- *  right after the hold was taken. Before the hold, a queued run counts only if the
+ *  runs wait for the new version and only `running` ones count after any external
+ *  worker grace period. Before the hold, a queued run counts only if the
  *  worker could claim it now (a run in backoff is excluded — see `countsBeforeHold`). */
 export async function hasActiveWorkflowRuns(
   repository: BusyRepository,
-  hold: { holdStartedAt: number | null; now: number } = { holdStartedAt: null, now: 0 },
+  hold: Hold = { holdStartedAt: null, now: 0 },
 ): Promise<boolean> {
-  if (hold.holdStartedAt !== null && hold.now - hold.holdStartedAt < HOLD_GRACE_MS) return true;
+  if (inHoldGrace(hold)) return true;
   const accounts = await repository.listAccounts();
   const ids = new Set(accounts.map((account) => account.id));
   ids.add(DEFAULT_ACCOUNT_ID);

@@ -8,14 +8,14 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { createImageRunner, isImageRepo, isReleaseTag } from "./image-update.mjs";
+import { busyPollMs, busyWaitMessage, createImageRunner, isImageRepo, isReleaseTag } from "./image-update.mjs";
 import { restoreTunnelEnv, writeTunnelEnv } from "./tunnel-env.mjs";
 
 export { isReleaseTag };
 
 const PHASE_MESSAGES = {
   idle: "",
-  waiting: "有任务在进行，等它结束再继续。",
+  waiting: "正在检查当前状态，准备更新…",
   backing_up: "正在备份数据库。",
   building: "正在构建新版本，构建期间一切照常。",
   switching: "正在替换，网页会短暂打不开，完成后自动刷新。",
@@ -480,23 +480,17 @@ export function createUpdater(opts) {
     }
   }
 
-  // Whether the last probe failed, so the give-up message can say why.
-  let lastProbeFailed = false;
   async function acquisitionsBusy() {
-    const result = await opts.acquisitionsRunning();
-    if (typeof result === "boolean") {
-      lastProbeFailed = false;
-      return result;
+    let result;
+    try {
+      result = await opts.acquisitionsRunning();
+    } catch {
+      return interpretBusyResponse(0, "");
     }
+    if (typeof result === "boolean") return { busy: result, failed: false };
     const code = result && typeof result.status === "number" ? result.status : 0;
     const body = result && typeof result.body === "string" ? result.body : "";
-    const interpreted = interpretBusyResponse(code, body);
-    lastProbeFailed = interpreted.failed;
-    if (interpreted.log && log.at(-1) !== interpreted.log) {
-      log.push(interpreted.log);
-      save({});
-    }
-    return interpreted.busy;
+    return interpretBusyResponse(code, body);
   }
 
   async function run(tag, expectedCommit) {
@@ -508,15 +502,25 @@ export function createUpdater(opts) {
       ...(image ? { expectedCommit } : {}),
     });
     let waited = 0;
-    while (await acquisitionsBusy()) {
+    let attempt = 0;
+    for (;;) {
+      const probe = await acquisitionsBusy();
+      if (!probe.busy) break;
+      const line = probe.log ?? "==> BUSY_CHECK busy";
+      if (log.at(-1) !== line) {
+        log.push(line);
+        save({ message: busyWaitMessage(probe.failed ? "unreachable" : "busy") });
+      }
       if (waited >= opts.waitLimitMs) {
-        const message = lastProbeFailed ? "连不上网页服务，这次先不更新了。" : "有任务一直没结束，这次先不更新了。";
+        const message = probe.failed ? "连不上网页服务，这次先不更新了。" : "有任务一直没结束，这次先不更新了。";
         save({ phase: "failed", message, finishedAt: opts.now() });
         return;
       }
-      await opts.sleep(opts.waitPollMs);
-      waited += opts.waitPollMs;
+      const delay = Math.min(busyPollMs(attempt++, opts.waitPollMs), opts.waitLimitMs - waited);
+      await opts.sleep(delay);
+      waited += delay;
     }
+    if (attempt) save({ phase: "waiting" });
     if (image) {
       finishImage(await image.update(tag, { report: imageProgress, expectedCommit }));
       return;
@@ -536,6 +540,8 @@ export function createUpdater(opts) {
       if (line.startsWith("==> BUILD_FAILED")) buildFailed = true;
       const stillBusy = /^==> STILL_BUSY \(([^)]+)\)/.exec(line);
       if (stillBusy) waitTimeoutReason = stillBusy[1];
+      const check = /^==> BUSY_CHECK (busy|unexpected|unreachable)$/.exec(line);
+      if (check && !pastSwap && status.phase === "waiting") patch.message = busyWaitMessage(check[1]);
       if (line.startsWith("==> COMPOSE_CONFIG_FAILED")) composeConfigFailed = true;
       if (line.startsWith("==> LOCK_LOST")) lockLost = true;
       const from = /^==> FROM ([0-9a-f]{40})/.exec(line);
