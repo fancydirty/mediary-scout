@@ -1595,6 +1595,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
                 else excludeUnbound = true;
               }
             }
+            // Sync admission and the account scan above can outlive the runner's hold check.
+            if (!mayStartRun()) return null;
             const claimed = await target.claimNextQueuedWorkflowRun({ ...arg, excludeConnectedStorageIds: [...excluded], excludeUnbound });
             if (claimed) {
               const canStart = claimed.accountId === accountId ? canStartMediarySyncWorkflowRunUnderLock : canStartMediarySyncWorkflowRun;

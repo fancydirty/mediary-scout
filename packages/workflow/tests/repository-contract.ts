@@ -11,6 +11,7 @@ import {
 import type { Account } from "../src/account-credentials.js";
 import { createEpisodeStates, type TransferAttempt } from "../src/domain.js";
 import { getTrackedSeasonStatusView } from "../src/queries.js";
+import { writePlaybackReport } from "../src/playback-report.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import { queueReplaceRequest } from "../src/replace-request.js";
 import { handleWorkflowRunFailure } from "../src/worker.js";
@@ -106,6 +107,135 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       expect((await repository.listNotifications())[0]?.kind).toBe("tracking_completed");
       expect(await patrol(25, "ended")).toEqual([]);
       expect(calls).toBe(2);
+    });
+
+    it("rejects an aborted episode mark before changing progress or retiring the writer", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1403, mediaType: "tv" as const };
+      const target = { seasonNumber: 1, episodeNumber: 1 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (positionSeconds: number) => writePlaybackReport(repo, {
+        item: { ...title, ...target }, source: "emby", event: "timeupdate", session: "live", positionSeconds, durationSeconds: 1800, now,
+      });
+      await heartbeat(120);
+      await expect(repo.markPlaybackEpisodes!({
+        ...title, targets: [target], played: true, source: "emby", now, signal: AbortSignal.abort(),
+      })).rejects.toMatchObject({ name: "AbortError" });
+      expect(await repo.getPlaybackProgress!({ ...title, ...target })).toMatchObject({ played: false, positionTicks: 1_200_000_000 });
+      expect(await heartbeat(240)).toMatchObject({ row: { positionTicks: 2_400_000_000 } });
+    });
+
+    it("does not manufacture recent plays when clearing unseen episodes, but retires their probes", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1400, mediaType: "anime" as const };
+      const unseen = { seasonNumber: 1, episodeNumber: 1 };
+      const runtimeOnly = { seasonNumber: 1, episodeNumber: 2 };
+      const resumed = { seasonNumber: 1, episodeNumber: 3 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (target: typeof unseen, positionSeconds: number, durationSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          session: "probe", positionSeconds, durationSeconds, now });
+      const read = (target: typeof unseen) => repo.getPlaybackProgress!({ ...title, ...target });
+      await heartbeat(unseen, 1, 0);
+      await heartbeat(runtimeOnly, 1, 1800);
+      await heartbeat(resumed, 120, 1800);
+      const before = await read(runtimeOnly);
+      expect(before).toMatchObject({ played: false, positionTicks: 0, durationTicks: 18_000_000_000, lastPlayedAt: "" });
+      expect(await read(unseen)).toBeNull();
+      const markedAt = "2026-11-23T00:00:00.000Z";
+      await repo.markPlaybackEpisodes!({ ...title, targets: [unseen, runtimeOnly, resumed], played: false, now: markedAt, source: "emby" });
+      expect(await read(unseen)).toBeNull();
+      expect(await read(runtimeOnly)).toEqual(before);
+      expect(await read(resumed)).toMatchObject({ played: false, positionTicks: 0, lastPlayedAt: markedAt });
+      for (const target of [unseen, runtimeOnly, resumed]) {
+        expect(await heartbeat(target, 240, 1800)).toMatchObject({ ignored: "stale" });
+      }
+    });
+
+    it.each([true, false])("allows anonymous Emby replay from a new clock after marking played=%s", async played => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: played ? 1401 : 1402, mediaType: "tv" as const };
+      const active = { seasonNumber: 1, episodeNumber: 1 };
+      const probe = { seasonNumber: 1, episodeNumber: 2 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const progress = (target: typeof active, positionSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          positionSeconds, durationSeconds: 1800, now });
+      expect(await progress(active, 120)).toMatchObject({ row: { positionTicks: 1_200_000_000 } });
+      expect(await progress(probe, 1)).toMatchObject({ ignored: "below_floor" });
+      await repo.markPlaybackEpisodes!({ ...title, targets: [active, probe], played, now, source: "emby" });
+      expect(await progress(active, 240)).toMatchObject({ ignored: "stale", row: { played, positionTicks: 0 } });
+      expect(await progress(probe, 2)).toMatchObject({ ignored: "stale" });
+      expect(await progress(active, 1)).toMatchObject({ ignored: "below_floor" });
+      expect(await progress(active, 60)).toMatchObject({ row: { played: false, positionTicks: 600_000_000 } });
+    });
+
+    it("loads playback seasons only for the requested account, type, title and optional season", async () => {
+      const repo = await fresh();
+      const base = workflowPersistenceFixture();
+      const scope = { accountId: "owner", mediaType: "tv" as const, tmdbId: base.title.tmdbId };
+      for (const [drive, accountId, type, tmdbId, seasonNumber] of [
+        ["a", "owner", "tv", 100, 1], ["b", "owner", "tv", 100, 1], ["c", "owner", "tv", 100, 2],
+        ["d", "guest", "tv", 100, 1], ["e", "owner", "anime", 100, 1], ["f", "owner", "tv", 101, 1],
+      ] as const) {
+        const title = { ...base.title, id: `title_${type}_${tmdbId}`, tmdbId, type };
+        const trackedSeasonId = `${title.id}_${seasonNumber}`;
+        const season = { ...base.season, id: trackedSeasonId, seasonNumber, mediaTitleId: title.id };
+        const episodes = createEpisodeStates({ ...season, trackedSeasonId });
+        Object.assign(episodes[0]!, { obtained: true, verifiedFileIds: [drive] });
+        await repo.saveWorkflowRunSnapshot({
+          title, season, episodes, accountId, connectedStorageId: drive,
+          workflowRun: { ...base.workflowRun, id: "run_" + drive, trackedSeasonId },
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const rows = await repo.listPlaybackSeasons!(scope);
+      expect(rows.map(row => row.connectedStorageId).sort()).toEqual(["a", "b", "c"]);
+      for (const row of rows) {
+        expect(row.episodes).toHaveLength(2);
+        expect(row.episodes.find(ep => ep.obtained)?.verifiedFileIds).toEqual([row.connectedStorageId]);
+      }
+      expect(await repo.listPlaybackSeasons!({ ...scope, seasonNumber: 2 })).toMatchObject([
+        { connectedStorageId: "c", season: { seasonNumber: 2 } },
+      ]);
+      expect(await repo.listPlaybackSeasons!({ ...scope, seasonNumber: 3 })).toEqual([]);
+    });
+
+    it("marks exact episodes atomically, retaining history and retiring only selected playback sessions", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1399, mediaType: "tv" as const };
+      const first = { seasonNumber: 1, episodeNumber: 1 };
+      const second = { seasonNumber: 2, episodeNumber: 2 };
+      const hidden = { seasonNumber: 1, episodeNumber: 2 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (target: typeof first, session: string, order: number, positionSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          session, order, positionSeconds, durationSeconds: 1800, now });
+      const read = (target: typeof first) => repo.getPlaybackProgress!({ ...title, ...target });
+      const mark = (played: boolean) => repo.markPlaybackEpisodes!({
+        ...title, targets: [first, second, first], played, now, source: "emby",
+      });
+      await heartbeat(first, "active", 1, 120);
+      await heartbeat(second, "probe", 1, 1);
+      await heartbeat(hidden, "untouched", 1, 120);
+      const other = { ...title, ...first, mediaType: "anime" as const };
+      await repo.upsertPlaybackProgress!({ ...other, played: false, positionTicks: 10, durationTicks: 50, playCount: 8, lastPlayedAt: now });
+      await mark(true);
+      await mark(true);
+      expect(await heartbeat(first, "active", 2, 240)).toMatchObject({ ignored: "stale" });
+      expect(await heartbeat(second, "probe", 2, 240)).toMatchObject({ ignored: "stale" });
+      for (const target of [first, second]) {
+        expect(await read(target)).toMatchObject({ played: true, playCount: 1, positionTicks: 0, durationTicks: 18_000_000_000 });
+      }
+      await heartbeat(first, "rewatch", 1, 180);
+      await mark(false);
+      expect(await heartbeat(first, "rewatch", 2, 360)).toMatchObject({ ignored: "stale" });
+      for (const target of [first, second]) {
+        expect(await read(target)).toMatchObject({ played: false, playCount: 1, positionTicks: 0, durationTicks: 18_000_000_000 });
+      }
+      expect(await repo.getPlaybackProgress!(other)).toMatchObject({ played: false, positionTicks: 10, playCount: 8 });
+      expect(await read(hidden)).toMatchObject({ played: false, positionTicks: 1_200_000_000 });
+      expect(await heartbeat(hidden, "untouched", 2, 300)).toMatchObject({ row: { positionTicks: 3_000_000_000 } });
     });
 
     it("P4.5 refreshes one schedule across three drives without copying ownership, even on a no-coverage patrol", async () => {

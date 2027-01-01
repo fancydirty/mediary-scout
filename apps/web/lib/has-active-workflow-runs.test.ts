@@ -1,5 +1,5 @@
 import { DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, type WorkflowKind, type WorkflowStatus } from "@media-track/workflow";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOLD_GRACE_MS, hasActiveWorkflowRuns } from "./has-active-workflow-runs";
 
 async function saveRun(
@@ -101,6 +101,7 @@ describe("hasActiveWorkflowRuns", () => {
   });
 
   describe("while the update hold is on", () => {
+    afterEach(() => vi.unstubAllEnvs());
     const heldLongAgo = { holdStartedAt: 1_000, now: 1_000 + HOLD_GRACE_MS };
 
     it("does not wait for queued runs: nothing new starts, they run on the new version", async () => {
@@ -123,7 +124,19 @@ describe("hasActiveWorkflowRuns", () => {
       expect(await hasActiveWorkflowRuns(repo, heldLongAgo)).toBe(true);
     });
 
-    it("stays busy for the grace period right after the hold was taken", async () => {
+    it("immediately ignores queued work in-process, but never ignores running work", async () => {
+      vi.stubEnv("MEDIA_TRACK_INPROCESS_WORKER", "1");
+      const repo = new InMemoryWorkflowRepository();
+      const held = { holdStartedAt: 1000, now: 1000 };
+      expect(await hasActiveWorkflowRuns(repo, held)).toBe(false);
+      await saveRun(repo, { id: "queued", accountId: DEFAULT_ACCOUNT_ID, status: "queued", kind: "type2_init" });
+      expect(await hasActiveWorkflowRuns(repo, held)).toBe(false);
+      await saveRun(repo, { id: "running", accountId: DEFAULT_ACCOUNT_ID, status: "running", kind: "staging_recovery" });
+      expect(await hasActiveWorkflowRuns(repo, held)).toBe(true);
+    });
+
+    it("keeps the grace period for an external worker", async () => {
+      vi.stubEnv("MEDIA_TRACK_INPROCESS_WORKER", "0");
       const repo = new InMemoryWorkflowRepository();
       expect(await hasActiveWorkflowRuns(repo, { holdStartedAt: 1_000, now: 1_000 + HOLD_GRACE_MS - 1 })).toBe(true);
       expect(await hasActiveWorkflowRuns(repo, heldLongAgo)).toBe(false);

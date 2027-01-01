@@ -230,6 +230,55 @@ function pushRequest(key: PushChannelKey, transport: NotifyFetch = defaultFetch)
   });
 }
 
+function barkPlainText(text: string): string {
+  return text.replace(/^[-*] +/gm, "• ")
+    .replace(/\*\*([^\n]+?)\*\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1");
+}
+
+// Bark displays raw text. Only hide a link destination when tapping the
+// notification already opens that same URL. Parentheses can be part of it.
+function barkLinks(text: string, tapUrl?: string): string {
+  const links = /!?\[([^\]\n]*)\]\((?=https?:\/\/)/gi;
+  // Strip formatting across whole links, shielding URLs and any literal NULs in order.
+  const protectedText: string[] = [];
+  const protect = (value: string) => {
+    protectedText.push(value);
+    return "\0";
+  };
+  let result = "";
+  let offset = 0;
+  for (let match; (match = links.exec(text));) {
+    let end = links.lastIndex;
+    let depth = 1;
+    for (; end < text.length && !/\s/.test(text[end]!); end++) {
+      if (text[end] === "(") depth++;
+      if (text[end] === ")" && --depth === 0) break;
+    }
+    if (depth !== 0) continue;
+    const url = text.slice(links.lastIndex, end);
+    result += text.slice(offset, match.index).replace(/\0/g, protect);
+    result += [match[1]!.replace(/\0/g, protect), url === tapUrl ? "" : protect(url)].filter(Boolean).join(" ");
+    offset = links.lastIndex = end + 1;
+  }
+  result += text.slice(offset).replace(/\0/g, protect);
+  let index = 0;
+  return barkPlainText(result).replace(/\0/g, () => protectedText[index++]!);
+}
+
+function barkBody({ text, title, url }: NotifyMessage): string {
+  const plain = barkLinks(text.replace(/\r\n?/g, "\n"), url).trim();
+  const [first, ...rest] = plain.split("\n");
+  if (!first?.startsWith("📺")) return plain || title;
+  const heading = first.slice("📺".length).trim();
+  const plainTitle = barkPlainText(title).trim();
+  // formatReportPushText omits the movie year that buildNotifyMessage appends.
+  if (heading === plainTitle || heading === plainTitle.replace(/ \(\d{4}\)$/, "")) {
+    return rest.join("\n").trim() || plain;
+  }
+  return plain;
+}
+
 /** Bark (iOS, APNs). 3-step user setup: install app, copy key, paste. */
 export function createBarkChannel(options: {
   key: string;
@@ -250,7 +299,7 @@ export function createBarkChannel(options: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: message.title,
-          body: message.text,
+          body: barkBody(message),
           group: "media-track",
           ...(message.url === undefined ? {} : { url: message.url }),
           ...(message.imageUrl === undefined ? {} : { icon: message.imageUrl }),

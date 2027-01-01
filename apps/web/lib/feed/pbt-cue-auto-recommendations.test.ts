@@ -13,6 +13,7 @@ import { CinemaOverlayProvider } from "../../components/cinema-overlay-context";
 import { CurationStream, afterServerSwitch, showsCuePicks } from "../../components/feed/curation-stream";
 import { AutoRecommendationsRow } from "../../components/settings/companion-settings";
 import { CUE_AUTO_RECOMMENDATIONS_SETTING_KEY, readCueAutoRecommendations } from "./cue-auto-recommendations";
+import { clearUpdateHold, inFlightCount, setUpdateHold } from "../update-hold";
 import { CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition, regenerateCueEditionIfDirty, type CueEditionView } from "./edition";
 
 const state: TrackedSeasonState = {
@@ -109,6 +110,29 @@ describe("自动选片推荐 off: zero background picks and zero model calls", (
     await repo.setAccountSetting("acct_1", CUE_AUTO_RECOMMENDATIONS_SETTING_KEY, "1");
     await regenerateCueEditionIfDirty(repo, "acct_1", { ...options(llmSpies()), fetchImpl: flipping });
     expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+  });
+
+  it("a hold cancels even a late successful generation, including after a quick release", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const reloadFreshSnapshot = vi.fn(async () => {
+      setUpdateHold(Date.now());
+      clearUpdateHold();
+      return { trackedStates: [state], progressRows: [] };
+    });
+    await regenerateCueEditionIfDirty(repo, "acct_1", { ...options(llmSpies()), reloadFreshSnapshot });
+    expect(reloadFreshSnapshot).toHaveBeenCalled();
+    expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+    await loadOrGenerateCueEdition({ repo, accountId: "acct_1", ...options(llmSpies()), reloadFreshSnapshot });
+    expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+    const write = repo.setAccountSetting.bind(repo);
+    let writing = 0;
+    vi.spyOn(repo, "setAccountSetting").mockImplementation(async (id, key, value) => {
+      if (key === CUE_FEED_EDITION_SETTING_KEY) writing = inFlightCount();
+      return write(id, key, value);
+    });
+    await regenerateCueEditionIfDirty(repo, "acct_1", options(llmSpies()));
+    expect(writing).toBe(1);
+    expect(inFlightCount()).toBe(0);
   });
 
   it("leaves Cue chat, reminders and patrol pushes free of the switch", () => {

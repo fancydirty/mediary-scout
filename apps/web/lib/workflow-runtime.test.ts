@@ -2083,6 +2083,31 @@ describe("runNextQueuedWorkflow — queued runs going side by side", () => {
     vi.resetModules();
   });
 
+  it("counts admission and checks the hold again after asynchronous account checks, before claiming", async () => {
+    const repository = await boot();
+    const { inFlightCount, setUpdateHold, clearUpdateHold } = await import("./update-hold");
+    const claim = vi.spyOn(repository, "claimNextQueuedWorkflowRun");
+    let duringAdmission = 0;
+    stubs.runQueuedType2Workflow.mockImplementationOnce(async (...args: unknown[]) => {
+      const { repository: guarded } = args[0] as { repository: typeof repository };
+      vi.spyOn(repository, "listAccounts").mockImplementationOnce(async () => {
+        duringAdmission = inFlightCount();
+        setUpdateHold(Date.now());
+        return [];
+      });
+      await guarded.claimNextQueuedWorkflowRun({ kind: "type2_init", now: new Date().toISOString() });
+      return { status: "idle" };
+    });
+    try {
+      await rt.runNextQueuedWorkflow();
+      expect(duringAdmission).toBe(1);
+      expect(claim).not.toHaveBeenCalled();
+      expect(inFlightCount()).toBe(0);
+    } finally {
+      clearUpdateHold();
+    }
+  });
+
   it("hands the drain's claim options to every queued runner", async () => {
     await boot();
     const claim = { excludeConnectedStorageIds: ["cs_115"], excludeUnbound: true, onClaimed: vi.fn() };

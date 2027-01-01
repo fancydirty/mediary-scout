@@ -21,6 +21,17 @@ const NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const STOP_SECONDS = 30;
 const POLL_MS = 2000;
 
+// Retry short worker ticks promptly. The fourth retry reaches the 15 s
+// grace period on older web images. Keep run-update.sh's wait_idle in sync.
+const EARLY_POLLS_MS = [2000, 3000, 5000, 5000];
+export function busyPollMs(attempt, limit = 30_000) {
+  return Math.min(EARLY_POLLS_MS[attempt] ?? limit, limit);
+}
+
+export function busyWaitMessage(reason) {
+  return reason === "busy" ? "有任务在进行，等它结束再继续。" : "暂时无法确认网页服务状态，正在重试…";
+}
+
 // Same calendar and sequence rule as apps/web/lib/release-version.ts.
 const TAG_RE = /^v(20\d{2})\.(0[1-9]|1[0-2])\.(0[1-9]|[12]\d|3[01])(?:\.([2-9]|[1-9]\d+))?$/;
 
@@ -207,20 +218,22 @@ export function createImageRunner(options) {
   async function drain(report, rollback = false) {
     if (!await hold()) return 40;
     const deadline = now() + waitLimitMs;
-    let waiting = false;
+    let lastReason;
+    let attempt = 0;
     let unanswered = 0;
     while (now() < deadline) {
       if (!await hold() && !rollback) return 40;
       const busy = await web("update/busy");
       if (busy === '{"busy":false}') return 0;
+      const reason = busy === '{"busy":true}' ? "busy" : busy === null ? "unreachable" : "unexpected";
       if (rollback) {
-        unanswered = busy === '{"busy":true}' ? 0 : unanswered + 1;
+        unanswered = reason === "busy" ? 0 : unanswered + 1;
         if (unanswered >= 2) break;
-      } else if (!waiting) {
-        report({ phase: "waiting" });
-        waiting = true;
+      } else if (reason !== lastReason) {
+        report({ phase: "waiting", message: busyWaitMessage(reason) }, "==> BUSY_CHECK " + reason);
+        lastReason = reason;
       }
-      await delay(Math.min(30000, Math.max(0, deadline - now())));
+      await delay(Math.min(busyPollMs(attempt++), Math.max(0, deadline - now())));
     }
     return 41;
   }
