@@ -10,6 +10,7 @@ import {
   type TrackedSeasonState,
 } from "@media-track/workflow";
 import { loadCueWorkspace, editWorkspaceFromUser } from "../cue/cue-workspace";
+import { clearUpdateHold, inFlightCount, setUpdateHold } from "../update-hold";
 import type { CinemaPosterEntry } from "../cinema-library";
 
 vi.mock("server-only", () => ({}));
@@ -770,6 +771,79 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(fallbackEdition.units.map((u) => u.tmdbId)).toEqual([2001, 3001, 3002]);
   });
 
+  it("backs off empty results per account, immediately retrying on library or preference changes", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const fetchImpl = vi.fn(async () => Response.json({ results: [] }));
+    const opts = {
+      model: null, fetchImpl, accesses: [{ baseURL: "https://tmdb.test" }],
+      nowIso: "2026-12-03T10:00:00Z", trackedStates: [] as TrackedSeasonState[],
+    };
+    const refresh = (account = "acct_1") => regenerateCueEditionIfDirty(repo, account, opts);
+    await refresh();
+    expect(fetchImpl).toHaveBeenCalled();
+    fetchImpl.mockClear();
+    opts.nowIso = "2026-12-03T10:14:59Z";
+    await refresh();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await refresh("acct_2");
+    expect(fetchImpl).toHaveBeenCalled();
+    fetchImpl.mockClear();
+    opts.nowIso = "2026-12-03T10:15:00Z";
+    await refresh();
+    expect(fetchImpl).toHaveBeenCalled();
+    fetchImpl.mockClear();
+    opts.trackedStates.push(makeTrackedState({ tmdbId: 42, title: "New" }));
+    await refresh();
+    expect(fetchImpl).toHaveBeenCalled();
+    fetchImpl.mockClear();
+    await editWorkspaceFromUser(repo, "acct_1", { path: "MEMORY.md", op: "write", content: "喜欢悬疑片" });
+    await refresh();
+    expect(fetchImpl).toHaveBeenCalled();
+    expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
+  });
+
+  it("backs off thrown generation errors without caching a degraded edition", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const fetchImpl = vi.fn(async () => Response.json({ results: [
+      { id: 1001, title: "候选", release_date: "2022-01-01", poster_path: "/a.jpg", vote_average: 8.1, genre_ids: [18] },
+    ] }));
+    const refresh = () => regenerateCueEditionIfDirty(repo, "acct_1", {
+      model: null, fetchImpl, accesses: [{ baseURL: "https://tmdb.test" }], nowIso: "2026-12-03T10:00:00Z",
+      reloadFreshSnapshot: async () => { throw new Error("snapshot failed"); },
+    });
+    await expect(refresh()).rejects.toThrow("snapshot failed");
+    fetchImpl.mockClear();
+    await refresh();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(inFlightCount()).toBe(0);
+  });
+
+  it("aborts TMDB when held, starts no more channels and retries after release without a failure cooldown", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const signals: AbortSignal[] = [];
+    const fetchImpl = vi.fn(async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      signals.push(init!.signal!);
+      setUpdateHold(Date.now());
+      return new Response("", { status: 503 });
+    });
+    const refresh = () => regenerateCueEditionIfDirty(repo, "acct_1", {
+      model: null, fetchImpl, accesses: [{ baseURL: "https://one.test" }, { baseURL: "https://two.test" }],
+      nowIso: "2026-12-03T10:00:00Z",
+    });
+    try {
+      await refresh();
+      expect(signals).toHaveLength(1);
+      expect(signals[0]!.aborted).toBe(true);
+      await refresh();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      clearUpdateHold();
+      await refresh();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      clearUpdateHold();
+    }
+  });
+
   it("returns source='fallback' when LLM fails/503s and NEVER writes degraded fallback into CUE_FEED_EDITION_SETTING_KEY", async () => {
     const repo = new InMemoryWorkflowRepository();
     const states = [makeTrackedState({ tmdbId: 693134, title: "沙丘 2" })];
@@ -848,12 +922,21 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
       }),
     ]);
 
+    vi.mocked(fakeFetch).mockClear();
     await regenerateCueEditionIfDirty(repo, "acct_1", {
       trackedStates: states,
       accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
       fetchImpl: fakeFetch,
       model: healthyModel,
-      nowIso: "2026-12-03T10:05:00Z",
+      nowIso: "2026-12-03T10:19:59Z",
+    });
+    expect(fakeFetch).not.toHaveBeenCalled();
+    await regenerateCueEditionIfDirty(repo, "acct_1", {
+      trackedStates: states,
+      accesses: [{ baseURL: "https://tmdb-proxy.mediaryscout.app/3" }],
+      fetchImpl: fakeFetch,
+      model: healthyModel,
+      nowIso: "2026-12-03T10:20:00Z",
     });
 
     const upgraded = parseStoredCueEdition(

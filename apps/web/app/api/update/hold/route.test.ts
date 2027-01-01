@@ -10,7 +10,7 @@ vi.mock("../../../../lib/updater-client", () => ({
   isUpdaterToken: (...args: unknown[]) => isUpdaterToken(...args),
 }));
 
-import { clearUpdateHold, isUpdateHoldActive, setUpdateHold } from "../../../../lib/update-hold";
+import { clearUpdateHold, isUpdateHoldActive, setUpdateHold, updateHoldSignal } from "../../../../lib/update-hold";
 import { POST } from "./route";
 
 function post(body: string, token = true) {
@@ -36,16 +36,23 @@ describe("POST /api/update/hold", () => {
   });
 
   it("takes the hold", async () => {
+    const background = updateHoldSignal();
     const response = await POST(post('{"hold":true}'));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ hold: true });
+    expect(await response.text()).toBe('{"hold":true}');
     expect(isUpdateHoldActive(Date.now())).toBe(true);
+    expect(background.aborted).toBe(true);
+    expect(updateHoldSignal().aborted).toBe(true);
+    await POST(post('{"hold":false}'));
+    expect(background.aborted).toBe(true);
+    expect(updateHoldSignal().aborted).toBe(false);
   });
 
   it("releases the hold", async () => {
     setUpdateHold(Date.now());
     const response = await POST(post('{"hold":false}'));
     expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"hold":false}');
     expect(isUpdateHoldActive(Date.now())).toBe(false);
   });
 

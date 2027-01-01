@@ -602,6 +602,7 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     expect(result.stdout.split("\n").filter((line) => line === "==> STEP waiting")).toHaveLength(1);
     expect(result.stdout.indexOf("==> STEP waiting")).toBeLessThan(result.stdout.indexOf("==> STEP switching"));
     expect(signatures(log).filter((step) => step === "wget")).toHaveLength(3);
+    expect(Number(readFileSync(join(stubDir, "clock"), "utf8"))).toBe(2 + 3);
   });
 
   it("keeps waiting while the probe fails or answers something unexpected", async () => {
@@ -614,6 +615,8 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     expect(result.code).toBe(0);
     const checks = result.stdout.split("\n").filter((line) => line.startsWith("==> BUSY_CHECK"));
     expect(checks).toEqual(["==> BUSY_CHECK unreachable", "==> BUSY_CHECK unexpected", "==> BUSY_CHECK busy"]);
+    // Also reaches an older web container's 15 s grace boundary before slowing down.
+    expect(Number(readFileSync(join(stubDir, "clock"), "utf8"))).toBe(2 + 3 + 5 + 5);
     expect(signatures(log).filter((step) => step === "wget")).toHaveLength(5);
     expect(result.stdout.indexOf("==> BUSY_CHECK busy")).toBeLessThan(result.stdout.indexOf("==> STEP switching"));
   });
@@ -623,8 +626,9 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     writeFileSync(join(stubDir, "wget-lines"), "FAIL\n");
     const result = await run(env);
     expect(result.code).toBe(41);
-    // 30 minutes of 30-second waits, measured on the clock.
-    expect(signatures(log).filter((step) => step === "wget")).toHaveLength(60);
+    // Four early retries, then 30 s polls capped by the remaining budget.
+    expect(signatures(log).filter((step) => step === "wget")).toHaveLength(64);
+    expect(Number(readFileSync(join(stubDir, "clock"), "utf8"))).toBe(1800);
     expect(result.stdout).toContain("==> STILL_BUSY (unreachable) — refusing unsafe swap");
     expect(signatures(log)).not.toContain("up");
     expect(signatures(log)).toContain(`checkout ${FROM}`);
@@ -893,10 +897,9 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
       const result = await runArgs(env, ["rollback", FROM, TAG_COMMIT]);
       expect({ answer, code: result.code }).toEqual({ answer, code: 10 });
       expect(signatures(log).filter((step) => step === "wget")).toHaveLength(2);
-      // One 30-second sleep between the two probes, not the 30-minute limit.
+      // One short sleep between the two probes.
       const clock = Number(readFileSync(join(stubDir, "clock"), "utf8"));
-      expect(clock).toBeGreaterThanOrEqual(30);
-      expect(clock).toBeLessThan(60);
+      expect(clock).toBe(2);
       expect(result.stdout).toContain("==> BUSY_CHECK the new version does not answer");
       expect(result.stdout).toContain("==> ROLLED_BACK");
     }
@@ -1285,8 +1288,9 @@ describe("run-update.sh", { timeout: 60_000 }, () => {
     expect(result.code).toBe(41);
     expect(result.stdout).toContain("==> STILL_BUSY (unreachable) — refusing unsafe swap");
     expect(signatures(log)).not.toContain("up");
-    // 40 s per round (10 s timeout + 30 s sleep): 45 rounds fit in 30 minutes, not 60.
-    expect(signatures(log).filter((step) => step === "wget")).toHaveLength(45);
+    // Four short rounds take 55 s. Then 43 full rounds and one capped round.
+    expect(signatures(log).filter((step) => step === "wget")).toHaveLength(48);
+    expect(Number(readFileSync(join(stubDir, "clock"), "utf8"))).toBe(1800);
   });
 
   it("in resumed rollback mode, keeps rolling back when refreshing the hold fails", async () => {

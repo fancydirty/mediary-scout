@@ -68,9 +68,9 @@ function make(opts = {}) {
         0,
       ),
     acquisitionsRunning: opts.acquisitionsRunning ?? (async () => false),
-    sleep: async () => {},
+    sleep: opts.sleep ?? (async () => {}),
     now: () => "2026-10-02T20:00:00.000Z",
-    waitPollMs: 1,
+    waitPollMs: opts.waitPollMs ?? 1,
     waitLimitMs: opts.waitLimitMs ?? 1000,
     repoCommit: () => "a".repeat(40),
     repoDir: opts.repoDir,
@@ -194,20 +194,13 @@ describe("updater", () => {
     expect(updater.status()).toMatchObject({ phase: "failed", message: "有任务一直没结束，这次先不更新了。" });
   });
 
-  it("says a task is in progress while it waits", async () => {
-    let updater;
+  it("says a task is in progress after a positive probe, until the next probe", async () => {
     let seen = "";
-    const made = make({
+    const { updater } = make({
       waitLimitMs: 10_000,
-      acquisitionsRunning: async () => {
-        if (!seen) {
-          seen = updater.status().message;
-          return true;
-        }
-        return false;
-      },
+      acquisitionsRunning: async () => !seen,
+      sleep: async () => { seen = updater.status().message; },
     });
-    updater = made.updater;
     updater.start("v2026.10.02");
     await updater.idle();
     expect(seen).toBe("有任务在进行，等它结束再继续。");
@@ -1181,6 +1174,69 @@ describe("updater", () => {
     });
     expect(updater.status().phase).toBe("done");
     expect(updater.status().message).toBe("更新完成。");
+  });
+
+  it("starts neutral, distinguishes failed probes from real work and backs off before updating", async () => {
+    const replies = [
+      { status: 401, body: '{"busy":true}' },
+      { status: 200, body: '{"busy":true}' },
+      { status: 302, body: "" },
+      { status: 200, body: '{"busy":true}' },
+      { status: 200, body: '{"busy":true}' },
+      { status: 200, body: '{"busy":false}' },
+    ];
+    const waits = [];
+    const { updater } = make({
+      acquisitionsRunning: async () => replies.shift(),
+      waitPollMs: 30_000, waitLimitMs: 60_000,
+      sleep: async ms => { waits.push([ms, updater.status().message]); },
+    });
+    updater.start("v2026.10.02");
+    expect(updater.status()).toMatchObject({ phase: "waiting", message: "正在检查当前状态，准备更新…" });
+    await updater.idle();
+    expect(waits).toEqual([
+      [2000, "暂时无法确认网页服务状态，正在重试…"],
+      [3000, "有任务在进行，等它结束再继续。"],
+      [5000, "暂时无法确认网页服务状态，正在重试…"],
+      [5000, "有任务在进行，等它结束再继续。"],
+      [30000, "有任务在进行，等它结束再继续。"],
+    ]);
+    expect(updater.status().phase).toBe("done");
+  });
+
+  it.each([[1, 3, [1, 1, 1]], [30000, 6000, [2000, 3000, 1000]]])(
+    "caps sleeps by the poll limit %i and the remaining time", async (waitPollMs, waitLimitMs, expected) => {
+      const waits = [];
+      const { updater } = make({
+        waitPollMs, waitLimitMs, acquisitionsRunning: async () => true,
+        sleep: async ms => { waits.push(ms); },
+      });
+      updater.start("v2026.10.02");
+      await updater.idle();
+      expect(waits).toEqual(expected);
+      expect(updater.status().phase).toBe("failed");
+    },
+  );
+
+  it("updates the pre-swap shell wait reason without overwriting rollback progress", async () => {
+    const messages = [];
+    const { updater } = make({
+      runUpdate: async (_tag, onLine) => {
+        onLine("==> STEP waiting");
+        for (const reason of ["unreachable", "busy", "unexpected"]) {
+          onLine("==> BUSY_CHECK " + reason);
+          messages.push(updater.status().message);
+        }
+        onLine("==> STEP switching");
+        onLine("==> BUSY_CHECK busy");
+        messages.push(updater.status().message);
+        return 0;
+      },
+    });
+    updater.start("v2026.10.02");
+    await updater.idle();
+    expect(messages).toEqual([expect.stringContaining("重试"), expect.stringContaining("有任务在进行"),
+      expect.stringContaining("重试"), expect.stringContaining("正在替换")]);
   });
 
   it("keeps waiting through failed and unparsable busy answers, logging each once, then updates", async () => {

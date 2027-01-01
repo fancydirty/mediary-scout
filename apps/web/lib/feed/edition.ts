@@ -21,6 +21,7 @@ import { z } from "zod";
 import { isCinemaEntryPlayable, type CinemaPosterEntry } from "../cinema-library";
 import type { CueBrainDocRecord } from "../cue/brain-files";
 import { isDemoMode } from "../demo-mode";
+import { updateHoldSignal, whileInFlight } from "../update-hold";
 import {
   getAccountScopedSettings,
   getTmdbAccesses,
@@ -42,6 +43,10 @@ const MAX_CANDIDATE_POOL_SIZE = 20;
 const MAX_CANDIDATES_PER_SEED_IN_POOL = 3;
 
 const activeEditionControllers = new Map<string, AbortController>();
+const EDITION_RETRY_MS = 15 * 60_000;
+// One failed fingerprint per account. A fresh repository (including a test
+// fixture) starts clean, and a changed library, date or preference retries now.
+const editionFailures = new WeakMap<WorkflowRepository, Map<string, { fingerprint: string; retryAt: number }>>();
 
 export function cancelBackgroundEditionForLiveTurn(accountId: string): void {
   const key = accountId.trim();
@@ -348,6 +353,7 @@ async function fetchTmdbPathWithAccesses(
   pathAndQuery: string,
   accesses: readonly TmdbAccess[],
   fetchImpl: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<{ results?: TmdbListRawItem[] } | null> {
   if (accesses.length === 0) return null;
   const normalizedPath = pathAndQuery.replace(/^\/+/, "");
@@ -357,6 +363,7 @@ async function fetchTmdbPathWithAccesses(
   }
 
   for (const access of accesses) {
+    if (signal?.aborted) return null;
     const base = access.baseURL.replace(/\/+$/, "");
     const url = `${base}/${normalizedPath}`;
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -364,10 +371,11 @@ async function fetchTmdbPathWithAccesses(
       headers.Authorization = `Bearer ${access.readToken.trim()}`;
     }
     try {
+      const timeout = AbortSignal.timeout(TMDB_HOP_TIMEOUT_MS);
       const res = await fetchImpl(url, {
         method: "GET",
         headers,
-        signal: AbortSignal.timeout(TMDB_HOP_TIMEOUT_MS),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!res.ok) continue;
       const json = (await res.json()) as unknown;
@@ -1335,6 +1343,7 @@ export async function generateCueEdition(
       : getTmdbAccesses(getAccountScopedSettings(accountId, repo)).catch(() => [] as TmdbAccess[]),
   ]);
 
+  if (options.signal?.aborted) return emptyCueEdition();
   const stateFingerprint = computeCueEditionStateFingerprint({
     trackedStates,
     notifications: options.notifications,
@@ -1470,6 +1479,7 @@ export async function generateCueEdition(
     }
   }
 
+  if (options.signal?.aborted) return emptyCueEdition();
   const activeAngles =
     plannedAngles.length > 0
       ? plannedAngles
@@ -1524,6 +1534,7 @@ export async function generateCueEdition(
           `${seed.tmdbKind}/${seed.tmdbId}/recommendations?language=zh-CN&page=1`,
           accesses,
           fetchImpl,
+          options.signal,
         );
         return {
           tmdbKind: seed.tmdbKind,
@@ -1544,6 +1555,7 @@ export async function generateCueEdition(
           query.pathAndQuery,
           accesses,
           fetchImpl,
+          options.signal,
         );
         return {
           tmdbKind: query.tmdbKind,
@@ -1557,6 +1569,7 @@ export async function generateCueEdition(
     ];
 
     const rawBuckets = await Promise.all(tmdbCalls);
+    if (options.signal?.aborted) return emptyCueEdition();
 
     const filteredBuckets: EditionCandidateItem[][] = rawBuckets.map((bucket) => {
       const valid: EditionCandidateItem[] = [];
@@ -1721,6 +1734,7 @@ export async function generateCueEdition(
     }
   }
 
+  if (options.signal?.aborted) return emptyCueEdition();
   rawPickedItems ??= candidatePool.map(cand => asPick(cand, buildFallbackReason(cand)));
 
   // The model and TMDB can take seconds. Re-read once for the whole batch before applying
@@ -1780,6 +1794,12 @@ export async function generateCueEdition(
 
 const emptyCueEdition = (): StoredCueEdition => ({ generatedAt: new Date().toISOString(), stateFingerprint: "", source: "fallback", units: [] });
 
+/** A hold cancels the network work. If the final write has already started,
+ *  keep just that write visible to the updater until the database settles. */
+function saveCueEdition(repo: WorkflowRepository, accountId: string, edition: StoredCueEdition) {
+  return whileInFlight(() => repo.setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, JSON.stringify(edition)));
+}
+
 /**
  * Frozen cross-slice background hook (§0.2 / §3.5):
  * Checks if daily Shanghai issueDate / coarse library title-set / brain / skill / memory
@@ -1794,8 +1814,9 @@ export async function regenerateCueEditionIfDirty(
   if (!accountId || accountId === "acct_unauthenticated" || isDemoMode()) {
     return;
   }
+  const hold = updateHoldSignal();
   // 设置 → 自动选片推荐 off: zero reads of the library, zero model calls.
-  if (!(await readCueAutoRecommendations(repo, accountId))) return;
+  if (hold.aborted || !(await readCueAutoRecommendations(repo, accountId)) || hold.aborted) return;
 
   const [trackedStates, workspaceFiles, rawCached, rawDismissed] = await Promise.all([
     options?.trackedStates
@@ -1813,6 +1834,18 @@ export async function regenerateCueEditionIfDirty(
     nowIso: options?.nowIso,
   });
 
+  const fingerprint = currentFingerprint + ":" + computeCueEditionPreferenceFingerprint({ workspaceFiles });
+  const now = () => options?.nowIso ? Date.parse(options.nowIso) : Date.now();
+  let failures = editionFailures.get(repo);
+  if (!failures) {
+    failures = new Map();
+    editionFailures.set(repo, failures);
+  }
+  const failed = failures.get(accountId);
+  if (failed?.fingerprint === fingerprint && now() < failed.retryAt) return;
+  failures.delete(accountId);
+  const deferRetry = () => failures.set(accountId, { fingerprint, retryAt: now() + EDITION_RETRY_MS });
+
   const cached = parseStoredCueEdition(rawCached);
   if (cached && cached.source === "llm" && cached.stateFingerprint === currentFingerprint) {
     const validCached = reconcileCachedCueEditionForRead({
@@ -1828,27 +1861,31 @@ export async function regenerateCueEditionIfDirty(
     if (validCached) return;
   }
 
+  if (hold.aborted || options?.signal?.aborted) return;
   cancelBackgroundEditionForLiveTurn(accountId);
   const ctrl = new AbortController();
+  const signal = AbortSignal.any([ctrl.signal, hold, ...(options?.signal ? [options.signal] : [])]);
   activeEditionControllers.set(accountId, ctrl);
   try {
     // The switch may have been turned off while the cache was being checked.
-    if (ctrl.signal.aborted || !(await readCueAutoRecommendations(repo, accountId)) || ctrl.signal.aborted) return;
+    if (!(await readCueAutoRecommendations(repo, accountId)) || signal.aborted) return;
     const generated = await generateCueEdition({
       repo,
       accountId,
-      signal: ctrl.signal,
       ...options,
+      signal,
     });
 
-    if (!ctrl.signal.aborted && generated.units.length > 0 && generated.source === "llm" &&
-        await readCueAutoRecommendations(repo, accountId) && !ctrl.signal.aborted) {
-      await repo.setAccountSetting(
-        accountId,
-        CUE_FEED_EDITION_SETTING_KEY,
-        JSON.stringify(generated),
-      );
+    if (signal.aborted || !(await readCueAutoRecommendations(repo, accountId)) || signal.aborted) return;
+    if (generated.source !== "llm" || !generated.units.length) {
+      deferRetry();
+      return;
     }
+    await saveCueEdition(repo, accountId, generated);
+  } catch (error) {
+    if (signal.aborted) return;
+    deferRetry();
+    throw error;
   } finally {
     if (activeEditionControllers.get(accountId) === ctrl) {
       activeEditionControllers.delete(accountId);
@@ -1874,6 +1911,7 @@ export async function loadOrGenerateCueEdition(options: {
 }): Promise<StoredCueEdition> {
   const { repo, accountId } = options;
   const demo = isDemoMode();
+  const hold = updateHoldSignal();
   if (!demo && (!accountId || accountId === "acct_unauthenticated")) {
     return {
       generatedAt: new Date().toISOString(),
@@ -1932,12 +1970,13 @@ export async function loadOrGenerateCueEdition(options: {
 
   let bgCtrl: AbortController | null = null;
   // Re-check right before any TMDB / model work: the cache read above takes time.
-  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return emptyCueEdition();
+  if (!demo && (!(await readCueAutoRecommendations(repo, accountId)) || hold.aborted)) return emptyCueEdition();
   if (!demo && !options.forceRefresh) {
     cancelBackgroundEditionForLiveTurn(accountId);
     bgCtrl = new AbortController();
     activeEditionControllers.set(accountId, bgCtrl);
   }
+  const signal = bgCtrl ? AbortSignal.any([bgCtrl.signal, hold]) : hold;
   let generated: StoredCueEdition;
   try {
     generated = await generateCueEdition({
@@ -1953,7 +1992,7 @@ export async function loadOrGenerateCueEdition(options: {
       model: options.model,
       skipLlm: demo,
       nowIso: options.nowIso,
-      signal: bgCtrl?.signal,
+      signal,
       reloadFreshSnapshot: options.reloadFreshSnapshot,
     });
   } finally {
@@ -1963,14 +2002,12 @@ export async function loadOrGenerateCueEdition(options: {
   }
 
   // Switched off mid-generation: neither store nor show what was just generated.
-  if (!demo && !(await readCueAutoRecommendations(repo, accountId))) return emptyCueEdition();
+  if (!demo && (!(await readCueAutoRecommendations(repo, accountId)) || signal.aborted)) return emptyCueEdition();
 
   // Never resurrect a stale-preference or ungrounded `cached` row when regeneration produces 0 units!
   // Only persist grounded `"llm"` editions into `CUE_FEED_EDITION_SETTING_KEY`.
-  if (!demo && !bgCtrl?.signal.aborted && generated.units.length > 0 && generated.source === "llm") {
-    await repo
-      .setAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY, JSON.stringify(generated))
-      .catch(() => undefined);
+  if (!demo && generated.units.length > 0 && generated.source === "llm") {
+    await saveCueEdition(repo, accountId, generated).catch(() => undefined);
   }
 
   return generated;
