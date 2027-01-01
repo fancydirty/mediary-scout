@@ -44,9 +44,9 @@ const MAX_CANDIDATES_PER_SEED_IN_POOL = 3;
 
 const activeEditionControllers = new Map<string, AbortController>();
 const EDITION_RETRY_MS = 15 * 60_000;
-// One failed fingerprint per account. A fresh repository (including a test
-// fixture) starts clean, and a changed library, date or preference retries now.
-const editionFailures = new WeakMap<WorkflowRepository, Map<string, { fingerprint: string; retryAt: number }>>();
+// A null fingerprint means setup failed before the inputs could be read.
+// Other failures only defer retries for the same library, date and preferences.
+const editionFailures = new WeakMap<WorkflowRepository, Map<string, { fingerprint: string | null; retryAt: number }>>();
 
 export function cancelBackgroundEditionForLiveTurn(accountId: string): void {
   const key = accountId.trim();
@@ -1814,27 +1814,6 @@ export async function regenerateCueEditionIfDirty(
   if (!accountId || accountId === "acct_unauthenticated" || isDemoMode()) {
     return;
   }
-  const hold = updateHoldSignal();
-  // 设置 → 自动选片推荐 off: zero reads of the library, zero model calls.
-  if (hold.aborted || !(await readCueAutoRecommendations(repo, accountId)) || hold.aborted) return;
-
-  const [trackedStates, workspaceFiles, rawCached, rawDismissed] = await Promise.all([
-    options?.trackedStates
-      ? Promise.resolve(options.trackedStates)
-      : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    loadCueWorkspace(repo, accountId),
-    repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
-    repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null),
-  ]);
-
-  const currentFingerprint = computeCueEditionStateFingerprint({
-    trackedStates,
-    notifications: options?.notifications,
-    workspaceFiles,
-    nowIso: options?.nowIso,
-  });
-
-  const fingerprint = currentFingerprint + ":" + computeCueEditionPreferenceFingerprint({ workspaceFiles });
   const now = () => options?.nowIso ? Date.parse(options.nowIso) : Date.now();
   let failures = editionFailures.get(repo);
   if (!failures) {
@@ -1842,31 +1821,52 @@ export async function regenerateCueEditionIfDirty(
     editionFailures.set(repo, failures);
   }
   const failed = failures.get(accountId);
-  if (failed?.fingerprint === fingerprint && now() < failed.retryAt) return;
-  failures.delete(accountId);
+  if (failed?.fingerprint === null && now() < failed.retryAt) return;
+  let fingerprint: string | null = null;
   const deferRetry = () => failures.set(accountId, { fingerprint, retryAt: now() + EDITION_RETRY_MS });
 
-  const cached = parseStoredCueEdition(rawCached);
-  if (cached && cached.source === "llm" && cached.stateFingerprint === currentFingerprint) {
-    const validCached = reconcileCachedCueEditionForRead({
-      cached,
-      workspaceFiles,
+  const ctrl = new AbortController();
+  const signal = AbortSignal.any([ctrl.signal, updateHoldSignal(), ...(options?.signal ? [options.signal] : [])]);
+  try {
+    // 设置 → 自动选片推荐 off: zero reads of the library, zero model calls.
+    if (signal.aborted || !(await readCueAutoRecommendations(repo, accountId)) || signal.aborted) return;
+
+    const [trackedStates, workspaceFiles, rawCached, rawDismissed] = await Promise.all([
+      options?.trackedStates ?? repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+      loadCueWorkspace(repo, accountId),
+      repo.getAccountSetting(accountId, CUE_FEED_EDITION_SETTING_KEY).catch(() => null),
+      repo.getAccountSetting(accountId, CUE_FEED_DISMISSED_SETTING_KEY).catch(() => null),
+    ]);
+    if (signal.aborted) return;
+
+    const currentFingerprint = computeCueEditionStateFingerprint({
       trackedStates,
-      libraryEntries: options?.libraryEntries,
-      progressRows: options?.progressRows ?? await repo.listPlaybackProgress?.(accountId),
-      rawDismissed,
       notifications: options?.notifications,
+      workspaceFiles,
       nowIso: options?.nowIso,
     });
-    if (validCached) return;
-  }
+    fingerprint = currentFingerprint + ":" + computeCueEditionPreferenceFingerprint({ workspaceFiles });
+    if (failed?.fingerprint === fingerprint && now() < failed.retryAt) return;
+    failures.delete(accountId);
 
-  if (hold.aborted || options?.signal?.aborted) return;
-  cancelBackgroundEditionForLiveTurn(accountId);
-  const ctrl = new AbortController();
-  const signal = AbortSignal.any([ctrl.signal, hold, ...(options?.signal ? [options.signal] : [])]);
-  activeEditionControllers.set(accountId, ctrl);
-  try {
+    const cached = parseStoredCueEdition(rawCached);
+    if (cached && cached.source === "llm" && cached.stateFingerprint === currentFingerprint) {
+      const validCached = reconcileCachedCueEditionForRead({
+        cached,
+        workspaceFiles,
+        trackedStates,
+        libraryEntries: options?.libraryEntries,
+        progressRows: options?.progressRows ?? await repo.listPlaybackProgress?.(accountId),
+        rawDismissed,
+        notifications: options?.notifications,
+        nowIso: options?.nowIso,
+      });
+      if (validCached) return;
+    }
+
+    if (signal.aborted) return;
+    cancelBackgroundEditionForLiveTurn(accountId);
+    activeEditionControllers.set(accountId, ctrl);
     // The switch may have been turned off while the cache was being checked.
     if (!(await readCueAutoRecommendations(repo, accountId)) || signal.aborted) return;
     const generated = await generateCueEdition({

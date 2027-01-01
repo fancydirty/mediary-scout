@@ -802,6 +802,43 @@ describe("edition — daily Shanghai cadence, two-step auteur curation, hard div
     expect(await repo.getAccountSetting("acct_1", CUE_FEED_EDITION_SETTING_KEY)).toBeNull();
   });
 
+  it("backs off before reading settings or the library for 15 minutes after a setup failure, per repository and account", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const settings = vi.spyOn(repo, "getAccountSetting");
+    const list = vi.spyOn(repo, "listTrackedSeasonStates").mockRejectedValue(new Error("library unavailable"));
+    const refresh = (nowIso: string, account = "acct_1") => regenerateCueEditionIfDirty(repo, account, { nowIso });
+    await expect(refresh("2026-12-03T10:00:00Z")).rejects.toThrow("library unavailable");
+    settings.mockClear();
+    await refresh("2026-12-03T10:00:03Z");
+    await refresh("2026-12-03T10:14:59Z");
+    expect(settings).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(1);
+
+    await expect(refresh("2026-12-03T10:14:59Z", "acct_2")).rejects.toThrow("library unavailable");
+    const other = new InMemoryWorkflowRepository();
+    vi.spyOn(other, "listTrackedSeasonStates").mockRejectedValue(new Error("other library"));
+    await expect(regenerateCueEditionIfDirty(other, "acct_1", { nowIso: "2026-12-03T10:14:59Z" })).rejects.toThrow("other library");
+    await expect(refresh("2026-12-03T10:15:00Z")).rejects.toThrow("library unavailable");
+    expect(list).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["hold", "caller"])("retries setup immediately if a %s cancellation coincides with a read error", async source => {
+    const repo = new InMemoryWorkflowRepository();
+    const ctrl = new AbortController();
+    const list = vi.spyOn(repo, "listTrackedSeasonStates").mockImplementationOnce(async () => {
+      if (source === "hold") setUpdateHold(Date.now());
+      else ctrl.abort();
+      throw new Error("cancelled read");
+    }).mockRejectedValueOnce(new Error("retried"));
+    try {
+      await regenerateCueEditionIfDirty(repo, "acct_1", { signal: ctrl.signal });
+    } finally {
+      clearUpdateHold();
+    }
+    await expect(regenerateCueEditionIfDirty(repo, "acct_1")).rejects.toThrow("retried");
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
   it("backs off thrown generation errors without caching a degraded edition", async () => {
     const repo = new InMemoryWorkflowRepository();
     const fetchImpl = vi.fn(async () => Response.json({ results: [
