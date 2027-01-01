@@ -26,15 +26,25 @@ Traditional acquisition bots dump files onto cloud drives and leave playback to 
 
 ---
 
-## Mediary 2.0 Screenshots
+## Mediary 2.0 App Screenshots
 
 <p align="center">
-  <img src="https://updates.mediaryscout.app/press/mediary-2-hero.png" alt="Mediary 2.0 library poster wall and direct playback across devices" width="100%">
+  <img src="docs/images/desktop-library.png" alt="Mediary 2.0 Desktop library poster wall and cross-device Continue Watching" width="100%">
 </p>
 
-| Find a title, pick a version, or replace one episode with Cue | Manage six cloud drives and schedule checks for new episodes |
+| Show details, multi-drive releases & direct episode playback | Cue AI companion with live web research & one-click acquisition |
 |:---:|:---:|
-| ![Choosing a release and replacing an episode in a chat with Cue](https://updates.mediaryscout.app/press/mediary-2-cue.png) | ![Connected drives and the episode check schedule](https://updates.mediaryscout.app/press/mediary-2-multidrive-patrol.png) |
+| ![Desktop show details modal with episodes and cloud-drive releases](docs/images/desktop-detail.png) | ![Desktop Cue live recommendation cards with web grounding](docs/images/desktop-cue.png) |
+
+| Episode tracking & multi-drive arrival calendar | Android TV living-room cinema (real device) |
+|:---:|:---:|
+| ![Desktop episode tracking feed and arrival calendar](docs/images/desktop-feed.png) | ![Android TV living-room home screen on Sony BRAVIA](docs/images/tv-home.png) |
+
+### Android Mobile App (Real Device)
+
+| Library & Continue Watching | Show Details & Episodes | Cue AI Companion |
+|:---:|:---:|:---:|
+| <img src="docs/images/mobile-library.png" alt="Android mobile library poster wall" width="240"> | <img src="docs/images/mobile-detail.png" alt="Android mobile show details" width="240"> | <img src="docs/images/mobile-cue.png" alt="Android mobile Cue AI companion" width="240"> |
 
 ## Install & Direct Downloads
 

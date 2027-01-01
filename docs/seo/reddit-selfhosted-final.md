@@ -22,4 +22,4 @@ If you already manage media on several cloud drives, feedback on the library and
 
 ## Suggested screenshot
 
-`docs/images/library.png` — the unified library and per-episode progress.
+`docs/images/desktop-library.png` — the unified library and per-episode progress.

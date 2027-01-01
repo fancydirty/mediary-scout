@@ -26,15 +26,25 @@
 
 ---
 
-## 巡影 2.0 截图
+## 巡影 2.0 实机界面
 
 <p align="center">
-  <img src="https://updates.mediaryscout.app/press/mediary-2-hero.png" alt="巡影 2.0 的片库海报墙与跨端直连播放" width="100%">
+  <img src="docs/images/desktop-library.png" alt="巡影 2.0 桌面端片库海报墙与跨端续播进度" width="100%">
 </p>
 
-| 和影伴 Cue 聊剧情、挑版本、给单集换源 | 统一管理六大网盘，定时巡检追更 |
+| 作品详情、多盘版本与分集直连播放 | 影伴 Cue 联网查证推荐与一键获取 |
 |:---:|:---:|
-| ![在 Cue 对话中找片、选版与更换单集片源](https://updates.mediaryscout.app/press/mediary-2-cue.png) | ![网盘连接与追更巡检排期](https://updates.mediaryscout.app/press/mediary-2-multidrive-patrol.png) |
+| ![桌面端作品详情与分集剧照](docs/images/desktop-detail.png) | ![影伴 Cue 实时联网推荐片单与一键获取](docs/images/desktop-cue.png) |
+
+| 追更与入库动态日历（多盘自动补齐） | Android TV 客厅大屏首页（实机截图） |
+|:---:|:---:|
+| ![桌面端追更与入库动态日历](docs/images/desktop-feed.png) | ![Android TV 客厅大屏实机界面](docs/images/tv-home.png) |
+
+### Android 手机端实机界面
+
+| 移动片库与续播 | 作品详情与分集 | 随身影伴 Cue |
+|:---:|:---:|:---:|
+| <img src="docs/images/mobile-library.png" alt="Android 手机端片库海报墙" width="240"> | <img src="docs/images/mobile-detail.png" alt="Android 手机端作品详情" width="240"> | <img src="docs/images/mobile-cue.png" alt="Android 手机端影伴 Cue" width="240"> |
 
 ## 安装与下载
 
