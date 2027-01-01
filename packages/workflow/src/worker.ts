@@ -858,7 +858,9 @@ async function completedSeasonProbes(repository: WorkflowRepository, all: Tracke
       const last = data?.lastEpisodeToAir;
       const grew = data?.seasonSummaries?.some(s => s.seasonNumber === n && s.totalEpisodes > row.season.totalEpisodes) ||
         (last?.seasonNumber === n && last.episodeNumber > row.season.totalEpisodes);
-      if (!grew && (isTmdbSeriesStatusEnded(data?.status) || data?.seasonSummaries?.some(s => s.seasonNumber > n))) continue;
+      // Cached summaries omit next_episode_to_air. A later season may have
+      // been announced while this one is still releasing episodes.
+      if (!grew && isTmdbSeriesStatusEnded(data?.status)) continue;
       selected.add(row);
     }
   }
@@ -1010,10 +1012,19 @@ async function patrolTrackedState(args: {
       }
     }
 
+    const probePaused = () => input.isPatrolPaused?.({
+      accountId: state.accountId, tmdbId: state.title.tmdbId, mediaType: state.title.type, recheck: true,
+    });
     // A probe is metadata-only unless TMDB shows a continuation or a larger
     // schedule. Reopen before reservation so even a failed acquisition retries.
     if (args.probe) {
-      if (!live || (live.broadcastStatus !== "ongoing" && live.totalEpisodes <= season.totalEpisodes)) return null;
+      if (!live) return null;
+      if (live.broadcastStatus !== "ongoing" && live.totalEpisodes <= season.totalEpisodes) {
+        if (live.broadcastStatus === "ended" && !await probePaused() && input.mayStartRun?.() !== false) {
+          await input.repository.confirmCompletedSeasonEnd(state);
+        }
+        return null;
+      }
       season = { ...season, status: "active" };
     }
 
@@ -1074,9 +1085,7 @@ async function patrolTrackedState(args: {
       input.staleActiveRunTimeoutMs,
     );
 
-    if (args.probe && await input.isPatrolPaused?.({
-      accountId: state.accountId, tmdbId: state.title.tmdbId, mediaType: state.title.type, recheck: true,
-    })) return null;
+    if (args.probe && await probePaused()) return null;
     if (input.mayStartRun && !input.mayStartRun()) {
       return { trackedSeasonId: season.id, status: "skipped_active" };
     }

@@ -93,6 +93,21 @@ describe("getInProgressTitles", () => {
     expect(seasonBroadcastCounts(view!.seasons[0]!, "2026-09-27").coverage.status).toBe("active");
   });
 
+  it("keeps the broadcast status when previewing a series before tracking it", async ({ onTestFinished }) => {
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    const { InMemoryJsonCache } = await import("./tmdb-cache");
+    const read = vi.spyOn(InMemoryJsonCache.prototype, "getJson").mockResolvedValueOnce({
+      title: title(889, "Weekly"), keyword: "Weekly",
+      seasons: [{ seasonNumber: 1, totalEpisodes: 5, latestAiredEpisode: 5, broadcastStatus: "ongoing" }],
+    });
+    onTestFinished(() => { read.mockRestore(); vi.unstubAllEnvs(); });
+    expect(await hub.getTitleHubView(889)).toMatchObject({
+      aggregate: "untracked",
+      seasons: [{ tracked: false, status: null, broadcastStatus: "ongoing", latestAiredEpisode: 5 }],
+    });
+  });
+
   it("keeps a movie and series with the same numeric TMDB id separate in the library and queue", async () => {
     const show = title(40, "同名剧");
     const film = { ...title(40, "同名电影"), id: "tmdb_movie_40", type: "movie" as const };

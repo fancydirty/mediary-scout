@@ -3547,15 +3547,22 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       s.episodes.filter((ep) => ep.obtained).length;
     const patrolWorkKey = (acct: string, drive: string | null | undefined, titleKey: string) =>
       JSON.stringify([acct, drive ?? "", titleKey]);
+    const canWritePatrol = async ({ accountId = DEFAULT_ACCOUNT_ID, connectedStorageId = null, title }:
+      { accountId?: string; connectedStorageId?: string | null; title: MediaTitle }) =>
+      mayStartPatrolWork() && !await isMediarySyncAcquisitionHeldByPeer(accountId, connectedStorageId,
+        { mediaType: title.type, tmdbId: title.tmdbId, candidateId: "", title: title.title }) && mayStartPatrolWork();
     const patrolRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
       get(target, prop) {
+        if (prop === "confirmCompletedSeasonEnd") {
+          return async (state: TrackedStateItem) => {
+            if (await canWritePatrol(state)) await target.confirmCompletedSeasonEnd(state);
+          };
+        }
         if (prop === "reserveWorkflowRun") {
           // Replacement requests and janitor recovery also reserve runs, and
           // may have awaited more reads since their last scheduling check.
           return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) => {
-            if (!mayStartPatrolWork() || await isMediarySyncAcquisitionHeldByPeer(arg.accountId ?? DEFAULT_ACCOUNT_ID,
-              arg.connectedStorageId ?? null, { mediaType: arg.title.type, tmdbId: arg.title.tmdbId, candidateId: "", title: arg.title.title }) ||
-              !mayStartPatrolWork()) return { status: "not_tracked" as const };
+            if (!await canWritePatrol(arg)) return { status: "not_tracked" as const };
             return target.reserveWorkflowRun(arg);
           };
         }

@@ -597,6 +597,7 @@ export async function getTitleHubView(
         seasonNumber,
         totalEpisodes: targetSeason.totalEpisodes,
         latestAiredEpisode: targetSeason.latestAiredEpisode,
+        ...(targetSeason.broadcastStatus && { broadcastStatus: targetSeason.broadcastStatus }),
         tracked: false,
         status: null,
         obtainedCount: 0,

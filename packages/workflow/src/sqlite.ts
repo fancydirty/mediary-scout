@@ -1477,6 +1477,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    if (season.status !== "completed") return;
+    this.db.prepare(`UPDATE tracked_seasons SET payload = json_set(payload, '$.broadcastStatus', 'ended')
+      WHERE id = ? AND account_id = ? AND connected_storage_id = ? AND json(payload) = ?`)
+      .run(season.id, accountId, connectedStorageId ?? UNSCOPED_STORAGE, JSON.stringify(season));
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg?: ScopeArg,

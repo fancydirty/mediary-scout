@@ -39,6 +39,48 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("saves a confirmed legacy ending once without a new run, file changes or notification", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      seed.season.latestAiredEpisode = 2;
+      seed.episodes[1] = { ...seed.episodes[1]!, airStatus: "aired", obtained: true, verifiedFileIds: ["file_2"] };
+      await repository.saveWorkflowRunSnapshot(seed);
+      const before = (await repository.listAllTrackedSeasonStates())[0]!;
+      let calls = 0;
+      const patrol = (day: number) => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        createWorkflowRunId: () => { throw new Error("a metadata-only probe must not start a run"); },
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus: "ended" }; },
+      });
+      expect(await patrol(12)).toEqual([]);
+      expect(await repository.listAllTrackedSeasonStates()).toEqual([
+        { ...before, season: { ...before.season, broadcastStatus: "ended" } },
+      ]);
+      expect(await patrol(25)).toEqual([]);
+      expect(calls).toBe(1);
+      expect(await repository.listNotifications()).toEqual([]);
+    });
+
+    it("discards a late ending after a drive's season changed or was untracked", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      const scope = { accountId: "acct_default", connectedStorageId: "drive_a" };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope });
+      const prior = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      const expanded = { ...seed.season, totalEpisodes: 3 };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope, season: expanded });
+      await repository.confirmCompletedSeasonEnd(prior);
+      const current = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      expect(current.season).toEqual(expanded);
+      await repository.untrackTitle(seed.title.tmdbId, scope, "tv");
+      await repository.confirmCompletedSeasonEnd(current);
+      expect(await repository.getTrackedSeasonState(seed.season.id, scope)).toBeNull();
+    });
+
     it("recovers old completion, retains broadcast evidence and closes only after the actual finale", async () => {
       const repository = await fresh();
       const { title, season, workflowRun } = workflowPersistenceFixture();
