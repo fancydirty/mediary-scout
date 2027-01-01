@@ -50,7 +50,7 @@ import {
 } from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { PLAYBACK_TICKS_PER_SECOND, hasPlaybackResume } from "./playback-thresholds.js";
-import { writePlaybackReport } from "./playback-report.js";
+import { withPlaybackTitle, writePlaybackReport } from "./playback-report.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
@@ -475,8 +475,7 @@ interface CatalogEpisode {
   runtimeMinutes: number | null;
   stillPath: string | null;
   communityRating: number | null;
-  posterPath: string | null;
-  backdropPath: string | null;
+  seriesImages: ReturnType<typeof imageTagsFor>;
   copies: PlayableCopy[];
   recordedAt: string;
   progress: PlaybackProgress | null;
@@ -492,6 +491,7 @@ interface CatalogSeason {
   name: string;
   overview: string | null;
   airDate: string | null;
+  seriesImages: ReturnType<typeof imageTagsFor>;
   posterPath: string | null;
   backdropPath: string | null;
   episodes: CatalogEpisode[];
@@ -1107,6 +1107,7 @@ async function loadAccountCatalog(
     // TV or Anime
     const mediaType: "tv" | "anime" = title.type === "anime" ? "anime" : "tv";
     const seriesId = buildEmbyItemId({ kind: "series", mediaType, tmdbId: title.tmdbId });
+    const seriesImages = imageTagsFor(title.posterPath, title.backdropPath);
     const seriesEnrichment =
       enrichmentByKey.get(tmdbEnrichmentCacheKey({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber: 0 }))
         ?.titleData ?? null;
@@ -1192,8 +1193,7 @@ async function loadAccountCatalog(
           runtimeMinutes: epEnrich?.runtimeMinutes ?? seriesEnrichment?.runtimeMinutes ?? null,
           stillPath: epEnrich?.stillPath ?? null,
           communityRating: epEnrich?.voteAverage ?? null,
-          posterPath: title.posterPath ?? null,
-          backdropPath: title.backdropPath ?? null,
+          seriesImages,
           copies,
           recordedAt: epRecordedAt,
           progress: progressMap.get(`${mediaType}::${title.tmdbId}::${seasonNumber}::${epNum}`) ?? null,
@@ -1214,6 +1214,7 @@ async function loadAccountCatalog(
         name: seasonEnrichment?.name || `第 ${seasonNumber} 季`,
         overview: seasonEnrichment?.overview || null,
         airDate: seasonEnrichment?.airDate ?? null,
+        seriesImages,
         posterPath: seasonEnrichment?.posterPath ?? title.posterPath ?? null,
         backdropPath: title.backdropPath ?? null,
         episodes,
@@ -1682,6 +1683,10 @@ function buildUserDataDto(progress: PlaybackProgress | null, unplayedItemCount?:
   };
 }
 
+function folderUserData(episodeCount: number, unplayedCount: number) {
+  return { ...buildUserDataDto(null, unplayedCount), Played: episodeCount > 0 && unplayedCount === 0 };
+}
+
 const SAFE_TMDB_IMAGE_PATH_RE = /^\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$/i;
 
 /** Mint a stateless, self-contained, HMAC-authenticated TMDB image tag bound to an explicit
@@ -1854,6 +1859,15 @@ function imageTagsFor(posterPath: string | null | undefined, backdropPath: strin
   return { ImageTags, BackdropImageTags };
 }
 
+function parentSeriesImages({ seriesId, seriesImages }: CatalogSeason | CatalogEpisode) {
+  const { ImageTags: { Primary, Thumb }, BackdropImageTags } = seriesImages;
+  return {
+    ...(Primary ? { SeriesPrimaryImageTag: Primary } : {}),
+    ...(Thumb ? { ParentThumbImageTag: Thumb, ParentThumbItemId: seriesId } : {}),
+    ...(BackdropImageTags.length ? { ParentBackdropImageTags: BackdropImageTags, ParentBackdropItemId: seriesId } : {}),
+  };
+}
+
 function buildLibraryDto(
   library: "movies" | "tv" | "anime",
   dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
@@ -1976,13 +1990,7 @@ function buildSeriesDto(
     RecursiveItemCount: allEpisodes.length,
     ...buildCinemaMetadataFields(series.enrichment, dtoCtx),
     ...images,
-    UserData: {
-      PlaybackPositionTicks: 0,
-      PlayCount: 0,
-      IsFavorite: false,
-      Played: allEpisodes.length > 0 && unplayedCount === 0,
-      UnplayedItemCount: unplayedCount,
-    },
+    UserData: folderUserData(allEpisodes.length, unplayedCount),
   };
 }
 
@@ -2004,13 +2012,8 @@ function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string,
     ...(season.airDate ? { PremiereDate: `${season.airDate.slice(0, 10)}T00:00:00.000Z` } : {}),
     DateCreated: season.recordedAt || undefined,
     ...images,
-    UserData: {
-      PlaybackPositionTicks: 0,
-      PlayCount: 0,
-      IsFavorite: false,
-      Played: season.episodes.length > 0 && unplayedCount === 0,
-      UnplayedItemCount: unplayedCount,
-    },
+    ...parentSeriesImages(season),
+    UserData: folderUserData(season.episodes.length, unplayedCount),
   };
 }
 
@@ -2023,13 +2026,10 @@ function buildEpisodeDto(
   // Prefer the episode's own 16:9 TMDB still as Primary + Thumb artwork when available.
   const images = episode.stillPath
     ? {
-        ImageTags: {
-          Primary: imageTagHash(episode.stillPath),
-          Thumb: imageTagHash(episode.stillPath),
-        },
-        BackdropImageTags: episode.backdropPath ? [imageTagHash(episode.backdropPath)] : [],
+        ImageTags: imageTagsFor(episode.stillPath, null).ImageTags,
+        BackdropImageTags: episode.seriesImages.BackdropImageTags,
       }
-    : imageTagsFor(episode.posterPath, episode.backdropPath);
+    : episode.seriesImages;
   const mediaSources = episode.copies.map((c) =>
     buildMediaSourceDto(
       episode.id,
@@ -2073,6 +2073,7 @@ function buildEpisodeDto(
       : undefined,
     CanDownload: true,
     ...images,
+    ...parentSeriesImages(episode),
     MediaSources: mediaSources,
     UserData: buildUserDataDto(episode.progress),
   };
@@ -3752,7 +3753,11 @@ async function handlePlaybackReport(
 ): Promise<VirtualEmbyResult> {
   const empty = { kind: "empty", status: 204 } as const;
   const repo = ctx.repository;
-  if (!repo.upsertPlaybackProgress || (!repo.getPlaybackProgress && !repo.listPlaybackProgress)) return empty;
+  const manual = phase === "mark";
+  const unsupported = { kind: "json", status: 501, body: { error: "Playback progress is not supported" } } as const;
+  if (!repo.upsertPlaybackProgress || (!repo.getPlaybackProgress && !repo.listPlaybackProgress)) {
+    return manual ? unsupported : empty;
+  }
   const body = isRecord(req.body) ? req.body : {};
   // The legacy PlayingItems API sends the same fields as query parameters.
   const field = (name: string) => {
@@ -3762,9 +3767,31 @@ async function handlePlaybackReport(
   const flag = (name: string) => field(name) === true || field(name) === "true";
   const itemId = pathItemId ?? String(field("ItemId") ?? "").trim();
   const ref = parseEmbyItemId(itemId);
-  const manual = phase === "mark";
+  const unknown = { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } as const;
+  if (manual && (ref?.kind === "series" || ref?.kind === "season")) {
+    const title = { accountId, tmdbId: ref.tmdbId, mediaType: ref.mediaType };
+    const signal = ctx.playbackSignal;
+    return withPlaybackTitle(signal ?? repo, title, async () => {
+      signal?.throwIfAborted();
+      if (!repo.markPlaybackEpisodes || !repo.listPlaybackProgress) return unsupported;
+      // Recheck visibility instead of authorizing a write from the short-lived browse cache.
+      // episodeById already merges copies by the canonical account-scoped item ID.
+      const catalog = await loadAccountCatalog(repo, accountId, { allowProxyStreams: ctx.allowProxyStreams ?? true });
+      const targets = [...catalog.episodeById.values()]
+        .filter(ep => (ref.kind === "series" ? ep.seriesId : ep.seasonId) === itemId)
+        .map(({ seasonNumber, episodeNumber }) => ({ seasonNumber, episodeNumber }));
+      signal?.throwIfAborted();
+      if (!targets.length) return unknown;
+      const played = req.method.toUpperCase() === "POST";
+      await repo.markPlaybackEpisodes({ ...title, targets, played, now: nowIso, source: "emby" });
+      signal?.throwIfAborted();
+      ctx.catalogCache?.invalidate(accountId);
+      ctx.onProgressBoundary?.(accountId);
+      return { kind: "json", status: 200, body: folderUserData(targets.length, played ? 0 : targets.length) };
+    });
+  }
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
-    return manual ? { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } : empty;
+    return manual ? unknown : empty;
   }
   const item = { accountId, tmdbId: ref.tmdbId, mediaType: ref.kind === "movie" ? "movie" as const : ref.mediaType,
     seasonNumber: ref.kind === "movie" ? 1 : ref.seasonNumber,

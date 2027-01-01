@@ -16,6 +16,27 @@ export type PlaybackReceipt = Omit<PlaybackProgress, "accountId" | "resetAt"> & 
 };
 export type PlaybackReportEvent = "start" | "timeupdate" | "pause" | "seek" | "close" | "ended" | "stopped" | "mark";
 export type PlaybackReportSource = "web" | "emby";
+export type PlaybackEpisodeMark = Title & {
+  mediaType: "tv" | "anime";
+  targets: ReadonlyArray<Pick<Item, "seasonNumber" | "episodeNumber">>;
+  source: PlaybackReportSource;
+  played: boolean;
+  now: string;
+};
+
+/** One generation change per episode, even if a catalog lists several copies. */
+export function distinctPlaybackEpisodes(targets: PlaybackEpisodeMark["targets"]) {
+  const episodes = new Map<string, { seasonNumber: number; episodeNumber: number }>();
+  for (const { seasonNumber, episodeNumber } of targets) {
+    if (!Number.isSafeInteger(seasonNumber) || seasonNumber < 0 ||
+        !Number.isSafeInteger(episodeNumber) || episodeNumber < 1) {
+      throw new Error("Invalid playback episode");
+    }
+    episodes.set(`${seasonNumber}:${episodeNumber}`, { seasonNumber, episodeNumber });
+  }
+  return [...episodes.values()];
+}
+
 export type PlaybackReportWriteInput = {
   item: Item;
   source: PlaybackReportSource;

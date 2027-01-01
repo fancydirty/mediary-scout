@@ -5,9 +5,11 @@ export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -2780,6 +2782,40 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           [...filterParams, input.now],
         );
       }
+    });
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    const targets = distinctPlaybackEpisodes(input.targets);
+    const { accountId, tmdbId, mediaType, source, played, now } = input;
+    if (!targets.length) return;
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      const titleKey = playbackTitleLockKey(accountId, "tv", tmdbId);
+      await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+      // Zip the arrays so a sparse selection cannot turn into a season × episode cross product.
+      const params = [accountId, tmdbId, targets.map(t => t.seasonNumber), targets.map(t => t.episodeNumber), now];
+      const selected = "unnest($3::int[], $4::int[]) AS selected(season, episode)";
+      await client.query(`
+        INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number,
+          position_ticks, duration_ticks, played, play_count, last_played_at)
+        SELECT $1, $2, $6, season, episode, 0, 0, $7::boolean, $7::boolean::int, $5 FROM ${selected}
+        ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+          position_ticks = 0, played = excluded.played, last_played_at = excluded.last_played_at,
+          play_count = playback_progress.play_count + CASE WHEN excluded.played AND NOT playback_progress.played THEN 1 ELSE 0 END`,
+        [...params, mediaType, played]);
+      await client.query(`
+        UPDATE playback_writer_sessions SET retired = true, updated_at = $5 FROM ${selected}
+        WHERE account_id = $1 AND media_namespace = 'tv' AND tmdb_id = $2
+          AND season_number = season AND episode_number = episode AND NOT retired`, params);
+      await client.query(`
+        INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number,
+          source, session_id, generation, terminal, resumed, updated_at)
+        SELECT $1, 'tv', $2, season, episode, $6, '', 1, true, false, $5 FROM ${selected}
+        ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET
+          source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
+          terminal = true, resumed = false, last_receipt_json = NULL, updated_at = excluded.updated_at`,
+        [...params, source]);
     });
   }
 

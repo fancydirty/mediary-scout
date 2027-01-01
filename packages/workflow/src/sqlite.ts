@@ -4,9 +4,11 @@ import { siblingSchedule } from "./season-sync.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -2885,6 +2887,37 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         this.db.prepare(
           `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? WHERE ${whereSql}`,
         ).run(input.now, ...filterParams);
+      }
+    }).immediate();
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    const targets = distinctPlaybackEpisodes(input.targets);
+    const { accountId, tmdbId, mediaType, source, now } = input;
+    const played = Number(input.played);
+    this.db.transaction(() => {
+      const progress = this.db.prepare(`
+        INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number,
+          position_ticks, duration_ticks, played, play_count, last_played_at)
+        VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+        ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+          position_ticks = 0, played = excluded.played, last_played_at = excluded.last_played_at,
+          play_count = playback_progress.play_count + CASE WHEN excluded.played AND NOT playback_progress.played THEN 1 ELSE 0 END`);
+      const retire = this.db.prepare(`
+        UPDATE playback_writer_sessions SET retired = 1, updated_at = ?
+        WHERE account_id = ? AND media_namespace = 'tv' AND tmdb_id = ?
+          AND season_number = ? AND episode_number = ? AND retired = 0`);
+      const writer = this.db.prepare(`
+        INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number,
+          source, session_id, generation, terminal, resumed, updated_at)
+        VALUES (?, 'tv', ?, ?, ?, ?, '', 1, 1, 0, ?)
+        ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET
+          source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
+          terminal = 1, resumed = 0, last_receipt_json = NULL, updated_at = excluded.updated_at`);
+      for (const { seasonNumber, episodeNumber } of targets) {
+        progress.run(accountId, tmdbId, mediaType, seasonNumber, episodeNumber, played, played, now);
+        retire.run(now, accountId, tmdbId, seasonNumber, episodeNumber);
+        writer.run(accountId, tmdbId, seasonNumber, episodeNumber, source, now);
       }
     }).immediate();
   }

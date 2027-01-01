@@ -40,9 +40,12 @@ import {
 } from "./domain.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  playbackWriterKeyString,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -821,6 +824,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
   /** Atomically lock/validate the durable local playback writer and persist progress + session state. */
   commitPlaybackReport?(report: PlaybackReportWriteInput): Promise<PlaybackReportResult>;
+  /** Atomically mark and retire writers for exactly these episodes, for either played state. */
+  markPlaybackEpisodes?(input: PlaybackEpisodeMark): Promise<void>;
   /** Retire active local playback writer sessions for one item (or entire TV/anime title) after external sync/manual bulk updates. */
   invalidatePlaybackWriters?(input: {
     accountId: string;
@@ -2085,6 +2090,37 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         });
       }
     }
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    const { accountId, mediaType, tmdbId, played, source, now } = input;
+    // Stage all changes before publishing any of them, without yielding to another writer.
+    const rows = new Map<string, PlaybackProgress>();
+    const writers = new Map<string, PlaybackWriterRecord>();
+    for (const target of distinctPlaybackEpisodes(input.targets)) {
+      const item = { accountId, mediaType, tmdbId, ...target };
+      const key = playbackProgressKey(item);
+      const existing = this.playbackProgress.get(key);
+      const wkey = normalizePlaybackWriterKey(item);
+      const writerKey = playbackWriterKeyString(wkey);
+      const writer = this.playbackWriters.get(writerKey);
+      rows.set(key, {
+        ...item, positionTicks: 0, durationTicks: existing?.durationTicks ?? 0, played,
+        playCount: (existing?.playCount ?? 0) + Number(played && !existing?.played),
+        lastPlayedAt: now, ...(existing?.resetAt == null ? {} : { resetAt: existing.resetAt }),
+      });
+      writers.set(writerKey, {
+        ...wkey, source, sessionId: "", generation: (writer?.generation ?? 0) + 1, lastOrder: null,
+        terminal: true, resumed: false, lastReceiptJson: null, updatedAt: now,
+      });
+    }
+    for (const [key, session] of this.playbackWriterSessions) {
+      if (!session.retired && writers.has(playbackWriterKeyString(session))) {
+        this.playbackWriterSessions.set(key, { ...session, retired: true, updatedAt: now });
+      }
+    }
+    for (const [key, row] of rows) this.playbackProgress.set(key, row);
+    for (const [key, writer] of writers) this.playbackWriters.set(key, writer);
   }
 
   async markTitlePlaybackProgress(input: {

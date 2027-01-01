@@ -1,4 +1,4 @@
-import { afterAll, describe, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import pg from "pg";
 import { createPostgresWorkflowRepositorySync } from "../src/postgres.js";
 import { runRepositoryContract } from "./repository-contract.js";
@@ -176,5 +176,27 @@ if (!harness) {
       await truncateAll();
       return repository;
     },
+  });
+
+  it("rolls back the whole episode mark if the writer upsert fails after retiring sessions", async () => {
+    const title = { accountId: "acct_default", tmdbId: 13991, mediaType: "anime" as const };
+    const first = { seasonNumber: 1, episodeNumber: 1 };
+    const now = "2026-11-22T00:00:00.000Z";
+    const heartbeat = { item: { ...title, ...first }, source: "emby", event: "timeupdate",
+      session: "live", order: 1, positionSeconds: 120, durationSeconds: 1800, now } as const;
+    await repository.commitPlaybackReport(heartbeat);
+    const before = await repository.listPlaybackProgress(title.accountId);
+    await resetPool.query(`ALTER TABLE playback_writers ADD CONSTRAINT fail_second
+      CHECK (tmdb_id <> 13991 OR episode_number <> 2) NOT VALID`);
+    try {
+      await expect(repository.markPlaybackEpisodes({
+        ...title, targets: [first, { seasonNumber: 1, episodeNumber: 2 }], played: true, now, source: "emby",
+      })).rejects.toMatchObject({ constraint: "fail_second" });
+      expect(await repository.listPlaybackProgress(title.accountId)).toEqual(before);
+      expect(await repository.commitPlaybackReport({ ...heartbeat, order: 2, positionSeconds: 240 }))
+        .toMatchObject({ row: { positionTicks: 2_400_000_000 } });
+    } finally {
+      await resetPool.query("ALTER TABLE playback_writers DROP CONSTRAINT fail_second");
+    }
   });
 }

@@ -26,7 +26,7 @@ import {
   type VirtualEmbyContext,
 } from "../src/index.js";
 
-async function seedCatalog(repo: InMemoryWorkflowRepository) {
+async function seedCatalog(repo: InMemoryWorkflowRepository, artwork?: Pick<MediaTitle, "posterPath" | "backdropPath">) {
   await repo.createAccount({
     id: DEFAULT_ACCOUNT_ID,
     username: "owner",
@@ -151,6 +151,7 @@ async function seedCatalog(repo: InMemoryWorkflowRepository) {
     aliases: [],
     posterPath: "/got-poster.jpg",
     backdropPath: "/got-bg.jpg",
+    ...artwork,
   };
   const tvSeason: TrackedSeason = {
     id: "tmdb_tv_1399_s1",
@@ -489,6 +490,101 @@ describe("Virtual Emby Server", () => {
       connectedStorageId: "cs_115",
     });
     expect(state?.episodes[0]?.obtained).toBe(true);
+  });
+
+  it("marks only the requested season or visible series and returns the same counts as GET", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token, guestToken } = await seedCatalog(repo);
+    const first = (await repo.listTrackedSeasonStates(DEFAULT_ACCOUNT_ID)).find(s => s.title.type === "tv")!;
+    const trackedSeasonId = "tmdb_tv_1399_s2";
+    const now = "2026-11-22T00:00:00.000Z";
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID, connectedStorageId: "cs_115", title: first.title,
+      season: { ...first.season, id: trackedSeasonId, seasonNumber: 2, totalEpisodes: 1, latestAiredEpisode: 1 },
+      workflowRun: { id: "run_tv2", kind: "type2_init", status: "partial", trackedSeasonId,
+        startedAt: now, finishedAt: now, auditEvents: [] },
+      episodes: createEpisodeStates({ trackedSeasonId, seasonNumber: 2, totalEpisodes: 1, latestAiredEpisode: 1 })
+        .map(ep => ({ ...ep, obtained: true, verifiedFileIds: ["s2_file"] })),
+      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+    // S01E03 has no legacy 115 fallback. Only a private connection can see this copy.
+    await repo.upsertEpisodeCopies([{
+      trackedSeasonId: first.season.id, episodeCode: "S01E03", storageId: "cs_quark", fileIds: ["private"],
+      sizeBytes: null, quality: null, runId: "run_tv1", recordedAt: now,
+    }]);
+    const catalogCache = new VirtualEmbyCatalogCache();
+    const onProgressBoundary = vi.fn();
+    const ctx = { repository: repo, catalogCache, onProgressBoundary, resolveDownloadLink: vi.fn() };
+    const mark = (id: string, method: string, allowProxyStreams = true) =>
+      handleVirtualEmbyRequest(makeReq(method, `/Users/me/PlayedItems/${id}`, { token }), { ...ctx, allowProxyStreams });
+    const get = (id: string, allowProxyStreams = true) =>
+      handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}`, { token }), { ...ctx, allowProxyStreams });
+    const data = (count: number) => ({ Played: count === 0, UnplayedItemCount: count });
+    const series = "tv_1399", season = "sea_tv_1399_1";
+    expect(await get(series)).toMatchObject({ body: { UserData: data(4) } });
+    expect(await mark(season, "POST")).toMatchObject({ status: 200, body: data(0) });
+    expect(onProgressBoundary).toHaveBeenCalledExactlyOnceWith(DEFAULT_ACCOUNT_ID);
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(1);
+    expect(await get(season)).toMatchObject({ body: { UserData: data(0) } });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(1) } });
+    expect(await get("sea_tv_1399_2")).toMatchObject({ body: { UserData: data(1) } });
+    expect(await mark(series, "POST")).toMatchObject({ status: 200, body: data(0) });
+    expect(await mark(season, "DELETE")).toMatchObject({ status: 200, body: data(3) });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(3) } });
+    expect(await get("sea_tv_1399_2")).toMatchObject({ body: { UserData: data(0) } });
+    const hidden = { accountId: DEFAULT_ACCOUNT_ID, mediaType: "tv" as const, tmdbId: 1399, seasonNumber: 1, episodeNumber: 3 };
+    const before = await repo.getPlaybackProgress(hidden);
+    expect(before).toMatchObject({ played: false, playCount: 1 });
+    expect(await mark(series, "POST", false)).toMatchObject({ status: 200, body: data(0) });
+    expect(await get(series, false)).toMatchObject({ body: { UserData: data(0), RecursiveItemCount: 3 } });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(1) } });
+    expect(await repo.getPlaybackProgress(hidden)).toEqual(before);
+    const privatePlayback = { ...before!, played: true, playCount: 2, lastPlayedAt: now };
+    await repo.upsertPlaybackProgress(privatePlayback);
+    expect(await mark(series, "DELETE", false)).toMatchObject({ status: 200, body: data(3) });
+    expect(await repo.getPlaybackProgress(hidden)).toEqual(privatePlayback);
+    expect(await get(series, false)).toMatchObject({ body: { UserData: data(3) } });
+    expect(await get("ep_tv_1399_1_1")).toMatchObject({ body: { UserData: { Played: false, PlayCount: 2 } } });
+    expect(await mark("sea_tv_1399_9", "POST")).toMatchObject({ status: 404 });
+    expect(await handleVirtualEmbyRequest(makeReq("POST", "/Users/owner/PlayedItems/tv_1399", { token: guestToken }), ctx))
+      .toMatchObject({ status: 404 });
+    expect(await repo.listPlaybackProgress("acct_guest")).toEqual([]);
+    expect(onProgressBoundary).toHaveBeenCalledTimes(5);
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(5);
+  });
+
+  it("aborts a group mark when the account's library changes during catalog resolution", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const controller = new AbortController();
+    const commit = vi.spyOn(repo, "markPlaybackEpisodes");
+    const list = repo.listEpisodeCopiesForSeasons.bind(repo);
+    vi.spyOn(repo, "listEpisodeCopiesForSeasons").mockImplementationOnce(ids => {
+      controller.abort();
+      return list(ids);
+    });
+    await expect(handleVirtualEmbyRequest(makeReq("DELETE", "/Users/me/PlayedItems/tv_1399", { token }), {
+      repository: repo, playbackSignal: controller.signal, resolveDownloadLink: vi.fn(),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported or failed group writes without invalidating the catalog or waking sync", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const catalogCache = new VirtualEmbyCatalogCache();
+    const onProgressBoundary = vi.fn();
+    const ctx = { repository: repo, catalogCache, onProgressBoundary, resolveDownloadLink: vi.fn() };
+    const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
+    Object.defineProperty(repo, "markPlaybackEpisodes", { value: undefined, configurable: true });
+    expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+    Object.defineProperty(repo, "markPlaybackEpisodes", { value: vi.fn().mockRejectedValue(new Error("write failed")) });
+    await expect(mark()).rejects.toThrow("write failed");
+    Object.defineProperty(repo, "upsertPlaybackProgress", { value: undefined });
+    expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+    expect(onProgressBoundary).not.toHaveBeenCalled();
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(0);
+    expect(await repo.listPlaybackProgress(DEFAULT_ACCOUNT_ID)).toEqual([]);
   });
 
   it("syncs playback progress, Resume, PlayedItems, and NextUp", async () => {
@@ -1236,6 +1332,38 @@ describe("Virtual Emby Server", () => {
       expect(ms.DefaultSubtitleStreamIndex).toBe(chiTrack?.Index);
     }
   });
+
+  it.each([
+    { posterPath: "/got-poster.jpg", backdropPath: "/got-bg.jpg", primary: "db58cabd6875", thumb: "fc1eb6cee327" },
+    { posterPath: "/got-poster.jpg", backdropPath: null, primary: "db58cabd6875", thumb: "db58cabd6875" },
+    { posterPath: null, backdropPath: "/got-bg.jpg", primary: null, thumb: "fc1eb6cee327" },
+    { posterPath: null, backdropPath: null, primary: null, thumb: null },
+  ])("keeps series artwork separate from the season poster and episode still ($posterPath, $backdropPath)",
+    async ({ posterPath, backdropPath, primary, thumb }) => {
+      const repo = new InMemoryWorkflowRepository();
+      const { ownerToken: token } = await seedCatalog(repo, { posterPath, backdropPath });
+      await repo.upsertTmdbEnrichment({
+        tmdbKind: "tv", tmdbId: 1399, seasonNumber: 1, fetchedAt: "2026-11-22T00:00:00.000Z",
+        seasonData: {
+          seasonNumber: 1, name: "第一季", overview: "", airDate: null, posterPath: "/got-s1-poster.jpg",
+          episodes: [{ episodeNumber: 1, name: "第一集", overview: "", airDate: null,
+            runtimeMinutes: null, stillPath: "/got-s1e1-still.jpg", voteAverage: null }],
+        },
+      });
+      for (const [id, ownTag] of [["sea_tv_1399_1", "8b96d7bb84b3"], ["ep_tv_1399_1_1", "84eed3168b94"]]) {
+        const result = await handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}`, { token }),
+          { repository: repo, resolveDownloadLink: vi.fn() });
+        expect(result).toMatchObject({ kind: "json", status: 200, body: { ImageTags: { Primary: ownTag } } });
+        const body = (result as { body: Record<string, unknown> }).body;
+        const parent = Object.fromEntries(Object.entries(body).filter(([key]) =>
+          key === "SeriesPrimaryImageTag" || key.startsWith("ParentThumb") || key.startsWith("ParentBackdrop")));
+        expect(parent).toStrictEqual({
+          ...(primary ? { SeriesPrimaryImageTag: primary } : {}),
+          ...(thumb ? { ParentThumbItemId: "tv_1399", ParentThumbImageTag: thumb } : {}),
+          ...(backdropPath ? { ParentBackdropItemId: "tv_1399", ParentBackdropImageTags: ["fc1eb6cee327"] } : {}),
+        });
+      }
+    });
 
   it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {
     const repo = new InMemoryWorkflowRepository();

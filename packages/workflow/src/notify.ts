@@ -230,6 +230,41 @@ function pushRequest(key: PushChannelKey, transport: NotifyFetch = defaultFetch)
   });
 }
 
+// Bark displays raw text. Only hide a link destination when tapping the
+// notification already opens that same URL. Parentheses can be part of it.
+function barkLinks(text: string, tapUrl?: string): string {
+  const links = /!?\[([^\]\n]*)\]\((?=https?:\/\/)/gi;
+  let result = "";
+  let offset = 0;
+  for (let match; (match = links.exec(text));) {
+    let end = links.lastIndex;
+    let depth = 1;
+    for (; end < text.length && !/\s/.test(text[end]!); end++) {
+      if (text[end] === "(") depth++;
+      if (text[end] === ")" && --depth === 0) break;
+    }
+    if (depth !== 0) continue;
+    const url = text.slice(links.lastIndex, end);
+    result += text.slice(offset, match.index) + [match[1], url === tapUrl ? "" : url].filter(Boolean).join(" ");
+    offset = links.lastIndex = end + 1;
+  }
+  return result + text.slice(offset);
+}
+
+function barkBody({ text, title, url }: NotifyMessage): string {
+  const plain = barkLinks(text.replace(/\r\n?/g, "\n")
+    .replace(/^[-*] +/gm, "• ")
+    .replace(/\*\*([^\n]+?)\*\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1"), url).trim();
+  const [first, ...rest] = plain.split("\n");
+  const heading = first!.replace(/^📺\s*/, "").trim();
+  // formatReportPushText omits the movie year that buildNotifyMessage appends.
+  if (heading === title || heading === title.replace(/ \(\d{4}\)$/, "")) {
+    return rest.join("\n").trim() || plain || title;
+  }
+  return plain || title;
+}
+
 /** Bark (iOS, APNs). 3-step user setup: install app, copy key, paste. */
 export function createBarkChannel(options: {
   key: string;
@@ -250,7 +285,7 @@ export function createBarkChannel(options: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: message.title,
-          body: message.text,
+          body: barkBody(message),
           group: "media-track",
           ...(message.url === undefined ? {} : { url: message.url }),
           ...(message.imageUrl === undefined ? {} : { icon: message.imageUrl }),
