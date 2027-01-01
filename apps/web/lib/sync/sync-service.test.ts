@@ -440,7 +440,7 @@ describe("managed Sync service", { timeout: 15000 }, () => {
       return test.f.transport(url, init);
     });
     const result = await home.s.action({ op: "sync", useSession: true });
-    expect(atRefresh).toEqual([locked]);
+    if (error !== "assignment_changed") expect(atRefresh).toEqual([locked]);
     expect(result).toMatchObject({ access: locked, online: false, mayRunCinemaJobs: false, mayDispatch: false });
     expect(home.s.writeDeadline).toBeUndefined();
     await home.s.close();

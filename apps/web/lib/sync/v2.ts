@@ -193,6 +193,7 @@ export class ManagedCinema {
   private auth: Auth | undefined;
   private installKey: Buffer | undefined;
   private db: Awaited<ReturnType<typeof openPartition>> | undefined;
+  private closing: Promise<void> | undefined;
   private lease: VerifiedDeviceLease | null = null;
   private online = false;
   private upgradeRequired = false;
@@ -600,6 +601,7 @@ export class ManagedCinema {
     } finally { key.fill(0); }
   }
   private async open(create = false): Promise<WorkflowRepository> {
+    if (this.closing) await this.closing;
     if (!this.db) {
       const id = this.partitionId;
       if (!id) throw unavailable();
@@ -612,7 +614,11 @@ export class ManagedCinema {
   private async unmount() {
     const db = this.db;
     this.db = undefined;
-    await db?.close();
+    if (!db) return;
+    const task = (this.closing ?? Promise.resolve()).then(() => db.close()).catch(() => {});
+    this.closing = task;
+    try { await task; }
+    finally { if (this.closing === task) this.closing = undefined; }
   }
   private cancelSnapshotPublication() {
     this.snapshotPublication.abort();
@@ -2142,7 +2148,7 @@ export class ManagedCinema {
     };
   }
 
-  private async sync(mode: "sync" | "check", useSession = false): Promise<void> {
+  private async sync(mode: "sync" | "check", useSession = false, alreadyRefreshed = false): Promise<void> {
     if (!this.auth) throw unavailable();
     if (!this.auth.member) {
       if (this.auth.pendingHost) {
@@ -2160,10 +2166,10 @@ export class ManagedCinema {
       return;
     }
     const { decision, now } = this.inspect();
-    const reuse = useSession && this.disk.phase === "mounted" && this.online &&
+    const reuse = useSession && !alreadyRefreshed && this.disk.phase === "mounted" && this.online &&
       this.auth.member.ready && this.auth.status === "active" && decision.access.view === "cinema" &&
       this.lease && now - this.lease.iat < DEVICE_REFRESH_INTERVAL_MS;
-    if (!reuse && !await this.refresh()) return;
+    if (!reuse && !alreadyRefreshed && !await this.refresh()) return;
     try {
       if (this.disk.phase === "preparing") {
         const repo = await this.open();
@@ -2199,10 +2205,28 @@ export class ManagedCinema {
           changes = await this.firstPull(context);
         } catch (err) {
           // Only the first read can trigger a retry. Never replay mutations.
-          if (expired(err) || assignmentLost(err)) {
-            // Persist the denial even if the next request never reaches the server.
+          if (expired(err) || (err instanceof SyncHttpError && err.code === "needs_host")) {
+            // Persist authoritative expiry or lost-host denials even before refresh().
             await this.failure(err);
             return this.sync(mode);
+          }
+          if (err instanceof SyncHttpError && err.code === "assignment_changed") {
+            // Online host handoffs return assignment_changed to still-valid viewers.
+            // Refresh directly so active reads do not unmount/recheck mid-handoff;
+            // if refresh() cannot confirm online, persist needs-host durably.
+            this.ticket = null;
+            let refreshed = false;
+            try {
+              refreshed = await this.refresh();
+            } catch (refreshErr) {
+              await this.failure(err);
+              throw refreshErr;
+            }
+            if (!refreshed) {
+              if (!this.online) await this.failure(err);
+              return;
+            }
+            return this.sync(mode, false, true);
           }
           if (err instanceof SyncHttpError && (err.status === 401 || err.code === "cinema_not_ready")) {
             this.ticket = null;
