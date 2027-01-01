@@ -5,7 +5,9 @@ vi.mock("../lib/sync/access", () => ({ canManageCinema: async () => role.manager
 vi.mock("../lib/demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 vi.mock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: vi.fn(async () => true) }));
 vi.mock("../lib/update-view-server", () => ({ loadUpdateView: vi.fn() }));
-vi.mock("../lib/updater-client", () => ({ requestUpdate: vi.fn() }));
+vi.mock("../lib/updater-client", async original => ({
+  ...await original<typeof import("../lib/updater-client")>(), requestUpdate: vi.fn(),
+}));
 vi.mock("../lib/release-feed-server", () => ({ invalidateReleaseFeedCache: vi.fn() }));
 const settings = vi.hoisted(() => new Map<string, string>());
 /** Keys that fail to write (simulates a DB error part way through a save). */
@@ -52,6 +54,23 @@ describe("startUpdateAction", () => {
     expect(await startUpdateAction("v2026.10.02")).toEqual({ ok: true, message: "已开始更新。" });
     expect(requestUpdate).toHaveBeenCalledTimes(1);
     expect(requestUpdate).toHaveBeenCalledWith("v2026.10.02");
+  });
+
+  it("pins a manual update to the commit from the server's offered release", async () => {
+    const tag = "v2026.10.02";
+    const commit = "0123456789abcdef".repeat(2) + "01234567";
+    vi.mocked(loadUpdateView).mockResolvedValue({ available: { tag, commit } } as never);
+    vi.mocked(requestUpdate).mockResolvedValue({ ok: true });
+    expect((await startUpdateAction(tag)).ok).toBe(true);
+    expect(requestUpdate).toHaveBeenCalledExactlyOnceWith(tag, { expectedCommit: commit });
+  });
+
+  it("omits a malformed release commit on manual update", async () => {
+    const tag = "v2026.10.02";
+    vi.mocked(loadUpdateView).mockResolvedValue({ available: { tag, commit: "F".repeat(40) } } as never);
+    vi.mocked(requestUpdate).mockResolvedValue({ ok: true });
+    expect((await startUpdateAction(tag)).ok).toBe(true);
+    expect(requestUpdate).toHaveBeenCalledExactlyOnceWith(tag);
   });
 
   it("an update the updater accepted is reported as started even if clearing the retry count fails", async () => {

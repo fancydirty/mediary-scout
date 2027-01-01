@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#install--direct-downloads">📥 Direct Downloads</a> ·
   <a href="https://mediaryscout.app">🌐 Website</a> ·
-  <a href="https://demo.mediaryscout.app">🔭 Live Demo</a> ·
+  <a href="https://mediaryscout.app/#library">🔭 Interactive Preview</a> ·
   <a href="https://sync.mediaryscout.app/checkout">🎫 Sync Pass</a> ·
   <a href="README.md">中文</a>
 </p>
@@ -20,11 +20,21 @@ Turn **115, Quark, UC Drive, GuangYaPan, 123Pan, and Tianyi** into an **AI-agent
 
 Traditional acquisition bots dump files onto cloud drives and leave playback to someone else; standalone cloud players expect you to hunt down and save every link by hand. Mediary 2.0 closes the entire loop: tell **Cue** what movie, series, or anime you want (even from a vague plot memory) and confirm — the background **Agent** searches across your connected drives, picks the best release for your quality and subtitle preferences, transfers it into your own cloud drive, and **reads back the live directory to verify arrival**. Airing seasons patrol automatically for missing episodes, and if one episode has bad audio sync you can ask Cue to replace just that episode. The moment a file lands — **with zero FUSE mounts, zero STRM generation, and zero library scan waits** — open the Desktop app, Android phone, or living-room Android TV and press play.
 
-- **End-to-end AI Agent acquisition, season patrol & single-episode replacement**: **Cue** researches release schedules, fuzzy plot clues, and on-demand candidates via live public web search (asking "is it out?" only checks without writing; explicit confirmation dispatches the job). Once you connect [your own search service](docs/sources.md) on the cinema host (with a one-click prompt for Claude Code / Codex to set up and verify automatically), the Agent pools multiple drives, runs scheduled episode patrols, reconciles community anime arc names against absolute episode numbers, and replaces individual episodes on request.
+- **End-to-end AI Agent acquisition, season patrol & single-episode replacement**: **Cue** researches release schedules, fuzzy plot clues, and on-demand candidates via live public web search (asking "is it out?" only checks without writing; explicit confirmation dispatches the job). Instead of bundling brittle public scrapers, Mediary ships a **built-in source-discovery Skill (`mediary-sources`)** — copy one prompt to Claude Code, Codex, or another AI Agent to automatically discover, build, wire up, and verify [a resource connector](docs/sources.md) on your cinema host, unlocking multi-drive search, scheduled season patrols, anime arc/episode alignment, and single-episode replacement.
 - **Direct native playback across four platforms**: macOS and Windows desktop apps bundle a standalone native `mpv` cinema window (4K HDR, Dolby Vision, ASS/bilingual subtitles); Android phone and Android TV clients stream directly from your drive's official CDN without server relays; Docker hosts include a built-in [Virtual Emby server](docs/virtual-emby.md) (enable **启用私人影院直连** in **设置 → 播放** for browser streaming and external players such as Infuse, VidHub, NetEase Filmly, and Yamby).
 - **Free standalone forever, optional multi-device sync**: standalone Desktop and Docker installations are free forever. Optionally enable **[Mediary Sync](https://sync.mediaryscout.app/checkout)** with email sign-in (no manual recovery keys to write down) to keep **1 cinema host + up to 4 viewing devices** in sync across your library, playback progress, preferred subtitles, Cue's taste memory, and drive credentials you explicitly share — queue a title from your phone outside, and your home cinema host acquires it automatically.
 
 ---
+
+## Mediary 2.0 Screenshots
+
+<p align="center">
+  <img src="https://updates.mediaryscout.app/press/mediary-2-hero.png" alt="Mediary 2.0 library poster wall and direct playback across devices" width="100%">
+</p>
+
+| Find a title, pick a version, or replace one episode with Cue | Manage six cloud drives and schedule checks for new episodes |
+|:---:|:---:|
+| ![Choosing a release and replacing an episode in a chat with Cue](https://updates.mediaryscout.app/press/mediary-2-cue.png) | ![Connected drives and the episode check schedule](https://updates.mediaryscout.app/press/mediary-2-multidrive-patrol.png) |
 
 ## Install & Direct Downloads
 
@@ -40,6 +50,18 @@ Traditional acquisition bots dump files onto cloud drives and leave playback to 
 > Historical releases are archived on [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases). We do not currently ship a standalone iOS installer; on iPhone, iPad, and Apple TV, connect Infuse, VidHub, or NetEase Filmly to your Docker host's [built-in Virtual Emby](docs/virtual-emby.md) for direct playback.
 
 ### 2. Docker Compose (NAS / Home Server / Linux)
+
+#### A. Prebuilt multi-architecture image (recommended for NAS panels, fnOS, ZSpace, Synology, and 1Panel)
+
+In your panel, create a project using Docker Compose v2.24 or later. Paste the full contents of [`docker-compose.image.yml`](docker-compose.image.yml) and start the project. Docker pulls `ghcr.io/fancydirty/mediary-scout:latest` for your host (`amd64` or `arm64`) with no local build. Keep the `updater` service for one-click updates and optional daily updates from the web interface.
+
+To deploy from the command line, save the file in an empty directory and run this command from that directory.
+
+```bash
+docker compose -f docker-compose.image.yml up -d
+```
+
+#### B. Build from source (developers and custom builds)
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
@@ -69,13 +91,13 @@ Open `http://<host-lan-ip>:3000` (or your `WEB_PORT`) in your browser. Future up
 - **Deterministic guardrails over Agent automation & six-drive failover**: connect **115, Quark, UC Drive, GuangYaPan, 123Pan, and Tianyi** via QR login (manual token steps included in the [Deploy Guide](docs/deploy.md)). The Agent proposes candidates and judges editions while deterministic workflow gates check quota and verify real files on disk after transfer; when a title exists on multiple drives and one copy goes missing, playback fails over automatically to a healthy drive, and expired drive sessions surface clearly under **需要处理**.
 - **Cross-device preferred subtitles & unified progress**: phone and desktop viewing clients delegate subtitle search and single-file package import to your online cinema host. Pick a bilingual or ASS subtitle on your Mac and your phone or TV automatically loads that same subtitle when you resume; watch progress merges per episode across drives.
 - **Model Center & web-grounded Cue**: standard OpenAI Chat Completions across 14 provider presets plus custom gateways with encrypted custom headers, activated in one step via **测试并使用**. The saved public HTTPS model assigned to Cue syncs encrypted across the cinema so mobile Cue works immediately without re-entering API keys; localhost/LAN models (such as Ollama) stay on the host. Raw chat transcripts and attachments never enter Mediary Sync (when calling a cloud LLM, the active turn's conversation context and attached images are sent to your chosen model provider).
-- **Clean `0BSD` open-source boundary & AI-assisted source setup**: the repository ships zero built-in public media scrapers or keyless subtitle crawlers. Organizing media already on your drives works out of the box (Desktop plays immediately via bundled `mpv`; Docker browser playback works once [Virtual Emby](docs/virtual-emby.md) is enabled). On-demand lookups can use [public web research](docs/web-research.md), while dedicated indexing and scheduled episode tracking use [your own search service or connector](docs/sources.md) on the cinema host (with a one-click prompt for Claude Code / Codex to research, connect, and verify).
+- **Clean `0BSD` open-source boundary & built-in source-discovery Skill**: the repository ships zero built-in public media scrapers or keyless subtitle crawlers — without pushing manual scraper hunting onto you. Organizing media already on your drives works out of the box (Desktop plays immediately via bundled `mpv`; Docker browser playback works once [Virtual Emby](docs/virtual-emby.md) is enabled). On-demand lookups can use [public web research](docs/web-research.md); for dedicated indexing and scheduled episode tracking, hand Mediary's built-in **source-discovery Skill ([`skills/mediary-sources`](docs/sources.md))** to Claude Code, Codex, or your coding agent so it automatically researches, builds, connects, and verifies a resource connector for your cinema host.
 
 ---
 
 ## More Docs
 
-- [Deploy Guide](docs/deploy.md) (Chinese) · [Official Website](https://mediaryscout.app) · [Live Demo](https://demo.mediaryscout.app)
+- [Deploy Guide](docs/deploy.md) (Chinese) · [Official Website](https://mediaryscout.app) · [Interactive Preview](https://mediaryscout.app/#library)
 - [Built-in Virtual Emby](docs/virtual-emby.md) (Chinese): zero STRM, zero FUSE mounts, zero library scans
 - [Connecting Search Services & Connectors](docs/sources.md) · [Public Web Research](docs/web-research.md) (Chinese)
 - [Agent API](docs/agent-api.md): let coding agents such as Claude Code, Codex, or OpenClaw operate Mediary

@@ -17,6 +17,7 @@ import { ticketCoversOrder, titleLogicalKey, toMediaNamespace } from "@media-tra
 
 export const PATROL_LEASE_TTL_MS = WRITE_TTL;
 const TICK_INTERVAL_MS = 15_000;
+const IDLE_HOST_INTERVAL_MS = 30_000;
 interface AccountContext { accountId: string; repo: WorkflowRepository }
 const mutexes = new Map<string, Promise<unknown>>();
 let tickInFlight: Promise<void> | undefined;
@@ -159,7 +160,7 @@ export async function runMediarySyncNow(accountId?: string, options?: { primaryO
     if (!service?.attached || isDemoMode() || (options?.primaryOnly && service.role !== "host")) {
       return { ok: false, code: "not_enabled", message: "此设备未启用这项同步操作。" };
     }
-    const result = await service.action({ op: options?.replicaOnly ? "check" : "sync" });
+    const result = await service.action({ op: options?.replicaOnly ? "check" : "sync", useSession: true });
     if (result.upgradeRequired) return { ok: false, code: "client_upgrade_required", message: CLIENT_UPGRADE_MESSAGE };
     if (result.access.view !== "cinema" || !result.online) return { ok: false, code: "recheck", message: "请联网确认同步状态。" };
     return { ok: true, status: await getSyncStatusSnapshot(ctx.accountId) };
@@ -171,10 +172,15 @@ let keepaliveInFlight: Promise<unknown> | undefined;
 export async function runMediarySyncTickIfDue(): Promise<void> {
   if (isDemoMode()) return;
   if (tickInFlight) return tickInFlight;
-  if (Date.now() - tickCheckedAt < TICK_INTERVAL_MS) return;
-  tickCheckedAt = Date.now();
+  const now = Date.now();
+  const elapsed = now - tickCheckedAt;
+  if (elapsed >= 0 && elapsed < TICK_INTERVAL_MS) return;
   const task = (async () => {
     const service = await serviceFor(await context(DEFAULT_ACCOUNT_ID));
+    // Slow only a healthy host with no online peers. Explicit sync, playback
+    // checkpoints and subtitle pokes bypass this background throttle.
+    if (elapsed >= 0 && elapsed < IDLE_HOST_INTERVAL_MS && service?.idleHost) return;
+    tickCheckedAt = now;
     if (service?.attached && service.role !== "standalone") {
       if (service.role === "host" && !keepaliveInFlight) {
         // Keep rotating-token probes off the critical sync path so slow/flaky
@@ -187,7 +193,7 @@ export async function runMediarySyncTickIfDue(): Promise<void> {
           if (keepaliveInFlight === keepaliveTask) keepaliveInFlight = undefined;
         });
       }
-      await service.action({ op: "sync" });
+      await service.action({ op: "sync", useSession: true });
     }
   })();
   tickInFlight = task;

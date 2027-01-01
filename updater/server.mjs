@@ -8,11 +8,10 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createImageRunner, isImageRepo, isReleaseTag } from "./image-update.mjs";
 import { restoreTunnelEnv, writeTunnelEnv } from "./tunnel-env.mjs";
 
-// Same shape as apps/web/lib/release-version.ts TAG_RE, plus that file's calendar check
-// (v2026.02.31 matches the pattern and is still not a date). Keep the two in sync.
-const TAG_RE = /^v(20\d{2})\.(0[1-9]|1[0-2])\.(0[1-9]|[12]\d|3[01])(?:\.([2-9]|[1-9]\d+))?$/;
+export { isReleaseTag };
 
 const PHASE_MESSAGES = {
   idle: "",
@@ -64,17 +63,6 @@ const PULL_MARKERS = [
 ];
 const PROJECT_LOOKUP_FAILURE = "读不到 compose 项目名，没有启动隧道。";
 const ENV_WRITE_FAILURE = "写入 .env 失败，配置没有改动。";
-
-export function isReleaseTag(value) {
-  if (typeof value !== "string") return false;
-  const match = TAG_RE.exec(value);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const calendar = new Date(Date.UTC(year, month - 1, day));
-  return calendar.getUTCMonth() === month - 1 && calendar.getUTCDate() === day;
-}
 
 function idleStatus() {
   return {
@@ -362,8 +350,23 @@ function writeStatusFile(file, value) {
   renameSync(tmp, file);
 }
 
+// Progress and final results can stay in memory if the volume fills. A write
+// that authorizes a container change must use writeStatusFile directly.
+function writeImageStatusBestEffort(file, value) {
+  try {
+    writeStatusFile(file, value);
+  } catch (error) {
+    console.warn(`[updater] Cannot persist image status (${error.code ?? "write failed"}). Keeping the last checkpoint.`);
+  }
+}
+
 export function createUpdater(opts) {
   const statusFile = join(opts.stateDir, "status.json");
+  const imageMode = (opts.mode ?? process.env.UPDATER_MODE) === "image";
+  const imageRepo = opts.imageRepo ?? process.env.UPDATER_IMAGE_REPO ?? "ghcr.io/fancydirty/mediary-scout";
+  const image = imageMode
+    ? opts.image ?? createImageRunner({ repo: imageRepo, token: opts.token, webBase: opts.webBase })
+    : null;
   let status = idleStatus();
   if (existsSync(statusFile)) {
     try {
@@ -384,7 +387,19 @@ export function createUpdater(opts) {
   // The commit the interrupted update was moving to, when it was recorded: passed on so the
   // resume can tell a deploy folder still on the new tag from one a person has changed since.
   const to = typeof status.toCommit === "string" && /^[0-9a-f]{40}$/.test(status.toCommit) ? status.toCommit : null;
-  if (!TERMINAL_PHASES.has(status.phase)) {
+  if (image) {
+    if (status.phase === "switching" || status.phase === "verifying") {
+      resume = { mode: "imageRollback" };
+      status = { ...status, phase: "switching", message: RESUME_ROLLBACK_MESSAGE, finishedAt: null };
+      writeImageStatusBestEffort(statusFile, status);
+    } else if (status.phase === "done" && status.cleanupPending) {
+      resume = { mode: "imageCleanup" };
+    } else if (!TERMINAL_PHASES.has(status.phase) || status.holdPending) {
+      if (status.holdPending) resume = { mode: "imageRelease" };
+      status = { ...status, phase: "failed", message: INTERRUPTED_MESSAGE, finishedAt: opts.now() };
+      writeImageStatusBestEffort(statusFile, status);
+    }
+  } else if (!TERMINAL_PHASES.has(status.phase)) {
     const swapStarted = status.phase === "switching" || status.phase === "verifying";
     if (from && swapStarted) {
       resume = { mode: "rollback", commit: from, to };
@@ -408,14 +423,62 @@ export function createUpdater(opts) {
   // explain the interruption instead of replacing them. A new update starts it over.
   const log = typeof status.logTail === "string" && status.logTail ? status.logTail.split("\n") : [];
 
-  const save = (patch) => {
-    status = { ...status, ...patch };
+  const save = (patch, persist = writeStatusFile) => {
+    const next = { ...status, ...patch };
     if (patch.phase && !Object.prototype.hasOwnProperty.call(patch, "message")) {
-      status.message = PHASE_MESSAGES[patch.phase] ?? status.message;
+      next.message = PHASE_MESSAGES[patch.phase] ?? next.message;
     }
-    status.logTail = log.slice(-40).join("\n");
-    writeStatusFile(statusFile, status);
+    next.logTail = log.slice(-40).join("\n");
+    // A failed checkpoint must not leak into a subsequent progress write.
+    persist(statusFile, next);
+    status = next;
   };
+
+  function imageProgress(patch, line) {
+    if (line) log.push(line);
+    else if (patch.phase) log.push("==> STEP " + patch.phase);
+    if (patch.phase === "building") patch.message = "正在拉取新版本镜像，拉取期间一切照常。";
+    // Persist before taking the hold, stopping web, starting its replacement
+    // or deleting the backup. Rollback log lines reuse the switching phase.
+    const checkpoint = patch.holdPending || (patch.phase === "switching" && !line) ||
+      patch.newContainerId || patch.cleanupPending;
+    save(patch, checkpoint ? writeStatusFile : writeImageStatusBestEffort);
+  }
+
+  function finishImage(code) {
+    const messages = {
+      1: "准备更新失败，请检查容器状态和数据库备份空间。原来的版本仍在运行。",
+      20: "自动回退没成功，请在容器面板检查并恢复原来的 web 容器。",
+      40: "替换前没能让网页暂停开始新任务，原来的版本仍在运行。",
+      41: "等待网页空闲超时，原来的版本仍在运行。",
+      70: "拉取或校验新版本镜像失败，请检查镜像仓库、标签和 Docker 服务的网络或代理。原来的版本仍在运行。",
+    };
+    log.push(code === 0 ? "==> DONE " + status.targetTag : code === 10 ? "==> ROLLED_BACK" : "==> IMAGE_UPDATE_FAILED " + code);
+    save({
+      phase: code === 0 ? "done" : code === 10 ? "rolled_back" : "failed",
+      ...(messages[code] ? { message: messages[code] } : {}),
+      ...(code === 20 ? { needsManualRecovery: true } : {}),
+      holdPending: false,
+      finishedAt: opts.now(),
+    }, writeImageStatusBestEffort);
+  }
+
+  async function resumeImage(mode) {
+    if (mode === "imageRollback") {
+      finishImage(await image.recover(status));
+    } else if (mode === "imageRelease") {
+      await image.release();
+      save({ holdPending: false }, writeImageStatusBestEffort);
+    } else {
+      try {
+        await image.cleanup(status);
+        save({ cleanupPending: false, finishedAt: status.finishedAt ?? opts.now() }, writeImageStatusBestEffort);
+      } catch {
+        log.push("==> BACKUP_CONTAINER_CLEANUP_PENDING");
+        save({}, writeImageStatusBestEffort);
+      }
+    }
+  }
 
   // Whether the last probe failed, so the give-up message can say why.
   let lastProbeFailed = false;
@@ -436,11 +499,14 @@ export function createUpdater(opts) {
     return interpreted.busy;
   }
 
-  async function run(tag) {
+  async function run(tag, expectedCommit) {
     const { pendingRestore: _stale, ...fresh } = status;
-    status = fresh;
+    status = image ? idleStatus() : fresh;
     log.length = 0;
-    save({ phase: "waiting", targetTag: tag, fromCommit: null, toCommit: null, startedAt: opts.now(), finishedAt: null });
+    save({
+      phase: "waiting", targetTag: tag, fromCommit: null, toCommit: null, startedAt: opts.now(), finishedAt: null,
+      ...(image ? { expectedCommit } : {}),
+    });
     let waited = 0;
     while (await acquisitionsBusy()) {
       if (waited >= opts.waitLimitMs) {
@@ -450,6 +516,10 @@ export function createUpdater(opts) {
       }
       await opts.sleep(opts.waitPollMs);
       waited += opts.waitPollMs;
+    }
+    if (image) {
+      finishImage(await image.update(tag, { report: imageProgress, expectedCommit }));
+      return;
     }
     let buildFailed = false;
     let waitTimeoutReason = "";
@@ -606,7 +676,7 @@ export function createUpdater(opts) {
     });
   }
   if (resume) {
-    job = resumeAfterRestart(resume).finally(() => {
+    job = (image ? resumeImage(resume.mode) : resumeAfterRestart(resume)).finally(() => {
       job = null;
     });
   }
@@ -623,13 +693,17 @@ export function createUpdater(opts) {
     if ((!manual && status.servingUnknown !== true) || job || rechecking) return;
     rechecking = true;
     try {
-      const head = opts.repoCommit();
-      const serving = opts.servingCommit ? await opts.servingCommit() : null;
-      if (!head || head !== serving) return;
+      if (image) {
+        if (!await image.isRestored(status)) return;
+      } else {
+        const head = opts.repoCommit();
+        const serving = opts.servingCommit ? await opts.servingCommit() : null;
+        if (!head || head !== serving) return;
+      }
       const { needsManualRecovery: _cleared, servingUnknown: _known, ...rest } = status;
       status = rest;
       // Both flags come with a message that asks for ./scripts/deploy.sh: that is done now.
-      save({ message: RECOVERED_MESSAGE });
+      save({ message: RECOVERED_MESSAGE }, image ? writeImageStatusBestEffort : writeStatusFile);
     } finally {
       rechecking = false;
     }
@@ -638,10 +712,14 @@ export function createUpdater(opts) {
   return {
     // repoCommit is read fresh: it is the deploy folder's HEAD, which the web falls back
     // to when its image has no BUILD_COMMIT (built without GIT_SHA).
-    status: () => ({ ...status, repoCommit: opts.repoCommit() }),
+    status: () => ({ ...status, repoCommit: image ? null : opts.repoCommit() }),
     recheckRecovery,
-    start(tag) {
-      if (!isReleaseTag(tag)) return { accepted: false, reason: "bad_tag" };
+    start(tag, expectedCommit = null) {
+      if (!isReleaseTag(tag) || (image && tag.length > 128)) return { accepted: false, reason: "bad_tag" };
+      if (expectedCommit !== null && (typeof expectedCommit !== "string" || !/^[0-9a-f]{40}$/.test(expectedCommit))) {
+        return { accepted: false, reason: "bad_commit" };
+      }
+      if (image && !isImageRepo(imageRepo)) return { accepted: false, reason: "bad_image_repo" };
       if (job) return { accepted: false, reason: "busy" };
       if (status.needsManualRecovery === true) return { accepted: false, reason: "needs_recovery" };
       // The deploy folder is on somebody's own checkout, not on what serves: an update would
@@ -650,7 +728,7 @@ export function createUpdater(opts) {
       // A cut-off update's checkout is not back on the old commit yet: try that again first,
       // from the right commit, and say so. The new update runs only once it worked; if the
       // restore keeps failing, stop and ask for a person rather than update from a wrong tree.
-      if (status.pendingRestore === true && typeof status.fromCommit === "string") {
+      if (!image && status.pendingRestore === true && typeof status.fromCommit === "string") {
         const commit = status.fromCommit;
         const to = status.toCommit;
         save({ phase: "waiting", message: "正在把部署目录切回原来的版本…", finishedAt: null });
@@ -675,7 +753,13 @@ export function createUpdater(opts) {
           });
         return { accepted: true };
       }
-      job = run(tag).finally(() => {
+      const task = run(tag, expectedCommit);
+      // HTTP starts the job without awaiting it. This also covers failures
+      // writing the initial waiting status, before the image runner takes over.
+      job = (image ? task.catch(() => {
+        const swapping = status.phase === "switching" || status.phase === "verifying";
+        finishImage(swapping ? 20 : 1);
+      }) : task).finally(() => {
         job = null;
       });
       return { accepted: true };
@@ -684,6 +768,15 @@ export function createUpdater(opts) {
     // into the persisted update status.
     tunnel(input) {
       if (job) return { accepted: false, reason: "busy" };
+      if (image && !existsSync(join(opts.repoDir ?? "/repo", "docker-compose.yml"))) {
+        return {
+          accepted: true,
+          done: Promise.resolve({
+            ok: false, reason: "compose_failed",
+            logTail: "自动配置自建 cloudflared 需要挂载 Compose 源码目录。镜像部署请在面板手动配置，或使用内置 OpenTunnel 或 Tailscale。",
+          }),
+        };
+      }
       const done = Promise.resolve()
         .then(() =>
           performTunnel(input, {
@@ -730,13 +823,13 @@ export function createUpdaterHttp(updater, token) {
             res.writeHead(400).end();
             return;
           }
-          let tag = null;
+          let body;
           try {
-            tag = JSON.parse(result.body).tag;
+            body = JSON.parse(result.body);
           } catch {
-            tag = null;
+            body = null;
           }
-          const outcome = updater.start(tag);
+          const outcome = updater.start(body?.tag, body?.commit);
           const status = outcome.accepted
             ? 202
             : outcome.reason === "busy" || outcome.reason === "needs_recovery" || outcome.reason === "serving_unknown"
@@ -848,6 +941,8 @@ if (isDirectRun()) {
   };
   const updater = createUpdater({
     stateDir,
+    token,
+    webBase,
     runUpdate: shellRunner(join(fileURLToPath(new URL(".", import.meta.url)), "run-update.sh")),
     acquisitionsRunning: async () => {
       try {

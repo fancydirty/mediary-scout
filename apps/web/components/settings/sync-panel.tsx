@@ -11,8 +11,9 @@ import { LocalDriveLogins } from "./drive-settings";
 import { SyncLine } from "./sync-ui";
 import { SyncShowcase } from "./sync-showcase";
 import { rosterIcon, SyncRoster } from "./sync-roster";
-import { preparingActionLabel, resumePreparing, syncError, useCinemaAccount, usePreparingPoll } from "./sync-client";
+import { MOBILE_HOST_GUIDE, preparingActionLabel, resumePreparing, syncError, useCinemaAccount, usePreparingPoll } from "./sync-client";
 import { passDate } from "./sync-management";
+import { needsHostSetup } from "./sync-payment";
 
 function accountHint(s: DeviceSummary) {
   if (s.surface === "mobile") return;
@@ -26,6 +27,7 @@ function accountHint(s: DeviceSummary) {
 function pendingSyncNote(s: DeviceSummary): string {
   if (s.accountState === "wiping") return "正在清理云端副本。旧副本无法恢复。";
   if (s.accountState === "preparing") return "等主机准备好后重新检查。";
+  if (s.surface === "mobile" && !s.hasCinema) return MOBILE_HOST_GUIDE;
   if (s.hasCinema && s.surface === "desktop" && s.accountState !== "needs_host") {
     return "已找到影院，确认后这台电脑将作为观影设备加入。";
   }
@@ -86,11 +88,14 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       return <SyncShowcase surface={s.surface} limit={s.limit} disabled={disabled} onEmail={() => open("email")} onScan={() => open("scan")} />;
     }
     if (!s.enabled) {
+      const setup = needsHostSetup(s);
       return <>
-        <h3>{s.phase === "preview" ? "尚未确认加入影院" : "连接影院"}</h3>
-        <p className="m2-pref-note">{s.needsEmail ? "验证持有人邮箱后可继续设置影院。" : pendingSyncNote(s)}</p>
+        <h3>{setup ? "同步通行证已生效" : s.phase === "preview" ? "尚未确认加入影院" : "连接影院"}</h3>
+        <p className="m2-pref-note">{setup ? "还需设置影院主机，手机和其他设备才能加入。无需再次付款。" :
+          s.needsEmail ? "验证持有人邮箱后可继续设置影院。" : pendingSyncNote(s)}</p>
         <div className="m2-sync-actions">
-          <Button disabled={disabled} onClick={() => open(s.needsEmail ? "email" : "consent")}>{s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
+          <Button disabled={disabled} onClick={() => open(setup ? "resume-host" : s.needsEmail ? "email" : "consent")}>
+            {setup ? "将本机设为影院主机" : s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
           {s.holder && <button disabled={disabled} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
         </div>
         {s.hasCinema && s.holder && <button className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>}

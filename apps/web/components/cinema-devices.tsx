@@ -8,7 +8,8 @@ import { Button } from "./ui/button";
 import { HostLinks } from "./host-links";
 import { ClientDownloadEntry } from "./client-downloads";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
-import { useCinemaAccount, type SyncScreen } from "./settings/sync-client";
+import { MOBILE_HOST_GUIDE, useCinemaAccount, type SyncScreen } from "./settings/sync-client";
+import { hostRequirement, needsHostSetup, PASS_PRICING } from "./settings/sync-payment";
 
 export const presenceLabel = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" };
 export const deviceIcon = (kind: string, role: string) => {
@@ -91,6 +92,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const soon = warning === "soon";
   const full = !!s && s.used >= s.limit;
   const standalone = !s?.enabled;
+  const setup = s && needsHostSetup(s);
   const intro = s && standalone && !s.holder && !s.legacy && !s.needsEmail && s.phase !== "preview";
   const current: DeviceRow | null = s ? { self: true, label: s.localLabel, role: s.role, kind: s.surface, presence: "unknown" } : null;
   const showPresence = !standalone && !paused && !preparing;
@@ -111,6 +113,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const renew = () => action(s?.mayBill ? "checkout" : "email");
   let label = "影院设备";
   if (paused) label += "，同步已暂停";
+  else if (setup) label += "，通行证已生效，请设置影院主机";
   else if (soon && s) label += "，" + deadline(s);
   if (s?.upgradeRequired) label += "，" + CLIENT_UPGRADE_MESSAGE;
 
@@ -125,23 +128,30 @@ export function CinemaDevices({ visible, toggle, storageId }: {
     if (standalone) {
       let buttonLabel: ReactNode;
       if (s.legacy) buttonLabel = "保留本机片库";
+      else if (setup) buttonLabel = "将本机设为影院主机";
       else if (s.holder) buttonLabel = "继续设置同步";
       else if (!intro || s.surface === "mobile") buttonLabel = "用邮箱登录";
       else buttonLabel = <><Mail size={17} aria-hidden />用邮箱开通或登录</>;
       let nextScreen: SyncScreen = "email";
       if (s.legacy) nextScreen = "retain";
+      else if (setup) nextScreen = "resume-host";
       else if (s.holder) nextScreen = "consent";
       let introCopy: ReactNode;
       if (s.legacy) {
         introCopy = "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
+      } else if (setup) {
+        introCopy = "同步通行证已生效。还需设置影院主机，手机和其他设备才能加入。无需再次付款。";
       } else if (s.holder) {
         if (s.accountState === "wiping") introCopy = "正在清理云端副本。旧副本无法恢复，请等清理完成后再继续。";
         else if (s.accountState === "preparing") introCopy = "影院正在准备中。完成首次同步后再检查。";
+        else if (s.surface === "mobile" && !s.hasCinema) introCopy = MOBILE_HOST_GUIDE;
         else introCopy = s.hasCinema ? "已验证邮箱，继续连接已有影院。" : "邮箱已验证。请确认要同步的片库和网盘。";
-      } else if (s.surface === "mobile" || s.needsEmail) {
-        introCopy = "使用影院主机上的邮箱登录，接着看之前的片库。";
+      } else if (s.needsEmail) {
+        introCopy = "请重新验证影院持有人的邮箱。";
+      } else if (s.surface === "mobile") {
+        introCopy = "请先在电脑或 NAS 上设置影院主机，再用同一邮箱登录。";
       } else {
-        introCopy = <>最多 {s.limit} 台设备共享片库、进度和 Cue 偏好。主机还是这台，负责找片和追更。</>;
+        introCopy = <>同步通行证 {PASS_PRICING}，不自动续费。<br />{hostRequirement(s.limit)}</>;
       }
       return <div className="m2-devices-intro">
         {s.upgradeRequired && <p role="status">{CLIENT_UPGRADE_MESSAGE}</p>}
@@ -149,7 +159,7 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         <p>{introCopy}</p>
         {intro && s.surface !== "mobile" && <Continuity />}
         <Button disabled={!!busy} onClick={() => action(nextScreen)}>{buttonLabel}</Button>
-        {intro && s.surface !== "mobile" && <p className="pop-note">第一次用会自动开通，已有账号会直接登录。</p>}
+        {intro && s.surface !== "mobile" && <p className="pop-note">已有通行证？用同一邮箱登录即可。</p>}
         {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
           <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
         )}

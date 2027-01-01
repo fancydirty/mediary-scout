@@ -1,3 +1,5 @@
+import type { DeviceSummary } from "../../lib/sync/device-summary";
+
 export type PassPlan = "year" | "month";
 
 const YEAR_PRICE_YUAN = 68;
@@ -29,6 +31,23 @@ export const PASS_PLANS = {
   badge: string | null;
 }>;
 
+export const PASS_PRICING = `¥${PASS_PLANS.month.priceYuan}/月 · ¥${PASS_PLANS.year.priceYuan}/年`;
+
+export function hostRequirement(limit: number) {
+  return `需 1 台主机（电脑或 NAS），可连接最多 ${Math.max(0, limit - 1)} 台观影设备。`;
+}
+
+export function canCreateHost(s: DeviceSummary) {
+  return s.surface !== "mobile" && s.phase === "account" && s.role === "standalone" &&
+    s.holder && !s.enabled && !s.hasCinema && !s.legacy && !s.needsEmail && !s.upgradeRequired &&
+    !s.deletionPending && s.access.view === "solo" && s.accountState !== "wiping" &&
+    s.accountState !== "preparing" && s.accountState !== "evicted";
+}
+
+export function needsHostSetup(s: DeviceSummary) {
+  return canCreateHost(s) && (s.passEnd ?? 0) > s.serverNow;
+}
+
 export function checkoutTarget(url: string, plan: PassPlan) {
   return /^https:\/\/sync(?:-test)?\.mediaryscout\.app\/checkout\?plan=(year|month)(?:#t=[\w-]{43})?$/.exec(url)?.[1] === plan;
 }
@@ -37,13 +56,14 @@ export function paymentConfirmed(previousEnd: number, passEnd: number | null, no
   return passEnd !== null && passEnd > now && passEnd > previousEnd;
 }
 
-/** Check only while the payment sheet is open. A tab returning from the
- * cashier should not wait for the backoff or start overlapping requests. */
-export function watchPayment(check: () => Promise<void>, onError?: (error: unknown) => void) {
+/** The open cashier keeps checking. Outside it, check on startup and return,
+ * with just one backoff sequence for a recently dismissed payment. */
+export function watchPayment(check: () => Promise<void>, onError?: (error: unknown) => void, recovery?: "restart" | "dismissed") {
   let stopped = false, running = false, attempt = 0;
   const delays = [3000, 5000, 10000, 20000, 30000];
   let timer: ReturnType<typeof setTimeout> | undefined;
   function schedule() {
+    if (recovery === "restart" || (recovery === "dismissed" && attempt >= delays.length)) return;
     timer = setTimeout(poll, delays[Math.min(attempt++, delays.length - 1)]);
   }
   function poll() {
@@ -63,14 +83,17 @@ export function watchPayment(check: () => Promise<void>, onError?: (error: unkno
       if (!stopped) schedule();
     });
   }
-  schedule();
+  if (recovery) timer = setTimeout(poll, 0);
+  else schedule();
   const visible = () => { if (document.visibilityState === "visible") poll(); };
   window.addEventListener("focus", poll);
+  window.addEventListener("online", poll);
   document.addEventListener("visibilitychange", visible);
   return () => {
     stopped = true;
     clearTimeout(timer);
     window.removeEventListener("focus", poll);
+    window.removeEventListener("online", poll);
     document.removeEventListener("visibilitychange", visible);
   };
 }

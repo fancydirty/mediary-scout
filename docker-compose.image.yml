@@ -1,0 +1,102 @@
+# 飞牛 fnOS / 极空间 / 绿联 / 群晖 Container Manager / 威联通 / 1Panel / Portainer / Docker Desktop
+# 新建 Compose 项目，粘贴全文并启动。无需克隆或构建。局域网打开 http://主机IP:3000。
+# 可选环境变量：WEB_PORT 改宿主端口，DOCKER_MIRROR 仅加速 Postgres 和 cloudflared。
+# 更换巡影镜像源请分别设置 MEDIARY_IMAGE_REPO 和 MEDIARY_UPDATER_IMAGE_REPO（不含协议和标签）。
+# 使用支持可选 .env 的 Compose v2.24+。保留项目名和命名卷，避免重建时使用空卷。
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}postgres:16-alpine
+    environment:
+      POSTGRES_DB: mediatrack
+      POSTGRES_USER: mediatrack
+      POSTGRES_PASSWORD: mediatrack
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mediatrack -d mediatrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+    restart: unless-stopped
+
+  web:
+    image: ${MEDIARY_IMAGE_REPO:-ghcr.io/fancydirty/mediary-scout}:${MEDIARY_TAG:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
+      MEDIA_TRACK_SEARCH_PROVIDER: tmdb
+      MEDIA_TRACK_WORKFLOW_ADAPTER: connector
+      MEDIA_TRACK_EXA_MCP: ${MEDIA_TRACK_EXA_MCP:-1}
+      MEDIA_TRACK_STORAGE_ADAPTER: "115"
+      MEDIA_TRACK_AGENT_ADAPTER: vercel-ai
+      MEDIA_TRACK_DEMO_SEED: "0"
+      MEDIA_TRACK_DATA_DIR: /app/data
+      MEDIA_TRACK_REMOTE_ACCESS: ${MEDIA_TRACK_REMOTE_ACCESS:-1}
+      MEDIA_TRACK_TAILNET: ${MEDIA_TRACK_TAILNET:-1}
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - updater-state:/updater-state:ro
+      - mediary-data:/app/data
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    logging: *default-logging
+    restart: unless-stopped
+
+  # 仅更新助手能操作 Docker，勿映射它的端口或将套接字挂到 web。
+  updater:
+    image: ${MEDIARY_UPDATER_IMAGE_REPO:-ghcr.io/fancydirty/mediary-scout-updater}:${MEDIARY_UPDATER_TAG:-latest}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - updater-state:/state
+      - updater-backups:/backups
+    environment:
+      UPDATER_MODE: image
+      UPDATER_IMAGE_REPO: ${MEDIARY_IMAGE_REPO:-ghcr.io/fancydirty/mediary-scout}
+      UPDATER_WEB_BASE: http://web:3000
+      UPDATER_HTTPS_PROXY: ${HTTPS_PROXY:-}
+      UPDATER_HTTP_PROXY: ${HTTP_PROXY:-}
+    logging: *default-logging
+    restart: unless-stopped
+
+  # 可选自建隧道。只转发到 web:3301，勿公开 web:3000。内置 OpenTunnel 无需启用本项。
+  cloudflared:
+    image: ${DOCKER_MIRROR:+${DOCKER_MIRROR}/}cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+      TUNNEL_TRANSPORT_PROTOCOL: ${TUNNEL_TRANSPORT_PROTOCOL:-auto}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - web
+    logging: *default-logging
+    restart: unless-stopped
+    profiles:
+      - tunnel
+
+volumes:
+  pgdata:
+  updater-state:
+  updater-backups:
+  mediary-data:

@@ -1,8 +1,25 @@
-import { describe, expect, it } from "vitest";
-import { linkTarget } from "./external-links.js";
+import { describe, expect, it, vi } from "vitest";
+import { linkTarget, openAllowedExternal } from "./external-links.js";
 
 describe("linkTarget external player scheme whitelist & security", () => {
   const origin = "http://127.0.0.1:43210";
+
+  it("hands off the exact checkout URL once and reports OS failures without disclosing the ticket", async () => {
+    const checkout = "https://sync.mediaryscout.app/checkout?plan=year#t=" + "a".repeat(43);
+    const open = vi.fn(async (_target: string) => {});
+    const failed = vi.fn();
+    for (const target of ["about:blank", checkout.replace(".app/", ".app.invalid/"), checkout.replace("https:", "http:")]) {
+      expect(linkTarget(target, origin)).toBe("other");
+      await openAllowedExternal(target, false, open, failed);
+    }
+    expect(linkTarget(checkout, origin)).toBe("external");
+    await openAllowedExternal(checkout, false, open, failed);
+    expect(open).toHaveBeenCalledExactlyOnceWith(checkout);
+    expect(failed).not.toHaveBeenCalled();
+    open.mockRejectedValueOnce(new Error(checkout));
+    await openAllowedExternal(checkout, false, open, failed);
+    expect(failed).toHaveBeenCalledExactlyOnceWith();
+  });
 
   it("classifies same-origin URLs as app and http(s) remote links as external", () => {
     expect(linkTarget("http://127.0.0.1:43210/settings?tab=services", origin)).toBe("app");

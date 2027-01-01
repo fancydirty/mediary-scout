@@ -4,7 +4,7 @@ import { canManageNasUpdates } from "../lib/update-permissions";
 import { isAutoUpdateTime } from "../lib/auto-update-schedule";
 import { invalidateReleaseFeedCache } from "../lib/release-feed-server";
 import { loadUpdateView } from "../lib/update-view-server";
-import { requestUpdate } from "../lib/updater-client";
+import { isReleaseCommit, requestUpdate } from "../lib/updater-client";
 
 const REASON_TEXT = {
   no_updater: "一键更新需要先完成一次手动升级（见下方命令）。",
@@ -26,9 +26,11 @@ export async function startUpdateAction(
     return { ok: false, message: "没有权限。", reason: "denied" };
   // Only the release the view itself offers — never an arbitrary string from the client,
   // and never an older tag (that would be a downgrade).
-  const offered = (await loadUpdateView()).available?.tag;
-  if (!offered || offered !== tag) return { ok: false, message: REASON_TEXT.bad_tag, reason: "stale" };
-  const result = await requestUpdate(offered);
+  const offered = (await loadUpdateView()).available;
+  if (!offered?.tag || offered.tag !== tag) return { ok: false, message: REASON_TEXT.bad_tag, reason: "stale" };
+  const result = isReleaseCommit(offered.commit)
+    ? await requestUpdate(offered.tag, { expectedCommit: offered.commit })
+    : await requestUpdate(offered.tag);
   if (!result.ok) return { ok: false, message: REASON_TEXT[result.reason], reason: result.reason };
   // A click is a person's decision to try again: auto-update may retry a release it gave up on.
   // The update is already running: a failed write here must not report it as not started.

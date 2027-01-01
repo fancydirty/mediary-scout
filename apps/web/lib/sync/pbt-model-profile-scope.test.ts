@@ -493,6 +493,7 @@ it("closing a host while a background progress wake refresh is in flight never c
     await host.start();
     const refreshEntered = signal();
     const releaseRefresh = signal();
+    site.f.advance(3_600_000); // Make the periodic refresh due on this wake.
     let trapRefresh = true;
     site.transport.mockImplementation(async (target, init) => {
       if (trapRefresh && new URL(String(target)).pathname === "/v2/devices/refresh") {

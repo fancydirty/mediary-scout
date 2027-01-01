@@ -1,0 +1,220 @@
+name: Publish Docker images
+
+on:
+  push:
+    tags:
+      - 'v20[0-9][0-9].[0-9][0-9].[0-9][0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, e.g. v2026.12.31. Leave empty for a SHA-only build."
+        type: string
+        required: false
+      push_latest:
+        description: "Promote both images if this is the newest release tag"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_RE: '^v20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(\.([2-9]|[1-9][0-9]+))?$'
+
+jobs:
+  resolve:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        name: Resolve the exact release commit
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            sha=$(git rev-parse --verify "HEAD^{commit}")
+            TAG="sha-$sha"
+          else
+            day="${TAG:1:4}-${TAG:6:2}-${TAG:9:2}"
+            if [[ ! "$TAG" =~ $RELEASE_RE || ${#TAG} -gt 32 ]] || [[ "$(date -u -d "$day" +%F 2>/dev/null)" != "$day" ]]; then
+              if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                echo "Skipping non-release tag"
+                exit 0
+              fi
+              echo "::error::Invalid release tag"
+              exit 1
+            fi
+            sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              test "$sha" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+            fi
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: resolve
+    if: needs.resolve.outputs.sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: mediary-scout
+            context: .
+            file: Dockerfile
+          - image: mediary-scout-updater
+            context: ./updater
+            file: updater/Dockerfile
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GIT_SHA: ${{ needs.resolve.outputs.sha }}
+      IMAGE: ${{ matrix.image }}
+      HUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v4
+        if: env.HUB_ENABLED == 'true'
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: refs
+        name: Select registries
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GIT_SHA"
+          {
+            echo 'tags<<EOF'
+            echo "ghcr.io/fancydirty/$IMAGE:$TAG"
+            if [[ "$HUB_ENABLED" == true ]]; then echo "docker.io/$HUB_USER/$IMAGE:$TAG"; fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.refs.outputs.tags }}
+          build-args: |
+            GIT_SHA=${{ needs.resolve.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/fancydirty/mediary-scout
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.resolve.outputs.tag }}
+            org.opencontainers.image.licenses=0BSD
+      - name: Verify both Linux platforms on each registry
+        env:
+          REFS: ${{ steps.refs.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r ref; do
+            docker buildx imagetools inspect --raw "$ref" |
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | contains(["amd64","arm64"])'
+          done <<< "$REFS"
+
+  # Check before joining the group. Even with cancel-in-progress disabled,
+  # an older rerun could otherwise displace a newer pending promotion.
+  check-latest:
+    needs: [resolve, publish]
+    if: startsWith(needs.resolve.outputs.tag, 'v') && (github.event_name == 'push' || inputs.push_latest)
+    runs-on: ubuntu-latest
+    outputs:
+      promote: ${{ steps.newest.outputs.promote }}
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GIT_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - &checkout-tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - &newest-tag
+        id: newest
+        name: Check the newest real calendar tag, including numeric same-day releases
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$GIT_SHA"
+          git tag --list 'v20*' | LC_ALL=C sort -Vr > "$RUNNER_TEMP/release-tags"
+          while IFS= read -r candidate; do
+            [[ "$candidate" =~ $RELEASE_RE && ${#candidate} -le 32 ]] || continue
+            day="${candidate:1:4}-${candidate:6:2}-${candidate:9:2}"
+            [[ "$(date -u -d "$day" +%F 2>/dev/null)" == "$day" ]] || continue
+            if [[ "$candidate" == "$TAG" ]]; then echo 'promote=true' >> "$GITHUB_OUTPUT"; fi
+            break
+          done < "$RUNNER_TEMP/release-tags"
+
+  promote-latest:
+    needs: [resolve, check-latest]
+    if: needs.check-latest.outputs.promote == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: mediary-docker-latest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      GIT_SHA: ${{ needs.resolve.outputs.sha }}
+      HUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      # A newer release may have appeared while this job was pending.
+      - *checkout-tags
+      - *newest-tag
+      - uses: docker/setup-buildx-action@v4
+        if: steps.newest.outputs.promote == 'true'
+      - uses: docker/login-action@v4
+        if: steps.newest.outputs.promote == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v4
+        if: steps.newest.outputs.promote == 'true' && env.HUB_ENABLED == 'true'
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Promote verified manifests without rebuilding
+        if: steps.newest.outputs.promote == 'true'
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          registries=(ghcr.io/fancydirty)
+          if [[ "$HUB_ENABLED" == true ]]; then registries+=("docker.io/$HUB_USER"); fi
+          for registry in "${registries[@]}"; do
+            for image in mediary-scout-updater mediary-scout; do
+              ref="$registry/$image"
+              docker buildx imagetools create --tag "$ref:latest" "$ref:$TAG"
+            done
+          done

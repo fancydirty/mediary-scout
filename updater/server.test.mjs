@@ -1,14 +1,16 @@
 import { EventEmitter, once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname as machineHostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { spawn as spawnChild } from "node:child_process";
 
 const spawnProbe = () => spawnChild("sh", ["-c", "command -v flock >/dev/null 2>&1"], { stdio: "ignore" });
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseReleaseTag } from "../apps/web/lib/release-version.ts";
+import { createImageRunner } from "./image-update.mjs";
 import {
   createUpdater,
   createUpdaterHttp,
@@ -1263,6 +1265,21 @@ describe("readLimitedBody", () => {
 });
 
 describe("updater http", () => {
+  it("accepts a release commit in source mode without changing the script arguments", async () => {
+    const runUpdate = vi.fn(async () => 0);
+    const { updater } = make({ runUpdate });
+    const tag = "v2026.10.02";
+    await withServer(updater, "t0k3n", async (port) => {
+      const response = await call(port, {
+        method: "POST", path: "/update", token: "t0k3n", body: JSON.stringify({ tag, commit: "a".repeat(40) }),
+      });
+      expect(response.status).toBe(202);
+    });
+    await updater.idle();
+    expect(runUpdate).toHaveBeenCalledWith(tag, expect.any(Function));
+    expect(updater.status()).not.toHaveProperty("expectedCommit");
+  });
+
   it("rejects a missing or wrong token, including one of a different length", async () => {
     const { updater } = make();
     await withServer(updater, "t0k3n", async (port) => {
@@ -1965,5 +1982,295 @@ describe("updater image", () => {
     const copyLine = dockerfile.split("\n").find((line) => line.startsWith("COPY "));
     const copied = copyLine.replace(/^COPY\s+/, "").replace(/\s+\.\/\s*$/, "").split(/\s+/);
     for (const file of imported) expect(copied).toContain(file);
+  });
+});
+
+describe("prebuilt image updater", () => {
+  const tag = "v2026.12.31";
+  const imageRepo = "ghcr.io/fancydirty/mediary-scout";
+  function boot(image, initial, overrides = {}) {
+    const stateDir = mkdtempSync(join(tmpdir(), "image-updater-"));
+    const file = join(stateDir, "status.json");
+    if (initial) writeFileSync(file, JSON.stringify(initial));
+    const updater = createUpdater({
+      mode: "image", imageRepo, image, stateDir, repoDir: stateDir,
+      runUpdate: () => { throw Error("source update must not run"); },
+      repoCommit: () => { throw Error("git must not run"); },
+      acquisitionsRunning: async () => false, now: () => new Date().toISOString(),
+      ...overrides,
+    });
+    return { updater, read: () => JSON.parse(readFileSync(file, "utf8")) };
+  }
+
+  async function withFailedStatusWrites(code, run, shouldFail = () => true) {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const write = fs.writeFileSync;
+    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+      if (String(file).endsWith("status.json.tmp") && shouldFail(JSON.parse(args[0]))) {
+        throw Object.assign(Error(code), { code });
+      }
+      return write(file, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await run();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(code));
+    } finally {
+      fault.mockRestore();
+      syncBuiltinESMExports();
+      warn.mockRestore();
+    }
+  }
+
+  it("validates the optional release commit over HTTP before scheduling any work", async () => {
+    const update = vi.fn(async () => 0);
+    const { updater, read } = boot({ update });
+    const sha = "af01".repeat(10);
+    await withServer(updater, "t0k3n", async (port) => {
+      const post = (commit) => call(port, {
+        method: "POST", path: "/update", token: "t0k3n", body: JSON.stringify({ tag, commit }),
+      });
+      for (const bad of ["", "main", sha.slice(1), sha + "0", sha.toUpperCase(), "z".repeat(40), [sha], 42, false, {}]) {
+        const response = await post(bad);
+        expect(response.status).toBe(400);
+        expect(JSON.parse(response.body)).toEqual({ accepted: false, reason: "bad_commit" });
+      }
+      expect(update).not.toHaveBeenCalled();
+      expect((await post(sha)).status).toBe(202);
+      await updater.idle();
+      expect(update).toHaveBeenCalledWith(tag, expect.objectContaining({ expectedCommit: sha }));
+      expect(read()).toMatchObject({ expectedCommit: sha, phase: "done" });
+      expect((await post(null)).status).toBe(202);
+      await updater.idle();
+      expect(read().expectedCommit).toBeNull();
+    });
+  });
+
+  it.each(["ENOSPC", "EIO"])("restores web despite %s on every recovery status write", async (code) => {
+    const initial = {
+      phase: "verifying", project: "cinema", originalName: "web", backupName: "web-rollback-test",
+      fromContainerId: "a".repeat(64), fromImageId: "sha256:" + "d".repeat(64),
+    };
+    const old = {
+      Id: initial.fromContainerId, Image: initial.fromImageId, Name: "/web", State: { Running: false },
+      Config: { Labels: { "com.docker.compose.project": "cinema", "com.docker.compose.service": "web" } },
+      Mounts: [{ Destination: "/app/data", Type: "volume", Name: "cinema_data", RW: true }],
+    };
+    const image = createImageRunner({
+      repo: imageRepo,
+      engine: async (method, path) => {
+        if (path === "/containers/" + machineHostname() + "/json") return { Config: old.Config };
+        if (method === "POST" && path === "/containers/" + old.Id + "/start") {
+          old.State.Running = true;
+          return;
+        }
+        if (method === "GET" && ["/containers/web/json", "/containers/" + old.Id + "/json"].includes(path)) {
+          return structuredClone(old);
+        }
+        throw Error("unexpected Docker request");
+      },
+      fetch: async () => Response.json({ status: old.State.Running ? "ok" : "degraded" }),
+    });
+    const recover = vi.spyOn(image, "recover");
+    await withFailedStatusWrites(code, async () => {
+      const { updater, read } = boot(image, initial);
+      await updater.idle();
+      expect(recover).toHaveBeenCalledOnce();
+      expect(old.State.Running).toBe(true);
+      expect(updater.status().phase).toBe("rolled_back");
+      expect(read()).toEqual(initial);
+    });
+  });
+
+  it("settles a live update without touching web or leaking a rejection on ENOSPC at the switching checkpoint", async () => {
+    const old = {
+      Id: "a".repeat(64), Image: "sha256:" + "d".repeat(64), Name: "/web", State: { Running: true },
+      Config: { Labels: { "com.docker.compose.project": "cinema", "com.docker.compose.service": "web" } },
+      Mounts: [{ Destination: "/app/data", Type: "volume", Name: "cinema_data", RW: true }],
+      HostConfig: {}, NetworkSettings: { Networks: { cinema_default: {} } },
+    };
+    const mutations = [];
+    const holds = [];
+    const image = createImageRunner({
+      repo: imageRepo, backup: async () => {}, docker: async () => "1".repeat(40),
+      engine: async (method, path) => {
+        if (method !== "GET") {
+          mutations.push(path);
+          throw Error("unexpected Docker mutation");
+        }
+        if (path === "/containers/" + machineHostname() + "/json") return { Config: old.Config };
+        if (path.startsWith("/containers/json?")) {
+          return [{ Id: path.includes("postgres") ? "c".repeat(64) : old.Id }];
+        }
+        if (path === "/containers/" + old.Id + "/json") return structuredClone(old);
+        if (path.startsWith("/images/")) return { Id: "sha256:" + "e".repeat(64) };
+        throw Error("unexpected Docker request");
+      },
+      fetch: async (url, options) => {
+        if (url.endsWith("/busy")) return Response.json({ busy: false });
+        const { hold } = JSON.parse(options.body);
+        holds.push(hold);
+        return Response.json({ hold });
+      },
+    });
+    const { updater, read } = boot(image);
+    const unhandled = vi.fn();
+    let checkpoint;
+    process.on("unhandledRejection", unhandled);
+    try {
+      await withFailedStatusWrites("ENOSPC", async () => {
+        expect(updater.start(tag)).toEqual({ accepted: true });
+        const job = updater.idle();
+        // HTTP callers don't await the job. Allow Node to report any unhandled rejection first.
+        await new Promise(setImmediate);
+        expect(unhandled).not.toHaveBeenCalled();
+        await expect(job).resolves.toBeUndefined();
+        expect(checkpoint).toMatchObject({ fromContainerId: old.Id, originalName: "web" });
+        expect(updater.status()).toMatchObject({ phase: "failed", finishedAt: expect.any(String), holdPending: false });
+        expect(updater.status().logTail).toContain("IMAGE_UPDATE_FAILED 1");
+        expect(read()).toMatchObject({ phase: "building", holdPending: true });
+        expect(mutations).toEqual([]);
+        expect(holds).toEqual([true, true, false]);
+      }, (status) => {
+        if (status.phase === "switching") checkpoint ??= status;
+        return Boolean(checkpoint);
+      });
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("fails cleanly if the initial live image job cannot be recorded", async () => {
+    const update = vi.fn();
+    const { updater } = boot({ update });
+    await withFailedStatusWrites("ENOSPC", async () => {
+      expect(updater.start(tag)).toEqual({ accepted: true });
+      await expect(updater.idle()).resolves.toBeUndefined();
+      expect(updater.status().phase).toBe("failed");
+      expect(update).not.toHaveBeenCalled();
+    });
+  });
+
+  it("keeps a committed update when cleanup progress and final status cannot be saved", async () => {
+    const { updater, read } = boot({
+      async update(target, { report }) {
+        report({ phase: "done", cleanupPending: true });
+        report({ cleanupPending: false });
+        return 0;
+      },
+    });
+    await withFailedStatusWrites("ENOSPC", async () => {
+      updater.start(tag);
+      await expect(updater.idle()).resolves.toBeUndefined();
+      expect(updater.status()).toMatchObject({ phase: "done", cleanupPending: false });
+      expect(read()).toMatchObject({ phase: "done", cleanupPending: true });
+    }, (status) => status.cleanupPending === false);
+  });
+
+  it("keeps the rollback result in memory if the volume fills during a live swap", async () => {
+    const swapped = Promise.withResolvers();
+    const rollback = Promise.withResolvers();
+    const { updater, read } = boot({
+      async update(target, { report }) {
+        report({ phase: "switching", fromContainerId: "a".repeat(64) });
+        swapped.resolve();
+        await rollback.promise;
+        report({ phase: "switching" }, "==> VERIFY_HEALTH_FAILED");
+        return 10;
+      },
+    });
+    updater.start(tag);
+    await swapped.promise;
+    await withFailedStatusWrites("ENOSPC", async () => {
+      rollback.resolve(10);
+      await updater.idle();
+      expect(updater.status().phase).toBe("rolled_back");
+      expect(read()).toMatchObject({ phase: "switching", fromContainerId: "a".repeat(64) });
+    });
+  });
+
+  it("saves image metadata before returning from the progress callback and serializes jobs", async () => {
+    let observed;
+    let building;
+    const { updater, read } = boot({
+      async update(target, { report }) {
+        report({ phase: "building" });
+        building = read();
+        report({ phase: "switching", backupName: "web-rollback-test", fromImageId: "image-id" });
+        observed = read();
+        report({ phase: "verifying" });
+        return 0;
+      },
+    });
+    expect(updater.status().repoCommit).toBeNull();
+    expect(updater.start(tag)).toEqual({ accepted: true });
+    expect(updater.start(tag)).toEqual({ accepted: false, reason: "busy" });
+    await updater.idle();
+    expect(building.message).toContain("拉取");
+    expect(observed).toMatchObject({ phase: "switching", backupName: "web-rollback-test", fromImageId: "image-id" });
+    expect(read()).toMatchObject({ phase: "done", targetTag: tag });
+  });
+
+  it.each(["switching", "verifying"])("resumes image rollback during %s even with no commit stamp", async (phase) => {
+    let resumed;
+    const initial = { phase, fromCommit: null, fromImageId: "image-id", backupName: "web-rollback-test" };
+    const { updater, read } = boot({
+      async recover(status) { resumed = status; return 10; },
+    }, initial);
+    expect(updater.start(tag).reason).toBe("busy");
+    await updater.idle();
+    expect(resumed).toMatchObject({ backupName: initial.backupName, fromImageId: initial.fromImageId });
+    expect(read().phase).toBe("rolled_back");
+    expect(read().pendingRestore).toBeUndefined();
+  });
+
+  it("releases an interrupted hold before the swap without a Git restore", async () => {
+    let released = false;
+    const { updater, read } = boot({ async release() { released = true; } },
+      { phase: "waiting", fromCommit: "a".repeat(40), holdPending: true });
+    await updater.idle();
+    expect(released).toBe(true);
+    expect(read().phase).toBe("failed");
+    expect(read().pendingRestore).toBeUndefined();
+  });
+
+  it("only retries cleanup after an acknowledged success", async () => {
+    let cleaned = false;
+    const { updater, read } = boot({ async cleanup() { cleaned = true; } }, { phase: "done", cleanupPending: true });
+    await updater.idle();
+    expect(cleaned).toBe(true);
+    expect(read().phase).toBe("done");
+    expect(read().cleanupPending).toBeFalsy();
+  });
+
+  it.each([[70, "failed", "拉取"], [40, "failed", "暂停"], [41, "failed", "空闲"], [10, "rolled_back", "回到"], [20, "failed", "容器"]])(
+    "maps image exit %i to a panel-friendly outcome", async (code, phase, message) => {
+      const { updater } = boot({ update: async () => code });
+      updater.start(tag);
+      await updater.idle();
+      expect(updater.status().phase).toBe(phase);
+      expect(updater.status().message).toContain(message);
+      expect(updater.status().message).not.toContain("deploy.sh");
+      if (code === 20) expect(updater.start(tag).reason).toBe("needs_recovery");
+    },
+  );
+
+  it("rejects invalid settings and explains the missing Compose checkout over authenticated HTTP", async () => {
+    let touched = false;
+    const { updater } = boot({}, null, {
+      imageRepo: "repo/app;id", acquisitionsRunning: async () => { touched = true; return false; },
+    });
+    await withServer(updater, "t0k3n", async (port) => {
+      const post = (path, body) => call(port, { method: "POST", path, token: "t0k3n", body });
+      expect((await post("/update", JSON.stringify({ tag: "v2026.02.29" }))).status).toBe(400);
+      const response = await post("/update", JSON.stringify({ tag }));
+      expect(response.status).toBe(400);
+      expect(JSON.parse(response.body).reason).toBe("bad_image_repo");
+      const tunnel = await post("/tunnel", tunnelBody());
+      expect(tunnel.status).toBe(502);
+      expect(JSON.parse(tunnel.body)).toMatchObject({ ok: false, reason: "compose_failed", logTail: expect.stringMatching(/OpenTunnel.*Tailscale/) });
+      expect(tunnel.body).not.toContain(TUNNEL_TOKEN);
+    });
+    expect(touched).toBe(false);
   });
 });

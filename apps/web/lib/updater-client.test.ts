@@ -53,6 +53,25 @@ describe("updater client", () => {
     expect(await getUpdaterStatus({ stateDir: dir, fetchImpl: down as never })).toBeNull();
   });
 
+  it("sends the expected release commit alongside the tag to POST /update", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 202 }));
+    const tag = "v2026.10.02";
+    expect(await requestUpdate(tag, { stateDir: dir, fetchImpl, expectedCommit: SHA })).toEqual({ ok: true });
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("http://updater:8787/update", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ tag, commit: SHA }),
+    }));
+  });
+
+  it.each([undefined, "", SHA.slice(1), SHA + "0", SHA.toUpperCase(), "g".repeat(40), " " + SHA])(
+    "keeps the tag-only request for an absent or malformed commit %s", async expectedCommit => {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 202 }));
+      const tag = "v2026.10.02";
+      await requestUpdate(tag, { stateDir: dir, fetchImpl, ...(expectedCommit !== undefined && { expectedCommit }) });
+      expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("http://updater:8787/update", expect.objectContaining({
+        method: "POST", body: JSON.stringify({ tag }),
+      }));
+    });
+
   it("maps a 409 with needs_recovery to needs_recovery", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ accepted: false, reason: "needs_recovery" }), { status: 409 }));
     expect(await requestUpdate("v2026.10.02", { stateDir: dir, fetchImpl: fetchImpl as never })).toEqual({

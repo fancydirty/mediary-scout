@@ -11,7 +11,7 @@ import { statfs } from "node:fs/promises";
 import { MediarySyncV2HostClient, readLocalSubtitleFile, resolveLocalSubtitlesRootDir, writeSyncedLocalSubtitleFile, type LocalSubtitle, type WorkflowRepository, type SyncProjection, type UpsertConnectedStorageInput } from "@media-track/workflow";
 import {
   CopyCheckSender, type CopyCheckTarget, HOST_REMOTE_ENDPOINTS_SETTING_KEY, readHostEndpoints, type HostEndpoint, type HostEndpointKind, type HostEndpointSnapshot,
-  type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
+  type CinemaDataClient, type MediarySyncV2Client, SYNC_ERROR_CODES, SYNC_READ_PAGE_LIMIT, SyncCryptoError, SyncDeviceEvictedError, SyncHttpError, SyncPaymentRequiredError, SyncVaultResetError,
   base64UrlToBytes, canonicalJsonStringify, checkDeviceLease, classifyDevicePresence, deriveCinemaKeys, downloadSyncBlob, resolveSyncOrigin, runSyncCycle, sha256Hex,
   isClientUpgradeRequired as needsUpgrade,
   MAX_GROUP_DEVICES, type AccountDeletionIntent, type CinemaIntent, type CinemaAccount, type CinemaIdentity, type CinemaRoster, type CinemaSnapshot, type SubtitleResult, type SubtitleTarget, type Decision, type DeviceGrant,
@@ -39,6 +39,9 @@ import { cancelOrder, viewOrders, routeOrder, type AcquisitionOrder, type LocalA
 export const MOUNT_KEY = "sync:v2:mount";
 type SubtitleFile = Pick<LocalSubtitle, "storageKey" | "sha256" | "sizeBytes">;
 type Phase = "standalone" | "account" | "preview" | "preparing" | "mounted" | "purge_pending" | "removed";
+// Only internal wakes and scheduled polls opt in. Explicit account actions
+// still request a fresh assignment, including same-epoch standby changes.
+type ServiceAction = ManagedAction | { op: "sync" | "check"; useSession: true };
 type Member = CinemaIdentity & { role: DeviceGrant["role"]; ready: boolean; ownerSlot: string | null;
   vaultId: string; evidence: Evidence; secrets: string; ownerVerified?: boolean };
 type Auth = {
@@ -71,6 +74,8 @@ interface Options {
 }
 
 const expired = (err: unknown) => err instanceof SyncPaymentRequiredError || err instanceof SyncHttpError && err.status === 402;
+const assignmentLost = (err: unknown) => err instanceof SyncHttpError &&
+  (err.code === "assignment_changed" || err.code === "needs_host");
 const vaultErased = (err: unknown) => err instanceof SyncVaultResetError ||
   err instanceof SyncHttpError && (err.code === "cinema_wiping" || err.code === "vault_reset");
 const revoked = (err: unknown) => vaultErased(err) || err instanceof SyncDeviceEvictedError ||
@@ -85,6 +90,9 @@ const unavailable = () => new CinemaError("recheck", 403);
 const changes = (phase: Phase) => phase === "mounted" || phase === "preparing" || phase === "purge_pending" || phase === "removed";
 const DOCKER_CONTAINER_ID = /^[0-9a-f]{12}(?:[0-9a-f]{52})?$/i;
 const PROGRESS_SYNC_COALESCE_MS = 100;
+// A device session lasts up to 24h. Refresh hourly to keep the offline
+// allowance near its full duration, and always recheck a lost/expired grant.
+const DEVICE_REFRESH_INTERVAL_MS = 3_600_000;
 const DEVICE_NAME_ENDPOINTS = new Set(["/v2/devices", "/v2/changes", "/v2/status"]);
 const SYNC_BATCH_PATH = "/v2/records:batch";
 const SYNC_DEFAULT_TIMEOUT_MS = 8_000;
@@ -354,6 +362,16 @@ export class ManagedCinema {
     const { decision, now } = this.inspect();
     return this.ticket && decision.mayRunCinemaJobs ? Date.now() + this.ticket.expiresAt - now : undefined;
   }
+  get publishedPatrolSchedule() {
+    if (!this.ticket?.times || this.writeDeadline === undefined) return null;
+    return { times: this.ticket.times, completed: this.ticket.completed };
+  }
+  get idleHost() {
+    const member = this.auth?.member;
+    if (!member || !this.auth?.devices || this.writeDeadline === undefined) return false;
+    const now = this.estimatedServerNow();
+    return !this.auth.devices.some(d => d.slot !== member.slot && classifyDevicePresence(d.lastSeenAt, now) === "online");
+  }
   get attached() { return changes(this.disk.phase); }
   get managed() { return this.disk.phase !== "standalone"; }
   get preparingHost() { return this.disk.phase === "preparing" && this.role === "host" && this.auth?.status !== "needs-host"; }
@@ -404,7 +422,7 @@ export class ManagedCinema {
       void this.exclusive(async () => {
         if (signal.aborted) return;
         this.progressWake = undefined;
-        if (current()) await this.sync(true);
+        if (current()) await this.sync("check", true);
       }).catch(() => { /* The regular sync tick retries any pending revision. */ });
     }, PROGRESS_SYNC_COALESCE_MS);
     this.progressWake.unref?.();
@@ -995,7 +1013,10 @@ export class ManagedCinema {
           // An unsigned status can revoke a grant but can never promote us.
           this.auth.status = "needs-host";
           this.invalidate();
-        } else this.auth.status = result.accountState === "expired" ? "expired" : "needs-host";
+        } else if (this.auth.status !== "needs-host") {
+          // Expiry alone would reopen a former host's working copy.
+          this.auth.status = result.accountState === "expired" ? "expired" : "needs-host";
+        }
         if (this.auth.status === "expired") {
           this.auth.expiredAt = result.passEnd ?? Math.min(this.lease?.passEnd ?? result.serverTime, result.serverTime);
           if (member.role === "host") await this.open();
@@ -1039,8 +1060,8 @@ export class ManagedCinema {
       if (vaultErased(err) && this.role === "host" && this.disk.phase === "mounted") await this.keepHostWork(true);
       return this.purge(true);
     }
-    // Only a fresh assignment can undo a confirmed loss of the host role.
-    if (err instanceof SyncHttpError && err.code === "needs_host") this.auth.status = "needs-host";
+    // Only a fresh assignment can undo a confirmed loss of the current grant.
+    if (assignmentLost(err)) this.auth.status = "needs-host";
     else if (this.auth.status !== "needs-host") {
       if (expired(err)) this.auth.status = "expired";
       else if (!transient(err) && this.auth.status !== "expired") this.auth.status = "recheck";
@@ -1167,9 +1188,16 @@ export class ManagedCinema {
   }
 
   private async renewHostAndServeSubtitles(ctx: Awaited<ReturnType<ManagedCinema["context"]>>, announceOnly = false) {
-    this.ticket = await hostTicket(ctx, undefined, status => {
-      this.supportsSubtitleDelegation = status.subtitleVersion === 1;
-    });
+    // The immediately preceding /changes already checked the session and
+    // epoch. Keep the current ticket until half spent. Renewal still obtains
+    // live capabilities and server time and uses the original fenced CAS.
+    const { decision, now } = this.inspect();
+    const serverNow = Math.max(now, this.auth?.observedAt ?? 0);
+    if (!decision.mayRunCinemaJobs || !this.ticket || this.ticket.expiresAt - serverNow <= WRITE_TTL / 2) {
+      this.ticket = await hostTicket(ctx, undefined, status => {
+        this.supportsSubtitleDelegation = status.subtitleVersion === 1;
+      });
+    }
     if (!this.ticket || !this.supportsSubtitleDelegation) return;
     const signal = this.signal;
     try {
@@ -1390,15 +1418,15 @@ export class ManagedCinema {
     }
   }
 
-  private async replica(pullOnly = false) {
-    try { return await this.runReplica(pullOnly); }
+  private async replica(pullOnly = false, changes?: CinemaDataClient["changes"]) {
+    try { return await this.runReplica(pullOnly, changes); }
     finally {
       this.syncProgress = undefined;
       this.bumpRevision();
     }
   }
 
-  private async runReplica(pullOnly: boolean) {
+  private async runReplica(pullOnly: boolean, changes?: CinemaDataClient["changes"]) {
     const publication = this.snapshotPublication.signal;
     const { grant, client, repo, accountId } = await this.context(publication);
     const scope = this.viewScope();
@@ -1422,7 +1450,7 @@ export class ManagedCinema {
     } });
     if (confirmed.size) this.accountChanges++;
     const result = await runSyncCycle({ keys: grant.keys, deviceId: grant.slot, pageSize: SYNC_READ_PAGE_LIMIT,
-      client: { ...client, pushBatch: async (items, incarnation) => {
+      client: { ...client, changes: changes ?? client.changes, pushBatch: async (items, incarnation) => {
         // Pulling pages and uploading subtitle blobs can take minutes. The
         // credential grant must still be current at the actual write.
         if (grant.role === "host" && items.some(item => item.coll === "setting")) {
@@ -2100,7 +2128,21 @@ export class ManagedCinema {
     }
   }
 
-  private async sync(checkOnly: boolean) {
+  // loadCheckpoint may author pending edits and advance the durable clock.
+  // Validate a reused grant first, using the cycle's own first page. If the
+  // adapter resets its cursor for mirror recovery, fetch that page normally.
+  private async firstPull({ repo, accountId, client }: Awaited<ReturnType<ManagedCinema["context"]>>): Promise<CinemaDataClient["changes"]> {
+    const cursor = Number(objectValue(await repo.getAccountSetting(accountId, CONFIG_KEY)).cursor ?? 0);
+    const page = await client.changes(cursor, SYNC_READ_PAGE_LIMIT);
+    let first = true;
+    return async (since, limit) => {
+      const match = first && since === cursor && limit === SYNC_READ_PAGE_LIMIT;
+      first = false;
+      return match ? page : client.changes(since, limit);
+    };
+  }
+
+  private async sync(mode: "sync" | "check", useSession = false): Promise<void> {
     if (!this.auth) throw unavailable();
     if (!this.auth.member) {
       if (this.auth.pendingHost) {
@@ -2117,7 +2159,11 @@ export class ManagedCinema {
       }
       return;
     }
-    if (!await this.refresh()) return;
+    const { decision, now } = this.inspect();
+    const reuse = useSession && this.disk.phase === "mounted" && this.online &&
+      this.auth.member.ready && this.auth.status === "active" && decision.access.view === "cinema" &&
+      this.lease && now - this.lease.iat < DEVICE_REFRESH_INTERVAL_MS;
+    if (!reuse && !await this.refresh()) return;
     try {
       if (this.disk.phase === "preparing") {
         const repo = await this.open();
@@ -2142,15 +2188,34 @@ export class ManagedCinema {
         await this.upgradeOwnerVerification(await this.client(), this.auth.account);
       }
       const context = await this.context();
-      if (checkOnly) {
+      if (mode === "check" && !useSession) {
         const roster = await (await this.client()).devices(context.grant);
         if (roster.hostEpoch !== context.grant.hostEpoch || roster.ownerSlot !== context.grant.ownerSlot) throw unavailable();
         this.auth.devices = roster.devices;
       }
-      await this.replica(this.auth.draining !== undefined);
+      let changes: CinemaDataClient["changes"] | undefined;
+      if (reuse) {
+        try {
+          changes = await this.firstPull(context);
+        } catch (err) {
+          // Only the first read can trigger a retry. Never replay mutations.
+          if (expired(err) || assignmentLost(err)) {
+            // Persist the denial even if the next request never reaches the server.
+            await this.failure(err);
+            return this.sync(mode);
+          }
+          if (err instanceof SyncHttpError && (err.status === 401 || err.code === "cinema_not_ready")) {
+            this.ticket = null;
+            return this.sync(mode);
+          }
+          if (revoked(err) || transient(err)) return this.failure(err);
+          throw err;
+        }
+      }
+      await this.replica(this.auth.draining !== undefined, changes);
       if (context.grant.role === "host" && !this.auth.draining) {
-        await this.renewHostAndServeSubtitles(context, checkOnly);
-        if (this.ticket && !checkOnly) {
+        await this.renewHostAndServeSubtitles(context, mode !== "sync");
+        if (this.ticket && mode === "sync") {
           const changed = await acceptRequests(await hostOrders(context, t => this.execute(t)), rows => {
             if (this.checkingCopies || this.ticket?.copyRepairVersion !== 1) return;
             const { slot: hostId, hostEpoch } = context.grant;
@@ -2200,7 +2265,7 @@ export class ManagedCinema {
   }
 
   private async dispatchAction(
-    request: ManagedAction,
+    request: ServiceAction,
     expectedScope?: string,
   ): Promise<{ task: Promise<ManagedReply>; tracker: PreparingTracker }> {
     if (this.stopped) throw unavailable();
@@ -2267,7 +2332,9 @@ export class ManagedCinema {
     return entry;
   }
 
-  async action(request: ManagedAction, expectedScope?: string): Promise<ManagedReply> {
+  action(request: ManagedAction, expectedScope?: string): Promise<ManagedReply>;
+  action(request: ServiceAction, expectedScope?: string): Promise<ManagedReply>;
+  async action(request: ServiceAction, expectedScope?: string): Promise<ManagedReply> {
     return (await this.dispatchAction(request, expectedScope)).task;
   }
 
@@ -2306,7 +2373,7 @@ export class ManagedCinema {
     }
   }
 
-  private async perform(a: ManagedAction): Promise<Partial<ManagedReply>> {
+  private async perform(a: ServiceAction): Promise<Partial<ManagedReply>> {
     if (a.op === "retain-local") {
       if (this.managed || !this.legacy) throw new CinemaError("local_changed");
       await retainLegacyLibrary(this.options.local, this.profile);
@@ -2399,7 +2466,7 @@ export class ManagedCinema {
       case "redeem": return this.redeemViewer(a.ticket);
       case "join": await this.join(a); break;
       case "resolve-merge": await this.resolveMerge(a); break;
-      case "check": case "sync": await this.sync(a.op === "check"); break;
+      case "check": case "sync": await this.sync(a.op, "useSession" in a && a.useSession); break;
       case "drive": {
         if (!auth.member || !this.attached || !this.db) throw unavailable();
         const { decision, hostExpired } = await this.currentAccess();
@@ -2520,7 +2587,7 @@ export class ManagedCinema {
       case "remove": {
         if (a.slot === auth.member?.slot) throw new CinemaError("use_leave");
         await (await this.client()).remove(this.owner(), a.slot);
-        if (auth.member) await this.sync(true);
+        if (auth.member) await this.sync("check");
         else await this.perform({ op: "roster" });
         break;
       }
@@ -2543,7 +2610,7 @@ export class ManagedCinema {
         if (!auth.draining || !await this.refresh() || this.role !== "host") throw unavailable();
         delete auth.draining;
         await this.save();
-        await this.sync(false);
+        await this.sync("sync");
         break;
       case "challenge": {
         this.intent = undefined;

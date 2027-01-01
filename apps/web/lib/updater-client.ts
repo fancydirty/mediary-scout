@@ -35,6 +35,10 @@ export interface UpdaterStatus {
   servingUnknown?: boolean;
 }
 
+export function isReleaseCommit(commit: unknown): commit is string {
+  return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit);
+}
+
 /** The deploy folder's HEAD, only when it is the commit being served: no update is
  *  running (it checks out the new tag before the swap) and no checkout is pending. */
 export function servingRepoCommit(status: UpdaterStatus | null): string | null {
@@ -43,7 +47,7 @@ export function servingRepoCommit(status: UpdaterStatus | null): string | null {
   }
   if (!["idle", "done", "rolled_back", "failed"].includes(status.phase)) return null;
   const commit = status.repoCommit;
-  return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
+  return isReleaseCommit(commit) ? commit : null;
 }
 
 const DEFAULT_STATE_DIR = "/updater-state";
@@ -101,15 +105,16 @@ export async function getUpdaterStatus(options: ClientOptions = {}): Promise<Upd
 
 export async function requestUpdate(
   tag: string,
-  options: ClientOptions = {},
+  options: ClientOptions & { expectedCommit?: string } = {},
 ): Promise<{ ok: true } | { ok: false; reason: "no_updater" | "busy" | "needs_recovery" | "serving_unknown" | "bad_tag" | "unreachable" }> {
   const token = await readToken(options.stateDir ?? DEFAULT_STATE_DIR);
   if (!token) return { ok: false, reason: "no_updater" };
+  const commit = options.expectedCommit;
   try {
     const response = await (options.fetchImpl ?? fetch)(`${updaterUrl()}/update`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ tag }),
+      body: JSON.stringify({ tag, ...(isReleaseCommit(commit) && { commit }) }),
       signal: AbortSignal.timeout(5000),
     });
     if (response.status === 202) return { ok: true };

@@ -134,6 +134,20 @@ export function mayOpenExternal(url: string, allowPlayer: boolean) {
   } catch { return false; }
 }
 
+export async function openAllowedExternal(
+  target: string,
+  allowPlayer: boolean,
+  open: (url: string) => Promise<void>,
+  checkoutFailed: () => void,
+) {
+  if (!mayOpenExternal(target, allowPlayer)) return;
+  try { await open(target); }
+  catch {
+    // The OS error can contain the entire one-time handoff URL.
+    if (isCheckoutUrl(target)) checkoutFailed();
+  }
+}
+
 /** Where a URL the app window wants to open belongs: the app's own server ("app"), the outside
  *  world over http(s) or whitelisted external player scheme ("external", opened via OS), or neither ("other", never opened). */
 export function linkTarget(url: string, serverOrigin: string): "app" | "external" | "other" {

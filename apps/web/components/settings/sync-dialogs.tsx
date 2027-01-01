@@ -8,11 +8,12 @@ import { ClientDownloadsPage } from "../client-downloads";
 import { SyncLine, SyncPage as Summary, SyncSheet } from "./sync-ui";
 import { DriveChoices, DriveSharing, ManageCinema } from "./sync-management";
 import type { AccountView, DriveChoice, ManagedAction } from "../../lib/sync/v2-actions";
+import { getDesktopBridge } from "../../lib/desktop-player";
 import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { EmailCode } from "./sync-otp";
 import { QuickLoginCode, QuickLoginScanner } from "./quick-login";
-import { fetchSyncStatus, resumePreparing, submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
-import { checkoutTarget, PASS_PLANS, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
+import { fetchSyncStatus, MOBILE_HOST_GUIDE, resumePreparing, submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
+import { canCreateHost, checkoutTarget, hostRequirement, needsHostSetup, PASS_PLANS, PASS_PRICING, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
 import { SyncRoster } from "./sync-roster";
 import { TvPairingDialog } from "./sync-tv";
 import type { DeviceSummary } from "../../lib/sync/device-summary";
@@ -187,11 +188,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const [duration, setDuration] = useState<PassPlan>("year");
   const [previousEnd, setPreviousEnd] = useState<number | null>(null);
   const [launchError, setLaunchError] = useState(false);
-  const [popupBlocked, setPopupBlocked] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const [pollError, setPollError] = useState(false);
   const [uploadTick, setUploadTick] = useState(0);
-  const [approvedStart, setApprovedStart] = useState<{ signature: string; modes: Modes } | null>(null);
+  const [approvedStart, setApprovedStart] = useState<{ scope: string; signature: string; modes: Modes } | null>(null);
   const wasPendingAccount = useRef(false);
   const [plan, select] = useState<"handoff" | "takeover" | "replace">(start === "replace" ? "replace" : "handoff");
   const [preview, setPreview] = useState<AccountView["preview"]>();
@@ -203,8 +203,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const [refreshTick, setRefreshTick] = useState(0);
   const proof = useRef<{ id: string; scope: string } | null>(null);
   const safe = useRef<HTMLButtonElement>(null);
-  const read = start === "consent" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
+  const read = start === "consent" || start === "resume-host" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
     start === "account" || start === "roster" || start === "checkout" || start === "sharing";
+  const loadingHost = step === "resume-host" && s && needsHostSetup(s) &&
+    (!account || account.scope !== s.scope || account.passEnd !== s.passEnd || !account.mayRequestOwnDeletion);
   const active = useRef(true);
   const disabled = !!busy;
   const progress = s && ["join-viewer", "preview", "join", "redeem"].includes(busy) && <JoinProgress key={busy + s.scope} scope={s.scope} />;
@@ -224,7 +226,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         s.holder && s.hasCinema && s.surface === "desktop" && s.accountState !== "needs_host" &&
         !hostImport && (s.passEnd ?? 0) > s.serverNow;
       if (loadReplacePreview) void run({ op: "preview", replaceHost: true });
-      else if (read && (!account || start === "roster" || start === "replace")) {
+      else if (read && (!account || loadingHost || start === "roster" || start === "replace")) {
         void run({ op: start === "roster" ? "roster" : "read" });
       }
     }, 0);
@@ -397,12 +399,18 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   async function checkout() {
     if (disabled || !mayBill) return;
     setLaunchError(false);
-    setPopupBlocked(false);
     setCheckoutUrl(null);
-    // Reserve a browser tab during user activation. Electron instead hands the
-    // final HTTPS URL to its existing system-browser allowlist.
-    const tab = window.open("about:blank", "_blank");
-    if (tab) tab.opener = null;
+    // Electron denies renderer windows even when it forwards the HTTPS URL
+    // to the OS. Only a regular browser can reserve a tab during activation.
+    const desktop = getDesktopBridge()?.isDesktop === true;
+    let tab: Window | null = null;
+    try {
+      if (!desktop) tab = window.open("about:blank", "_blank");
+      if (tab) tab.opener = null;
+    } catch {
+      tab?.close();
+      tab = null;
+    }
     const data = await run({ op: "checkout", plan: duration });
     if (!active.current || !data?.mayBill || data.surface === "mobile" ||
         !data.checkout || !checkoutTarget(data.checkout, duration)) {
@@ -410,29 +418,27 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       if (active.current && data) setLaunchError(true);
       return;
     }
-    if (!data.enabled && (data.passEnd ?? 0) > data.serverNow) {
+    if (!data.enabled && paymentConfirmed(previousEnd ?? 0, data.passEnd, data.serverNow)) {
       tab?.close();
-      change("consent");
+      await continueAfterCheck(data);
+      return;
+    }
+    if (data.enabled && previousEnd !== null && paymentConfirmed(previousEnd, data.checkoutPassEnd ?? null, data.serverNow)) {
+      tab?.close();
+      await recheck();
       return;
     }
     const validatedUrl = data.checkout;
-    let opened = false;
     try {
       if (tab && !tab.closed) {
         tab.location.replace(validatedUrl);
-        opened = true;
       } else {
         const openedWindow = window.open(validatedUrl, "_blank", "noopener,noreferrer");
-        opened = openedWindow !== null;
+        if (!desktop && !openedWindow) setCheckoutUrl(validatedUrl);
       }
     } catch {
       tab?.close();
-      setLaunchError(true);
-      return;
-    }
-    if (!opened) {
       setCheckoutUrl(validatedUrl);
-      setPopupBlocked(true);
     }
     setPreviousEnd(previous => previous ?? data.checkoutPassEnd ?? data.passEnd ?? 0);
     change("waiting");
@@ -446,18 +452,17 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       return;
     }
     const approvedSignature = consentedSignature ?? consentSignature(data.drives, approved, Boolean(data.hasCinema));
-    if (nextAction === "start") {
-      setApprovedStart({
-        signature: consentSignature(data.drives, approved, false),
-        modes: { ...approved },
-      });
-    }
+    const options = { expectedScope: data.scope };
     let result: AccountView | null;
-    if (nextAction === "start") result = await run({ op: "start", driveModes: approved });
-    else if (nextAction === "preview") result = await run({ op: "preview", driveModes: approved, ...(replacingHost && { replaceHost: true }) });
+    if (nextAction === "start") result = await run({ op: "start", driveModes: approved }, options);
+    else if (nextAction === "preview") result = await run({ op: "preview", driveModes: approved, ...(replacingHost && { replaceHost: true }) }, options);
     else if (nextAction === "sync") result = await run({ op: "sync" });
     else result = await run({ op: "join-viewer" });
     if (!result || !active.current) return;
+    if (nextAction === "start" && result.phase === "preparing") {
+      // Starting creates a partition. Only that preparation can reuse this approval.
+      setApprovedStart({ scope: result.scope, signature: consentSignature(data.drives, approved, false), modes: { ...approved } });
+    }
     if (result.hostPreview) {
       if (!hostPreviewMatchesApproval(data.drives, approved, approvedSignature, result)) {
         setConsentedSignature(null);
@@ -485,14 +490,18 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     else home(result);
   }
 
-  async function recheck() {
+  async function recheck(approval?: string) {
     setPollError(false);
-    const result = await run({ op: "check" });
+    const result = await run({ op: "check" }, { signal: AbortSignal.timeout(15_000) });
     if (!result || !active.current) return;
+    await continueAfterCheck(result, approval);
+  }
+
+  async function continueAfterCheck(result: AccountView, approval = consent ? consentedSignature : null) {
     if (result.enabled) {
       if (result.access.view === "cinema" && (previousEnd === null ||
           paymentConfirmed(previousEnd, result.passEnd, result.serverNow))) {
-        if (previousEnd !== null) { setPopupBlocked(false); setCheckoutUrl(null); change("done"); }
+        if (previousEnd !== null) { setCheckoutUrl(null); change("done"); }
         else { close(); refresh(); }
       }
       return;
@@ -503,17 +512,20 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       return;
     }
     if (paymentConfirmed(previousEnd ?? 0, result.passEnd, result.serverNow)) {
-      setPopupBlocked(false);
       setCheckoutUrl(null);
-      // Compare strictly against the snapshot (drives + hasCinema) the user approved.
-      if (consent && consentedSignature === consentSignature(result.drives, modes, Boolean(result.hasCinema))) {
-        change("consent");
+      change("consent");
+      // A pass is not permission to share a new drive, change accounts or
+      // join a cinema created on a different host during checkout.
+      if (result.scope === s?.scope && result.surface === s.surface && !mobile && result.mayRequestOwnDeletion &&
+          !result.upgradeRequired && approval && approval === consentSignature(result.drives, modes, Boolean(result.hasCinema))) {
         const approvedForResult = Object.fromEntries(result.drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]));
         await join(result, approvedForResult);
       } else {
         setConsentedSignature(null);
-        change("consent");
       }
+    } else if (step === "resume-host" || mobile) {
+      setConsentedSignature(null);
+      change("consent");
     } else if (wasPendingAccount.current && previousEnd === null) {
       wasPendingAccount.current = false;
       change("consent");
@@ -562,7 +574,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       {cancelButton("暂不处理")}
     </Summary>;
     case "email": {
-      let emailBody = "一个邮箱就是你和这座影院的账号。第一次用会自动开通，已有账号会直接登录。";
+      let emailBody = `同步通行证 ${PASS_PRICING}。${hostRequirement(s.limit)}验证邮箱后再选择时长并付款，已有通行证可直接登录。`;
       if (mobile) emailBody = "输入电脑或 NAS 主机上使用的邮箱。";
       else if (s.enabled) emailBody = "请验证这座影院的持有人邮箱。";
       return <Summary title="用邮箱继续" body={emailBody}>
@@ -585,15 +597,20 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
           change("consent");
         }}>重新预览合并范围</button>}
     </>;
-    case "consent": {
+    case "resume-host": case "consent": {
+      if (loadingHost) return <Summary title="同步通行证已生效" body={error ? "未能读取本机网盘，请重试。" : "正在读取本机网盘…"}>
+        {error && <Button disabled={disabled} onClick={() => void run({ op: "read" })}>重新读取</Button>}
+      </Summary>;
       const state = account ?? s;
       const paid = (state.passEnd ?? 0) > state.serverNow;
       const localPreparingHost = state.phase === "preparing" && state.role === "host";
       const resolvingLocalChange = localPreparingHost && (state.preparingError === "local_changed" || account?.mergePending);
       const creating = (!state.hasCinema || localPreparingHost) && !mobile;
+      const resuming = step === "resume-host" && needsHostSetup(s) && paid && creating;
       const pending = state.accountState === "wiping" || (state.accountState === "preparing" && !localPreparingHost && !replacingHost);
       if (pending || mobile || (!paid && !mayBill)) return <Summary title={pending ? "正在更新影院状态" : "确认影院状态"}
-        body={state.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" : "请等待主机准备好，再重新检查状态。"}>
+        body={state.accountState === "wiping" ? "云端副本正在清理，旧副本无法恢复。" :
+          mobile && !state.hasCinema && !pending ? MOBILE_HOST_GUIDE : "请等待主机准备好，再重新检查状态。"}>
         <Button className="w-full" disabled={disabled} onClick={() => void recheck()}>重新检查状态</Button>
         {pending && state.accountState === "preparing" && !mobile && s.holder && !s.enabled && s.hasCinema && (
           <button type="button" className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>
@@ -621,18 +638,24 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       else if (account?.hasCinema && !creating) actionLabel = "继续连接影院";
       let consentBody = "已找到这座影院。请核对本机网盘的共享范围，本机已有的片库会先让你预览。";
       if (resolvingLocalChange) consentBody = "本机片库在接管后发生变动。请核对网盘共享范围，再预览变更或选择仅使用云端片库。";
+      else if (creating && paid && !localPreparingHost) consentBody = "同步通行证已生效，无需再次付款。确认网盘范围并设置主机后，手机和其他设备就能加入。";
       else if (creating) consentBody = "主机负责找片、巡检和派单。手机或另一台电脑用同一个邮箱登录后，会成为观影设备。";
       else if (replacingHost) consentBody = "将移除故障主机并使用它的席位。请先核对本机网盘的共享范围，再预览合并范围。";
       return <Summary size="large" title={creating ? machine + "将成为影院主机" : "确认同步范围"} body={consentBody}>
         <DriveChoices drives={drives} modes={modes} disabled={disabled} choose={(id, mode) => { setModes({ ...modes, [id]: mode }); setConsentedSignature(null); }} />
         <p className="m2-pref-note">巡影托管影院密钥。原始 Cue 聊天、附件和私网连接器留在本机。</p>
-        <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
-          onChange={e => setConsentedSignature(e.currentTarget.checked ? currentConsent : null)} />{creating
-            ? "我已确认以上网盘范围，同意把" + machine + "设为影院主机" : "我已核对每个网盘，同意按以上范围同步"}</label>
-        {progress}
-        <Button disabled={!consent || !account || disabled} className="w-full" onClick={() => {
-          if (account && paid) void join(account); else if (mayBill) change("checkout");
-        }}>{actionLabel}</Button>
+        {resuming ? <Button className="mt-4 w-full" disabled={disabled}
+          onClick={() => recheck(currentConsent)}>
+          {disabled ? "正在核对影院状态…" : "同意以上网盘范围并设为影院主机"}
+        </Button> : <>
+          <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
+            onChange={e => setConsentedSignature(e.currentTarget.checked ? currentConsent : null)} />{creating
+              ? "我已确认以上网盘范围，同意把" + machine + "设为影院主机" : "我已核对每个网盘，同意按以上范围同步"}</label>
+          {progress}
+          <Button disabled={!consent || !account || disabled} className="w-full" onClick={() => {
+            if (account && paid) void join(account); else if (mayBill) change("checkout");
+          }}>{actionLabel}</Button>
+        </>}
         {cancelButton("暂不加入")}
       </Summary>;
     }
@@ -731,19 +754,19 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         )}
       </Summary>;
       const safeCheckoutUrl = checkoutUrl && checkoutTarget(checkoutUrl, duration) ? checkoutUrl : null;
-      return <Summary title="等待付款核实" body="付款完成后这里会自动继续。已付款请勿重复支付。">
+      return <Summary title="等待付款核实" body="请在浏览器完成付款，再回到这里。巡影会自动检查，已付款请勿重复支付。">
         <ol className="m2-sync-waits">
-          <li className={popupBlocked ? "on" : "done"}>打开结账页</li><li className={popupBlocked ? undefined : "on"} aria-current="step">等待核实付款</li>
+          <li className={safeCheckoutUrl ? "on" : "done"}>打开结账页</li><li className={safeCheckoutUrl ? undefined : "on"} aria-current="step">等待核实付款</li>
           <li>{s.enabled ? "更新通行证有效期" : s.hasCinema ? "继续连接影院" : "把这台设为影院主机"}</li>
         </ol>
-        {popupBlocked && safeCheckoutUrl && <div className="mb-3 space-y-2">
+        {safeCheckoutUrl && <div className="mb-3 space-y-2">
           <p className="m2-pref-note" role="status">未能确认新窗口是否已打开。如未看到结账页，请点击下方链接：</p>
           <Button asChild className="w-full"><a href={safeCheckoutUrl} target="_blank" rel="noopener noreferrer">打开结账页</a></Button>
         </div>}
         {launchError && <p className="m2-sync-error" role="alert">未能打开结账页，请重试。</p>}
         {pollError && !error && <p className="m2-sync-error" role="status">暂时无法自动核实付款状态，稍后会自动重试，也可以手动检查。</p>}
-        <Button className="w-full" variant="secondary" disabled={disabled} onClick={() => void checkout()}>重新打开结账页</Button>
-        <button type="button" className="m2-sync-safe mt-2" disabled={disabled} onClick={() => void recheck()}>重新检查状态</button>
+        <Button className="w-full" variant={safeCheckoutUrl ? "secondary" : "primary"} disabled={disabled} onClick={() => void recheck()}>我已付款，检查状态</Button>
+        <button type="button" className="m2-sync-safe mt-2" disabled={disabled} onClick={() => void checkout()}>重新打开结账页</button>
       </Summary>;
     }
     case "uploading": {
@@ -769,7 +792,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
           }
           const latestDrives = latest.drives ?? [];
           const approvedModes = approvedStart?.modes;
-          const approvedIdsMatches = approvedStart !== null && approvedModes !== undefined &&
+          const approvedIdsMatches = approvedStart?.scope === latest.scope && approvedModes !== undefined &&
             latestDrives.length === Object.keys(approvedModes).length &&
             latestDrives.every(d => Object.hasOwn(approvedModes, d.storageId)) &&
             approvedStart.signature === consentSignature(latestDrives, approvedModes, false);
@@ -778,7 +801,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
             change("consent");
             return;
           }
-          const res = await run({ op: "start", driveModes: approvedModes });
+          const res = await run({ op: "start", driveModes: approvedModes }, { expectedScope: latest.scope });
           if (!res || !active.current) return;
           if (res.enabled && res.phase === "mounted") completeUpload(res);
           else if (res.phase === "preparing") setUploadTick(n => n + 1);
@@ -903,7 +926,28 @@ async function submitDiscard(issued: { id: string; scope: string }) {
 export function SyncDialogs() {
   const { screen, summary, trigger, back, open, run, busy, error, notice } = useCinemaAccount();
   const [step, setStep] = useState<Step | null>(screen);
-  useEffect(() => { setStep(screen); }, [screen]);
+  useEffect(() => { if (screen) setStep(screen); }, [screen]);
+  const offered = useRef<string | null>(null);
+  const scope = summary && canCreateHost(summary) ? summary.scope : null;
+  const paid = !!summary && needsHostSetup(summary);
+  const offerSetup = useEffectEvent(() => open("resume-host"));
+  useEffect(() => {
+    if (!scope || busy) return;
+    if (paid) {
+      // Never reopen a dismissed consent sheet or reuse consent after unmount.
+      if (screen && step !== "consent" && step !== "resume-host") return;
+      if (!screen && offered.current !== scope) offerSetup();
+      offered.current = scope;
+      return;
+    }
+    if (screen) return;
+    const controller = new AbortController();
+    const stop = watchPayment(async () => {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+      await run({ op: "check" }, { silent: true, signal });
+    }, undefined, step === "waiting" ? "dismissed" : "restart");
+    return () => { stop(); controller.abort(); };
+  }, [scope, paid, screen, step, busy, run]);
   if (!screen) return null;
   const dismiss = async () => {
     if (busy && step !== "quick" && step !== "android-download" && step !== "downloads" && !(step === "scan" && busy !== "redeem")) return;

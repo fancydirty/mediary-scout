@@ -47,12 +47,13 @@ export interface DesktopUpdateBridge {
 const DOWNLOAD_PREFIX = `https://github.com/${RELEASES_REPO}/releases/download/`;
 
 export const MAX_INSTALLER_BYTES = 1024 ** 3;
+const R2_MANIFEST_TIMEOUT_MS = 8_000;
 export type R2Manifest = Record<string, unknown>;
 
 /** Bound decoded bytes even when Content-Length is absent or the response is compressed. */
 export async function readR2Manifest(request: (url: string, init: RequestInit) => Promise<Response>): Promise<R2Manifest | null> {
   const res = await request(DESKTOP_MANIFEST_URL, { credentials: "omit", cache: "no-store", redirect: "error",
-    headers: { accept: "application/json" }, signal: AbortSignal.timeout(2500) });
+    headers: { accept: "application/json" }, signal: AbortSignal.timeout(R2_MANIFEST_TIMEOUT_MS) });
   if (res.status !== 200 || res.redirected || (res.url && res.url !== DESKTOP_MANIFEST_URL) || !res.body) {
     await res.body?.cancel();
     return null;

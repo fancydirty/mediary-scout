@@ -302,13 +302,184 @@ describe("managed Sync service", { timeout: 15000 }, () => {
     expect(test.f.routes.every(r => r.includes(" /v2/"))).toBe(true);
   });
 
+  it("bounds idle traffic across three-second worker polls without extending the host ticket locally", async () => {
+    const { home, service, runtime, test } = await setup();
+    await home.start();
+    await home.repo.setSetting(runtime.DAILY_SWEEP_TIMES_SETTING_KEY, '["23:59"]');
+    const tick = async () => {
+      await service.runMediarySyncTickIfDue();
+      expect(await runtime.runScheduledType3()).toMatchObject({ skipped: "before_scheduled_time" });
+    };
+    await tick(); // publish the schedule, finish initial replication
+    const initial = home.s.writeDeadline!;
+    test.transport.mockClear();
+    for (let i = 1; i <= 60; i++) {
+      test.f.advance(3_000);
+      await tick();
+      expect(home.s.writeDeadline).toBeGreaterThan(Date.now());
+      if (i * 3_000 < service.PATROL_LEASE_TTL_MS / 2) expect(home.s.writeDeadline).toBe(initial);
+    }
+    const paths = test.transport.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    const proofs = test.transport.mock.calls.flatMap(([, init]) => new Headers(init?.headers).get("X-Mediary-Challenge") ?? []);
+    expect(new Set(proofs).size).toBe(proofs.length);
+    expect(paths.filter(p => p === "/v2/devices/challenge")).toHaveLength(proofs.length);
+    expect({
+      refresh: paths.filter(p => p === "/v2/devices/refresh").length,
+      changes: paths.filter(p => p === "/v2/changes").length,
+      status: paths.filter(p => p === "/v2/status").length,
+      leases: paths.filter(p => p.startsWith("/v2/records/lease/")).length,
+      challenges: proofs.length, total: paths.length,
+    }).toEqual({ refresh: 0, changes: 6, status: 3, leases: 3, challenges: 12, total: 24 });
+    expect(home.s.writeDeadline).toBeGreaterThan(initial);
+    test.f.refund();
+    expect(await runtime.runScheduledType3({ force: true })).toEqual({ skipped: "not_primary", outcomes: [] });
+  });
+
+  it("flushes a burst of progress wakes immediately without rotating the bearer or querying the roster", async () => {
+    const { home, test } = await setup();
+    await home.start();
+    test.transport.mockClear();
+    for (let i = 0; i < 10; ++i) home.s.wakeProgressSync(accountId);
+    await vi.advanceTimersByTimeAsync(100);
+    await home.s["pending"];
+    expect(test.transport.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v2/devices/challenge", "/v2/changes",
+    ]);
+  });
+
+  it("publishes a changed schedule immediately and rechecks authority when its slot becomes due", async () => {
+    const { home, runtime, test } = await setup();
+    await home.start();
+    const times = runtime.DAILY_SWEEP_TIMES_SETTING_KEY;
+    await home.repo.setSetting(times, '["23:59"]');
+    expect(await runtime.runScheduledType3()).toMatchObject({ scheduledFor: "23:59" });
+    await home.repo.setSetting(times, '["20:01"]');
+    expect(await runtime.runScheduledType3()).toMatchObject({ scheduledFor: "20:01" });
+    expect(home.s.publishedPatrolSchedule?.times).toEqual(["20:01"]);
+    test.f.advance(60_000);
+    test.f.refund();
+    test.transport.mockClear();
+    expect(await runtime.runScheduledType3()).toEqual({ skipped: "not_primary", outcomes: [] });
+    expect(test.transport.mock.calls.some(([url]) => String(url).endsWith("/v2/status"))).toBe(true);
+  });
+
+  it("keeps the active viewer cadence and runs explicit sync immediately between ticks", async () => {
+    const { home, service, test } = await setup();
+    await home.start();
+    await test.device().joinCinema();
+    await service.runMediarySyncTickIfDue();
+    test.transport.mockClear();
+    test.f.advance(12_000);
+    await service.runMediarySyncTickIfDue();
+    expect(test.transport).not.toHaveBeenCalled();
+    test.f.advance(3_000);
+    await service.runMediarySyncTickIfDue();
+    expect((await service.runMediarySyncNow(accountId)).ok).toBe(true);
+    expect(test.transport.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v2/devices/challenge", "/v2/changes", "/v2/devices/challenge", "/v2/changes",
+    ]);
+  });
+
+  it("uses one signed pull per Cue reply poll, while explicit account checks still refresh the seat", async () => {
+    const { home, service, test } = await setup();
+    await test.device("nas").start();
+    await home.joinCinema();
+    test.transport.mockClear();
+    expect((await service.runMediarySyncNow(accountId, { replicaOnly: true })).ok).toBe(true);
+    const paths = () => test.transport.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    expect(paths()).toEqual(["/v2/devices/challenge", "/v2/changes"]);
+    await home.s.action({ op: "check" });
+    expect(paths()).toContain("/v2/devices/refresh");
+    expect(paths()).toContain("/v2/devices");
+  });
+
+  it("renews a healthy signed device session periodically and retries a rejected bearer just once", async () => {
+    const { home, test } = await setup();
+    await home.start();
+    const sync = () => home.s.action({ op: "sync", useSession: true });
+    test.transport.mockClear();
+    test.f.advance(3_600_000);
+    expect(await sync()).toMatchObject({ online: true, mayRunCinemaJobs: true });
+    const refreshes = () => test.transport.mock.calls.filter(([url]) => String(url).endsWith("/v2/devices/refresh")).length;
+    expect(refreshes()).toBe(1);
+    let denied = 0;
+    test.transport.mockImplementation(async (url, init) => {
+      if (String(url).includes("/v2/changes?") && ++denied === 1) return Response.json({ error: "unauthorized" }, { status: 401 });
+      return test.f.transport(url, init);
+    });
+    expect(await sync()).toMatchObject({ online: true, mayRunCinemaJobs: true });
+    expect(denied).toBe(2);
+    expect(refreshes()).toBe(2);
+    test.transport.mockImplementation(async (url, init) => String(url).includes("/v2/changes?")
+      ? Response.json({ error: "unauthorized" }, { status: 401 }) : test.f.transport(url, init));
+    await expect(sync()).rejects.toMatchObject({ status: 401 });
+    expect(refreshes()).toBe(3);
+    expect(await home.s.summary()).toMatchObject({ online: false, mayRunCinemaJobs: false });
+  });
+
+  it.each([
+    { role: "viewer", status: 402, error: "payment_required", cause: "expired" },
+    { role: "viewer", status: 409, error: "assignment_changed", cause: "needs-host" },
+    { role: "host", status: 403, error: "needs_host", cause: "needs-host" },
+  ] as const)("locks a $role on $error before an offline refresh and across restart", async ({ role, status, error, cause }) => {
+    const { home, test } = await setup();
+    if (role === "viewer") {
+      await test.device("nas").start();
+      await home.joinCinema();
+    } else await home.start();
+    expect((await home.s.decision()).access).toMatchObject({ view: "cinema", role });
+    const locked = { view: "locked", cause };
+    const atRefresh: unknown[] = [];
+    test.transport.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/v2/changes") return Response.json({ error }, { status });
+      if (path === "/v2/devices/refresh") {
+        atRefresh.push((await home.s.decision()).access);
+        throw new Error("offline");
+      }
+      return test.f.transport(url, init);
+    });
+    const result = await home.s.action({ op: "sync", useSession: true });
+    expect(atRefresh).toEqual([locked]);
+    expect(result).toMatchObject({ access: locked, online: false, mayRunCinemaJobs: false, mayDispatch: false });
+    expect(home.s.writeDeadline).toBeUndefined();
+    await home.s.close();
+    const restored = home.open();
+    expect(await restored.decision()).toMatchObject({ access: locked, mayWriteLocalDrive: false });
+    await expect(restored.currentRepository()).rejects.toMatchObject({ code: "recheck" });
+    test.transport.mockImplementation(test.f.transport);
+    // A status-only refresh reports the pass end without issuing a new assignment.
+    test.f.refund();
+    expect(await restored.action({ op: "check" })).toMatchObject({ online: true, access: locked });
+    test.f.pay();
+    expect(await restored.action({ op: "sync" })).toMatchObject({ online: true, access: { view: "cinema", role } });
+  });
+
+  it("validates a reused grant before advancing the local clock or uploading pending edits", async () => {
+    const { home, service, test } = await setup();
+    await home.start();
+    await home.repo.upsertPlaybackProgress!({ accountId, mediaType: "movie", tmdbId: 123, seasonNumber: 0, episodeNumber: 0,
+      positionTicks: 100, durationTicks: 1000, played: false, playCount: 0, lastPlayedAt: time });
+    const before = await home.repo.getAccountSetting(accountId, configKey);
+    test.transport.mockClear();
+    test.transport.mockImplementation(async (url, init) => String(url).includes("/v2/changes?")
+      ? Response.json({ error: "client_upgrade_required" }, { status: 426 }) : test.f.transport(url, init));
+    await service.runMediarySyncTickIfDue();
+    expect(await home.s.summary()).toMatchObject({ upgradeRequired: true, mayRunCinemaJobs: false });
+    expect(await home.repo.getAccountSetting(accountId, configKey)).toBe(before);
+    expect(test.transport.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v2/devices/challenge", "/v2/changes",
+    ]);
+  });
+
   it("coalesces simultaneous cycles and never runs a host job offline or after the write deadline", async () => {
     const { home, service, test } = await setup();
     await home.start();
     test.transport.mockClear();
     const results = await Promise.all(Array.from({ length: 12 }, () => service.runMediarySyncNow(accountId)));
     expect(results.every(r => r.ok)).toBe(true);
-    expect(test.transport.mock.calls.filter(([u]) => String(u).endsWith("/v2/devices/refresh"))).toHaveLength(1);
+    expect(test.transport.mock.calls.filter(([u]) => String(u).includes("/v2/changes?"))).toHaveLength(1);
+    expect(test.transport.mock.calls.filter(([u]) => String(u).endsWith("/v2/devices/refresh"))).toHaveLength(0);
     const allowed = await service.canCurrentDeviceRunScheduledPatrol();
     expect(allowed).toMatchObject({ allowed: true, leaseDeadlineMs: Date.now() + service.PATROL_LEASE_TTL_MS });
     home.faults.offline = true;

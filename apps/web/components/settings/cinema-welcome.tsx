@@ -5,6 +5,7 @@ import { ChevronRight, HardDrive, Mail } from "lucide-react";
 import { beginStandaloneCinemaAction } from "../../app/actions";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
 import { useCinemaAccount } from "./sync-client";
+import { needsHostSetup } from "./sync-payment";
 
 function Projection() {
   const id = useId().replaceAll(":", "");
@@ -36,6 +37,7 @@ function Projection() {
 
 export function CinemaWelcome({ desktop }: { desktop: boolean }) {
   const { open, summary } = useCinemaAccount();
+  const setup = summary && needsHostSetup(summary);
   const [pending, start] = useTransition();
   const [error, setError] = useState("");
   function begin() {
@@ -67,9 +69,10 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
               </span><ChevronRight size={18} aria-hidden />
             </button>
             {summary && <button className="m2-cinema-choice" type="button" disabled={pending}
-              onClick={() => open(summary.holder ? "consent" : "email")}>
+              onClick={() => open(setup ? "resume-host" : summary.holder ? "consent" : "email")}>
               <Mail size={25} aria-hidden />
-              <span>{summary.holder ? "继续设置同步" : "登录已有账号"}<span className="m2-pref-note">带上你的片库、观看进度和影伴记忆。</span></span>
+              <span>{setup ? "将本机设为影院主机" : summary.holder ? "继续设置同步" : "登录已有账号"}
+                <span className="m2-pref-note">{setup ? "同步通行证已生效。确认网盘范围后开始同步。" : "带上你的片库、观看进度和影伴记忆。"}</span></span>
               <ChevronRight size={18} aria-hidden />
             </button>}
           </div>

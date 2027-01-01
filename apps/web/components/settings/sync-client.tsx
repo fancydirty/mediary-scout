@@ -6,14 +6,16 @@ import { CLIENT_UPGRADE_MESSAGE, deviceSummary, newerSummary, type DeviceSummary
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 import { hostPreference } from "../../lib/sync/host-links-client";
+import { canCreateHost } from "./sync-payment";
 
-export type SyncScreen = "email" | "scan" | "consent" | "account" | "downloads" | "quick" | "tv" | "checkout" | "leave" | "retain" |
+export type SyncScreen = "email" | "scan" | "consent" | "resume-host" | "account" | "downloads" | "quick" | "tv" | "checkout" | "leave" | "retain" |
   "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster" | "sharing";
 export type RequestAction = ManagedAction | { op: "read" };
 export type Status = DeviceSummary | null | undefined;
 export type Reply = { ok: true; status: AccountView | null } | { ok: false; code: string };
 
 export const SYNC_STATUS_ENDPOINT = "/api/sync/status";
+export const MOBILE_HOST_GUIDE = "请先在电脑或 NAS 上用同一邮箱登录，在「设置 → 多端同步」里设置影院主机。";
 const PREPARING_UPLOAD_NOTICE = "已在后台继续加密上传片库…";
 
 function resolveEntranceScope(summary: Status): string | null | undefined {
@@ -66,6 +68,7 @@ const errors: Record<string, string> = {
   invalid_code: "验证码不对，请核对最新邮件。", otp_expired: "验证码已失效，请重新发送。",
   ticket_expired: "二维码已使用或已过期，请让主机重新显示。", mail_unavailable: "邮件暂时无法送达，请稍后再试。",
   rate_limited: "操作较频繁，请稍后再试。", busy: "还有任务正在处理，完成后再试。",
+  missing_subtitle: "本机有外挂字幕文件缺失，请恢复文件或移除失效的字幕记录后重试。",
   missing_lease_pins: "当前版本尚未配置同步验证，单机功能照常可用。",
   email_required: "请先验证影院持有人的邮箱。", unauthorized: "登录已失效，请重新验证邮箱。",
   forbidden: "这台设备无权执行此操作。", challenge_required: "请重新发送邮箱验证码。",
@@ -93,6 +96,7 @@ export function syncError(code: string) {
   return errors[code] ?? "暂时无法确认同步状态，请检查网络后重试。";
 }
 
+type RunOptions = { silent?: boolean; signal?: AbortSignal; expectedScope?: string };
 interface AccountActions {
   summary: Status;
   account: AccountView | null;
@@ -103,7 +107,7 @@ interface AccountActions {
   observe: (summary: Status) => void;
   open: (screen: SyncScreen, trigger?: HTMLElement | null, status?: AccountView) => void;
   back: () => void;
-  run: (action: RequestAction, options?: { silent?: boolean; signal?: AbortSignal }) => Promise<AccountView | null>;
+  run: (action: RequestAction, options?: RunOptions) => Promise<AccountView | null>;
   close: () => void;
   trigger: () => HTMLElement | null;
   clearMessage: () => void;
@@ -262,16 +266,21 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", cutoff); };
   }, [summary]);
 
-  const run = useCallback(async (action: RequestAction, options?: { silent?: boolean; signal?: AbortSignal }) => {
-    const silent = options?.silent === true && action.op === "read";
-    if (current.current === null) return null;
+  const run = useCallback(async (action: RequestAction, options?: RunOptions) => {
+    const silent = options?.silent === true;
+    const before = current.current;
+    // A queued observation can change accounts before a previous action's caller resumes.
+    if (before === null || (options?.expectedScope !== undefined && options.expectedScope !== before?.scope)) return null;
+    const scope = options?.expectedScope ?? before?.scope;
     if (silent) {
       if (pending.current || silentPending.current) return null;
-      const before = current.current;
+      // For an account without a cinema, check refreshes /v2/me. A plain
+      // read can still hold the pre-payment snapshot across a restart.
+      if (action.op !== "read" && !(action.op === "check" && before && canCreateHost(before))) return null;
       const seq = actionSeq.current;
       silentPending.current = true;
       try {
-        const reply = await submitSyncRequest(action, before?.scope, options?.signal ? { signal: options.signal } : undefined);
+        const reply = await submitSyncRequest(action, scope, options);
         const live = current.current;
         if (actionSeq.current !== seq || live?.scope !== before?.scope) return null;
         if (!reply.ok || !reply.status || (before && reply.status.scope !== before.scope)) return null;
@@ -290,13 +299,12 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
       }
     }
     if (pending.current) return null;
-    const before = current.current;
     const seq = ++actionSeq.current;
     pending.current = true;
     setBusy(action.op);
     clearMessage();
     try {
-      const reply = await submitSyncRequest(action, before?.scope, options);
+      const reply = await submitSyncRequest(action, scope, options);
       const live = current.current;
       if (actionSeq.current !== seq || live?.scope !== before?.scope) return null;
       if (!reply.ok) {

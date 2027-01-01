@@ -43,7 +43,7 @@ import {
   writeAgentManifest,
 } from "./agent-manifest.js";
 import { APP_ID } from "./app-identity.js";
-import { linkTarget, mayOpenExternal, openCinemaHost } from "./external-links.js";
+import { linkTarget, openAllowedExternal, openCinemaHost } from "./external-links.js";
 import { attachPlaybackAuthority, isLocalPlaybackUrl } from "./playback-cutoff.js";
 import { attachProtectedKeys } from "./sync-keys.js";
 import { decideUpdateNotice, shouldCheckForUpdate, type LatestRelease } from "./update-check.js";
@@ -845,9 +845,9 @@ function createWindow(url: string): void {
   });
   const serverOrigin = () => new URL(serverBaseUrl ?? url).origin;
   const external = (target: string) => {
-    if (mayOpenExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer)) {
-      void shell.openExternal(target).catch(() => undefined);
-    }
+    void openAllowedExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer,
+      url => shell.openExternal(url),
+      () => dialog.showErrorBox("未能打开结账页", "请检查系统默认浏览器，然后选择「重新打开结账页」。已付款请直接检查状态。"));
   };
   // Links out of the app (GitHub, installer downloads) open in the system
   // browser; Electron would otherwise open them in a new app window.

@@ -1620,6 +1620,7 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
   // （runAutoUpdateIfDue 是动态 import 它们的，vi.doMock 可以顶掉）。
   const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
   const TAG = "v2026.10.02";
+  const release = { tag: TAG, commit: "c".repeat(40) };
   const idle = {
     phase: "idle",
     targetTag: null,
@@ -1629,6 +1630,7 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
     message: "",
     logTail: "",
   };
+  const offline = { available: null, releases: [], updater: idle, updaterInstalled: true };
   let updater: Record<string, unknown> | null;
   let available: { tag: string; commit: string } | null;
   const loadUpdateView = vi.fn();
@@ -1637,9 +1639,9 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
 
   const boot = async (settings: Record<string, string>, beijingISO: string) => {
     updater = { ...idle };
-    available = { tag: TAG, commit: "c".repeat(40) };
+    available = release;
     loadUpdateView.mockReset();
-    loadUpdateView.mockImplementation(async () => ({ available, updater, updaterInstalled: true }));
+    loadUpdateView.mockImplementation(async () => ({ available, releases: [available ?? release], updater, updaterInstalled: true }));
     requestUpdate.mockReset();
     requestUpdate.mockImplementation(async () => ({ ok: true }));
     process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
@@ -1692,8 +1694,14 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
     expect(await repository.getSetting("auto_update_last_attempt")).toBeNull();
     at("2026-10-03T04:00");
     await rt.runAutoUpdateIfDue();
-    expect(requestUpdate).toHaveBeenCalledTimes(1);
-    expect(requestUpdate).toHaveBeenCalledWith(TAG);
+    expect(requestUpdate).toHaveBeenCalledExactlyOnceWith(TAG, { expectedCommit: release.commit });
+  });
+
+  it("omits a malformed release commit on daily update", async () => {
+    await boot(ON, "2026-10-03T04:05");
+    available = { tag: TAG, commit: "abc1234" };
+    await rt.runAutoUpdateIfDue();
+    expect(requestUpdate).toHaveBeenCalledExactlyOnceWith(TAG);
   });
 
   it("honours the configured hour, and falls back to 04:00 for a malformed one", async () => {
@@ -1711,7 +1719,7 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
     }
   });
 
-  it("asks at most once per Beijing day, whatever the outcome, and again the next day", async () => {
+  it("requests an update at most once per Beijing day, and again the next day", async () => {
     const repository = await boot(ON, "2026-10-03T04:05");
     await rt.runAutoUpdateIfDue();
     await rt.runAutoUpdateIfDue();
@@ -1738,6 +1746,88 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
     await rt.runAutoUpdateIfDue();
     expect(requestUpdate).not.toHaveBeenCalled();
     expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-04");
+  });
+
+  it("does not double-request an update when checks overlap before the feed returns", async () => {
+    await boot(ON, "2026-10-03T04:05");
+    loadUpdateView.mockImplementationOnce(async () => {
+      await rt.runAutoUpdateIfDue();
+      return { available, releases: [release], updater, updaterInstalled: true };
+    });
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(1);
+    expect(requestUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["empty", "rejected", "R2-only", "offline"])("retries after 30 minutes when the release check is %s and asks only once", async failure => {
+    const repository = await boot(ON, "2026-10-03T04:05");
+    if (failure === "empty") loadUpdateView.mockResolvedValueOnce(offline);
+    else if (failure === "R2-only") loadUpdateView.mockResolvedValueOnce({
+      ...offline, releases: [{ ...release, desktopOnly: true, isCurrent: false }],
+    });
+    else if (failure === "offline") loadUpdateView.mockResolvedValueOnce({ ...offline, status: "offline", releases: [release] });
+    else loadUpdateView.mockRejectedValueOnce(new Error("feed timed out"));
+    await rt.runAutoUpdateIfDue();
+    vi.setSystemTime(Date.now() + 3_000);
+    await rt.runAutoUpdateIfDue();
+    at("2026-10-03T04:34");
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(1);
+    expect(requestUpdate).not.toHaveBeenCalled();
+    expect(await repository.getSetting("auto_update_last_attempt")).toBeNull();
+    expect(await repository.getSetting("auto_update_fail_streak")).toBeNull();
+
+    at("2026-10-03T04:35");
+    await rt.runAutoUpdateIfDue();
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-03");
+    at("2026-10-03T05:05");
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(2);
+    expect(requestUpdate).toHaveBeenCalledExactlyOnceWith(TAG, { expectedCommit: release.commit });
+  });
+
+  it("caps an offline day at the first check plus three retries and resets the budget the next day", async () => {
+    const repository = await boot(ON, "2026-10-03T04:00");
+    loadUpdateView.mockResolvedValue(offline);
+    for (const time of ["04:00", "04:30", "05:00"]) {
+      at(`2026-10-03T${time}`);
+      await rt.runAutoUpdateIfDue();
+      expect(await repository.getSetting("auto_update_last_attempt")).toBeNull();
+    }
+    at("2026-10-03T05:30");
+    await rt.runAutoUpdateIfDue();
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-03");
+    at("2026-10-03T23:59");
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(4);
+    at("2026-10-04T04:00");
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(5);
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-03");
+    expect(await repository.getSetting("auto_update_fail_streak")).toBeNull();
+    expect(requestUpdate).not.toHaveBeenCalled();
+  });
+
+  it("drops a pending cooldown at Beijing midnight", async () => {
+    const repository = await boot({ ...ON, auto_update_time: "00:00" }, "2026-10-03T23:58");
+    loadUpdateView.mockResolvedValueOnce(offline);
+    await rt.runAutoUpdateIfDue();
+    expect(await repository.getSetting("auto_update_last_attempt")).toBeNull();
+    at("2026-10-04T00:00");
+    await rt.runAutoUpdateIfDue();
+    expect(requestUpdate).toHaveBeenCalledTimes(1);
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-04");
+  });
+
+  it.each([null, "building", "failed", "rolled_back"])("uses up the day on an empty feed if the updater is %s", async phase => {
+    const repository = await boot(ON, "2026-10-03T04:00");
+    loadUpdateView.mockResolvedValueOnce({ ...offline, updater: phase && { ...idle, phase } });
+    await rt.runAutoUpdateIfDue();
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-03");
+    at("2026-10-03T05:00");
+    await rt.runAutoUpdateIfDue();
+    expect(loadUpdateView).toHaveBeenCalledTimes(1);
+    expect(requestUpdate).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1783,6 +1873,7 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
     } finally {
       warn.mockRestore();
     }
+    expect(await repository.getSetting("auto_update_last_attempt")).toBe("2026-10-03");
     expect(await repository.getSetting("auto_update_fail_streak")).toBeNull();
   });
 
@@ -1846,7 +1937,7 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
       updater = failed("2026-10-02T20:20:00.000Z");
       at("2026-10-04T04:05");
       await rt.runAutoUpdateIfDue();
-      expect(requestUpdate).toHaveBeenCalledWith("v2026.10.03");
+      expect(requestUpdate).toHaveBeenCalledWith("v2026.10.03", { expectedCommit: available.commit });
       expect(await streak(repository)).toMatchObject({ tag: TAG, count: 2 });
     });
 

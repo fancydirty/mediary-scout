@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   decideUpdateNotice,
   parseLatestRelease,
   PUBLIC_RELEASE_NOTES_PAGE,
+  readR2Manifest,
   RELEASES_REPO,
   shouldCheckForUpdate,
   UPDATE_CHECK_INTERVAL_MS,
@@ -11,6 +12,20 @@ import {
 const PAGE = "https://github.com/fancydirty/mediary-scout/releases/tag/v2026.10.02";
 const DOWNLOAD = "https://github.com/fancydirty/mediary-scout/releases/download/v2026.10.02";
 const asset = (name: string, url = `${DOWNLOAD}/${name}`) => ({ name, browser_download_url: url });
+
+it("bounds the R2 manifest request with an eight-second abort signal", async () => {
+  const signal = new AbortController().signal;
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(signal);
+  try {
+    await readR2Manifest(async (_url, init) => {
+      expect(init.signal).toBe(signal);
+      return Response.json({});
+    });
+    expect(timeout).toHaveBeenCalledWith(8_000);
+  } finally {
+    timeout.mockRestore();
+  }
+});
 
 describe("parseLatestRelease", () => {
   it("reads a date release that has both installers and links its release page on GitHub", () => {

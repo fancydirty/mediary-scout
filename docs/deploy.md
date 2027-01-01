@@ -11,11 +11,11 @@ Mediary Scout 有两种部署方式:
 
 **桌面版与移动/电视客户端**可直接下载安装包（[macOS `.dmg`](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg)、[Windows `.exe`](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe)、[Android `.apk`](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk)、[Android TV `.apk`](https://updates.mediaryscout.app/tv/Mediary-TV.apk)，历史版本归档于 [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases)）。macOS 会在后台静默下载并验证新版本公证签名，点击顶栏「重启更新」才会停止播放、备份 SQLite 并替换应用。直接从磁盘映像启动、应用目录不可写或验证未通过时，请手动覆盖安装。Windows 安装包尚未签名，只提供手动下载。详见 [README → 安装与下载](../README.md#安装与下载)。
 
-**Docker 版**：继续往下看。
+**Docker 版**可直接[粘贴预构建镜像的 Compose 配置](#预构建镜像部署)，也可[从源码构建](#源码构建)。
 
 ---
 
-> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 系统与更新 → 访问与安全** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
+> **English summary.** Paste [docker-compose.image.yml](../docker-compose.image.yml) into a Compose project or run `docker compose -f docker-compose.image.yml up -d` for prebuilt Linux amd64/arm64 images. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 系统与更新 → 访问与安全** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
 
 一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、远程访问、升级和备份。
 
@@ -23,6 +23,8 @@ Mediary Scout 有两种部署方式:
 - [让 AI agent 帮你部署](#让-ai-agent-帮你部署)
 - [选择你的宿主](#选择你的宿主)
 - [Compose 快速开始](#compose-快速开始)
+  - [预构建镜像部署](#预构建镜像部署)
+  - [源码构建](#源码构建)
 - [光鸭云盘(GuangYaPan)连接](#光鸭云盘guangyapan连接)
 - [天翼云盘连接](#天翼云盘连接)
 - [123网盘连接](#123网盘连接)
@@ -60,6 +62,8 @@ Mediary Scout 有两种部署方式:
    - 国内构建加速(registry mirror + npm 镜像)
 
 ## 然后执行
+- NAS 面板或只需预构建镜像时，按「预构建镜像部署」粘贴 docker-compose.image.yml，跳过下面的克隆和构建步骤。
+- 需要从源码构建时，执行以下三步。
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
@@ -67,14 +71,14 @@ Mediary Scout 有两种部署方式:
 - 选 OpenTunnel 时，由用户在「设置 → 系统与更新 → 访问与安全」开启。不要在聊天里传密码。
 - 选择 Tailscale 时，由用户从「设置 → 系统与更新 → 访问与安全 → Tailscale 私网」完成授权。观看设备需连接同一私网。不要代替用户在聊天里传授权链接、登录码或设备凭据。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
-- 确认跑起来,报出网址,并告诉用户:以后在「设置 → 系统与更新」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
+- 确认跑起来，报出网址，说明「设置 → 系统与更新」里的一键更新和每天自动更新。只有源码部署使用 `./scripts/deploy.sh`。
 ````
 
 ## 选择你的宿主
 
 任何能跑 Docker 的常开机器都行。挑一个:
 
-- **NAS（群晖 / 威联通 / unRAID）** —— 最推荐（常开、省电）。先将本仓库完整克隆或解压到 NAS 目录（`web` 与 `updater` 镜像需基于仓库源码构建，不能只单独粘贴一份 `docker-compose.yml`），再用群晖 Container Manager、威联通 Container Station、unRAID Compose Manager 或 SSH 在该目录下启动 Compose；`pgdata` 卷建议落在阵列或 SSD 上。
+- **NAS** 常开、省电。直接在容器面板中粘贴 [docker-compose.image.yml](../docker-compose.image.yml)，建议把 `pgdata` 卷放在阵列或 SSD 上。
 - **软路由(iStoreOS 等)** —— 作者实测在带镜像加速的 iStoreOS 上一把过。用 Docker 插件或 ssh 跑 compose;软路由存储小,`pgdata` 指到外挂盘。
 - **闲置 PC / Linux 主机** —— 装 Docker + Compose 插件,`git clone` 后 `docker compose up -d`。睡眠会停巡检,建议设为常开。
 - **VPS** —— 跑得动;115/夸克转存走网盘服务端,VPS 带宽不影响转存速度,只要能连上网盘 API 即可。⚠️ VPS 在公网,务必看[安全](#安全)。
@@ -82,6 +86,35 @@ Mediary Scout 有两种部署方式:
 下面的 compose 步骤在以上任何宿主都一样。
 
 ## Compose 快速开始
+
+### 预构建镜像部署
+
+在飞牛 fnOS、极空间、绿联、群晖 Container Manager、威联通 Container Station、1Panel、Portainer 或 Docker Desktop 的 Compose 项目中，**粘贴 [docker-compose.image.yml 全文](../docker-compose.image.yml)，保存并启动**。支持 Linux amd64 和 arm64。无需 Git、源码或本地构建。请用普通 Compose 项目，保持单个 `web` 和单个 `postgres` 实例。
+
+也可把这一份文件保存到独立目录后运行以下命令。后文的 `docker compose` 示例若使用此文件名，都要加上 `-f docker-compose.image.yml`。
+
+```bash
+docker compose -f docker-compose.image.yml up -d
+docker compose -f docker-compose.image.yml ps
+```
+
+等到 `web` 和 `postgres` 显示健康后，从局域网打开 `http://主机IP:3000`。请勿把此端口暴露到公网。默认配置无需创建 `.env`。旧面板若不支持可选的 `env_file`，请升级到 Compose v2.24+，或在不使用文件传参时删掉 `web` 下的 `env_file` 三行。
+
+| 面板环境变量 | 用途 |
+|---|---|
+| `WEB_PORT` | 宿主机端口，默认 `3000`，占用时可改成 `3300` |
+| `DOCKER_MIRROR` | Docker Hub 镜像源前缀，只影响 PostgreSQL 和可选的 cloudflared |
+| `MEDIARY_IMAGE_REPO` | Web 及自动更新所用仓库，默认 `ghcr.io/fancydirty/mediary-scout` |
+| `MEDIARY_UPDATER_IMAGE_REPO` | 更新助手仓库，默认 `ghcr.io/fancydirty/mediary-scout-updater` |
+| `MEDIARY_TAG`、`MEDIARY_UPDATER_TAG` | 各自的部署标签，默认 `latest`。可指定已发布的日期标签，例如 `v2026.12.31` |
+
+仓库名只填可信的镜像路径，不带协议、凭证和标签。拉取走 Docker 守护进程的网络与代理。更换仓库时请确认它同时提供日期标签、正确的提交标记和所需架构。只有 `updater` 挂载 Docker 套接字，具有控制宿主 Docker 的权限。不要给它映射端口。
+
+远程访问可直接使用内置 OpenTunnel 或 Tailscale。镜像版没有源码目录，网页无法替你写入自建 cloudflared 配置。手动使用时，按下文配置专用入口和 `TUNNEL_TOKEN`，在面板启用 `tunnel` 配置或运行 `docker compose -f docker-compose.image.yml --profile tunnel up -d cloudflared`。只转发到 `web:3301`。
+
+### 源码构建
+
+需要本地编译或自定义构建参数时，使用仓库里的 `docker-compose.yml`。此方式需要完整仓库。
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
@@ -149,9 +182,9 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 | 服务 | 镜像 | 说明 |
 |---|---|---|
-| `web` | 本仓库 `Dockerfile` | Next.js + 进程内 worker（`instrumentation.ts` 自启），宿主机默认映射 `:3000`（可在 `.env` 设 `WEB_PORT=3300` 改端口） |
+| `web` | `mediary-scout` 或本仓库 `Dockerfile` | Next.js + 进程内 worker（`instrumentation.ts` 自启），宿主机默认映射 `:3000`（可在 `.env` 设 `WEB_PORT=3300` 改端口） |
 | `postgres` | `postgres:16-alpine` | 持久卷 `pgdata`;表首次查询自建,无需迁移 |
-| `updater` | `updater/Dockerfile` | 网页更新助手 |
+| `updater` | `mediary-scout-updater` 或 `updater/Dockerfile` | 网页更新助手 |
 
 ### 覆盖配置
 
@@ -340,6 +373,25 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 
 ## 升级
 
+### 预构建镜像的一键更新与回退
+
+在「设置 → 系统与更新」选择「立即更新」，或开启「每天自动更新」。更新助手先备份 PostgreSQL，再按发布标签拉取 Web 镜像。拉取期间旧版继续服务。助手会暂停新任务，等已有任务结束后才切换。无法确认空闲、备份失败或拉取失败时，旧容器保持运行。
+
+切换时助手会保留原容器，检查新容器的 `/app/data` 卷、`/app/BUILD_COMMIT` 和 `/api/health`。检查失败会直接重启原容器，无需重新下载。切换中断时，助手重启后会按 `updater-state` 卷内的记录恢复。通过检查后才删除原容器。**回退只恢复 Web 容器，不会覆盖数据库或数据卷。** 跨版本迁移前请另行备份。
+
+- 数据库备份位于 `updater-backups` 卷的 `/backups/pre-update-*.sql.gz`，保留最近 5 份。可用 `docker compose -f docker-compose.image.yml cp updater:/backups ./backups` 导出。备份含敏感凭据，请加密离机保存。
+- 更新期间不要同时在面板重建容器或清理卷。手动恢复时先在助手的 `/state/status.json` 核对原容器 ID、原名和备份名。确认替换容器已停止并释放原名，再将备份容器改回原名并启动。助手确认原镜像、数据卷和健康检查后即可再次更新。
+- 网页只替换 `web`，不会改面板中的 YAML。若要固定版本，请关闭自动更新并同步面板里的标签。手动重建时先确认所选标签，保留原项目名和命名卷。若发布说明要求升级助手，单独拉取并重建 `updater`。
+
+```bash
+docker compose -f docker-compose.image.yml pull updater
+docker compose -f docker-compose.image.yml up -d --no-deps updater
+```
+
+维护者可通过 [Docker 镜像发布工作流](../.github/workflows/docker-image.yml) 发布两个架构的镜像。推送有效日期标签会自动构建。手动运行时，填写现有标签可重建其精确提交，留空只发布 `sha-<完整提交号>`。仅最新有效发布标签可在两个镜像验证通过后更新 `latest`，手动运行可取消 `push_latest`。GHCR 使用内置 `GITHUB_TOKEN`。首次发布后请确认两个包允许公开拉取。仅同时设置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 时才同步发布到该 Docker Hub 账号。
+
+### 源码部署的命令行升级
+
 ```bash
 ./scripts/deploy.sh
 ```
@@ -360,7 +412,7 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 > docker compose exec web cat BUILD_COMMIT
 > ```
 
-### 在网页里一键更新
+### 源码部署的网页一键更新
 
 设置 → 系统与更新会列出新的发布版本，自托管实例上有「立即更新」。
 

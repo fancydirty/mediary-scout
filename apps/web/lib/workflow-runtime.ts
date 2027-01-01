@@ -3089,30 +3089,61 @@ export function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStr
   return null;
 }
 
-/** Daily auto-update. The worker calls this every tick (3 s): with the switch off it reads
- *  one setting and returns, and it looks at GitHub and the updater once a day, after the
- *  set hour. The day is used up whatever the outcome (no update, offline, a state that says
- *  wait): the next look is tomorrow. */
+const AUTO_UPDATE_FEED_RETRY_MS = 30 * 60 * 1000;
+const AUTO_UPDATE_MAX_FEED_RETRIES = 3;
+let autoUpdateFeedRetry: { date: string; retries: number; nextAt: number } | null = null;
+let autoUpdateCheckInFlight = false;
+
+/** One daily decision after the configured Beijing hour. Only a missing feed gets
+ *  another look. Keep that cooldown in memory and persist the day before dispatch. */
 export async function runAutoUpdateIfDue(): Promise<void> {
-  if (isDemoMode() || resolveIsDesktop()) return;
+  if (autoUpdateCheckInFlight || isDemoMode() || resolveIsDesktop()) return;
+  autoUpdateCheckInFlight = true;
+  try {
+    await checkDailyAutoUpdate();
+  } finally {
+    autoUpdateCheckInFlight = false;
+  }
+}
+
+async function checkDailyAutoUpdate(): Promise<void> {
   const repository = getWorkflowRepository();
   // Off by default and asked every tick: read the switch alone first.
   if (!(await isAutoUpdateEnabled(repository))) return;
   const time = await getAutoUpdateTime(repository);
   const { date, hhmm } = beijingDateTime();
+  const retry = autoUpdateFeedRetry?.date === date ? autoUpdateFeedRetry : null;
+  if (hhmm < time || (retry && Date.now() < retry.nextAt)) return;
   const lastAttemptDate = (await repository.getSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY))?.trim() ?? null;
-  if (hhmm < time || lastAttemptDate === date) return;
-  await repository.setSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY, date);
+  if (lastAttemptDate === date) return;
+
   // Dynamic: update-view-server imports this module.
   const { loadUpdateView } = await import("./update-view-server");
-  const { requestUpdate } = await import("./updater-client");
-  const view = await loadUpdateView();
-  if (!view.updater || !view.available) return;
-  const tag = view.available.tag;
+  let view;
+  try {
+    view = await loadUpdateView();
+  } catch (error) {
+    console.warn("[auto-update] release check failed", error instanceof Error ? error.message : String(error));
+  }
+  const updater = view?.updater;
+  // The changelog may still contain R2 desktop installers when GitHub is unavailable.
+  const retryableFeedFailure = !view || ((view.status === "offline" || !view.releases.some(r => !r.desktopOnly)) && updater &&
+    (updater.phase === "idle" || updater.phase === "done") &&
+    !updater.pendingRestore && !updater.needsManualRecovery && !updater.servingUnknown);
+  const retries = retry?.retries ?? 0;
+  if (retryableFeedFailure && retries < AUTO_UPDATE_MAX_FEED_RETRIES && !isUpdateHoldActive(Date.now())) {
+    autoUpdateFeedRetry = { date, retries: retries + 1, nextAt: Date.now() + AUTO_UPDATE_FEED_RETRY_MS };
+    return;
+  }
+
+  autoUpdateFeedRetry = null;
+  await repository.setSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY, date);
+  if (!updater || !view?.available) return;
+  const { tag, commit } = view.available;
   let failStreak = parseAutoUpdateFailStreak(await repository.getSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY));
   // The last attempt at this same release failed: count it (once) before deciding.
-  if (view.updater.targetTag === tag && (view.updater.phase === "rolled_back" || view.updater.phase === "failed")) {
-    const at = view.updater.finishedAt ?? view.updater.startedAt ?? "";
+  if (updater.targetTag === tag && (updater.phase === "rolled_back" || updater.phase === "failed")) {
+    const at = updater.finishedAt ?? updater.startedAt ?? "";
     if (!failStreak || failStreak.tag !== tag) {
       failStreak = { tag, count: 1, at };
     } else if (failStreak.at !== at) {
@@ -3127,11 +3158,12 @@ export async function runAutoUpdateIfDue(): Promise<void> {
     lastAttemptDate,
     available: tag,
     failStreak,
-    updater: view.updater,
+    updater,
     updateHoldActive: isUpdateHoldActive(Date.now()),
   });
   if (!due) return;
-  const result = await requestUpdate(tag);
+  const { isReleaseCommit, requestUpdate } = await import("./updater-client");
+  const result = isReleaseCommit(commit) ? await requestUpdate(tag, { expectedCommit: commit }) : await requestUpdate(tag);
   if (result.ok) console.log(`[auto-update] started ${tag}`);
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
@@ -3354,6 +3386,11 @@ async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | Sc
   const { date, hhmm } = beijingDateTime();
   const priorClaims = cinema ? (cinema.completed?.date === date ? [...cinema.completed.slots] : [])
     : await readSweepClaims(repository, date, hhmm, times);
+  return resolvePatrolSlots(times, date, hhmm, priorClaims, cinema);
+}
+
+function resolvePatrolSlots(times: readonly string[], date: string, hhmm: string, priorClaims: string[],
+  cinema?: CinemaSchedule | null): PatrolSchedule | ScheduledType3Result {
   const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
   if (due.length > 0) return { date, priorClaims, due, ...(cinema ? { cinema } : {}) };
   const next = times.find((slot) => slot > hhmm);
@@ -3366,6 +3403,21 @@ async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | Sc
  *  scheduled slot. Cron and the worker can await the result; Settings only needs
  *  a receipt, so use startManualPatrolInBackground for its request path. */
 export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+  // The queue worker polls every three seconds. A published schedule can
+  // rule out work locally, but never authorize a sweep or a schedule change.
+  if (!options?.force && !patrolStartRefusal() && !patrolState.checkingSchedule) {
+    const repo = getWorkflowRepository();
+    const published = managedFor(repo)?.publishedPatrolSchedule;
+    if (published) {
+      const times = await getDailySweepTimes(repo);
+      if (JSON.stringify(times) === JSON.stringify(published.times)) {
+        const { date, hhmm } = beijingDateTime();
+        const claims = published.completed?.date === date ? [...published.completed.slots] : [];
+        const preview = resolvePatrolSlots(times, date, hhmm, claims);
+        if ("outcomes" in preview) return preview;
+      }
+    }
+  }
   const gate = await checkPatrolAdmission();
   if (!gate.allowed) return { skipped: gate.reason, outcomes: [] };
   if (options?.force) return patrolResult(startPatrolSweep(gate.leaseDeadlineMs));
