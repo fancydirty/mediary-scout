@@ -1,4 +1,4 @@
-import { isEpisodeAired } from "../episode-airing.js";
+import { isEpisodeAired, isSeasonComplete } from "../episode-airing.js";
 import type { SeasonSyncInput } from "./sync-need.js";
 import {
   createEpisodeStates,
@@ -10,6 +10,7 @@ import {
   type NotificationEvent,
   type NotificationReport,
   type ResourceSnapshot,
+  type SeasonBroadcastStatus,
   type SeasonStatus,
   type TrackedSeason,
   type TransferAttempt,
@@ -52,10 +53,8 @@ export interface V2BridgeSeasonIntent extends SeasonSyncInput {
   checked?: ReadonlyMap<number, string>;
   totalEpisodes: number;
   qualityPreference: string;
-  /** Persisted status of the season, if any. IGNORED for the completed decision:
-   *  bridgeSeason recomputes status purely from the obtained facts (a season is
-   *  completed iff fully acquired), so a stale "completed" never sticks a season
-   *  that still has a real gap. Kept only so callers can pass their row through. */
+  broadcastStatus?: SeasonBroadcastStatus;
+  /** A stale acquisition status must never hide a gap or end an ongoing season. */
   status?: SeasonStatus;
 }
 
@@ -227,27 +226,10 @@ function bridgeSeason(input: {
     });
   }
 
-  // A season is "completed" ONLY when it is actually fully ACQUIRED — every
-  // aired episode obtained and the obtained count covering the whole season —
-  // never merely because every episode has AIRED. A 完结 (fully-aired) drama
-  // whose acquisition left gaps must stay "active" so the daily patrol keeps
-  // filling it; grading it "completed" on airing alone made the patrol skip it
-  // forever (这一秒过火 缺 1-13, 永不消逝的电波 缺全集, 醒来 缺 21).
-  //
-  // intent.status is deliberately NOT trusted here: this bridge is the sole
-  // post-creation writer of season.status, so it recomputes from the obtained
-  // facts. A stale "completed" therefore can never stick a season that still
-  // has a real gap, and if TMDB later grows the season the new gap correctly
-  // reverts it to active so the patrol resumes. The graduation season-sync.ts
-  // promises ("only the finale — all obtained — graduates it to completed")
-  // happens here: an active season that becomes fully obtained turns completed
-  // so the patrol stops re-sweeping a finished show and the library drops 追更中.
-  const fullyAired = intent.totalEpisodes > 0 && base.every(ep => ep.airStatus === "aired");
-  const fullyObtained =
-    fullyAired &&
-    episodes.filter((episode) => episode.airStatus === "aired").every((episode) => episode.obtained) &&
-    episodes.filter((episode) => episode.obtained).length >= intent.totalEpisodes;
-  const status: SeasonStatus = fullyObtained ? "completed" : "active";
+  // Graded on the account-wide union before splitting file bindings by drive.
+  // Extra provider-ahead rows have unknown air status and cannot cover a gap.
+  const obtainedAired = episodes.filter(ep => ep.airStatus === "aired" && ep.obtained).length;
+  const status: SeasonStatus = isSeasonComplete(intent, obtainedAired) ? "completed" : "active";
 
   const latestAiredEpisode = intent.schedule
     ? base.reduce((n, ep) => ep.airStatus === "aired" ? episodePartsFromCode(ep.episodeCode).episodeNumber : n, 0)
@@ -257,6 +239,7 @@ function bridgeSeason(input: {
     mediaTitleId: title.id,
     seasonNumber: intent.seasonNumber,
     status,
+    ...(intent.broadcastStatus && { broadcastStatus: intent.broadcastStatus }),
     qualityPreference: intent.qualityPreference,
     storageDirectoryId: v2.directories.seasonDirectoryIds[intent.seasonNumber] ?? "",
     totalEpisodes: intent.totalEpisodes,

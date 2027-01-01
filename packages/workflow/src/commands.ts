@@ -224,6 +224,7 @@ export async function queueSeriesInitialization(input: {
     qualityPreference: "4K",
     storageDirectoryId: "",
     totalEpisodes: firstSeason.totalEpisodes,
+    ...(firstSeason.broadcastStatus && { broadcastStatus: firstSeason.broadcastStatus }),
     latestAiredEpisode: firstSeason.latestAiredEpisode,
     latestAiredSource: "metadata",
   };

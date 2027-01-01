@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { seasonBroadcastCounts } from "./episode-airing";
 import {
   createEpisodeStates,
   encodeEmbyMediaSourceId,
@@ -81,6 +82,16 @@ describe("getInProgressTitles", () => {
     });
     hub = await import("./library-catalog");
   }, 30_000);
+
+  it("keeps caught-up ongoing seasons tracking on the wall, hub and episode sheet", async () => {
+    const show = title(888, "Weekly");
+    await saveRun(repo, show, { ...season(show, 1), status: "active", broadcastStatus: "ongoing" },
+      { id: "weekly", kind: "type3_monitor", status: "succeeded", obtained: true });
+    expect(await hub.getLibraryWall()).toMatchObject([{ obtainedEpisodes: 2, state: "tracking", airing: true }]);
+    const view = await hub.getTitleHubView(888);
+    expect(view).toMatchObject({ aggregate: "tracking", airing: true, seasons: [{ status: "active" }] });
+    expect(seasonBroadcastCounts(view!.seasons[0]!, "2026-09-27").coverage.status).toBe("active");
+  });
 
   it("keeps a movie and series with the same numeric TMDB id separate in the library and queue", async () => {
     const show = title(40, "同名剧");

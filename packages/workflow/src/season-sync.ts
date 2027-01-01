@@ -1,6 +1,6 @@
 import { broadcastMetadataStatus, isEpisodeAired } from "./episode-airing.js";
 import { createEpisodeStates, episodeCode, episodePartsFromCode } from "./domain.js";
-import type { EpisodeState, TrackedSeason } from "./domain.js";
+import type { EpisodeState, SeasonBroadcastStatus, TrackedSeason } from "./domain.js";
 
 export function normalizeRealEpisodeTitle(
   rawTitle: string | null | undefined,
@@ -30,12 +30,21 @@ export function airedThrough(cursor: number, dates: ReadonlyMap<number, string>,
   return latest;
 }
 
-/** Apply a single broadcast schedule to an existing drive. File bindings,
- * directory, quality, and the tracking lifecycle stay with that drive. */
+/** A growing schedule reopens tracking before acquisition, even if that run
+ * fails. Only the bridge can close it after verifying account-wide coverage. */
+function withBroadcastStatus(season: TrackedSeason, broadcastStatus?: SeasonBroadcastStatus): TrackedSeason {
+  if (!broadcastStatus) return season;
+  return { ...season, broadcastStatus, status: broadcastStatus === "ongoing" ? "active" : season.status };
+}
+
+/** Share the broadcast schedule across existing drives, never file bindings. */
 export function siblingSchedule(prior: TrackedSeason, local: EpisodeState[],
   source: { season: TrackedSeason; episodes: EpisodeState[] }) {
   const { totalEpisodes, latestAiredEpisode, latestAiredSource, summaryAiredEpisode } = source.season;
-  const season = { ...prior, totalEpisodes: Math.max(prior.totalEpisodes, totalEpisodes), latestAiredEpisode, latestAiredSource };
+  const season = withBroadcastStatus({
+    ...prior, totalEpisodes: Math.max(prior.totalEpisodes, totalEpisodes), latestAiredEpisode, latestAiredSource,
+  }, source.season.broadcastStatus);
+  if (totalEpisodes > prior.totalEpisodes) season.status = "active";
   if (summaryAiredEpisode === undefined) delete season.summaryAiredEpisode;
   else season.summaryAiredEpisode = summaryAiredEpisode;
   const byCode = new Map(local.map(ep => [ep.episodeCode, ep]));
@@ -76,15 +85,15 @@ export function siblingSchedule(prior: TrackedSeason, local: EpisodeState[],
  * - Newly-aired episodes surface as aired-but-not-obtained (real gaps the
  *   sweep will then acquire); a higher total grows the episode list.
  * - Already-obtained episodes keep their obtained flag and verified files.
- * - `status` is intentionally left untouched: episodes still need acquiring,
- *   so the season must stay in whatever lifecycle state it was — only the
- *   finale (all obtained) graduates it to completed.
+ * - Broadcast evidence can reopen a season even with unchanged counts.
+ *   Without it the existing acquisition state is preserved.
  */
 export function syncSeasonAgainstMetadata(input: {
   season: TrackedSeason;
   episodes: EpisodeState[];
   latestAiredEpisode: number;
   totalEpisodes: number;
+  broadcastStatus?: SeasonBroadcastStatus;
 }): { season: TrackedSeason; episodes: EpisodeState[]; changed: boolean } {
   const newTotal = Math.max(input.season.totalEpisodes, input.totalEpisodes);
   const highestObtained = Math.max(
@@ -97,7 +106,9 @@ export function syncSeasonAgainstMetadata(input: {
     newTotal,
     Math.max(input.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),
   );
-  const changed = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode;
+  const refreshed = withBroadcastStatus(input.season, input.broadcastStatus);
+  const changed = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode ||
+    refreshed.status !== input.season.status || refreshed.broadcastStatus !== input.season.broadcastStatus;
   // A partial import can have the correct total but lack an in-range row.
   const codes = new Set(input.episodes.map(ep => ep.episodeCode));
   const missingRows = !changed && Array.from({ length: newTotal }, (_, i) =>
@@ -106,7 +117,7 @@ export function syncSeasonAgainstMetadata(input: {
     return { season: input.season, episodes: input.episodes, changed: false };
   }
 
-  const season: TrackedSeason = { ...input.season, totalEpisodes: newTotal, latestAiredEpisode: newLatest };
+  const season: TrackedSeason = { ...refreshed, totalEpisodes: newTotal, latestAiredEpisode: newLatest };
   const baseline = createEpisodeStates({
     trackedSeasonId: input.season.id,
     seasonNumber: input.season.seasonNumber,

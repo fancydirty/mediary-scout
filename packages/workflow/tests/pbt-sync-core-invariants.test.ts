@@ -353,6 +353,7 @@ describe("typed joins", () => {
     verifiedAt: fc.constantFrom(null, "0010", "0020"), recordedAt: fc.constantFrom(null, "0000", "0015") });
   assertLaws("title", fc.record({ title: text, poster: text, aliases: fc.array(fc.string({ maxLength: 3 }), { maxLength: 3 }) }));
   assertLaws("season", fc.record({ latestAiredEpisode: fc.oneof(fc.nat(6), fc.constant(null)), totalEpisodes: fc.nat(10), status: text,
+    broadcastStatus: fc.constantFrom("ongoing" as const, "ended" as const),
     qualityPreference: text, latestAiredSource: text, storageDirectoryId: text, directoryEpoch: fc.constantFrom("001", "002") }, { requiredKeys: ["totalEpisodes"] }));
   assertLaws("episode", fc.dictionary(fc.constantFrom("E01", "E02", "E03"), fc.record({
     status: fc.constantFrom("obtained" as const, "pending" as const, "missing" as const, "failed" as const), verifiedFileIds: files,
@@ -381,6 +382,16 @@ describe("typed joins", () => {
       const later = env<SeasonPayload>({storageDirectoryId:"real",directoryEpoch:"002"}, 18);
       expect(mergeSyncEnvelope("season",merged,later).payload?.storageDirectoryId).toBe("real");
     }), options);
+  });
+
+  it("preserves a growing season across legacy peer edits until a newer confirmed end or untrack", () => {
+    const ongoing = env<SeasonPayload>({ totalEpisodes: 5, broadcastStatus: "ongoing", status: "active" }, 1);
+    const legacy = env<SeasonPayload>({ totalEpisodes: 5, status: "completed", storageDirectoryId: "drive" }, 2);
+    const result = mergeSyncEnvelope("season", ongoing, legacy);
+    expect(result.payload).toMatchObject({ broadcastStatus: "ongoing", status: "active", storageDirectoryId: "drive" });
+    const ended = env<SeasonPayload>({ totalEpisodes: 6, broadcastStatus: "ended", status: "completed" }, 3);
+    expect(mergeSyncEnvelope("season", result, ended).payload).toMatchObject({ broadcastStatus: "ended", status: "completed" });
+    expect(mergeSyncEnvelope("season", result, { ...ended, deleted: true, payload: null }).deleted).toBe(true);
   });
 
   it("keeps title facets and season maxima while resolving independently stamped scalars", () => {

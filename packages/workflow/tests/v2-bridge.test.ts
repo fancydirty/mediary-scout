@@ -27,6 +27,17 @@ function v2Result(over: Partial<RunAcquisitionV2WorkflowResult>): RunAcquisition
 }
 
 describe("bridgeV2WorkflowToResult — V2 facts → per-season WorkflowResult shape", () => {
+  it.each(["type2", "type3", "series"] as const)("keeps caught-up %s receipts distinct from completion", mode => {
+    const result = bridgeV2WorkflowToResult({
+      title, mode, workflowRunId: "weekly", now: () => "2026-06-15T00:00:00.000Z",
+      seasons: [{ seasonNumber: 1, totalEpisodes: 2, latestAiredEpisode: 2, qualityPreference: "4K", broadcastStatus: "ongoing" }],
+      v2: v2Result({ obtained: ["S01E01", "S01E02"] }),
+    });
+    expect(result.seasons[0]?.season).toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+    expect(result.notification.report).toMatchObject({ status: "airing", realMissing: [] });
+    expect(result.notification.body).not.toMatch(/不再追踪|完整获取/);
+  });
+
   it("single-season type2, everything obtained → succeeded, season tracked with the V2 directory, all episodes obtained, user notification", () => {
     const result = bridgeV2WorkflowToResult({
       title,

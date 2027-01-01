@@ -3619,7 +3619,14 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       accountId: string;
       tmdbId: number;
       mediaType: "movie" | "tv" | "anime";
+      recheck?: boolean;
     }): Promise<boolean> => {
+      // Recovery follows a potentially slow metadata request. Re-read without
+      // consuming another drive's context or trusting the sweep's cached list.
+      if (target.recheck) {
+        return getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
+          .then(ids => ids.includes(target.tmdbId)).catch(() => true);
+      }
       let matchedState: TrackedStateItem | undefined;
       while (stateCursor < observedStates.length) {
         const cand = observedStates[stateCursor]!;
@@ -3797,6 +3804,7 @@ export function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
     return {
       ...(target.airDates && { airDates: target.airDates }),
       ...(target.episodeTitles && { episodeTitles: target.episodeTitles }),
+      ...(target.season.broadcastStatus && { broadcastStatus: target.season.broadcastStatus }),
       latestAiredEpisode: target.season.latestAiredEpisode,
       ...(target.season.summaryAiredEpisode !== undefined && { summaryAiredEpisode: target.season.summaryAiredEpisode }),
       totalEpisodes: target.season.totalEpisodes,

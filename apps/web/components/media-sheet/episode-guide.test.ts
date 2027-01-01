@@ -382,6 +382,19 @@ describe("EpisodeGuide dates, states and sources", () => {
     expect(html).toContain("已播缺集");
   });
 
+  it("shows progress instead of a final total for a caught-up ongoing season", () => {
+    const fixture = makeDarkSummonerFixture();
+    const season = (fixture.view as TitleHubView).seasons[0]!;
+    season.episodes = season.episodes.slice(0, 2).map(ep => ({ ...ep, airDate: null }));
+    season.totalEpisodes = season.obtainedCount = season.latestAiredEpisode = 2;
+    season.broadcastStatus = "ongoing";
+    const html = renderToStaticMarkup(createElement(MediaDetailSheet, { initialPayload: fixture }));
+    expect(html).toContain("追更中");
+    expect(html).toContain("已入库 2 · 已播 2");
+    expect(html).not.toContain("共 2 集");
+    expect(html).not.toContain("已收齐");
+  });
+
   it("keeps broadcast progress visible even when the future finale is already obtained", ({ onTestFinished }) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     onTestFinished(() => { vi.useRealTimers(); });

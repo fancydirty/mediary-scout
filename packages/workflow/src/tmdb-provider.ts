@@ -2,9 +2,11 @@ import { airedThrough } from "./season-sync.js";
 import { airDateParts, todayInShanghai } from "./episode-airing.js";
 import {
   episodeCode,
+  type AcquisitionSeasonScope,
   type LatestAiredSource,
   type MediaTitle,
   type MediaType,
+  type SeasonBroadcastStatus,
   type TmdbEnrichedPerson,
   type TmdbEpisodeEnrichment,
   type TmdbPersonDetail,
@@ -222,6 +224,13 @@ export interface PreparedTrackingTarget {
   keyword: string;
 }
 
+interface TmdbEpisodePointer {
+  season_number?: number;
+  episode_number?: number;
+  air_date?: string;
+  episode_type?: string;
+}
+
 interface TmdbTvDetails {
   id: number;
   name: string;
@@ -231,10 +240,10 @@ interface TmdbTvDetails {
   overview: string;
   poster_path: string | null;
   backdrop_path: string | null;
-  last_episode_to_air?: {
-    season_number?: number;
-    episode_number?: number;
-  } | null;
+  status: string;
+  number_of_seasons: number;
+  last_episode_to_air?: TmdbEpisodePointer | null;
+  next_episode_to_air?: TmdbEpisodePointer | null;
   seasons?: Array<{
     season_number?: number;
     episode_count?: number;
@@ -516,6 +525,44 @@ export function createTmdbSearchProviderFromEnv(env: NodeJS.ProcessEnv = process
   return new TmdbSearchProvider({ readToken });
 }
 
+export function tmdbSeriesBroadcastStatus(rawStatus: string | undefined): SeasonBroadcastStatus | undefined {
+  const status = (rawStatus ?? "").trim().toLowerCase();
+  if (status === "ended" || status === "canceled" || status === "cancelled") return "ended";
+  if (["returning series", "in production", "planned", "pilot"].includes(status)) return "ongoing";
+  return undefined;
+}
+
+/** TMDB can add episodes one by one. A count is not a finale. A real next
+ * episode of this season takes precedence over an announced later season,
+ * but never invents an episode, an air date, or a gap in the schedule. */
+function broadcastEvidence(details: TmdbTvDetails, season: AcquisitionSeasonScope, today: string):
+  Pick<AcquisitionSeasonScope, "broadcastStatus"> {
+  const { seasonNumber: n, latestAiredEpisode, totalEpisodes } = season;
+  if (n < 1) return {};
+  const next = details.next_episode_to_air;
+  const last = details.last_episode_to_air;
+  const series = tmdbSeriesBroadcastStatus(details.status);
+  if (series === "ended" ||
+      (isPositiveSafeInt(last?.season_number) && last.season_number > n && isPositiveSafeInt(last.episode_number))) {
+    return { broadcastStatus: "ended" };
+  }
+  const nextSeason = next?.season_number ?? 0;
+  const nextEpisode = next?.episode_number ?? 0;
+  const upcoming = next && isPositiveSafeInt(nextSeason) && isPositiveSafeInt(nextEpisode) &&
+    next.air_date && airDateParts(next.air_date) && next.air_date >= today;
+  if (upcoming && nextSeason === n && nextEpisode > latestAiredEpisode) {
+    return { broadcastStatus: "ongoing" };
+  }
+  const later = details.seasons?.filter(s => isPositiveSafeInt(s.season_number) && s.season_number > n) ?? [];
+  const hasSuccessor = later.some(s => isPositiveSafeInt(s.episode_count)) ||
+    (!later.length && isPositiveSafeInt(details.number_of_seasons) && details.number_of_seasons > n) ||
+    (upcoming && nextSeason > n);
+  const finale = last?.season_number === n && last.episode_number === totalEpisodes &&
+    last.episode_type === "finale" && last.air_date && airDateParts(last.air_date) && last.air_date <= today;
+  if (hasSuccessor || finale) return { broadcastStatus: "ended" };
+  return series ? { broadcastStatus: series } : {};
+}
+
 export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promise<PreparedTrackingTarget> {
   const [detailsResult, seasonResult] = await Promise.allSettled([
     input.metadataProvider.getTvDetails(input.tmdbId),
@@ -544,20 +591,25 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
   let totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
+  const last = details.last_episode_to_air;
+  const cursor = last?.season_number === input.seasonNumber ? last.episode_number ?? 0 : 0;
   const airDates = new Map<number, string>();
   const episodeTitles = new Map<number, string>();
   for (const ep of seasonDetails.episodes ?? []) {
     const n = ep.episode_number;
     if (!n || !Number.isSafeInteger(n) || n < 1 || n > 50_000) continue;
     if (input.includeAirDates && ep.name) episodeTitles.set(n, ep.name);
-    if (ep.air_date && airDateParts(ep.air_date)) {
+    // A season row and last_episode_to_air can agree before the summary
+    // count catches up. A next_episode_to_air pointer alone never grows it.
+    const date = ep.air_date || (n === cursor ? last?.air_date : undefined);
+    if (n === cursor) totalEpisodes = Math.max(totalEpisodes, n);
+    if (date && airDateParts(date)) {
       totalEpisodes = Math.max(totalEpisodes, n);
-      airDates.set(n, ep.air_date.trim());
+      airDates.set(n, date.trim());
     }
   }
-  const last = details.last_episode_to_air;
-  const cursor = last?.season_number === input.seasonNumber ? last.episode_number ?? 0 : 0;
-  const latestAiredEpisode = airedThrough(cursor, airDates, todayInShanghai(input.now));
+  const today = todayInShanghai(input.now);
+  const latestAiredEpisode = airedThrough(cursor, airDates, today);
   const latestAiredSource: LatestAiredSource = "metadata";
 
   return {
@@ -586,6 +638,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       // graduates it to "completed" only once actually fully obtained; marking it
       // completed at track time made the patrol skip 完结剧-with-gaps forever.
       status: "active",
+      ...broadcastEvidence(details, { seasonNumber: input.seasonNumber, totalEpisodes, latestAiredEpisode }, today),
       qualityPreference: input.qualityPreference,
       storageDirectoryId: input.storageDirectoryId ?? "",
       totalEpisodes,
@@ -739,7 +792,7 @@ export async function prepareMovieTarget(input: {
 
 export interface PreparedSeriesTarget {
   title: MediaTitle;
-  seasons: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  seasons: AcquisitionSeasonScope[];
   keyword: string;
 }
 
@@ -775,11 +828,13 @@ export async function prepareSeriesTarget(input: {
   tmdbId: number;
   qualityPreference: string;
   metadataProvider: TmdbMetadataProvider;
+  now?: Date;
 }): Promise<PreparedSeriesTarget> {
   const details = await input.metadataProvider.getTvDetails(input.tmdbId);
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
-  const seasons = seriesSeasons(details);
+  const today = todayInShanghai(input.now);
+  const seasons = seriesSeasons(details).map(s => ({ ...s, ...broadcastEvidence(details, s, today) }));
   if (seasons.length === 0) {
     throw new Error(`TMDB tv/${input.tmdbId} exposes no seasons with episodes`);
   }
@@ -848,6 +903,11 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     original_name: stringValue(value["original_name"]),
     first_air_date: stringValue(value["first_air_date"]),
     number_of_episodes: numberValue(value["number_of_episodes"]),
+    number_of_seasons: numberValue(value["number_of_seasons"]),
+    status: stringValue(value["status"]).trim(),
+    next_episode_to_air: isRecord(value["next_episode_to_air"])
+      ? optionalEpisodePointer(value["next_episode_to_air"])
+      : null,
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
     backdrop_path: optionalStringOrNull(value["backdrop_path"]),
@@ -1069,14 +1129,10 @@ function searchSeasonsFromTvDetails(details: TmdbTvDetails): MediaSearchCandidat
     });
 }
 
-function optionalEpisodePointer(value: Record<string, unknown>): {
-  season_number?: number;
-  episode_number?: number;
-} {
-  const pointer: {
-    season_number?: number;
-    episode_number?: number;
-  } = {};
+function optionalEpisodePointer(value: Record<string, unknown>): TmdbEpisodePointer {
+  const pointer: TmdbEpisodePointer = {};
+  if (typeof value.air_date === "string") pointer.air_date = value.air_date.trim();
+  if (typeof value.episode_type === "string") pointer.episode_type = value.episode_type.trim().toLowerCase();
   const seasonNumber = optionalNumberValue(value["season_number"]);
   if (seasonNumber !== undefined) {
     pointer.season_number = seasonNumber;

@@ -7,11 +7,12 @@ import type {
   MediaType,
   NotificationEvent,
   NotificationReport,
+  SeasonBroadcastStatus,
   TrackedSeason,
   WorkflowStatus,
 } from "./domain.js";
 import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
-import type { PersistedWorkflowRunSnapshot, QueueClaimOptions, WorkflowRepository } from "./repository.js";
+import type { PersistedWorkflowRunSnapshot, QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import {
   AUTO_REQUEUE_BACKOFF_MS,
   AUTO_REQUEUE_MAX,
@@ -48,6 +49,7 @@ import {
   runType3MonitoringV2AndPersist,
 } from "./runner-v2.js";
 import { airedThrough, normalizeRealEpisodeTitle, syncSeasonAgainstMetadata } from "./season-sync.js";
+import { isTmdbEnrichmentFresh, isTmdbSeriesStatusEnded } from "./tmdb-enrichment.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
@@ -175,7 +177,7 @@ export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
   accountId?: string;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number; broadcastStatus?: SeasonBroadcastStatus;
   airDates?: ReadonlyMap<number, string>; episodeTitles?: ReadonlyMap<number, string> } | null>;
 
 /**
@@ -662,6 +664,8 @@ export async function runScheduledType3Monitoring(input: {
     accountId: string;
     tmdbId: number;
     mediaType: MediaType;
+    /** Refresh the pause list just before reopening a legacy completed row. */
+    recheck?: boolean;
   }) => Promise<boolean> | boolean;
 }): Promise<ScheduledType3Outcome[]> {
   const now = input.now ?? (() => new Date().toISOString());
@@ -768,6 +772,9 @@ export async function runScheduledType3Monitoring(input: {
     }
   }
   const patrolStates = [...patrolStatesBySeasonKey.values()];
+  const probes = input.syncSeasonMetadata && (!input.mayStartRun || input.mayStartRun())
+    ? await completedSeasonProbes(input.repository, trackedStates, patrolStates, now)
+    : new Set<TrackedSeasonState>();
   for (const [drive, count] of skippedOnFrozen) {
     console.log(`[patrol] drive ${drive} is frozen (login expired): skipped ${count} item(s) until it is re-bound`);
   }
@@ -798,12 +805,65 @@ export async function runScheduledType3Monitoring(input: {
   const perState = await runKeyedPool(
     patrolStates,
     { concurrency, keyOf: (state) => keyByState.get(state)! },
-    (state) => patrolTrackedState({ input, state, now }),
+    (state) => patrolTrackedState({ input, state, now, probe: probes.has(state) }),
   );
   return perState.filter((outcome): outcome is ScheduledType3Outcome => outcome !== null);
 }
 
 type ScheduledType3Input = Parameters<typeof runScheduledType3Monitoring>[0];
+
+/** Older versions stored no evidence of a finale. Rotate through only the
+ * highest tracked season per title, after the normal eligibility gates and
+ * drive selection. One local CAS per account limits repeated slots/restarts.
+ * The interval controls request volume only, never the decision to stop. */
+async function completedSeasonProbes(repository: WorkflowRepository, all: TrackedSeasonState[],
+  eligible: TrackedSeasonState[], now: () => string): Promise<Set<TrackedSeasonState>> {
+  const latest = new Map<string, number>();
+  const key = (row: TrackedSeasonState) => `${row.accountId}:${row.title.tmdbId}`;
+  for (const row of all) {
+    if (row.title.type !== "movie") latest.set(key(row), Math.max(latest.get(key(row)) ?? 0, row.season.seasonNumber));
+  }
+  const byAccount = new Map<string, TrackedSeasonState[]>();
+  for (const row of eligible) {
+    const { season, title, accountId } = row;
+    if (title.type === "movie" || season.status !== "completed" || season.broadcastStatus === "ended" ||
+        season.latestAiredSource !== "metadata" || !row.episodes.length || season.seasonNumber <= 0 ||
+        season.seasonNumber !== latest.get(key(row))) continue;
+    const list = byAccount.get(accountId) ?? [];
+    list.push(row);
+    byAccount.set(accountId, list);
+  }
+  const selected = new Set<TrackedSeasonState>();
+  const setting = "patrol_completed_season_probe";
+  for (const [account, rows] of byAccount) {
+    const at = new Date(now());
+    const today = todayInShanghai(at);
+    const previous = await repository.getAccountSetting(account, setting);
+    const [day, cursor] = previous?.split(":") ?? [];
+    if (day === today) continue;
+    rows.sort((a, b) => a.title.tmdbId - b.title.tmdbId);
+    const start = rows.findIndex(row => row.title.tmdbId > Number(cursor ?? 0));
+    // Once a pass finishes, leave a week between passes even for tiny libraries.
+    if (start < 0 && day && Date.parse(today) - Date.parse(day) < 7 * 86_400_000) continue;
+    const offset = Math.max(0, start);
+    const batch = rows.slice(offset, offset + 6);
+    const next = `${today}:${batch.at(-1)!.title.tmdbId}`;
+    if (!await repository.compareAndSetAccountSetting(account, setting, previous, next)) continue;
+    for (const row of batch) {
+      const cached = await repository.getTmdbEnrichment?.({
+        tmdbKind: "tv", tmdbId: row.title.tmdbId, seasonNumber: 0,
+      }).catch(() => null);
+      const data = cached && isTmdbEnrichmentFresh(cached, at.getTime()) ? cached.titleData : undefined;
+      const n = row.season.seasonNumber;
+      const last = data?.lastEpisodeToAir;
+      const grew = data?.seasonSummaries?.some(s => s.seasonNumber === n && s.totalEpisodes > row.season.totalEpisodes) ||
+        (last?.seasonNumber === n && last.episodeNumber > row.season.totalEpisodes);
+      if (!grew && (isTmdbSeriesStatusEnded(data?.status) || data?.seasonSummaries?.some(s => s.seasonNumber > n))) continue;
+      selected.add(row);
+    }
+  }
+  return selected;
+}
 
 const PATROL_RETRY_BACKOFF = [
   { baseMs: 5_000, jitterMs: 7_000 },
@@ -908,7 +968,8 @@ function patrolRank(state: {
 /** One tracked state's patrol; null when there is nothing to do for it. */
 async function patrolTrackedState(args: {
   input: ScheduledType3Input;
-  state: Awaited<ReturnType<WorkflowRepository["listAllTrackedSeasonStates"]>>[number];
+  state: TrackedSeasonState;
+  probe: boolean;
   now: () => string;
 }): Promise<ScheduledType3Outcome | null> {
   const { input, state, now } = args;
@@ -926,7 +987,7 @@ async function patrolTrackedState(args: {
       return (await patrolMovie({ input, deps, state, now })) ?? null;
     }
 
-    if (state.season.status !== "active" || state.episodes.length === 0) {
+    if ((!args.probe && state.season.status !== "active") || state.episodes.length === 0) {
       return null;
     }
 
@@ -947,6 +1008,13 @@ async function patrolTrackedState(args: {
           `[patrol] metadata sync failed tmdbId=${state.title.tmdbId} season=${state.season.seasonNumber}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+    }
+
+    // A probe is metadata-only unless TMDB shows a continuation or a larger
+    // schedule. Reopen before reservation so even a failed acquisition retries.
+    if (args.probe) {
+      if (!live || (live.broadcastStatus !== "ongoing" && live.totalEpisodes <= season.totalEpisodes)) return null;
+      season = { ...season, status: "active" };
     }
 
     // Ownership is shared for acquisition, never for the local file bindings.
@@ -980,7 +1048,8 @@ async function patrolTrackedState(args: {
     for (const [n, date] of live?.airDates ?? []) mergeDate(n, date, startedAt);
     // The general season sync protects legacy obtained marks with a floor.
     // For a patrol ownership cannot establish whether an episode has aired.
-    const synced = syncSeasonAgainstMetadata({ season, episodes, totalEpisodes, latestAiredEpisode: cursor });
+    const synced = syncSeasonAgainstMetadata({ season, episodes, totalEpisodes, latestAiredEpisode: cursor,
+      ...(live?.broadcastStatus && { broadcastStatus: live.broadcastStatus }) });
     const summary = Math.min(cursor, totalEpisodes);
     season = { ...synced.season, latestAiredEpisode: airedThrough(summary, dates, today) };
     if (live) season.latestAiredSource = "metadata";
@@ -1005,6 +1074,9 @@ async function patrolTrackedState(args: {
       input.staleActiveRunTimeoutMs,
     );
 
+    if (args.probe && await input.isPatrolPaused?.({
+      accountId: state.accountId, tmdbId: state.title.tmdbId, mediaType: state.title.type, recheck: true,
+    })) return null;
     if (input.mayStartRun && !input.mayStartRun()) {
       return { trackedSeasonId: season.id, status: "skipped_active" };
     }

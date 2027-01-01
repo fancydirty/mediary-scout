@@ -101,6 +101,7 @@ async function seedEligiblePrimaryState(repo: WorkflowRepository, nowIso: string
     mediaTitleId: title.id,
     seasonNumber: 1,
     status: "active" as const,
+    broadcastStatus: "ongoing" as const,
     qualityPreference: "any",
     storageDirectoryId: "cid_show_s1",
     totalEpisodes: 4,
@@ -277,6 +278,8 @@ describe("Mediary Sync 双主备巡检租约接管属性测试", () => {
             expect(await second.rt.runScheduledType3()).toEqual({ skipped: "not_primary", outcomes: [] });
           }
           expect((await b.promote()).role).toBe("host");
+          expect((await b.repo.listAllTrackedSeasonStates()).find(s => s.title.tmdbId === 99001)?.season)
+            .toMatchObject({ status: "active", broadcastStatus: "ongoing" });
           expect(await second.rt.runScheduledType3()).toEqual(next(scenario.slotIdx + 1));
           expect(await countType3Runs(b.repo)).toBe(0);
           if (scenario.slotIdx + 1 < scenario.slots.length) {

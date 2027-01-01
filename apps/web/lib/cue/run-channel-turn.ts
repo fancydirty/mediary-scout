@@ -37,6 +37,7 @@ import {
 import type { CinemaContinueItem, CinemaLibraryData, CinemaPosterEntry } from "../cinema-library";
 import { getSearchViewForAccount } from "../search-page";
 import { libraryWallAiring, libraryWallState } from "../title-aggregate";
+import { trackedSeasonCoverage } from "../episode-airing";
 import {
   getAccountScopedSettings,
   getWorkflowRepository,
@@ -247,6 +248,7 @@ async function loadLibraryForAccount(
     const tmdbId = title.tmdbId;
     let obtained = 0;
     let aired = 0;
+    let missing = 0;
     let total = 0;
     let anyActive = false;
     const bySeasonNum = new Map<number, typeof titleStates>();
@@ -259,18 +261,21 @@ async function loadLibraryForAccount(
       const primary = seasonStates.reduce((best, cur) =>
         cur.season.latestAiredEpisode > best.season.latestAiredEpisode ? cur : best,
       );
-      const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
+      const seasonTotal = Math.max(...seasonStates.map(s => s.season.totalEpisodes));
+      const seasonAired = Math.min(primary.season.latestAiredEpisode, seasonTotal);
       aired += seasonAired;
-      total += primary.season.totalEpisodes;
+      total += seasonTotal;
       const obtainedCodes = currentEpisodeCodes(seasonStates, copies);
-      obtained += obtainedCodes.size;
-      const allAiredObtained =
-        primary.season.totalEpisodes > 0 &&
-        primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
-        obtainedCodes.size >= seasonAired;
-      if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
-        anyActive = true;
+      if (title.type === "movie") {
+        obtained += obtainedCodes.size;
+        const complete = seasonTotal > 0 && seasonAired === seasonTotal && obtainedCodes.size >= seasonAired;
+        anyActive ||= !complete && seasonStates.some(s => s.season.status === "active");
+        continue;
       }
+      const coverage = trackedSeasonCoverage(seasonStates, obtainedCodes, seasonTotal, seasonAired);
+      obtained += coverage.count;
+      missing += coverage.missing;
+      anyActive ||= coverage.active;
     }
     const unreleased = title.type === "movie" && isMovieUnreleased(title.releaseDate, now);
     posterEntries.push({
@@ -286,7 +291,7 @@ async function loadLibraryForAccount(
       totalAiredEpisodes: aired,
       totalEpisodes: total,
       releaseDate: title.releaseDate ?? null,
-      state: libraryWallState({ obtained, aired, anyActive, unreleased }),
+      state: libraryWallState({ obtained: title.type === "movie" ? obtained : aired - missing, aired, anyActive, unreleased }),
       airing: libraryWallAiring({ anyActive, unreleased }),
     });
   }

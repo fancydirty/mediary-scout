@@ -229,6 +229,8 @@ export function EpisodeGuide({
   const today = todayInShanghai();
   const currentYear = Number(today.slice(0, 4));
   const current = seasonBroadcastCounts(currentSeason, today);
+  const progress = `已入库 ${current.obtainedCount} · 已播 ${current.aired}`;
+  const showTotal = currentSeason.broadcastStatus !== "ongoing" || current.aired < currentSeason.totalEpisodes;
   const coverage = seasons.map(s => (s === currentSeason ? current : seasonBroadcastCounts(s, today)).coverage);
   const missingCount = coverage.reduce((sum, s) => sum + (s.tracked ? s.missingAiredCount : 0), 0);
   const missingScope = seasons.every(s => s.tracked) ? "全剧" : "已追踪季";
@@ -281,9 +283,9 @@ export function EpisodeGuide({
         )}
         <div className="m2-guide-count m2-tabular">
           <span>
-            {currentSeason.totalEpisodes > 0 && current.availableAired === currentSeason.totalEpisodes
+            {!showTotal ? progress : currentSeason.totalEpisodes > 0 && current.availableAired === currentSeason.totalEpisodes
               ? `共 ${currentSeason.totalEpisodes} 集`
-              : `已入库 ${current.obtainedCount} · 已播 ${current.aired} · 共 ${currentSeason.totalEpisodes} 集`}
+              : `${progress} · 共 ${currentSeason.totalEpisodes} 集`}
           </span>
           {(!currentSeason.episodes.length || !currentSeason.tracked || current.missing > 0) && (
             <Button

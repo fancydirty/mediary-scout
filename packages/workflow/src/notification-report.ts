@@ -1,4 +1,4 @@
-import { isEpisodeAired, todayInShanghai } from "./episode-airing.js";
+import { isEpisodeAired, isSeasonComplete, todayInShanghai } from "./episode-airing.js";
 import { episodePartsFromCode } from "./domain.js";
 import type {
   EpisodeState,
@@ -67,7 +67,6 @@ export function seasonGapLine(report: NotificationReport, missing: readonly stri
 
 interface SeasonFacts {
   realMissing: string[]; // aired-but-not-obtained, short codes
-  seasonFinished: boolean;
   latestAired: number;
   fullyObtained: boolean;
   /** Highest obtained episode number (may exceed the aired cursor → provider-ahead). */
@@ -84,15 +83,14 @@ function seasonFacts(season: TrackedSeason, episodes: EpisodeState[], today = to
   const obtained = episodes.filter((episode) => episode.obtained);
   const airedInSeason = new Set(aired.map(ep => episodePartsFromCode(ep.episodeCode).episodeNumber)
     .filter(n => n >= 1 && n <= season.totalEpisodes));
-  const seasonFinished = season.totalEpisodes > 0 && airedInSeason.size === season.totalEpisodes;
-  const fullyObtained = seasonFinished && realMissing.length === 0;
+  const fullyObtained = realMissing.length === 0 && isSeasonComplete(season, airedInSeason.size);
   const maxObtainedEpisode = obtained.reduce(
     (max, episode) => Math.max(max, episodePartsFromCode(episode.episodeCode).episodeNumber),
     0,
   );
   const airedSet = new Set(aired);
   const providerAhead = obtained.some(ep => !airedSet.has(ep));
-  return { realMissing, seasonFinished, latestAired, fullyObtained, maxObtainedEpisode, providerAhead };
+  return { realMissing, latestAired, fullyObtained, maxObtainedEpisode, providerAhead };
 }
 
 export interface SeasonReportInput {

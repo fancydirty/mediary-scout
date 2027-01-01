@@ -18,6 +18,8 @@ export function isStagingJanitorId(id: string): boolean {
 
 export type MediaType = "movie" | "tv" | "anime";
 export type SeasonStatus = "active" | "completed";
+/** The broadcast boundary, independent of which files the account owns. */
+export type SeasonBroadcastStatus = "ongoing" | "ended";
 export type LatestAiredSource = "metadata" | "manual" | "unknown";
 export type AirStatus = "aired" | "unaired" | "unknown";
 export type MetadataStatus = "confirmed" | "provider_ahead" | "storage_only";
@@ -90,6 +92,8 @@ export interface TrackedSeason {
   mediaTitleId: string;
   seasonNumber: number;
   status: SeasonStatus;
+  /** Absent on older rows and providers without season boundary evidence. */
+  broadcastStatus?: SeasonBroadcastStatus;
   qualityPreference: string;
   storageDirectoryId: string;
   /** Last calibrated directory assignment. An empty ID in this epoch is intentional. */
@@ -548,6 +552,7 @@ export function reconcileVerifiedFiles(input: {
  */
 export interface AcquisitionSeasonScope {
   seasonNumber: number;
+  broadcastStatus?: SeasonBroadcastStatus;
   totalEpisodes: number;
   latestAiredEpisode: number;
 }

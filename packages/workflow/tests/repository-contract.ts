@@ -39,6 +39,33 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("recovers old completion, retains broadcast evidence and closes only after the actual finale", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = title.id + "_s1";
+      const initial = { ...season, id: trackedSeasonId, status: "completed" as const, latestAiredEpisode: 2 };
+      await repository.saveWorkflowRunSnapshot({
+        title, season: initial, workflowRun: { ...workflowRun, trackedSeasonId },
+        episodes: createEpisodeStates({ ...initial, trackedSeasonId }).map(ep => ({ ...ep, obtained: true })),
+        notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      });
+      let calls = 0;
+      const patrol = (day: number, broadcastStatus: "ongoing" | "ended") => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus }; },
+      });
+      expect(await patrol(12, "ongoing")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("already_current");
+      expect(await patrol(13, "ended")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "completed", broadcastStatus: "ended" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("tracking_completed");
+      expect(await patrol(25, "ended")).toEqual([]);
+      expect(calls).toBe(2);
+    });
+
     it("P4.5 refreshes one schedule across three drives without copying ownership, even on a no-coverage patrol", async () => {
       const repository = await fresh();
       const { title, season, workflowRun } = workflowPersistenceFixture();
@@ -62,7 +89,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
         storageParentDirectoryId: "root", now: () => "2026-12-30T00:00:00Z",
         isPatrolPaused: async ({ accountId }) => accountId !== "acct_default",
-        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31,
+        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing",
           airDates: new Map([[32, "2026-12-30"], [33, "2026-12-31"]]), episodeTitles: new Map([[32, "重逢"]]) }),
       });
       expect(results).toMatchObject([{ status: "ran", workflowStatus: "no_coverage" }]);
@@ -72,7 +99,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       expect(rows.filter(r => r.accountId === "acct_default").map(r => r.season.latestAiredEpisode)).toEqual([32, 32, 32]);
       for (const { season, episodes, connectedStorageId: drive } of rows) {
         if (drive === "other") { expect(season.latestAiredEpisode).toBe(28); continue; }
-        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31 });
+        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing" });
         if (drive !== "115") expect(season.storageDirectoryId).toBe("dir_" + drive);
         expect(episodes[31]).toMatchObject({ airDate: "2026-12-30", airStatus: "aired", title: "重逢", obtained: false });
         expect(episodes[32]).toMatchObject({ airDate: "2026-12-31", airStatus: "unaired", verifiedFileIds: [] });

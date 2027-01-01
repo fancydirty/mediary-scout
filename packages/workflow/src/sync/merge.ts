@@ -16,6 +16,7 @@ export interface TitlePayload {
 export interface SeasonPayload {
   latestAiredEpisode?: number | null;
   totalEpisodes?: number | null;
+  broadcastStatus?: "ongoing" | "ended";
   status?: string | null;
   qualityPreference?: string | null;
   latestAiredSource?: string | null;
@@ -164,6 +165,11 @@ function mergeSeason(history: readonly Live<SeasonPayload>[]): SeasonPayload {
   if (totals.length) result.totalEpisodes = Math.max(...totals);
   const latestAired = history.map(v => v.payload.latestAiredEpisode).find(value => typeof value === "number");
   if (latestAired !== undefined) result.latestAiredEpisode = latestAired;
+  // A legacy peer can update its drive and re-grade a caught-up season by
+  // count alone. Keep the newest broadcast evidence across such edits.
+  const broadcast = history.find(v => v.payload.broadcastStatus !== undefined)?.payload.broadcastStatus;
+  if (broadcast !== undefined) result.broadcastStatus = broadcast;
+  if (broadcast === "ongoing" && result.status === "completed") result.status = "active";
   return result;
 }
 
@@ -333,6 +339,7 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
     case "season": {
       const left = a as SeasonPayload, right = b as SeasonPayload;
       return (left.totalEpisodes ?? -Infinity) >= (right.totalEpisodes ?? -Infinity) &&
+        (right.broadcastStatus === undefined || left.broadcastStatus !== undefined) &&
         (right.latestAiredEpisode === undefined || typeof left.latestAiredEpisode === "number") &&
         ((left.directoryEpoch ?? "") > (right.directoryEpoch ?? "") ||
           ((left.directoryEpoch ?? "") === (right.directoryEpoch ?? "") &&
