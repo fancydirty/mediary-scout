@@ -1,4 +1,4 @@
-import type { SettingRevision, SyncProjectionRow, SyncStateRow, SyncStateWrite, WorkflowRepository } from "@media-track/workflow";
+import type { PlaybackEpisodeMark, SettingRevision, SyncProjectionRow, SyncStateRow, SyncStateWrite, WorkflowRepository } from "@media-track/workflow";
 import { SYNC_PREFERENCE_KEYS } from "@media-track/workflow";
 import {
   advanceHlcLocal, canonicalJsonStringify, hashSyncEnvelope, isHlc, runSyncCycle, SYNC_READ_PAGE_LIMIT,
@@ -89,7 +89,10 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
           }
           if (settingNames.some(k => k.startsWith("sync:v2:"))) throw new CinemaError("reserved_setting", 403);
         }
+        // A group mark belongs to the partition that resolved its visible episodes.
+        const markSignal = prop === "markPlaybackEpisodes" ? (args[0] as PlaybackEpisodeMark).signal : undefined;
         const db = await service.currentRepository();
+        if (markSignal?.aborted) throw new CinemaError("partition_changed", 403);
         if (db === target) return fn.apply(target, args);
         // Replication uses the partition repository directly. App-facing
         // callers cannot turn viewer attachments into household DB writes.
@@ -127,6 +130,7 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
         if (signal.aborted) throw new CinemaError("partition_changed", 403);
         const method = Reflect.get(owner, property, owner);
         if (typeof method !== "function") throw new CinemaError("missing_repository_method");
+        if (markSignal?.aborted) throw new CinemaError("partition_changed", 403);
         const result = await Reflect.apply(method, owner, args);
         if (signal.aborted || db !== await service.currentRepository()) throw new CinemaError("partition_changed", 403);
         return result;

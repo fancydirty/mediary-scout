@@ -8,6 +8,7 @@ import {
   createWeComChannel,
   dispatchNotifications,
   driveDisplayName,
+  formatDailyDigestPushText,
   resolveDriveSourceLabels,
   type NotificationReport,
   type NotifyFetch,
@@ -200,6 +201,62 @@ describe("notify channels", () => {
     expect(JSON.parse(requests[0]!.body)).toMatchObject({ icon: "https://img/p.jpg", url: "https://app/show/1" });
   });
 
+  it("keeps a usable Bark body and intact link destinations, including nested parentheses", async () => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const url = "https://app.example/Show_(a_(b))?id=123";
+    const text = `📺 **片名**\r\n\r\n[详情](${url})，**已入库**`;
+    await bark.send({ title: "片名", text });
+    await bark.send({ title: "片名", text, url });
+    await bark.send({ title: "片名", text, url: "https://app.example/elsewhere" });
+    await bark.send({ title: "片名", text: "📺 **片名**\n\n" });
+    await bark.send({ title: "片名", text: "📺 片名 第 2 季\n更新" });
+    expect(requests.map(req => JSON.parse(req.body).body)).toEqual([
+      `详情 ${url}，已入库`, "详情，已入库", `详情 ${url}，已入库`, "📺 片名", "📺 片名 第 2 季\n更新",
+    ]);
+  });
+
+  it("cleans the text around Bark links without rewriting Markdown characters in their URLs", async () => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const first = "https://app.example/Show_(a)?pattern=**name**";
+    const second = "https://app.example/Show_(b)?code=`name`";
+    const text = `- **已入库** [**详情**](${first}) 和 [\`原文\`](${second})，\`完成\``;
+    await bark.send({ title: "通知", text });
+    await bark.send({ title: "通知", text, url: first });
+    expect(requests.map(req => JSON.parse(req.body).body)).toEqual([
+      `• 已入库 详情 ${first} 和 原文 ${second}，完成`,
+      `• 已入库 详情 和 原文 ${second}，完成`,
+    ]);
+  });
+
+  it("removes styles around whole Bark links without altering destinations or literal placeholders", async () => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const url = "https://app.example/Show_(a_(b))?pattern=**name**&code=`v`";
+    const text = `- **[Details](${url})**\n\0 \`[Watch](${url})\`\0`;
+    await bark.send({ title: "通知", text, url });
+    await bark.send({ title: "通知", text });
+    expect(requests.map(req => JSON.parse(req.body).body)).toEqual([
+      "• Details\n\0 Watch\0", `• Details ${url}\n\0 Watch ${url}\0`,
+    ]);
+  });
+
+  it.each(["**Halloween**", "`Halloween`"])("normalizes both sides of a Bark heading comparison for %s", async name => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const title = `${name} (1978)`;
+    await bark.send({ title, text: `📺 ${name}\n已入库` });
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({ title, body: "已入库" });
+  });
+
+  it.each(["Halloween", "Halloween (1978)"])("keeps a plain first line without a TV marker: %s", async first => {
+    const requests: RecordedRequest[] = [];
+    const text = `${first}\n更新`;
+    await createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) }).send({ title: "Halloween (1978)", text });
+    expect(JSON.parse(requests[0]!.body).body).toBe(text);
+  });
+
   it("wecom uses a news card (poster + link) when an image and url are present", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createWeComChannel({ webhookUrl: "https://q/send?key=K", fetchImpl: recordingFetch(requests) });
@@ -339,6 +396,45 @@ describe("buildNotifyMessage — rich per-channel push payload (L2)", () => {
       ...extra,
     };
   }
+
+  it("only strips the repeated report heading in Bark, including a movie with a year in its title", async () => {
+    const requests: RecordedRequest[] = [];
+    const fetchImpl = recordingFetch(requests);
+    const bark = createBarkChannel({ key: "k", fetchImpl });
+    const movie = buildNotifyMessage(movieReport(), { webBaseUrl: "https://app.example", sourceLabel: "主盘" });
+    const season = buildNotifyMessage(movieReport({
+      mediaType: "tv", seasonLabel: "第 1 季", status: "airing", lines: ["已获取至最新第 6 集"],
+    }));
+    await bark.send(movie);
+    await bark.send(season);
+    await createServerChanChannel({ sendKey: "SCT_KEY", fetchImpl }).send(movie);
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      title: "热辣滚烫 (2024)", body: "✅ 已获取入库\n🎞 体积：1.4 GB\n📦 来源网盘：主盘",
+      icon: movie.imageUrl, url: movie.url,
+    });
+    expect(JSON.parse(requests[1]!.body)).toMatchObject({
+      title: "热辣滚烫 第 1 季", body: "📈 已获取至最新第 6 集\n🎞 每集：约 1.4 GB",
+    });
+    expect(movie.text).toMatch(/^📺 热辣滚烫\n/);
+    expect(new URLSearchParams(requests[2]!.body).get("desp")).toBe(movie.markdown);
+    expect(movie.markdown).toContain("[查看详情 →](https://app.example/show/1184918)");
+  });
+
+  it("renders the real Markdown digest as plain text only for Bark", async () => {
+    const requests: RecordedRequest[] = [];
+    const fetchImpl = recordingFetch(requests);
+    const text = formatDailyDigestPushText([{
+      id: "n1", workflowRunId: "run", kind: "episodes_restored", createdAt: "2026-11-22T00:00:00Z",
+      title: "更新", body: "入库", report: movieReport(),
+    }]);
+    const digest = { title: "每日巡检", text };
+    await createBarkChannel({ key: "k", fetchImpl }).send(digest);
+    await createServerChanChannel({ sendKey: "SCT_KEY", fetchImpl }).send(digest);
+    await createWeComChannel({ webhookUrl: "https://q/send?key=K", fetchImpl }).send(digest);
+    expect(JSON.parse(requests[0]!.body).body).toBe("• 热辣滚烫 — 已获取入库 · 1.4 GB");
+    expect(new URLSearchParams(requests[1]!.body).get("desp")).toBe("- **热辣滚烫** — 已获取入库 · 1.4 GB");
+    expect(JSON.parse(requests[2]!.body).text.content).toBe(`每日巡检\n${text}`);
+  });
 
   it("builds title/text/markdown/imageUrl/url from an enriched report", () => {
     const msg = buildNotifyMessage(movieReport(), { webBaseUrl: "https://app.example.com" });

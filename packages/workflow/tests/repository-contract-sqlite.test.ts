@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import Database from "better-sqlite3";
 import { createSqliteWorkflowRepository, SqliteWorkflowRepository } from "../src/sqlite.js";
 import { runRepositoryContract } from "./repository-contract.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
@@ -15,6 +16,30 @@ runRepositoryContract("SQLite", {
   teardown: (repo) => {
     (repo as SqliteWorkflowRepository).close();
   },
+});
+
+it("rolls back progress, writer generations and session retirement if the second episode fails", async () => {
+  const db = new Database(":memory:");
+  const repo = new SqliteWorkflowRepository(db);
+  const title = { accountId: "acct_default", tmdbId: 1399, mediaType: "tv" as const };
+  const first = { seasonNumber: 1, episodeNumber: 1 };
+  const now = "2026-11-22T00:00:00.000Z";
+  const heartbeat = { item: { ...title, ...first }, source: "emby", event: "timeupdate",
+    session: "live", order: 1, positionSeconds: 120, durationSeconds: 1800, now } as const;
+  try {
+    await repo.commitPlaybackReport(heartbeat);
+    const before = await repo.listPlaybackProgress(title.accountId);
+    db.exec(`CREATE TRIGGER fail_second BEFORE INSERT ON playback_writers WHEN NEW.episode_number = 2
+      BEGIN SELECT RAISE(ABORT, 'writer failed'); END`);
+    await expect(repo.markPlaybackEpisodes({
+      ...title, targets: [first, { seasonNumber: 1, episodeNumber: 2 }], played: true, now, source: "emby",
+    })).rejects.toThrow("writer failed");
+    expect(await repo.listPlaybackProgress(title.accountId)).toEqual(before);
+    expect(await repo.commitPlaybackReport({ ...heartbeat, order: 2, positionSeconds: 240 }))
+      .toMatchObject({ row: { positionTicks: 2_400_000_000 } });
+  } finally {
+    repo.close();
+  }
 });
 
 // SQLite-specific: the shared contract can't assert nextAttemptAt gating because the

@@ -7,13 +7,16 @@ import { NextRequest } from "next/server";
 import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCOUNT_ID as accountId, PLAYBACK_TICKS_PER_SECOND as TICKS, PostgresWorkflowRepository, SqliteWorkflowRepository,
+  DEFAULT_ACCOUNT_ID as accountId, InMemoryWorkflowRepository, PLAYBACK_TICKS_PER_SECOND as TICKS,
+  PostgresWorkflowRepository, SqliteWorkflowRepository,
 } from "@media-track/workflow";
 import { advanceHlcLocal, hashSyncEnvelope, mergeSyncEnvelope, type LocalSyncRecord, type SyncEnvelope } from "@media-track/workflow/sync";
 import { sheetResumeSeconds } from "../../../desktop/src/cinema-catalog";
 import { postMpvProgress, type MpvProgressEvent } from "../../../desktop/src/mpv-player";
 import { POST } from "../../app/api/playback/progress/route";
 import { RepositorySyncAdapter } from "./repository-adapter";
+import type { ManagedCinema } from "./v2";
+import { profileRepository } from "./v2-profile";
 
 vi.mock("server-only", () => ({}));
 vi.mock("next/server", async importOriginal => ({ ...await importOriginal<typeof import("next/server")>(), connection: async () => {} }));
@@ -79,6 +82,33 @@ async function push(sync: RepositorySyncAdapter, managed: boolean) {
   });
   return { envelope: local.envelope, pull };
 }
+
+it.each(["partition", "local"])("rejects an Emby group mark when the library switches to %s during lookup", async destination => {
+  const local = new InMemoryWorkflowRepository();
+  const previous = new InMemoryWorkflowRepository();
+  const next = destination === "local" ? local : new InMemoryWorkflowRepository();
+  const write = vi.spyOn(next, "markPlaybackEpisodes");
+  let active = previous;
+  let controller = new AbortController();
+  const service = {
+    get signal() { return controller.signal; },
+    async currentRepository() {
+      await Promise.resolve();
+      return active;
+    },
+  };
+  const routed = profileRepository(local, service as unknown as ManagedCinema);
+  const pending = routed.markPlaybackEpisodes!({
+    accountId, tmdbId: 1399, mediaType: "tv", targets: [{ seasonNumber: 1, episodeNumber: 2 }],
+    played: true, source: "emby", now: "2026-11-22T00:00:00Z", signal: service.signal,
+  });
+  controller.abort();
+  controller = new AbortController();
+  active = next;
+  await expect(pending).rejects.toMatchObject({ code: "partition_changed", status: 403 });
+  expect(write).not.toHaveBeenCalled();
+  expect(await next.listPlaybackProgress(accountId)).toEqual([]);
+});
 
 for (const backend of ["SQLite", "PostgreSQL"] as const) describe.runIf(backend === "SQLite" || !!connectionString)(
   `${backend} playback writer across sync`, () => {
