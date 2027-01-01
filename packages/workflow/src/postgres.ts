@@ -1446,6 +1446,21 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return states.sort(compareTrackedSeasonStates);
   }
 
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    await this.ensureSchema();
+    // 与原图片路径保持相同的作品类型和追踪范围，排除清理任务的临时记录。
+    const { rows } = await this.pool.query<{ posterPath: string | null; backdropPath: string | null }>(`
+      SELECT t.payload->>'posterPath' AS "posterPath", t.payload->>'backdropPath' AS "backdropPath"
+      FROM media_titles t
+      WHERE t.payload->>'type' = $1 AND t.payload->>'tmdbId' = $2
+        AND EXISTS (
+          SELECT 1 FROM tracked_seasons s
+          WHERE s.media_title_id = t.id AND s.id NOT LIKE 'staging-janitor%'
+        )
+      LIMIT 1`, [type, String(tmdbId)]);
+    return rows[0] ?? null;
+  }
+
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
     await this.ensureSchema();
     const result = await this.pool.query(

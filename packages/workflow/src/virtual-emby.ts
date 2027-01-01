@@ -3216,12 +3216,14 @@ async function handleItemImageRequest(
     };
   }
 
-  const states = await repo.listAllTrackedSeasonStates();
   const targetMediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const matched = states.find(
-    (s) => s.title.tmdbId === ref.tmdbId && s.title.type === targetMediaType,
-  );
-  if (!matched) {
+  // 只有未提供定向查询的仓库才走兼容路径。未命中时直接返回 404。
+  const artwork = repo.getTrackedArtwork
+    ? await repo.getTrackedArtwork(targetMediaType, ref.tmdbId)
+    : (await repo.listAllTrackedSeasonStates()).find(
+        (s) => s.title.tmdbId === ref.tmdbId && s.title.type === targetMediaType,
+      )?.title;
+  if (!artwork) {
     return { kind: "empty", status: 404 };
   }
   const lowerType = imageType.toLowerCase();
@@ -3268,8 +3270,8 @@ async function handleItemImageRequest(
 
   const isLandscape = lowerType === "backdrop" || lowerType === "banner" || lowerType === "thumb";
   const imagePath = isLandscape
-    ? matched.title.backdropPath ?? matched.title.posterPath
-    : matched.title.posterPath ?? matched.title.backdropPath;
+    ? artwork.backdropPath ?? artwork.posterPath
+    : artwork.posterPath ?? artwork.backdropPath;
   if (!imagePath) {
     return { kind: "empty", status: 404 };
   }
