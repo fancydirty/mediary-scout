@@ -230,6 +230,12 @@ function pushRequest(key: PushChannelKey, transport: NotifyFetch = defaultFetch)
   });
 }
 
+function barkPlainText(text: string): string {
+  return text.replace(/^[-*] +/gm, "• ")
+    .replace(/\*\*([^\n]+?)\*\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1");
+}
+
 // Bark displays raw text. Only hide a link destination when tapping the
 // notification already opens that same URL. Parentheses can be part of it.
 function barkLinks(text: string, tapUrl?: string): string {
@@ -245,24 +251,23 @@ function barkLinks(text: string, tapUrl?: string): string {
     }
     if (depth !== 0) continue;
     const url = text.slice(links.lastIndex, end);
-    result += text.slice(offset, match.index) + [match[1], url === tapUrl ? "" : url].filter(Boolean).join(" ");
+    result += barkPlainText(text.slice(offset, match.index));
+    result += [barkPlainText(match[1]!), url === tapUrl ? "" : url].filter(Boolean).join(" ");
     offset = links.lastIndex = end + 1;
   }
-  return result + text.slice(offset);
+  return result + barkPlainText(text.slice(offset));
 }
 
 function barkBody({ text, title, url }: NotifyMessage): string {
-  const plain = barkLinks(text.replace(/\r\n?/g, "\n")
-    .replace(/^[-*] +/gm, "• ")
-    .replace(/\*\*([^\n]+?)\*\*/g, "$1")
-    .replace(/`([^`\n]+)`/g, "$1"), url).trim();
+  const plain = barkLinks(text.replace(/\r\n?/g, "\n"), url).trim();
   const [first, ...rest] = plain.split("\n");
-  const heading = first!.replace(/^📺\s*/, "").trim();
+  if (!first?.startsWith("📺")) return plain || title;
+  const heading = first.slice("📺".length).trim();
   // formatReportPushText omits the movie year that buildNotifyMessage appends.
   if (heading === title || heading === title.replace(/ \(\d{4}\)$/, "")) {
-    return rest.join("\n").trim() || plain || title;
+    return rest.join("\n").trim() || plain;
   }
-  return plain || title;
+  return plain;
 }
 
 /** Bark (iOS, APNs). 3-step user setup: install app, copy key, paste. */

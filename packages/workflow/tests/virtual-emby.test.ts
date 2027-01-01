@@ -522,7 +522,15 @@ describe("Virtual Emby Server", () => {
     const data = (count: number) => ({ Played: count === 0, UnplayedItemCount: count });
     const series = "tv_1399", season = "sea_tv_1399_1";
     expect(await get(series)).toMatchObject({ body: { UserData: data(4) } });
+    const library = vi.spyOn(repo, "listTrackedSeasonStates");
+    const enrichments = vi.spyOn(repo, "listTmdbEnrichments");
+    const progress = vi.spyOn(repo, "listPlaybackProgress");
+    const copies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
     expect(await mark(season, "POST")).toMatchObject({ status: 200, body: data(0) });
+    expect(library).not.toHaveBeenCalled();
+    expect(enrichments).not.toHaveBeenCalled();
+    expect(progress).not.toHaveBeenCalled();
+    expect(copies).toHaveBeenCalledExactlyOnceWith([first.season.id]);
     expect(onProgressBoundary).toHaveBeenCalledExactlyOnceWith(DEFAULT_ACCOUNT_ID);
     expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(1);
     expect(await get(season)).toMatchObject({ body: { UserData: data(0) } });
@@ -546,11 +554,40 @@ describe("Virtual Emby Server", () => {
     expect(await get(series, false)).toMatchObject({ body: { UserData: data(3) } });
     expect(await get("ep_tv_1399_1_1")).toMatchObject({ body: { UserData: { Played: false, PlayCount: 2 } } });
     expect(await mark("sea_tv_1399_9", "POST")).toMatchObject({ status: 404 });
+    expect(await mark("sea_tv_1399_01", "POST")).toMatchObject({ status: 404 });
     expect(await handleVirtualEmbyRequest(makeReq("POST", "/Users/owner/PlayedItems/tv_1399", { token: guestToken }), ctx))
       .toMatchObject({ status: 404 });
     expect(await repo.listPlaybackProgress("acct_guest")).toEqual([]);
     expect(onProgressBoundary).toHaveBeenCalledTimes(5);
     expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(5);
+  });
+
+  it("uses the same missing-file and proxy visibility as GET for targeted series marks", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const ctx = { repository: repo, resolveDownloadLink: vi.fn(), allowProxyStreams: false };
+    const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
+    const get = () => handleVirtualEmbyRequest(makeReq("GET", "/Items/tv_1399", { token }), ctx);
+    const missing = (episodeCode: string) => repo.setEpisodeCopyFileStatus({
+      trackedSeasonId: "tmdb_tv_1399_s1", episodeCode, storageId: "cs_115",
+      fileStatus: "missing_on_drive", verifiedAt: "2026-11-23T00:00:00Z",
+    });
+    await missing("S01E01");
+    expect(await get()).toMatchObject({ status: 200, body: { RecursiveItemCount: 1 } });
+    const copies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
+    const commit = vi.spyOn(repo, "markPlaybackEpisodes");
+    expect(await mark()).toMatchObject({ status: 200 });
+    expect(copies).toHaveBeenCalledExactlyOnceWith(["tmdb_tv_1399_s1"]);
+    expect(commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      targets: [{ seasonNumber: 1, episodeNumber: 2 }],
+    }));
+    await missing("S01E02");
+    expect(await get()).toMatchObject({ status: 404 });
+    expect(await mark()).toMatchObject({ status: 404 });
+    expect(commit).toHaveBeenCalledTimes(1);
+    ctx.allowProxyStreams = true;
+    expect(await get()).toMatchObject({ status: 200, body: { RecursiveItemCount: 1 } });
+    expect(await mark()).toMatchObject({ status: 200 });
   });
 
   it("aborts a group mark when the account's library changes during catalog resolution", async () => {
@@ -576,6 +613,11 @@ describe("Virtual Emby Server", () => {
     const onProgressBoundary = vi.fn();
     const ctx = { repository: repo, catalogCache, onProgressBoundary, resolveDownloadLink: vi.fn() };
     const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
+    for (const capability of ["listPlaybackSeasons", "listPlaybackProgress"] as const) {
+      Object.defineProperty(repo, capability, { value: undefined, configurable: true });
+      expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+      Reflect.deleteProperty(repo, capability);
+    }
     Object.defineProperty(repo, "markPlaybackEpisodes", { value: undefined, configurable: true });
     expect(await mark()).toMatchObject({ kind: "json", status: 501 });
     Object.defineProperty(repo, "markPlaybackEpisodes", { value: vi.fn().mockRejectedValue(new Error("write failed")) });

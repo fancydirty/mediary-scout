@@ -216,6 +216,27 @@ describe("notify channels", () => {
     ]);
   });
 
+  it("cleans the text around Bark links without rewriting Markdown characters in their URLs", async () => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const first = "https://app.example/Show_(a)?pattern=**name**";
+    const second = "https://app.example/Show_(b)?code=`name`";
+    const text = `- **已入库** [**详情**](${first}) 和 [\`原文\`](${second})，\`完成\``;
+    await bark.send({ title: "通知", text });
+    await bark.send({ title: "通知", text, url: first });
+    expect(requests.map(req => JSON.parse(req.body).body)).toEqual([
+      `• 已入库 详情 ${first} 和 原文 ${second}，完成`,
+      `• 已入库 详情 和 原文 ${second}，完成`,
+    ]);
+  });
+
+  it.each(["Halloween", "Halloween (1978)"])("keeps a plain first line without a TV marker: %s", async first => {
+    const requests: RecordedRequest[] = [];
+    const text = `${first}\n更新`;
+    await createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) }).send({ title: "Halloween (1978)", text });
+    expect(JSON.parse(requests[0]!.body).body).toBe(text);
+  });
+
   it("wecom uses a news card (poster + link) when an image and url are present", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createWeComChannel({ webhookUrl: "https://q/send?key=K", fetchImpl: recordingFetch(requests) });

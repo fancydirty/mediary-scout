@@ -50,8 +50,8 @@ import {
 } from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { PLAYBACK_TICKS_PER_SECOND, hasPlaybackResume } from "./playback-thresholds.js";
-import { withPlaybackTitle, writePlaybackReport } from "./playback-report.js";
-import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
+import { distinctPlaybackEpisodes, withPlaybackTitle, writePlaybackReport } from "./playback-report.js";
+import type { PlaybackSeason, PlaybackSeasonScope, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
   isTmdbEnrichmentFresh,
@@ -724,7 +724,7 @@ const METADATA_REQUEST_BUDGET_MS = 3_500;
  *  pre-scope to a single `(tmdbId, mediaType, seasonNumber)` group. Always matches the
  *  exact `storageId` so another drive's directory ID is never queried. */
 function resolveDirectoryIdForCopy(
-  seasonStates: readonly TrackedSeasonState[],
+  seasonStates: readonly PlaybackSeason[],
   trackedSeasonId: string,
   storageId: string,
 ): string | null {
@@ -883,19 +883,13 @@ async function resolveMetadataForCopies(
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
-async function loadAccountCatalog(
+async function loadPlayableInventory(
   repo: WorkflowRepository,
-  accountId: string,
-  options?: { allowProxyStreams?: boolean },
-): Promise<AccountCatalog> {
-  const allowProxyStreams = options?.allowProxyStreams ?? true;
-  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
-    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    repo.listConnectedStorages(accountId),
-    repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
-    repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
-  ]);
-
+  trackedStates: PlaybackSeason[],
+  storages: ConnectedStorage[],
+  allowProxyStreams: boolean,
+  driveOrderRaw: string | null = null,
+) {
   let driveOrder: string[] = [];
   if (driveOrderRaw) {
     try {
@@ -933,11 +927,6 @@ async function loadAccountCatalog(
     copiesBySeasonEp.set(key, list);
   }
 
-  const progressMap = new Map<string, PlaybackProgress>();
-  for (const p of progressRows) {
-    progressMap.set(`${p.mediaType}::${p.tmdbId}::${p.seasonNumber}::${p.episodeNumber}`, p);
-  }
-
   const sortCopies = (copies: PlayableCopy[]): PlayableCopy[] => {
     const hasCustomOrder = driveOrder.length > 0;
     return [...copies].sort((a, b) => {
@@ -967,7 +956,7 @@ async function loadAccountCatalog(
   };
 
   const resolvePlayableCopies = (
-    seasonStates: TrackedSeasonState[],
+    seasonStates: PlaybackSeason[],
     episodeCode: string,
   ): PlayableCopy[] => {
     const seen = new Set<string>();
@@ -1031,6 +1020,91 @@ async function loadAccountCatalog(
 
     return sortCopies(out);
   };
+
+  // Both browsing and manual marks must see the same copies and legacy fallbacks.
+  function* playableSeasons(states: PlaybackSeason[]) {
+    const bySeasonNumber = new Map<number, PlaybackSeason[]>();
+    for (const st of states) {
+      const list = bySeasonNumber.get(st.season.seasonNumber) ?? [];
+      list.push(st);
+      bySeasonNumber.set(st.season.seasonNumber, list);
+    }
+    for (const [seasonNumber, seasonStates] of [...bySeasonNumber.entries()].sort((a, b) => a[0] - b[0])) {
+      // Collect all distinct episode codes from episode_states AND episode_copies
+      const episodeMetaByCode = new Map<string, { title: string; airDate: string | null }>();
+      for (const st of seasonStates) {
+        for (const ep of st.episodes) {
+          if (ep.obtained && !episodeMetaByCode.has(ep.episodeCode)) {
+            episodeMetaByCode.set(ep.episodeCode, { title: ep.title, airDate: ep.airDate });
+          }
+        }
+      }
+      const seasonIdSet = new Set(seasonStates.map((st) => st.season.id));
+      for (const [key, copies] of copiesBySeasonEp) {
+        const sep = key.indexOf("::");
+        if (sep < 0 || !seasonIdSet.has(key.slice(0, sep))) continue;
+        const code = key.slice(sep + 2);
+        if (!episodeMetaByCode.has(code) && copies.some((c) => c.fileStatus !== "missing_on_drive" && c.fileIds.length > 0)) {
+          episodeMetaByCode.set(code, { title: code, airDate: null });
+        }
+      }
+
+      const episodes = [];
+      for (const code of [...episodeMetaByCode.keys()].sort(compareEpisodeCodes)) {
+        const copies = resolvePlayableCopies(seasonStates, code);
+        if (copies.length === 0) continue;
+        let epNum = 1;
+        try {
+          epNum = episodePartsFromCode(code).episodeNumber;
+        } catch {
+          continue;
+        }
+        const meta = episodeMetaByCode.get(code);
+        episodes.push({ code, epNum, copies, meta });
+      }
+      if (episodes.length) yield { seasonNumber, episodes };
+    }
+  }
+
+  return { allCopies, storagesById, sortCopies, resolvePlayableCopies, playableSeasons };
+}
+
+async function loadPlayableEpisodeTargets(
+  repo: WorkflowRepository,
+  scope: PlaybackSeasonScope,
+  allowProxyStreams: boolean,
+) {
+  if (!repo.listPlaybackSeasons) return null;
+  const [states, storages] = await Promise.all([
+    repo.listPlaybackSeasons(scope),
+    repo.listConnectedStorages(scope.accountId),
+  ]);
+  // Drive order affects which copy plays first, never whether an episode is visible.
+  const { playableSeasons } = await loadPlayableInventory(repo, states, storages, allowProxyStreams);
+  const targets = [];
+  for (const { seasonNumber, episodes } of playableSeasons(states)) {
+    for (const { epNum } of episodes) targets.push({ seasonNumber, episodeNumber: epNum });
+  }
+  return distinctPlaybackEpisodes(targets);
+}
+
+async function loadAccountCatalog(
+  repo: WorkflowRepository,
+  accountId: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<AccountCatalog> {
+  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
+    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    repo.listConnectedStorages(accountId),
+    repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
+    repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
+  ]);
+  const { allCopies, storagesById, sortCopies, resolvePlayableCopies, playableSeasons } =
+    await loadPlayableInventory(repo, trackedStates, storages, options?.allowProxyStreams ?? true, driveOrderRaw);
+  const progressMap = new Map<string, PlaybackProgress>();
+  for (const p of progressRows) {
+    progressMap.set(`${p.mediaType}::${p.tmdbId}::${p.seasonNumber}::${p.episodeNumber}`, p);
+  }
 
   // Group trackedStates by (mediaType, tmdbId)
   const grouped = new Map<string, TrackedSeasonState[]>();
@@ -1111,15 +1185,9 @@ async function loadAccountCatalog(
     const seriesEnrichment =
       enrichmentByKey.get(tmdbEnrichmentCacheKey({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber: 0 }))
         ?.titleData ?? null;
-    const bySeasonNumber = new Map<number, TrackedSeasonState[]>();
-    for (const st of states) {
-      const list = bySeasonNumber.get(st.season.seasonNumber) ?? [];
-      list.push(st);
-      bySeasonNumber.set(st.season.seasonNumber, list);
-    }
 
     const seasons: CatalogSeason[] = [];
-    for (const [seasonNumber, seasonStates] of [...bySeasonNumber.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const { seasonNumber, episodes: playable } of playableSeasons(states)) {
       const seasonId = buildEmbyItemId({
         kind: "season",
         mediaType,
@@ -1134,36 +1202,8 @@ async function loadAccountCatalog(
         (seasonEnrichment?.episodes ?? []).map((ep) => [ep.episodeNumber, ep]),
       );
 
-      // Collect all distinct episode codes from episode_states AND episode_copies
-      const episodeMetaByCode = new Map<string, { title: string; airDate: string | null }>();
-      for (const st of seasonStates) {
-        for (const ep of st.episodes) {
-          if (ep.obtained && !episodeMetaByCode.has(ep.episodeCode)) {
-            episodeMetaByCode.set(ep.episodeCode, { title: ep.title, airDate: ep.airDate });
-          }
-        }
-      }
-      const seasonIdSet = new Set(seasonStates.map((st) => st.season.id));
-      for (const [key, copies] of copiesBySeasonEp) {
-        const sep = key.indexOf("::");
-        if (sep < 0 || !seasonIdSet.has(key.slice(0, sep))) continue;
-        const code = key.slice(sep + 2);
-        if (!episodeMetaByCode.has(code) && copies.some((c) => c.fileStatus !== "missing_on_drive" && c.fileIds.length > 0)) {
-          episodeMetaByCode.set(code, { title: code, airDate: null });
-        }
-      }
-
       const episodes: CatalogEpisode[] = [];
-      for (const code of [...episodeMetaByCode.keys()].sort(compareEpisodeCodes)) {
-        const copies = resolvePlayableCopies(seasonStates, code);
-        if (copies.length === 0) continue;
-        let epNum = 1;
-        try {
-          epNum = episodePartsFromCode(code).episodeNumber;
-        } catch {
-          continue;
-        }
-        const meta = episodeMetaByCode.get(code);
+      for (const { code, epNum, copies, meta } of playable) {
         const epEnrich = enrichedEpByNum.get(epNum);
         const epId = buildEmbyItemId({
           kind: "episode",
@@ -1202,7 +1242,6 @@ async function loadAccountCatalog(
         episodeById.set(epId, episode);
       }
 
-      if (episodes.length === 0) continue;
       const seasonRecordedAt = episodes.reduce((max, e) => (e.recordedAt > max ? e.recordedAt : max), "");
       const season: CatalogSeason = {
         id: seasonId,
@@ -3769,18 +3808,17 @@ async function handlePlaybackReport(
   const ref = parseEmbyItemId(itemId);
   const unknown = { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } as const;
   if (manual && (ref?.kind === "series" || ref?.kind === "season")) {
+    if (buildEmbyItemId(ref) !== itemId) return unknown;
     const title = { accountId, tmdbId: ref.tmdbId, mediaType: ref.mediaType };
     const signal = ctx.playbackSignal;
     return withPlaybackTitle(signal ?? repo, title, async () => {
       signal?.throwIfAborted();
       if (!repo.markPlaybackEpisodes || !repo.listPlaybackProgress) return unsupported;
-      // Recheck visibility instead of authorizing a write from the short-lived browse cache.
-      // episodeById already merges copies by the canonical account-scoped item ID.
-      const catalog = await loadAccountCatalog(repo, accountId, { allowProxyStreams: ctx.allowProxyStreams ?? true });
-      const targets = [...catalog.episodeById.values()]
-        .filter(ep => (ref.kind === "series" ? ep.seriesId : ep.seasonId) === itemId)
-        .map(({ seasonNumber, episodeNumber }) => ({ seasonNumber, episodeNumber }));
+      // Recheck just this title's visibility instead of authorizing a write from the browse cache.
+      const scope = ref.kind === "season" ? { ...title, seasonNumber: ref.seasonNumber } : title;
+      const targets = await loadPlayableEpisodeTargets(repo, scope, ctx.allowProxyStreams ?? true);
       signal?.throwIfAborted();
+      if (!targets) return unsupported;
       if (!targets.length) return unknown;
       const played = req.method.toUpperCase() === "POST";
       await repo.markPlaybackEpisodes({ ...title, targets, played, now: nowIso, source: "emby" });

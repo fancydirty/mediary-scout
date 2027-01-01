@@ -150,6 +150,8 @@ import type {
   QueuedRunDriveFilter,
   ReserveWorkflowRunInput,
   SaveWorkflowRunSnapshotInput,
+  PlaybackSeason,
+  PlaybackSeasonScope,
   TrackedSeasonState,
   WorkflowRepository,
   WorkflowRunReservationResult,
@@ -1492,6 +1494,21 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const maxTotalEpisodes = Math.max(...drives.map(d => d.totalEpisodes));
     if (maxTotalEpisodes > state.season.totalEpisodes) state.maxTotalEpisodes = maxTotalEpisodes;
     return state;
+  }
+
+  async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
+    const rows = this.db.prepare(`
+      SELECT s.id, s.payload, s.connected_storage_id
+      FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.account_id = ? AND json_extract(t.payload, '$.tmdbId') = ? AND json_extract(t.payload, '$.type') = ?
+        AND (? IS NULL OR json_extract(s.payload, '$.seasonNumber') = ?)`)
+      .all(scope.accountId, scope.tmdbId, scope.mediaType, scope.seasonNumber ?? null, scope.seasonNumber ?? null) as
+      Array<{ id: string; payload: string; connected_storage_id: string }>;
+    return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({
+      connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
+      season: JSON.parse(row.payload) as TrackedSeason,
+      episodes: this.selectEpisodeStates(row.id, row.connected_storage_id),
+    }));
   }
 
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
@@ -2894,19 +2911,23 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
     const targets = distinctPlaybackEpisodes(input.targets);
     const { accountId, tmdbId, mediaType, source, now } = input;
-    const played = Number(input.played);
     this.db.transaction(() => {
-      const progress = this.db.prepare(`
+      const progress = this.db.prepare(input.played ? `
         INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number,
           position_ticks, duration_ticks, played, play_count, last_played_at)
-        VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+        VALUES (@accountId, @tmdbId, @mediaType, @seasonNumber, @episodeNumber, 0, 0, 1, 1, @now)
         ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
-          position_ticks = 0, played = excluded.played, last_played_at = excluded.last_played_at,
-          play_count = playback_progress.play_count + CASE WHEN excluded.played AND NOT playback_progress.played THEN 1 ELSE 0 END`);
+          position_ticks = 0, played = 1, last_played_at = excluded.last_played_at,
+          play_count = playback_progress.play_count + CASE WHEN playback_progress.played THEN 0 ELSE 1 END` : `
+        UPDATE playback_progress SET position_ticks = 0, played = 0, last_played_at = @now
+        WHERE account_id = @accountId AND tmdb_id = @tmdbId AND media_type = @mediaType
+          AND season_number = @seasonNumber AND episode_number = @episodeNumber
+          AND (played OR position_ticks <> 0 OR last_played_at <> '')`);
       const retire = this.db.prepare(`
         UPDATE playback_writer_sessions SET retired = 1, updated_at = ?
         WHERE account_id = ? AND media_namespace = 'tv' AND tmdb_id = ?
-          AND season_number = ? AND episode_number = ? AND retired = 0`);
+          AND season_number = ? AND episode_number = ? AND retired = 0
+          AND (session_id <> '' OR generation = 0)`);
       const writer = this.db.prepare(`
         INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number,
           source, session_id, generation, terminal, resumed, updated_at)
@@ -2915,7 +2936,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
           terminal = 1, resumed = 0, last_receipt_json = NULL, updated_at = excluded.updated_at`);
       for (const { seasonNumber, episodeNumber } of targets) {
-        progress.run(accountId, tmdbId, mediaType, seasonNumber, episodeNumber, played, played, now);
+        progress.run({ accountId, tmdbId, mediaType, seasonNumber, episodeNumber, now });
         retire.run(now, accountId, tmdbId, seasonNumber, episodeNumber);
         writer.run(accountId, tmdbId, seasonNumber, episodeNumber, source, now);
       }
