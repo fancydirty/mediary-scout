@@ -240,6 +240,12 @@ function barkPlainText(text: string): string {
 // notification already opens that same URL. Parentheses can be part of it.
 function barkLinks(text: string, tapUrl?: string): string {
   const links = /!?\[([^\]\n]*)\]\((?=https?:\/\/)/gi;
+  // Strip formatting across whole links, shielding URLs and any literal NULs in order.
+  const protectedText: string[] = [];
+  const protect = (value: string) => {
+    protectedText.push(value);
+    return "\0";
+  };
   let result = "";
   let offset = 0;
   for (let match; (match = links.exec(text));) {
@@ -251,11 +257,13 @@ function barkLinks(text: string, tapUrl?: string): string {
     }
     if (depth !== 0) continue;
     const url = text.slice(links.lastIndex, end);
-    result += barkPlainText(text.slice(offset, match.index));
-    result += [barkPlainText(match[1]!), url === tapUrl ? "" : url].filter(Boolean).join(" ");
+    result += text.slice(offset, match.index).replace(/\0/g, protect);
+    result += [match[1]!.replace(/\0/g, protect), url === tapUrl ? "" : protect(url)].filter(Boolean).join(" ");
     offset = links.lastIndex = end + 1;
   }
-  return result + barkPlainText(text.slice(offset));
+  result += text.slice(offset).replace(/\0/g, protect);
+  let index = 0;
+  return barkPlainText(result).replace(/\0/g, () => protectedText[index++]!);
 }
 
 function barkBody({ text, title, url }: NotifyMessage): string {
@@ -263,8 +271,9 @@ function barkBody({ text, title, url }: NotifyMessage): string {
   const [first, ...rest] = plain.split("\n");
   if (!first?.startsWith("📺")) return plain || title;
   const heading = first.slice("📺".length).trim();
+  const plainTitle = barkPlainText(title).trim();
   // formatReportPushText omits the movie year that buildNotifyMessage appends.
-  if (heading === title || heading === title.replace(/ \(\d{4}\)$/, "")) {
+  if (heading === plainTitle || heading === plainTitle.replace(/ \(\d{4}\)$/, "")) {
     return rest.join("\n").trim() || plain;
   }
   return plain;

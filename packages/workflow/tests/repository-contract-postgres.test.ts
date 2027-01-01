@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import pg from "pg";
 import { createPostgresWorkflowRepositorySync } from "../src/postgres.js";
 import { runRepositoryContract } from "./repository-contract.js";
@@ -176,6 +176,45 @@ if (!harness) {
       await truncateAll();
       return repository;
     },
+  });
+
+  it("holds the exclusive title lock across a batch mark so a concurrent heartbeat becomes stale", async () => {
+    const title = { accountId: "acct_default", tmdbId: 13992, mediaType: "tv" as const };
+    const first = { seasonNumber: 1, episodeNumber: 1 };
+    const second = { seasonNumber: 1, episodeNumber: 2 };
+    const now = "2026-11-22T00:00:00.000Z";
+    const heartbeat = { item: { ...title, ...second }, source: "emby", event: "timeupdate",
+      session: "live", order: 1, positionSeconds: 120, durationSeconds: 1800, now } as const;
+    await repository.commitPlaybackReport({ ...heartbeat, item: { ...title, ...first } });
+    await repository.commitPlaybackReport(heartbeat);
+
+    const blocker = await resetPool.connect();
+    const waitForBlockedPid = (lockType: string, blockingPid?: number) => vi.waitFor(async () => {
+      const { rows } = await blocker.query<{ pid: number }>(`
+        SELECT pid FROM pg_locks WHERE NOT granted AND locktype = $1 AND mode = 'ShareLock'
+          AND COALESCE($2::int, pg_backend_pid()) = ANY(pg_blocking_pids(pid))`, [lockType, blockingPid]);
+      expect(rows, `expected a waiter on ${lockType}`).toHaveLength(1);
+      return rows[0]!.pid;
+    }, { timeout: 2000, interval: 20 });
+    let mark: Promise<void> | undefined;
+    let late: ReturnType<typeof repository.commitPlaybackReport> | undefined;
+    try {
+      // Stop the mark at episode 1. Episode 2 has no row lock to serialize its heartbeat.
+      await blocker.query("BEGIN");
+      const locked = await blocker.query(`SELECT 1 FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2
+        AND media_type = 'tv' AND season_number = 1 AND episode_number = 1 FOR UPDATE`, [title.accountId, title.tmdbId]);
+      expect(locked.rowCount).toBe(1);
+      mark = repository.markPlaybackEpisodes({ ...title, targets: [first, second], played: true, now, source: "emby" });
+      const markPid = await waitForBlockedPid("transactionid");
+      late = repository.commitPlaybackReport({ ...heartbeat, order: 2, positionSeconds: 240 });
+      await waitForBlockedPid("advisory", markPid);
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+      await Promise.all([mark, late]);
+    }
+    expect(await late).toMatchObject({ ignored: "stale", row: { played: true, positionTicks: 0 } });
+    expect(await repository.getPlaybackProgress(heartbeat.item)).toMatchObject({ played: true, positionTicks: 0, playCount: 1 });
   });
 
   it("rolls back the whole episode mark if the writer upsert fails after retiring sessions", async () => {

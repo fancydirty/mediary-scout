@@ -3821,7 +3821,7 @@ async function handlePlaybackReport(
       if (!targets) return unsupported;
       if (!targets.length) return unknown;
       const played = req.method.toUpperCase() === "POST";
-      await repo.markPlaybackEpisodes({ ...title, targets, played, now: nowIso, source: "emby" });
+      await repo.markPlaybackEpisodes({ ...title, targets, played, now: nowIso, source: "emby", signal });
       signal?.throwIfAborted();
       ctx.catalogCache?.invalidate(accountId);
       ctx.onProgressBoundary?.(accountId);

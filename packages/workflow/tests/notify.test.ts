@@ -230,6 +230,26 @@ describe("notify channels", () => {
     ]);
   });
 
+  it("removes styles around whole Bark links without altering destinations or literal placeholders", async () => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const url = "https://app.example/Show_(a_(b))?pattern=**name**&code=`v`";
+    const text = `- **[Details](${url})**\n\0 \`[Watch](${url})\`\0`;
+    await bark.send({ title: "通知", text, url });
+    await bark.send({ title: "通知", text });
+    expect(requests.map(req => JSON.parse(req.body).body)).toEqual([
+      "• Details\n\0 Watch\0", `• Details ${url}\n\0 Watch ${url}\0`,
+    ]);
+  });
+
+  it.each(["**Halloween**", "`Halloween`"])("normalizes both sides of a Bark heading comparison for %s", async name => {
+    const requests: RecordedRequest[] = [];
+    const bark = createBarkChannel({ key: "k", fetchImpl: recordingFetch(requests) });
+    const title = `${name} (1978)`;
+    await bark.send({ title, text: `📺 ${name}\n已入库` });
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({ title, body: "已入库" });
+  });
+
   it.each(["Halloween", "Halloween (1978)"])("keeps a plain first line without a TV marker: %s", async first => {
     const requests: RecordedRequest[] = [];
     const text = `${first}\n更新`;

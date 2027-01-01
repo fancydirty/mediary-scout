@@ -19,6 +19,7 @@ export type PlaybackReportSource = "web" | "emby";
 export type PlaybackEpisodeMark = Title & {
   mediaType: "tv" | "anime";
   targets: ReadonlyArray<Pick<Item, "seasonNumber" | "episodeNumber">>;
+  signal?: AbortSignal | undefined;
   source: PlaybackReportSource;
   played: boolean;
   now: string;

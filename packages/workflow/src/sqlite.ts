@@ -2909,6 +2909,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
     const targets = distinctPlaybackEpisodes(input.targets);
     const { accountId, tmdbId, mediaType, source, now } = input;
     this.db.transaction(() => {

@@ -2805,6 +2805,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
     const targets = distinctPlaybackEpisodes(input.targets);
     const { accountId, tmdbId, mediaType, source, played, now } = input;
     if (!targets.length) return;
@@ -2812,6 +2813,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.withTransaction(async (client) => {
       const titleKey = playbackTitleLockKey(accountId, "tv", tmdbId);
       await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+      input.signal?.throwIfAborted();
       // Zip the arrays so a sparse selection cannot turn into a season × episode cross product.
       const params = [accountId, tmdbId, targets.map(t => t.seasonNumber), targets.map(t => t.episodeNumber), now];
       const selected = "unnest($3::int[], $4::int[]) AS selected(season, episode)";
@@ -2843,6 +2845,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
           terminal = true, resumed = false, last_receipt_json = NULL, updated_at = excluded.updated_at`,
         [...params, source]);
+      input.signal?.throwIfAborted();
     });
   }
 

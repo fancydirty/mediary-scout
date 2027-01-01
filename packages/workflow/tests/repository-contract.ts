@@ -40,6 +40,22 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("rejects an aborted episode mark before changing progress or retiring the writer", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1403, mediaType: "tv" as const };
+      const target = { seasonNumber: 1, episodeNumber: 1 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (positionSeconds: number) => writePlaybackReport(repo, {
+        item: { ...title, ...target }, source: "emby", event: "timeupdate", session: "live", positionSeconds, durationSeconds: 1800, now,
+      });
+      await heartbeat(120);
+      await expect(repo.markPlaybackEpisodes!({
+        ...title, targets: [target], played: true, source: "emby", now, signal: AbortSignal.abort(),
+      })).rejects.toMatchObject({ name: "AbortError" });
+      expect(await repo.getPlaybackProgress!({ ...title, ...target })).toMatchObject({ played: false, positionTicks: 1_200_000_000 });
+      expect(await heartbeat(240)).toMatchObject({ row: { positionTicks: 2_400_000_000 } });
+    });
+
     it("does not manufacture recent plays when clearing unseen episodes, but retires their probes", async () => {
       const repo = await fresh();
       const title = { accountId: "acct_default", tmdbId: 1400, mediaType: "anime" as const };

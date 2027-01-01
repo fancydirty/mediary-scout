@@ -2100,6 +2100,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
     const { accountId, mediaType, tmdbId, played, source, now } = input;
     // Stage all changes before publishing any of them, without yielding to another writer.
     const rows = new Map<string, PlaybackProgress>();

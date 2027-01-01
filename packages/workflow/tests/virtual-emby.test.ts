@@ -565,7 +565,8 @@ describe("Virtual Emby Server", () => {
   it("uses the same missing-file and proxy visibility as GET for targeted series marks", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken: token } = await seedCatalog(repo);
-    const ctx = { repository: repo, resolveDownloadLink: vi.fn(), allowProxyStreams: false };
+    const playbackSignal = new AbortController().signal;
+    const ctx = { repository: repo, resolveDownloadLink: vi.fn(), allowProxyStreams: false, playbackSignal };
     const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
     const get = () => handleVirtualEmbyRequest(makeReq("GET", "/Items/tv_1399", { token }), ctx);
     const missing = (episodeCode: string) => repo.setEpisodeCopyFileStatus({
@@ -581,6 +582,7 @@ describe("Virtual Emby Server", () => {
     expect(commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       targets: [{ seasonNumber: 1, episodeNumber: 2 }],
     }));
+    expect(commit.mock.calls[0]![0].signal).toBe(playbackSignal);
     await missing("S01E02");
     expect(await get()).toMatchObject({ status: 404 });
     expect(await mark()).toMatchObject({ status: 404 });
