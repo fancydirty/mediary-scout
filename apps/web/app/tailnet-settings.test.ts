@@ -11,7 +11,10 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/headers", () => ({ headers: async () => state.headers }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("../lib/update-view-server", () => ({ loadUpdateView: async () => ({ available: { tag: "test" } }) }));
-vi.mock("../lib/updater-client", () => ({ requestUpdate: state.update }));
+vi.mock("../lib/updater-client", () => ({
+  requestUpdate: state.update,
+  isReleaseCommit: (value: unknown) => typeof value === "string" && /^[0-9a-f]{40}$/.test(value),
+}));
 afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
 it.each(["direct", "peer-relay", "private-derp", "derp", "unknown"])("grants host actions only after verification, independent of the %s media path", async path => {

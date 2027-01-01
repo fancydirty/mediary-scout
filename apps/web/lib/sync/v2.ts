@@ -2757,7 +2757,15 @@ export class ManagedCinema {
     } catch (err) {
       if (!stale() && !this.auth?.draining && !retryable(err)) {
         await this.failure(err, captured.scope);
-        if (!stale() && !needsUpgrade(err) && !transient(err) && this.auth?.member) await this.refresh().catch(() => false);
+        // failure() itself invalidates bucket.signal when transitioning to locked
+        // (e.g. needs-host / expired). Keep refreshing for the same partition/scope
+        // so an online role change (such as host takeover) immediately fetches the
+        // new signed grant instead of remaining stuck on the old role.
+        const sameMember = !this.stopped && this.partitionId === captured.partition &&
+          (this.auth ? this.viewScope() : undefined) === captured.scope;
+        if (sameMember && !needsUpgrade(err) && !transient(err) && this.auth?.member) {
+          await this.refresh().catch(() => false);
+        }
       }
       return false;
     }

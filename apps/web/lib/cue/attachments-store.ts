@@ -291,9 +291,11 @@ export async function saveMuseAttachment(input: {
     throw err;
   }
 
+  const parsedNowMs = input.nowIso ? Date.parse(input.nowIso) : Number.NaN;
   await pruneMuseAttachments({
     accountId,
     rootDir,
+    ...(Number.isFinite(parsedNowMs) ? { nowMs: parsedNowMs } : {}),
   }).catch(() => 0);
 
   return { ok: true, descriptor };
