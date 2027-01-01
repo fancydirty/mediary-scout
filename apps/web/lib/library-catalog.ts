@@ -12,6 +12,7 @@ import {
   isDirectRedirectProvider,
   isMovieUnreleased,
   isRegisteredStorageProvider,
+  isTmdbSeriesStatusEnded,
   isUserVisibleWorkflowKind,
   prepareSeriesTarget,
   queueSeriesInitialization,
@@ -478,9 +479,14 @@ export async function getTitleHubView(
       : null;
     const summaries = cached?.titleData?.seasonSummaries;
     const local = dbTitle && summaries?.length ? { title: dbTitle, seasons: summaries } : null;
+    // Older credits caches lack broadcast evidence. Tracked seasons already
+    // have their own state, but an untracked preview needs the series target.
+    const needsBroadcastStatus = !isTmdbSeriesStatusEnded(cached?.titleData?.status) &&
+      summaries?.some(s => !s.broadcastStatus && !trackedStates.some(t => t.season.seasonNumber === s.seasonNumber));
     const isFreshLocalTarget = Boolean(
       local &&
       cached &&
+      !needsBroadcastStatus &&
       dbTitle?.posterPath &&
       Date.now() - Date.parse(cached.fetchedAt) < SERIES_TARGET_TTL_MS,
     );

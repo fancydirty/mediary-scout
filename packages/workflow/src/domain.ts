@@ -804,7 +804,7 @@ export interface TmdbPersonDetail {
 
 export interface TmdbTitleEnrichment {
   /** Public season list from the same TV details response as the credits. */
-  seasonSummaries?: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  seasonSummaries?: AcquisitionSeasonScope[];
   /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
   lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string } | null;
   overview?: string;
@@ -912,7 +912,8 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
   if (value.seasonSummaries !== undefined && (!Array.isArray(value.seasonSummaries) ||
       !value.seasonSummaries.every(s => isPlainObject(s) && Number.isSafeInteger(s.seasonNumber) &&
         Number(s.seasonNumber) > 0 && Number.isSafeInteger(s.totalEpisodes) && Number(s.totalEpisodes) > 0 &&
-        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0))) return false;
+        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0 &&
+        (s.broadcastStatus === undefined || s.broadcastStatus === "ongoing" || s.broadcastStatus === "ended")))) return false;
   const last = value["lastEpisodeToAir"];
   if (last != null && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
       !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;

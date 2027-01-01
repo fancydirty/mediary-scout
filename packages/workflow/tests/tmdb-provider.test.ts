@@ -33,6 +33,32 @@ describe("TmdbMetadataProvider", () => {
     expect(target.seasons[0]?.broadcastStatus).toBeUndefined();
   });
 
+  it.for([
+    ["2026-06-14", "ongoing"],
+    ["2026-02-30", "ongoing"],
+    [null, "ongoing"],
+    ["2026-06-13", "ended"],
+  ] as const)("uses a later season's last episode only if its date %s has arrived in Shanghai", async ([airDate, expected], { onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-06-12T16:00:00Z"));
+    const metadataProvider = new TmdbMetadataProvider({ readToken: "test", fetchJson: async url =>
+      url.includes("/season/") ? { season_number: 1, episodes: [{ episode_number: 5, air_date: "2026-06-10" }] } : {
+        id: 42, name: "Weekly", status: "Returning Series",
+        seasons: [{ season_number: 1, episode_count: 5 }, { season_number: 2, episode_count: 1 }],
+        last_episode_to_air: { season_number: 2, episode_number: 1, air_date: airDate },
+        next_episode_to_air: { season_number: 1, episode_number: 6, air_date: "2026-06-14" },
+      },
+    });
+    const input = { tmdbId: 42, qualityPreference: "4K", metadataProvider };
+    const single = await prepareTrackingTarget({ ...input, mediaType: "tv", seasonNumber: 1 });
+    const series = await prepareSeriesTarget(input);
+    const cached = await metadataProvider.getTvEnrichment(input.tmdbId);
+    for (const season of [single.season, series.seasons[0], cached.seasonSummaries?.[0]]) {
+      expect(season).toMatchObject({ seasonNumber: 1, broadcastStatus: expected, totalEpisodes: 5 });
+    }
+  });
+
   it.each([
     ["Returning Series", {}, "ongoing"],
     ["In Production", {}, "ongoing"],

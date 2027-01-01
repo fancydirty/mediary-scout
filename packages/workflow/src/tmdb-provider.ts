@@ -1,5 +1,5 @@
 import { airedThrough } from "./season-sync.js";
-import { airDateParts, todayInShanghai } from "./episode-airing.js";
+import { airDateParts, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
 import {
   episodeCode,
   type AcquisitionSeasonScope,
@@ -541,9 +541,10 @@ function broadcastEvidence(details: TmdbTvDetails, season: AcquisitionSeasonScop
   if (n < 1) return {};
   const next = details.next_episode_to_air;
   const last = details.last_episode_to_air;
+  const lastHasAired = isEpisodeAired(last?.air_date, today, false);
   const series = tmdbSeriesBroadcastStatus(details.status);
   if (series === "ended" ||
-      (isPositiveSafeInt(last?.season_number) && last.season_number > n && isPositiveSafeInt(last.episode_number))) {
+      (lastHasAired && isPositiveSafeInt(last?.season_number) && last.season_number > n && isPositiveSafeInt(last.episode_number))) {
     return { broadcastStatus: "ended" };
   }
   const nextSeason = next?.season_number ?? 0;
@@ -558,7 +559,7 @@ function broadcastEvidence(details: TmdbTvDetails, season: AcquisitionSeasonScop
     (!later.length && isPositiveSafeInt(details.number_of_seasons) && details.number_of_seasons > n) ||
     (upcoming && nextSeason > n);
   const finale = last?.season_number === n && last.episode_number === totalEpisodes &&
-    last.episode_type === "finale" && last.air_date && airDateParts(last.air_date) && last.air_date <= today;
+    last.episode_type === "finale" && lastHasAired;
   if (hasSuccessor || finale) return { broadcastStatus: "ended" };
   return series ? { broadcastStatus: series } : {};
 }
@@ -796,7 +797,7 @@ export interface PreparedSeriesTarget {
   keyword: string;
 }
 
-function seriesSeasons(details: TmdbTvDetails): PreparedSeriesTarget["seasons"] {
+function seriesSeasons(details: TmdbTvDetails, today = todayInShanghai()): PreparedSeriesTarget["seasons"] {
   const lastAiredSeason = details.last_episode_to_air?.season_number ?? 0;
   const lastAiredEpisode = details.last_episode_to_air?.episode_number ?? 0;
 
@@ -816,7 +817,8 @@ function seriesSeasons(details: TmdbTvDetails): PreparedSeriesTarget["seasons"] 
           : season.seasonNumber === lastAiredSeason
             ? lastAiredEpisode
             : 0,
-    }));
+    }))
+    .map(season => ({ ...season, ...broadcastEvidence(details, season, today) }));
 }
 
 /**
@@ -833,8 +835,7 @@ export async function prepareSeriesTarget(input: {
   const details = await input.metadataProvider.getTvDetails(input.tmdbId);
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
-  const today = todayInShanghai(input.now);
-  const seasons = seriesSeasons(details).map(s => ({ ...s, ...broadcastEvidence(details, s, today) }));
+  const seasons = seriesSeasons(details, todayInShanghai(input.now));
   if (seasons.length === 0) {
     throw new Error(`TMDB tv/${input.tmdbId} exposes no seasons with episodes`);
   }
