@@ -19,7 +19,7 @@ import type { WorkflowRepository } from "./repository.js";
 import { normalizeRealEpisodeTitle } from "./season-sync.js";
 import { todayInShanghai } from "./episode-airing.js";
 import { normalizeGenreIds } from "./sync/genres.js";
-import { TmdbHttpError, TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
+import { tmdbSeriesBroadcastStatus, TmdbHttpError, TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
 
 export const TMDB_MOVIE_ENRICHMENT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days (movies are effectively static)
 export const TMDB_ENDED_TV_ENRICHMENT_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (ended TV & completed seasons)
@@ -51,8 +51,7 @@ export function tmdbEnrichmentCacheKey(target: TmdbEnrichmentTarget): string {
 }
 
 export function isTmdbSeriesStatusEnded(rawStatus: string | undefined): boolean {
-  const status = (rawStatus ?? "").trim().toLowerCase();
-  return status === "ended" || status === "canceled";
+  return tmdbSeriesBroadcastStatus(rawStatus) === "ended";
 }
 
 function isSeasonRecordActivelyAiring(record: TmdbEnrichmentRecord | TmdbEnrichmentMeta, nowMs: number): boolean {
@@ -138,18 +137,8 @@ export function isTmdbEnrichmentFresh(
 
 /** Map TMDB TV series status string to Emby's canonical `Status` enum ("Continuing" | "Ended"). */
 export function mapTmdbSeriesStatusToEmby(tmdbStatus: string | undefined): "Continuing" | "Ended" | undefined {
-  const normalized = (tmdbStatus ?? "").trim().toLowerCase();
-  if (!normalized) return undefined;
-  if (normalized === "ended" || normalized === "canceled") return "Ended";
-  if (
-    normalized === "returning series" ||
-    normalized === "in production" ||
-    normalized === "planned" ||
-    normalized === "pilot"
-  ) {
-    return "Continuing";
-  }
-  return undefined;
+  const status = tmdbSeriesBroadcastStatus(tmdbStatus);
+  return status === "ended" ? "Ended" : status === "ongoing" ? "Continuing" : undefined;
 }
 
 export type TmdbEnrichmentProviderLike = Pick<

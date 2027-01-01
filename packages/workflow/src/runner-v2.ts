@@ -1180,6 +1180,7 @@ function seasonIntent(season: TrackedSeason, episodes: EpisodeState[] | undefine
     seasonNumber: season.seasonNumber,
     totalEpisodes: season.totalEpisodes,
     latestAiredEpisode: season.summaryAiredEpisode ?? season.latestAiredEpisode,
+    ...(season.broadcastStatus && { broadcastStatus: season.broadcastStatus }),
     qualityPreference: season.qualityPreference,
     status: season.status,
     ...(checked.size && { checked }),
@@ -1453,12 +1454,7 @@ export async function runSeriesInitializationV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "series",
-    seasons: input.seasons.map((season) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode: season.latestAiredEpisode,
-      qualityPreference: quality,
-    })),
+    seasons: input.seasons.map(season => ({ ...season, qualityPreference: quality })),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,

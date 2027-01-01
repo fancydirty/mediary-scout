@@ -1,4 +1,13 @@
-import type { MetadataStatus } from "./domain.js";
+import type { MetadataStatus, SeasonBroadcastStatus } from "./domain.js";
+
+/** Count only distinct, in-range episodes that have aired and are owned.
+ * Older providers without a broadcast signal retain their fixed-count contract. */
+export function isSeasonComplete(
+  season: { totalEpisodes: number; broadcastStatus?: SeasonBroadcastStatus },
+  obtainedAired: number,
+): boolean {
+  return season.broadcastStatus !== "ongoing" && season.totalEpisodes > 0 && obtainedAired === season.totalEpisodes;
+}
 
 let shanghaiDay: Intl.DateTimeFormat | undefined;
 

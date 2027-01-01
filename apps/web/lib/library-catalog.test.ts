@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { seasonBroadcastCounts } from "./episode-airing";
 import {
   createEpisodeStates,
   encodeEmbyMediaSourceId,
@@ -81,6 +82,31 @@ describe("getInProgressTitles", () => {
     });
     hub = await import("./library-catalog");
   }, 30_000);
+
+  it("keeps caught-up ongoing seasons tracking on the wall, hub and episode sheet", async () => {
+    const show = title(888, "Weekly");
+    await saveRun(repo, show, { ...season(show, 1), status: "active", broadcastStatus: "ongoing" },
+      { id: "weekly", kind: "type3_monitor", status: "succeeded", obtained: true });
+    expect(await hub.getLibraryWall()).toMatchObject([{ obtainedEpisodes: 2, state: "tracking", airing: true }]);
+    const view = await hub.getTitleHubView(888);
+    expect(view).toMatchObject({ aggregate: "tracking", airing: true, seasons: [{ status: "active" }] });
+    expect(seasonBroadcastCounts(view!.seasons[0]!, "2026-09-27").coverage.status).toBe("active");
+  });
+
+  it("keeps the broadcast status when previewing a series before tracking it", async ({ onTestFinished }) => {
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    const { InMemoryJsonCache } = await import("./tmdb-cache");
+    const read = vi.spyOn(InMemoryJsonCache.prototype, "getJson").mockResolvedValueOnce({
+      title: title(889, "Weekly"), keyword: "Weekly",
+      seasons: [{ seasonNumber: 1, totalEpisodes: 5, latestAiredEpisode: 5, broadcastStatus: "ongoing" }],
+    });
+    onTestFinished(() => { read.mockRestore(); vi.unstubAllEnvs(); });
+    expect(await hub.getTitleHubView(889)).toMatchObject({
+      aggregate: "untracked",
+      seasons: [{ tracked: false, status: null, broadcastStatus: "ongoing", latestAiredEpisode: 5 }],
+    });
+  });
 
   it("keeps a movie and series with the same numeric TMDB id separate in the library and queue", async () => {
     const show = title(40, "同名剧");

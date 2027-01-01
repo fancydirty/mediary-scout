@@ -139,8 +139,8 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
 
     const tv = await provider.getTvEnrichment(1396);
     expect(tv.seasonSummaries).toEqual([
-      { seasonNumber: 1, totalEpisodes: 7, latestAiredEpisode: 7 },
-      { seasonNumber: 5, totalEpisodes: 16, latestAiredEpisode: 16 },
+      { seasonNumber: 1, totalEpisodes: 7, latestAiredEpisode: 7, broadcastStatus: "ended" },
+      { seasonNumber: 5, totalEpisodes: 16, latestAiredEpisode: 16, broadcastStatus: "ended" },
     ]);
     expect(tv.lastEpisodeToAir).toEqual({seasonNumber: 5, episodeNumber: 16, airDate: "2013-09-29"});
     expect(tv.studios).toEqual(["AMC"]); // networks preferred over production_companies for TV
@@ -230,6 +230,12 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     }
 
     // Strict decoder rejects corrupt DB rows cleanly without throwing downstream.
+    expect(decodeTmdbEnrichmentRow({
+      tmdbKind: "tv", tmdbId: 1396, seasonNumber: 0, fetchedAt: "2026-11-29T00:00:00.000Z",
+      payload: { genres: [], studios: [], people: [], seasonSummaries: [
+        { seasonNumber: 1, totalEpisodes: 7, latestAiredEpisode: 7, broadcastStatus: "invalid" },
+      ] },
+    })).toBeNull();
     expect(
       decodeTmdbEnrichmentRow({
         tmdbKind: "tv",

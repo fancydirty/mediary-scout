@@ -40,6 +40,75 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("saves a confirmed legacy ending once without a new run, file changes or notification", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      seed.season.latestAiredEpisode = 2;
+      seed.episodes[1] = { ...seed.episodes[1]!, airStatus: "aired", obtained: true, verifiedFileIds: ["file_2"] };
+      await repository.saveWorkflowRunSnapshot(seed);
+      const before = (await repository.listAllTrackedSeasonStates())[0]!;
+      let calls = 0;
+      const patrol = (day: number) => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        createWorkflowRunId: () => { throw new Error("a metadata-only probe must not start a run"); },
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus: "ended" }; },
+      });
+      expect(await patrol(12)).toEqual([]);
+      expect(await repository.listAllTrackedSeasonStates()).toEqual([
+        { ...before, season: { ...before.season, broadcastStatus: "ended" } },
+      ]);
+      expect(await patrol(25)).toEqual([]);
+      expect(calls).toBe(1);
+      expect(await repository.listNotifications()).toEqual([]);
+    });
+
+    it("discards a late ending after a drive's season changed or was untracked", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      const scope = { accountId: "acct_default", connectedStorageId: "drive_a" };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope });
+      const prior = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      const expanded = { ...seed.season, totalEpisodes: 3 };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope, season: expanded });
+      await repository.confirmCompletedSeasonEnd(prior);
+      const current = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      expect(current.season).toEqual(expanded);
+      await repository.untrackTitle(seed.title.tmdbId, scope, "tv");
+      await repository.confirmCompletedSeasonEnd(current);
+      expect(await repository.getTrackedSeasonState(seed.season.id, scope)).toBeNull();
+    });
+
+    it("recovers old completion, retains broadcast evidence and closes only after the actual finale", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = title.id + "_s1";
+      const initial = { ...season, id: trackedSeasonId, status: "completed" as const, latestAiredEpisode: 2 };
+      await repository.saveWorkflowRunSnapshot({
+        title, season: initial, workflowRun: { ...workflowRun, trackedSeasonId },
+        episodes: createEpisodeStates({ ...initial, trackedSeasonId }).map(ep => ({ ...ep, obtained: true })),
+        notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      });
+      let calls = 0;
+      const patrol = (day: number, broadcastStatus: "ongoing" | "ended") => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus }; },
+      });
+      expect(await patrol(12, "ongoing")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("already_current");
+      expect(await patrol(13, "ended")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "completed", broadcastStatus: "ended" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("tracking_completed");
+      expect(await patrol(25, "ended")).toEqual([]);
+      expect(calls).toBe(2);
+    });
+
     it("rejects an aborted episode mark before changing progress or retiring the writer", async () => {
       const repo = await fresh();
       const title = { accountId: "acct_default", tmdbId: 1403, mediaType: "tv" as const };
@@ -192,7 +261,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
         storageParentDirectoryId: "root", now: () => "2026-12-30T00:00:00Z",
         isPatrolPaused: async ({ accountId }) => accountId !== "acct_default",
-        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31,
+        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing",
           airDates: new Map([[32, "2026-12-30"], [33, "2026-12-31"]]), episodeTitles: new Map([[32, "重逢"]]) }),
       });
       expect(results).toMatchObject([{ status: "ran", workflowStatus: "no_coverage" }]);
@@ -202,7 +271,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       expect(rows.filter(r => r.accountId === "acct_default").map(r => r.season.latestAiredEpisode)).toEqual([32, 32, 32]);
       for (const { season, episodes, connectedStorageId: drive } of rows) {
         if (drive === "other") { expect(season.latestAiredEpisode).toBe(28); continue; }
-        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31 });
+        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing" });
         if (drive !== "115") expect(season.storageDirectoryId).toBe("dir_" + drive);
         expect(episodes[31]).toMatchObject({ airDate: "2026-12-30", airStatus: "aired", title: "重逢", obtained: false });
         expect(episodes[32]).toMatchObject({ airDate: "2026-12-31", airStatus: "unaired", verifiedFileIds: [] });

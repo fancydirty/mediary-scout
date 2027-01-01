@@ -1010,6 +1010,8 @@ export function MediaDetailSheet({
       ? view.seasons.filter((s) => s.tracked)
       : view.seasons;
     const totalEpisodes = relevantSeasons.reduce((sum, s) => sum + s.totalEpisodes, 0);
+    const countLabel = relevantSeasons[0]?.broadcastStatus === "ongoing" &&
+      relevantSeasons[0].latestAiredEpisode >= totalEpisodes ? `已播 ${totalEpisodes} 集` : `共 ${totalEpisodes} 集`;
     const minutes = primaryTarget && currentSeasonObj?.episodes.find(ep =>
       episodeNumFromCode(ep.episodeCode) === primaryTarget.episodeNumber)?.runtimeMinutes;
 
@@ -1017,7 +1019,7 @@ export function MediaDetailSheet({
       items: [
         view.year > 0 ? String(view.year) : null,
         genres.length > 0 ? `${typeLabel} · ${genres.join(" / ")}` : typeLabel,
-        view.seasons.length > 1 ? `共 ${view.seasons.length} 季` : totalEpisodes > 0 ? `共 ${totalEpisodes} 集` : null,
+        view.seasons.length > 1 ? `共 ${view.seasons.length} 季` : totalEpisodes > 0 ? countLabel : null,
         minutes ? `本集 ${minutes} 分钟` : runtimeMins ? `约 ${runtimeMins} 分钟 / 集` : null,
       ].filter((v): v is string => Boolean(v)),
       status: null,

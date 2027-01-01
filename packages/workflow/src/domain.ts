@@ -18,6 +18,8 @@ export function isStagingJanitorId(id: string): boolean {
 
 export type MediaType = "movie" | "tv" | "anime";
 export type SeasonStatus = "active" | "completed";
+/** The broadcast boundary, independent of which files the account owns. */
+export type SeasonBroadcastStatus = "ongoing" | "ended";
 export type LatestAiredSource = "metadata" | "manual" | "unknown";
 export type AirStatus = "aired" | "unaired" | "unknown";
 export type MetadataStatus = "confirmed" | "provider_ahead" | "storage_only";
@@ -90,6 +92,8 @@ export interface TrackedSeason {
   mediaTitleId: string;
   seasonNumber: number;
   status: SeasonStatus;
+  /** Absent on older rows and providers without season boundary evidence. */
+  broadcastStatus?: SeasonBroadcastStatus;
   qualityPreference: string;
   storageDirectoryId: string;
   /** Last calibrated directory assignment. An empty ID in this epoch is intentional. */
@@ -548,6 +552,7 @@ export function reconcileVerifiedFiles(input: {
  */
 export interface AcquisitionSeasonScope {
   seasonNumber: number;
+  broadcastStatus?: SeasonBroadcastStatus;
   totalEpisodes: number;
   latestAiredEpisode: number;
 }
@@ -799,7 +804,7 @@ export interface TmdbPersonDetail {
 
 export interface TmdbTitleEnrichment {
   /** Public season list from the same TV details response as the credits. */
-  seasonSummaries?: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  seasonSummaries?: AcquisitionSeasonScope[];
   /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
   lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string } | null;
   overview?: string;
@@ -907,7 +912,8 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
   if (value.seasonSummaries !== undefined && (!Array.isArray(value.seasonSummaries) ||
       !value.seasonSummaries.every(s => isPlainObject(s) && Number.isSafeInteger(s.seasonNumber) &&
         Number(s.seasonNumber) > 0 && Number.isSafeInteger(s.totalEpisodes) && Number(s.totalEpisodes) > 0 &&
-        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0))) return false;
+        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0 &&
+        (s.broadcastStatus === undefined || s.broadcastStatus === "ongoing" || s.broadcastStatus === "ended")))) return false;
   const last = value["lastEpisodeToAir"];
   if (last != null && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
       !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;

@@ -722,7 +722,7 @@ async function syncedSeasons(
       try {
         const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber, accountId: state.accountId });
         if (meta) {
-          const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
+          const synced = syncSeasonAgainstMetadata({ ...entry, ...meta });
           const season = { ...synced.season, latestAiredEpisode: meta.latestAiredEpisode };
           delete season.summaryAiredEpisode;
           if (meta.summaryAiredEpisode !== undefined) season.summaryAiredEpisode = meta.summaryAiredEpisode;

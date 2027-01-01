@@ -1360,6 +1360,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    if (season.status !== "completed") return;
+    await this.ensureSchema();
+    await this.pool.query(`UPDATE tracked_seasons SET payload = payload || '{"broadcastStatus":"ended"}'::jsonb
+      WHERE id = $1 AND account_id = $2 AND connected_storage_id = $3 AND payload = $4::jsonb`,
+      [season.id, accountId, connectedStorageId ?? UNSCOPED_STORAGE, json(season)]);
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg: ScopeArg = undefined,

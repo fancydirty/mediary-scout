@@ -1,6 +1,9 @@
 import fc from "fast-check";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createEpisodeStates, InMemoryWorkflowRepository, setVirtualEmbyEnabled, type MediaTitle } from "@media-track/workflow";
+import { createEpisodeStates, InMemoryWorkflowRepository, setVirtualEmbyEnabled, TmdbMetadataProvider, type MediaTitle } from "@media-track/workflow";
+import { EpisodeGuide } from "../components/media-sheet/episode-guide";
 import { getDetailView } from "./library-catalog";
 import { updateCueAvailability } from "./cue/pick-availability";
 import type { CueChoiceCardItem } from "./cue/shared";
@@ -53,13 +56,49 @@ it("never starts external discovery for a missing playback target in either name
   expect(movieTargetFromTmdbId).not.toHaveBeenCalled();
 });
 
-it.each([true, false])("keeps persisted seasons on a cold desktop and requests missing artwork only (poster=%s)", async hasPoster => {
+it.each([true, false])("shows an untracked ongoing S2 from a partially tracked show's fresh cache (legacy=%s)", async legacy => {
+  vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  const id = legacy ? 70704 : 70705;
+  await save(id, "tv", false, ["sample"], "/cached.jpg");
+  const details = {
+    id, name: "Weekly", status: "Returning Series",
+    seasons: [{ season_number: 1, episode_count: 1 }, { season_number: 2, episode_count: 5 }],
+    last_episode_to_air: { season_number: 2, episode_number: 5, air_date: "2026-06-10" },
+  };
+  const provider = new TmdbMetadataProvider({ readToken: "test", fetchJson: async () => details });
+  const titleData = await provider.getTvEnrichment(id);
+  if (legacy) titleData.seasonSummaries = [
+    { seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 },
+    { seasonNumber: 2, totalEpisodes: 5, latestAiredEpisode: 5 },
+  ];
+  await repo.upsertTmdbEnrichment({ tmdbKind: "tv", tmdbId: id, seasonNumber: 0, fetchedAt: new Date().toISOString(), titleData });
+  const fetch = vi.fn(async () => Response.json(details));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const view = await getDetailView(id, undefined, "tv");
+    expect(fetch).toHaveBeenCalledTimes(legacy ? 1 : 0);
+    if (view?.kind !== "tv") throw new Error("Expected a series preview");
+    const currentSeason = view.seasons[1]!;
+    expect(currentSeason).toMatchObject({ seasonNumber: 2, tracked: false, broadcastStatus: "ongoing" });
+    const html = renderToStaticMarkup(createElement(EpisodeGuide, {
+      showTitle: view.title, seasons: view.seasons, currentSeason, acquiring: false, busyAction: null,
+      playbackTokens: {}, progressByEpisode: {}, isDemo: false, playbackEnabled: false,
+      playbackIndexRepairable: false, isIndexingPlayback: false,
+      onSelectSeason: vi.fn(), onAcquireSeason: vi.fn(), onPlayEpisode: vi.fn(),
+    }));
+    expect(html).toContain("已播 5");
+    expect(html).not.toContain("共 5 集");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([true, false])("keeps persisted seasons for an ended series and requests missing artwork only (poster=%s)", async hasPoster => {
   vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
   vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
   const id = hasPoster ? 70702 : 70703;
   await save(id, "anime", false, ["sample"], hasPoster ? "/cached.jpg" : undefined);
   await repo.upsertTmdbEnrichment({ tmdbKind: "tv", tmdbId: id, seasonNumber: 0,
-    fetchedAt: new Date().toISOString(), titleData: { genres: [], studios: [], people: [],
+    fetchedAt: new Date().toISOString(), titleData: { status: "Ended", genres: [], studios: [], people: [],
       seasonSummaries: [{ seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 },
         { seasonNumber: 2, totalEpisodes: 6, latestAiredEpisode: 2 }] } });
   const fetch = vi.fn().mockRejectedValue(new Error("offline"));

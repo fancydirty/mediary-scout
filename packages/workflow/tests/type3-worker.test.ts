@@ -8,9 +8,11 @@ import {
   FakeResourceProvider,
   FakeStorageExecutor,
   InMemoryWorkflowRepository,
+  prepareTrackingTarget,
   reconcileVerifiedFiles,
   reserveMovie,
   runScheduledType3Monitoring,
+  TmdbMetadataProvider,
   type JevJudge,
   type JevJudgeInput,
   type MediaTitle,
@@ -159,6 +161,211 @@ async function seedV2Season(
 }
 
 describe("runScheduledType3Monitoring (V2 engine)", () => {
+  it("keeps 5/5 current across a long hiatus and acquires E06 when TMDB adds it", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    let count = 5;
+    let now = "2026-06-12T01:00:00Z";
+    const metadataProvider = new TmdbMetadataProvider({
+      readToken: "test",
+      fetchJson: async url => url.includes("/season/") ? {
+        season_number: 1, episodes: Array.from({ length: count }, (_, i) => ({
+          episode_number: i + 1, air_date: i < 5 ? "2026-06-12" : "2026-08-05",
+        })),
+      } : {
+        id: 42, name: "Show", original_name: "Show", first_air_date: "2026-06-12", status: "Returning Series",
+        seasons: [{ season_number: 1, episode_count: count }],
+        last_episode_to_air: { season_number: 1, episode_number: count },
+      },
+    });
+    const syncSeasonMetadata = vi.fn(async () => {
+      const target = await prepareTrackingTarget({ metadataProvider, tmdbId: 42, mediaType: "tv",
+        seasonNumber: 1, now: new Date(now), qualityPreference: "4K", includeAirDates: true });
+      return { ...target.season, airDates: target.airDates! };
+    });
+    const title = { ...trackedFixture().title, id: "tmdb_tv_42", tmdbId: 42, title: "Show" };
+    const season = { ...trackedFixture().season, id: title.id + "_s1", mediaTitleId: title.id,
+      totalEpisodes: 5, latestAiredEpisode: 5 };
+    const held = ["S01E01", "S01E02", "S01E03", "S01E04", "S01E05"];
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: held });
+    const storage = new FakeStorageExecutor({ transferOutcomes: {
+      snapshot_1_candidate_1: { status: "succeeded", providerMessage: "ok", files: [verifiedFile("staging", "six", "S01E06")] },
+    } });
+    await seedV2Season(storage, title, season, held);
+    const resourceProvider = new FakeResourceProvider({ keywordResults: {
+      Show: [{ title: "Show S01E06", providerPayload: { url: "magnet:?xt=urn:btih:" + "a".repeat(40) } }],
+    } });
+    const patrol = (id: string, model: MockLanguageModelV3) => runScheduledType3Monitoring({
+      repository, storage, resourceProvider, model, storageParentDirectoryId: "library_root",
+      syncSeasonMetadata, now: () => now, createWorkflowRunId: () => id,
+    });
+    await patrol("caught_up", throwingModel());
+    const first = await repository.getWorkflowRunSnapshot("caught_up");
+    expect.soft(first?.season.status).toBe("active");
+    expect.soft(first?.notifications).toMatchObject([{ kind: "already_current", report: { status: "airing", realMissing: [] } }]);
+    now = "2026-08-04T16:00:00Z"; // Shanghai midnight, 54 days later.
+    count = 6;
+    const steps = [
+      ["transferCandidate", { snapshotId: "s1", candidateId: "s1-1" }],
+      ["moveToSeason", { moves: [{ season: 1, fileIds: ["six"] }] }],
+      ["markObtained", { episodes: [{ code: "S01E06", videoFileIds: ["six"] }] }],
+      ["finish", {}],
+    ] as const;
+    let i = 0;
+    const model = new MockLanguageModelV3({ doGenerate: async () => {
+      const step = steps[i++];
+      return step ? {
+        content: [{ type: "tool-call", toolCallId: "step" + i, toolName: step[0], input: JSON.stringify(step[1]) }],
+        finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: USAGE, warnings: [],
+      } : { content: [{ type: "text", text: "done" }], finishReason: { unified: "stop", raw: "stop" }, usage: USAGE, warnings: [] };
+    } });
+    expect(await patrol("resumed", model)).toMatchObject([{ status: "ran", workflowStatus: "succeeded" }]);
+    expect(syncSeasonMetadata).toHaveBeenCalledTimes(2);
+    const second = await repository.getWorkflowRunSnapshot("resumed");
+    expect(second?.season).toMatchObject({ totalEpisodes: 6, latestAiredEpisode: 6, status: "active" });
+    expect(second?.episodes[5]).toMatchObject({ episodeCode: "S01E06", obtained: true });
+    expect(second?.notifications).toMatchObject([{ kind: "episodes_restored", report: { status: "airing", newlyObtained: ["E06"] } }]);
+  });
+
+  it("rechecks legacy completion sparingly, reopens across drives and preserves local bindings offline", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("legacy");
+    Object.assign(season, { id: title.id + "_s1", status: "completed" });
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01"] });
+    const seed = (await repository.getWorkflowRunSnapshot("seed_" + season.id))!;
+    await repository.saveWorkflowRunSnapshot({ ...seed, connectedStorageId: "other", season: { ...season, storageDirectoryId: "two" },
+      workflowRun: { ...seed.workflowRun, id: "second_drive" },
+      episodes: seed.episodes.map((ep, i) => ({ ...ep, obtained: i === 1, verifiedFileIds: i === 1 ? ["second"] : [] })),
+    });
+    let now = "2026-06-12T12:00:00Z";
+    const syncSeasonMetadata = vi.fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ totalEpisodes: 2, latestAiredEpisode: 2, broadcastStatus: "ongoing" })
+      .mockResolvedValue(null);
+    const patrol = (id: string, paused = false) => runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: () => now, createWorkflowRunId: () => id, syncSeasonMetadata,
+      isPatrolPaused: () => paused,
+    });
+    expect(await patrol("paused", true)).toEqual([]);
+    expect(syncSeasonMetadata).not.toHaveBeenCalled();
+    expect(await patrol("offline")).toEqual([]);
+    expect(await patrol("repeat")).toEqual([]);
+    expect(syncSeasonMetadata).toHaveBeenCalledTimes(1);
+    expect(await repository.listNotifications()).toEqual([]);
+    now = "2026-06-20T12:00:00Z";
+    expect(await patrol("recovered")).toMatchObject([{ status: "ran", workflowStatus: "succeeded" }]);
+    now = "2026-06-20T14:00:00Z";
+    expect(await patrol("offline_again")).toMatchObject([{ status: "ran", workflowStatus: "succeeded" }]);
+    expect(syncSeasonMetadata).toHaveBeenCalledTimes(3);
+    const drives = await repository.listAllTrackedSeasonStates();
+    expect(drives).toHaveLength(2);
+    for (const row of drives) {
+      expect(row.season).toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+      expect(row.episodes.map(ep => ep.verifiedFileIds)).toEqual(row.connectedStorageId ? [[], ["second"]] : [["seed_0"], []]);
+    }
+    expect(await repository.listNotifications()).toMatchObject([{ kind: "already_current" }]);
+  });
+
+  it("only probes the last legacy season, skips confirmed endings and caps probes per day", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    for (let i = 1; i <= 14; i++) {
+      const { title, season } = trackedFixture(String(i));
+      title.tmdbId = i;
+      for (const n of [1, 2]) {
+        const tracked: TrackedSeason = { ...season, id: title.id + "_s" + n, status: "completed", seasonNumber: n,
+          ...(i === 1 && { broadcastStatus: "ended" }) };
+        await seedTrackedSeason({ repository, title, season: tracked, obtainedCodes: [`S0${n}E01`, `S0${n}E02`] });
+      }
+    }
+    const syncSeasonMetadata = vi.fn(async (_: { tmdbId: number; seasonNumber: number }) =>
+      ({ totalEpisodes: 2, latestAiredEpisode: 2, broadcastStatus: "ended" as const }));
+    const patrol = (now: string) => runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: () => now, syncSeasonMetadata,
+    });
+    expect(await patrol("2026-06-12T15:59:00Z")).toEqual([]);
+    const calls = syncSeasonMetadata.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    expect(calls).toBeLessThanOrEqual(6);
+    expect(await patrol("2026-06-12T15:59:59Z")).toEqual([]);
+    expect(syncSeasonMetadata).toHaveBeenCalledTimes(calls);
+    expect(await patrol("2026-06-12T16:00:00Z")).toEqual([]);
+    const ids = syncSeasonMetadata.mock.calls.map(([input]) => input.tmdbId);
+    expect(new Set(ids).size).toBeGreaterThan(calls);
+    expect(ids).not.toContain(1);
+    expect(syncSeasonMetadata.mock.calls.every(([input]) => input.seasonNumber === 2)).toBe(true);
+    expect(await repository.listNotifications()).toEqual([]);
+  });
+
+  it.each([["ongoing", 3], ["ended", 2]] as const)("respects a pause made during a legacy %s probe", async (broadcastStatus, count) => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("pause");
+    season.status = "completed";
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+    let paused = false;
+    const result = await runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: fixedNow,
+      isPatrolPaused: () => paused,
+      syncSeasonMetadata: async () => {
+        paused = true;
+        return { totalEpisodes: count, latestAiredEpisode: count, broadcastStatus };
+      },
+    });
+    expect(paused).toBe(true);
+    expect(result).toEqual([]);
+    expect((await repository.listAllTrackedSeasonStates())[0]?.season).toEqual(season);
+  });
+
+  it("skips fresh cached endings but probes an announced S2, stale data and expanded schedules", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    for (const id of [1, 2, 3, 4]) {
+      const { title, season } = trackedFixture("cached_" + id);
+      title.tmdbId = id;
+      Object.assign(season, { id: title.id + "_s1", status: "completed" });
+      await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+      await repository.upsertTmdbEnrichment!({ tmdbKind: "tv", tmdbId: id, seasonNumber: 0,
+        fetchedAt: id === 3 ? "2025-01-01T00:00:00Z" : fixedNow(),
+        titleData: { status: id === 2 ? "Returning Series" : "Ended", people: [], genres: [], studios: [],
+          seasonSummaries: [{ seasonNumber: 1, totalEpisodes: id === 4 ? 3 : 2, latestAiredEpisode: 2 },
+            ...(id === 2 ? [{ seasonNumber: 2, totalEpisodes: 1, latestAiredEpisode: 0 }] : [])] },
+      });
+    }
+    const syncSeasonMetadata = vi.fn(async ({ tmdbId }: { tmdbId: number }) => ({
+      totalEpisodes: tmdbId === 4 ? 3 : 2, latestAiredEpisode: 2,
+      broadcastStatus: tmdbId === 2 ? "ongoing" as const : "ended" as const,
+    }));
+    const outcomes = await runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: () => "2026-06-12T01:00:00Z", syncSeasonMetadata,
+    });
+    expect(syncSeasonMetadata.mock.calls.map(([s]) => s.tmdbId).sort()).toEqual([2, 3, 4]);
+    expect(outcomes).toMatchObject([
+      { trackedSeasonId: "title_cached_2_s1", status: "ran" },
+      { trackedSeasonId: "title_cached_4_s1", status: "ran" },
+    ]);
+    expect((await repository.getTrackedSeasonState("title_cached_2_s1"))?.season)
+      .toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+    expect((await repository.listNotifications())[0]?.kind).toBe("already_current");
+  });
+
+  it.each([["ongoing", 3], ["ended", 2]] as const)("respects untracking during a legacy %s probe", async (broadcastStatus, count) => {
+    const repository = new InMemoryWorkflowRepository();
+    const { title, season } = trackedFixture("removed");
+    season.status = "completed";
+    await seedTrackedSeason({ repository, title, season, obtainedCodes: ["S01E01", "S01E02"] });
+    const result = await runScheduledType3Monitoring({
+      repository, resourceProvider: emptyProvider(), storage: new FakeStorageExecutor(), model: throwingModel(),
+      storageParentDirectoryId: "library_root", now: fixedNow,
+      syncSeasonMetadata: async () => {
+        await repository.untrackTitle(title.tmdbId, { accountId: "acct_default", connectedStorageId: null }, "tv");
+        return { totalEpisodes: count, latestAiredEpisode: count, broadcastStatus };
+      },
+    });
+    expect(result).toMatchObject(broadcastStatus === "ongoing" ? [{ status: "skipped_untracked" }] : []);
+    expect(await repository.listAllTrackedSeasonStates()).toEqual([]);
+  });
+
   it("returns an empty outcome list when nothing is tracked", async () => {
     const outcomes = await runScheduledType3Monitoring({
       repository: new InMemoryWorkflowRepository(),

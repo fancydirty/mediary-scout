@@ -640,6 +640,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
+  /** Mark only the unchanged, still-tracked row read before a legacy probe.
+   * Never create a season, run, notification or episode binding. */
+  confirmCompletedSeasonEnd(state: TrackedSeasonState): Promise<void>;
   /** Bounded artwork preview, without episode or drive payloads. */
   listCuePosterPaths(accountId: string): Promise<string[]>;
   listAgentMemoryWorks(accountId: string): Promise<Array<{ key: string; title: string | null; count: number }>>;
@@ -3613,6 +3616,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       if (progress !== 0 || left === right) return progress;
       return left < right ? -1 : 1;
     });
+  }
+
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    const current = this.latestSeasonRecordSync(season.id, connectedStorageId);
+    if (season.status !== "completed" || !current || (current.accountId ?? DEFAULT_ACCOUNT_ID) !== accountId ||
+        JSON.stringify(current.season) !== JSON.stringify(season)) return;
+    current.season = { ...current.season, broadcastStatus: "ended" };
   }
 
   async getTrackedSeasonState(
