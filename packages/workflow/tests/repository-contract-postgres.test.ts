@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import pg from "pg";
 import { createPostgresWorkflowRepositorySync } from "../src/postgres.js";
-import { runRepositoryContract } from "./repository-contract.js";
+import { checkSeasonQueries, runRepositoryContract } from "./repository-contract.js";
 import type { WorkflowRepository } from "../src/repository.js";
 
 /**
@@ -176,6 +176,20 @@ if (!harness) {
       await truncateAll();
       return repository;
     },
+  });
+
+  it("reads seasons in one statement and reports missing titles", async () => {
+    await repository.getSetting("__schema_init__");
+    await truncateAll();
+    const query = vi.spyOn((repository as unknown as { pool: pg.Pool }).pool, "query");
+    try {
+      await checkSeasonQueries(repository, () => query.mock.calls.length);
+      await resetPool.query("DELETE FROM media_titles");
+      await expect(repository.listTrackedSeasonStates()).rejects.toThrow("Missing media title title_1 for tracked season season_1");
+      await expect(repository.listAllTrackedSeasonStates()).rejects.toThrow("Missing media title title_1 for tracked season season_1");
+    } finally {
+      query.mockRestore();
+    }
   });
 
   it("图片查询区分同编号电影和剧集，排除未追踪和仅有清理任务的作品", async () => {

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import Database from "better-sqlite3";
 import { createSqliteWorkflowRepository, SqliteWorkflowRepository } from "../src/sqlite.js";
-import { runRepositoryContract } from "./repository-contract.js";
+import { checkSeasonQueries, runRepositoryContract } from "./repository-contract.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 
 // Use an in-memory DB per repo: the contract needs a fresh empty store, not file
@@ -16,6 +16,20 @@ runRepositoryContract("SQLite", {
   teardown: (repo) => {
     (repo as SqliteWorkflowRepository).close();
   },
+});
+
+it("reads seasons in one statement and reports missing titles", async () => {
+  let queries = 0;
+  const db = new Database(":memory:", { verbose: () => { queries++; } });
+  const repo = new SqliteWorkflowRepository(db);
+  try {
+    await checkSeasonQueries(repo, () => queries);
+    db.exec("DELETE FROM media_titles");
+    await expect(repo.listTrackedSeasonStates()).rejects.toThrow("Missing media title title_1 for tracked season season_1");
+    await expect(repo.listAllTrackedSeasonStates()).rejects.toThrow("Missing media title title_1 for tracked season season_1");
+  } finally {
+    repo.close();
+  }
 });
 
 it("rolls back progress, writer generations and session retirement if the second episode fails", async () => {

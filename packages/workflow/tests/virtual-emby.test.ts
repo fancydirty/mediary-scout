@@ -265,6 +265,8 @@ describe("Virtual Emby Server", () => {
     };
     const itemId = "mov_550";
     const ticket = createVirtualEmbyPlaybackToken({ masterToken: ownerToken, itemId, accountId: DEFAULT_ACCOUNT_ID });
+    const scan = vi.spyOn(repository, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repository, "listPlaybackSeasons");
     expect(await resolveScopedPlayback({ itemId, ticket }, ctx)).toMatchObject({ kind: "redirect", location: "https://media.example/f_115_fc" });
     expect(await resolveScopedPlayback({ itemId, ticket, mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "f_qk_fc") }, ctx))
       .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
@@ -277,6 +279,36 @@ describe("Virtual Emby Server", () => {
     await regenerateVirtualEmbyToken(repository, DEFAULT_ACCOUNT_ID);
     expect(statusOf(await resolveScopedPlayback({ itemId, ticket }, ctx))).toBe(401);
     expect(ctx.resolveDownloadLink).toHaveBeenCalledTimes(3);
+    expect(scan).not.toHaveBeenCalled();
+    expect(targeted).toHaveBeenCalledTimes(3);
+    expect(targeted).toHaveBeenCalledWith({ accountId: DEFAULT_ACCOUNT_ID, mediaType: "movie", tmdbId: 550 });
+  });
+
+  it("targets only the requested season for Range requests, falling back only without the capability", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repository);
+    const scan = vi.spyOn(repository, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repository, "listPlaybackSeasons");
+    const ctx: VirtualEmbyContext = {
+      repository,
+      resolveDownloadLink: async ({ fileId }) => ({ url: "https://media.example/" + fileId, headers: {}, supportsRedirect: true }),
+    };
+    const stream = (season: number) => {
+      const req = makeReq("GET", `/Videos/ep_tv_1399_${season}_1/stream`, { token });
+      req.headers.set("Range", "bytes=1024-");
+      return handleVirtualEmbyRequest(req, ctx);
+    };
+    const expected = { kind: "redirect", location: "https://media.example/f_S01E01" };
+    expect(await stream(1)).toMatchObject(expected);
+    expect(await stream(2)).toMatchObject({ status: 404 });
+    expect(targeted.mock.calls).toEqual([1, 2].map(seasonNumber => [
+      { accountId: DEFAULT_ACCOUNT_ID, mediaType: "tv", tmdbId: 1399, seasonNumber },
+    ]));
+    expect(scan).not.toHaveBeenCalled();
+    Object.defineProperty(repository, "listPlaybackSeasons", { value: undefined, configurable: true });
+    expect(await stream(1)).toMatchObject(expected);
+    expect(await stream(2)).toMatchObject({ status: 404 });
+    expect(scan).toHaveBeenCalledTimes(2);
   });
 
   it("returns 404 for all endpoints when disabled", async () => {
@@ -1165,6 +1197,8 @@ describe("Virtual Emby Server", () => {
     }
 
     // 2. Fast-path local subtitle delivery makes ZERO drive listTree calls!
+    const scan = vi.spyOn(repo, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repo, "listPlaybackSeasons");
     treeCalls = 0;
     const parsedUrl = new URL(deliveryUrl, "http://localhost");
     const subRes = await handleVirtualEmbyRequest(
@@ -1174,6 +1208,8 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(subRes.kind).toBe("local-subtitle");
+    expect(scan).not.toHaveBeenCalled();
+    expect(targeted).toHaveBeenCalledWith({ accountId: DEFAULT_ACCOUNT_ID, mediaType: "movie", tmdbId: 550 });
     expect(treeCalls).toBe(0);
     if (subRes.kind === "local-subtitle") {
       expect(subRes.subtitle.id).toBe("lsub_111122223333444455556666");

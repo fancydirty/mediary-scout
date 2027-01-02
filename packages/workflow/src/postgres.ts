@@ -184,6 +184,11 @@ import {
 
 type Queryable = Pool | PoolClient;
 
+// The episode primary key starts with (season, drive). Aggregate that slice once
+// per result row so neither the season nor its title is repeated per episode.
+const SEASON_EPISODES_SQL = `COALESCE((SELECT json_agg(e.payload) FROM episode_states e
+  WHERE e.tracked_season_id = s.id AND e.connected_storage_id = s.connected_storage_id), '[]'::json)`;
+
 // Same coherent model as the SQLite repo: each table is id (+ scope cols) plus a
 // jsonb `payload` holding the domain object. node-postgres returns jsonb columns
 // already parsed, and `$n::jsonb` casts a JSON.stringify'd text param on insert.
@@ -514,6 +519,8 @@ const SCHEMA = `
     UNIQUE (account_id, key)
   );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
+  CREATE INDEX IF NOT EXISTS media_titles_tmdb_type ON media_titles ((payload->>'tmdbId'), (payload->>'type'));
+  CREATE INDEX IF NOT EXISTS tracked_seasons_title_account ON tracked_seasons (media_title_id, account_id);
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
   CREATE INDEX IF NOT EXISTS notifications_workflow_run ON notifications (workflow_run_id);
@@ -1404,85 +1411,67 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
     await this.ensureSchema();
     const result = await this.pool.query<{ season: TrackedSeason; connected_storage_id: string; episodes: EpisodeState[] }>(`
-      SELECT s.payload AS season, s.connected_storage_id,
-        COALESCE((SELECT jsonb_agg(e.payload) FROM episode_states e
-          WHERE e.tracked_season_id = s.id AND e.connected_storage_id = s.connected_storage_id), '[]'::jsonb) AS episodes
+      SELECT s.payload AS season, s.connected_storage_id, ${SEASON_EPISODES_SQL} AS episodes
       FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id
       WHERE s.account_id = $1 AND t.payload->>'tmdbId' = $2 AND t.payload->>'type' = $3
+        AND s.id NOT LIKE 'staging-janitor%'
         AND ($4::text IS NULL OR s.payload->>'seasonNumber' = $4)`,
       [scope.accountId, scope.tmdbId, scope.mediaType, scope.seasonNumber ?? null]);
     return result.rows.filter(row => !isStagingJanitorId(row.season.id)).map(row => ({
       connectedStorageId: storageFromColumn(row.connected_storage_id),
       season: row.season,
-      episodes: row.episodes,
+      episodes: row.episodes.sort((a, b) => compareEpisodeCodes(a.episodeCode, b.episodeCode)),
     }));
-  }
-
-  async listTrackedSeasonStates(
-    scopeArg: ScopeArg = undefined,
-  ): Promise<TrackedSeasonState[]> {
-    const scope = normalizeScope(scopeArg);
-    await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
-        "WHERE account_id = $1 AND ($2::text IS NULL OR connected_storage_id = $2)",
-      [scope.accountId, scope.connectedStorageId],
-    );
-    const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
-      }
-      states.push({
-        accountId: scope.accountId,
-        connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
-    }
-    return states.sort(compareTrackedSeasonStates);
   }
 
   async getTrackedArtwork(type: MediaType, tmdbId: number) {
     await this.ensureSchema();
     // 与原图片路径保持相同的作品类型和追踪范围，排除清理任务的临时记录。
     const { rows } = await this.pool.query<{ posterPath: string | null; backdropPath: string | null }>(`
-      SELECT t.payload->>'posterPath' AS "posterPath", t.payload->>'backdropPath' AS "backdropPath"
+      SELECT NULLIF(t.payload->>'posterPath', '') AS "posterPath", NULLIF(t.payload->>'backdropPath', '') AS "backdropPath"
       FROM media_titles t
       WHERE t.payload->>'type' = $1 AND t.payload->>'tmdbId' = $2
         AND EXISTS (
           SELECT 1 FROM tracked_seasons s
           WHERE s.media_title_id = t.id AND s.id NOT LIKE 'staging-janitor%'
         )
+      ORDER BY NULLIF(t.payload->>'posterPath', '') IS NULL, NULLIF(t.payload->>'backdropPath', '') IS NULL, t.id COLLATE "C"
       LIMIT 1`, [type, String(tmdbId)]);
     return rows[0] ?? null;
   }
 
+  async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
+    return this.selectTrackedSeasonStates(normalizeScope(scopeArg));
+  }
+
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
+    return this.selectTrackedSeasonStates();
+  }
+
+  private async selectTrackedSeasonStates(scope?: WorkflowScope): Promise<TrackedSeasonState[]> {
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, account_id, connected_storage_id FROM tracked_seasons",
-    );
-    const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
+    // LEFT JOIN preserves requireTitle's error for a dangling season. Each row
+    // is decoded independently, even when several drives share the same title.
+    const { rows } = await this.pool.query<{
+      account_id: string; connected_storage_id: string; title: MediaTitle | null; season: TrackedSeason; episodes: EpisodeState[];
+    }>(`
+      SELECT s.account_id, s.connected_storage_id, t.payload AS title, s.payload AS season, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s LEFT JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.id NOT LIKE 'staging-janitor%'
+        ${scope ? "AND s.account_id = $1 AND ($2::text IS NULL OR s.connected_storage_id = $2)" : ""}`,
+      scope ? [scope.accountId, scope.connectedStorageId] : []);
+    return rows.filter(row => !isStagingJanitorId(row.season.id)).map(row => {
+      const { title, season, episodes } = row;
+      if (!title) {
+        throw new Error(`Missing media title ${season.mediaTitleId} for tracked season ${season.id}`);
       }
-      const accountId = (row.account_id as string | undefined) ?? DEFAULT_ACCOUNT_ID;
-      states.push({
-        accountId,
+      return {
+        accountId: row.account_id ?? DEFAULT_ACCOUNT_ID,
         connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
-    }
-    return states.sort(compareTrackedSeasonStates);
+        title, season,
+        episodes: episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode)),
+      };
+    }).sort(compareTrackedSeasonStates);
   }
 
   async listEpisodeStates(

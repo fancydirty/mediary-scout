@@ -179,6 +179,8 @@ export const SQLITE_SCHEMA = `
     payload text NOT NULL,
     PRIMARY KEY (id, connected_storage_id)
   );
+  CREATE INDEX IF NOT EXISTS media_titles_tmdb_type ON media_titles (json_extract(payload, '$.tmdbId'), json_extract(payload, '$.type'));
+  CREATE INDEX IF NOT EXISTS tracked_seasons_title_account ON tracked_seasons (media_title_id, account_id);
   CREATE TABLE IF NOT EXISTS workflow_runs (
     id text PRIMARY KEY,
     tracked_season_id text NOT NULL,
@@ -494,6 +496,16 @@ export const SQLITE_SCHEMA = `
     VALUES ('acct_default', 'default', '', 1, '1970-01-01T00:00:00.000Z')
     ON CONFLICT (id) DO NOTHING;
 `;
+
+// Use the (season, drive) prefix of the episode primary key, including for
+// unbound drives. json() embeds objects instead of double-encoding each one.
+const SEASON_EPISODES_SQL = `(SELECT json_group_array(json(e.payload)) FROM episode_states e
+  WHERE e.tracked_season_id = s.id AND e.connected_storage_id = s.connected_storage_id)`;
+
+function parseSeasonEpisodes(payload: string): EpisodeState[] {
+  return (JSON.parse(payload) as EpisodeState[])
+    .sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+}
 
 // Lazy-load the native better-sqlite3 at CALL time (the desktop path), NOT at module
 // evaluation time. This keeps `import "@media-track/workflow"` (container, Vercel
@@ -1505,25 +1517,64 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
     const rows = this.db.prepare(`
-      SELECT s.id, s.payload, s.connected_storage_id
+      SELECT s.payload, s.connected_storage_id, ${SEASON_EPISODES_SQL} AS episodes
       FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id
       WHERE s.account_id = ? AND json_extract(t.payload, '$.tmdbId') = ? AND json_extract(t.payload, '$.type') = ?
+        AND s.id NOT GLOB 'staging-janitor*'
         AND (? IS NULL OR json_extract(s.payload, '$.seasonNumber') = ?)`)
       .all(scope.accountId, scope.tmdbId, scope.mediaType, scope.seasonNumber ?? null, scope.seasonNumber ?? null) as
-      Array<{ id: string; payload: string; connected_storage_id: string }>;
-    return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({
+      Array<{ payload: string; connected_storage_id: string; episodes: string }>;
+    return rows.map(row => ({
       connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
       season: JSON.parse(row.payload) as TrackedSeason,
-      episodes: this.selectEpisodeStates(row.id, row.connected_storage_id),
+      episodes: parseSeasonEpisodes(row.episodes),
     }));
   }
 
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    const row = this.db.prepare(`
+      SELECT NULLIF(json_extract(t.payload, '$.posterPath'), '') AS posterPath,
+             NULLIF(json_extract(t.payload, '$.backdropPath'), '') AS backdropPath
+      FROM media_titles t
+      WHERE json_extract(t.payload, '$.type') = ? AND json_extract(t.payload, '$.tmdbId') = ?
+        AND EXISTS (
+          SELECT 1 FROM tracked_seasons s
+          WHERE s.media_title_id = t.id AND s.id NOT GLOB 'staging-janitor*'
+        )
+      ORDER BY posterPath IS NULL, backdropPath IS NULL, t.id
+      LIMIT 1`).get(type, tmdbId) as { posterPath: string | null; backdropPath: string | null } | undefined;
+    return row ?? null;
+  }
+
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
-    return this.trackedSeasonRows(normalizeScope(scopeArg)).map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
+    return this.selectTrackedSeasonStates(normalizeScope(scopeArg));
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    return this.trackedSeasonRows().map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
+    return this.selectTrackedSeasonStates();
+  }
+
+  private selectTrackedSeasonStates(scope?: WorkflowScope): TrackedSeasonState[] {
+    const rows = this.db.prepare(`
+      SELECT s.account_id, s.connected_storage_id, t.payload AS title, s.payload AS season, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s LEFT JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.id NOT GLOB 'staging-janitor*'
+        ${scope ? "AND s.account_id = ? AND (? IS NULL OR s.connected_storage_id = ?)" : ""}`)
+      .all(...(scope ? [scope.accountId, scope.connectedStorageId, scope.connectedStorageId] : [])) as
+      Array<{ account_id: string; connected_storage_id: string; title: string | null; season: string; episodes: string }>;
+    return rows.map(row => {
+      const season = JSON.parse(row.season) as TrackedSeason;
+      if (row.title === null) {
+        throw new Error(`Missing media title ${season.mediaTitleId} for tracked season ${season.id}`);
+      }
+      return {
+        accountId: row.account_id,
+        connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
+        title: JSON.parse(row.title) as MediaTitle,
+        season,
+        episodes: parseSeasonEpisodes(row.episodes),
+      };
+    }).sort(compareTrackedSeasonStates);
   }
 
   async listEpisodeStates(trackedSeasonId: string, scopeArg?: ScopeArg): Promise<EpisodeState[]> {
@@ -1531,15 +1582,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return cloneWorkflowValue(rows.flatMap(row => this.selectEpisodeStates(trackedSeasonId, row.connectedStorageId ?? UNSCOPED_STORAGE)));
   }
 
-  private trackedSeasonRows(scope?: WorkflowScope, id?: string) {
-    const filters = [], values: string[] = [];
-    if (scope) { filters.push("s.account_id = ?"); values.push(scope.accountId); }
-    if (scope?.connectedStorageId != null) { filters.push("s.connected_storage_id = ?"); values.push(scope.connectedStorageId); }
-    if (id !== undefined) { filters.push("s.id = ?"); values.push(id); }
-    const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-    const order = id === undefined ? "" : `ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`;
+  private trackedSeasonRows(scope: WorkflowScope, id: string) {
     const rows = this.db.prepare(`SELECT id, account_id, connected_storage_id, json_extract(payload, '$.totalEpisodes') AS total
-      FROM tracked_seasons s ${where} ${order}`).all(...values) as
+      FROM tracked_seasons s WHERE s.id = ? AND s.account_id = ? AND (? IS NULL OR s.connected_storage_id = ?)
+      ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`)
+      .all(id, scope.accountId, scope.connectedStorageId, scope.connectedStorageId) as
       Array<{ id: string; account_id: string; connected_storage_id: string; total: number }>;
     return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({ trackedSeasonId: row.id, accountId: row.account_id, totalEpisodes: row.total,
       connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));

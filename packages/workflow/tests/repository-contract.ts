@@ -24,6 +24,31 @@ export interface RepoHarness {
   teardown?: (repo: WorkflowRepository) => Promise<void> | void;
 }
 
+/** Count real statements after schema setup and seeding, including reads for each drive. */
+export async function checkSeasonQueries(repo: WorkflowRepository, count: () => number) {
+  const base = workflowPersistenceFixture();
+  for (const drive of ["a", "b", "c"]) {
+    await repo.saveWorkflowRunSnapshot({
+      ...base, connectedStorageId: drive, workflowRun: { ...base.workflowRun, id: "run_" + drive },
+      episodes: [{ ...base.episodes[0]!, episodeCode: "S01E100" }, base.episodes[1]!], transferAttempts: [], notifications: [],
+    });
+  }
+  const beforeArtwork = count();
+  expect(await repo.getTrackedArtwork!("tv", base.title.tmdbId)).toEqual({ posterPath: null, backdropPath: null });
+  expect(count() - beforeArtwork).toBe(1);
+  for (const read of [
+    () => repo.listTrackedSeasonStates(),
+    () => repo.listAllTrackedSeasonStates(),
+    () => repo.listPlaybackSeasons!({ accountId: "acct_default", mediaType: "tv", tmdbId: base.title.tmdbId }),
+  ]) {
+    const before = count();
+    const rows = await read();
+    expect(count() - before).toBe(1);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row.episodes.map(ep => ep.episodeCode)).toEqual(["S01E02", "S01E100"]);
+  }
+}
+
 export function runRepositoryContract(name: string, harness: RepoHarness): void {
   describe(`WorkflowRepository contract: ${name}`, () => {
     // Track every repository a test opened and tear it down afterwards, so SQLite
@@ -2379,6 +2404,36 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         };
       };
 
+      it("gets tracked artwork by media type and numeric TMDB id, preferring complete rows then stable title ids", async () => {
+        const repo = await fresh();
+        const empty = trackedSnapshot({ key: "a_empty" });
+        await repo.saveWorkflowRunSnapshot(empty);
+        const id = empty.title.tmdbId;
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: null, backdropPath: null });
+        expect(await repo.getTrackedArtwork!("movie", id)).toBeNull();
+        expect(await repo.getTrackedArtwork!("tv", id + 1)).toBeNull();
+
+        const partial = trackedSnapshot({ key: "b_partial" });
+        partial.title.posterPath = "";
+        partial.title.backdropPath = "/only-bg.jpg";
+        await repo.saveWorkflowRunSnapshot(partial);
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: null, backdropPath: "/only-bg.jpg" });
+        const poster = trackedSnapshot({ key: "b_poster" });
+        poster.title.posterPath = "/only-poster.jpg";
+        await repo.saveWorkflowRunSnapshot(poster);
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: "/only-poster.jpg", backdropPath: null });
+        for (const key of ["z", "c"]) {
+          const full = trackedSnapshot({ key, accountId: "other" });
+          full.title.posterPath = `/${key}.jpg`;
+          full.title.backdropPath = "/bg.jpg";
+          await repo.saveWorkflowRunSnapshot(full);
+        }
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: "/c.jpg", backdropPath: "/bg.jpg" });
+        await repo.untrackTitle(id, { accountId: "other", connectedStorageId: "cs_default" }, "tv");
+        await repo.untrackTitle(id, { accountId: "acct_default", connectedStorageId: "cs_default" }, "tv");
+        expect(await repo.getTrackedArtwork!("tv", id)).toBeNull();
+      });
+
       it("getTrackedSeasonState returns the LATEST run's state for the season", async () => {
         const repo = await fresh();
         const seasonKey = "latest";
@@ -2436,7 +2491,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         const legacySeasonId = "staging-janitor-season:drive1";
         await repo.saveWorkflowRunSnapshot({
           ...legacyBase,
-          title: { ...legacyBase.title, id: legacyTitleId, title: "暂存残留" },
+          title: { ...legacyBase.title, id: legacyTitleId, title: "暂存残留", tmdbId: 999, posterPath: "/hidden.jpg" },
           season: { ...legacyBase.season, id: legacySeasonId, mediaTitleId: legacyTitleId },
           workflowRun: {
             ...legacyBase.workflowRun,
@@ -2448,6 +2503,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
           episodes: legacyBase.episodes.map((episode) => ({ ...episode, trackedSeasonId: legacySeasonId })),
         });
 
+        expect(await repo.getTrackedArtwork!("tv", 999)).toBeNull();
         const listed = await repo.listTrackedSeasonStates(scope);
         expect(listed.map((state) => state.season.id)).toContain("season_show");
         expect(listed.map((state) => state.season.id)).not.toContain(legacySeasonId);
@@ -2472,6 +2528,26 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
           connectedStorageId: "cs_default",
         });
         expect(states.map((state) => state.title.title)).toEqual(["Alpha", "Zulu"]);
+      });
+
+      it("keeps empty seasons and isolates mutable titles and episode buckets across drives and reads", async () => {
+        const repo = await fresh();
+        for (const drive of ["b", "a"]) {
+          const snap = trackedSnapshot({ key: "same", connectedStorageId: drive, runId: "run_" + drive });
+          if (drive === "b") snap.episodes = [];
+          await repo.saveWorkflowRunSnapshot(snap);
+        }
+        for (const rows of [await repo.listTrackedSeasonStates(), await repo.listAllTrackedSeasonStates()]) {
+          expect(rows.map(row => [row.connectedStorageId, row.episodes.map(ep => ep.episodeCode)])).toEqual([
+            ["a", ["S01E01", "S01E02"]], ["b", []],
+          ]);
+          rows[0]!.title.aliases.push("edited");
+          rows[0]!.episodes[0]!.verifiedFileIds.push("edited");
+          expect(rows[1]!.title.aliases).toEqual([]);
+        }
+        const [again] = await repo.listAllTrackedSeasonStates();
+        expect(again!.title.aliases).toEqual([]);
+        expect(again!.episodes[0]!.verifiedFileIds).toEqual(["file_1"]);
       });
 
       it("listTrackedSeasonStates isolates by drive scope", async () => {
