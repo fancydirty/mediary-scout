@@ -1974,12 +1974,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       runTruncateCheckpoint();
       // Rebuild the main DB file once so pre-upgrade deleted/rotated plaintext
       // remnants in cell slack or freelist pages (freed while secure_delete was
-      // off) are eliminated before marking cleanup complete.
+      // off) are eliminated, and checkpoint those rebuilt pages into mediary.db
+      // BEFORE persisting the completion marker.
       this.db.exec("VACUUM");
+      runTruncateCheckpoint();
       this.db
         .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
         .run(walCleanedKey);
-      runTruncateCheckpoint();
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
     } finally {
       this.db.pragma("secure_delete = " + previous);
     }
