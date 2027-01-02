@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  calibrationInventory,
   createSqliteWorkflowRepository, DEFAULT_ACCOUNT_ID as accountId, PostgresWorkflowRepository,
   type WorkflowRepository,
 } from "@media-track/workflow";
@@ -219,6 +220,34 @@ for (const engine of ["sqlite", "postgres"]) describe.skipIf(engine === "postgre
     expect((await cinema.repo.listConnectedStorages(accountId))[0]!.payload).toMatchObject({ cookie: "fresh-cookie" });
   });
 
+  it("preserves string and primitive JSON payload types across readSyncProjection and label-only projection commits", async () => {
+    const raw = await database(engine), repo = profile(raw);
+    for (const payload of ["opaque-token", "null", "123", null, 42, false, ["a", 1], { cookie }]) {
+      await repo.upsertConnectedStorage({ ...drive, label: "before", payload });
+      const expected = await repo.readSyncProjection!(accountId);
+      const before = expected.connected_storages[0]!;
+      expect(typeof before.payload).toBe("string");
+      expect(JSON.parse(before.payload as string)).toEqual(payload);
+      expect(calibrationInventory(expected, accountId).storages[0]!.payload).toEqual(payload);
+      const next = await repo.commitSyncProjection!({
+        accountId,
+        expected,
+        states: [],
+        changes: [{ table: "connected_storages", before, after: { ...before, label: "renamed" } }],
+      });
+      expect(next).toBeTruthy();
+      expect(JSON.parse(next!.connected_storages[0]!.payload as string)).toEqual(payload);
+      const stored = (await repo.listConnectedStorages(accountId))[0]!;
+      expect(stored.label).toBe("renamed");
+      expect(stored.payload).toEqual(payload);
+      expect(typeof stored.payload).toBe(typeof payload);
+    }
+    // Also verify rolling-upgrade unsealed string payloads in raw storage survive readSyncProjection.
+    await raw.upsertConnectedStorage({ ...drive, label: "legacy", payload: "opaque-unsealed" });
+    const legacyProj = await repo.readSyncProjection!(accountId);
+    expect(JSON.parse(legacyProj.connected_storages[0]!.payload as string)).toBe("opaque-unsealed");
+  });
+
   it("refuses a mismatched key or missing marker before any overwrite", async () => {
     const raw = await database(engine), repo = profile(raw);
     await repo.upsertConnectedStorage(drive);
@@ -293,6 +322,43 @@ it("migrates the desktop file including the retired full-value index and old WAL
   expect((await readFile(path)).includes("live-secret")).toBe(false);
   expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
 });
+
+it("retries WAL truncation across busy read transactions even after rows are already encrypted", async () => {
+  const path = join(dir, "mediary.db");
+  const writer = new Database(path);
+  cleanups.push(() => { if (writer.open) writer.close(); });
+  writer.pragma("journal_mode = WAL");
+  writer.exec("CREATE TABLE account_settings(account_id TEXT, key TEXT, value TEXT, PRIMARY KEY(account_id, key));");
+  writer.prepare("INSERT INTO account_settings VALUES (?, ?, ?)").run(accountId, token, cookie);
+
+  const raw = await database("sqlite");
+  writer.close();
+  // Hold an active WAL read snapshot on a separate connection so TRUNCATE returns busy=1.
+  const reader = new Database(path, { readonly: true });
+  cleanups.push(() => { if (reader.open) reader.close(); });
+  reader.exec("BEGIN");
+  reader.prepare("SELECT count(*) FROM account_settings").get();
+
+  const repo1 = profile(raw);
+  await expect(start(repo1)).rejects.toThrow(/WAL checkpoint busy/);
+  expect(await raw.getSetting("primary_vault:v1:wal_cleanup")).toBe("1");
+  expect((await readFile(path + "-wal")).includes("live-secret")).toBe(true);
+
+  // Even though all credential rows are now encrypted (updates.length === 0),
+  // a fresh initialization still attempts WAL truncation and refuses to complete while busy.
+  const repo2 = profile(raw);
+  await expect(start(repo2)).rejects.toThrow(/WAL checkpoint busy/);
+
+  // Once the reader releases its snapshot, initialization completes and scrubs the WAL.
+  reader.exec("COMMIT");
+  reader.close();
+
+  await start(repo2);
+  expect(await raw.getSetting("primary_vault:v1:wal_cleanup")).toBeNull();
+  expect(await repo2.getAccountSetting(accountId, token)).toBe(cookie);
+  expect((await readFile(path)).includes("live-secret")).toBe(false);
+  expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
+}, 25_000);
 
 it("imports the protected standalone drive, registers a mounted login and shares it with a viewer", async () => {
   const raw = await database("sqlite"), repo = profile(raw);

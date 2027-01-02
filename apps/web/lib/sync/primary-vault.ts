@@ -57,7 +57,7 @@ async function loadKey(raw: WorkflowRepository, keys: ProtectedKeys) {
   let marker = await raw.getSetting(PRIMARY_MARKER);
   if (marker === null) {
     let orphaned = false;
-    await raw.migrateCredentials!(names, row => { orphaned ||= isSealed(row); return null; });
+    await raw.migrateCredentials!(names, row => { orphaned ||= isSealed(row); return null; }, { dryRun: true });
     marker = await raw.getSetting(PRIMARY_MARKER);
     if (marker === null && orphaned) throw new PrimaryVaultError();
   }

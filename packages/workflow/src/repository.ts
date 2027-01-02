@@ -558,7 +558,11 @@ export function credentialUpdate(row: CredentialRow, next: string, sqlite: boole
 
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
   /** Raw SQL repositories only. A null result leaves the row untouched. */
-  migrateCredentials?(names: readonly string[], transform: (row: CredentialRow) => string | null): Promise<void>;
+  migrateCredentials?(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ): Promise<void>;
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
   listSyncAcquisitionTickets?(accountId: string): Promise<SyncStateRow[]>;

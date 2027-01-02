@@ -1929,21 +1929,51 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
   }
 
-  async migrateCredentials(names: readonly string[], transform: (row: CredentialRow) => string | null) {
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
+    const walCleanupKey = "primary_vault:v1:wal_cleanup";
     const rows = this.db.prepare(credentialRowsSql(names.length, true)).all(bindSync([...names])) as CredentialRow[];
     const updates = rows.flatMap(row => {
       const next = transform(row);
       return next === null ? [] : [credentialUpdate(row, next, true)];
     });
-    if (!updates.length) return;
+    if (options?.dryRun) return;
+    const pendingWalCleanup = Boolean(
+      this.db.prepare("SELECT 1 FROM app_settings WHERE key = ?").pluck().get(walCleanupKey),
+    );
+    if (!updates.length && !pendingWalCleanup) return;
     // Wipe freed cells and retire pre-migration WAL frames on desktop.
     const previous = this.db.pragma("secure_delete", { simple: true });
     this.db.pragma("secure_delete = ON");
     try {
-      this.db.transaction(() => {
-        for (const { sql, values } of updates) this.db.prepare(sql).run(...values);
-      }).immediate();
-      this.db.pragma("wal_checkpoint(TRUNCATE)");
+      if (updates.length) {
+        this.db.transaction(() => {
+          for (const { sql, values } of updates) this.db.prepare(sql).run(...values);
+          this.db
+            .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+            .run(walCleanupKey);
+        }).immediate();
+      }
+      const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+        busy?: number;
+        log?: number;
+        checkpointed?: number;
+      }>;
+      const status = checkpoint[0];
+      if (
+        !status ||
+        Number(status.busy ?? 0) !== 0 ||
+        (Number(status.log ?? 0) > 0 && Number(status.checkpointed ?? 0) < Number(status.log ?? 0))
+      ) {
+        throw new Error("SQLite WAL checkpoint busy during credential migration");
+      }
+      if (updates.length || pendingWalCleanup) {
+        this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanupKey);
+        this.db.pragma("wal_checkpoint(TRUNCATE)");
+      }
     } finally {
       this.db.pragma("secure_delete = " + previous);
     }

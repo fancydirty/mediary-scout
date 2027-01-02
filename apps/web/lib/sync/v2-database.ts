@@ -149,14 +149,16 @@ export function primaryRepository(raw: WorkflowRepository, keys: ProtectedKeys):
 /** SQL equality checks compare the original ciphertext snapshot, not a re-seal. */
 function protectedRepository(raw: WorkflowRepository, codec: PrimaryVault | ReturnType<typeof partitionProtection>): WorkflowRepository {
   const primary = "lookup" in codec ? codec : null;
+  const isPg = raw instanceof PostgresWorkflowRepository;
   const sensitive = primary ? sensitiveSetting : (name: string) => name.startsWith("discovery:v1:secret:");
   const originals = new WeakMap<SyncProjection, SyncProjection>();
   const drive = (r: ConnectedStorage): ConnectedStorage => ({ ...r, payload: codec.drive(false, r, r.payload) });
-  // Projection columns may be serialized JSON (SQLite and projection edits).
-  // Ordinary ConnectedStorage calls already supply the decoded opaque value.
+  // Projection columns are serialized JSON text in SQLite and in primary
+  // projection snapshots/edits; raw PostgreSQL reads already decode JSONB.
   const projectionDrive = (write: boolean, row: SyncProjectionRow) => codec.drive(write, {
     id: String(row.id), accountId: String(row.account_id), provider: String(row.provider), providerUid: String(row.provider_uid),
-  }, primary && typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload);
+  }, primary && (write ? typeof row.payload === "string" : !isPg && typeof row.payload === "string")
+    ? JSON.parse(row.payload as string) : row.payload);
   const protect = (r: SyncStateRow) => r.coll === "drive" || r.coll === "connector_secret" || r.coll === "setting";
   const encodeState = (r: SyncStateWrite) => protect(r) ? { ...r, envelopeJson: codec.state(true, r) } : r;
   const decodeState = (r: SyncStateRow) => protect(r) ? { ...r, envelopeJson: codec.state(false, r) } : r;
@@ -178,7 +180,7 @@ function protectedRepository(raw: WorkflowRepository, codec: PrimaryVault | Retu
         ? { ...r, value: setting(false, String(r.account_id), String(r.key), String(r.value)) } : r),
       connected_storages: rows.connected_storages.map(r => {
         const data = projectionDrive(false, r);
-        return { ...r, payload: typeof r.payload === "string" ? JSON.stringify(data) : data };
+        return { ...r, payload: primary || typeof r.payload === "string" ? JSON.stringify(data) : data };
       }),
     };
     originals.set(plain, rows);
