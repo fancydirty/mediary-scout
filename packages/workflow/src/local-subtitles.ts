@@ -51,6 +51,8 @@ const DOWNLOAD_CONCURRENCY = 3; // 3 × 20 MiB max per-file cap = 60 MiB <= 64 M
 const ASSRT_MIN_INTERVAL_MS = 350;
 const ASSRT_RETRY_DELAYS_MS = [1_200, 2_800] as const;
 const ASSRT_MAX_RETRY_AFTER_MS = 5_000;
+const ASSRT_MAX_SHARED_COOLDOWN_MS = 60_000;
+const ASSRT_DEFAULT_EXHAUSTED_COOLDOWN_MS = 2_800;
 
 export const ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE =
   "射手网（Assrt）字幕下载节点触发限流（HTTP 493），请稍等 1–2 分钟后再试，或换用其他字幕来源 / 手动上传本地字幕。";
@@ -86,37 +88,102 @@ export function isAssrtHost(hostname: string): boolean {
 
 let assrtThrottleChain: Promise<void> = Promise.resolve();
 let lastAssrtRequestAt = 0;
-let assrtCooldownUntil = 0;
+let assrtRateLimitCooldownUntilMs = 0;
 
 export function resetAssrtDownloadThrottleForTests(): void {
   assrtThrottleChain = Promise.resolve();
   lastAssrtRequestAt = 0;
-  assrtCooldownUntil = 0;
+  assrtRateLimitCooldownUntilMs = 0;
 }
 
-function sleepWithSignal(
+export function getAssrtRateLimitCooldownUntilMsForTests(): number {
+  return assrtRateLimitCooldownUntilMs;
+}
+
+function sleepBounded(
   ms: number,
+  deadlineMs: number,
   signal?: AbortSignal,
   errorPrefix = "LOCAL_SUBTITLE_DOWNLOAD_FAILED",
 ): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`${errorPrefix}: download aborted`));
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return Promise.reject(new Error(`${errorPrefix}: download timed out`));
+  }
   if (ms <= 0) {
-    if (signal?.aborted) return Promise.reject(new Error(`${errorPrefix}: download aborted`));
     return Promise.resolve();
   }
+  const timedOut = ms >= remainingMs;
+  const actualMs = Math.max(0, Math.min(ms, remainingMs));
   return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error(`${errorPrefix}: download aborted`));
-      return;
-    }
     const onAbort = () => {
       clearTimeout(timer);
       reject(new Error(`${errorPrefix}: download aborted`));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
+      if (timedOut) {
+        reject(new Error(`${errorPrefix}: download timed out`));
+      } else {
+        resolve();
+      }
+    }, actualMs);
     signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function awaitSlotBounded(
+  prev: Promise<void>,
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+  errorPrefix: string,
+): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`${errorPrefix}: download aborted`));
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return Promise.reject(new Error(`${errorPrefix}: download timed out`));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`${errorPrefix}: download aborted`));
+    };
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`${errorPrefix}: download timed out`));
+    }, remainingMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void prev.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+    );
   });
 }
 
@@ -140,35 +207,30 @@ async function withAssrtHostSlot<T>(
   },
   fn: () => Promise<T>,
 ): Promise<T> {
+  if (options.signal?.aborted) {
+    throw new Error(`${options.errorPrefix}: download aborted`);
+  }
+  const entryNow = Date.now();
+  if (assrtRateLimitCooldownUntilMs > entryNow && assrtRateLimitCooldownUntilMs > options.deadlineMs) {
+    throw new Error(`${options.errorPrefix}: upstream returned HTTP 493`);
+  }
+  if (entryNow >= options.deadlineMs) {
+    throw new Error(`${options.errorPrefix}: download timed out`);
+  }
+
   const prev = assrtThrottleChain;
   let release!: () => void;
   assrtThrottleChain = new Promise<void>((resolve) => {
     release = resolve;
   });
-  if (options.signal) {
-    if (options.signal.aborted) {
-      void prev.finally(() => release());
-      throw new Error(`${options.errorPrefix}: download aborted`);
-    }
-    await new Promise<void>((resolve, reject) => {
-      const onAbort = () => reject(new Error(`${options.errorPrefix}: download aborted`));
-      options.signal!.addEventListener("abort", onAbort, { once: true });
-      void prev.then(
-        () => {
-          options.signal!.removeEventListener("abort", onAbort);
-          resolve();
-        },
-        () => {
-          options.signal!.removeEventListener("abort", onAbort);
-          resolve();
-        },
-      );
-    }).catch((err) => {
-      void prev.finally(() => release());
-      throw err;
-    });
-  } else {
-    await prev;
+
+  try {
+    await awaitSlotBounded(prev, options.deadlineMs, options.signal, options.errorPrefix);
+  } catch (err) {
+    // Keep our slot reservation chained behind `prev` so a timed-out or aborted
+    // middle waiter never lets a later queued caller overlap with `prev`.
+    void prev.finally(() => release());
+    throw err;
   }
 
   try {
@@ -176,21 +238,34 @@ async function withAssrtHostSlot<T>(
       throw new Error(`${options.errorPrefix}: download aborted`);
     }
     const now = Date.now();
+    if (assrtRateLimitCooldownUntilMs > now && assrtRateLimitCooldownUntilMs > options.deadlineMs) {
+      throw new Error(`${options.errorPrefix}: upstream returned HTTP 493`);
+    }
+    if (now >= options.deadlineMs) {
+      throw new Error(`${options.errorPrefix}: download timed out`);
+    }
     const earliestNext = Math.max(
       lastAssrtRequestAt > 0 ? lastAssrtRequestAt + options.minIntervalMs : 0,
-      assrtCooldownUntil,
+      assrtRateLimitCooldownUntilMs,
     );
     const waitMs = Math.max(0, earliestNext - now);
     if (waitMs > 0) {
       if (now + waitMs >= options.deadlineMs) {
         throw new Error(`${options.errorPrefix}: download timed out`);
       }
-      await sleepWithSignal(waitMs, options.signal, options.errorPrefix);
+      await sleepBounded(waitMs, options.deadlineMs, options.signal, options.errorPrefix);
     }
-    if (Date.now() >= options.deadlineMs) {
+    if (options.signal?.aborted) {
+      throw new Error(`${options.errorPrefix}: download aborted`);
+    }
+    const dispatchNow = Date.now();
+    if (assrtRateLimitCooldownUntilMs > dispatchNow && assrtRateLimitCooldownUntilMs > options.deadlineMs) {
+      throw new Error(`${options.errorPrefix}: upstream returned HTTP 493`);
+    }
+    if (dispatchNow >= options.deadlineMs) {
       throw new Error(`${options.errorPrefix}: download timed out`);
     }
-    lastAssrtRequestAt = Date.now();
+    lastAssrtRequestAt = dispatchNow;
     return await fn();
   } finally {
     release();
@@ -769,6 +844,20 @@ export async function downloadExternalSubtitleBytes(
       }
 
       if (response.status === 493 || response.status === 429) {
+        if (assrtHost) {
+          const fallbackCooldownMs =
+            retryDelaysMs[attempt] ??
+            retryDelaysMs[retryDelaysMs.length - 1] ??
+            ASSRT_DEFAULT_EXHAUSTED_COOLDOWN_MS;
+          const rawCooldownMs =
+            response.retryAfterMs !== undefined && (response.retryAfterMs > 0 || attempt < retryDelaysMs.length)
+              ? response.retryAfterMs
+              : fallbackCooldownMs;
+          const cooldownMs = Math.min(ASSRT_MAX_SHARED_COOLDOWN_MS, Math.max(0, rawCooldownMs));
+          if (cooldownMs > 0) {
+            assrtRateLimitCooldownUntilMs = Math.max(assrtRateLimitCooldownUntilMs, Date.now() + cooldownMs);
+          }
+        }
         if (attempt >= retryDelaysMs.length) {
           throw new Error(`${errorPrefix}: upstream returned HTTP ${response.status}`);
         }
@@ -776,10 +865,7 @@ export async function downloadExternalSubtitleBytes(
         if (delayMs > ASSRT_MAX_RETRY_AFTER_MS || Date.now() + delayMs >= deadlineMs) {
           throw new Error(`${errorPrefix}: upstream returned HTTP ${response.status}`);
         }
-        if (assrtHost && delayMs > 0) {
-          assrtCooldownUntil = Math.max(assrtCooldownUntil, Date.now() + delayMs);
-        }
-        await sleepWithSignal(delayMs, options.signal, errorPrefix);
+        await sleepBounded(delayMs, deadlineMs, options.signal, errorPrefix);
         continue;
       }
 

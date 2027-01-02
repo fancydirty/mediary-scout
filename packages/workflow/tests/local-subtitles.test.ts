@@ -14,6 +14,7 @@ import {
   describeSubtitleDownloadError,
   downloadExternalSubtitleBytes,
   extractSubtitlesFromZip,
+  getAssrtRateLimitCooldownUntilMsForTests,
   getSubtitleFormatSpec,
   ingestAssrtSubtitlePackage,
   ingestUploadedSubtitlePayload,
@@ -1198,5 +1199,133 @@ describe("Assrt HTTP 493 / 429 rate-limit protection (#399)", () => {
     });
     expect(zipImported.status).toBe("failed");
     expect(zipImported.error).toBe(ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE);
+  });
+
+  it("times out a queued Assrt caller promptly at its own deadlineMs without overlapping active downstream requests", async () => {
+    let activeAssrt = 0;
+    let maxConcurrentAssrt = 0;
+    const servedPaths: string[] = [];
+    server = createServer((req, res) => {
+      activeAssrt += 1;
+      maxConcurrentAssrt = Math.max(maxConcurrentAssrt, activeAssrt);
+      servedPaths.push(req.url ?? "");
+      const holdMs = req.url === "/slow-first.srt" ? 260 : 20;
+      setTimeout(() => {
+        activeAssrt -= 1;
+        res.writeHead(200);
+        res.end(`ok:${req.url}`);
+      }, holdMs);
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+
+    resetAssrtDownloadThrottleForTests();
+    const first = downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/slow-first.srt`, {
+      maxBytes: 4096,
+      minIntervalMs: 0,
+      timeoutMs: 2_000,
+      lookupImpl: loopbackLookup,
+    });
+    // Middle waiter has a short 70ms deadline while `/slow-first.srt` holds the slot for ~260ms
+    const middleStartedAt = Date.now();
+    const middle = downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/middle-timeout.srt`, {
+      maxBytes: 4096,
+      minIntervalMs: 0,
+      timeoutMs: 70,
+      lookupImpl: loopbackLookup,
+    }).then(
+      () => ({ ok: true as const, elapsedMs: Date.now() - middleStartedAt }),
+      (err: unknown) => ({
+        ok: false as const,
+        message: err instanceof Error ? err.message : String(err),
+        elapsedMs: Date.now() - middleStartedAt,
+      }),
+    );
+    // Downstream third caller must still wait until `/slow-first.srt` finishes (never overlapping!)
+    const third = downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/third-after.srt`, {
+      maxBytes: 4096,
+      minIntervalMs: 0,
+      timeoutMs: 2_000,
+      lookupImpl: loopbackLookup,
+    });
+
+    const [firstBuf, middleOutcome, thirdBuf] = await Promise.all([first, middle, third]);
+    expect(firstBuf.toString("utf8")).toBe("ok:/slow-first.srt");
+    expect(middleOutcome.ok).toBe(false);
+    if (!middleOutcome.ok) {
+      expect(middleOutcome.message).toBe("LOCAL_SUBTITLE_DOWNLOAD_FAILED: download timed out");
+      // Timed out promptly around ~70ms instead of waiting ~260ms for `/slow-first.srt`!
+      expect(middleOutcome.elapsedMs).toBeLessThan(210);
+    }
+    expect(thirdBuf.toString("utf8")).toBe("ok:/third-after.srt");
+    expect(maxConcurrentAssrt).toBe(1);
+    expect(servedPaths).toEqual(["/slow-first.srt", "/third-after.srt"]);
+  });
+
+  it("records shared Assrt cooldown on Retry-After: 60 and exhausted 493 so sibling callers fast-fail without hitting the host", async () => {
+    let requestCount = 0;
+    server = createServer((req, res) => {
+      requestCount += 1;
+      if (req.url === "/retry-after-60.srt") {
+        res.writeHead(493, { "Retry-After": "60" });
+        res.end("Rate Limited 60s");
+        return;
+      }
+      res.writeHead(493);
+      res.end("Rate Limited No Header");
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+
+    resetAssrtDownloadThrottleForTests();
+    await expect(
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/retry-after-60.srt`, {
+        maxBytes: 4096,
+        minIntervalMs: 0,
+        timeoutMs: 20_000,
+        lookupImpl: loopbackLookup,
+      }),
+    ).rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+    expect(requestCount).toBe(1);
+    expect(getAssrtRateLimitCooldownUntilMsForTests()).toBeGreaterThan(Date.now() + 50_000);
+
+    // Subsequent caller with default 20s deadline fast-fails immediately without contacting the host!
+    const siblingStartedAt = Date.now();
+    await expect(
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/sibling.srt`, {
+        maxBytes: 4096,
+        minIntervalMs: 0,
+        timeoutMs: 20_000,
+        lookupImpl: loopbackLookup,
+      }),
+    ).rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+    expect(Date.now() - siblingStartedAt).toBeLessThan(100);
+    expect(requestCount).toBe(1);
+
+    // Also verify exhausted retries without Retry-After record a shared cooldown (>= last retry delay)
+    resetAssrtDownloadThrottleForTests();
+    requestCount = 0;
+    await expect(
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/exhausted-no-header.srt`, {
+        maxBytes: 4096,
+        minIntervalMs: 0,
+        retryDelaysMs: [],
+        timeoutMs: 5_000,
+        lookupImpl: loopbackLookup,
+      }),
+    ).rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+    expect(requestCount).toBe(1);
+    expect(getAssrtRateLimitCooldownUntilMsForTests()).toBeGreaterThan(Date.now() + 2_000);
+
+    // Sibling with 500ms deadline (< ~2.8s remaining cooldown) also fast-fails without hitting the host!
+    await expect(
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/sibling-short.srt`, {
+        maxBytes: 4096,
+        minIntervalMs: 0,
+        timeoutMs: 500,
+        lookupImpl: loopbackLookup,
+      }),
+    ).rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+    expect(requestCount).toBe(1);
   });
 });

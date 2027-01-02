@@ -42,6 +42,24 @@ it("points both stored and newly reported failures at the current settings", () 
     "模型请求触发限流，可稍后重试",
   );
   expect(formatFeedFailureReason("夸克网盘空间不足")).toBe("夸克网盘空间不足");
+  expect(formatFeedFailureReason("PAN123_DOWNLOAD_FAILED: dispatch resolution returned HTTP 402")).toBe(
+    "PAN123_DOWNLOAD_FAILED: dispatch resolution returned HTTP 402",
+  );
+  expect(formatFeedFailureReason("QUARK_AUTH_FAILED: upstream returned HTTP 403")).toBe(
+    "QUARK_AUTH_FAILED: upstream returned HTTP 403",
+  );
+  expect(formatFeedFailureReason("PIKPAK_REQUEST_FAILED: HTTP 429 Too Many Requests")).toBe(
+    "PIKPAK_REQUEST_FAILED: HTTP 429 Too Many Requests",
+  );
+  expect(formatFeedFailureReason("PROWLARR_AUTH_FAILED: HTTP 401 Unauthorized")).toBe(
+    "PROWLARR_AUTH_FAILED: HTTP 401 Unauthorized",
+  );
+  expect(formatFeedFailureReason("PANSOU_BAD_RESPONSE: status 502 Bad Gateway")).toBe(
+    "PANSOU_BAD_RESPONSE: status 502 Bad Gateway",
+  );
+  expect(formatFeedFailureReason("CONNECTOR_HTTP_ERROR: status 402 Payment Required")).toBe(
+    "CONNECTOR_HTTP_ERROR: status 402 Payment Required",
+  );
 });
 
 function makeSeriesState(input: {

@@ -107,15 +107,17 @@ const BRAND_AUTH_MARKERS = [
   "pan115",
   "tianyi",
   "pan123",
+  "pikpak",
   "pan115autherror",
   "quarkautherror",
   "clouddriveautherror",
   "guangyaautherror",
   "tianyiautherror",
   "pan123autherror",
+  "pikpakautherror",
 ];
 
-function hasNonLlmUpstreamCause(error: unknown): boolean {
+export function hasNonLlmUpstreamCause(error: unknown): boolean {
   let node = error;
   for (let depth = 0; node != null && depth <= 5; depth++) {
     if (isNonLlmUpstreamError(node)) return true;
@@ -185,7 +187,8 @@ const NON_LLM_UPSTREAM_MARKERS = [
   ...BRAND_AUTH_MARKERS, ...BRAND_RATE_LIMIT_MARKERS,
   "云下载", "离线下载", "离线配额", "空间不足", "容量不足", "容量已满",
   "syncpaymentrequirederror", "synchttperror",
-  "prowlarr", "resource_source_fault:", "connector_", "discoveryendpointerror",
+  "prowlarr", "pansou", "local_subtitle_", "drive_file_not_found",
+  "resource_source_fault:", "connector_", "discoveryendpointerror",
   "source_bad_response", "source_request_error", "sourceprotocolerror", "sourcerequesterror", "tmdbhttperror",
 ];
 

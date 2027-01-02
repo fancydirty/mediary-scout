@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import {
+  hasNonLlmUpstreamCause,
+  isLlmAuthError,
+  isLlmQuotaError,
+  isLlmRateLimitError,
   isQueueClaimableKind,
   isUserVisibleWorkflowKind,
   isTmdbEnrichmentFresh,
@@ -296,23 +300,29 @@ export function formatFeedFailureReason(raw: string): string {
     .trim();
   if (!normalized) return "获取受阻，可点击重试或让影伴协助换源";
 
+  const probeError = new Error(normalized);
+  if (
+    hasNonLlmUpstreamCause(probeError) ||
+    /^(?:PAN115|PAN123|QUARK|UC|GUANGYA|TIANYI|PIKPAK|PROWLARR|PANSOU|CONNECTOR|LOCAL_SUBTITLE|TMDB|DRIVE|SYNC)_[A-Z0-9_]+:/i.test(
+      normalized,
+    )
+  ) {
+    return normalized;
+  }
+
   const looksLikeRawSdkError =
     /failed after \d+ attempts|last error:|provider returned error|ai_retryerror|ai_apicallerror|invalid json response|no output generated|headers timeout|fetch failed|econnrefused|econnreset|etimedout|enotfound|bad gateway|service unavailable|too many requests|payment required|insufficient[_ ](?:quota|balance|credits)|exceeded your current quota|\bhttp\s*(?:401|402|403|429|500|502|503|504)\b|\bstatus(?:\s*code)?\s*(?:401|402|403|429|500|502|503|504)\b|\bat\s+\S+\s*\([^)]*:\d+:\d+\)/i.test(
       normalized,
     );
   if (!looksLikeRawSdkError) return normalized;
 
-  if (
-    /\b402\b|payment required|insufficient[_ ](?:quota|balance|credits)|exceeded your current quota|credit balance is too low|account balance is insufficient/i.test(
-      normalized,
-    )
-  ) {
+  if (isLlmQuotaError(probeError)) {
     return "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型";
   }
-  if (/\b429\b|too many requests|rate\s*limit|quota/i.test(normalized)) {
+  if (isLlmRateLimitError(probeError)) {
     return "模型请求触发限流，可稍后重试";
   }
-  if (/\b(?:401|403)\b|unauthorized|invalid.*api[_\s-]?key|authentication/i.test(normalized)) {
+  if (isLlmAuthError(probeError) || /\b(?:http|status(?:\s*code)?)\s*(?:401|403)\b/i.test(normalized)) {
     return "模型鉴权未通过，请在「设置 → 影伴与模型 → 模型中心」核对密钥";
   }
   if (/\b(?:500|502|503|504)\b|bad gateway|service unavailable|overloaded/i.test(normalized)) {

@@ -355,6 +355,17 @@ it("concurrently supplements a Latin verified original title in Prowlarr round 1
     expect(tail.model.doGenerateCalls).toHaveLength(3);
     expect(requested).toHaveLength(2);
     expect([...requested].sort()).toEqual([movie.title, "Studio Feature"].sort());
+
+    // 3. Without Prowlarr configured, provider.search never receives a stray originalTitle property
+    vi.stubEnv("PROWLARR_BASE_URL", undefined);
+    vi.stubEnv("PROWLARR_API_KEY", undefined);
+    const fake = state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
+    const spy = vi.spyOn(fake, "search");
+    expect(await tools("[1]", [target], target, "pan115").lookup()).toMatchObject({ status: "found", count: 1 });
+    expect(spy).toHaveBeenCalledExactlyOnceWith({
+      keyword: movie.title,
+      mediaContext: { tmdbId: 42, mediaType: "movie", year: 2025 },
+    });
   } finally {
     upstream.closeAllConnections();
     await new Promise<void>(resolve => upstream.close(() => resolve()));
