@@ -93,6 +93,8 @@ export function CinemaLock() {
         <p role="alert" className="m2-sync-error">{syncError(s.preparingError)}</p>}
       {!screen && notice && <p role="status" className="m2-sync-feedback">{notice}</p>}
       {s.mayBill && cause === "expired" && <Button disabled={!!busy} onClick={() => open("checkout")}>续费恢复影院<ArrowUpRight size={16} /></Button>}
+      {!mobile && preparing && cause === "needs-host" && !s.upgradeRequired &&
+        <Button disabled={!!busy} onClick={() => open("setup-tv")}>连接客厅电视</Button>}
       {preparing && !working && !s.upgradeRequired && <Button disabled={!!busy}
         onClick={() => void resumePreparing({ needsConsent: consent, summary: s, open, run })}>
         {preparingActionLabel(localChanged, consent)}

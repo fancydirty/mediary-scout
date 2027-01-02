@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
+import { classifyTransferBlock } from "../src/acquisition-v2/transfer-block.js";
 import { RealStorageV2 } from "../src/acquisition-v2/real-storage-adapter.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
 import {
@@ -66,11 +67,11 @@ function makeDrive(options: {
 describe("MultiDriveStorageV2 — rereads after failover (#431)", () => {
   const message = "PAN115_RATE_LIMIT: circuit breaker open before listItems";
   const input = { candidateId: "share", intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE };
-  function setup() {
+  function setup(guangya = false) {
     const registry = new CandidateRegistry();
-    const url = "https://115.com/s/abc";
+    const url = guangya ? "https://www.guangyapan.com/s/Share_4" : "https://115.com/s/abc";
     registry.record({
-      id: "share", snapshotId: "s1", index: 0, title: "Show", type: "115", source: "pansou", providerPayload: { url },
+      id: "share", snapshotId: "s1", index: 0, title: "Show", type: guangya ? "guangya" : "115", source: "pansou", providerPayload: { url },
     });
     const makeStorage = () => new FakeStorageExecutor({
       transferOutcomes: { share: { status: "succeeded", providerMessage: "ok", files: [{
@@ -81,7 +82,7 @@ describe("MultiDriveStorageV2 — rereads after failover (#431)", () => {
     const backup = makeStorage();
     const coordinator = new MultiDriveStorageV2({
       drives: Object.entries({ primary, backup }).map(([storageId, storage]) => ({
-        storageId, storage, provider: "pan115", label: storageId, parents: { tv: "root", movies: "root", anime: "root" }, space: null,
+        storageId, storage, provider: guangya ? "guangya" : "pan115", label: storageId, parents: { tv: "root", movies: "root", anime: "root" }, space: null,
       })),
       target: { kind: "tv", categoryKey: "tv", title: "Show", year: 2026, tmdbId: 1, seasons: [1], workflowRunId: "tv" },
       buildDriveAdapter: drive => new RealStorageV2({ executor: drive.storage, registry, workflowRunId: "tv" }),
@@ -89,6 +90,19 @@ describe("MultiDriveStorageV2 — rereads after failover (#431)", () => {
     });
     return { primary, backup, coordinator };
   }
+
+  it.each([["C09", "prepare"], ["C10", "execute"]])("%s allows a second drive after GuangYa %s fails", async (_, phase) => {
+    const { primary, coordinator } = setup(true);
+    const expired = "GUANGYA_REFRESH_FAILED: invalid_grant";
+    const fail = async () => { throw new Error(expired); };
+    if (phase === "prepare") primary.createDirectory = fail;
+    else primary.transfer = fail;
+    await expect(coordinator.transferCandidate(input)).rejects.toThrow(expired);
+    expect(coordinator.attempts()).toHaveLength(1);
+    expect(classifyTransferBlock(coordinator.attempts())).toMatchObject({ driveBlocked: true, reason: expect.stringContaining("光鸭") });
+    await expect(coordinator.transferCandidate({ ...input, storageId: "backup" })).resolves.toMatchObject({ materializedFileIds: ["backup::ep"] });
+    expect(classifyTransferBlock(coordinator.attempts())).toBeNull();
+  });
 
   it.each(["exception", "no_target_change"])("keeps a possible copy visible after %s and a later definite refusal", async outcome => {
     const { primary, coordinator } = setup();

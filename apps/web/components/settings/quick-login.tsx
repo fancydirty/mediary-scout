@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { Download } from "lucide-react";
+import { Download, TvMinimal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SyncPage } from "./sync-ui";
 import { Button } from "../ui/button";
@@ -76,7 +76,7 @@ async function revokeQuick(scope: string, issueId?: string): Promise<boolean> {
 }
 
 export function QuickLoginCode({ onDownload }: { onDownload?: () => void } = {}) {
-  const { run, summary, busy, close, clearMessage, error } = useCinemaAccount();
+  const { run, summary, busy, close, open, clearMessage, error } = useCinemaAccount();
   const [qr, setQr] = useState<AccountView["qr"]>();
   const [left, tick] = useState(120);
   const [failed, setFailed] = useState(false);
@@ -203,7 +203,12 @@ export function QuickLoginCode({ onDownload }: { onDownload?: () => void } = {})
   let hintText = "收起后立即撤销";
   if (qr && left) hintText = "仅限一次，" + left + " 秒后失效";
   else if (failed) hintText = revokeFailed ? "请重试撤销后再获取新二维码" : "请稍后重试";
-  return <SyncPage title="快捷登录" body="在手机巡影登录页点击「扫码加入影院」，直接扫描或从相册选取二维码即可加入。" footer={<Button variant="secondary" onClick={close}>收起二维码</Button>}>
+  return <SyncPage title="快捷登录" body="在手机巡影登录页点击「扫码加入影院」，直接扫描或从相册选取二维码即可加入。" footer={<>
+    {summary?.canAddTv && <Button variant="ghost" disabled={!!busy} onClick={() => open("setup-tv")}>
+      <TvMinimal size={16} aria-hidden />连接客厅电视
+    </Button>}
+    <Button variant="secondary" onClick={close}>收起二维码</Button>
+  </>}>
     {(!error || revokeFailed) && <div className="m2-sync-code">
       {qr && left ? <Image unoptimized width={224} height={224} src={qr.image} alt="一次性快捷登录二维码" /> :
         <span>{statusText}</span>}

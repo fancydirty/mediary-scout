@@ -13,7 +13,7 @@ import { startActivityPoll } from "../activity-poll";
 import type { AccountView } from "./v2-actions";
 import { buildRoster } from "./roster";
 import { staleSyncSuccess } from "../../components/settings/sync-dialogs";
-import { deviceLabel, deviceSummary, deviceWarning, newerSummary, safeDeviceName, type DeviceSource } from "./device-summary";
+import { deviceLabel, deviceSummary, deviceWarning, isTrialOnly, newerSummary, safeDeviceName, trialStatus, type DeviceSource } from "./device-summary";
 
 const refresh = vi.hoisted(() => vi.fn());
 vi.mock("react", async load => ({ ...await load<typeof import("react")>() }));
@@ -38,6 +38,39 @@ function sample(overrides: Partial<DeviceSource> = {}): DeviceSource {
 }
 
 describe("local cinema device summary", () => {
+  const day = 86_400_000;
+  it.each([
+    [week, null, "免费体验中 · 还剩 7 天"],
+    [2 * day + 1, null, "免费体验中 · 还剩 3 天"],
+    [2 * day, "soon", "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延"],
+    [day, "soon", "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延"],
+    [day - 1, "soon", "免费体验将在今天 20:30 结束 · 本机功能不受影响"],
+    [1, "soon", "免费体验将在今天 20:30 结束 · 本机功能不受影响"],
+  ] as const)("uses the server clock for the trial warning at %i ms", (remaining, warning, label) => {
+    const end = Date.parse("2027-01-09T20:30:00+08:00");
+    const at = end - remaining;
+    const s = deviceSummary(sample({ trialEndsAt: end, passEnd: end, serverNow: at, observedAt: at,
+      access: { view: "cinema", role: "host", epoch: 2, until: end } }));
+    expect(isTrialOnly(s)).toBe(true);
+    expect(trialStatus(s)).toBe(label);
+    expect(deviceWarning(s)).toBe(warning);
+    expect(s.canAddTv).toBe(true);
+  });
+
+  it("does not promote invalid, mobile, expired or extended trial hints to trial state or grant rights", () => {
+    for (const value of [null, -1, 0, now + 0.5, String(now + week), Number.MAX_SAFE_INTEGER + 1, NaN]) {
+      const s = deviceSummary(sample({ trialEndsAt: value as number }));
+      expect(s).not.toHaveProperty("trialEndsAt");
+      expect(deviceWarning(s)).toBe("soon");
+    }
+    const mobile = deviceSummary(sample({ surface: "mobile", trialEndsAt: now + week }));
+    expect(mobile).not.toHaveProperty("trialEndsAt");
+    expect(mobile.canAddTv).toBe(false);
+    expect(isTrialOnly(deviceSummary(sample({ passEnd: now, trialEndsAt: now })))).toBe(false);
+    expect(deviceWarning(deviceSummary(sample({ trialEndsAt: now + day })))).toBe("soon");
+    expect(deviceSummary(sample({ trialEndsAt: now + week, online: false })).canAddTv).toBe(false);
+  });
+
   it.each(roles)("limits the amber dot to verified %s state, including the millisecond boundaries", role => {
     const boundary = [-1, 0, 1, week - 1, week, week + 1];
     fc.assert(fc.property(fc.integer({ min: -week, max: 2 * week }), fc.boolean(), fc.boolean(), fc.boolean(),

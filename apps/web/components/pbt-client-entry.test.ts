@@ -16,7 +16,7 @@ vi.mock("./ui/popover", async load => {
   const inline = ({ children }: { children: ReactNode }) => children;
   return { ...await load<typeof import("./ui/popover")>(), Popover: inline, PopoverTrigger: inline, PopoverContent: inline };
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 const now = 1_800_000_000_000;
 function enter(role: "standalone" | "host" | "viewer", screen: client.SyncScreen | null = null) {
@@ -44,7 +44,7 @@ it.each(["standalone", "host", "viewer"] as const)("P5.6 downloads remain availa
   for (const html of [devices, panel]) {
     expect(html).toContain("下载客户端");
     if (role === "standalone") expect(html).toContain("macOS · Windows · Android · Android TV");
-    if (role === "viewer") expect(html).not.toMatch(/添加电视|快捷登录/);
+    if (role === "viewer") expect(html).not.toMatch(/连接客厅电视|快捷登录/);
   }
 });
 
@@ -71,11 +71,53 @@ it("P5.6 offers just the four approved platforms in the device sheet", () => {
   expect(html).not.toMatch(/iPhone|iOS|App Store|TestFlight|<select|\/api\/sync\//);
 });
 
-it("P5.6 offers desktop and phone clients for restricted Web playback without a TV or a playback ticket", async () => {
+it.each(["standalone", "host", "viewer"] as const)("splits native playback from sync for %s without a playback ticket", async role => {
+  enter(role);
   const { PlaybackDownloads } = await import("./client-downloads");
-  const html = renderToStaticMarkup(createElement(PlaybackDownloads));
-  for (const label of ["macOS", "Windows", "Android"]) expect(html).toContain(label);
-  expect(html.match(/href="https:\/\/updates\.mediaryscout\.app\//g)).toHaveLength(3);
+  const html = renderToStaticMarkup(createElement(PlaybackDownloads, { release: vi.fn() }));
+  expect(html).toMatch(/就在电脑上看.*桌面客户端内置原生 mpv，4K HDR 与特效字幕直连播放，永久免费.*下载 macOS 版.*下载 Windows 版/);
+  expect(html).toMatch(/去手机或客厅电视上看.*同步片库、看到哪一秒和双语字幕.*Android 手机.*Android TV/);
+  expect(html).toContain(role === "standalone" ? "免费体验 7 天" : "连接手机或电视");
+  expect(html.includes("直接免费试 7 天（不用先付钱）")).toBe(role === "standalone");
+  expect(html.match(/href="https:\/\/updates\.mediaryscout\.app\//g)).toHaveLength(4);
   expect(html).not.toMatch(/releases\/latest|查看发布页|target=|\sdownload\b/);
-  expect(html).not.toMatch(/Android TV|iPhone|iOS|TestFlight|ticket=|\/emby\//);
+  expect(html).not.toMatch(/iPhone|iOS|TestFlight|ticket=|\/emby\//);
+});
+
+it("routes host setup, quick login, full groups and used trials without granting new rights", async () => {
+  const { playbackSyncScreen } = await import("./client-downloads");
+  const solo = enter("standalone");
+  const host = enter("host");
+  const claimed = { ...solo, mayBill: true, mayRequestOwnDeletion: true, phase: "account" as const,
+    accountState: "needs_host", trialEndsAt: now + 86_400_000, passEnd: now + 86_400_000 };
+  expect(playbackSyncScreen(deviceSummary(solo))).toBe("email");
+  expect(playbackSyncScreen(deviceSummary(claimed))).toBe("resume-host");
+  expect(playbackSyncScreen(deviceSummary({ ...claimed, accountState: "inactive", passEnd: 0 }))).toBe("checkout");
+  expect(playbackSyncScreen(deviceSummary(host))).toBe("quick");
+  expect(playbackSyncScreen({ ...deviceSummary(host), canIssue: false, used: 5 })).toBe("setup-tv");
+  expect(playbackSyncScreen(deviceSummary({ ...host, surface: "mobile" }))).toBeNull();
+  expect(playbackSyncScreen(null)).toBeNull();
+});
+
+it("shares only a shown/dismissed flag between the library and the player, even if storage is denied", async () => {
+  const { claimTrialHint, dismissTrialHint, canOfferTrial } = await import("./trial-hint");
+  const key = "mediary.sync.trialHint.v1";
+  const stored = new Map<string, string>();
+  const localStorage = { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => stored.set(k, v) };
+  vi.stubGlobal("window", { localStorage });
+  const solo = enter("standalone");
+  expect(canOfferTrial(deviceSummary(solo))).toBe(true);
+  for (const state of [{ ...solo, surface: "mobile" as const }, { ...solo, needsEmail: true },
+    { ...solo, mayRequestOwnDeletion: true }, { ...solo, legacy: true }, enter("host"), enter("viewer")]) {
+    expect(canOfferTrial(deviceSummary(state))).toBe(false);
+  }
+  expect(claimTrialHint()).toBe(true);
+  expect([...stored]).toEqual([[key, "shown"]]);
+  expect(claimTrialHint()).toBe(false);
+  dismissTrialHint();
+  expect([...stored]).toEqual([[key, "dismissed"]]);
+  expect(claimTrialHint()).toBe(false);
+  vi.stubGlobal("window", { get localStorage() { throw new Error("access denied"); } });
+  expect(claimTrialHint()).toBe(false);
+  expect(dismissTrialHint).not.toThrow();
 });

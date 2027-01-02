@@ -5,6 +5,7 @@ import Link from "next/link";
 import { CueFace, LibraryMark } from "./mediary-brand";
 import { Check, ChevronLeft, ChevronRight, Film, Info, ListFilterPlus, Play, Search, X } from "lucide-react";
 import { useReducedMotion } from "motion/react";
+import { TrialHint } from "./trial-hint";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import type {
   CinemaContinueItem,
@@ -47,7 +48,12 @@ export function CinemaLibraryClient({
   initialOpen?: InitialOpenMediaTarget | null;
   initialWallFilters?: Partial<WallFilterState>;
 }) {
-  const { mediaTarget, openMediaSheet, openSearch, recentPlayback } = useCinemaOverlay();
+  const { mediaTarget, searchOpen, openMediaSheet, openSearch, recentPlayback } = useCinemaOverlay();
+  // Use the unfiltered wall and its first committed state. An existing library,
+  // a filter change or navigating to a different drive is not a first import.
+  const playable = useMemo(() => data.posterEntries.some(isCinemaEntryPlayable), [data.posterEntries]);
+  const [initialWall] = useState(() => ({ storageId, playable }));
+  const firstImport = !initialWall.playable && playable && initialWall.storageId === storageId;
   const router = useRouter();
   const latest = recentPlayback?.[0];
   const [playbackNow, setPlaybackNow] = useState(() => Date.now());
@@ -192,6 +198,7 @@ export function CinemaLibraryClient({
   return (
     <div className="m2-container m2-library">
       <h1 className="sr-only">片库</h1>
+      <TrialHint kind="library" visible={firstImport && !mediaTarget && !searchOpen} />
       {continueWatching.length > 0 && (
         <ContinueRail>
           {continueWatching.map(item => (

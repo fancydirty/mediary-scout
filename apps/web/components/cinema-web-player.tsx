@@ -17,6 +17,7 @@ import { backupEdition, differentCut, isProviderPromoStub, PROVIDER_PROMO, switc
 import {
   computeResumeFloorSeconds,
   hasReachedWatchedThreshold,
+  isMeaningfulResumePosition,
   PLAYBACK_RESUME_MIN_SECONDS,
   shouldResetResumeOnStartup,
 } from "@media-track/workflow/playback-thresholds";
@@ -52,6 +53,7 @@ import { positionDialogue, showSingleTrack, useEmbeddedTracks } from "./media-sh
 import { formatSourceLabel, handleSourceMenuNavigation } from "./media-sheet/playback-target";
 import { Button } from "./ui/button";
 import { PlaybackDownloads } from "./client-downloads";
+import { TrialHint, type ReleaseForSync } from "./trial-hint";
 
 const SUB_OFFSETS_KEY = "mediary.webPlayer.subOffsets.v1";
 const SUB_OFFSET_MIN = -180;
@@ -129,6 +131,7 @@ export interface CinemaWebPlayerProps {
   isDemo: boolean;
   nextEpisode?: CinemaWebPlayerNextEpisode | null | undefined;
   onClose: () => void;
+  releaseForSync: ReleaseForSync;
   viewScope?: string | undefined;
   viewGeneration?: number | undefined;
   onPlayback?: ((update: PlaybackUpdate) => void) | undefined;
@@ -201,6 +204,7 @@ export function CinemaWebPlayer({
   isDemo,
   nextEpisode,
   onClose,
+  releaseForSync,
   onPlayback,
   viewScope,
   viewGeneration,
@@ -211,6 +215,8 @@ export function CinemaWebPlayer({
   const reference = fallback?.duration || knownDurationSeconds || source?.durationSeconds || 0;
   const hold = useRef<"promo" | "cut" | null>(null);
   const [interruption, setInterruption] = useState<"promo" | "cut" | null>(null);
+  const requestedPause = useRef<HTMLVideoElement | null>(null);
+  const [pauseHint, setPauseHint] = useState(false);
   const promoFailedRef = useRef<Set<string>>(new Set());
   const [promoFailedIds, setPromoFailedIds] = useState<string[]>([]);
   const acceptedCutRef = useRef<Set<string>>(new Set());
@@ -429,6 +435,8 @@ export function CinemaWebPlayer({
   useLayoutEffect(() => {
     clearTransientTimers();
     hold.current = null;
+    requestedPause.current = null;
+    setPauseHint(false);
     setInterruption(null);
     announce(null);
     if (prevItemIdRef.current !== itemId) {
@@ -991,6 +999,8 @@ export function CinemaWebPlayer({
   // Safe external handoff: pause web video + flush progress BEFORE opening desktop/external player
   const handleHandoff = useCallback(
     (mode: "copy" | ExternalPlayer) => {
+      requestedPause.current = null;
+      setPauseHint(false);
       if (mode !== "copy" && videoRef.current && !videoRef.current.paused) {
         videoRef.current.pause();
       }
@@ -1034,17 +1044,18 @@ export function CinemaWebPlayer({
       const v = videoRef.current;
       if (!v) return;
       const key = e.key.toLowerCase();
-      if (key === " ") {
-        if (target?.closest("button, a, select, [role='slider'], [data-radix-popper-content-wrapper]")) {
+      if (key === " " || key === "k") {
+        if (e.altKey || e.ctrlKey || e.metaKey ||
+            (key === " " && target?.closest("button, a, select, [role='slider'], [data-radix-popper-content-wrapper]"))) {
           return;
         }
         e.preventDefault();
+        if (e.repeat) return;
         if (v.paused) void v.play().catch(() => undefined);
-        else v.pause();
-      } else if (key === "k") {
-        e.preventDefault();
-        if (v.paused) void v.play().catch(() => undefined);
-        else v.pause();
+        else {
+          requestedPause.current = v;
+          v.pause();
+        }
       } else if (key === "arrowleft") {
         e.preventDefault();
         v.currentTime = Math.max(0, v.currentTime - 5);
@@ -1234,6 +1245,8 @@ export function CinemaWebPlayer({
             }}
             onDurationChange={e => { if (!revokedRef.current) stopForPreview(e.currentTarget); }}
             onPlay={() => {
+              requestedPause.current = null;
+              setPauseHint(false);
               if (hold.current) { videoRef.current?.pause(); return; }
               if (!pendingSourceSwitchRef.current) setShouldAutoPlay(true);
               setAutoAdvanceCountdown(null);
@@ -1246,6 +1259,8 @@ export function CinemaWebPlayer({
               setAutoAdvanceCountdown(null);
             }}
             onSeeking={() => {
+              requestedPause.current = null;
+              setPauseHint(false);
               setAutoAdvanceCountdown(null);
             }}
             onSeeked={() => {
@@ -1276,10 +1291,18 @@ export function CinemaWebPlayer({
               sendProgress("timeupdate");
             }}
             onPause={() => {
+              const v = videoRef.current;
+              const requested = requestedPause.current;
+              requestedPause.current = null;
+              setPauseHint(!!v && v === requested && v.paused && !v.ended && !v.seeking && !v.error &&
+                !isDemo && !errorBanner && !hold.current && !revokedRef.current && !pendingSourceSwitchRef.current &&
+                startedRef.current && readyToSyncRef.current && isMeaningfulResumePosition(v.currentTime, v.duration));
               setControlsVisible(true);
               sendProgress("pause");
             }}
             onEnded={() => {
+              requestedPause.current = null;
+              setPauseHint(false);
               if (hold.current || (videoRef.current && stopForPreview(videoRef.current))) return;
               setControlsVisible(true);
               sendProgress("ended");
@@ -1288,6 +1311,8 @@ export function CinemaWebPlayer({
               }
             }}
             onError={(e) => {
+              requestedPause.current = null;
+              setPauseHint(false);
               if (hold.current) return;
               const code = e.currentTarget.error?.code;
               setControlsVisible(true);
@@ -1517,6 +1542,9 @@ export function CinemaWebPlayer({
               (controlsVisible || subtitleOpen) ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
+            <div className="m2-pause-hint" {...popoverEvents}>
+              <TrialHint kind="pause" visible={pauseHint && !errorBanner && !interruption && !isDemo} release={releaseForSync} />
+            </div>
             {/* Accessible Time Slider — >=32px pointer/touch hit target around sleek 4px track */}
             <TimeSlider.Root className="group/slider relative -mt-1.5 mb-1 flex h-8 w-full cursor-pointer touch-none items-center py-2">
               <TimeSlider.Track className="relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/slider:h-1.5">
@@ -1534,6 +1562,7 @@ export function CinemaWebPlayer({
                       {...btnProps}
                       type="button"
                       aria-label={state.paused ? "播放" : "暂停"}
+                      onClickCapture={() => { requestedPause.current = state.paused ? null : videoRef.current; }}
                       className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-white hover:bg-white/15"
                     >
                       {state.paused ? <Play size={16} fill="currentColor" /> : <Pause size={16} fill="currentColor" />}
@@ -1902,7 +1931,7 @@ export function CinemaWebPlayer({
               </button>
             ) : null}
           </div>
-          {!isDemo && (errorBanner.kind !== "network" || errorBanner.restricted) && <PlaybackDownloads />}
+          {!isDemo && (errorBanner.kind !== "network" || errorBanner.restricted) && <PlaybackDownloads release={releaseForSync} />}
         </div>
       ) : null}
     </div>

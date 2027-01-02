@@ -3,7 +3,7 @@
 import { useRef, useState, type CSSProperties } from "react";
 import {
   ArrowUp,
-  ChevronDown,
+  ArrowRight,
   LockKeyhole,
   Maximize,
   Monitor,
@@ -11,12 +11,13 @@ import {
   ScanLine,
   Smartphone,
   Subtitles,
+  TvMinimal,
   Volume2,
 } from "lucide-react";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
 import { Button } from "../ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
-import { hostRequirement, PASS_PLANS, PASS_PRICING } from "./sync-payment";
+import { PASS_PLANS, TRIAL_SETUP, TRIAL_TITLE } from "./sync-payment";
 import type { DeviceSummary } from "../../lib/sync/device-summary";
 
 function asset(file: string) {
@@ -24,6 +25,16 @@ function asset(file: string) {
 }
 
 const { month, year } = PASS_PLANS;
+
+export function TrialIntro() {
+  return <>在外用手机跟 Cue 说声想看什么，回家打开电视已经连同双语字幕准备好了。<span className="block">新用户直接免费体验 7 天，不用先付钱，到期绝不自动扣费。</span></>;
+}
+
+export function TrialTerms({ limit }: { limit: number }) {
+  const pricing = `¥${month.priceYuan}/月 · ¥${year.priceYuan}/首发年`;
+  return <>1 台主机（电脑或 NAS）＋ 最多 {Math.max(0, limit - 1)} 台观影设备 · 体验满意后再按需购买时长<span className="inline-block">（{pricing}，微信 / 支付宝一次付清）</span>；不买也不影响本机永久免费使用。</>;
+}
+
 const drives = [
   ["115", asset("pan115.svg")],
   ["夸克", asset("quark.svg")],
@@ -224,6 +235,10 @@ function DeviceSet({ scene, seconds }: { scene: Scene; seconds: number }) {
   );
 }
 
+export function LivingRoom() {
+  return <DeviceSet scene={scenes[3]} seconds={5430} />;
+}
+
 function SyncStage() {
   const [value, setValue] = useState("watch");
   const [seconds, seek] = useState(4092);
@@ -268,7 +283,7 @@ function SyncStage() {
             )}
             {scene.key === "tv" && (
               <p className="sx-detail-line">
-                在主机上选「添加电视」，输入电视显示的 <span className="sx-unit">8 位字母短码</span>
+                在主机上选「连接客厅电视」，输入电视显示的 <span className="sx-unit">8 位字母短码</span>
                 ，核对名称和数字后批准连接。
               </p>
             )}
@@ -367,18 +382,15 @@ function Joining() {
           <div>
             <b>用邮箱验证</b>
             <p>
-              在电脑或 NAS 上用邮箱注册或登录。确认主机和每个网盘的共享范围。
+              填个邮箱直接免费试 7 天，不用先付钱。
             </p>
           </div>
         </li>
         <li>
           <span>02</span>
           <div>
-            <b>选时长开通</b>
-            <p>
-              月卡或首发年卡，<span>付款后回到巡影，完成主机设置。</span>
-              <span>已有通行证可直接使用。</span>
-            </p>
+            <b>把本机设为影院主机</b>
+            <p>{TRIAL_SETUP}</p>
           </div>
         </li>
         <li>
@@ -402,12 +414,14 @@ export function SyncShowcase({
   disabled,
   onEmail,
   onScan,
+  onTv,
 }: {
   surface: DeviceSummary["surface"];
   limit: number;
   disabled: boolean;
   onEmail: () => void;
   onScan: () => void;
+  onTv: () => void;
 }) {
   const viewers = Math.max(0, limit - 1);
   const cta = useRef<HTMLButtonElement>(null);
@@ -431,21 +445,25 @@ export function SyncShowcase({
   return (
     <section className="sx" aria-label="多端同步" id="sync-pass">
       <header className="sx-intro">
-        <h2>一座影院，不止一块屏幕。</h2>
-        <p className="sx-lede">同步通行证 {PASS_PRICING}，不自动续费。<br />{hostRequirement(limit)}</p>
-        <Button ref={cta} size="sm" className="sx-email" disabled={disabled} onClick={onEmail}>
-          用邮箱开通或登录
-        </Button>
+        <h2>{TRIAL_TITLE}</h2>
+        <p className="sx-lede"><TrialIntro /></p>
+        <div className="sx-entrances">
+          <Button ref={cta} className="sx-email" disabled={disabled} onClick={onEmail}>
+            免费体验 7 天<ArrowRight size={17} aria-hidden />
+          </Button>
+          <Button variant="secondary" disabled={disabled} onClick={onTv}>
+            <TvMinimal size={17} aria-hidden />连接客厅电视
+          </Button>
+          <button type="button" disabled={disabled} onClick={onEmail}>已有账号登录</button>
+        </div>
       </header>
       <SyncStage />
       <div className="sx-reading">
-        <a className="sx-quote" href="#price">
-          最多 {limit} 台设备 <i /> ¥{month.priceYuan} / 月 <i /> ¥{year.priceYuan} / 首发年 <ChevronDown size={15} />
-        </a>
+        <a className="sx-quote" href="#price"><TrialTerms limit={limit} /></a>
         <section className="sx-stream" aria-labelledby="stream-title">
           <h3 id="stream-title">在家或出门，都直连原盘。</h3>
           <p>
-            七大网盘组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放。<wbr />
+            主机支持七大网盘。组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放各自支持的网盘。<wbr />
             <strong>巡影不做公网中转。</strong>
           </p>
           <ul>
@@ -461,6 +479,7 @@ export function SyncShowcase({
         <Comparison viewers={viewers} />
         <section id="price" tabIndex={-1} className="sx-section sx-price" aria-labelledby="price-title">
           <h3 id="price-title">一次付清，不自动续费。</h3>
+          <p className="m2-pref-note">最多 {limit} 台设备</p>
           <div className="sx-prices">
             {[month, year].map(plan => (
               <div key={plan.label}>
@@ -480,7 +499,7 @@ export function SyncShowcase({
             网盘原片和本地片库不受影响。<span className="sx-unit">云端副本保留 <b>180 天</b>，</span>
             期间续费即可恢复。
           </p>
-          <Button className="mt-4" size="sm" disabled={disabled} onClick={onEmail}>用邮箱开通</Button>
+          <Button className="mt-4" size="sm" disabled={disabled} onClick={onEmail}>免费体验 7 天</Button>
         </section>
         <Joining />
         <footer className="sx-footer">
@@ -494,7 +513,7 @@ export function SyncShowcase({
               });
             }}
           >
-            回到开通入口 <ArrowUp size={15} />
+            回到顶部 <ArrowUp size={15} />
           </button>
         </footer>
       </div>

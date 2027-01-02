@@ -77,6 +77,11 @@ const guest: AccountView = { ...active, role: "viewer", mayRequestOwnDeletion: f
 const unjoinedHost: AccountView = { ...solo, phase: "account", accountState: "inactive", hasCinema: false, drives,
   online: true, mayBill: true, mayRequestOwnDeletion: true, email: active.email! };
 const paidHost: AccountView = { ...unjoinedHost, accountState: "needs_host", passEnd: now + 365 * 86_400_000 };
+const trialEndsAt = now + 7 * 86_400_000;
+const trialHost: AccountView = { ...paidHost, trialEndsAt, passEnd: trialEndsAt };
+const trialMounted: AccountView = { ...active, trialEndsAt, passEnd: trialEndsAt };
+const trialUploading: AccountView = { ...trialMounted, phase: "preparing", preparingActive: true,
+  access: { view: "locked", cause: "needs-host" } };
 const checkout = "https://sync.mediaryscout.app/checkout?plan=year#t=" + "d".repeat(43);
 const render = (s: AccountView, child?: ReactNode) => renderToStaticMarkup(createElement(CinemaAccountProvider,
   { initial: deviceSummary(s), children: child ?? createElement(SyncPanel, { initialStatus: s }) }));
@@ -320,7 +325,7 @@ describe("v2 account and device controls", () => {
       .toContain("需要更新客户端后继续同步");
     const login = render({ ...solo, upgradeRequired: true });
     expect(login).toContain("需要更新客户端后继续同步");
-    expect(login).toContain("用邮箱开通或登录");
+    expect(login).toContain("已有账号登录");
     const expiredUpgrading = { ...active, upgradeRequired: true, online: false, hostExpired: true,
       access: { view: "solo" as const, scope: "current-host" as const, cloud: false as const } };
     const expiredHtml = render(expiredUpgrading);
@@ -352,64 +357,73 @@ describe("v2 account and device controls", () => {
   });
   it("offers local and email (without desktop webcam scan) on first desktop launch", () => {
     const html = render(solo, createElement(CinemaWelcome, { desktop: true }));
-    expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(2);
-    expect(html).toMatch(/在这台电脑上开始.*登录已有账号/);
+    expect(html.match(/class="m2-cinema-choice"/g)).toHaveLength(3);
+    expect(html).toMatch(/先用这台电脑.*免费体验 7 天多端同步.*登录已有影院账号/);
+    expect(html).toContain("连接客厅电视");
+    expect(html).toContain("合上电脑，躺回沙发接着看。");
     expect(html).not.toContain("连接已有影院");
   });
   it("has standalone choices and no remote fetch, status dot or untrusted invitation input", () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     const html = render(solo);
-    expect(html.match(/用邮箱开通或登录/g)).toHaveLength(1);
-    expect(html).toContain(">用邮箱开通或登录</button>");
+    expect(html).toContain("合上电脑，躺回沙发接着看。");
+    expect(html.replace(/<[^>]+>/g, "")).toContain("在外用手机跟 Cue 说声想看什么，回家打开电视已经连同双语字幕准备好了。新用户直接免费体验 7 天，不用先付钱，到期绝不自动扣费。");
+    expect(html).toMatch(/免费体验 7 天.*连接客厅电视.*已有账号登录/);
     expect(html).not.toContain("扫码加入家里的影院");
     expect(html).not.toMatch(/MS1-|邀请码|自建|恢复密钥|同步服务地址|m2-device-warning|登录已有账号|开通多端同步|夸克、UC 仅/);
     expect(html.match(/role="tab"/g)).toHaveLength(4);
     for (const text of [
       "接着看", "片库与追更", "Cue 记得你", "客厅电视", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
-      "115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "七大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
+      "115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "七大网盘", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
     ]) {
       expect(html).toContain(text);
     }
     const nas = render({ ...solo, surface: "nas" });
     for (const showcase of [html, nas]) {
-      const intro = showcase.slice(0, showcase.indexOf("用邮箱开通或登录"));
-      expect(intro).toContain("¥10/月 · ¥68/年");
+      const intro = showcase.slice(0, showcase.indexOf("sx-stream"));
+      expect(intro.replace(/<[^>]+>/g, "")).toContain("1 台主机（电脑或 NAS）＋ 最多 4 台观影设备 · 体验满意后再按需购买时长（¥10/月 · ¥68/首发年，微信 / 支付宝一次付清）；不买也不影响本机永久免费使用。");
       expect(intro).toContain("1 台主机（电脑或 NAS）");
       expect(intro).toContain("最多 4 台观影设备");
       expect(showcase).not.toMatch(/自动开通|连接已有影院/);
       expect(showcase.replace(/<[^>]+>/g, "")).toContain("手机或平板可扫描主机「影院设备」里的二维码，或用同一邮箱登录；另一台电脑用邮箱登录；客厅电视用短码连接。");
     }
-    expect(nas.match(/用邮箱开通或登录/g)).toHaveLength(1);
+    expect(nas.match(/已有账号登录/g)).toHaveLength(1);
     expect(nas).not.toContain("扫码加入家里的影院");
     const mobile = render({ ...solo, surface: "mobile" });
     expect(mobile).toContain("扫码加入家里的影院");
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it.each(["desktop", "nas", "mobile"] as const)("explains requirements before OTP on %s", surface => {
+  it.each(["desktop", "nas", "mobile"] as const)("explains requirements before OTP on %s", async surface => {
     const state = { ...solo, surface };
     const email = renderScreen(state, "email");
-    const { draw } = dialogSession(state, "email");
+    const { draw, api } = dialogSession(state, "email");
     const menu = draw(() => CinemaDevices({ visible: true, toggle: vi.fn() }));
     const intro = findControl(menu, p => p.className === "m2-devices-intro");
     const copy = renderToStaticMarkup(intro.children as ReactNode);
-    for (const text of [email, copy]) {
-      expect(text).not.toContain("自动开通");
-      expect(text).toContain("电脑或 NAS");
-      if (surface === "mobile") {
-        expect(text).not.toMatch(/¥|通行证|开通|支付/);
-      } else {
-        expect(text).toContain("¥10/月 · ¥68/年");
-        expect(text).toContain("1 台主机");
-        expect(text).toContain("最多 4 台观影设备");
-      }
+    expect(email + copy).not.toContain("自动开通");
+    if (surface === "mobile") {
+      expect(email + copy).not.toMatch(/¥|通行证|开通|支付|免费试/);
+      expect(copy).toContain("电脑或 NAS");
+    } else {
+      expect(email).toContain("用邮箱开启多端同步");
+      expect(email).toContain("新用户验证邮箱即自动开启 7 天多端同步体验，不用先付钱；已有账号直接登录即可。");
+      const tv = renderScreen(state, "setup-tv");
+      expect(tv).toContain("先用邮箱把这台电脑（或 NAS）设为影院主机，接着就能输入电视上的 8 位短码。首次使用直接免费体验 7 天，不用先付钱。");
+      expect(email + tv + renderScreen(trialHost, "consent")).not.toMatch(/¥|月卡|年卡|验证后再付款|绑卡|结账|通行证|支付/);
+      expect(email).not.toContain("台观影设备");
+      expect(copy).toContain("换到手机或客厅电视接着看");
+      expect(copy).toContain("填个邮箱直接免费试 7 天，不用先付钱。");
+      expect(copy).toContain("免费体验 7 天");
+      await fireControl(findControl(menu, p => p["aria-label"] === "连接客厅电视"), "onClick");
+      expect(api.open).toHaveBeenCalledWith("setup-tv", null);
     }
   });
 
   it("derives showcase capacity copy from the supplied device limit", () => {
     const html = renderToStaticMarkup(createElement(SyncShowcase, {
-      surface: "desktop", limit: 7, disabled: false, onEmail: vi.fn(), onScan: vi.fn(),
+      surface: "desktop", limit: 7, disabled: false, onEmail: vi.fn(), onScan: vi.fn(), onTv: vi.fn(),
     }));
     expect(html).toContain("最多 7 台设备");
     expect(html).toContain("最多 6 台观影设备");
@@ -624,7 +638,7 @@ describe("v2 account and device controls", () => {
       state: "running" as const, key: "job", title: "订单详情", op: "track" as const, since: now, requestedByLabel: null, executorLabel: null,
     }] };
     const html = render(state);
-    expect(html).toMatch(/<h2[^>]*>多端同步<\/h2>.*影院设备.*4 \/ 5.*立即同步.*书房电脑.*添加电视.*快捷登录/);
+    expect(html).toMatch(/<h2[^>]*>多端同步<\/h2>.*影院设备.*4 \/ 5.*立即同步.*书房电脑.*连接客厅电视.*快捷登录/);
     expect(html).toMatch(/共享与隐私.*网盘共享.*数据与隐私.*管理影院.*同步通行证 · 有效至/);
     expect(html).not.toContain("跨设备获取队列");
     expect(html).toContain("正在负责追更");
@@ -634,7 +648,7 @@ describe("v2 account and device controls", () => {
     expect(render({ ...state, orders: [] })).not.toContain("跨设备获取队列");
     expect(render({ ...state, passEnd: now + 7 * 86_400_000 })).toContain("还剩 7 天");
     expect(render({ ...state, draining: true })).toContain("取消移交");
-    expect(render({ ...state, draining: true })).not.toMatch(/添加电视|快捷登录/);
+    expect(render({ ...state, draining: true })).not.toMatch(/连接客厅电视|快捷登录/);
     const manager = renderScreen(state, "account");
     for (const text of ["管理影院", "test@example.org", "同步通行证", "有效至", "续费", "设备席位", "退出同步组", "清空云端数据", "注销账号"]) {
       expect(manager).toContain(text);
@@ -650,11 +664,11 @@ describe("v2 account and device controls", () => {
   it("separates historical records, capacity, and recovery actions", () => {
     const html = render(active);
     for (const text of ["5 / 5", "近期活跃", "在线", "昨天在线", "状态未知", "替换电视"]) expect(html).toContain(text);
-    expect(html).not.toMatch(/快捷登录|添加电视/);
+    expect(html).not.toMatch(/快捷登录|连接客厅电视/);
     expect(render({ ...active, devices: [] })).toMatch(/0 \/ 5.*暂无设备/);
     const offline = render({ ...active, online: false });
     expect(offline).toMatch(/上次同步.*重新检查状态.*上次的设备记录/);
-    expect(offline).not.toMatch(/>在线<|>近期活跃<|>昨天在线<|立即同步|快捷登录|添加电视|还剩|>续费</);
+    expect(offline).not.toMatch(/>在线<|>近期活跃<|>昨天在线<|立即同步|快捷登录|连接客厅电视|还剩|>续费</);
     expect(render({ ...active, deletionPending: true, remoteReleasePending: true })).toMatch(/查看注销清理进度.*尚未确认远端席位释放/);
   });
   it("R1.07 keeps a live host online while another device changes presence and the roster refresh is in flight", () => {
@@ -689,7 +703,7 @@ describe("v2 account and device controls", () => {
   });
   it("R1.06 keeps both pairing entries on a four-seat host but requires an owner check before showing invitations", () => {
     const host = { ...active, devices: active.devices!.slice(0, 4), mayRequestOwnDeletion: false, mayBill: false, needsEmail: true };
-    expect(render(host)).toMatch(/添加电视.*快捷登录/);
+    expect(render(host)).toMatch(/连接客厅电视.*快捷登录/);
     expect(deviceSummary(host).canIssue).toBe(false);
     for (const screen of ["quick", "tv"] as const) {
       const html = renderScreen(host, screen);
@@ -773,6 +787,190 @@ describe("v2 account and device controls", () => {
     await submitSyncRequest({ op: "revoke-quick" });
     expect(fetch).toHaveBeenCalledWith("/api/sync/v2", expect.objectContaining({ method: "DELETE", keepalive: true }));
     expect(syncError("hidden@example.org")).not.toContain("@");
+  });
+});
+
+describe("trial handoff", () => {
+  it.each([168, 49, 48, 24, 2])("shows trial status with %i hours left and only warns in the last 48", hours => {
+    const end = now + hours * 3_600_000;
+    const status = { ...trialMounted, passEnd: end, trialEndsAt: end };
+    const panel = render(status);
+    const topbar = render(status, createElement(CinemaDevices, { visible: false, toggle: vi.fn() }));
+    expect(topbar.includes("m2-device-warning")).toBe(hours <= 48);
+    const { draw } = dialogSession(status, "account");
+    const menu = draw(() => CinemaDevices({ visible: true, toggle: vi.fn() }));
+    const row = findControl(menu, p => typeof p.className === "string" && p.className.includes("m2-trial-status"));
+    for (const html of [panel, renderToStaticMarkup(row.children as ReactNode)]) {
+      expect(html).toContain(hours > 48 ? "免费体验中 · 还剩 " + Math.ceil(hours / 24) + " 天" :
+        hours < 24 ? "免费体验将在今天" : "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延");
+      expect(html).toContain("购买时长");
+      expect(html).not.toMatch(/剩 0 天|前往续费/);
+    }
+  });
+  it("offers host setup and direct TV access for an unmounted trial", () => {
+    const page = render(trialHost);
+    expect(page).toMatch(/7 天免费体验已开启.*确认一下哪些网盘要在设备间共用，手机和电视就能连进来了。.*把本机设为影院主机.*连接客厅电视/);
+    expect(page).not.toContain("无需再次付款");
+  });
+  it.each([trialHost, trialUploading, trialMounted])("continues TV setup from $phase, including a full roster", status => {
+    const html = renderScreen(status, "setup-tv");
+    if (status.phase === "account") {
+      expect(html).toContain("7 天免费体验已开启");
+      expect(html).toContain("勾选允许电视直连播放的网盘，设为影院主机后马上就能配对电视。");
+      expect(html).toContain("设为主机并继续连电视");
+    } else if (status.phase === "preparing") {
+      expect(html).toContain("正在把片库准备好…");
+      expect(html).toContain('role="progressbar"');
+    } else {
+      expect(html).toContain("输入电视上的 8 位短码");
+      expect(html).toContain('id="tv-code"');
+    }
+  });
+
+  it.each([solo, guest, { ...trialMounted, online: false }, { ...trialMounted, mayRequestOwnDeletion: false },
+    { ...trialMounted, draining: true }, { ...trialMounted, surface: "mobile" as const }])(
+    "keeps pairing gated for $role on $surface", status => {
+      const html = renderScreen(status, "setup-tv");
+      expect(html).not.toContain('id="tv-code"');
+      if (status.surface === "mobile") expect(html).not.toMatch(/体验|通行证|¥/);
+    });
+
+  async function login(next: AccountView, screen: SyncScreen = "setup-tv") {
+    const flow = dialogSession(solo, screen);
+    const { draw, run, update } = flow;
+    run.mockResolvedValueOnce(solo).mockImplementationOnce(async () => update(next));
+    if (next.enabled) run.mockImplementationOnce(async () => update(next));
+    await fireControl(findControl(draw(), p => p.id === "cinema-email"), "onChange", { currentTarget: { value: "test@example.org" } });
+    await fireControl(findControl(draw(), p => !!p.onSubmit), "onSubmit", { preventDefault() {} });
+    await fireControl(findControl(draw(), p => !!p.onVerify), "onVerify", "123456");
+    return flow;
+  }
+  it.each([trialUploading, trialMounted])("keeps TV intent through verify, explicit sharing and $phase", async initial => {
+    const { draw, api, run, update } = await login(trialHost);
+    expect(findControl(draw(), p => p.children === "设为主机并继续连电视").disabled).toBe(true);
+    await fireControl(findControl(draw(), p => p.type === "checkbox"), "onChange", { currentTarget: { checked: true } });
+    run.mockImplementationOnce(async () => update(initial));
+    await fireControl(findControl(draw(), p => p.children === "设为主机并继续连电视"), "onClick");
+    expect(run.mock.calls.map(([action]) => action.op)).toEqual(["send", "verify", "start"]);
+    expect(run.mock.calls.at(-1)?.[0]).toMatchObject({ driveModes: { "drive-4": "local_override" } });
+    if (initial.phase === "preparing") {
+      expect(findControl(draw(), p => !!p.title).title).toBe("正在把片库准备好…");
+      update({ ...initial, preparingActive: false });
+      run.mockImplementationOnce(async () => update(trialMounted));
+      await fireControl(findControl(draw(), p => p.children === "继续完成上传"), "onClick");
+    }
+    expect(findControl(draw(), p => !!p.verify)).toBeTruthy();
+    expect(api.close).not.toHaveBeenCalled();
+    expect(api.open).not.toHaveBeenCalled();
+  });
+  it("groups the eight letters like the TV and submits only the normalized short code", async () => {
+    const { run, draw } = dialogSession(trialMounted, "setup-tv");
+    const step = () => draw(() => TvPairingDialog({ verify: vi.fn() }));
+    await fireControl(findControl(step(), p => p.id === "tv-code"), "onChange", { currentTarget: { value: "bcdf-ghjk" } });
+    expect(findControl(step(), p => p.id === "tv-code").value).toBe("BCDF GHJK");
+    await fireControl(findControl(step(), p => p.id === "tv-lookup"), "onSubmit", { preventDefault() {} });
+    expect(run).toHaveBeenCalledWith({ op: "tv-preview", userCode: "BCDFGHJK" });
+  });
+  it("keeps the same TV flow when owner re-verification yields a mounted host", async () => {
+    const { draw, api } = await login(trialMounted);
+    expect(findControl(draw(), p => !!p.verify)).toBeTruthy();
+    expect(api.close).not.toHaveBeenCalled();
+  });
+  it.each(["setup-tv", "email"] as const)("explains a used trial and asks before payment or sharing via %s", async screen => {
+    const { draw, api, run } = await login({ ...unjoinedHost, passEnd: 0 }, screen);
+    const html = renderToStaticMarkup(createElement(Dialog, { open: true }, draw()));
+    expect(html).toContain("这台设备或邮箱已经体验过 7 天多端同步啦。本机所有功能依然永久免费；想继续连手机和电视，购买同步时长就能立刻接着用。");
+    expect(html).toContain("前往浏览器支付");
+    expect(html).not.toContain('role="alert"');
+    expect(run.mock.calls.map(([action]) => action.op)).toEqual(["send", "verify"]);
+    expect(api.close).not.toHaveBeenCalled();
+  });
+  it("continues from a used trial through payment verification, fresh consent and TV pairing", async () => {
+    const tab = { location: { replace: vi.fn() }, opener: {}, closed: false };
+    vi.stubGlobal("window", { open: vi.fn(() => tab) });
+    const inactive = { ...unjoinedHost, passEnd: 0 };
+    const { draw, api, run, update } = await login(inactive);
+    run.mockResolvedValueOnce({ ...inactive, checkout, checkoutPassEnd: 0 })
+      .mockImplementationOnce(async () => update(paidHost))
+      .mockImplementationOnce(async () => update(active));
+    await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+    expect(tab.location.replace).toHaveBeenCalledExactlyOnceWith(checkout);
+    await fireControl(findControl(draw(), p => p.children === "我已付款，检查状态"), "onClick");
+    expect(findControl(draw(), p => p.children === "设为主机并继续连电视").disabled).toBe(true);
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["send", "verify", "checkout", "check"]);
+    await fireControl(findControl(draw(), p => p.type === "checkbox"), "onChange", { currentTarget: { checked: true } });
+    await fireControl(findControl(draw(), p => p.children === "设为主机并继续连电视"), "onClick");
+    expect(findControl(draw(), p => !!p.verify)).toBeTruthy();
+    expect(api.close).not.toHaveBeenCalled();
+    expect(api.open).not.toHaveBeenCalled();
+  });
+  it("retains the TV sheet through real OTP, host partition changes and a ready lease", async () => {
+    const { managedFixture } = await import("../../lib/sync/test-worker");
+    const test = await managedFixture();
+    try {
+      const { f } = test;
+      f.state.passEnd = f.clock.now + 7 * 86_400_000;
+      test.transport.mockImplementation(async (url, init) => {
+        const res = await f.transport(url, init);
+        if (!res.ok || !/\/(otp\/verify|me)$/.test(String(url))) return res;
+        return Response.json({ ...await res.json(), trialEndsAt: f.state.passEnd });
+      });
+      const { s } = test.device("nas");
+      const before = await s.accountView();
+      const { draw, api, run, update } = dialogSession(before, "setup-tv");
+      run.mockImplementation(async action => {
+        const reply = action.op === "read" ? undefined : await s.action(action, api.summary.scope);
+        return update(await s.accountView(reply));
+      });
+      await fireControl(findControl(draw(), p => p.id === "cinema-email"), "onChange", { currentTarget: { value: test.address } });
+      await fireControl(findControl(draw(), p => !!p.onSubmit), "onSubmit", { preventDefault() {} });
+      await run.mock.results.at(-1)!.value;
+      await fireControl(findControl(draw(), p => !!p.onVerify), "onVerify", test.code());
+      await run.mock.results.at(-1)!.value;
+      const owner = api.summary.scope;
+      expect(owner).not.toBe(before.scope);
+      expect(findControl(draw(), p => !!p.title).title).toBe("7 天免费体验已开启");
+      await fireControl(findControl(draw(), p => p.type === "checkbox"), "onChange", { currentTarget: { checked: true } });
+      await fireControl(findControl(draw(), p => p.children === "设为主机并继续连电视"), "onClick");
+      await run.mock.results.at(-1)!.value;
+      expect(api.summary.scope).not.toBe(owner);
+      expect(api.summary).toMatchObject({ phase: "mounted", canAddTv: true, holder: true, trialEndsAt: f.state.passEnd });
+      expect(findControl(draw(), p => !!p.verify)).toBeTruthy();
+      expect(run.mock.calls.map(([a]) => a.op)).toEqual(["send", "verify", "start"]);
+      expect(api.close).not.toHaveBeenCalled();
+      expect(api.open).not.toHaveBeenCalled();
+    } finally { await test.close(); }
+  });
+  it("leaves Welcome only after the newly mounted host has finished pairing or closed the TV sheet", () => {
+    const replace = vi.fn();
+    vi.stubGlobal("window", { location: { replace } });
+    const { api, draw } = dialogSession(trialMounted, "setup-tv");
+    vi.spyOn(React, "useId").mockReturnValue("telemetry");
+    vi.spyOn(React, "useTransition").mockReturnValue([false, vi.fn()]);
+    const effects: React.EffectCallback[] = [];
+    vi.mocked(React.useEffect).mockImplementation(fn => { effects.push(fn); });
+    const renderWelcome = () => {
+      draw(() => CinemaWelcome({ desktop: true }));
+      effects.splice(0).forEach(effect => effect());
+    };
+    renderWelcome();
+    expect(replace).not.toHaveBeenCalled();
+    api.screen = null;
+    renderWelcome();
+    expect(replace).toHaveBeenCalledExactlyOnceWith("/");
+  });
+  it("lets a verified trial holder buy time from Manage Cinema", async () => {
+    const { api, draw } = dialogSession(trialMounted, "account");
+    const manage = draw(() => ManageCinema({ s: api.summary }));
+    const action = findControl(manage, p => p.id === "sync-account-checkout");
+    expect(action.children).toBe("购买时长");
+    await fireControl(action, "onClick");
+    expect(api.open).toHaveBeenCalledWith("checkout");
+  });
+  it("describes extension only while the current pass is a trial", () => {
+    const message = "现在购买时长，剩下的免费体验时间会一秒不少地顺延上去。";
+    expect(renderScreen(trialMounted, "checkout")).toContain(message);
+    expect(renderScreen({ ...active, trialEndsAt }, "checkout")).not.toContain(message);
   });
 });
 
@@ -1080,9 +1278,9 @@ it("keeps TV approval available at capacity and reuses the same TV without a rep
   const html = render(view);
   expect(html).toContain("替换电视");
   expect(html).not.toContain("快捷登录");
-  expect(render(guest)).not.toContain("添加电视");
-  expect(render({ ...view, surface: "mobile" })).not.toContain("添加电视");
-  expect(render({ ...view, draining: true })).not.toContain("添加电视");
+  expect(render(guest)).not.toContain("连接客厅电视");
+  expect(render({ ...view, surface: "mobile" })).not.toContain("连接客厅电视");
+  expect(render({ ...view, draining: true })).not.toContain("连接客厅电视");
   expect(deviceSummary(view)).toMatchObject({ canAddTv: true, canIssue: false });
   expect(buildRoster(view).group.devices.at(-1)).toMatchObject({ platformKind: "tv", canAcquire: false, role: "follower" });
   const p: TvPairingPreview = { pairId: "p".repeat(43), deviceName: "客厅电视", checkDigits: "0042",

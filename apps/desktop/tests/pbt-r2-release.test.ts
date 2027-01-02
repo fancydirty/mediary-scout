@@ -119,5 +119,20 @@ it("P5.7 cannot publish on tag push or bypass either desktop build", () => {
   expect(dryRunIdx).toBeGreaterThanOrEqual(0);
   expect(checkIdx).toBeGreaterThan(dryRunIdx);
   expect(uploadIdx).toBeGreaterThan(checkIdx);
+  // Exercise the same APK gate in a dry run, an R2-only publish, and a
+  // public release. A GitHub-only condition would leave latest.json exposed.
+  const apkIdx = workflow.jobs.release.steps.findIndex((step: { run?: string }) => step.run?.includes("APKSIGNER="));
+  expect(apkIdx).toBeGreaterThan(checkIdx);
+  expect(apkIdx).toBeLessThan(uploadIdx);
+  const gate = workflow.jobs.release.steps[apkIdx];
+  expect(gate.if).toBeUndefined();
+  expect(gate["continue-on-error"]).toBeUndefined();
+  expect(gate.run).toContain("set -euo pipefail");
+  expect(gate.run).toContain("mobile/Mediary-Android-arm64.apk tv/Mediary-TV.apk");
+  expect(gate.run).toContain("manifest.json");
+  expect(gate.run).toContain("sha256sum --check SHA256SUMS.txt");
+  expect(gate.run).toContain("verify --print-certs --verbose");
+  expect(gate.run).toContain("Android Debug");
+  expect(gate.env.EXPECTED_CERT_SHA256).toContain("MEDIARY_ANDROID_CERT_SHA256");
   expect(workflow.jobs.release.steps[dryRunIdx].if).toBeUndefined();
 });

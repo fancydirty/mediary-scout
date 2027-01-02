@@ -8,7 +8,7 @@
 
 import { parseGuangYaShareUrl } from "../guangya-client.js";
 import { parsePan115ShareUrl } from "../storage-115-executor.js";
-import { classifyDriveBlock } from "./transfer-block.js";
+import { classifyDriveBlock, isGuangYaRefreshTransient } from "./transfer-block.js";
 
 export type DeadLinkKind = "pan115" | "magnet" | "guangya";
 
@@ -122,7 +122,7 @@ export function deadLinkReason(
     return null;
   }
   const message = attempt.providerMessage ?? "";
-  if (classifyDriveBlock(message)) return null;
+  if (isGuangYaRefreshTransient(message) || classifyDriveBlock(message)) return null;
   if (kind === "guangya") {
     return attempt.status === "failed" && GUANGYA_DEATH_MESSAGE.test(message) ? message : null;
   }

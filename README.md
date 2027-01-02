@@ -13,16 +13,26 @@
   <a href="#安装与下载">📥 客户端直下</a> ·
   <a href="https://mediaryscout.app">🌐 官网</a> ·
   <a href="https://mediaryscout.app/#library">🔭 交互预览</a> ·
-  <a href="https://sync.mediaryscout.app/checkout">🎫 同步通行证</a>
+  <a href="#免费体验-7-天">📺 免费体验 7 天</a>
 </p>
 
-把 **115、夸克、UC、光鸭、123、天翼、PikPak** 七大网盘，变成一座由 **AI Agent 自动收片追更、四端原画直连开看** 的私人影院。
+把 **115、夸克、UC、光鸭、123、天翼、PikPak** 里的电影和剧集收进同一个片库。桌面版和 NAS 版都能自动找片、追更，本机永久免费，无需注册。
 
-传统找片工具只管往网盘塞文件不管播放，纯网盘播放器又得靠你手动到处找链接转存。巡影 2.0 把「AI 自动化管盘」和「跨设备原生观影」真正打通成完整闭环：说出想看的电影、剧集或番剧（哪怕只记得一段剧情），确认后由后台 **Agent** 自动联合你已连接的网盘检索片源、按画质与字幕偏好挑版本、转存进你自己的网盘并**读回真实目录核实验收**；连载新集定时自动巡检补齐，哪一集音画不对跟影伴 **Cue** 说一句就能只换这一集。文件落盘那一刻——**无需挂载 FUSE、无需生成 STRM、无需等待媒体库扫库**——打开电脑桌面端、安卓手机或客厅电视直接原画开播。
+**在外用手机跟 Cue 说声想看什么，回家打开电视已经连同双语字幕准备好了。** 只记得一段剧情也可以问。选好作品、确认交给 Cue 后，家里在线的影院主机会按你的画质和字幕偏好找片，转存到你自己的网盘，再读回目录核对文件。打开电视就能接着看，省去挂载、生成 STRM 和等待扫库的步骤。
 
 - **AI Agent 全自动收片、追更与单集换源**：影伴 **Cue** 支持公开网页实时联网查证排期、按剧情模糊找片与按需补查片源（问「有没有」只查不写盘，明确确认才动手交办）；不内置公共爬虫，但**自带搜源 Skill（`mediary-sources`）**——一键复制提示词交给 Claude Code / Codex 等 AI Agent，即可自动为你发现、构建并验收[资源连接器](docs/sources.md)，接好后由影院主机跨多盘联合寻源、按季定时巡检补缺集、自动对齐动漫民间季名与连续集号，并支持精确到单集的定向换源。
 - **四端原生原画直连播放**：Mac / Windows 桌面端内置独立原生 `mpv` 播放窗口（4K HDR / 杜比视界 / ASS 特效双语字幕）；Android 手机与 Android TV 客户端直接从网盘官方 CDN 拉流，不经第三方服务器中转；Docker 实例内置[虚拟 Emby 服务](docs/virtual-emby.md)（在「设置 → 播放」中开启「启用私人影院直连」后，即可支持网页直连播放，并接入 Infuse、VidHub、网易爆米花、Yamby 等播放器）。
-- **单机永久免费，多端按需同步**：电脑桌面端与 NAS Docker 单机功能永久免费。可选开通 **[多端同步（Mediary Sync）](https://sync.mediaryscout.app/checkout)**，不用手抄密钥，同一个邮箱即可让 **1 台影院主机 + 最多 4 台观影设备** 实时同步片库、播放进度、作品首选双语字幕、Cue 的偏好记忆与授权组内共用的网盘登录；在手机或另一台电脑上随时下单，家里的影院主机自动收片入库。
+- **把进度和字幕带到另一块屏幕**。在电脑上暂停，拿起手机或打开电视就能从同一秒接着看。多端同步还会带上片库、Cue 记住的口味偏好和你允许共用的网盘登录。
+
+### 免费体验 7 天
+
+1. [免费下载电脑客户端或在 NAS 部署 Docker](#安装与下载)。在「设置 → 多端同步」点「免费体验 7 天」，用邮箱收验证码。新用户验证邮箱即自动开启 7 天多端同步体验，不用先付钱；已有账号直接登录即可。
+2. 勾选允许共用的网盘，把这台电脑或 NAS 设为影院主机。想让 Cue 在你出门后继续找片、追更，记得让主机保持在线。
+3. 手机用同一邮箱登录，或扫主机「影院设备」里的二维码。想先连电视，也可以从欢迎页直接点「连接客厅电视」，按提示完成前两步、输入电视上的 8 位短码，再核对两端的 4 位数字。
+
+1 台主机（电脑或 NAS）＋ 最多 4 台观影设备 · 体验满意后再按需购买时长（¥10/月 · ¥68/首发年，微信 / 支付宝一次付清）；不买也不影响本机永久免费使用。
+
+同一邮箱或主机只可体验一次。月卡 30 天，首发年卡 365 天。体验期间购买时长，剩余时间会顺延。到期不自动扣费，本机找片、自动追更、桌面版 `mpv` 和 Docker [虚拟 Emby](docs/virtual-emby.md) 都照常免费使用。
 
 ---
 
@@ -54,7 +64,7 @@
 |---|---|---|
 | **macOS**（Apple 芯片，macOS 15+） | [**下载 `.dmg`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg) | Apple 公证签名，内置独立原生 `mpv` 窗口，支持后台静默验签更新 |
 | **Windows**（64 位 x64） | [**下载 `.exe`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe) | 内置独立原生 `mpv` 窗口（安装包未签名，SmartScreen 提示时点「仍要运行」） |
-| **Android 手机**（ARM64） | [**下载 `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | 观影设备客户端（登录同步账号或扫主机二维码接入影院），七盘直连 + 联网 Cue |
+| **Android 手机**（ARM64） | [**下载 `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | 用同一邮箱登录或扫主机二维码，支持 115、夸克、UC、光鸭、123、天翼直连和联网 Cue（手机端即将支持 PikPak） |
 | **Android TV 电视**（ARM64 / ARMv7） | [**下载 `.apk`**](https://updates.mediaryscout.app/tv/Mediary-TV.apk) | 客厅电视客户端（扫码或输入配对短码加入影院），遥控器选版、切字幕与直连播放 |
 
 > 历史版本归档于 [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases)。暂不提供 iOS 直装包；iPhone / iPad / Apple TV 用户可通过 Docker 主机的[内置虚拟 Emby](docs/virtual-emby.md) 搭配 Infuse、VidHub 或网易爆米花直连播放。
@@ -92,7 +102,7 @@ docker compose up -d
 | **数据存储** | 本地 SQLite | 容器内 PostgreSQL |
 | **播放体验** | 内置独立原生 `mpv` 播放窗口 | 开启[虚拟 Emby](docs/virtual-emby.md)后支持网页直连，并可接 Infuse / 爆米花 / VidHub |
 | **Agent 定时追更** | 运行期间按点巡检，唤醒自动合并补跑当日漏检 | 全天 24 小时自动巡检补缺集 |
-| **手机 / 电视 / 异地观看** | 开通[多端同步](https://sync.mediaryscout.app/checkout)后可作为影院主机，手机、电视与另一台电脑随时连入 | 局域网 / Tailscale / OpenTunnel 浏览器直连；开通多端同步后四端原生客户端无缝接入 |
+| **手机 / 电视 / 异地观看** | 在电脑上[免费体验 7 天](#免费体验-7-天)，让手机、电视和另一台电脑加入影院 | 可用局域网 / Tailscale / OpenTunnel 浏览器直连，也能用 NAS 做影院主机加入手机、电视和电脑 |
 
 ---
 

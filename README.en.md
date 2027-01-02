@@ -12,17 +12,25 @@
   <a href="#install--direct-downloads">📥 Direct Downloads</a> ·
   <a href="https://mediaryscout.app">🌐 Website</a> ·
   <a href="https://mediaryscout.app/#library">🔭 Interactive Preview</a> ·
-  <a href="https://sync.mediaryscout.app/checkout">🎫 Sync Pass</a> ·
+  <a href="#try-sync-free-for-7-days">📺 Try Sync free for 7 days</a> ·
   <a href="README.md">中文</a>
 </p>
 
-Turn **115, Quark, UC Drive, GuangYaPan, 123Pan, Tianyi, and PikPak** into an **AI-agent-automated, direct-play private cinema** across all your screens.
+Bring films and series from **115, Quark, UC Drive, GuangYaPan, 123Pan, Tianyi, and PikPak** into one library. The desktop and Docker apps are free to use on their own, with no Mediary account required.
 
-Traditional acquisition bots dump files onto cloud drives and leave playback to someone else; standalone cloud players expect you to hunt down and save every link by hand. Mediary 2.0 closes the entire loop: tell **Cue** what movie, series, or anime you want (even from a vague plot memory) and confirm — the background **Agent** searches across your connected drives, picks the best release for your quality and subtitle preferences, transfers it into your own cloud drive, and **reads back the live directory to verify arrival**. Airing seasons patrol automatically for missing episodes, and if one episode has bad audio sync you can ask Cue to replace just that episode. The moment a file lands — **with zero FUSE mounts, zero STRM generation, and zero library scan waits** — open the Desktop app, Android phone, or living-room Android TV and press play.
+**Ask Cue for a film from your phone while you're out. Pick it up on the living-room TV when you get home.** Even a scene you remember can help Cue identify the title. Once you confirm, your online host finds a version that matches your quality and subtitle preferences, saves it to your drive, and checks the actual files. You can start watching without mounting a drive, generating STRM files, or waiting for a library scan.
 
 - **End-to-end AI Agent acquisition, season patrol & single-episode replacement**: **Cue** researches release schedules, fuzzy plot clues, and on-demand candidates via live public web search (asking "is it out?" only checks without writing; explicit confirmation dispatches the job). Instead of bundling brittle public scrapers, Mediary ships a **built-in source-discovery Skill (`mediary-sources`)** — copy one prompt to Claude Code, Codex, or another AI Agent to automatically discover, build, wire up, and verify [a resource connector](docs/sources.md) on your cinema host, unlocking multi-drive search, scheduled season patrols, anime arc/episode alignment, and single-episode replacement.
 - **Direct native playback across four platforms**: macOS and Windows desktop apps bundle a standalone native `mpv` cinema window (4K HDR, Dolby Vision, ASS/bilingual subtitles); Android phone and Android TV clients stream directly from your drive's official CDN without server relays; Docker hosts include a built-in [Virtual Emby server](docs/virtual-emby.md) (enable **Direct Private Cinema** (`启用私人影院直连`) in **Settings → Playback** (`设置 → 播放`) for browser streaming and external players such as Infuse, VidHub, NetEase Filmly, and Yamby).
-- **Free standalone forever, optional multi-device sync**: standalone Desktop and Docker installations are free forever. Optionally enable **[Mediary Sync](https://sync.mediaryscout.app/checkout)** with email sign-in (no manual recovery keys to write down) to keep **1 cinema host + up to 4 viewing devices** in sync across your library, playback progress, preferred subtitles, Cue's taste memory, and drive credentials you explicitly share — queue a title from your phone outside, and your home cinema host acquires it automatically.
+- **Pick up where you paused.** Your library, playback position, preferred subtitles, and Cue's recommendations follow you across screens. You choose which drive logins to share.
+
+### Try Sync free for 7 days
+
+1. [Download the free desktop app or install Docker on your NAS](#install--direct-downloads). Open **Settings → Multi-device Sync** (`设置 → 多端同步`), choose **免费体验 7 天**, and verify your email. Eligible new users get seven days immediately, with no upfront payment or card required. Returning users can sign in with the same email.
+2. Choose which drives to share and set this computer or NAS as your cinema host. Keep it online so Cue can queue films and track new episodes while you're away.
+3. Sign in on your phone or scan the QR code in **Cinema Devices** (`影院设备`). To start with a TV, choose **连接客厅电视** on the welcome screen. The same window guides you through setup, then asks for the eight letters on your TV. Check that the four digits match on both screens before approving.
+
+One host can serve up to four viewing devices. Each email address or host qualifies for one trial. If you choose to continue, pay once with WeChat Pay or Alipay for 30 days (¥10) or 365 days (¥68 introductory price). Any trial time left carries over. There is no automatic renewal. Local search, episode tracking, desktop `mpv`, and Docker [Virtual Emby](docs/virtual-emby.md) stay free forever.
 
 ---
 
@@ -54,7 +62,7 @@ Traditional acquisition bots dump files onto cloud drives and leave playback to 
 |---|---|---|
 | **macOS** (Apple Silicon, macOS 15+) | [**Download `.dmg`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg) | Apple signed & notarized, bundled native `mpv` window, verified background updates |
 | **Windows** (64-bit x64) | [**Download `.exe`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe) | Bundled native `mpv` window (unsigned installer: click "Run anyway" if SmartScreen prompts) |
-| **Android Phone** (ARM64) | [**Download `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | Viewing client (sign in with your Sync email or scan host QR), direct 7-drive CDN playback + web-enabled Cue |
+| **Android Phone** (ARM64) | [**Download `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | Sign in by email or scan the host QR code for direct playback from supported cloud drives and web-enabled Cue. PikPak support is coming in a phone update. |
 | **Android TV** (ARM64 / ARMv7) | [**Download `.apk`**](https://updates.mediaryscout.app/tv/Mediary-TV.apk) | Living-room TV client (pair via QR or short code), D-pad edition switching, bilingual/ASS subtitles & direct playback |
 
 > Historical releases are archived on [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases). We do not currently ship a standalone iOS installer; on iPhone, iPad, and Apple TV, connect Infuse, VidHub, or NetEase Filmly to your Docker host's [built-in Virtual Emby](docs/virtual-emby.md) for direct playback.
@@ -92,7 +100,7 @@ Open `http://<host-lan-ip>:3000` (or your `WEB_PORT`) in your browser. Future up
 | **Database** | Local SQLite | Containerized PostgreSQL |
 | **Playback** | Bundled standalone native `mpv` window | Browser stream & external players after enabling [built-in Virtual Emby](docs/virtual-emby.md) |
 | **Agent scheduled tracking** | Runs scheduled checks while open; catches up missed slots on wake | 24/7 automated episode patrol |
-| **Phones / TV / Away from home** | Can act as your Cinema Host with [Mediary Sync](https://sync.mediaryscout.app/checkout) for phones, TV, and secondary computers | LAN / Tailscale / OpenTunnel web access + full 4-platform native client access with Mediary Sync |
+| **Phones / TV / Away from home** | [Try Sync free for 7 days](#try-sync-free-for-7-days) to connect phones, a TV, or another computer to your desktop host | LAN / Tailscale / OpenTunnel web access + full 4-platform native client access with Mediary Sync |
 
 ---
 

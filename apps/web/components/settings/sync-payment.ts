@@ -33,6 +33,15 @@ export const PASS_PLANS = {
 
 export const PASS_PRICING = `¥${PASS_PLANS.month.priceYuan}/月 · ¥${PASS_PLANS.year.priceYuan}/年`;
 
+export const TRIAL_TITLE = "合上电脑，躺回沙发接着看。";
+export const TRIAL_STARTED = "7 天免费体验已开启";
+export const TRIAL_SETUP = "确认一下哪些网盘要在设备间共用，手机和电视就能连进来了。";
+export const TRIAL_USED = "这台设备或邮箱已经体验过 7 天多端同步啦。本机所有功能依然永久免费；想继续连手机和电视，购买同步时长就能立刻接着用。";
+
+export function trialUsed(s: Pick<DeviceSummary, "surface" | "accountState" | "passEnd">) {
+  return s.surface !== "mobile" && s.accountState === "inactive" && s.passEnd === 0;
+}
+
 export function hostRequirement(limit: number) {
   return `需 1 台主机（电脑或 NAS），可连接最多 ${Math.max(0, limit - 1)} 台观影设备。`;
 }

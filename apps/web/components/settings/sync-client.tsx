@@ -2,13 +2,13 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { PRESENCE_ONLINE_WINDOW_MS } from "@media-track/workflow/sync";
-import { CLIENT_UPGRADE_MESSAGE, deviceSummary, newerSummary, type DeviceSummary } from "../../lib/sync/device-summary";
+import { CLIENT_UPGRADE_MESSAGE, deviceSummary, newerSummary, validTrialEnd, type DeviceSummary } from "../../lib/sync/device-summary";
 import type { AccountView, ManagedAction } from "../../lib/sync/v2-actions";
 import { useRouter } from "../../lib/use-router";
 import { hostPreference } from "../../lib/sync/host-links-client";
 import { canCreateHost } from "./sync-payment";
 
-export type SyncScreen = "email" | "scan" | "consent" | "resume-host" | "account" | "downloads" | "quick" | "tv" | "checkout" | "leave" | "retain" |
+export type SyncScreen = "email" | "scan" | "consent" | "resume-host" | "account" | "downloads" | "quick" | "tv" | "setup-tv" | "connect" | "checkout" | "leave" | "retain" |
   "switch" | "replace" | "wipe" | "delete" | "receipt" | "privacy" | "help" | "roster" | "sharing";
 export type RequestAction = ManagedAction | { op: "read" };
 export type Status = DeviceSummary | null | undefined;
@@ -46,6 +46,9 @@ export async function submitSyncRequest(action: RequestAction, scope?: string, o
     if (revoke && res.status === 204) return { ok: true, status: null };
     const data = await res.json();
     if (revoke || !res.ok || !data.ok || !data.status) return { ok: false, code: data.code ?? "sync_unavailable" };
+    if (data.status.surface === "mobile" || !data.status.mayRequestOwnDeletion || !validTrialEnd(data.status.trialEndsAt)) {
+      delete data.status.trialEndsAt;
+    }
     return { ok: true, status: data.status };
   }
   let abort: (() => void) | undefined;
@@ -324,6 +327,11 @@ export function CinemaAccountProvider({ initial, children }: { initial: Status; 
         return null;
       }
       if (!reply.status || (action.op === "read" && before && reply.status.scope !== before.scope)) return null;
+      // Pairing deliberately returns no control metadata. Only the very same
+      // owner and pass can reuse the trial label across this narrow response.
+      if ((action.op === "tv-preview" || action.op === "tv-decide") && live?.holder && live.scope === reply.status.scope &&
+          live.passEnd === reply.status.passEnd && live.trialEndsAt && reply.status.mayRequestOwnDeletion &&
+          reply.status.surface === live.surface) reply.status.trialEndsAt = live.trialEndsAt;
       const next = deviceSummary(reply.status);
       if (live && live.scope === next.scope && newerSummary(live, next, live.scope) !== next) return null;
       current.current = next;

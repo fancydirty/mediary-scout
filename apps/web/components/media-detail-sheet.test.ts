@@ -94,7 +94,7 @@ vi.mock("react", async (importOriginal) => ({
 const overlay = { mediaTarget: null as MediaSheetTarget | null, viewScope: undefined as string | undefined,
   viewGeneration: undefined as number | undefined,
   refreshActivity: vi.fn(), closeMediaSheet: vi.fn(),
-  dismissMediaSheetForNavigation: vi.fn(), showToast: vi.fn() };
+  dismissMediaSheetForNavigation: vi.fn(), closeSearch: vi.fn(), showToast: vi.fn() };
 const router = { refresh: vi.fn(), push: vi.fn() };
 const fetchMock = vi.fn<typeof fetch>();
 const sourceBadges = ["a", "b"].map((id) => ({ storageId: id, fileId: id, mediaSourceId: id, label: id, playable: true, quality: null, sizeBytes: 100 }));
@@ -147,7 +147,7 @@ async function open(payload: MediaSheetResponse, target?: Partial<MediaSheetTarg
 function videoProps(node: ReactNode) {
   return find<{
     src: string; autoPlay: boolean; ref: RefObject<HTMLVideoElement>; onLoadedMetadata: (event: { currentTarget: HTMLVideoElement }) => void;
-    onPlaying: () => void; onTimeUpdate: () => void; onPause: () => void; onSeeked: () => void;
+    onPlay: () => void; onPlaying: () => void; onTimeUpdate: () => void; onPause: () => void; onSeeked: () => void;
     onEnded: () => void; onError: (event: { currentTarget: HTMLVideoElement }) => void;
   }>(node, ({ props }) => !!props.onLoadedMetadata)!.props;
 }
@@ -175,6 +175,55 @@ afterEach(() => {
 });
 
 describe("Theater playback and acquisitions", () => {
+  it("releases search, player and detail focus before opening one sync dialog", async () => {
+    click(await open(makePayload("movie")), "立即播放");
+    const playing = renderSheet();
+    const props = playerElement(playing).props;
+    const sync = vi.fn();
+    props.releaseForSync!(sync);
+    expect(overlay.closeSearch).toHaveBeenCalledOnce();
+    expect(overlay.closeMediaSheet).toHaveBeenCalledOnce();
+    expect(sync).not.toHaveBeenCalled();
+    const dialog = find<{ size: string; onCloseAutoFocus: (event: Event) => void }>(playing, n => n.props.size === "theater")!;
+    const event = new Event("close", { cancelable: true });
+    dialog.props.onCloseAutoFocus(event);
+    expect(event.defaultPrevented).toBe(true);
+    dialog.props.onCloseAutoFocus(event);
+    expect(sync).toHaveBeenCalledOnce();
+  });
+
+  it.each([["k", 90, true], [" ", 90, true], ["click", 90, true], ["automatic", 90, false],
+    ["k", 5, false], [" ", 236, false], ["handoff", 90, false], ["error", 90, false]] as const)(
+    "allows the trial hint only for deliberate %s pauses at %i seconds", async (key, seconds, expected) => {
+      click(await open(makePayload("movie")), "立即播放");
+      const props = playerElement(renderSheet()).props;
+      const video = { paused: false, currentTime: seconds, duration: 240, textTracks: [], pause: vi.fn(), ended: false } as unknown as HTMLVideoElement;
+      const tree = player.render(() => CinemaWebPlayer(props), node => { videoProps(node).ref.current = video; });
+      const events = videoProps(tree);
+      events.onLoadedMetadata({ currentTarget: video });
+      events.onPlaying();
+      if (key === "click") {
+        const play = find<{ render: (p: object, s: object) => ReactElement<{ onClickCapture: () => void; "aria-label": string }> }>(tree, n =>
+          typeof n.props.render === "function" && n.props.render({}, { paused: false }).props["aria-label"] === "暂停")!;
+        play.props.render({}, { paused: false }).props.onClickCapture();
+      } else if (key === "handoff") {
+        const link = find<ComponentProps<"a">>(tree, n => n.type === "a" && n.props.href?.startsWith("iina:") === true);
+        link!.props.onClick!({} as React.MouseEvent<HTMLAnchorElement>);
+        expect(video.pause).toHaveBeenCalledOnce();
+      } else if (key !== "automatic") {
+        const root = find<{ onKeyDown: (e: object) => void; "data-testid": string }>(tree, n => n.props["data-testid"] === "cinema-web-player");
+        root!.props.onKeyDown({ key: key === "error" ? "k" : key, preventDefault: vi.fn() });
+      }
+      if (key === "error") Object.assign(video, { error: { code: 4 } });
+      Object.assign(video, { paused: true });
+      events.onPause();
+      const hint = () => !!find<{ kind: string; visible: boolean }>(renderPlayer(props), n => n.props.kind === "pause" && n.props.visible);
+      expect(hint()).toBe(expected);
+      events.onPlay();
+      expect(hint()).toBe(false);
+    },
+  );
+
   it.each(["movie", "tv"] as const)("P5.6 offers apps instead of re-acquiring a public Web proxy-only %s", async kind => {
     const payload = makePayload(kind);
     const rows = payload.view.kind === "movie" ? [payload.view] : payload.view.seasons[0]!.episodes;

@@ -115,7 +115,8 @@ export class Projection {
     for (const [key, id] of Object.entries(objectValue(this.settings.get(SYNC_DRIVE_ALIASES_KEY)))) {
       if (typeof id === "string" && id) {
         this.driveAliases.set(key, id);
-        this.driveKeys.set(id, key);
+        // Retain newer clients' aliases without indexing their seasons here.
+        if (isPortableDriveKey(key)) this.driveKeys.set(id, key);
       }
     }
     for (const r of before.connected_storages) this.indexDrive(r);
@@ -161,7 +162,10 @@ export class Projection {
   }
   driveMode(key: string) { return credentialMode(this.modes, this.driveAliases.get(key) ?? "", key); }
   private portableStorage(id: string) { return id === UNSCOPED_STORAGE ? UNSCOPED_DRIVE_KEY : this.driveKeys.get(id); }
-  private localStorage(key: string) { return key === UNSCOPED_DRIVE_KEY ? UNSCOPED_STORAGE : this.driveAliases.get(key); }
+  private localStorage(key: string) {
+    if (key === UNSCOPED_DRIVE_KEY) return UNSCOPED_STORAGE;
+    return isPortableDriveKey(key) ? this.driveAliases.get(key) : undefined;
+  }
   private put(table: SyncProjectionTable, row: SyncProjectionRow) { this.tables[table].set(pk(table, row), row); }
   private remove(table: SyncProjectionTable, row: SyncProjectionRow | undefined) { if (row) this.tables[table].delete(pk(table, row)); }
   private seasonBucket(row: SyncProjectionRow) { return episodeBucket(row.id, row.connected_storage_id); }
@@ -356,15 +360,22 @@ export class Projection {
       case "drive": {
         const prior = this.drives.get(key);
         const override = this.driveMode(key) === "local_override";
-        if (!raw) {
+        if (envelope.deleted) {
           if (!override && prior) { this.remove("connected_storages", prior); this.drives.delete(key); }
           // A fresh replica may only ever see the tombstone, not the original drive.
           if (!this.driveAliases.has(key) && isPortableDriveKey(key)) this.rememberDrive(key, newStorageId());
           break;
         }
-        const p = raw as DrivePayload;
+        const p = raw as DrivePayload | null;
+        if (typeof p?.provider !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(p.provider) ||
+          typeof p.providerUid !== "string" || !p.providerUid || p.providerUid !== p.providerUid.trim() ||
+          /\p{Cc}/u.test(p.providerUid) || driveLogicalKey(p.provider, p.providerUid) !== key) {
+          throw new Error("Invalid synced drive identity");
+        }
+        // A future provider is still a valid mailbox record. Keep its envelope
+        // and cursor but leave the SQL projection empty on this client.
         const provider = toDbProvider(p.provider);
-        if (!provider || driveLogicalKey(p.provider, p.providerUid) !== key) throw new Error("Invalid synced drive identity");
+        if (!provider) return;
         // An old standalone login has its own epoch, unrelated to the
         // cinema's. Respect the join choice once, then compare group epochs.
         const update = override ? null : receiveDriveCredential(provider, p, adoptGroupLogin ? undefined : prior);

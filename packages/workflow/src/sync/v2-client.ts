@@ -24,6 +24,8 @@ export interface CinemaSnapshot {
 }
 export interface CinemaAccount {
   surface: NativeSurface; accountState: string; serverTime: number; passEnd: number;
+  /** Optional display metadata on desktop/NAS control sessions. Never a lease. */
+  trialEndsAt?: number;
   rights: { mayBill: boolean; mayRequestOwnDeletion: boolean };
   email?: string; sessionExpiresAt?: number; purgeAt?: number | null;
   sessionToken?: string; actionChallenge?: string; revision?: number; cinema?: CinemaSnapshot;
@@ -140,6 +142,13 @@ function assertDeviceStatus(value: unknown): asserts value is DeviceStatus {
 export const NATIVE_CONTROL_SESSION_MS = 30 * 86_400_000;
 
 const isControlToken = (value: unknown): value is string => typeof value === "string" && /^ms2_[\w-]{43}$/.test(value);
+
+function controlAccount(account: CinemaAccount, surface: NativeSurface) {
+  if (surface === "mobile" || !Number.isSafeInteger(account.trialEndsAt) || account.trialEndsAt! <= 0) {
+    delete account.trialEndsAt;
+  }
+  return account;
+}
 
 function assertGrantAccount(value: unknown, surface: NativeSurface, grant: Grant, lease: VerifiedDeviceLease): asserts value is CinemaAccount {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
@@ -289,15 +298,16 @@ export class MediarySyncV2Client {
     if (account) bearer(h, controlToken(account));
     h.set("Content-Type", "application/json");
     h.set("X-Mediary-Signature", await this.sign("otp/verify", purpose, sent.challengeId, code));
-    return this.send<CinemaAccount | AccountDeletionIntent | CinemaIntent>("POST", "/v2/otp/verify", h,
+    const result = await this.send<CinemaAccount | AccountDeletionIntent | CinemaIntent>("POST", "/v2/otp/verify", h,
       JSON.stringify({ surface: this.#opts.surface, clientProof: this.#installation.clientProof,
         purpose, challengeId: sent.challengeId, code }));
+    return purpose === "login" ? controlAccount(result as CinemaAccount, this.surface) : result;
   }
 
   async me(account: CinemaAccount): Promise<CinemaAccount> {
     const h = this.headers(), sessionToken = controlToken(account);
     bearer(h, sessionToken);
-    return { ...await this.send<CinemaAccount>("GET", "/v2/me", h), sessionToken };
+    return controlAccount({ ...await this.send<CinemaAccount>("GET", "/v2/me", h), sessionToken }, this.surface);
   }
 
   async logout(account: CinemaAccount) {
@@ -386,7 +396,10 @@ export class MediarySyncV2Client {
       session: await sha256Hex(opaque(grantResult.deviceSessionToken)),
     }, challenge);
     if (!verifiedLease || grantResult.serverTime !== verifiedLease.iat || grantResult.sessionEnd !== verifiedLease.sessionEnd) throw malformed();
-    if ("account" in grantResult) assertGrantAccount(grantResult.account, this.#opts.surface, grantResult, verifiedLease);
+    if ("account" in grantResult) {
+      assertGrantAccount(grantResult.account, this.surface, grantResult, verifiedLease);
+      controlAccount(grantResult.account, this.surface);
+    }
     const keys = await deriveCinemaKeys(base64UrlToBytes(opaque(masterKey)));
     if (keys.vaultId !== grantResult.vaultId) throw malformed();
     return { ...grantResult, keys, verifiedLease, anchor };

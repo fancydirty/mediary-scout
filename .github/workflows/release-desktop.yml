@@ -532,31 +532,9 @@ jobs:
           cp "$RUNNER_TEMP/r2-stage/releases/$TAG/SHA256SUMS.txt" .
           sha256sum --check SHA256SUMS.txt
 
-      - name: Publish desktop installers and update manifest to R2
-        if: ${{ inputs.publish_r2 && !inputs.dry_run }}
-        env:
-          TAG: ${{ needs.preflight.outputs.tag }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          node scripts/publish-r2-release.mjs --upload --transport s3 --tag "$TAG" --commit "$(git rev-parse HEAD)" \
-            --dmg dist/*.dmg --exe dist/*.exe --out "$RUNNER_TEMP/r2"
-          rm -rf "$RUNNER_TEMP/r2-stage"
-          mv "$RUNNER_TEMP/r2" "$RUNNER_TEMP/r2-stage"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desktop-distribution
-          if-no-files-found: error
-          retention-days: 7
-          path: |
-            ${{ runner.temp }}/r2-stage/desktop/latest.json
-            ${{ runner.temp }}/r2-stage/upload-plan.json
-            ${{ runner.temp }}/r2-stage/releases/*/SHA256SUMS.txt
-
-      - name: Verify mobile and TV assets before public release
-        if: ${{ inputs.publish_github_release && !inputs.dry_run }}
+      # The desktop feed links both APKs. Rehearsals and R2-only releases
+      # must verify them before the first remote write, just like public releases.
+      - name: Verify mobile and TV assets before publishing the desktop feed
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
           EXPECTED_CERT_SHA256: ${{ vars.MEDIARY_ANDROID_CERT_SHA256 }}
@@ -611,6 +589,30 @@ jobs:
             printf '%s  %s\n' "$digest" "$name" >> SHA256SUMS.txt
           done
           sha256sum --check SHA256SUMS.txt
+
+      - name: Publish desktop installers and update manifest to R2
+        if: ${{ inputs.publish_r2 && !inputs.dry_run }}
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node scripts/publish-r2-release.mjs --upload --transport s3 --tag "$TAG" --commit "$(git rev-parse HEAD)" \
+            --dmg dist/*.dmg --exe dist/*.exe --out "$RUNNER_TEMP/r2"
+          rm -rf "$RUNNER_TEMP/r2-stage"
+          mv "$RUNNER_TEMP/r2" "$RUNNER_TEMP/r2-stage"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-distribution
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/r2-stage/desktop/latest.json
+            ${{ runner.temp }}/r2-stage/upload-plan.json
+            ${{ runner.temp }}/r2-stage/releases/*/SHA256SUMS.txt
+
       - uses: actions/upload-artifact@v7
         if: ${{ inputs.publish_github_release && !inputs.dry_run }}
         with:

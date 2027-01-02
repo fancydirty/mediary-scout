@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import { CloudCheck, LockKeyhole, LogOut, Mail, QrCode, RefreshCw, Tv, UserRound } from "lucide-react";
 import type { AccountView } from "../../lib/sync/v2-actions";
-import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, type DeviceSummary } from "../../lib/sync/device-summary";
+import { CLIENT_UPGRADE_MESSAGE, deviceSummary, deviceWarning, trialStatus, type DeviceSummary } from "../../lib/sync/device-summary";
 import { localDate, syncTime } from "../cinema-devices";
 import { Button } from "../ui/button";
 import { ClientDownloadEntry } from "../client-downloads";
@@ -13,7 +13,7 @@ import { SyncShowcase } from "./sync-showcase";
 import { rosterIcon, SyncRoster } from "./sync-roster";
 import { MOBILE_HOST_GUIDE, preparingActionLabel, resumePreparing, syncError, useCinemaAccount, usePreparingPoll } from "./sync-client";
 import { passDate } from "./sync-management";
-import { needsHostSetup } from "./sync-payment";
+import { needsHostSetup, TRIAL_SETUP, TRIAL_STARTED, TRIAL_USED, trialUsed } from "./sync-payment";
 
 function accountHint(s: DeviceSummary) {
   if (s.surface === "mobile") return;
@@ -67,6 +67,8 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const host = s.role === "host";
   const solo = !s.enabled && !s.holder && !s.needsEmail && s.phase !== "preview";
   const warning = deviceWarning(s);
+  const trial = trialStatus(s);
+  const usedTrial = s.mayBill && trialUsed(s);
   const full = s.used >= s.limit;
   const restricted = status.scope !== s.scope;
   const disabled = !!busy;
@@ -75,6 +77,10 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
   const update = s.active && s.fresh ? "sync" : "check";
   const syncing = busy === "sync";
   const canManageDrives = normal && s.holder && status.drives.length > 0 && !s.upgradeRequired;
+  const tv = s.surface !== "mobile" && !s.upgradeRequired &&
+    <Button size="sm" variant="secondary" disabled={disabled} onClick={e => open("setup-tv", e.currentTarget, status)}>
+      <Tv size={16} aria-hidden />{full ? "替换电视" : "连接客厅电视"}
+    </Button>;
 
   function renderSyncContent() {
     if (s.legacy) {
@@ -85,17 +91,19 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
       </>;
     }
     if (solo) {
-      return <SyncShowcase surface={s.surface} limit={s.limit} disabled={disabled} onEmail={() => open("email")} onScan={() => open("scan")} />;
+      return <SyncShowcase surface={s.surface} limit={s.limit} disabled={disabled}
+        onEmail={() => open("email")} onScan={() => open("scan")} onTv={() => open("setup-tv")} />;
     }
     if (!s.enabled) {
       const setup = needsHostSetup(s);
       return <>
-        <h3>{setup ? "同步通行证已生效" : s.phase === "preview" ? "尚未确认加入影院" : "连接影院"}</h3>
-        <p className="m2-pref-note">{setup ? "还需设置影院主机，手机和其他设备才能加入。无需再次付款。" :
+        <h3>{setup && trial ? TRIAL_STARTED : setup ? "同步通行证已生效" : s.phase === "preview" ? "尚未确认加入影院" : "连接影院"}</h3>
+        <p className="m2-pref-note">{setup && trial ? TRIAL_SETUP : usedTrial ? TRIAL_USED : setup ? "还需设置影院主机，手机和其他设备才能加入。无需再次付款。" :
           s.needsEmail ? "验证持有人邮箱后可继续设置影院。" : pendingSyncNote(s)}</p>
         <div className="m2-sync-actions">
-          <Button disabled={disabled} onClick={() => open(setup ? "resume-host" : s.needsEmail ? "email" : "consent")}>
-            {setup ? "将本机设为影院主机" : s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
+          <Button disabled={disabled} onClick={() => open(setup ? "resume-host" : usedTrial ? "checkout" : s.needsEmail ? "email" : "consent")}>
+            {setup ? "把本机设为影院主机" : usedTrial ? "购买时长" : s.needsEmail ? "重新验证邮箱" : "继续设置同步"}</Button>
+          {tv}
           {s.holder && <button disabled={disabled} onClick={() => void run({ op: "check" })}>重新检查状态</button>}
         </div>
         {s.hasCinema && s.holder && <button className="m2-sync-safe" disabled={disabled} onClick={() => open("roster")}>查看设备</button>}
@@ -118,6 +126,7 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
             <h3>{s.preparingActive ? "正在首次同步片库" : "首次同步尚未完成"}</h3>
             <p className="m2-pref-note">{preparingNote}</p>
           </div>
+          {tv}
           {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled}
             onClick={() => void resumePreparing({ needsConsent, summary: s, open, run })}>
             <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />
@@ -153,19 +162,21 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
         <p>片库、播放、找片和追更均可继续使用。手机和观影电脑已暂停访问。</p>
         {s.purgeAt && s.purgeAt > s.serverNow ? <p>云端副本保留至 {localDate(s.purgeAt)}。</p> : null}
       </div> : !s.fresh && !s.upgradeRequired && <p role="status" className="m2-pref-note">暂时无法联网，正在显示上次的设备记录。</p>}
+      {trial && s.active && s.fresh && host && <div className="m2-trial-status" data-soon={warning === "soon"}>
+        <span role="status">{trial}</span>
+        {s.mayBill && <button disabled={disabled} onClick={e => open("checkout", e.currentTarget, status)}>购买时长</button>}
+      </div>}
       <SyncRoster status={status} />
       {s.draining && host ? <div className="sync-actions">
         <p role="status">已暂停接单，等待新主机完成验证。</p>
         <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run({ op: "resume" })}>取消移交</Button>
       </div> : s.canAddTv && <div className="sync-actions">
-        <Button size="sm" variant="secondary" disabled={disabled} onClick={e => open("tv", e.currentTarget)}>
-          <Tv size={16} aria-hidden />{full ? "替换电视" : "添加电视"}
-        </Button>
+        {tv}
         {!full && <Button size="sm" variant="secondary" disabled={disabled} onClick={e => open("quick", e.currentTarget)}>
           <QrCode size={15} aria-hidden />快捷登录
         </Button>}
       </div>}
-      {warning === "soon" &&
+      {warning === "soon" && !trial &&
         <p className="sync-warning" role="status">同步通行证还剩 {daysLeft} 天，可在「管理影院」中续费。</p>}
     </>;
   }

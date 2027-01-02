@@ -1,5 +1,12 @@
 export type CinemaRole = "standalone" | "host" | "standby" | "viewer" | "quarantined";
 
+/** Pass dates are display data. The signed lease still bounds access. */
+export interface SyncPass {
+  passEnd: number | null;
+  trialEndsAt?: number;
+  serverNow: number;
+}
+
 export type SyncDeviceRole = "primary" | "follower";
 
 export type SyncDriveCredentialMode = "synced" | "local_override";

@@ -1,7 +1,9 @@
 import { classifyDevicePresence, MAX_GROUP_DEVICES, PRESENCE_ONLINE_WINDOW_MS,
   type Access, type PresenceTier, type Role } from "@media-track/workflow/sync";
 
-export interface DeviceSource {
+import type { SyncPass } from "../sync-types";
+
+export interface DeviceSource extends SyncPass {
   scope: string;
   revision: number;
   subtitleRevision?: number;
@@ -17,9 +19,7 @@ export interface DeviceSource {
   online: boolean;
   upgradeRequired?: boolean;
   observedAt: number | null;
-  serverNow: number;
   lastSuccessAt: number | null;
-  passEnd: number | null;
   hostExpired?: boolean;
   purgeAt?: number | null;
   accountState?: string;
@@ -162,6 +162,7 @@ export function deviceSummary(source: DeviceSource) {
       { viewerModelLabel: source.viewerModelLabel }),
     access, lastSuccessAt, observedAt, serverNow, fresh, active, expired, roster, used, limit: MAX_GROUP_DEVICES,
     passEnd: source.passEnd, purgeAt: source.purgeAt ?? null, accountState: source.accountState,
+    ...(surface !== "mobile" && holder && validTrialEnd(source.trialEndsAt) && { trialEndsAt: source.trialEndsAt }),
     deletionPending: !!source.deletionPending, legacy: !!source.legacy, hasCinema: !!source.hasCinema, hasLocalLibrary: !!source.hasLocalLibrary,
     hasLocalDrives: !!source.hasLocalDrives, needsEmail: !!source.needsEmail, draining: !!source.draining,
     ...(source.syncProgress && Number.isSafeInteger(source.syncProgress.pulled) && source.syncProgress.pulled >= 0 &&
@@ -179,12 +180,31 @@ export function deviceSummary(source: DeviceSource) {
 
 export type DeviceSummary = ReturnType<typeof deviceSummary>;
 export const CLIENT_UPGRADE_MESSAGE = "需要更新客户端后继续同步";
+const DAY_MS = 86_400_000;
+
+export function validTrialEnd(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export function isTrialOnly(s: SyncPass) {
+  return validTrialEnd(s.trialEndsAt) && s.trialEndsAt > s.serverNow && s.passEnd === s.trialEndsAt;
+}
+
+export function trialStatus(s: SyncPass) {
+  if (!isTrialOnly(s)) return null;
+  const remaining = s.trialEndsAt! - s.serverNow;
+  if (remaining > 2 * DAY_MS) return `免费体验中 · 还剩 ${Math.ceil(remaining / DAY_MS)} 天`;
+  if (remaining >= DAY_MS) return "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延";
+  const time = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hourCycle: "h23",
+    hour: "2-digit", minute: "2-digit" }).format(s.trialEndsAt);
+  return `免费体验将在今天 ${time} 结束 · 本机功能不受影响`;
+}
 
 export function deviceWarning(s: DeviceSummary): "soon" | "expired" | null {
   if (!s.enabled || s.surface === "mobile" || s.phase !== "mounted" || s.role !== "host") return null;
   if (s.expired && s.access.view === "solo") return "expired";
   const remaining = (s.passEnd ?? 0) - s.serverNow;
-  return s.active && s.fresh && remaining > 0 && remaining <= 7 * 86_400_000 ? "soon" : null;
+  return s.active && s.fresh && remaining > 0 && remaining <= (isTrialOnly(s) ? 2 : 7) * DAY_MS ? "soon" : null;
 }
 
 /** The scope is captured at request start. An operation may itself install

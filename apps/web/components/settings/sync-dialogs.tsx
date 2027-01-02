@@ -13,10 +13,11 @@ import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { EmailCode } from "./sync-otp";
 import { QuickLoginCode, QuickLoginScanner } from "./quick-login";
 import { fetchSyncStatus, MOBILE_HOST_GUIDE, resumePreparing, submitSyncRequest, syncError, useCinemaAccount, type SyncScreen } from "./sync-client";
-import { canCreateHost, checkoutTarget, hostRequirement, needsHostSetup, PASS_PLANS, PASS_PRICING, paymentConfirmed, watchPayment, type PassPlan } from "./sync-payment";
+import { canCreateHost, checkoutTarget, needsHostSetup, PASS_PLANS, paymentConfirmed, trialUsed,
+  TRIAL_SETUP, TRIAL_STARTED, TRIAL_USED, watchPayment, type PassPlan } from "./sync-payment";
 import { SyncRoster } from "./sync-roster";
 import { TvPairingDialog } from "./sync-tv";
-import type { DeviceSummary } from "../../lib/sync/device-summary";
+import { deviceSummary, isTrialOnly, type DeviceSummary } from "../../lib/sync/device-summary";
 
 export { DriveChoices, driveName, leaveLabel } from "./sync-management";
 type Modes = Record<string, SyncDriveCredentialMode>;
@@ -90,7 +91,17 @@ function Receipt() {
   </Summary>;
 }
 
-type Step = SyncScreen | "android-download" | "otp" | "merge" | "final" | "waiting" | "uploading" | "done";
+type Step = SyncScreen | "android-download" | "otp" | "switch-otp" | "merge" | "final" | "waiting" | "uploading" | "tv-ready" | "done";
+
+function tvStep(s: DeviceSummary): Step {
+  if (s.surface === "mobile" || s.upgradeRequired) return "tv-ready";
+  if (s.legacy) return "retain";
+  if (s.phase === "preparing" && s.role === "host") return "uploading";
+  if (!s.holder) return "email";
+  if (s.accountState === "wiping" || (!s.enabled && s.accountState === "preparing")) return "waiting";
+  if (s.mayBill && (trialUsed(s) || s.expired)) return "checkout";
+  return s.enabled ? "tv-ready" : "consent";
+}
 
 export function resolveUnjoinedHostAction(
   data: Pick<AccountView, "enabled" | "hasCinema" | "phase" | "role" | "surface" | "accountState" | "hasLocalLibrary" | "hasLocalDrives" | "drives" | "preparingError" | "epoch" | "mergePending">,
@@ -179,7 +190,8 @@ export function staleSyncSuccess(step: Step, summary: DeviceSummary | null | und
 
 function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => void }) {
   const { summary: s, account, run, busy, close, back, open, refresh, clearMessage, error } = useCinemaAccount();
-  const [step, changeState] = useState<Step>(start);
+  const setupTv = start === "setup-tv";
+  const [step, changeState] = useState<Step>(() => setupTv && s ? tvStep(s) : start);
   const change = (next: Step) => { changeState(next); onStep?.(next); };
   const [email, edit] = useState("");
   const [resendAt, resend] = useState(0);
@@ -203,9 +215,9 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const [refreshTick, setRefreshTick] = useState(0);
   const proof = useRef<{ id: string; scope: string } | null>(null);
   const safe = useRef<HTMLButtonElement>(null);
-  const read = start === "consent" || start === "resume-host" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
+  const read = (setupTv && !!s?.holder && step !== "tv-ready") || start === "consent" || start === "resume-host" || start === "wipe" || start === "delete" || start === "switch" || start === "replace" ||
     start === "account" || start === "roster" || start === "checkout" || start === "sharing";
-  const loadingHost = step === "resume-host" && s && needsHostSetup(s) &&
+  const loadingHost = (step === "resume-host" || (setupTv && step === "consent")) && s && needsHostSetup(s) &&
     (!account || account.scope !== s.scope || account.passEnd !== s.passEnd || !account.mayRequestOwnDeletion);
   const active = useRef(true);
   const disabled = !!busy;
@@ -284,6 +296,10 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
 
   function completeUpload(res?: AccountView | null) {
     if (!active.current) return;
+    if (setupTv) {
+      change("tv-ready");
+      return;
+    }
     if (previousEnd !== null) {
       change("done");
       return;
@@ -327,7 +343,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   // A successful switch consumed the intent and revoked control. Its old
   // dialog may still be open when we need an ordinary owner login.
   const preparingHost = s.phase === "preparing" && s.role === "host";
-  const sensitive = remove || start === "wipe" || (!preparingHost && (start === "switch" || start === "replace" || !!hostImport));
+  const sensitive = remove || start === "wipe" || (!preparingHost && (step === "switch" || step === "replace" || step === "switch-otp"));
   const purpose = remove ? "delete_account" : start === "wipe" ? "wipe_cinema" : "switch_host";
   const drives = account?.drives ?? [];
   const choices = Object.fromEntries(drives.map(d => [d.storageId, modes[d.storageId] ?? d.mode]));
@@ -336,6 +352,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   const consent = consentedSignature !== null && consentedSignature === currentConsent;
   const home = (data: AccountView) => {
     if (data.enabled && data.phase === "mounted") {
+      if (setupTv) { change("tv-ready"); return; }
       if (window.location.pathname === "/welcome") window.location.replace("/");
       else { close(); refresh(); }
     }
@@ -352,7 +369,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     if (!data || !active.current) return;
     const waitMs = data.resendAt && data.serverNow ? Math.max(0, data.resendAt - data.serverNow) : 60_000;
     resend(Date.now() + waitMs);
-    change("otp");
+    change(sensitive && purpose === "switch_host" ? "switch-otp" : "otp");
   }
 
   async function verify(code: string) {
@@ -376,6 +393,14 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         change("consent");
         return;
       }
+      if (setupTv) {
+        if (data.enabled && data.phase === "mounted") {
+          const checked = await run({ op: "check" }, { expectedScope: data.scope });
+          if (!active.current) return;
+          change(checked ? tvStep(deviceSummary(checked)) : "tv-ready");
+        } else change(tvStep(deviceSummary(data)));
+        return;
+      }
       if (data.enabled) {
         const checked = await run({ op: "check" });
         if (checked && (start === "tv" || start === "quick")) change(start);
@@ -383,7 +408,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         else if (active.current) change("account");
       } else if (mobile) { close(); refresh(); }
       else if (data.accountState === "wiping" || data.accountState === "preparing") change("waiting");
-      else change("consent");
+      else change(data.mayBill && trialUsed(deviceSummary(data)) ? "checkout" : "consent");
     }
   }
 
@@ -418,7 +443,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       if (active.current && data) setLaunchError(true);
       return;
     }
-    if (!data.enabled && paymentConfirmed(previousEnd ?? 0, data.passEnd, data.serverNow)) {
+    if (!data.enabled && paymentConfirmed(previousEnd ?? s?.passEnd ?? 0, data.passEnd, data.serverNow)) {
       tab?.close();
       await continueAfterCheck(data);
       return;
@@ -448,7 +473,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
   async function join(data: AccountView, approved = choices) {
     const nextAction = resolveUnjoinedHostAction(data, replacingHost);
     if (nextAction === "switch") {
-      open(replacingHost ? "replace" : "switch");
+      if (setupTv) change(replacingHost ? "replace" : "switch");
+      else open(replacingHost ? "replace" : "switch");
       return;
     }
     const approvedSignature = consentedSignature ?? consentSignature(data.drives, approved, Boolean(data.hasCinema));
@@ -486,7 +512,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       setPreview(result.preview);
       change("merge");
     } else if (result.phase === "preparing") { setUploadTick(0); change("uploading"); }
-    else if (previousEnd !== null && result.enabled && result.phase === "mounted") change("done");
+    else if (!setupTv && previousEnd !== null && result.enabled && result.phase === "mounted") change("done");
     else home(result);
   }
 
@@ -499,6 +525,11 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
 
   async function continueAfterCheck(result: AccountView, approval = consent ? consentedSignature : null) {
     if (result.enabled) {
+      if (setupTv && (previousEnd === null || paymentConfirmed(previousEnd, result.passEnd, result.serverNow))) {
+        setCheckoutUrl(null);
+        change(tvStep(deviceSummary(result)));
+        return;
+      }
       if (result.access.view === "cinema" && (previousEnd === null ||
           paymentConfirmed(previousEnd, result.passEnd, result.serverNow))) {
         if (previousEnd !== null) { setCheckoutUrl(null); change("done"); }
@@ -523,6 +554,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       } else {
         setConsentedSignature(null);
       }
+    } else if (previousEnd === null && !mobile && result.mayBill && trialUsed(deviceSummary(result))) {
+      change("checkout");
     } else if (step === "resume-host" || mobile) {
       setConsentedSignature(null);
       change("consent");
@@ -550,7 +583,19 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       }
       return <DriveSharing account={account} />;
     }
-    case "tv": return <TvPairingDialog verify={() => { clearMessage(); change("email"); }} />;
+    case "setup-tv": case "tv-ready": case "tv": return <TvPairingDialog
+      verify={() => { clearMessage(); change("email"); }} recheck={() => void recheck()} />;
+    case "connect": return <Summary title="连接手机或电视"
+      body="手机或平板可扫描主机「影院设备」里的二维码，或用同一邮箱登录；客厅电视用短码连接。">
+      {s.role === "host" && <Button disabled={disabled} onClick={async () => {
+        const result = await run({ op: "check" });
+        if (!result || !active.current) return;
+        const latest = deviceSummary(result);
+        if (latest.canIssue) open("quick");
+        else if (latest.canAddTv) open("setup-tv");
+      }}>重新检查状态</Button>}
+      <button className="m2-sync-safe" onClick={() => open("downloads")}>下载客户端</button>
+    </Summary>;
     case "quick": {
       if (s.canIssue) return <QuickLoginCode onDownload={() => change("android-download")} />;
       const verify = s.canAddTv && s.used < s.limit && !s.holder;
@@ -574,19 +619,20 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       {cancelButton("暂不处理")}
     </Summary>;
     case "email": {
-      let emailBody = `同步通行证 ${PASS_PRICING}。${hostRequirement(s.limit)}验证邮箱后再选择时长并付款，已有通行证可直接登录。`;
+      let emailBody = "新用户验证邮箱即自动开启 7 天多端同步体验，不用先付钱；已有账号直接登录即可。";
       if (mobile) emailBody = "输入电脑或 NAS 主机上使用的邮箱。";
+      else if (setupTv) emailBody = "先用邮箱把这台电脑（或 NAS）设为影院主机，接着就能输入电视上的 8 位短码。首次使用直接免费体验 7 天，不用先付钱。";
       else if (s.enabled) emailBody = "请验证这座影院的持有人邮箱。";
-      return <Summary title="用邮箱继续" body={emailBody}>
+      return <Summary title={setupTv ? "连接客厅电视" : mobile || s.enabled ? "用邮箱继续" : "用邮箱开启多端同步"} body={emailBody}>
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
         <label className="m2-field-label" htmlFor="cinema-email">邮箱地址</label>
         <input className="m2-input mb-5 w-full" id="cinema-email" autoComplete="email" type="email" inputMode="email" maxLength={254}
           placeholder="name@example.com" required autoFocus disabled={disabled} value={email} onChange={e => edit(e.currentTarget.value)} />
-        <Button type="submit" className="w-full" disabled={!email.trim() || disabled}><Mail size={17} />发送验证码</Button>
+          <Button type="submit" className="w-full" disabled={!email.trim() || disabled}><Mail size={17} />发送邮箱验证码</Button>
       </form>
     </Summary>;
     }
-    case "otp": return <><EmailCode address={sensitive ? account?.email ?? "当前邮箱" : email} busy={disabled} resendAt={resendAt}
+    case "switch-otp": case "otp": return <><EmailCode address={sensitive ? account?.email ?? "当前邮箱" : email} busy={disabled} resendAt={resendAt}
       onVerify={code => void verify(code)} onResend={() => void send()} onSwap={sensitive ? undefined : () => { clearMessage(); change("email"); }} />
       {hostImport && error && <button type="button" className="m2-sync-safe" disabled={disabled}
         onClick={async () => {
@@ -598,7 +644,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         }}>重新预览合并范围</button>}
     </>;
     case "resume-host": case "consent": {
-      if (loadingHost) return <Summary title="同步通行证已生效" body={error ? "未能读取本机网盘，请重试。" : "正在读取本机网盘…"}>
+      if (loadingHost) return <Summary title={isTrialOnly(s) ? TRIAL_STARTED : "同步通行证已生效"} body={error ? "未能读取本机网盘，请重试。" : "正在读取本机网盘…"}>
         {error && <Button disabled={disabled} onClick={() => void run({ op: "read" })}>重新读取</Button>}
       </Summary>;
       const state = account ?? s;
@@ -606,6 +652,8 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       const localPreparingHost = state.phase === "preparing" && state.role === "host";
       const resolvingLocalChange = localPreparingHost && (state.preparingError === "local_changed" || account?.mergePending);
       const creating = (!state.hasCinema || localPreparingHost) && !mobile;
+      const newHost = creating && paid && !localPreparingHost;
+      const trial = newHost && isTrialOnly(s);
       const resuming = step === "resume-host" && needsHostSetup(s) && paid && creating;
       const pending = state.accountState === "wiping" || (state.accountState === "preparing" && !localPreparingHost && !replacingHost);
       if (pending || mobile || (!paid && !mayBill)) return <Summary title={pending ? "正在更新影院状态" : "确认影院状态"}
@@ -635,18 +683,22 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       else if (replacingHost && !creating && paid) actionLabel = busy === "preview" ? "正在读取合并范围…" : "预览合并范围";
       else if (busy === "start") actionLabel = "正在启动首次同步…";
       else if (!paid) actionLabel = "去开通通行证";
+      else if (newHost && setupTv) actionLabel = "设为主机并继续连电视";
+      else if (trial) actionLabel = "把本机设为影院主机";
       else if (account?.hasCinema && !creating) actionLabel = "继续连接影院";
       let consentBody = "已找到这座影院。请核对本机网盘的共享范围，本机已有的片库会先让你预览。";
       if (resolvingLocalChange) consentBody = "本机片库在接管后发生变动。请核对网盘共享范围，再预览变更或选择仅使用云端片库。";
-      else if (creating && paid && !localPreparingHost) consentBody = "同步通行证已生效，无需再次付款。确认网盘范围并设置主机后，手机和其他设备就能加入。";
+      else if (newHost && setupTv) consentBody = "勾选允许电视直连播放的网盘，设为影院主机后马上就能配对电视。";
+      else if (trial) consentBody = TRIAL_SETUP;
+      else if (newHost) consentBody = "同步通行证已生效，无需再次付款。确认网盘范围并设置主机后，手机和其他设备就能加入。";
       else if (creating) consentBody = "主机负责找片、巡检和派单。手机或另一台电脑用同一个邮箱登录后，会成为观影设备。";
       else if (replacingHost) consentBody = "将移除故障主机并使用它的席位。请先核对本机网盘的共享范围，再预览合并范围。";
-      return <Summary size="large" title={creating ? machine + "将成为影院主机" : "确认同步范围"} body={consentBody}>
+      return <Summary size="large" title={trial ? TRIAL_STARTED : creating ? machine + "将成为影院主机" : "确认同步范围"} body={consentBody}>
         <DriveChoices drives={drives} modes={modes} disabled={disabled} choose={(id, mode) => { setModes({ ...modes, [id]: mode }); setConsentedSignature(null); }} />
         <p className="m2-pref-note">巡影托管影院密钥。原始 Cue 聊天、附件和私网连接器留在本机。</p>
         {resuming ? <Button className="mt-4 w-full" disabled={disabled}
           onClick={() => recheck(currentConsent)}>
-          {disabled ? "正在核对影院状态…" : "同意以上网盘范围并设为影院主机"}
+          {disabled ? "正在核对影院状态…" : trial ? "把本机设为影院主机" : "同意以上网盘范围并设为影院主机"}
         </Button> : <>
           <label className="m2-sync-confirm"><input type="checkbox" checked={consent} disabled={disabled || !account}
             onChange={e => setConsentedSignature(e.currentTarget.checked ? currentConsent : null)} />{creating
@@ -720,10 +772,12 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
     case "checkout": {
       if (!mayBill) return <Summary title="验证邮箱" body="请重新验证影院持有人的邮箱。">
-        <Button className="w-full" onClick={() => open("email")}>用邮箱继续</Button>
+        <Button className="w-full" onClick={() => setupTv ? change("email") : open("email")}>用邮箱继续</Button>
       </Summary>;
-      return <Summary title={s.enabled ? "续费同步通行证" : "开通同步通行证"}
-        body={<>在浏览器核对邮箱 <strong>{account?.email}</strong> 和金额后，再确认付款。</>}>
+      return <Summary title={isTrialOnly(s) || trialUsed(s) ? "购买时长" : s.enabled ? "续费同步通行证" : "开通同步通行证"}
+        body={<>{isTrialOnly(s) && <span className="m2-trial-extension">现在购买时长，剩下的免费体验时间会一秒不少地顺延上去。</span>}
+          {trialUsed(s) && <span className="m2-trial-used">{TRIAL_USED}</span>}
+          在浏览器核对邮箱 <strong>{account?.email}</strong> 和金额后，再确认付款。</>}>
         <fieldset disabled={disabled} aria-label="选择时长">
           {(["year", "month"] as const).map(planKey => {
             const item = PASS_PLANS[planKey];
@@ -770,7 +824,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
       </Summary>;
     }
     case "uploading": {
-      const uploading = s.phase === "preparing" && !!s.preparingActive;
+      const uploading = (s.phase === "preparing" && !!s.preparingActive) || (s.enabled && s.phase === "mounted");
       const failMsg = !uploading && s.preparingError ? syncError(s.preparingError) : "";
       const needsImportConsent = s.preparingError === "incomplete_snapshot" || s.preparingError === "local_changed";
       const retryUpload = async () => {
@@ -813,11 +867,12 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
         else if (res.phase === "preparing") setUploadTick(n => n + 1);
       };
       return <Summary
-        title={uploading ? "正在加密上传片库" : "首次同步尚未完成"}
+        title={uploading ? setupTv ? "正在把片库准备好…" : "正在加密上传片库" : "首次同步尚未完成"}
         body={uploading
-          ? "首次同步需要把片库与外挂字幕加密上传到影院，片库较大时可能需要一两分钟。你可以留在这里等待，也可以先关闭窗口，后台会自动完成。"
+          ? setupTv ? "片库和外挂字幕正在加密同步，马上跳到电视短码输入页。" : "首次同步需要把片库与外挂字幕加密上传到影院，片库较大时可能需要一两分钟。你可以留在这里等待，也可以先关闭窗口，后台会自动完成。"
           : "上次加密上传未能完成。可以点击下方按钮继续把剩余内容同步到影院。"}>
-        {uploading && <ol className="m2-sync-waits">
+        {uploading && setupTv && <div className="m2-tv-upload" role="progressbar" aria-label="正在加密上传片库" />}
+        {uploading && !setupTv && <ol className="m2-sync-waits">
           <li className="done">已确认主机与网盘范围</li>
           <li className="on" aria-current="step">正在后台加密上传片库与字幕</li>
           <li>上传完成后自动启用多端同步</li>
@@ -935,7 +990,7 @@ export function SyncDialogs() {
     if (!scope || busy) return;
     if (paid) {
       // Never reopen a dismissed consent sheet or reuse consent after unmount.
-      if (screen && step !== "consent" && step !== "resume-host") return;
+      if (screen && screen !== "setup-tv" && step !== "consent" && step !== "resume-host") return;
       if (!screen && offered.current !== scope) offerSetup();
       offered.current = scope;
       return;
@@ -954,7 +1009,11 @@ export function SyncDialogs() {
     if (summary?.phase === "preview" && (step === "merge" || step === "consent") && !await run({ op: "cancel" })) return;
     back();
   };
-  return <SyncSheet dismiss={() => void dismiss()} restore={trigger}>
+  const stage = step === "setup-tv" && summary ? tvStep(summary) : step;
+  const tvStage = stage === "tv-ready" ? "pair" : stage === "uploading" ? "upload" :
+    stage === "email" || stage === "otp" ? "verify" : "share";
+  return <SyncSheet dismiss={() => void dismiss()} restore={trigger}
+    className={screen === "setup-tv" ? "m2-tv-flow is-" + tvStage : ""}>
     <Flow key={screen} start={screen} onStep={setStep} />
     {error && <p role="alert" className="m2-sync-error">{error}</p>}
     {error && summary?.holder && summary.hasCinema && !summary.enabled && screen !== "roster" && <button type="button" onClick={() => {
