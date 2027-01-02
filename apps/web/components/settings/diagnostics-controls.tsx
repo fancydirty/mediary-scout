@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
-import { FileDown } from "lucide-react";
+import { Activity, FileDown } from "lucide-react";
 import {
   previewPulsePayloadAction,
   saveTelemetryOptInAction,
@@ -117,15 +117,15 @@ export function PulsePayloadPreviewDialog({ onClose }: { onClose: () => void }) 
       }
     >
       <div className="flex flex-col gap-3">
-        <p className="m2-pref-note m-0">
+        <p className="!m-0 m2-pref-note">
           目标端点：<code>POST {endpoint}</code>
         </p>
         {state.status === "ready" ? (
-          <pre className="m2-tabular m-0 max-h-[340px] overflow-auto rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3.5 text-xs leading-relaxed text-[var(--m2-ink)]">
+          <pre className="m2-theater-scroll m2-tabular m-0 max-h-[min(56dvh,480px)] overflow-auto rounded-xl border border-[var(--m2-rule)] bg-[var(--m2-paper-2)] p-3.5 text-xs leading-relaxed text-[var(--m2-ink)]">
             <code>{formattedJson}</code>
           </pre>
         ) : state.status === "loading" ? (
-          <p className="m2-pref-note m-0" role="status">
+          <p className="!m-0 m2-pref-note" role="status">
             正在生成当前实例预览…
           </p>
         ) : null}
@@ -139,7 +139,7 @@ export function DiagnosticsSection({ initial }: { initial?: DiagnosticsViewProps
   const envDisabled = initial?.envDisabled ?? false;
   const router = useRouter();
   const [enabled, setEnabled] = useState(optInProp);
-  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [pending, startTransition] = useTransition();
 
@@ -149,17 +149,18 @@ export function DiagnosticsSection({ initial }: { initial?: DiagnosticsViewProps
 
   function handleToggle(next: boolean) {
     if (envDisabled || pending) return;
-    setNote("");
+    setError("");
     startTransition(async () => {
       try {
         const result = await saveTelemetryOptInAction(next);
         setEnabled(result.enabled);
-        setNote(result.message);
         if (result.ok) {
           router.refresh();
+        } else {
+          setError(result.message);
         }
       } catch {
-        setNote("未能保存诊断设置，请稍后再试。");
+        setError("未能保存诊断设置，请稍后再试。");
       }
     });
   }
@@ -172,6 +173,7 @@ export function DiagnosticsSection({ initial }: { initial?: DiagnosticsViewProps
     <section id="diagnostics" className="setting-group">
       <h3>诊断与隐私</h3>
       <Row
+        icon={Activity}
         name="匿名诊断与体验改进"
         hint={
           envDisabled
@@ -195,6 +197,11 @@ export function DiagnosticsSection({ initial }: { initial?: DiagnosticsViewProps
           />
         </div>
       </Row>
+      {error && (
+        <p className="notice warn" role="alert">
+          {error}
+        </p>
+      )}
       <Row
         id="export-diagnostics"
         icon={FileDown}
@@ -202,11 +209,6 @@ export function DiagnosticsSection({ initial }: { initial?: DiagnosticsViewProps
         hint="下载本机连接健康状态与脱敏错误码 JSON 文件，不含任何片名、路径、Cookie 或密钥。"
         onClick={handleExportBundle}
       />
-      {note && (
-        <p className="m2-pref-note" role="status">
-          {note}
-        </p>
-      )}
       {previewOpen && (
         <PulsePayloadPreviewDialog onClose={() => setPreviewOpen(false)} />
       )}

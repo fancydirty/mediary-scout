@@ -46,6 +46,7 @@ export function CinemaWelcome({
 }) {
   const { open, summary } = useCinemaAccount();
   const setup = summary && needsHostSetup(summary);
+  const telemetryInputId = useId();
   const [pending, start] = useTransition();
   const [error, setError] = useState("");
   const [telemetryOptIn, setTelemetryOptIn] = useState(false);
@@ -98,23 +99,27 @@ export function CinemaWelcome({
             </button>}
           </div>
           {!telemetryEnvDisabled && (
-            <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-[var(--m2-ink-2)]">
-              <label className="m2-sync-confirm !my-0 !text-[13px]">
-                <input
-                  type="checkbox"
-                  checked={telemetryOptIn}
-                  disabled={pending}
-                  onChange={(e) => setTelemetryOptIn(e.target.checked)}
-                />
-                <span>发送匿名诊断数据，帮助改进巡影（可选，随时可关）</span>
-              </label>
-              <button
-                type="button"
-                className="textbtn text-[13px]"
-                onClick={() => setPreviewOpen(true)}
-              >
-                查看将发送的数据
-              </button>
+            <div className="m2-welcome-telemetry">
+              <input
+                id={telemetryInputId}
+                type="checkbox"
+                checked={telemetryOptIn}
+                disabled={pending}
+                onChange={(e) => setTelemetryOptIn(e.target.checked)}
+              />
+              <div className="min-w-0 flex-1">
+                <label htmlFor={telemetryInputId}>
+                  发送匿名诊断数据，帮助改进巡影（可选，随时可关）
+                </label>
+                {" · "}
+                <button
+                  type="button"
+                  className="m2-welcome-link"
+                  onClick={() => setPreviewOpen(true)}
+                >
+                  查看将发送的数据
+                </button>
+              </div>
             </div>
           )}
           {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}

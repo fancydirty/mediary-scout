@@ -733,6 +733,37 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 .m2-cinema-choice:hover, .m2-cinema-choice:hover > svg { color: var(--m2-accent-text); }
 .m2-cinema-choice:disabled { opacity: .6; cursor: wait; }
 .m2-cinema-choice .m2-pref-note { font-size: 14px; }
+.m2-welcome :is(button, input):focus-visible { outline: 2px solid var(--m2-accent-text); outline-offset: 3px; }
+.m2-welcome-telemetry {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 18px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--m2-ink-2);
+}
+.m2-welcome-telemetry input[type="checkbox"] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2.5px;
+  accent-color: var(--m2-accent);
+  cursor: pointer;
+}
+.m2-welcome-telemetry label { cursor: pointer; }
+.m2-welcome-link {
+  display: inline;
+  color: var(--m2-accent-text);
+  font-size: 13px;
+  font-weight: 540;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--m2-accent-text) 42%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: color .15s, text-decoration-color .15s;
+}
+.m2-welcome-link:hover { color: #85f9b6; text-decoration-color: #85f9b6; }
 @media (prefers-reduced-motion: no-preference) {
   .m2-cinema-choice:hover > svg:last-child { transform: translateX(3px); }
   .m2-projection > svg g { transform-origin: 190px 180px; animation: m2-project .56s cubic-bezier(.16,1,.3,1); }
