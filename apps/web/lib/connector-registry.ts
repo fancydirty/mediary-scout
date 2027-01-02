@@ -931,13 +931,24 @@ export function mapConnectorFaultToDiagnosticCode(
   return classifyDiagnosticErrorCode(raw);
 }
 
+function diagnosticSubsystemForConnectorCheck(
+  check: ConnectorCheck,
+): "subtitle" | "search_connector" {
+  return check === "lastSubtitleSearch" || check === "lastSubtitleFetch"
+    ? "subtitle"
+    : "search_connector";
+}
+
 export async function recordConnectorSearchHealth(
   repo: RegistryWriter, accountId: string, connectorId: string, expectedRev: number,
   status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
   outcome?: ConnectorHealth["outcome"], matched?: readonly ConnectorChannel[], channels?: readonly ConnectorChannel[],
 ): Promise<void> {
   if (status === "fault") {
-    recordDiagnosticError("search_connector", mapConnectorFaultToDiagnosticCode(message));
+    recordDiagnosticError(
+      diagnosticSubsystemForConnectorCheck(check),
+      mapConnectorFaultToDiagnosticCode(message),
+    );
   }
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {

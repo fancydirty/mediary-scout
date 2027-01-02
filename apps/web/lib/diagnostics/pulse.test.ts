@@ -637,10 +637,35 @@ describe("Opt-in Anonymous Diagnostics (pulse.ts) & Sanitized Support Bundle", (
       "访问密钥缺失或与当前地址不匹配，请重新填写密钥。",
       "lastProbe",
     );
+    // Subtitle search & subtitle download connector faults must record under "subtitle", NOT "search_connector"
+    await recordObservation(
+      { repo, accountId: DEFAULT_ACCOUNT_ID },
+      item,
+      "lastSubtitleSearch",
+      {
+        sourceId: item.id,
+        status: "failed",
+        count: 0,
+        reason: "rate_limited",
+      },
+    );
+    await recordObservation(
+      { repo, accountId: DEFAULT_ACCOUNT_ID },
+      item,
+      "lastSubtitleFetch",
+      {
+        sourceId: item.id,
+        status: "failed",
+        count: 0,
+        reason: "bad_response",
+      },
+    );
 
     expect(getTodayDiagnosticErrors(new Date(), env)).toEqual([
       { subsystem: "search_connector", code: "config_invalid", count: 1 },
       { subsystem: "search_connector", code: "timeout", count: 1 },
+      { subsystem: "subtitle", code: "invalid_response", count: 1 },
+      { subsystem: "subtitle", code: "rate_limited", count: 1 },
     ]);
   });
 
@@ -1124,5 +1149,261 @@ describe("Opt-in Anonymous Diagnostics (pulse.ts) & Sanitized Support Bundle", (
       0,
     );
     expect(totalCounted).toBe(500);
+  });
+
+  it("deduplicates active non-movie tracked seasonIds across multiple drives before bucketing trackedSeasonsBucket", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+
+    // 3 active TV seasons replicated across 2 connected drives = 6 per-drive rows, but only 3 distinct seasons ("1-5", NOT "6-20")
+    for (const storageId of ["cs_drive_a", "cs_drive_b"]) {
+      for (const seasonNumber of [1, 2, 3]) {
+        await repo.saveWorkflowRunSnapshot({
+          accountId: DEFAULT_ACCOUNT_ID,
+          connectedStorageId: storageId,
+          title: {
+            id: "title_multidrive_tv",
+            tmdbId: 77001,
+            type: "tv",
+            title: "多盘追更剧集",
+            originalTitle: "Multi-Drive Show",
+            year: 2026,
+            aliases: [],
+          },
+          season: {
+            id: `season_multidrive_s${seasonNumber}`,
+            mediaTitleId: "title_multidrive_tv",
+            seasonNumber,
+            status: "active",
+            qualityPreference: "1080p",
+            storageDirectoryId: `dir_${storageId}_${seasonNumber}`,
+            totalEpisodes: 12,
+            latestAiredEpisode: 4,
+            latestAiredSource: "metadata",
+          },
+          workflowRun: {
+            id: `run_md_${storageId}_s${seasonNumber}`,
+            trackedSeasonId: `season_multidrive_s${seasonNumber}`,
+            kind: "type2_init",
+            status: "succeeded",
+            startedAt: "2027-01-01T10:00:00Z",
+            finishedAt: "2027-01-01T10:05:00Z",
+            auditEvents: [],
+          },
+          episodes: [],
+          resourceSnapshots: [],
+          decisions: [],
+          transferAttempts: [],
+          notifications: [],
+        });
+      }
+    }
+
+    // Plus 3 graduated ("completed") seasons across 2 drives -> must not inflate active trackedSeasonsBucket
+    for (const storageId of ["cs_drive_a", "cs_drive_b"]) {
+      for (const seasonNumber of [4, 5, 6]) {
+        await repo.saveWorkflowRunSnapshot({
+          accountId: DEFAULT_ACCOUNT_ID,
+          connectedStorageId: storageId,
+          title: {
+            id: "title_multidrive_tv",
+            tmdbId: 77001,
+            type: "tv",
+            title: "多盘追更剧集",
+            originalTitle: "Multi-Drive Show",
+            year: 2026,
+            aliases: [],
+          },
+          season: {
+            id: `season_multidrive_s${seasonNumber}`,
+            mediaTitleId: "title_multidrive_tv",
+            seasonNumber,
+            status: "completed",
+            qualityPreference: "1080p",
+            storageDirectoryId: `dir_${storageId}_${seasonNumber}`,
+            totalEpisodes: 12,
+            latestAiredEpisode: 12,
+            latestAiredSource: "metadata",
+          },
+          workflowRun: {
+            id: `run_md_done_${storageId}_s${seasonNumber}`,
+            trackedSeasonId: `season_multidrive_s${seasonNumber}`,
+            kind: "type1_package_init",
+            status: "succeeded",
+            startedAt: "2027-01-01T09:00:00Z",
+            finishedAt: "2027-01-01T09:05:00Z",
+            auditEvents: [],
+          },
+          episodes: [],
+          resourceSnapshots: [],
+          decisions: [],
+          transferAttempts: [],
+          notifications: [],
+        });
+      }
+    }
+
+    const rawStates = await repo.listTrackedSeasonStates({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: null,
+    });
+    expect(rawStates).toHaveLength(12); // 6 seasons * 2 drives
+
+    const payload = await buildPulsePayload({
+      repo,
+      env,
+      now: new Date("2027-01-02T10:00:00Z"),
+      preview: true,
+    });
+    expect(payload.funnel.trackedSeasonsBucket).toBe("1-5");
+  });
+
+  it("resets telemetry_opt_in cleanly on MEDIARY_TELEMETRY_DISABLED=1 cleanup so later removing the env lock leaves diagnostics cleanly OFF", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const normalEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+    const lockedEnv: NodeJS.ProcessEnv = {
+      ...normalEnv,
+      MEDIARY_TELEMETRY_DISABLED: "1",
+    };
+
+    const initialEnable = await enableTelemetryOptIn(repo, normalEnv);
+    expect(initialEnable.ok).toBe(true);
+    expect(await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)).toBe("1");
+
+    // Restart with MEDIARY_TELEMETRY_DISABLED=1 -> passive cleanup wipes install_id AND resets telemetry_opt_in
+    __resetPulseStateForTests();
+    const fetchSpy = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 202 }),
+    );
+    const lockedFlush = await runPulseFlushIfDue({
+      repo,
+      env: lockedEnv,
+      fetchImpl: fetchSpy,
+      now: new Date("2027-01-02T10:00:00Z"),
+    });
+    expect(lockedFlush).toEqual({ status: "disabled_by_env" });
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)).toBeNull();
+
+    // Later remove MEDIARY_TELEMETRY_DISABLED and restart -> Settings shows OFF and worker cleanly stays opted_out
+    __resetPulseStateForTests();
+    const viewAfterUnlock = await getTelemetrySettingsView(repo, normalEnv);
+    expect(viewAfterUnlock).toEqual({ optIn: false, envDisabled: false });
+
+    const unlockedFlush = await runPulseFlushIfDue({
+      repo,
+      env: normalEnv,
+      fetchImpl: fetchSpy,
+      now: new Date("2027-01-02T11:00:00Z"),
+    });
+    expect(unlockedFlush).toEqual({ status: "opted_out" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Re-enabling explicitly mints a fresh UUID and resumes normal flushes
+    const reEnabled = await enableTelemetryOptIn(repo, normalEnv);
+    expect(reEnabled.ok).toBe(true);
+    const sentAfterReEnable = await runPulseFlushIfDue({
+      repo,
+      env: normalEnv,
+      fetchImpl: fetchSpy,
+      now: new Date("2027-01-02T12:00:00Z"),
+    });
+    expect(sentAfterReEnable.status).toBe("sent");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves replacement UUID and avoids sending retired UUID or polluting throttle/backoff state during concurrent OFF -> ON rotation", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+
+    // 1) Pre-flight OFF -> ON rotation while buildPulsePayload is querying DB (before fetch)
+    const s1 = await enableTelemetryOptIn(repo, env);
+    if (!s1.ok) throw new Error("expected s1");
+
+    let rotatedPreFlightId = "";
+    const origListStorages = repo.listConnectedStorages.bind(repo);
+    vi.spyOn(repo, "listConnectedStorages").mockImplementationOnce(async (accountId) => {
+      await disableTelemetryOptIn(repo);
+      const s2 = await enableTelemetryOptIn(repo, env);
+      if (!s2.ok) throw new Error("expected s2");
+      rotatedPreFlightId = s2.installId;
+      return origListStorages(accountId);
+    });
+
+    const preFlightFetch = vi.fn<typeof fetch>();
+    const preFlightOutcome = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: preFlightFetch,
+      now: new Date("2027-01-02T10:00:00Z"),
+    });
+    expect(preFlightOutcome).toEqual({ status: "aborted_opted_out" });
+    expect(preFlightFetch).not.toHaveBeenCalled(); // retired s1.installId NEVER sent!
+    expect(rotatedPreFlightId).not.toBe(s1.installId);
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBe(rotatedPreFlightId); // replacement s2 intact!
+
+    // 2) Mid-flight OFF -> ON rotation during 202 response: must NOT write s2's digest/throttle onto s3 or delete s3
+    let rotatedMidSuccessId = "";
+    const midSuccessFetch = vi.fn<typeof fetch>(async () => {
+      await disableTelemetryOptIn(repo);
+      const s3 = await enableTelemetryOptIn(repo, env);
+      if (!s3.ok) throw new Error("expected s3");
+      rotatedMidSuccessId = s3.installId;
+      return new Response(JSON.stringify({ ok: true }), { status: 202 });
+    });
+    const midSuccessOutcome = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: midSuccessFetch,
+      now: new Date("2027-01-02T10:05:00Z"),
+    });
+    expect(midSuccessOutcome).toEqual({ status: "aborted_opted_out" });
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBe(rotatedMidSuccessId);
+    expect(await repo.getSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY)).toBeNull();
+
+    // 3) Mid-flight OFF -> ON rotation during 500 error: must NOT poison s4 with 24h backoff or delete s4
+    let rotatedMidErrorId = "";
+    const midErrorFetch = vi.fn<typeof fetch>(async () => {
+      await disableTelemetryOptIn(repo);
+      const s4 = await enableTelemetryOptIn(repo, env);
+      if (!s4.ok) throw new Error("expected s4");
+      rotatedMidErrorId = s4.installId;
+      return new Response("server error", { status: 500 });
+    });
+    const midErrorOutcome = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: midErrorFetch,
+      now: new Date("2027-01-02T10:10:00Z"),
+    });
+    expect(midErrorOutcome).toEqual({ status: "aborted_opted_out" });
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBe(rotatedMidErrorId);
+    expect(await repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY)).toBeNull();
+
+    // And the fresh replacement session s4 can flush immediately on the next tick!
+    const cleanFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 202 }),
+    );
+    const cleanSent = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: cleanFetch,
+      now: new Date("2027-01-02T10:11:00Z"),
+    });
+    expect(cleanSent.status).toBe("sent");
+    if (cleanSent.status === "sent") {
+      expect(cleanSent.payload.installId).toBe(rotatedMidErrorId);
+    }
   });
 });

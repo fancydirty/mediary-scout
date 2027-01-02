@@ -96,7 +96,11 @@ export async function getTelemetrySettingsView(
     }
     return { optIn: false, envDisabled };
   }
-  const optIn = (await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)) === "1";
+  const [rawOptIn, rawInstallId] = await Promise.all([
+    repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+    repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+  ]);
+  const optIn = rawOptIn === "1" && isStoredInstallIdValid(rawInstallId?.trim());
   if (env === process.env) {
     const state = getPulseState();
     state.optedIn = optIn;
@@ -501,15 +505,15 @@ export async function buildPulsePayload(
   const obtainedTitleIds = new Set<string>();
   const obtainedSeasonKeys = new Set<string>();
   const uniqueSeasonIds = new Set<string>();
-  let trackedSeriesSeasonCount = 0;
+  const activeTrackedSeriesSeasonIds = new Set<string>();
   for (const state of trackedStates) {
     uniqueSeasonIds.add(state.season.id);
     if (state.episodes.some((ep) => ep.obtained)) {
       obtainedTitleIds.add(state.title.id);
       obtainedSeasonKeys.add(`${state.title.id}:${state.season.seasonNumber}`);
     }
-    if (state.title.type !== "movie") {
-      trackedSeriesSeasonCount += 1;
+    if (state.title.type !== "movie" && state.season.status === "active") {
+      activeTrackedSeriesSeasonIds.add(state.season.id);
     }
   }
 
@@ -593,7 +597,7 @@ export async function buildPulsePayload(
       hasLlmConfigured,
       hasSubtitleKey,
       libraryTitlesBucket: toLibraryTitlesBucket(obtainedTitleIds.size),
-      trackedSeasonsBucket: toTrackedSeasonsBucket(trackedSeriesSeasonCount),
+      trackedSeasonsBucket: toTrackedSeasonsBucket(activeTrackedSeriesSeasonIds.size),
       virtualEmbyEnabled: virtualEmby,
       remoteAccessMode: readRemoteAccessModeSideEffectFree(env),
       lanAuthEnabled,
@@ -665,26 +669,60 @@ export interface RunPulseFlushOptions {
   now?: Date;
 }
 
+async function verifyActivePulseSession(
+  repo: Pick<WorkflowRepository, "getSetting" | "deleteSetting">,
+  env: NodeJS.ProcessEnv,
+  expectedInstallId?: string,
+): Promise<"active" | "opted_out" | "rotated"> {
+  const state = getPulseState();
+  if (isTelemetryEnvDisabled(env)) {
+    state.optedIn = false;
+    state.errors.clear();
+    await repo.deleteSetting(TELEMETRY_OPT_IN_SETTING_KEY);
+    await purgeTelemetryIdentityKeys(repo);
+    return "opted_out";
+  }
+
+  const [currentOptIn, rawInstallId] = await Promise.all([
+    repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+    repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+  ]);
+  const currentInstallId = rawInstallId?.trim() ?? null;
+  const stillOptedIn = currentOptIn === "1";
+  const hasValidId = isStoredInstallIdValid(currentInstallId);
+
+  if (!stillOptedIn || !hasValidId) {
+    state.optedIn = false;
+    state.errors.clear();
+    if (stillOptedIn && !hasValidId) {
+      await repo.deleteSetting(TELEMETRY_OPT_IN_SETTING_KEY);
+    }
+    await purgeTelemetryIdentityKeys(repo);
+    return "opted_out";
+  }
+
+  if (expectedInstallId !== undefined && currentInstallId !== expectedInstallId) {
+    // Concurrent OFF -> ON created a replacement installId: never delete it and never
+    // attribute the stale flush's network call, throttle counters, or backoff to it.
+    state.optedIn = true;
+    state.nextFlushCheckAtMs = 0;
+    return "rotated";
+  }
+
+  return "active";
+}
+
 async function persistErrorBackoffOrAbortIfOptedOut(
   repo: Pick<WorkflowRepository, "getSetting" | "setSetting" | "deleteSetting">,
   env: NodeJS.ProcessEnv,
   nowMs: number,
+  expectedInstallId: string,
 ): Promise<{ status: "backed_off_24h" } | { status: "aborted_opted_out" }> {
-  const state = getPulseState();
-  const [currentOptIn, currentInstallId] = await Promise.all([
-    repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
-    repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
-  ]);
-  if (
-    isTelemetryEnvDisabled(env) ||
-    currentOptIn !== "1" ||
-    !isStoredInstallIdValid(currentInstallId?.trim())
-  ) {
-    state.optedIn = false;
-    state.errors.clear();
-    await purgeTelemetryIdentityKeys(repo);
+  const sessionState = await verifyActivePulseSession(repo, env, expectedInstallId);
+  if (sessionState !== "active") {
     return { status: "aborted_opted_out" };
   }
+  const state = getPulseState();
   const untilMs = nowMs + PULSE_ERROR_BACKOFF_MS;
   await repo.setSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY, String(untilMs));
   state.nextFlushCheckAtMs = untilMs;
@@ -716,11 +754,15 @@ export async function runPulseFlushIfDue(
       state.envCleanupDone = true;
       try {
         const repo = options.repo ?? getWorkflowRepository();
-        const [leftoverId, leftoverBackoff] = await Promise.all([
+        const [leftoverOptIn, leftoverId, leftoverBackoff] = await Promise.all([
+          repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
           repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
           repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
         ]);
-        if (leftoverId || leftoverBackoff) {
+        if (leftoverOptIn === "1") {
+          await repo.deleteSetting(TELEMETRY_OPT_IN_SETTING_KEY);
+        }
+        if (leftoverOptIn === "1" || leftoverId || leftoverBackoff) {
           await purgeTelemetryIdentityKeys(repo);
         }
       } catch {
@@ -748,14 +790,27 @@ export async function runPulseFlushIfDue(
     }
 
     const today = formatUtcDay(now);
-    const [backoffUntilRaw, lastSentAtRaw, lastSentDay, lastSentHash, rawDailyCount] =
-      await Promise.all([
-        repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
-        repo.getSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY),
-        repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY),
-        repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY),
-        repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY),
-      ]);
+    const [
+      initialInstallIdRaw,
+      backoffUntilRaw,
+      lastSentAtRaw,
+      lastSentDay,
+      lastSentHash,
+      rawDailyCount,
+    ] = await Promise.all([
+      repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+      repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
+      repo.getSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY),
+      repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY),
+      repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY),
+      repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY),
+    ]);
+
+    const initialInstallId = initialInstallIdRaw?.trim() ?? null;
+    if (!isStoredInstallIdValid(initialInstallId)) {
+      await verifyActivePulseSession(repo, env);
+      return { status: "aborted_opted_out" };
+    }
 
     // Client Circuit Breaker #0: Durable 24h error backoff persisted across process restarts.
     const backoffUntilMs = backoffUntilRaw ? Number(backoffUntilRaw) : Number.NaN;
@@ -797,12 +852,16 @@ export async function runPulseFlushIfDue(
       });
     } catch (err) {
       if (err instanceof PulseOptedOutError) {
-        state.optedIn = false;
-        state.errors.clear();
-        await purgeTelemetryIdentityKeys(repo);
+        await verifyActivePulseSession(repo, env, initialInstallId);
         return { status: "aborted_opted_out" };
       }
       throw err;
+    }
+
+    // Abort without purging if an OFF -> ON rotation replaced installId while assembling payload.
+    if (payload.installId !== initialInstallId) {
+      await verifyActivePulseSession(repo, env, initialInstallId);
+      return { status: "aborted_opted_out" };
     }
 
     // Client Circuit Breaker #3: Skip sending if payload hash matches today's last sent snapshot.
@@ -814,22 +873,11 @@ export async function runPulseFlushIfDue(
 
     const bodyJson = JSON.stringify(payload);
     if (Buffer.byteLength(bodyJson, "utf8") > PULSE_MAX_BODY_BYTES) {
-      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs, payload.installId);
     }
 
-    // Re-check opt-in AND persisted install_id right before outbound network call in case user toggled OFF mid-assembly.
-    const [preFlightOptIn, preFlightId] = await Promise.all([
-      repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
-      repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
-    ]);
-    if (
-      isTelemetryEnvDisabled(env) ||
-      preFlightOptIn !== "1" ||
-      !isStoredInstallIdValid(preFlightId?.trim())
-    ) {
-      state.optedIn = false;
-      state.errors.clear();
-      await purgeTelemetryIdentityKeys(repo);
+    // Re-check opt-in AND exact session install_id right before outbound network call.
+    if ((await verifyActivePulseSession(repo, env, payload.installId)) !== "active") {
       return { status: "aborted_opted_out" };
     }
 
@@ -848,26 +896,17 @@ export async function runPulseFlushIfDue(
         signal: AbortSignal.timeout(PULSE_HTTP_TIMEOUT_MS),
       });
     } catch {
-      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY network error.
-      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
+      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY network error (only if same session still active).
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs, payload.installId);
     }
 
     if (!response.ok) {
-      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY 4xx / 5xx status.
-      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
+      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY 4xx / 5xx status (only if same session still active).
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs, payload.installId);
     }
 
-    // Guard against post-flight opt-out race before persisting throttle state.
-    const [postFlightOptIn, postFlightId] = await Promise.all([
-      repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
-      repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
-    ]);
-    if (postFlightOptIn !== "1" || !isStoredInstallIdValid(postFlightId?.trim())) {
-      if (postFlightOptIn !== "1") {
-        state.optedIn = false;
-        state.errors.clear();
-        await purgeTelemetryIdentityKeys(repo);
-      }
+    // Guard against post-flight opt-out or OFF -> ON session rotation before persisting throttle state.
+    if ((await verifyActivePulseSession(repo, env, payload.installId)) !== "active") {
       return { status: "aborted_opted_out" };
     }
 
