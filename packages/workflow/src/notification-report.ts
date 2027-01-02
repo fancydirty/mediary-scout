@@ -465,6 +465,15 @@ const STATUS_EMOJI: Record<NotificationReportStatus, string> = {
   replaced: "🔁",
 };
 
+/** Human-readable warning when landed episode copies have no file IDs and are hidden in Virtual Emby. */
+export function formatUnindexedWarning(codes: readonly string[]): string {
+  if (codes.includes("MOVIE")) {
+    return "虚拟 Emby 未索引到视频文件，播放器暂不可见，需检查目录文件名";
+  }
+  const preview = codes.length <= 6 ? codes.join("、") : `${codes.slice(0, 4).join("、")} 等`;
+  return `虚拟 Emby 索引缺失（${codes.length} 集：${preview}），播放器暂不可见，需重命名`;
+}
+
 /**
  * Plain-text rendering of a report for push channels (Bark/Server酱/企微/webhook).
  * Same data the web feed renders as chips, decorated with emoji for chat-style
@@ -481,6 +490,9 @@ export function formatReportPushText(report: NotificationReport): string {
   }
   if (report.realMissing.length > 0 && report.status !== "no_coverage") {
     parts.push(`🔴 缺集：${report.realMissing.join("、")}`);
+  }
+  if (report.unindexedEpisodes && report.unindexedEpisodes.length > 0) {
+    parts.push(`⚠️ ${formatUnindexedWarning(report.unindexedEpisodes)}`);
   }
   const size = landedSize(report);
   if (size) {
@@ -530,7 +542,11 @@ export function formatDailyDigestPushText(
   opts?: { sourceLabelById?: Map<string, string> },
 ): string {
   const withReport = notifications.filter((notification) => notification.report !== undefined);
-  const changed = withReport.filter((notification) => notification.kind !== "already_current");
+  const changed = withReport.filter(
+    (notification) =>
+      notification.kind !== "already_current" ||
+      (notification.report?.unindexedEpisodes?.length ?? 0) > 0,
+  );
   const unchanged = withReport.length - changed.length;
 
   // No "每日巡检" header line: the push's title field already carries it, and a
@@ -574,15 +590,26 @@ export function formatDailyDigestPushText(
     // Markdown: bold name + bullet, so Server酱 renders a real list, not a flat
     // text blob (desp is markdown; bare "·" lines read as a wall of plain text).
     // Source-drive suffix only present when the push layer passes the map (≥2 drives).
+    const unindexed = report.unindexedEpisodes ?? [];
+    const unindexedSuffix =
+      unindexed.length > 0
+        ? unindexed.includes("MOVIE")
+          ? " · ⚠️ 未索引到虚拟 Emby"
+          : ` · ⚠️ ${unindexed.length} 集未索引到虚拟 Emby`
+        : "";
     const source = opts?.sourceLabelById?.get(notification.id);
     const sourceSuffix = source ? ` · 来自${source}` : "";
-    lines.push(`- **${head}** — ${detail}${sourceSuffix}`);
+    lines.push(`- **${head}** — ${detail}${unindexedSuffix}${sourceSuffix}`);
   }
 
   if (unchanged > 0) {
     // Name the shows checked-with-nothing-to-do, don't just count them.
     const names = withReport
-      .filter((notification) => notification.kind === "already_current")
+      .filter(
+        (notification) =>
+          notification.kind === "already_current" &&
+          (notification.report?.unindexedEpisodes?.length ?? 0) === 0,
+      )
       .map((notification) => notification.report?.titleName)
       .filter((name): name is string => Boolean(name));
     lines.push("");

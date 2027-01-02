@@ -305,16 +305,23 @@ function progressAndTraceSink(input: {
   );
 }
 
+const VARIETY_NON_MAIN_RE =
+  /(?:加更|纯享|花絮|先导|特辑|番外|未播|预告|彩蛋|幕后|会员版|超前营业|衍生|看点)/;
+const VARIETY_SPLIT_PART_RE = /第\s*0*(\d{1,3})\s*期[\s._\-—()（）【】\[\]]*(上|下)/;
+const VARIETY_SINGLE_PART_RE = /第\s*0*(\d{1,3})\s*期(?![\s._\-—()（）【】\[\]]*[上中下])/;
+
 /** Infer an episode code for a file already placed inside a known `Season NN`
- *  directory when `episodeCodeFromFileName` returned null (e.g. `1.mp4`..`8.mp4`
- *  or `EP03.mkv`). Used ONLY for attributing already-marked `obtainedEpisodes` to
- *  their storage drive and file IDs on the legacy unbound fallback path — never to
- *  decide whether an episode is obtained (that stays 100% the agent's `markObtained`).
+ *  directory when `episodeCodeFromFileName` returned null (e.g. `1.mp4`..`8.mp4`,
+ *  `EP03.mkv`, or Chinese variety `2026.04.04-第1期上.mkv`). Used ONLY for
+ *  attributing already-marked `obtainedEpisodes` to their storage drive and file
+ *  IDs on the legacy unbound fallback path — never to decide whether an episode
+ *  is obtained (that stays 100% the agent's `markObtained`).
  *  @deprecated Use agent-submitted `VerifiedEpisodeBinding` or `explicitSeasonEpisodeCode`. */
 export function legacyInferSeasonFileEpisodeCode(
   fileName: string | undefined,
   seasonNumber: number,
   explicitCode: string | null,
+  opts?: { hasSplitVarietyParts?: boolean },
 ): string | null {
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
   // The file sits in this season's directory. The parser reports a season-less name
@@ -330,6 +337,29 @@ export function legacyInferSeasonFileEpisodeCode(
   const named = episodeCodeFromFileName(fileName);
   if (named) return inThisSeason(named);
   const stem = fileName.replace(/\.[A-Za-z0-9]+$/, "").trim();
+  if (VARIETY_NON_MAIN_RE.test(stem)) {
+    return null;
+  }
+  if (/第\s*0*\d{1,3}\s*期/.test(stem)) {
+    const splitVariety = VARIETY_SPLIT_PART_RE.exec(stem);
+    if (splitVariety?.[1] && splitVariety[2]) {
+      const issueNum = Number(splitVariety[1]);
+      if (issueNum > 0) {
+        const epNum = splitVariety[2] === "上" ? (issueNum - 1) * 2 + 1 : issueNum * 2;
+        return `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
+      }
+    }
+    if (!opts?.hasSplitVarietyParts) {
+      const singleVariety = VARIETY_SINGLE_PART_RE.exec(stem);
+      if (singleVariety?.[1]) {
+        const issueNum = Number(singleVariety[1]);
+        if (issueNum > 0) {
+          return `${seasonPrefix}E${String(issueNum).padStart(2, "0")}`;
+        }
+      }
+    }
+    return null;
+  }
   const bareDigits = /^0*(\d{1,4})$/.exec(stem);
   if (bareDigits?.[1]) {
     const epNum = Number(bareDigits[1]);
@@ -392,8 +422,11 @@ async function scanTouchedSeasonDrives(
       }
       const byEp = new Map<string, { fileIds: string[]; videoNames: Array<string | undefined>; sizeBytes: number }>();
       let unmappedFileCount = 0;
+      const hasSplitVarietyParts = videoFiles.some((vf) =>
+        Boolean(vf.name && !VARIETY_NON_MAIN_RE.test(vf.name) && VARIETY_SPLIT_PART_RE.test(vf.name)),
+      );
       for (const vf of videoFiles) {
-        const code = legacyInferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode);
+        const code = legacyInferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode, { hasSplitVarietyParts });
         if (!code) {
           // Only a name that says nothing counts; a misfiled episode of another season
           // says plenty and must not draw the fallback to its drive.
@@ -1670,13 +1703,30 @@ async function recordTouchedSeasonCopies(input: {
   return [...explicitUpserts, ...copies];
 }
 
+/** Episode codes that landed without any indexed file IDs (hidden in Virtual Emby). */
+export function findUnindexedEpisodeCodes(
+  copies: readonly EpisodeCopy[],
+  expectedObtainedCodes?: Iterable<string>,
+): string[] {
+  const seen = new Set<string>(expectedObtainedCodes ?? []);
+  const indexed = new Set<string>();
+  for (const c of copies) {
+    if (c.fileStatus === "missing_on_drive") continue;
+    seen.add(c.episodeCode);
+    if (c.fileIds.length > 0) indexed.add(c.episodeCode);
+  }
+  return [...seen].filter((code) => !indexed.has(code)).sort();
+}
+
 function appendMultiDriveBreakdownToNotifications(
   notifications: readonly NotificationEvent[],
   touchedTargetDrives: BridgedV2Result["touchedTargetDrives"],
   copies: readonly EpisodeCopy[],
+  expectedObtainedCodes?: Iterable<string>,
 ): NotificationEvent[] {
   const touched = touchedTargetDrives ?? [];
-  if (touched.length === 0) {
+  const unindexedEpisodes = findUnindexedEpisodeCodes(copies, expectedObtainedCodes);
+  if (touched.length === 0 && unindexedEpisodes.length === 0) {
     return [...notifications];
   }
   const storageIdsWithCopies = new Set(copies.map((c) => c.storageId));
@@ -1712,11 +1762,13 @@ function appendMultiDriveBreakdownToNotifications(
       ...n.report,
       ...(driveLabels.length > 0 ? { driveLabels } : {}),
       ...(breakdownLine ? { lines: [...n.report.lines, breakdownLine] } : {}),
+      ...(unindexedEpisodes.length > 0 ? { unindexedEpisodes } : {}),
     };
+    const bodyChanged = Boolean(breakdownLine) || unindexedEpisodes.length > 0;
     return {
       ...n,
       report: nextReport,
-      body: breakdownLine ? formatReportPushText(nextReport) : n.body,
+      body: bodyChanged ? formatReportPushText(nextReport) : n.body,
     };
   });
 }
@@ -1734,7 +1786,7 @@ async function persistSingleSeason(input: {
   priorDirectoryId?: string;
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
-}): Promise<void> {
+}): Promise<NotificationEvent[]> {
   const seasonResult = input.bridged.seasons[0]!;
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
   const primarySeason = await resolvePersistedSeason({
@@ -1774,10 +1826,17 @@ async function persistSingleSeason(input: {
     ...(input.priorObtained ? { priorObtained: input.priorObtained } : {}),
     ...(input.bridged.episodeBindings ? { bindings: new Map(input.bridged.episodeBindings.map((binding) => [binding.code, binding])) } : {}),
   });
+  const expectedObtained =
+    input.repository.upsertEpisodeCopies && primaryStorageId
+      ? seasonResult.episodes
+          .filter((ep) => ep.obtained && !input.priorObtained?.has(ep.episodeCode))
+          .map((ep) => ep.episodeCode)
+      : undefined;
   const notifications = appendMultiDriveBreakdownToNotifications(
     input.bridged.notifications,
     input.bridged.touchedTargetDrives,
     copies,
+    expectedObtained,
   );
   await input.repository.saveWorkflowRunSnapshot({
     ...(input.accountId ? { accountId: input.accountId } : {}),
@@ -1799,6 +1858,7 @@ async function persistSingleSeason(input: {
     transferAttempts: input.bridged.transferAttempts,
     notifications: withDriveIntent(notifications, input.workflowRun),
   });
+  return notifications;
 }
 
 function withDriveIntent(notices: NotificationEvent[], run: WorkflowRunMetadata, targetSeasons?: number[]) {
@@ -1959,7 +2019,7 @@ export async function runType2InitializationV2AndPersist(
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
   });
 
-  await persistSingleSeason({
+  const persistedNotifications = await persistSingleSeason({
     kind: "type2_init",
     title: input.title,
     bridged,
@@ -1973,7 +2033,11 @@ export async function runType2InitializationV2AndPersist(
     multiDrive: Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined),
     priorDirectoryId: input.season.storageDirectoryId,
   });
-  return bridged;
+  return {
+    ...bridged,
+    notifications: persistedNotifications,
+    notification: persistedNotifications[0] ?? bridged.notification,
+  };
 }
 
 export async function runType3MonitoringV2AndPersist(
@@ -2035,7 +2099,7 @@ export async function runType3MonitoringV2AndPersist(
     }
   }
   const elsewhereOnly = new Set([...obtainedAnywhere].filter((code) => !localObtained.has(code)));
-  await persistSingleSeason({
+  const persistedNotifications = await persistSingleSeason({
     kind: "type3_monitor",
     title: input.title,
     bridged: {
@@ -2051,7 +2115,11 @@ export async function runType3MonitoringV2AndPersist(
     priorDirectoryId: input.season.storageDirectoryId,
     priorObtained: localObtained,
   });
-  return bridged;
+  return {
+    ...bridged,
+    notifications: persistedNotifications,
+    notification: persistedNotifications[0] ?? bridged.notification,
+  };
 }
 
 /**
@@ -2174,10 +2242,15 @@ export async function runSeriesInitializationV2AndPersist(
     allCopies.push(...copies);
     preparedSeasons.push({ primarySeason, seasonRunId, primaryEpisodes });
   }
+  const expectedSeriesObtained =
+    input.repository.upsertEpisodeCopies && primaryStorageId
+      ? bridged.seasons.flatMap((sr) => sr.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode))
+      : undefined;
   const enrichedNotifications = appendMultiDriveBreakdownToNotifications(
     bridged.notifications,
     bridged.touchedTargetDrives,
     allCopies,
+    expectedSeriesObtained,
   );
   for (const [index, { primarySeason, seasonRunId, primaryEpisodes }] of preparedSeasons.entries()) {
     await input.repository.saveWorkflowRunSnapshot({
@@ -2211,7 +2284,11 @@ export async function runSeriesInitializationV2AndPersist(
           : [],
     });
   }
-  return bridged;
+  return {
+    ...bridged,
+    notifications: enrichedNotifications,
+    notification: enrichedNotifications[0] ?? bridged.notification,
+  };
 }
 
 /**
@@ -3142,10 +3219,10 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       season: result.season, multiDrive: multi, touched: touchedMovieDrives, movie: true, touchedDirId: dirId,
     });
   const primaryMovieSeason = await movieSeasonOf(input.connectedStorageId, multiDriveMovie, input.workflowRun.id);
-  const persistSecondaryMovieAndCopies = async () => {
-    if (!input.repository.upsertEpisodeCopies || !effectiveStorageId) return;
-    if (obtainedMovie.length === 0) return;
-    if (isReplaceRun && replacedMovieDriveIds.size === 0 && !replacedMovieResult) return;
+  const persistSecondaryMovieAndCopies = async (): Promise<EpisodeCopy[]> => {
+    if (!input.repository.upsertEpisodeCopies || !effectiveStorageId) return [];
+    if (obtainedMovie.length === 0) return [];
+    if (isReplaceRun && replacedMovieDriveIds.size === 0 && !replacedMovieResult) return [];
     const finishedAt = now();
     const secondarySeason = (storageId: string, dirId?: string) => movieSeasonOf(storageId, true, undefined, dirId);
     if (hasBoundMovieVideos && boundMovieGroups) {
@@ -3206,7 +3283,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       if (copiesToUpsert.length > 0) {
         await input.repository.upsertEpisodeCopies(copiesToUpsert);
       }
-      return;
+      return copiesToUpsert;
     }
     let targetScans = activeMovieScans;
     if (targetScans.length === 0 && !isReplaceRun && movieDrive) {
@@ -3271,7 +3348,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
           notifications: [],
         });
       }
-      const fallbackCopies = obtainedMovie
+      const fallbackCopies: EpisodeCopy[] = obtainedMovie
         .map((ep) => {
           const primaryEp =
             !input.connectedStorageId || fallbackStorageId === input.connectedStorageId
@@ -3300,7 +3377,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       if (fallbackCopies.length > 0) {
         await input.repository.upsertEpisodeCopies(fallbackCopies);
       }
-      return;
+      return fallbackCopies;
     }
     const existingByKey = await loadExistingCopiesMap(input.repository, result.season.id);
     const copiesToUpsert: EpisodeCopy[] = [];
@@ -3377,9 +3454,25 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     if (copiesToUpsert.length > 0) {
       await input.repository.upsertEpisodeCopies(copiesToUpsert);
     }
+    return copiesToUpsert;
   };
-  await persistSecondaryMovieAndCopies();
-  const held = await saveRunRecord({ ...input, now }, result.status, movieNotifications, (run, notifications) => ({
+  const persistedMovieCopies = await persistSecondaryMovieAndCopies();
+  const expectedMovieObtained =
+    input.repository.upsertEpisodeCopies &&
+    effectiveStorageId &&
+    (!isReplaceRun || replacedMovieDriveIds.size > 0 || Boolean(replacedMovieResult))
+      ? obtainedMovie.map((ep) => ep.episodeCode)
+      : undefined;
+  const unindexedMovieCodes = findUnindexedEpisodeCodes(persistedMovieCopies, expectedMovieObtained);
+  const finalMovieNotifications =
+    unindexedMovieCodes.length > 0
+      ? movieNotifications.map((n) => {
+          if (!n.report) return n;
+          const nextReport = { ...n.report, unindexedEpisodes: unindexedMovieCodes };
+          return { ...n, report: nextReport, body: formatReportPushText(nextReport) };
+        })
+      : movieNotifications;
+  const held = await saveRunRecord({ ...input, now }, result.status, finalMovieNotifications, (run, notifications) => ({
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
