@@ -38,6 +38,12 @@ it("points both stored and newly reported failures at the current settings", () 
   expect(formatFeedFailureReason("Provider returned error: Insufficient credits (status 402)")).toBe(
     "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
   );
+  expect(formatFeedFailureReason("Your credit balance is too low to access the Anthropic API.")).toBe(
+    "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
+  );
+  expect(formatFeedFailureReason("预扣费额度失败: 令牌额度已用尽")).toBe(
+    "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
+  );
   expect(formatFeedFailureReason("AI_RetryError: Failed after 3 attempts. Last error: 429 Too Many Requests")).toBe(
     "模型请求触发限流，可稍后重试",
   );
@@ -54,8 +60,8 @@ it("points both stored and newly reported failures at the current settings", () 
   expect(formatFeedFailureReason("PROWLARR_AUTH_FAILED: HTTP 401 Unauthorized")).toBe(
     "PROWLARR_AUTH_FAILED: HTTP 401 Unauthorized",
   );
-  expect(formatFeedFailureReason("PANSOU_BAD_RESPONSE: status 502 Bad Gateway")).toBe(
-    "PANSOU_BAD_RESPONSE: status 502 Bad Gateway",
+  expect(formatFeedFailureReason("SOURCE_BAD_RESPONSE: status 402 Payment Required")).toBe(
+    "SOURCE_BAD_RESPONSE: status 402 Payment Required",
   );
   expect(formatFeedFailureReason("CONNECTOR_HTTP_ERROR: status 402 Payment Required")).toBe(
     "CONNECTOR_HTTP_ERROR: status 402 Payment Required",

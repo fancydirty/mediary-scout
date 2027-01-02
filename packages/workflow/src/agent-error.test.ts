@@ -466,7 +466,7 @@ describe("isLlmQuotaError & describeAgentRunError — HTTP 402 / billing / hard 
     ["115 cloud offline quota", new Error("PAN115_OFFLINE_FAILED: 云下载配额不足")],
     ["123 drive HTTP 402 dispatch error", new Error("PAN123_DOWNLOAD_FAILED: dispatch resolution returned HTTP 402")],
     ["PikPak HTTP 402 error", new Error("PIKPAK_DOWNLOAD_FAILED: upstream returned HTTP 402")],
-    ["PanSou HTTP 402 error", new Error("PANSOU_REQUEST_FAILED: HTTP 402")],
+    ["Discovery source HTTP 402 error", new Error("SOURCE_BAD_RESPONSE: status 402 Payment Required")],
     ["bare cloud offline quota without brand prefix", new Error("离线配额不足，请清理任务")],
     ["bare cloud download without brand prefix", new Error("云下载余额不足")],
     ["drive storage space full", new Error("空间不足，无法完成文件写入")],

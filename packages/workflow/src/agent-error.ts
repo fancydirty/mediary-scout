@@ -187,7 +187,7 @@ const NON_LLM_UPSTREAM_MARKERS = [
   ...BRAND_AUTH_MARKERS, ...BRAND_RATE_LIMIT_MARKERS,
   "云下载", "离线下载", "离线配额", "空间不足", "容量不足", "容量已满",
   "syncpaymentrequirederror", "synchttperror",
-  "prowlarr", "pansou", "local_subtitle_", "drive_file_not_found",
+  "prowlarr", "local_subtitle_", "drive_file_not_found",
   "resource_source_fault:", "connector_", "discoveryendpointerror",
   "source_bad_response", "source_request_error", "sourceprotocolerror", "sourcerequesterror", "tmdbhttperror",
 ];

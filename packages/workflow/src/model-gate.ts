@@ -15,6 +15,7 @@ import * as https from "node:https";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import * as zlib from "node:zlib";
+import { HARD_QUOTA_TEXT_PATTERNS } from "./acquisition-v2/transient-error.js";
 import { isPrivateOrReservedIp, isTransparentProxyFakeIp } from "./safe-external-url.js";
 import {
   BUILTIN_FALLBACK_CATALOG,
@@ -996,11 +997,12 @@ function readProbeThrottle(errText: string) {
     // Gateways and proxies also return plain text.
   }
   const description = `${type} ${detail}`;
+  const lowerDescription = description.toLowerCase();
   const rateWindow = code === "1302" ||
-    /每\s*(?:\d+\s*)?(?:秒|分钟)|per[-_ ](?:second|minute)\b|\bresets? in \d+\s*(?:seconds?|minutes?)\b/i.test(description);
+    /每\s*(?:\d+\s*)?(?:秒|分钟|小时)|per[-_ ](?:second|minute|hour)\b|\b(?:rpm|tpm)\b|\bresets? in \d+\s*(?:seconds?|minutes?)\b/i.test(description);
   const hardQuota = [code, type].some((value) => /^(?:1113|1308|1309)$/.test(value)) ||
     /(?:^|\[)(?:1113|1308|1309)(?=\s|[:：\]]|$)/.test(detail) ||
-    /\binsufficient[_ ](?:quota|balance|credits)\b|payment required|套餐已到期|余额不足|令牌额度/i.test(description) ||
+    (!rateWindow && HARD_QUOTA_TEXT_PATTERNS.some((pattern) => lowerDescription.includes(pattern))) ||
     (!rateWindow && description.includes("使用上限"));
   const quotaHint = hardQuota || (!rateWindow && /\b(?:balance|quota)\b|余额|配额|额度/i.test(description));
   return { detail, hardQuota, quotaHint };

@@ -303,11 +303,15 @@ export function formatFeedFailureReason(raw: string): string {
   const probeError = new Error(normalized);
   if (
     hasNonLlmUpstreamCause(probeError) ||
-    /^(?:PAN115|PAN123|QUARK|UC|GUANGYA|TIANYI|PIKPAK|PROWLARR|PANSOU|CONNECTOR|LOCAL_SUBTITLE|TMDB|DRIVE|SYNC)_[A-Z0-9_]+:/i.test(
+    /^(?:PAN115|PAN123|QUARK|UC|GUANGYA|TIANYI|PIKPAK|PROWLARR|SOURCE|CONNECTOR|DISCOVERY|LOCAL_SUBTITLE|TMDB|DRIVE|SYNC)_[A-Z0-9_]+:/i.test(
       normalized,
     )
   ) {
     return normalized;
+  }
+
+  if (isLlmQuotaError(probeError)) {
+    return "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型";
   }
 
   const looksLikeRawSdkError =
@@ -316,9 +320,6 @@ export function formatFeedFailureReason(raw: string): string {
     );
   if (!looksLikeRawSdkError) return normalized;
 
-  if (isLlmQuotaError(probeError)) {
-    return "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型";
-  }
   if (isLlmRateLimitError(probeError)) {
     return "模型请求触发限流，可稍后重试";
   }
