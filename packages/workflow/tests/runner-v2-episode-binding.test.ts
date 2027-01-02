@@ -5,6 +5,7 @@ import {
   FakeStorageExecutor,
   InMemoryWorkflowRepository,
   createEpisodeStates,
+  movieAnchorSeason,
   runMovieAcquisitionV2AndPersist,
   runSeriesInitializationV2AndPersist,
   runType3MonitoringV2AndPersist,
@@ -880,6 +881,361 @@ describe("runner-v2 & movie-workflow-v2 — Agent episode & subtitle bindings (�
     expect(copies2.every((c) => c.fileIds.length > 0)).toBe(true);
     expect(copies2.map((c) => [c.episodeCode, c.storageId, c.fileIds])).toEqual([
       ["S01E02", "cs_uc", ["uc_e02"]],
+    ]);
+  });
+
+  it("excludes protected old movie files from verifiedFileIds and episode_copies on bare-code movie replacements (single-drive & same-drive multi-drive)", async () => {
+    // 1. Single-drive movie protected replacement with bare `codes: ["MOVIE"]`
+    const singleRepo = new InMemoryWorkflowRepository();
+    const movieTitle: MediaTitle = {
+      id: "tmdb_movie_693134",
+      tmdbId: 693134,
+      type: "movie",
+      title: "沙丘2",
+      originalTitle: "Dune: Part Two",
+      year: 2024,
+      aliases: ["Dune 2"],
+      releaseDate: "2024-03-01",
+    };
+    const singleExec = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "new-vid",
+              providerFileId: "new-vid",
+              storageDirectoryId: "",
+              name: "Dune.Part.Two.2024.2160p.UHD.BluRay.x265.mkv",
+              sizeBytes: 12_000_000_000,
+              episodeCode: null,
+            },
+          ],
+        },
+      },
+    });
+    const movieDir = await singleExec.createDirectory({
+      name: "沙丘2 (2024) {tmdb-693134}",
+      parentId: "115_movies",
+    });
+    singleExec.seedDirectoryFiles(movieDir, [
+      {
+        id: "old-vid",
+        providerFileId: "old-vid",
+        storageDirectoryId: movieDir,
+        name: "Dune.Part.Two.2024.720p.HC.CAM.mp4",
+        sizeBytes: 4_000_000_000,
+        episodeCode: null,
+      },
+    ]);
+    const anchorSeason = movieAnchorSeason({
+      titleId: movieTitle.id,
+      qualityPreference: "4K",
+      storageDirectoryId: movieDir,
+    });
+    await singleRepo.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: movieTitle,
+      season: anchorSeason,
+      workflowRun: {
+        id: "run_dune2_seed",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: anchorSeason.id,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:00:00.000Z",
+        auditEvents: [],
+      },
+      episodes: createEpisodeStates({
+        trackedSeasonId: anchorSeason.id,
+        seasonNumber: 1,
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+      }).map((ep) => ({ ...ep, obtained: true, verifiedFileIds: ["old-vid"] })),
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await singleRepo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: anchorSeason.id,
+        episodeCode: "S01E01",
+        storageId: "cs_115",
+        fileIds: ["old-vid"],
+        sizeBytes: 4_000_000_000,
+        quality: "720P",
+        runId: "run_dune2_seed",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "legacy",
+      },
+    ]);
+
+    const singleProvider = new FakeResourceProvider({
+      keywordResults: { 沙丘2: [{ title: "沙丘2 2024 2160p 4K 中字" }] },
+    });
+    let sStep = 0;
+    const singleReplaceModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        sStep += 1;
+        if (sStep === 1) {
+          return toolCallResponse("sr1", "rejectCurrentSource", {
+            rejections: [{ fileIds: ["old-vid"] }],
+            reason: "枪版画质差",
+          });
+        }
+        if (sStep === 2) return toolCallResponse("sr2", "searchResources", { keyword: "沙丘2" });
+        if (sStep === 3) return toolCallResponse("sr3", "transferCandidate", { snapshotId: "s1", candidateId: "s1-1" });
+        if (sStep === 4) return toolCallResponse("sr4", "markObtained", { codes: ["MOVIE"] });
+        if (sStep === 5) {
+          return toolCallResponse("sr5", "reportReplacement", {
+            results: [
+              {
+                episode: "MOVIE",
+                outcome: "replaced",
+                candidateId: "s1-1",
+                fileIds: ["new-vid"],
+                note: "已换4K正式版",
+              },
+            ],
+          });
+        }
+        if (sStep === 6) return toolCallResponse("sr6", "finish", {});
+        return stopResponse();
+      },
+    });
+
+    const singleOut = await runMovieAcquisitionV2AndPersist({
+      title: movieTitle,
+      categoryParentId: "115_movies",
+      resourceProvider: singleProvider,
+      storage: singleExec,
+      storageProvider: "pan115",
+      agentMemory: false,
+      model: singleReplaceModel,
+      repository: singleRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      priorObtained: true,
+      userRequest: {
+        requestedEpisodes: ["MOVIE"],
+        prompt: {
+          messages: [{ body: "枪版换4K", episodeTags: ["MOVIE"], createdAt: "2026-12-04T00:00:00.000Z" }],
+          rejected: [],
+          pending: [],
+        },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      workflowRun: { id: "run_dune2_replace", startedAt: "2026-12-04T00:01:00.000Z", finishedAt: null },
+      now: () => "2026-12-04T00:01:00.000Z",
+    });
+
+    expect(singleOut.status).toBe("succeeded");
+    expect(singleOut.replacement?.results).toEqual([
+      expect.objectContaining({
+        episode: "MOVIE",
+        outcome: "replaced",
+        fileIds: ["new-vid"],
+        sizeBytes: 12_000_000_000,
+      }),
+    ]);
+    // Both protected old-vid and landed new-vid remain on disk in movieDir
+    const diskFileIds = (await singleExec.listTree({ directoryId: movieDir })).map((f) => f.providerFileId);
+    expect(diskFileIds).toEqual(expect.arrayContaining(["old-vid", "new-vid"]));
+
+    // Playback state & episode_copies must ONLY reference ["new-vid"] and its 12 GB size (never old-vid or 4+12=16 GB)
+    const singleState = await singleRepo.getTrackedSeasonState(anchorSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(singleState?.episodes[0]?.obtained).toBe(true);
+    expect(singleState?.episodes[0]?.verifiedFileIds).toEqual(["new-vid"]);
+
+    const singleCopies = await singleRepo.listEpisodeCopies(anchorSeason.id);
+    expect(singleCopies).toEqual([
+      expect.objectContaining({
+        trackedSeasonId: anchorSeason.id,
+        episodeCode: "S01E01",
+        storageId: "cs_115",
+        fileIds: ["new-vid"],
+        sizeBytes: 12_000_000_000,
+        quality: "4K",
+      }),
+    ]);
+
+    // Follow-up unsuccessful (not_found) replace run must NOT backfill whole directory either
+    let nfStep = 0;
+    const notFoundModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        nfStep += 1;
+        if (nfStep === 1) {
+          return toolCallResponse("nf1", "rejectCurrentSource", {
+            rejections: [{ fileIds: ["new-vid"] }],
+            reason: "想换原盘REMUX",
+          });
+        }
+        if (nfStep === 2) {
+          return toolCallResponse("nf2", "reportReplacement", {
+            results: [{ episode: "MOVIE", outcome: "not_found", note: "暂无REMUX" }],
+          });
+        }
+        if (nfStep === 3) return toolCallResponse("nf3", "finish", {});
+        return stopResponse();
+      },
+    });
+    await runMovieAcquisitionV2AndPersist({
+      title: movieTitle,
+      categoryParentId: "115_movies",
+      resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+      storage: singleExec,
+      storageProvider: "pan115",
+      agentMemory: false,
+      model: notFoundModel,
+      repository: singleRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      priorObtained: true,
+      userRequest: {
+        requestedEpisodes: ["MOVIE"],
+        prompt: {
+          messages: [{ body: "换REMUX", episodeTags: ["MOVIE"], createdAt: "2026-12-05T00:00:00.000Z" }],
+          rejected: [],
+          pending: [],
+        },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      workflowRun: { id: "run_dune2_nf", startedAt: "2026-12-05T00:01:00.000Z", finishedAt: null },
+      now: () => "2026-12-05T00:01:00.000Z",
+    });
+    const afterNfState = await singleRepo.getTrackedSeasonState(anchorSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(afterNfState?.episodes[0]?.verifiedFileIds).toEqual(["new-vid"]);
+    expect((await singleRepo.listEpisodeCopies(anchorSeason.id))[0]?.fileIds).toEqual(["new-vid"]);
+
+    // 2. Multi-drive same-drive movie replacement with bare `codes: ["MOVIE"]` (old-115 & new-115 on cs_115)
+    const multiRepo = new InMemoryWorkflowRepository();
+    const exec115 = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "new-115",
+              providerFileId: "new-115",
+              storageDirectoryId: "",
+              name: "Dune.Part.Two.2024.2160p.DV.mkv",
+              sizeBytes: 18_000_000_000,
+              episodeCode: null,
+            },
+          ],
+        },
+      },
+    });
+    const execQuark = new FakeStorageExecutor();
+    const dir115 = await exec115.createDirectory({
+      name: "沙丘2 (2024) {tmdb-693134}",
+      parentId: "115_mv",
+    });
+    exec115.seedDirectoryFiles(dir115, [
+      {
+        id: "old-115",
+        providerFileId: "old-115",
+        storageDirectoryId: dir115,
+        name: "Dune.Part.Two.2024.1080p.WEBRip.mp4",
+        sizeBytes: 3_500_000_000,
+        episodeCode: null,
+      },
+    ]);
+    const multiDrives: AcquisitionDriveContext[] = [
+      { storageId: "cs_115", provider: "pan115", label: "115网盘", storage: exec115, parents: { tv: "115_tv", anime: "115_an", movies: "115_mv" }, space: null },
+      { storageId: "cs_quark", provider: "quark", label: "夸克网盘", storage: execQuark, parents: { tv: "qk_tv", anime: "qk_an", movies: "qk_mv" }, space: null },
+    ];
+    let mdStep = 0;
+    const multiReplaceModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        mdStep += 1;
+        if (mdStep === 1) {
+          return toolCallResponse("mr1", "rejectCurrentSource", {
+            rejections: [{ fileIds: ["cs_115::old-115"] }],
+            reason: "换4K杜比视界",
+          });
+        }
+        if (mdStep === 2) return toolCallResponse("mr2", "searchResources", { keyword: "沙丘2" });
+        if (mdStep === 3) return toolCallResponse("mr3", "transferCandidate", { snapshotId: "s1", candidateId: "s1-1" });
+        if (mdStep === 4) return toolCallResponse("mr4", "markObtained", { codes: ["MOVIE"] });
+        if (mdStep === 5) {
+          return toolCallResponse("mr5", "reportReplacement", {
+            results: [
+              {
+                episode: "MOVIE",
+                outcome: "replaced",
+                candidateId: "s1-1",
+                fileIds: ["cs_115::new-115"],
+                note: "已换4K杜比视界",
+              },
+            ],
+          });
+        }
+        if (mdStep === 6) return toolCallResponse("mr6", "finish", {});
+        return stopResponse();
+      },
+    });
+    const multiOut = await runMovieAcquisitionV2AndPersist({
+      title: movieTitle,
+      categoryParentId: "115_mv",
+      resourceProvider: new FakeResourceProvider({
+        keywordResults: {
+          沙丘2: [{ title: "沙丘2 2024 4K DV", providerPayload: { url: `magnet:?xt=urn:btih:${"d".repeat(40)}` } }],
+        },
+      }),
+      storage: exec115,
+      drives: multiDrives,
+      agentMemory: false,
+      model: multiReplaceModel,
+      repository: multiRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      priorObtained: true,
+      userRequest: {
+        requestedEpisodes: ["MOVIE"],
+        prompt: {
+          messages: [{ body: "换4K杜比视界", episodeTags: ["MOVIE"], createdAt: "2026-12-06T00:00:00.000Z" }],
+          rejected: [],
+          pending: [],
+        },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      workflowRun: { id: "run_dune2_multi_same_drive", startedAt: "2026-12-06T00:01:00.000Z", finishedAt: null },
+      now: () => "2026-12-06T00:01:00.000Z",
+    });
+
+    expect(multiOut.replacement?.results).toEqual([
+      expect.objectContaining({
+        episode: "MOVIE",
+        outcome: "replaced",
+        driveId: "cs_115",
+        fileIds: ["new-115"],
+        sizeBytes: 18_000_000_000,
+      }),
+    ]);
+    const multiState = await multiRepo.getTrackedSeasonState(anchorSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(multiState?.episodes[0]?.verifiedFileIds).toEqual(["new-115"]);
+    const multiCopies = await multiRepo.listEpisodeCopies(anchorSeason.id);
+    expect(multiCopies).toEqual([
+      expect.objectContaining({
+        storageId: "cs_115",
+        fileIds: ["new-115"],
+        sizeBytes: 18_000_000_000,
+        quality: "4K",
+      }),
     ]);
   });
 });

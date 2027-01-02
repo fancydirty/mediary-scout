@@ -327,11 +327,20 @@ export interface TaskSandboxOptions {
      *  throw refuses the whole rejection before the sandbox records any of it (the agent
      *  may call again). */
     onReject: (items: Array<{ episode: string; label: string; sizeBytes: number; reason: string; path: string; fileId: string; isVideo: boolean }>) => Promise<void>;
-    /** A recorded "replaced" also carries the agent-named fileIds it was verified by, and
-     *  the real total size of that episode's named video file(s), read from its target
-     *  dir when reporting (a pack's title would give the whole pack's size). */
+    /** A recorded "replaced" also carries the agent-named fileIds it was verified by,
+     *  the subset of verified non-empty videoFileIds, and the real total size of that
+     *  episode's named video file(s), read from its target dir when reporting (a pack's
+     *  title would give the whole pack's size). */
     onReport: (
-      results: Array<{ episode: string; outcome: "replaced" | "not_found"; candidateId?: string; fileIds?: string[]; sizeBytes?: number; note: string }>,
+      results: Array<{
+        episode: string;
+        outcome: "replaced" | "not_found";
+        candidateId?: string;
+        fileIds?: string[];
+        videoFileIds?: string[];
+        sizeBytes?: number;
+        note: string;
+      }>,
     ) => Promise<void>;
   };
   /** Whether a search candidate is a copy of a resource the user rejected for this
@@ -2310,13 +2319,24 @@ export class TaskSandbox {
         });
         return { episode: r.episode, outcome: "not_found" as const, note: REPLACEMENT_NOT_IN_TARGET_NOTE };
       }
-      const videos = checked.filter((id) => live.get(id)?.isVideo);
+      const videos = [
+        ...new Set(
+          checked.filter((id) => {
+            const f = live.get(id);
+            return Boolean(f?.isVideo && f.sizeBytes > 0);
+          }),
+        ),
+      ];
       if (videos.length === 0) {
         throw new Error(`SANDBOX_REPLACEMENT_NO_VIDEO: ${r.episode} — name the new video file (subtitles alone don't count)`);
       }
       // What the episode was replaced with, as it lies in its dir: a pack's title would
       // carry the whole pack's size.
-      return { ...r, sizeBytes: videos.reduce((sum, id) => sum + live.get(id)!.sizeBytes, 0) };
+      return {
+        ...r,
+        videoFileIds: videos,
+        sizeBytes: videos.reduce((sum, id) => sum + live.get(id)!.sizeBytes, 0),
+      };
     });
     for (const r of recorded) {
       this.reportedEpisodes.set(r.episode, r.outcome);
