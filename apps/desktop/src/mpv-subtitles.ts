@@ -34,6 +34,11 @@ export interface MpvLocalSubtitleFile extends Metadata {
   displayTitle: string;
 }
 
+/** The loopback route resolves a drive link before its 15 s CDN fetch budget starts. */
+export function mpvSubtitleFetchSignal(session: AbortSignal, permit: AbortSignal): AbortSignal {
+  return AbortSignal.any([session, permit, AbortSignal.timeout(20_000)]);
+}
+
 const allowedExts = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
 const validId = /^(?:lsub_[a-fA-F0-9]{16,64}|dsub_[A-Za-z0-9_-]{16,512})$/;
 

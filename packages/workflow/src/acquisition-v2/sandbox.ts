@@ -7,7 +7,7 @@ import {
 } from "../planning-search-gate.js";
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
-import type { WebResourceQuery } from "../ports.js";
+import { DirectoryCleanupUnavailableError, type WebResourceQuery } from "../ports.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
@@ -535,7 +535,7 @@ export class TaskSandbox {
   /** Target dir for an acknowledged move whose immediate read-back lagged; a later
    *  listing of that target dir confirms arrival and clears the cleanup hold. */
   private readonly pendingMoveTargetByFileId = new Map<string, string>();
-  /** Set only when discardStaging returns. A recovery finish is not permission
+  /** Set only when discardStaging succeeds. A recovery finish is not permission
    *  to delete the leftover; the harness coverage read of finish() is not either. */
   private leftoverDiscarded = false;
 
@@ -1490,7 +1490,7 @@ export class TaskSandbox {
     return { deleted, directory };
   }
 
-  /** The agent called discardStaging and it returned. */
+  /** The agent successfully discarded staging. */
   stagingDiscarded(): boolean {
     return this.leftoverDiscarded;
   }
@@ -1694,7 +1694,7 @@ export class TaskSandbox {
    *  isolation (§1.6). Harnessed: the agent can ONLY delete its own staging, and
    *  NEVER when staging is also a target dir (the movie flatten-in-place case,
    *  where staging === the movie dir — refused so the film is never nuked). */
-  async discardStaging(): Promise<{ removed: string[] }> {
+  async discardStaging(): Promise<{ removed: string[]; notice?: string }> {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured");
     }
@@ -1709,9 +1709,15 @@ export class TaskSandbox {
         `SANDBOX_STAGING_HOLDS_UNMOVED: ${ids.length} file(s) whose move failed are still in staging (${ids.join(", ")}) — move them into their season with moveToSeason, or deleteFiles them on purpose, before discarding staging`,
       );
     }
-    const removed = await this.storage.removeDirectory({ directoryId: this.stagingDirectoryId });
-    this.leftoverDiscarded = true;
-    return removed;
+    try {
+      const removed = await this.storage.removeDirectory({ directoryId: this.stagingDirectoryId });
+      this.leftoverDiscarded = true;
+      return removed;
+    } catch (error) {
+      // The harness still verifies staging and records any leak.
+      if (!(error instanceof DirectoryCleanupUnavailableError)) throw error;
+      return { removed: [], notice: error.message };
+    }
   }
 
   /** Movie-only automatic flatten: the film landed nested inside its resource
@@ -1720,7 +1726,7 @@ export class TaskSandbox {
    *  remove the now-residual wrapper subdirs (non-media like covers/nfo go with
    *  them). Fully automatic — no per-file selection (a movie is one film, take it
    *  all); the agent removes any extras (花絮) afterward with deleteFiles. */
-  async flattenMovie(): Promise<{ movie: SimTreeFile[] }> {
+  async flattenMovie(): Promise<{ movie: SimTreeFile[]; notice?: string }> {
     if (!this.storage || this.movieDir === undefined) {
       throw new Error("SANDBOX_NOT_A_MOVIE: flattenMovie is movie-only");
     }
@@ -1764,6 +1770,7 @@ export class TaskSandbox {
     const unlifted = [...unliftedById.values()];
     const protectedTreeFiles = tree.filter((file) => this.protectedFiles.has(file.id));
     let removedAnyWrapper = false;
+    let notice: string | undefined;
     for (const wrapper of await this.storage.listSubdirectories({ directoryId: root })) {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
@@ -1786,11 +1793,24 @@ export class TaskSandbox {
       ) {
         continue;
       }
-      const removed = await this.storage.removeDirectory({ directoryId: wrapper.id });
+      try {
+        const { removed } = await this.storage.removeDirectory({ directoryId: wrapper.id });
+        if (removed.length === 0) continue;
+      } catch (error) {
+        if (!(error instanceof DirectoryCleanupUnavailableError)) throw error;
+        // Root-level files have already been verified. Keep the wrapper's
+        // contents in the evidence and never count them as discarded.
+        notice = error.message;
+        this.auditEvents.push({
+          type: "movie_wrapper_cleanup_failed",
+          message: notice,
+          data: { directoryId: wrapper.id },
+        });
+        continue;
+      }
       // Real drives return the directory id, not the file ids that went with it.
       // The pre-move tree already names them: everything still under this wrapper
       // (nested subdirs included) except the video/subtitle that actually moved.
-      if (removed.removed.length === 0) continue;
       removedAnyWrapper = true;
       this.markThrown(
         tree
@@ -1803,7 +1823,10 @@ export class TaskSandbox {
         `FLATTEN_NOT_DONE: ${unlifted.length} file(s) did not move out of their wrapper (${unlifted.map((file) => file.id).join(",")}) — the wrapper holding them was kept; call flattenMovie again`,
       );
     }
-    return { movie: postMoveTree !== null && !removedAnyWrapper ? postMoveTree : await this.listTreeOf(root) };
+    return {
+      movie: postMoveTree !== null && !removedAnyWrapper ? postMoveTree : await this.listTreeOf(root),
+      ...(notice && { notice }),
+    };
   }
 
   /** The agent's `finish` tool. On a replace run it is refused while an episode the

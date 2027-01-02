@@ -7,6 +7,7 @@ import { expect, it, vi } from "vitest";
 import { MpvPlayerManager, type MpvLaunchOptions } from "./mpv-player.js";
 import {
   embeddedSubtitles,
+  mpvSubtitleFetchSignal,
   orderMpvSubtitles,
   sanitizePreferredSubtitleId,
   sanitizeSubtitleRefs,
@@ -16,6 +17,29 @@ import {
 
 const local = (metadata: Partial<MpvLocalSubtitleFile> = {}): MpvLocalSubtitleFile => ({
   language: "und", localPath: "00.srt", displayTitle: "简体中文 · 双语", ...metadata,
+});
+
+it("gives the subtitle proxy time to resolve the link and download, but stops on close or lost permission", () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    const session = new AbortController();
+    const permit = new AbortController();
+    const closed = mpvSubtitleFetchSignal(session.signal, permit.signal);
+    const revoked = mpvSubtitleFetchSignal(new AbortController().signal, permit.signal);
+    const slow = mpvSubtitleFetchSignal(new AbortController().signal, new AbortController().signal);
+    expect(timeout).toHaveBeenCalledWith(20_000);
+    session.abort();
+    expect(closed.aborted).toBe(true);
+    expect(revoked.aborted).toBe(false);
+    permit.abort();
+    expect(revoked.aborted).toBe(true);
+    expect(slow.aborted).toBe(false);
+    deadline.abort();
+    expect(slow.aborted).toBe(true);
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 it("the IPC boundary keeps known metadata, drops duplicate downloads and rejects untrusted fields", () => {

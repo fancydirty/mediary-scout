@@ -236,6 +236,18 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   if (has(token("(?:rus|ru|russian)"))) {
     return { language: "rus", title: "Русский", rank: 16 };
   }
+  if (has(token("(?:ita|it|italian)"))) {
+    return { language: "ita", title: "Italiano", rank: 17 };
+  }
+  if (has(token("(?:dut|nld|nl|dutch)"))) {
+    return { language: "dut", title: "Nederlands", rank: 18 };
+  }
+  if (has(token("(?:pol|pl|polish)"))) {
+    return { language: "pol", title: "Polski", rank: 19 };
+  }
+  if (has(token("(?:por|pt|portuguese)"))) {
+    return { language: "por", title: "Português", rank: 20 };
+  }
   return null;
 }
 
@@ -253,7 +265,7 @@ export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
   const finish = (match: LangMatch | null): ParsedSubtitleLang =>
     match
       ? { ...match, isForced, isHearingImpaired }
-      : { language: "und", title: "外挂字幕", rank: 20, isForced, isHearingImpaired };
+      : { language: "und", title: "外挂字幕", rank: 21, isForced, isHearingImpaired };
 
   // 1. Standalone language-only stem (e.g. `Subs/en.srt`, `Subs/zh-Hans.ass`, `Subs/chs.srt`)
   const dotParts = lower.split(".").filter((p) => p.length > 0);

@@ -34,6 +34,16 @@ function makeReq(
 }
 
 describe("parseSubtitleMetadata", () => {
+  it.each([
+    ["it", "ita", "Italiano"],
+    ["nl", "dut", "Nederlands"],
+    ["pl", "pol", "Polski"],
+    ["pt", "por", "Português"],
+  ])("identifies the .%s sidecar in a multilingual movie pack", (suffix, language, title) => {
+    expect(parseSubtitleMetadata(`Film.${suffix}.srt`)).toMatchObject({ language, title });
+    expect(parseSubtitleMetadata(`Film.${language}.forced.srt`)).toMatchObject({ language, title, isForced: true });
+  });
+
   it("parses Chinese simplified, traditional, bilingual, and foreign tags without false-matching title words", () => {
     expect(parseSubtitleMetadata("[Nekomoe kissaten][Lycoris Recoil][01][1080p][CHS].zh-Hans.ass")).toMatchObject({
       language: "chi",

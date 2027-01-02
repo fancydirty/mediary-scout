@@ -33,6 +33,15 @@ const otherLabels: Record<string, string> = {
   spa: "Español",
   ru: "Русский",
   rus: "Русский",
+  it: "Italiano",
+  ita: "Italiano",
+  nl: "Nederlands",
+  nld: "Nederlands",
+  dut: "Nederlands",
+  pl: "Polski",
+  pol: "Polski",
+  pt: "Português",
+  por: "Português",
 };
 export type PlayerSubtitle = MediaSheetSubtitle & { embedded?: TextTrack };
 

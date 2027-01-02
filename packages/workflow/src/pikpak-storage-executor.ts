@@ -2,7 +2,7 @@ import { brandOfUrl } from "./acquisition-v2/resource-link.js";
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, VerifiedFile } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
 import { isPikPakAuthError, PikPakApiError, type PikPakClient, type PikPakItem, type PikPakTask } from "./pikpak-client.js";
-import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import { DirectoryCleanupUnavailableError, type StorageExecutor, type UnparsedVideoFile } from "./ports.js";
 import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 type Client = Pick<PikPakClient, "listFiles" | "getFile" | "createFolder" | "renameFile" | "moveFiles" | "trashFiles" |
@@ -167,7 +167,17 @@ export class PikPakStorageExecutor implements StorageExecutor {
   async removeDirectory(directoryId: string) {
     if (!directoryId || this.roots.has(directoryId)) throw new Error("SAFETY_VIOLATION: refusing to remove a PikPak scope root");
     await this.assertDirectory(directoryId);
-    await this.client.trashFiles([directoryId]);
+    try {
+      await this.client.trashFiles([directoryId]);
+    } catch (error) {
+      if (error instanceof PikPakApiError && error.status === 503 && error.code === "service_unavailable") {
+        throw new DirectoryCleanupUnavailableError(
+          "PikPak 暂时无法回收目录（HTTP 503）。请稍后在网盘检查残留目录，无需重复下载已核实的文件。",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     return { removed: true };
   }
 

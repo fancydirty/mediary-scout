@@ -96,6 +96,14 @@ describe("both prompts carry the systemic-block STOP rule (别甩锅: account bl
 });
 
 describe("transferModelLine — brand transfer model in the prompt", () => {
+  it("keeps verified PikPak downloads when only cleanup is unavailable", () => {
+    const line = transferModelLine({ storageProvider: "pikpak" });
+    expect(line).toContain("已落盘");
+    expect(line).toContain("继续核实并绑定");
+    expect(line).toContain("未落盘");
+    expect(line).toContain("停止");
+  });
+
   it("guangya: DUAL model — 光鸭分享链 转存 + 磁力/离线, distinct from other brands", () => {
     const line = transferModelLine({ storageProvider: "guangya" });
     expect(line).toBeTruthy();
