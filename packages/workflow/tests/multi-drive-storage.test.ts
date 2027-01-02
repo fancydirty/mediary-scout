@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
+import { RealStorageV2 } from "../src/acquisition-v2/real-storage-adapter.js";
+import { FakeStorageExecutor } from "../src/fakes.js";
 import {
   FakeResourceProviderV2,
   MULTI_DRIVE_MOVIE_HANDLE,
@@ -59,6 +62,90 @@ function makeDrive(options: {
     space: options.space ?? { totalBytes: 20 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 },
   };
 }
+
+describe("MultiDriveStorageV2 — rereads after failover (#431)", () => {
+  const message = "PAN115_RATE_LIMIT: circuit breaker open before listItems";
+  const input = { candidateId: "share", intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE };
+  function setup() {
+    const registry = new CandidateRegistry();
+    const url = "https://115.com/s/abc";
+    registry.record({
+      id: "share", snapshotId: "s1", index: 0, title: "Show", type: "115", source: "pansou", providerPayload: { url },
+    });
+    const makeStorage = () => new FakeStorageExecutor({
+      transferOutcomes: { share: { status: "succeeded", providerMessage: "ok", files: [{
+        id: "ep", providerFileId: "ep", storageDirectoryId: "root", name: "Show.S01E01.mkv", sizeBytes: 1000, episodeCode: "S01E01",
+      }] } },
+    });
+    const primary = makeStorage();
+    const backup = makeStorage();
+    const coordinator = new MultiDriveStorageV2({
+      drives: Object.entries({ primary, backup }).map(([storageId, storage]) => ({
+        storageId, storage, provider: "pan115", label: storageId, parents: { tv: "root", movies: "root", anime: "root" }, space: null,
+      })),
+      target: { kind: "tv", categoryKey: "tv", title: "Show", year: 2026, tmdbId: 1, seasons: [1], workflowRunId: "tv" },
+      buildDriveAdapter: drive => new RealStorageV2({ executor: drive.storage, registry, workflowRunId: "tv" }),
+      resolveCandidate: () => ({ url }),
+    });
+    return { primary, backup, coordinator };
+  }
+
+  it.each(["exception", "no_target_change"])("keeps a possible copy visible after %s and a later definite refusal", async outcome => {
+    const { primary, coordinator } = setup();
+    const copy = primary.transfer.bind(primary);
+    primary.transfer = async request => {
+      const attempt = await copy(request);
+      if (outcome === "exception") throw new Error(message);
+      return { ...attempt, status: "no_target_change", materializedFileIds: [] };
+    };
+    const first = coordinator.transferCandidate(input);
+    if (outcome === "exception") await expect(first).rejects.toThrow(message);
+    else await expect(first).resolves.toMatchObject({ noTargetChange: true });
+    primary.transfer = async () => ({
+      id: "refused", workflowRunId: "tv", candidateId: "share", status: "failed", providerMessage: message, materializedFileIds: [],
+    });
+    await coordinator.transferCandidate(input);
+    await coordinator.transferCandidate({ ...input, storageId: "backup" });
+    expect(coordinator.attempts().map(a => a.materializedFileIds)).toEqual([[], [], ["backup::ep"]]);
+    const staging = { directoryId: MULTI_DRIVE_STAGING_HANDLE };
+    expect((await coordinator.listTree(staging)).map(f => f.id)).toEqual(["primary::ep", "backup::ep"]);
+    primary.listSubdirectories = async () => [{ id: "wrap", path: "wrapper" }];
+    expect(await coordinator.listSubdirectories(staging)).toEqual([{ id: "primary::wrap", path: "wrapper" }]);
+  });
+
+  it.each(["prepare", "refused"])("isolates a cached season after a definite %s failure but cleans every staging", async failure => {
+    const { primary, backup, coordinator } = setup();
+    const show = await primary.createDirectory({ parentId: "root", name: "Show (2026) {tmdb-1}" });
+    await primary.createDirectory({ parentId: show, name: "Season 01" });
+    const season = { directoryId: multiDriveSeasonHandle(1) };
+    const read = vi.spyOn(primary, "listTree");
+    expect(await coordinator.listTree(season)).toEqual([]);
+    expect(read).toHaveBeenCalledOnce();
+    read.mockRejectedValue(new Error(message));
+    if (failure === "prepare") {
+      primary.createDirectory = async () => { throw new Error(message); };
+      await expect(coordinator.transferCandidate(input)).rejects.toThrow(message);
+    } else {
+      primary.transfer = async () => ({
+        id: "refused", workflowRunId: "tv", candidateId: "share", status: "failed", providerMessage: message, materializedFileIds: [],
+      });
+      await expect(coordinator.transferCandidate(input)).resolves.toMatchObject({ status: "failed" });
+    }
+    const landed = await coordinator.transferCandidate({ ...input, storageId: "backup" });
+    // Discovery before the move must not reintroduce the blocked cached season.
+    expect(await coordinator.listTree(season)).toEqual([]);
+    await coordinator.moveFiles({ fileIds: landed.materializedFileIds, targetDirectoryId: season.directoryId });
+    expect(await coordinator.listTree(season)).toMatchObject([{ id: "backup::ep" }]);
+    expect(read).toHaveBeenCalledOnce();
+    const removePrimary = vi.spyOn(primary, "removeDirectory");
+    const removeBackup = vi.spyOn(backup, "removeDirectory");
+    await coordinator.cleanupMaterializedStagings({
+      unmovedFileIds: new Set(), onLeak: vi.fn(), onCleanupUnverified: vi.fn(), onKept: vi.fn(),
+    });
+    expect(removePrimary).toHaveBeenCalledTimes(failure === "prepare" ? 0 : 1);
+    expect(removeBackup).toHaveBeenCalledOnce();
+  });
+});
 
 describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routing, and hard space gate (C4)", () => {
   it("routes magnet candidates to PikPak with unlimited space, respecting an explicit drive", async () => {
@@ -245,6 +332,10 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
         storageId: "cs_115_small",
       }),
     ).rejects.toThrow(/SANDBOX_DRIVE_OUT_OF_SPACE.*115 网盘（小号）/);
+    expect(coordinator.attempts()).toMatchObject([
+      { candidateId: "cQuark", status: "failed", providerMessage: expect.stringContaining("SANDBOX_DRIVE_OUT_OF_SPACE") },
+      { candidateId: "cBig115", status: "failed", providerMessage: expect.stringContaining("SANDBOX_DRIVE_OUT_OF_SPACE") },
+    ]);
 
     // Auto-routed transfer of 50 GB pack skips the 5 GB 115 drive and lands on the 20 TB 115 drive!
     const landed = await coordinator.transferCandidate({
@@ -253,6 +344,26 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
     });
     expect(landed.status).toBe("succeeded");
     expect(coordinator.driveOfFile(landed.materializedFileIds[0]!)).toBe("cs_115_large");
+  });
+
+  it("records TV directory preparation failures only, without blocking another drive", async () => {
+    const sim = new Storage115Simulator({ packs: { good: { files: [{ path: "S01E01.mkv", sizeBytes: 1000 }] } } });
+    const bad = makeDrive({ storageId: "bad", provider: "pan115", label: "115", sim });
+    const good = makeDrive({ storageId: "good", provider: "quark", label: "夸克", sim });
+    bad.storage.listChildDirectories = async () => { throw new Error("PAN115_LIST_TOO_LARGE: count=1239; limit=1000"); };
+    const coordinator = new MultiDriveStorageV2({
+      drives: [bad, good], buildDriveAdapter: () => sim,
+      target: { kind: "tv", categoryKey: "tv", title: "Show", year: 2026, tmdbId: 1, seasons: [1], workflowRunId: "tv" },
+      resolveCandidate: id => ({ url: id === "bad" ? "https://115.com/s/abc" : "https://pan.quark.cn/s/xyz" }),
+    });
+    const input = { candidateId: "bad", intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE };
+    await expect(coordinator.transferCandidate({ ...input, storageId: "good" })).rejects.toThrow("CROSS_BRAND");
+    await expect(coordinator.transferCandidate(input)).rejects.toThrow("PAN115_LIST_TOO_LARGE");
+    expect(coordinator.attempts()).toMatchObject([{
+      workflowRunId: "tv", candidateId: "bad", status: "failed", materializedFileIds: [],
+      providerMessage: expect.stringContaining("PAN115_LIST_TOO_LARGE"),
+    }]);
+    await expect(coordinator.transferCandidate({ ...input, candidateId: "good" })).resolves.toMatchObject({ status: "succeeded" });
   });
 
   it("protects unmovedFileIds per drive during cleanupMaterializedStagings", async () => {

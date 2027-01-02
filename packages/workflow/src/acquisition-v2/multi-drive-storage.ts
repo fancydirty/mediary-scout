@@ -10,6 +10,7 @@ import type {
   TransferAttemptResult,
 } from "./storage-115-simulator.js";
 import { splitSandboxFileId } from "../episode-binding.js";
+import { classifyDriveBlock, recordStorageFailure } from "./transfer-block.js";
 import {
   withStagingCleanup,
   type StagingCleanupUnverified,
@@ -41,6 +42,8 @@ export interface MultiDriveTargetSpec {
 }
 
 export interface MultiDriveCandidateInfo {
+  /** Persisted candidate ID when the caller supplied a short sandbox alias. */
+  id?: string;
   url: string;
   type?: ResourceType;
   sizeBytes?: number;
@@ -60,6 +63,8 @@ export interface MultiDriveStorageV2Options {
 interface DriveRuntimeState {
   drive: AcquisitionDriveContext;
   adapter: StorageV2 & { attempts?: () => TransferAttempt[] };
+  /** A later refusal cannot rule out files from an earlier transfer. */
+  transferReadState?: "blocked" | "uncertain" | "landed";
   showDirectoryId?: string;
   showDirectoryPromise?: Promise<string>;
   stagingDirectoryId?: string;
@@ -88,6 +93,8 @@ interface DriveRuntimeState {
  */
 export class MultiDriveStorageV2 implements StorageV2 {
   readonly moveResultNeedsReadback = true;
+  readonly hasMultipleDrives: boolean;
+  private readonly preparationFailures: TransferAttempt[] = [];
   private readonly states = new Map<string, DriveRuntimeState>();
   private readonly orderedDrives: AcquisitionDriveContext[];
   private readonly primaryStorageId: string | null;
@@ -102,6 +109,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       throw new Error("MultiDriveStorageV2 requires at least one drive");
     }
     this.orderedDrives = [...options.drives];
+    this.hasMultipleDrives = options.drives.length > 1;
     this.primaryStorageId = options.primaryStorageId ?? options.drives[0]!.storageId;
     this.target = options.target;
     this.resolveCandidate = options.resolveCandidate;
@@ -141,14 +149,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
   /** Aggregate transfer attempts recorded across all drives this run, with
    *  `materializedFileIds` scoped so they match `TaskSandbox.materializedBy` keys. */
   attempts(): TransferAttempt[] {
-    const all: TransferAttempt[] = [];
-    const seenIds = new Set<string>();
-    const multiDrive = this.orderedDrives.length > 1;
+    const all = [...this.preparationFailures];
+    const seenIds = new Set(all.map(attempt => attempt.id));
     for (const state of this.states.values()) {
       if (state.adapter.attempts) {
         for (const [idx, attempt] of state.adapter.attempts().entries()) {
           let id = attempt.id;
-          if (multiDrive || seenIds.has(id)) {
+          if (this.hasMultipleDrives || seenIds.has(id)) {
             id = `${attempt.workflowRunId}_transfer_${state.drive.storageId}_${idx + 1}`;
           }
           seenIds.add(id);
@@ -515,13 +522,40 @@ export class MultiDriveStorageV2 implements StorageV2 {
     intoDirectoryId: string;
     storageId?: string;
   }): Promise<TransferAttemptResult> {
-    const state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
-    const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
+    let state: DriveRuntimeState | undefined;
+    let realDirId: string;
+    try {
+      state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
+      ({ realDirId } = await this.resolveRealDir(input.intoDirectoryId, state));
+    } catch (error) {
+      const candidateId = this.resolveCandidate(input.candidateId)?.id ?? input.candidateId;
+      recordStorageFailure(this.preparationFailures, this.target.workflowRunId, candidateId, "prepare", error);
+      if (state && classifyDriveBlock(error instanceof Error ? error.message : String(error))?.blocksRead) {
+        state.transferReadState ??= "blocked";
+      }
+      throw error;
+    }
+    // The adapter records execution failures itself. Never count those twice.
     this.lastTouchedStorageId = state.drive.storageId;
-    const result = await state.adapter.transferCandidate({
-      candidateId: input.candidateId,
-      intoDirectoryId: realDirId,
-    });
+    let result: TransferAttemptResult;
+    try {
+      result = await state.adapter.transferCandidate({
+        candidateId: input.candidateId,
+        intoDirectoryId: realDirId,
+      });
+    } catch (error) {
+      // The copy may have succeeded before the executor's post-transfer listing threw.
+      if (state.transferReadState !== "landed") state.transferReadState = "uncertain";
+      throw error;
+    }
+    if (result.materializedFileIds.length > 0) {
+      state.transferReadState = "landed";
+    } else if (result.noTargetChange || result.status === "succeeded") {
+      // An accepted asynchronous copy may become visible after the settle window.
+      if (state.transferReadState !== "landed") state.transferReadState = "uncertain";
+    } else if (classifyDriveBlock(result.providerMessage ?? "")?.blocksRead) {
+      state.transferReadState ??= "blocked";
+    }
     const scopedIds = result.materializedFileIds.map((fid) => {
       const scoped = this.scopedId(state.drive.storageId, fid);
       this.fileToDrive.set(scoped, state.drive.storageId);
@@ -559,13 +593,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
     return files;
   }
 
+  /** Isolate only definite refusals after another drive lands files. Cleanup
+   * still visits every staging directory, even on a blocked drive. */
+  private transferReadStates(): DriveRuntimeState[] {
+    const states = [...this.states.values()];
+    if (!this.hasMultipleDrives || !states.some(s => s.transferReadState === "landed")) return states;
+    return states.filter(s => s.transferReadState !== "blocked");
+  }
+
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
+      const readable = this.transferReadStates();
+      let activeStates = readable.filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+          readable.map(async (state) => {
             try {
               const found = await this.findExistingMovieDirReadOnly(state);
               return found ? state : null;
@@ -596,7 +638,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     }
 
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       if (activeStates.length === 0) {
         return [];
       }
@@ -618,15 +660,15 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
-      let statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
+      const readable = this.transferReadStates();
+      let statesWithSeason = readable.filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {
-        // Check all connected drives in parallel so episodes already stored on a
+        // Check all readable drives in parallel so episodes already stored on a
         // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359)
         // are visible to `inspectTargetDir` and can be marked obtained without
         // re-downloading.
         const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+          readable.map(async (state) => {
             try {
               const found = await this.findExistingSeasonDirReadOnly(state, seasonNum);
               return found ? state : null;
@@ -671,11 +713,11 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   async listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
+      const readable = this.transferReadStates();
+      let activeStates = readable.filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+          readable.map(async (state) => {
             try {
               const found = await this.findExistingMovieDirReadOnly(state);
               return found ? state : null;
@@ -706,7 +748,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       return lists.flat();
     }
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       const lists = await Promise.all(
         activeStates.map(async (state) => {
           const subdirs = await state.adapter.listSubdirectories({

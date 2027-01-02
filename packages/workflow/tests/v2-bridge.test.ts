@@ -84,6 +84,23 @@ describe("bridgeV2WorkflowToResult — V2 facts → per-season WorkflowResult sh
     expect(result.notification.kind).toBe("no_coverage");
   });
 
+  it("surfaces a failed directory listing in both the TV run status and notification", () => {
+    const result = bridgeV2WorkflowToResult({
+      title, mode: "type2", workflowRunId: "run-tv", now: () => "2026-06-15T00:00:00.000Z",
+      seasons: [{ seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1, qualityPreference: "4K" }],
+      v2: v2Result({
+        missingBefore: ["S01E01"], stillMissing: ["S01E01"],
+        outcome: { resourceSnapshots: [], decisions: [], transferAttempts: [{
+          id: "a", workflowRunId: "run-tv", candidateId: "c", status: "failed", materializedFileIds: [],
+          providerMessage: "PAN115_LIST_TOO_LARGE: cid=tv; count=1239; limit=1000",
+        }] },
+      }),
+    });
+    expect(result.notification.kind).toBe("transfer_failed");
+    expect(result.notification.body).toMatch(/115.*目录.*1239.*1000/);
+    expect(result.status).toBe("failed");
+  });
+
   it("nothing obtained because transfers were systemically BLOCKED → honest 转存失败 (failed), not 暂未找到资源", () => {
     const result = bridgeV2WorkflowToResult({
       title,

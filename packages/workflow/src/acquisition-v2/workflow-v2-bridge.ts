@@ -156,7 +156,8 @@ export function bridgeV2WorkflowToResult(input: {
     notification.report?.newlyObtained.length === 0;
 
   return {
-    status: sourceFault?.webSearchIncomplete && notification.report?.status === "failed" ? "failed" : status,
+    status: (sourceFault?.webSearchIncomplete || transferBlock?.driveBlocked) && notification.report?.status === "failed"
+      ? "failed" : status,
     seasons,
     resourceSnapshots: v2.outcome.resourceSnapshots,
     decisions: v2.outcome.decisions,

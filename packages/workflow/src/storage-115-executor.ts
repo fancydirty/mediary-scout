@@ -7,7 +7,12 @@ import type {
 } from "./domain.js";
 import { throwIfAborted } from "./fetch-with-timeout.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
-import { isPan115AuthError, type Pan115FileInfo } from "./pan115-cookie-client.js";
+import {
+  DEFAULT_PAN115_MAX_LIST_ITEMS,
+  isPan115AuthError,
+  isPan115Directory as isDirectory,
+  type Pan115FileInfo,
+} from "./pan115-cookie-client.js";
 import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 /**
@@ -227,9 +232,8 @@ export class Pan115ApiGuard {
     this.maxCallsPerOperation = options.maxCallsPerOperation ?? 80;
     this.transferReserveCalls = Math.max(0, options.transferReserveCalls ?? 0);
     this.harnessReserveCalls = Math.max(0, options.harnessReserveCalls ?? 0);
-    // Matches the client's paginated stitch cap (DEFAULT_MAX_LIST_TOTAL=1000): the
-    // client refuses dirs bigger than that, so a result above it is a real anomaly.
-    this.maxListItemsPerResponse = options.maxListItemsPerResponse ?? 1000;
+    // listItems returns the complete directory, not one HTTP page.
+    this.maxListItemsPerResponse = options.maxListItemsPerResponse ?? DEFAULT_PAN115_MAX_LIST_ITEMS;
     this.riskMessagePatterns = options.riskMessagePatterns ?? DEFAULT_PAN115_RISK_PATTERNS;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -528,19 +532,17 @@ export class Storage115Executor implements StorageExecutor {
     }
   }
 
-  async createDirectory(input: { name: string; parentId: string }): Promise<string> {
+  async createDirectory(
+    input: { name: string; parentId: string },
+    options?: { nameCheckedAbsent: true },
+  ): Promise<string> {
     const safeParentId = await this.assertWithinWriteScope(input.parentId, "create directory");
-    // Find-or-create: seasons of one title initialize at different times and
-    // must land under the SAME show directory; 115 happily creates duplicate
-    // same-name folders otherwise.
-    const items = await this.callApi("listItems", () => this.api.listItems({ directoryId: safeParentId }));
-    for (const item of items) {
-      if (isDirectory(item) && itemName(item) === input.name) {
-        const existingId = directoryIdFromItem(item);
-        if (existingId) {
-          return existingId;
-        }
-      }
+    // 115 allows duplicate names. Only the caller that just checked this parent
+    // can skip the scan; independent listings (including cleanup) stay fresh.
+    if (!options?.nameCheckedAbsent) {
+      const children = await this.listChildDirectories(safeParentId);
+      const existing = children.find(child => child.name === input.name);
+      if (existing) return existing.id;
     }
     return this.callApi("createFolder", () => this.api.createFolder({ ...input, parentId: safeParentId }));
   }
@@ -1124,7 +1126,7 @@ export function createProtectedStorage115Executor(
       // Harness reserve: the agent stops at max − 5; withCleanupBudget may spend
       // the rest. See PAN115_HARNESS_RESERVE_CALLS.
       harnessReserveCalls: PAN115_HARNESS_RESERVE_CALLS,
-      maxListItemsPerResponse: 1000,
+      maxListItemsPerResponse: pan115MaxListItemsFromEnv(env),
       ...options.apiGuardOptions,
     };
   }
@@ -1163,12 +1165,16 @@ function optionalExecutorOptions(
   return executorOptions;
 }
 
+export function pan115MaxListItemsFromEnv(env: Record<string, string | undefined>): number {
+  return positiveIntFromEnv(env["MEDIA_TRACK_115_MAX_LIST_ITEMS"]) ?? DEFAULT_PAN115_MAX_LIST_ITEMS;
+}
+
 function positiveIntFromEnv(value: string | undefined): number | undefined {
   if (value === undefined || value.trim() === "") {
     return undefined;
   }
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`MEDIA_TRACK_115_GUARD_OPTION_INVALID: expected a positive integer, got "${value}"`);
   }
   return parsed;
@@ -1354,16 +1360,6 @@ function verifiedFileFromItem(
     episodeCode: episodeCodeFromFileName(name),
     providerFileId,
   };
-}
-
-function isDirectory(item: Pan115Item): boolean {
-  if (item.isDirectory !== undefined) {
-    return item.isDirectory;
-  }
-  if (item.fc === "0" || item.fc === 0) {
-    return true;
-  }
-  return item.cid !== undefined && item.fid === undefined && item.file_id === undefined;
 }
 
 function directoryIdFromItem(item: Pan115Item): string {

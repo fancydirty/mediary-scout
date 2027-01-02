@@ -137,7 +137,8 @@ export interface StorageExecutor {
    *  be negative when a drive is over-quota (e.g. expired SVIP). Returns null on a
    *  non-auth failure or when the fake/simulator does not implement it. */
   getSpace?(): Promise<DriveSpaceInfo | null>;
-  createDirectory(input: { name: string; parentId: string }): Promise<string>;
+  /** nameCheckedAbsent is valid only immediately after a complete listing of this parent. */
+  createDirectory(input: { name: string; parentId: string }, options?: { nameCheckedAbsent: true }): Promise<string>;
   listVideoFiles(directoryId: string): Promise<VerifiedFile[]>;
   /** Video files in the directory whose names expose no parseable episode code. */
   listUnparsedVideoFiles(directoryId: string): Promise<UnparsedVideoFile[]>;

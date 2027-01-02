@@ -15,6 +15,29 @@ function attempt(over: Partial<TransferAttempt>): TransferAttempt {
 }
 
 describe("classifyTransferBlock", () => {
+  it.each([
+    ["PAN115_LIST_TOO_LARGE: cid=movies; count=1239; limit=1000", /115.*目录.*1239.*上限.*1000.*MEDIA_TRACK_115_MAX_LIST_ITEMS/],
+    ["PAN115_RATE_LIMIT: circuit breaker open before listItems: listItems returned 1239 items, above maxListItemsPerResponse=1000", /115.*目录.*1239.*上限.*1000/],
+    ["PAN115_RATE_LIMIT: 请求过于频繁", /115.*限流.*重试/],
+    ["PAN115_RATE_LIMIT: API call budget exhausted before listItems", /115.*调用.*上限/],
+    ["PAN115_LIST_PAGE_LIMIT: cid=movies exceeded 100 pages", /115.*目录.*100.*页/],
+    ["QUARK_LIST_PAGE_LIMIT: /file/sort exceeded 100 pages", /夸克.*目录.*100.*页/],
+    ["UC_LIST_PAGE_LIMIT: /file/sort exceeded 100 pages", /UC.*目录.*100.*页/],
+    ["PAN115_DIRECTORY_NOT_FOUND: requested cid=movies but 115 resolved to 0", /115.*目录.*检查/],
+    ["SANDBOX_DRIVE_OUT_OF_SPACE: 115 网盘 空间已满或超额", /115.*空间不足/],
+  ] as const)("explains a storage block at settlement (%s)", (providerMessage, expected) => {
+    const block = classifyTransferBlock([attempt({ providerMessage })]);
+    expect(block?.reason).toMatch(expected);
+    expect(block?.reason).not.toMatch(/cid=|SANDBOX_|PAN115_|LIST_PAGE_LIMIT/);
+  });
+
+  it("does not blame a blocked drive when a failed attempt on another drive actually landed files", () => {
+    expect(classifyTransferBlock([
+      attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }),
+      attempt({ providerMessage: "网盘容量不足", materializedFileIds: ["other::file"] }),
+    ])).toBeNull();
+  });
+
   it("flags a systemic 云下载配额 block (nothing landed)", () => {
     const block = classifyTransferBlock([
       attempt({ providerMessage: "云下载配额不足，请升级VIP获得赠送配额或购买云下载配额！" }),

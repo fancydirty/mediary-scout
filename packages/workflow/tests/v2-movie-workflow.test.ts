@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import { runMovieAcquisitionV2 } from "../src/movie-workflow-v2.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
-import type { ResourceProvider } from "../src/ports.js";
+import { createProtectedPan115CookieStorageExecutorFromEnv } from "../src/pan115-storage-factory.js";
+import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../src/ports.js";
 import type { MediaTitle, ResourceSnapshot } from "../src/domain.js";
 import type { JevJudge, JevJudgeInput } from "../src/jev-judge.js";
 
@@ -60,6 +61,154 @@ const title = {
   aliases: ["Inception"],
   type: "movie",
 } as unknown as MediaTitle;
+
+describe("movie acquisition with lazy drive preparation (#431)", () => {
+  function drive(storageId: string, storage: StorageExecutor): AcquisitionDriveContext {
+    return {
+      storageId, storage, provider: "pan115", label: `115 网盘（${storageId}）`,
+      parents: { movies: "movies", tv: "tv", anime: "anime" }, space: null,
+    };
+  }
+
+  const provider: ResourceProvider = {
+    search: async ({ keyword }) => ({
+      id: "snap", provider: "pansou", keyword, createdAt: "2026-06-14T00:00:00.000Z",
+      candidates: [{
+        id: "real-share", snapshotId: "snap", index: 0, title: "盗梦空间 2010", type: "115",
+        source: "pansou", providerPayload: { url: "https://115.com/s/abc123" },
+      }],
+    }),
+  };
+  const search = { tool: "searchResources", input: { keyword: "盗梦空间" } };
+  const transfer = (storageId: string) => ({ tool: "transferCandidate", input: { snapshotId: "s1", candidateId: "s1-1", storageId } });
+
+  it("settles the real 115 list cap as transfer_failed with counts and a persistable candidate ID", async () => {
+    const storage = createProtectedPan115CookieStorageExecutorFromEnv({
+      env: { PAN115_COOKIE: "cookie", MEDIA_TRACK_115_WRITE_SCOPE_CIDS: "movies", MEDIA_TRACK_115_MAX_LIST_ITEMS: "1000" },
+      fetchJson: async () => ({ state: true, cid: "movies", count: 1239, data: [] }),
+      apiGuardOptions: { minDelayMs: 0 },
+    });
+    const result = await runMovieAcquisitionV2({
+      title, storage, drives: [drive("main", storage)], resourceProvider: provider,
+      moviesParentDirectoryId: "movies", workflowRunId: "run-431",
+      model: scriptModel([search, transfer("main"), { tool: "reportNoCoverage", input: { reason: "nothing landed" } }]),
+    });
+    expect(result.transferAttempts).toMatchObject([{
+      workflowRunId: "run-431", candidateId: "real-share", status: "failed", materializedFileIds: [],
+      providerMessage: expect.stringContaining("PAN115_LIST_TOO_LARGE"),
+    }]);
+    expect(result.notification.kind).toBe("transfer_failed");
+    expect(result.notification.report?.status).toBe("failed");
+    expect(result.status).toBe("failed");
+    expect(result.notification.body).toMatch(/转存失败.*115.*目录.*1239.*上限.*1000/);
+    expect(result.notification.body).not.toContain("暂未找到");
+  });
+
+  it("reports a blocked replacement as failed while preserving the previously obtained movie", async () => {
+    const storage = new FakeStorageExecutor();
+    const movieDir = await storage.createDirectory({ parentId: "movies", name: "盗梦空间 (2010) {tmdb-27205}" });
+    storage.seedDirectoryFiles(movieDir, [{
+      id: "old", providerFileId: "old", storageDirectoryId: movieDir, name: "Inception.mkv", sizeBytes: 4_000_000_000, episodeCode: null,
+    }]);
+    storage.transfer = async () => { throw new Error("PAN115_RATE_LIMIT: circuit breaker open before listItems"); };
+    const result = await runMovieAcquisitionV2({
+      title, storage, drives: [drive("main", storage)], resourceProvider: provider,
+      moviesParentDirectoryId: "movies", workflowRunId: "run-replace-blocked", priorObtained: true,
+      userRequest: {
+        requestedEpisodes: ["MOVIE"],
+        prompt: { messages: [{ body: "换个版本", episodeTags: ["MOVIE"], createdAt: "2026-09-26T08:00:00.000Z" }], rejected: [], pending: [] },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      model: scriptModel([
+        { tool: "inspectTargetDir", input: {} },
+        { tool: "rejectCurrentSource", input: { rejections: [{ fileIds: ["old"] }], reason: "换个版本" } },
+        search, transfer("main"),
+        { tool: "reportReplacement", input: { results: [{ episode: "MOVIE", outcome: "not_found" }] } },
+      ]),
+    });
+    expect(result.transferAttempts).toMatchObject([{ status: "failed", materializedFileIds: [] }]);
+    expect(result.notification).toMatchObject({ kind: "transfer_failed", report: { status: "failed" } });
+    expect(result.episodes[0]!.obtained).toBe(true);
+    expect(await storage.listTree({ directoryId: movieDir })).toMatchObject([{ providerFileId: "old" }]);
+    expect(result.status).toBe("failed");
+  });
+
+  it.each(["directory", "rate-limit", "listing", "transient", "space", "capacity"])("allows the agent to retry the same share on a healthy drive after %s failure", async failure => {
+    const storage = new FakeStorageExecutor();
+    const primary = drive("main", storage);
+    if (failure === "directory") {
+      storage.listChildDirectories = async () => { throw new Error("PAN115_LIST_TOO_LARGE: count=1239; limit=1000"); };
+    } else if (failure === "rate-limit" || failure === "listing") {
+      storage.transfer = async ({ candidate, workflowRunId }) => {
+        // A definite refusal with no files lets the backup reread skip this drive.
+        const message = failure === "rate-limit"
+          ? "PAN115_RATE_LIMIT: circuit breaker open before listItems"
+          : "PAN115_LIST_TOO_LARGE: count=1239; limit=1000";
+        const refused = async () => { throw new Error(message); };
+        storage.listTree = refused;
+        storage.listSubdirectories = refused;
+        return { id: "a", candidateId: candidate.id, workflowRunId, status: "failed", providerMessage: message, materializedFileIds: [] };
+      };
+    } else if (failure === "transient") {
+      storage.transfer = async () => { throw new Error("PAN115_RATE_LIMIT: listing failed"); };
+    } else if (failure === "space") {
+      primary.space = { totalBytes: 100, usedBytes: 100 };
+    } else {
+      storage.transfer = async ({ candidate, workflowRunId }) => ({
+        id: "a", candidateId: candidate.id, workflowRunId, status: "failed", providerMessage: "网盘容量不足", materializedFileIds: [],
+      });
+    }
+    const backup = new FakeStorageExecutor({
+      transferOutcomes: {
+        "real-share": { status: "succeeded", providerMessage: "ok", files: [{
+          id: "film", providerFileId: "film", storageDirectoryId: "movies", name: "Inception.mkv", sizeBytes: 8_000_000_000, episodeCode: null,
+        }] },
+      },
+    });
+    const recordDeadLink = vi.fn(async () => {});
+    const result = await runMovieAcquisitionV2({
+      title, storage, drives: [primary, drive("backup", backup)], resourceProvider: provider,
+      moviesParentDirectoryId: "movies", workflowRunId: "run-failover",
+      deadLinkStore: { recordDeadLink, listDeadLinkKeys: async () => [] },
+      model: scriptModel([search, transfer("main"), transfer("backup"),
+        { tool: "markObtained", input: { codes: ["MOVIE"] } }, { tool: "finish", input: {} }]),
+    });
+    expect(result.transferAttempts).toMatchObject([
+      { candidateId: "real-share", status: "failed", materializedFileIds: [] },
+      { candidateId: "real-share", status: "succeeded", materializedFileIds: ["backup::film"] },
+    ]);
+    expect(recordDeadLink).not.toHaveBeenCalled();
+    expect(result.status).toBe("succeeded");
+    expect(result.notification.kind).toBe("movie_init");
+  });
+
+  it("continues a ranked share batch across drives when the first returns a capacity error", async () => {
+    const storage = new FakeStorageExecutor({
+      transferOutcomes: { "real-share": { status: "failed", providerMessage: "网盘容量不足", files: [] } },
+    });
+    const backup = new FakeStorageExecutor({
+      transferOutcomes: { quark: { status: "succeeded", providerMessage: "ok", files: [{
+        id: "ok", providerFileId: "ok", storageDirectoryId: "movies", name: "Inception.mkv", sizeBytes: 8_000_000_000, episodeCode: null,
+      }] } },
+    });
+    const result = await runMovieAcquisitionV2({
+      title, storage, moviesParentDirectoryId: "movies", workflowRunId: "run-batch",
+      drives: [drive("main", storage), { ...drive("backup", backup), provider: "quark", label: "夸克" }],
+      resourceProvider: { search: async input => {
+        const snapshot = await provider.search(input);
+        snapshot.candidates.push({
+          id: "quark", snapshotId: snapshot.id, index: 1, title: "盗梦空间 2010", type: "quark",
+          source: "pansou", providerPayload: { url: "https://pan.quark.cn/s/abcd1234" },
+        });
+        return snapshot;
+      } },
+      model: scriptModel([search, { tool: "transferUntilLanded", input: { candidateIds: ["s1-1", "s1-2"] } },
+        { tool: "markObtained", input: { codes: ["MOVIE"] } }, { tool: "finish", input: {} }]),
+    });
+    expect(result.transferAttempts.map(a => a.status)).toEqual(["failed", "succeeded"]);
+    expect(result.status).toBe("succeeded");
+  });
+});
 
 describe("runMovieAcquisitionV2 — obtained comes from the AGENT'S coverage, never a mechanical file count", () => {
   it("no coverage → status no_coverage, the synthetic movie episode is not obtained", async () => {

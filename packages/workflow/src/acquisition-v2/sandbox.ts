@@ -1119,7 +1119,7 @@ export class TaskSandbox {
     // point (staging / materializedFileIds), not the status flag.
     const nothingLanded = staging.length === 0 && attempt.materializedFileIds.length === 0;
     const systemicBlock =
-      attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage)
+      attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage, this.storage.hasMultipleDrives)
         ? { reason: attempt.providerMessage!.trim() }
         : undefined;
     return { attempt, staging, ...(systemicBlock ? { systemicBlock } : {}) };
@@ -1230,7 +1230,7 @@ export class TaskSandbox {
       // dead-link failures (过期/取消/错链) keep iterating to the next candidate.
       // Only a block if THIS attempt landed nothing — a provider can materialize
       // files yet mark the attempt failed (e.g. quark); trust the landing point.
-      if (attempt.materializedFileIds.length === 0 && isSystemicTransferBlockMessage(attempt.providerMessage)) {
+      if (attempt.materializedFileIds.length === 0 && isSystemicTransferBlockMessage(attempt.providerMessage, this.storage.hasMultipleDrives)) {
         systemicBlock = { reason: attempt.providerMessage!.trim() };
         break;
       }
