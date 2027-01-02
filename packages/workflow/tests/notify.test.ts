@@ -257,6 +257,62 @@ describe("notify channels", () => {
     expect(JSON.parse(requests[0]!.body).body).toBe(text);
   });
 
+  it("bark supports custom baseUrl with Basic Auth and digest tap-through link/poster", async () => {
+    const requests: RecordedRequest[] = [];
+    const channel = createBarkChannel({
+      key: "priv_key",
+      baseUrl: "https://bark.example.com",
+      basicAuth: "user:pass",
+      fetchImpl: recordingFetch(requests),
+    });
+    await dispatchNotifications({
+      channels: [channel],
+      notifications: [
+        {
+          id: "digest_1",
+          workflowRunId: "run_1",
+          kind: "daily_digest",
+          title: "巡影 · 每日巡检",
+          body: "- **信号 第 2 季** — 新增 E04 · 679 MB",
+          createdAt: "2026-12-16T00:00:00.000Z",
+          trigger: "scheduled",
+        },
+      ],
+      opts: {
+        webBaseUrl: "https://mediary.example.com",
+        linkPath: "/show/64840",
+        posterPath: "/poster.jpg",
+      },
+    });
+    expect(requests[0]?.url).toBe("https://bark.example.com/priv_key");
+    expect(requests[0]?.headers?.Authorization).toBe(`Basic ${Buffer.from("user:pass").toString("base64")}`);
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      title: "巡影 · 每日巡检",
+      body: "• 信号 第 2 季 — 新增 E04 · 679 MB",
+      url: "https://mediary.example.com/show/64840",
+      icon: "https://image.tmdb.org/t/p/w500/poster.jpg",
+    });
+  });
+
+  it("bark never sends Basic Auth to default api.day.app or a cross-origin key URL", async () => {
+    const requests: RecordedRequest[] = [];
+    const defaultHost = createBarkChannel({
+      key: "priv_key",
+      basicAuth: "user:pass",
+      fetchImpl: recordingFetch(requests),
+    });
+    const crossOrigin = createBarkChannel({
+      key: "https://other.example.net/priv_key",
+      baseUrl: "https://bark.example.com",
+      basicAuth: "user:pass",
+      fetchImpl: recordingFetch(requests),
+    });
+    await defaultHost.send({ title: "T", text: "B" });
+    await crossOrigin.send({ title: "T", text: "B" });
+    expect(requests[0]?.headers?.Authorization).toBeUndefined();
+    expect(requests[1]?.headers?.Authorization).toBeUndefined();
+  });
+
   it("wecom uses a news card (poster + link) when an image and url are present", async () => {
     const requests: RecordedRequest[] = [];
     const channel = createWeComChannel({ webhookUrl: "https://q/send?key=K", fetchImpl: recordingFetch(requests) });

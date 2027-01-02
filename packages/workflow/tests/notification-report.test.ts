@@ -449,7 +449,24 @@ describe("formatDailyDigestPushText", () => {
         totalBytes: 12 * 410 * MB,
       }),
     ]);
-    expect(text).toContain("约 410 MB");
+    expect(text).toContain("全季均约 410 MB");
+  });
+
+  it("shows exact newly obtained size instead of whole-season average when available", () => {
+    const notif = scheduledNotification({
+      titleName: "信号",
+      seasonLabel: "第 2 季",
+      kind: "episodes_restored",
+      newlyObtained: ["E04"],
+      realMissing: [],
+      fileCount: 4,
+      totalBytes: Math.round(4.66 * GB),
+    });
+    notif.report!.newlyObtainedFileCount = 1;
+    notif.report!.newlyObtainedBytes = 679 * MB;
+    const text = formatDailyDigestPushText([notif]);
+    expect(text).toContain("新增 E04 · 679 MB");
+    expect(text).not.toContain("1.2 GB");
   });
 
   it("a film the patrol landed keeps its own lines and its size in the digest", () => {

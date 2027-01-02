@@ -116,19 +116,34 @@ export interface SeasonReportInput {
    *  per-episode size from these (总字节 / 文件数), not a claimed quality tag. */
   fileCount?: number;
   totalBytes?: number;
+  /** Real size of ONLY the files newly obtained in this run. */
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
   /** Poster/tmdbId/year for richer pushes. */
   meta?: NotificationTitleMeta;
 }
 
 /** Only attach size facts when BOTH are present — a half-known size is omitted,
  *  never guessed (mirrors how an absent quality used to drop the line). */
-function sizeFields(input: { fileCount?: number; totalBytes?: number }): {
+function sizeFields(input: {
   fileCount?: number;
   totalBytes?: number;
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
+}): {
+  fileCount?: number;
+  totalBytes?: number;
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
 } {
-  return input.fileCount !== undefined && input.totalBytes !== undefined
-    ? { fileCount: input.fileCount, totalBytes: input.totalBytes }
-    : {};
+  return {
+    ...(input.fileCount !== undefined && input.totalBytes !== undefined
+      ? { fileCount: input.fileCount, totalBytes: input.totalBytes }
+      : {}),
+    ...(input.newlyObtainedFileCount !== undefined && input.newlyObtainedBytes !== undefined
+      ? { newlyObtainedFileCount: input.newlyObtainedFileCount, newlyObtainedBytes: input.newlyObtainedBytes }
+      : {}),
+  };
 }
 
 /** The status+lines for a run that obtained nothing. Default = no_coverage
@@ -482,7 +497,8 @@ export function formatReportPushText(report: NotificationReport): string {
   if (report.realMissing.length > 0 && report.status !== "no_coverage") {
     parts.push(`🔴 缺集：${report.realMissing.join("、")}`);
   }
-  const size = landedSize(report);
+  const size =
+    report.newlyObtained.length > 0 ? (newlyObtainedSize(report) ?? landedSize(report)) : landedSize(report);
   if (size) {
     parts.push(`🎞 ${size.label}：${size.value}`);
   }
@@ -520,6 +536,24 @@ export function landedSize(report: NotificationReport): { label: string; value: 
   return { label: "每集", value: `约 ${formatBytes(totalBytes / fileCount)}` };
 }
 
+/** Exact size of the episodes newly obtained in THIS run (1 episode → exact size;
+ *  multiple episodes → per-episode average of the new batch). */
+export function newlyObtainedSize(report: NotificationReport): { label: string; value: string } | undefined {
+  const { newlyObtainedFileCount, newlyObtainedBytes } = report;
+  if (
+    newlyObtainedFileCount === undefined ||
+    newlyObtainedBytes === undefined ||
+    newlyObtainedFileCount <= 0 ||
+    newlyObtainedBytes <= 0
+  ) {
+    return undefined;
+  }
+  if (newlyObtainedFileCount === 1) {
+    return { label: "本次新增", value: formatBytes(newlyObtainedBytes) };
+  }
+  return { label: "本次新增", value: `每集约 ${formatBytes(newlyObtainedBytes / newlyObtainedFileCount)}` };
+}
+
 /**
  * One consolidated digest for a whole scheduled sweep, so a daily routine
  * pushes a single message instead of one per show. Shows that changed get a
@@ -548,13 +582,20 @@ export function formatDailyDigestPushText(
     }
     const head = report.seasonLabel ? `${report.titleName} ${report.seasonLabel}` : report.titleName;
     const size = landedSize(report);
+    const deltaSize = newlyObtainedSize(report);
     const sizeSuffix = size ? ` · ${size.value}` : "";
+    const deltaSizeSuffix = deltaSize
+      ? ` · ${deltaSize.value}`
+      : size
+        ? ` · 全季均${size.value}`
+        : "";
     let detail: string;
     if (notification.kind === "tracking_completed") {
       // Even a finale should say WHICH episodes were the last to land + size,
       // so a single push carries real information, not just "追完".
       const gained = report.newlyObtained.length > 0 ? `（补齐 ${report.newlyObtained.join("、")}）` : "";
-      detail = `🎉 追完，全部获取${gained}${sizeSuffix}`;
+      const suffix = report.newlyObtained.length > 0 ? deltaSizeSuffix : sizeSuffix;
+      detail = `🎉 追完，全部获取${gained}${suffix}`;
     } else if (report.status === "acquired" || report.status === "no_coverage") {
       // A film the patrol landed has no episodes: its own lines (入库, a 字幕兜底
       // warning) and its size, as its single push would have said.
@@ -562,7 +603,7 @@ export function formatDailyDigestPushText(
     } else {
       const segments: string[] = [];
       if (report.newlyObtained.length > 0) {
-        segments.push(`新增 ${report.newlyObtained.join("、")}${sizeSuffix}`);
+        segments.push(`新增 ${report.newlyObtained.join("、")}${deltaSizeSuffix}`);
       }
       if (report.realMissing.length > 0) {
         segments.push(`缺 ${report.realMissing.join("、")}`);

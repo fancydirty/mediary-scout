@@ -36,13 +36,25 @@ import type { RunAcquisitionV2WorkflowResult } from "./workflow-v2.js";
  * the kinds/triggers the old workflow.ts emitted so the feed reads identically.
  */
 /** Pass landed size facts to a report builder only when both are present. */
-function sizeInput(input: { fileCount?: number; totalBytes?: number }): {
+function sizeInput(input: {
   fileCount?: number;
   totalBytes?: number;
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
+}): {
+  fileCount?: number;
+  totalBytes?: number;
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
 } {
-  return input.fileCount !== undefined && input.totalBytes !== undefined
-    ? { fileCount: input.fileCount, totalBytes: input.totalBytes }
-    : {};
+  return {
+    ...(input.fileCount !== undefined && input.totalBytes !== undefined
+      ? { fileCount: input.fileCount, totalBytes: input.totalBytes }
+      : {}),
+    ...(input.newlyObtainedFileCount !== undefined && input.newlyObtainedBytes !== undefined
+      ? { newlyObtainedFileCount: input.newlyObtainedFileCount, newlyObtainedBytes: input.newlyObtainedBytes }
+      : {}),
+  };
 }
 
 /** `replace` = a replace_request run (user message): multi-season like `series`, but
@@ -136,7 +148,13 @@ export function bridgeV2WorkflowToResult(input: {
     ...(v2.replacement ? { replacementResults: v2.replacement.results } : {}),
     // A replace run's directories hold old + new files: a landed size would double-count.
     ...(input.mode !== "replace" && v2.landedFileCount !== undefined && v2.landedBytes !== undefined
-      ? { fileCount: v2.landedFileCount, totalBytes: v2.landedBytes }
+      ? {
+          fileCount: v2.landedFileCount,
+          totalBytes: v2.landedBytes,
+          ...(v2.newlyLandedFileCount !== undefined && v2.newlyLandedBytes !== undefined
+            ? { newlyObtainedFileCount: v2.newlyLandedFileCount, newlyObtainedBytes: v2.newlyLandedBytes }
+            : {}),
+        }
       : {}),
   });
   // Completion is graded from the account-wide obtained union, but each drive has
@@ -278,6 +296,8 @@ function buildNotification(input: {
   now: () => string;
   fileCount?: number;
   totalBytes?: number;
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
   selectionPreference?: string;
   /** replace mode: the per-episode outcome of the user's request. */
   replacementResults?: Array<{ episode: string; outcome: "replaced" | "not_found" }>;

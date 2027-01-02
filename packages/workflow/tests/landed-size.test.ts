@@ -51,4 +51,24 @@ describe("readLandedSize", () => {
     expect(await readLandedSize(mixed, ["d_mix"])).toEqual({ fileCount: 1, totalBytes: 250 * MB });
     expect(getCachedLandedVideos(mixed, "d_mix")?.map((f) => f.id)).toEqual(["real_feature"]);
   });
+
+  it("tracks exact size of newly obtained episodes separately from whole-season total", async () => {
+    const files: VerifiedFile[] = [
+      { id: "f1", providerFileId: "f1", storageDirectoryId: "d1", name: "S02E01.mkv", sizeBytes: 1700 * MB, episodeCode: "S02E01" },
+      { id: "f2", providerFileId: "f2", storageDirectoryId: "d1", name: "S02E02.mkv", sizeBytes: 1800 * MB, episodeCode: "S02E02" },
+      { id: "f4", providerFileId: "f4", storageDirectoryId: "d1", name: "S02E04.mkv", sizeBytes: 680 * MB, episodeCode: "S02E04" },
+    ];
+    const executor = { listVideoFiles: async () => files };
+    expect(
+      await readLandedSize(executor, ["d1"], {
+        episodeCodes: ["S02E04"],
+        fileIds: ["cs_115::f4"],
+      }),
+    ).toEqual({
+      fileCount: 3,
+      totalBytes: (1700 + 1800 + 680) * MB,
+      newlyFileCount: 1,
+      newlyBytes: 680 * MB,
+    });
+  });
 });

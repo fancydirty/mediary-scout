@@ -367,6 +367,10 @@ export interface NotificationReport {
   /** Optional landing facts, shown when readily available. */
   fileCount?: number;
   totalBytes?: number;
+  /** Size of ONLY the files newly obtained in this run (so daily digests don't
+   *  display the whole-season average next to "新增 E04"). */
+  newlyObtainedFileCount?: number;
+  newlyObtainedBytes?: number;
   landingDir?: string;
   /** Short drive labels where files landed during this run (e.g. ["115"] or ["115", "123"]). */
   driveLabels?: string[];
