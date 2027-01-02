@@ -9,11 +9,11 @@
 </p>
 
 <p align="center">
+  <a href="README.en.md">🌐 English</a> ·
   <a href="#安装与下载">📥 客户端直下</a> ·
   <a href="https://mediaryscout.app">🌐 官网</a> ·
   <a href="https://mediaryscout.app/#library">🔭 交互预览</a> ·
-  <a href="https://sync.mediaryscout.app/checkout">🎫 同步通行证</a> ·
-  <a href="README.en.md">English</a>
+  <a href="https://sync.mediaryscout.app/checkout">🎫 同步通行证</a>
 </p>
 
 把 **115、夸克、UC、光鸭、123、天翼、PikPak** 七大网盘，变成一座由 **AI Agent 自动收片追更、四端原画直连开看** 的私人影院。
@@ -109,10 +109,17 @@ docker compose up -d
 
 - [部署指南](docs/deploy.md)：Docker Compose 部署、国内镜像加速、七大网盘登录、Tailscale / OpenTunnel / 自建反代远程访问、1.x 自动快照升级与备份恢复
 - [内置虚拟 Emby 服务端](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，网页与第三方播放器直连七大网盘与外挂字幕
+- [PikPak 开放平台授权与配置](docs/pikpak.md)：OAuth 授权接入、磁力链接与 HTTP(S) 直链云下载说明
 - [接入搜索服务与连接器](docs/sources.md) · [公开网页联网查证](docs/web-research.md)：自定义来源协议与 AI 编程助手自动接入流程
 - [Agent API](docs/agent-api.md)：让 Claude Code、Codex、OpenClaw 等编程助手直接调用巡影
 - [官网首页](https://mediaryscout.app) · [交互预览](https://mediaryscout.app/#library)
 - [架构速览](docs/architecture.md)
+
+## 安全与隐私
+
+- **凭据本地静态加密**：七大网盘登录态、模型中心 API Key 与敏感实例配置均在本地主库采用 `AES-256-GCM` 静态加密存储（由系统 `safeStorage`、受保护密钥文件或 `MEDIARY_MASTER_KEY` 保护）。
+- **可选匿名诊断默认关闭**：可选匿名诊断（`pulse.mediaryscout.app`）**默认关闭**，不采集客户端 IP、片库与账号信息；开启前可在应用内实时预览完整 JSON 载荷，关闭即刻清除本地标识，并支持通过环境变量 `MEDIARY_TELEMETRY_DISABLED=1` 强制锁定关闭。
+- **安全漏洞私密上报**：请通过 [GitHub 私密漏洞上报](https://github.com/fancydirty/mediary-scout/security/advisories/new) 或发送邮件至 `support@mediaryscout.app` 私密反馈安全问题，切勿提交公开 Issue。完整安全架构与披露策略见 [`SECURITY.md`](SECURITY.md)。
 
 ## 免责声明
 

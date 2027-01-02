@@ -59,6 +59,8 @@ npmRebuild: false
 
 mac:
   category: public.app-category.entertainment
+  # Bundled mpv targets macOS 15 Sequoia arm64 (matches README & Homebrew Cask `depends_on macos: ">= :sequoia"`).
+  minimumSystemVersion: "15.0"
   icon: build/icon.icns
   target:
     - dmg

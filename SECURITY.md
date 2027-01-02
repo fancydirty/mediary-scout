@@ -1,0 +1,66 @@
+# Security Policy
+
+Mediary Scout (`巡影`) is local-first, self-hosted private cinema software. Because instances manage personal cloud-drive sessions, API keys, and home-network playback endpoints, we treat credential isolation, outbound request safety, and binary integrity as first-class engineering invariants.
+
+## Reporting a Vulnerability
+
+**Do not open public GitHub issues, pull requests, or discussions for unpatched security vulnerabilities.**
+
+1. **Primary Confidential Channel (Recommended)**: Submit a report via **[GitHub Private Vulnerability Reporting](https://github.com/fancydirty/mediary-scout/security/advisories/new)**.
+2. **Fallback Email**: Send details to **`support@mediaryscout.app`** if you cannot access GitHub Security Advisories.
+
+To help us reproduce and triage quickly, please include:
+- The affected release tag or commit SHA.
+- Your deployment target: **Desktop** (`macOS` / `Windows`), **Docker Compose** (`PostgreSQL` / `SQLite`), or **Android / Android TV**.
+- Minimal step-by-step reproduction instructions, proof-of-concept payloads, and expected vs. observed security boundaries.
+
+### Response & Disclosure Timeline
+
+- **Acknowledgment**: within **48–72 hours** of receipt.
+- **Triage & Remediation Plan**: severity assessment and target fix timeline within **7 days**.
+- **Coordinated Disclosure**: once a fix is shipped across `main`, GHCR (`ghcr.io/fancydirty/mediary-scout`), and Cloudflare R2 (`updates.mediaryscout.app`), we publish a GitHub Security Advisory and credit the reporter (unless anonymity is requested).
+
+## Supported Versions
+
+| Version | Targets | Status |
+|---|---|---|
+| **`2.0` (`v2026.x` / `v2027.x`)** | Desktop (`macOS` / `Windows`), Android / Android TV, Docker (`ghcr.io/fancydirty/mediary-scout:latest`) | ✅ Supported |
+| **`< 2.0` (`1.x` legacy)** | Legacy 1.x containers and builds | ❌ Unsupported (automatic snapshot upgrade to `2.0` is provided) |
+
+## Security Architecture & In-Scope Surfaces
+
+Security reports covering bypasses or flaws in any of the following `2.0` mechanisms are considered in scope:
+
+- **SSRF & DNS Rebinding Defenses**: Outbound URL normalization, private/link-local/cloud-metadata IP blocking (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`, IPv4-mapped IPv6, and DNS reflector suffixes), connection-time DNS resolution with IP-pinned sockets (`agent: false`), network-class pinning (`public` vs. `private`), and strict redirect restrictions across custom discovery connectors, Prowlarr, external subtitle downloads, and Model Center custom LLM probes ([`packages/workflow/src/safe-external-url.ts`](packages/workflow/src/safe-external-url.ts), [`packages/workflow/src/discovery-endpoint.ts`](packages/workflow/src/discovery-endpoint.ts), [`packages/workflow/src/model-gate.ts`](packages/workflow/src/model-gate.ts)).
+- **Credential Encryption at Rest & Secret Hygiene**: `AES-256-GCM` primary database encryption at rest (`primary_vault:v1` via OS `safeStorage` on Desktop, `0600` owner-verified `.vault-keys` files on NAS/Docker, or `MEDIARY_MASTER_KEY` / `MEDIARY_MASTER_KEY_FILE` in [`apps/web/lib/sync/primary-vault.ts`](apps/web/lib/sync/primary-vault.ts) and [`apps/web/lib/sync/v2-protection.ts`](apps/web/lib/sync/v2-protection.ts)) covering all 7 cloud-drive sessions (115, Quark, UC, GuangYa, 123, Tianyi, PikPak) and sensitive settings, independent Model Center & Sync v2 sealed boxes, deterministic connector secret-echo redaction ([`packages/workflow/src/discovery-credentials.ts`](packages/workflow/src/discovery-credentials.ts)), and notification/log sanitization.
+- **Authentication & Request Boundaries**: Password-protected remote ingress, optional or environment-enforced LAN password gate (`MEDIA_TRACK_REQUIRE_LAN_AUTH=1`), trusted-ingress login throttling, `Sec-Fetch-Site` / `Origin` / `Referer` same-origin mutation checks ([`apps/web/lib/request-origin.ts`](apps/web/lib/request-origin.ts)), QR endpoint origin/auth gates, and constant-time Bearer-authenticated Agent/Worker APIs ([`apps/web/lib/agent-api/auth.ts`](apps/web/lib/agent-api/auth.ts)).
+- **Archive & Filesystem Safety**: Zero-dependency subtitle ZIP extraction with archive size, central-directory entry-count, per-file, and cumulative decompressed-byte (`maxOutputLength`) zip-bomb limits, CRC32 verification, and strict path-traversal rejection ([`packages/workflow/src/local-subtitles.ts`](packages/workflow/src/local-subtitles.ts)).
+- **Desktop Runtime & Update Integrity**: Electron security fuses (`OnlyLoadAppFromAsar`, `EnableEmbeddedAsarIntegrityValidation`, and disabled `NODE_OPTIONS` / `EnableNodeOptionsEnvironmentVariable` and CLI inspect / `EnableNodeCliInspectArguments` flags in [`apps/desktop/after-pack.js`](apps/desktop/after-pack.js), with `RunAsNode` retained solely for the embedded Next.js server helper), SHA-256-verified `mpv` staging ([`apps/desktop/scripts/prepare-mpv.cjs`](apps/desktop/scripts/prepare-mpv.cjs)), macOS Developer ID signing + Apple Notarization + Stapling, and SHA-256-verified desktop updates (`updates.mediaryscout.app/desktop/latest.json`).
+- **Multi-Device Sync & Default-OFF Diagnostics**: Mediary Sync v2 encrypted envelopes and host/viewer role isolation (`single-use` rotating tokens refreshed exclusively by the Cinema Host); optional anonymous diagnostics (`pulse.mediaryscout.app`) is strictly **OFF by default**, stores zero client IPs or media/account metadata, can be inspected in-app as live JSON before opt-in, deletes its local UUID immediately on opt-out, and can be hard-locked off via `MEDIARY_TELEMETRY_DISABLED=1`.
+
+## Out of Scope & Licensing Note
+
+### Out of Scope
+
+- Upstream cloud-drive provider rate limits, API changes, or service outages.
+- Third-party custom scraper or connector code authored and hosted externally by users.
+- Self-hosted instances exposed directly to the public internet without configuring an instance access password.
+
+### Licensing
+
+- Repository source code is licensed under `0BSD` ([`LICENSE`](LICENSE)).
+- Desktop installers bundle standalone `mpv` binaries distributed under their respective `GPL`/`LGPL` licenses (`Contents/Resources/bin/notices/` on macOS, `resources/bin/notices/` on Windows).
+
+---
+
+## 中文安全策略摘要（Chinese Summary）
+
+- **私密上报主通道**：请优先通过 **[GitHub 私密漏洞上报（Private Vulnerability Reporting）](https://github.com/fancydirty/mediary-scout/security/advisories/new)** 提交安全漏洞。
+- **备用上报邮箱**：如无法访问 GitHub 安全通告页面，请发送邮件至 **`support@mediaryscout.app`**，并附带受影响的版本标签或 Commit、部署形态（桌面端 macOS/Windows、Docker Compose PG/SQLite 或 Android/TV）及最小复现步骤。
+- **切勿公开披露**：在补丁正式发布前，请**不要**通过公开 GitHub Issue、Pull Request 或 Discussion 披露未修复漏洞。
+- **响应与修复时效**：我们承诺在 **48–72 小时**内确认收到报告，**7 天**内给出严重度分级与修复排期；补丁同步发布至 `main`、GHCR（`ghcr.io/fancydirty/mediary-scout`）与 Cloudflare R2（`updates.mediaryscout.app`）后进行协同披露与安全通告致谢。
+- **受支持版本**：当前仅 **`2.0`（`v2026.x` / `v2027.x`）** 全平台受安全维护支持；**`< 2.0`（`1.x` 旧版）** 已停止维护（系统内置自动快照升级至 `2.0`）。
+- **凭据静态加密与脱敏**：主数据库默认启用 `AES-256-GCM` 静态加密（`primary_vault:v1`，依托系统 `safeStorage`、`0600` 权限 `.vault-keys` 或 `MEDIARY_MASTER_KEY`），覆盖七大网盘会话与敏感配置；模型中心与 Sync v2 采用独立密封盒，并对自定义连接器回显密钥与日志通知执行确定性脱敏。
+- **出站与运行时防线**：内置连接时 DNS 解析校验与 IP 绑定套接字（防止 SSRF 与 DNS 重绑定）、字幕 ZIP 压缩炸弹与路径穿越拦截、同源变更校验与登录限流，以及桌面端 Electron Fuses 完整性校验、Apple 公证签名与安装包 SHA-256 更新验签。
+- **多端同步与默认关闭的匿名诊断**：Mediary Sync v2 采用加密信封与主机/观影端角色隔离（一次性轮换刷新令牌仅由影院主机续期）；可选匿名诊断（`pulse.mediaryscout.app`）**默认严格关闭**，不记录客户端 IP 与任何影视/账号数据，支持开启前预览实时 JSON、关闭即删本地 UUID，也可通过 `MEDIARY_TELEMETRY_DISABLED=1` 彻底锁定关闭。
+- **自部署安全建议**：将 Docker Web 实例通过反代或隧道暴露至公网前，请务必在设置中启用强实例访问密码；处于公司、宿舍或合租等共享局域网环境时，建议同时开启局域网密码门禁（或设置 `MEDIA_TRACK_REQUIRE_LAN_AUTH=1`），并妥善备份数据卷中的 `.vault-keys` 或 `MEDIARY_MASTER_KEY`。
