@@ -274,7 +274,9 @@ describe("buildThrottleKey", () => {
     expect(() => _setMaxBucketsForTest(1)).not.toThrow();
   });
 
-  it("buildBrowserThrottleKey ignores rotated private X-Forwarded-For on LAN and spoofed headers on proxy", () => {
+  it("buildBrowserThrottleKey ignores rotated private X-Forwarded-For and forged CF headers on the direct listener while honoring verified ingress stamps", async () => {
+    const { stampRemoteIngressHeaders, stampTailnetHeaders } = await import("./tailnet-media");
+
     const lan1 = buildBrowserThrottleKey(
       new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "192.168.3.1" }),
       "",
@@ -283,39 +285,39 @@ describe("buildThrottleKey", () => {
       new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "10.0.0.99" }),
       "",
     );
-    expect(lan1).toBe("|lan");
-    expect(lan2).toBe("|lan");
-
-    const proxy1 = buildBrowserThrottleKey(
+    const forgedCf1 = buildBrowserThrottleKey(
       new Headers({
-        host: "cinema.example.com",
-        "x-mediary-remote": "proxy",
+        host: "192.168.1.10:3000",
+        "x-forwarded-proto": "https",
         "cf-connecting-ip": "203.0.113.1",
-        "x-forwarded-for": "198.51.100.1",
       }),
       "",
     );
-    const proxy2 = buildBrowserThrottleKey(
+    const forgedCf2 = buildBrowserThrottleKey(
       new Headers({
-        host: "cinema.example.com",
-        "x-mediary-remote": "proxy",
+        host: "192.168.1.10:3000",
+        "x-forwarded-proto": "https",
         "cf-connecting-ip": "203.0.113.2",
-        "x-forwarded-for": "198.51.100.2",
-      }),
-      "",
-    );
-    expect(proxy1).toBe("|proxy");
-    expect(proxy2).toBe("|proxy");
-
-    const tunnel = buildBrowserThrottleKey(
-      new Headers({
-        host: "slug.mediaryconnect.app",
         "x-mediary-remote": "opentunnel",
-        "cf-connecting-ip": "203.0.113.7",
-        "x-forwarded-for": "1.2.3.4",
+        "x-mediary-client-ip": "198.51.100.9",
       }),
       "",
     );
-    expect(tunnel).toBe("|203.0.113.7");
+    expect(lan1).toBe("|direct");
+    expect(lan2).toBe("|direct");
+    expect(forgedCf1).toBe("|direct");
+    expect(forgedCf2).toBe("|direct");
+
+    const proxyStamped: Record<string, string> = {};
+    stampRemoteIngressHeaders(proxyStamped, "proxy", "203.0.113.1");
+    expect(buildBrowserThrottleKey(new Headers(proxyStamped), "")).toBe("|proxy");
+
+    const tunnelStamped: Record<string, string> = {};
+    stampRemoteIngressHeaders(tunnelStamped, "opentunnel", "203.0.113.7");
+    expect(buildBrowserThrottleKey(new Headers(tunnelStamped), "")).toBe("|203.0.113.7");
+
+    const tailnetStamped: Record<string, string> = {};
+    stampTailnetHeaders(tailnetStamped, "direct");
+    expect(buildBrowserThrottleKey(new Headers(tailnetStamped), "")).toBe("|tailscale");
   });
 });

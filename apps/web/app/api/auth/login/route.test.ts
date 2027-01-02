@@ -75,22 +75,60 @@ describe("POST /api/auth/login", () => {
     expect(await res.json()).toEqual({ error: "暂时无法创建登录会话，请重试。" });
   });
 
-  it("shares one LAN throttle key across rotated private X-Forwarded-For headers", async () => {
+  it("shares one direct-listener throttle key across rotated X-Forwarded-For and forged CF-Connecting-IP headers", async () => {
     await POST(post({ "x-forwarded-for": "192.168.3.1" }));
     await POST(post({ "x-forwarded-for": "192.168.3.2" }));
+    const forgedCfA = new NextRequest("https://localhost:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://localhost:3000",
+        host: "localhost:3000",
+        "x-forwarded-proto": "https",
+        "cf-connecting-ip": "203.0.113.10",
+      },
+      body: JSON.stringify({ password: "correct horse" }),
+    });
+    const forgedCfB = new NextRequest("https://localhost:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://localhost:3000",
+        host: "localhost:3000",
+        "x-forwarded-proto": "https",
+        "cf-connecting-ip": "203.0.113.11",
+      },
+      body: JSON.stringify({ password: "correct horse" }),
+    });
+    await POST(forgedCfA);
+    await POST(forgedCfB);
     expect(runtime.loginAccount).toHaveBeenNthCalledWith(
       1,
       "",
       "correct horse",
-      "|lan",
+      "|direct",
       expect.objectContaining({ remoteEntry: "lan" }),
     );
     expect(runtime.loginAccount).toHaveBeenNthCalledWith(
       2,
       "",
       "correct horse",
-      "|lan",
+      "|direct",
       expect.objectContaining({ remoteEntry: "lan" }),
+    );
+    expect(runtime.loginAccount).toHaveBeenNthCalledWith(
+      3,
+      "",
+      "correct horse",
+      "|direct",
+      expect.objectContaining({ remoteEntry: "proxy" }),
+    );
+    expect(runtime.loginAccount).toHaveBeenNthCalledWith(
+      4,
+      "",
+      "correct horse",
+      "|direct",
+      expect.objectContaining({ remoteEntry: "proxy" }),
     );
   });
 });

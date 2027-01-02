@@ -1,6 +1,5 @@
 
-import { isRemoteRequest, REMOTE_INGRESS_HEADER } from "./request-boundary";
-import { verifiedTailnet } from "./tailnet-media";
+import { verifiedRemoteIngress, verifiedTailnet } from "./tailnet-media";
 
 /**
  * 登录限流（暴力破解防护）。单进程自托管，用进程内 Map 即可——无需 DB、天然可测。
@@ -222,13 +221,13 @@ export function buildThrottleKey(headers: Headers, identity: string): string {
 }
 
 /**
- * 浏览器登录与当前密码校验专用的可信入口限流键：
- * - 局域网 / 本机 / Tailscale（`!isRemoteRequest(headers)`）绝不采信客户端可随意轮换的
- *   私有 `x-forwarded-for`（如 `192.168.3.1`、`192.168.3.2`），统一落入 `lan` 限流桶，
- *   并在 `/api/auth/login` 与 `/api/auth/password` 之间共享猜测预算；
- * - 自建反代（`x-mediary-remote: proxy`）非 Cloudflare 边缘，不采信可能透传的伪造
- *   `cf-connecting-ip` / `x-forwarded-for`，统一落入 `proxy` 限流桶；
- * - Cloudflare / OpenTunnel 仅采信边缘覆写的 `cf-connecting-ip`（缺省回退 `opentunnel`）。
+ * 浏览器登录、当前密码校验与虚拟 Emby 登录共用的可信入口限流键：
+ * - 已验真 Tailscale 桥接（`verifiedTailnet`）单独使用 `tailscale` 桶；
+ * - 经进程内 `remote-ingress` 密码学印章验真的公网入口（`verifiedRemoteIngress`）：
+ *   OpenTunnel 使用经边缘剥离验真后注入的客户端 IP（缺省 `opentunnel`），自建反代使用 `proxy`；
+ * - 直连监听端口（`:3000`）：任何客户端伪造的 `x-forwarded-for`、`cf-connecting-ip`、
+ *   `x-forwarded-proto` 或未验真的 `x-mediary-remote` 均无进程内印章，统一收敛到共享的
+ *   `direct` 账户级预算桶，彻底杜绝直连轮换请求头绕过限流。
  */
 export function buildBrowserThrottleKey(
   headers: Pick<Headers, "get" | "has">,
@@ -236,8 +235,9 @@ export function buildBrowserThrottleKey(
 ): string {
   const user = boundedPart(identity.trim());
   if (verifiedTailnet(headers)) return `${user}|tailscale`;
-  if (!isRemoteRequest(headers)) return `${user}|lan`;
-  if (headers.get(REMOTE_INGRESS_HEADER) === "proxy") return `${user}|proxy`;
-  const cfIp = headers.get("cf-connecting-ip")?.trim();
-  return `${user}|${boundedPart(cfIp || "opentunnel")}`;
+  const ingress = verifiedRemoteIngress(headers);
+  if (ingress) {
+    return `${user}|${boundedPart(ingress.clientIp || ingress.entry)}`;
+  }
+  return `${user}|direct`;
 }

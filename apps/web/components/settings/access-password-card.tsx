@@ -14,24 +14,40 @@ export type AccessPasswordSubmitResult =
   | { ok: true; passwordSet: boolean; notice: string }
   | { ok: false; error: string };
 
+const ACCESS_PASSWORD_TIMEOUT_MS = 15_000;
+
 export async function submitAccessPasswordRequest(input: {
   password?: string;
   currentPassword?: string | undefined;
   requireLanAuth?: boolean;
   clear?: boolean;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<AccessPasswordSubmitResult> {
   const clear = input.clear === true;
   const change = input.requireLanAuth !== undefined ? { requireLanAuth: input.requireLanAuth }
     : clear ? { clear: true } : { password: input.password ?? "" };
   const fetchFn = input.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeoutMs = input.timeoutMs ?? ACCESS_PASSWORD_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchFn("/api/auth/password", {
       method: "POST", redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ...change, currentPassword: input.currentPassword }),
+      signal: controller.signal,
     });
-    const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string; passwordSet?: boolean };
+    const body = await Promise.race([
+      response.json().catch(() => ({})) as Promise<{ ok?: boolean; error?: string; passwordSet?: boolean }>,
+      new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason ?? new Error("aborted"));
+          return;
+        }
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason ?? new Error("aborted")), { once: true });
+      }),
+    ]);
     if (!response.ok || body.ok !== true || body.passwordSet !== !clear) {
       return {
         ok: false,
@@ -55,6 +71,8 @@ export async function submitAccessPasswordRequest(input: {
     };
   } catch {
     return { ok: false, error: "网络连接失败，请重试。" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

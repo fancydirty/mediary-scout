@@ -135,6 +135,28 @@ describe("AccessPasswordCard", () => {
       }) as typeof fetch,
     });
     expect(errNetwork).toEqual({ ok: false, error: "网络连接失败，请重试。" });
+
+    const errTimeout = await submitAccessPasswordRequest({
+      password: "secret-password",
+      timeoutMs: 15,
+      fetchImpl: ((_url: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("Timed out")), { once: true });
+        })) as typeof fetch,
+    });
+    expect(errTimeout).toEqual({ ok: false, error: "网络连接失败，请重试。" });
+
+    const errStalledBody = await submitAccessPasswordRequest({
+      password: "secret-password",
+      timeoutMs: 15,
+      fetchImpl: (async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: () => new Promise(() => {}),
+        }) as unknown as Response) as typeof fetch,
+    });
+    expect(errStalledBody).toEqual({ ok: false, error: "网络连接失败，请重试。" });
   });
 });
 

@@ -1,5 +1,5 @@
 import { bridgeVerifier, readBridgeBody, type TailnetBridge } from "./tailnet-bridge";
-import { stampTailnetHeaders } from "./tailnet-media";
+import { stampRemoteIngressHeaders, stampTailnetHeaders } from "./tailnet-media";
 import http, { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { type Socket } from "node:net";
 import { pipeline, Readable } from "node:stream";
@@ -338,7 +338,11 @@ export async function openRemoteIngress(opts: RemoteIngressOptions): Promise<Rem
       if (!bridge.consume()) return deny(req, res, 403);
       stampTailnetHeaders(validated.forwardHeaders, bridge.path);
     } else if (opts.proxy) {
-      validated.forwardHeaders[REMOTE_INGRESS_HEADER] = "proxy";
+      stampRemoteIngressHeaders(validated.forwardHeaders, "proxy");
+    } else {
+      const rawCfIp = req.headers["cf-connecting-ip"];
+      const cfIp = Array.isArray(rawCfIp) ? rawCfIp[0] : rawCfIp;
+      stampRemoteIngressHeaders(validated.forwardHeaders, "opentunnel", cfIp);
     }
     req.url = validated.target;
     req.headers = { ...validated.forwardHeaders };
