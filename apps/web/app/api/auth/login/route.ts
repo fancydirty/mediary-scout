@@ -1,6 +1,6 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { buildThrottleKey } from "../../../../lib/login-throttle";
+import { buildBrowserThrottleKey } from "../../../../lib/login-throttle";
 import { browserLabel } from "../../../../lib/remote-identity";
 import { browserScope, LOGIN_BODY_LIMIT_BYTES } from "../../../../lib/request-boundary";
 import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
@@ -30,7 +30,7 @@ export async function POST(request: NextRequest) {
   if (!state) return fail("请先从本机、局域网或 Tailscale 设置实例访问密码。", 403);
   const cookieError = browserCookieError(scope);
   if (cookieError) return fail(cookieError, 409);
-  const key = buildThrottleKey(h, "");
+  const key = buildBrowserThrottleKey(h, "");
   const agent = h.get("user-agent") ?? "";
   const remember = body.remember === true;
   let result: Awaited<ReturnType<typeof loginAccount>> | null | undefined;

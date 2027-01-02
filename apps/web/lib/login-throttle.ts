@@ -1,4 +1,6 @@
 
+import { isRemoteRequest, REMOTE_INGRESS_HEADER } from "./request-boundary";
+
 /**
  * 登录限流（暴力破解防护）。单进程自托管，用进程内 Map 即可——无需 DB、天然可测。
  * 时钟以 `now` 参数注入，保证测试确定性。远程访问上线前这是登录入口的命门。
@@ -216,4 +218,24 @@ export function buildThrottleKey(headers: Headers, identity: string): string {
   const ip = boundedPart((cfIp || xff || "unknown").trim());
   const user = boundedPart(identity.trim());
   return `${user}|${ip}`;
+}
+
+/**
+ * 浏览器登录与当前密码校验专用的可信入口限流键：
+ * - 局域网 / 本机 / Tailscale（`!isRemoteRequest(headers)`）绝不采信客户端可随意轮换的
+ *   私有 `x-forwarded-for`（如 `192.168.3.1`、`192.168.3.2`），统一落入 `lan` 限流桶，
+ *   并在 `/api/auth/login` 与 `/api/auth/password` 之间共享猜测预算；
+ * - 自建反代（`x-mediary-remote: proxy`）非 Cloudflare 边缘，不采信可能透传的伪造
+ *   `cf-connecting-ip` / `x-forwarded-for`，统一落入 `proxy` 限流桶；
+ * - Cloudflare / OpenTunnel 仅采信边缘覆写的 `cf-connecting-ip`（缺省回退 `opentunnel`）。
+ */
+export function buildBrowserThrottleKey(
+  headers: Pick<Headers, "get" | "has">,
+  identity = "",
+): string {
+  const user = boundedPart(identity.trim());
+  if (!isRemoteRequest(headers)) return `${user}|lan`;
+  if (headers.get(REMOTE_INGRESS_HEADER) === "proxy") return `${user}|proxy`;
+  const cfIp = headers.get("cf-connecting-ip")?.trim();
+  return `${user}|${boundedPart(cfIp || "opentunnel")}`;
 }

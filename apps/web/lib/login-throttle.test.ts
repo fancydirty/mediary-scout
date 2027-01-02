@@ -3,6 +3,7 @@ import {
   checkLoginAllowed,
   recordLoginFailure,
   recordLoginSuccess,
+  buildBrowserThrottleKey,
   buildThrottleKey,
   normalizeThrottleKey,
   MAX_KEY_PART,
@@ -271,5 +272,50 @@ describe("buildThrottleKey", () => {
     expect(() => _setMaxBucketsForTest(-1)).toThrow(RangeError);
     expect(() => _setMaxBucketsForTest(1.5)).toThrow(RangeError);
     expect(() => _setMaxBucketsForTest(1)).not.toThrow();
+  });
+
+  it("buildBrowserThrottleKey ignores rotated private X-Forwarded-For on LAN and spoofed headers on proxy", () => {
+    const lan1 = buildBrowserThrottleKey(
+      new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "192.168.3.1" }),
+      "",
+    );
+    const lan2 = buildBrowserThrottleKey(
+      new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "10.0.0.99" }),
+      "",
+    );
+    expect(lan1).toBe("|lan");
+    expect(lan2).toBe("|lan");
+
+    const proxy1 = buildBrowserThrottleKey(
+      new Headers({
+        host: "cinema.example.com",
+        "x-mediary-remote": "proxy",
+        "cf-connecting-ip": "203.0.113.1",
+        "x-forwarded-for": "198.51.100.1",
+      }),
+      "",
+    );
+    const proxy2 = buildBrowserThrottleKey(
+      new Headers({
+        host: "cinema.example.com",
+        "x-mediary-remote": "proxy",
+        "cf-connecting-ip": "203.0.113.2",
+        "x-forwarded-for": "198.51.100.2",
+      }),
+      "",
+    );
+    expect(proxy1).toBe("|proxy");
+    expect(proxy2).toBe("|proxy");
+
+    const tunnel = buildBrowserThrottleKey(
+      new Headers({
+        host: "slug.mediaryconnect.app",
+        "x-mediary-remote": "opentunnel",
+        "cf-connecting-ip": "203.0.113.7",
+        "x-forwarded-for": "1.2.3.4",
+      }),
+      "",
+    );
+    expect(tunnel).toBe("|203.0.113.7");
   });
 });

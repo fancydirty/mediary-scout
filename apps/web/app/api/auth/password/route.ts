@@ -3,7 +3,7 @@ import { z } from "zod";
 import { resolveIsDesktop } from "../../../../lib/playback-mode";
 import { canManageRemoteAccess } from "../../../../lib/sync/access";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { buildThrottleKey, recordLoginSuccess } from "../../../../lib/login-throttle";
+import { buildBrowserThrottleKey, recordLoginSuccess } from "../../../../lib/login-throttle";
 import { browserLabel } from "../../../../lib/remote-identity";
 import {
   browserScope,
@@ -80,7 +80,7 @@ export async function POST(request: NextRequest) {
   if (state && !body.currentPassword) return fail("请输入当前访问密码。", 401);
   try {
     const verified = state && body.currentPassword
-      ? await verifyLoginPassword(body.currentPassword, buildThrottleKey(request.headers, "")) : null;
+      ? await verifyLoginPassword(body.currentPassword, buildBrowserThrottleKey(request.headers, "")) : null;
     if (verified && !verified.ok) return fail(verified.error, 401);
     // Empty expected hash also protects first setup against a concurrent change.
     const expected = verified?.hash ?? "";

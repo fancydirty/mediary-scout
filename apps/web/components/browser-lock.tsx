@@ -6,8 +6,65 @@ import { MediaryWordmark } from "./mediary-brand";
 import { Button } from "./ui/button";
 
 const signal = "mediary:browser-lock";
+const transitionSignal = "mediary:browser-session-transition";
 const LOCKING_WATCHDOG_MS = 14_000;
+const SESSION_TRANSITION_TIMEOUT_MS = 15_000;
 type Phase = "open" | "unreachable" | "locking" | "retry" | "locked";
+
+let inFlightTransitions = 0;
+let mountedSessionKey: string | null = null;
+let supersededSessionKey: string | null = null;
+let supersededTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearSupersededSession() {
+  supersededSessionKey = null;
+  if (supersededTimer !== undefined) {
+    clearTimeout(supersededTimer);
+    supersededTimer = undefined;
+  }
+}
+
+function notifyTransition(kind: "pause" | "resume" | "expire") {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(transitionSignal, { detail: kind }));
+  }
+}
+
+export function beginBrowserSessionTransition() {
+  let ended = false;
+  inFlightTransitions += 1;
+  notifyTransition("pause");
+  return {
+    commit() {
+      if (ended) return;
+      ended = true;
+      inFlightTransitions = Math.max(0, inFlightTransitions - 1);
+      if (mountedSessionKey) {
+        clearSupersededSession();
+        supersededSessionKey = mountedSessionKey;
+        supersededTimer = setTimeout(() => {
+          clearSupersededSession();
+          notifyTransition("expire");
+        }, SESSION_TRANSITION_TIMEOUT_MS);
+        notifyTransition("pause");
+      } else {
+        notifyTransition("resume");
+      }
+    },
+    abort() {
+      if (ended) return;
+      ended = true;
+      inFlightTransitions = Math.max(0, inFlightTransitions - 1);
+      notifyTransition(inFlightTransitions > 0 || supersededSessionKey !== null ? "pause" : "resume");
+    },
+  };
+}
+
+export function _resetBrowserLockTransitionsForTest() {
+  inFlightTransitions = 0;
+  mountedSessionKey = null;
+  clearSupersededSession();
+}
 
 const LOCK_HEADINGS: Record<Exclude<Phase, "open">, string> = {
   retry: "暂时无法确认锁定",
@@ -26,7 +83,29 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
   const verify = useRef<() => void>(() => {});
   const hiddenPortalsRef = useRef<Array<{ el: HTMLElement; hidden: boolean; inert: boolean; ariaHidden: string | null }>>([]);
   useEffect(() => {
-    if (!sessionKey || !expiresAt) return;
+    function restoreHiddenPortals() {
+      for (const saved of hiddenPortalsRef.current) {
+        saved.el.hidden = saved.hidden;
+        saved.el.inert = saved.inert;
+        if (saved.ariaHidden === null) saved.el.removeAttribute?.("aria-hidden");
+        else saved.el.setAttribute?.("aria-hidden", saved.ariaHidden);
+      }
+      hiddenPortalsRef.current = [];
+    }
+    if (!sessionKey || !expiresAt) {
+      mountedSessionKey = null;
+      clearSupersededSession();
+      verify.current = () => {};
+      restoreHiddenPortals();
+      if (typeof document !== "undefined") delete document.documentElement.dataset.browserHidden;
+      setPhase("open");
+      return;
+    }
+    mountedSessionKey = sessionKey;
+    if (supersededSessionKey !== null && supersededSessionKey !== sessionKey) {
+      clearSupersededSession();
+    }
+    const isTransitionPaused = () => inFlightTransitions > 0 || supersededSessionKey === sessionKey;
     let generation = 0;
     let locking = false;
     let settled = false;
@@ -60,13 +139,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       // keeping the hidden, inert page mounted so unsaved edits survive retry.
       const commit = () => {
         if (next === "open") {
-          for (const saved of hiddenPortalsRef.current) {
-            saved.el.hidden = saved.hidden;
-            saved.el.inert = saved.inert;
-            if (saved.ariaHidden === null) saved.el.removeAttribute?.("aria-hidden");
-            else saved.el.setAttribute?.("aria-hidden", saved.ariaHidden);
-          }
-          hiddenPortalsRef.current = [];
+          restoreHiddenPortals();
         } else if (next === "unreachable") {
           if (typeof KeyboardEvent === "function") {
             document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -128,20 +201,31 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       publish(next);
     }
     async function check(cover = true) {
-      if (locking || document.hidden || disposed) return;
+      if (locking || isTransitionPaused() || document.hidden || disposed) return;
       const current = ++generation;
       if (cover) document.documentElement.dataset.browserHidden = "true";
       try {
         const res = await fetch("/api/auth/session", { cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(10000) });
-        if (current !== generation) return;
+        if (current !== generation || isTransitionPaused()) return;
         if (res.status === 401 || res.status === 403 || res.type === "opaqueredirect") return apply("locked");
         if (!res.ok) throw Error();
         const data = await res.json();
-        if (current === generation) apply(data.key === sessionKey ? "open" : "locked");
-      } catch { if (current === generation) apply("unreachable"); }
+        if (current === generation && !isTransitionPaused()) apply(data.key === sessionKey ? "open" : "locked");
+      } catch { if (current === generation && !isTransitionPaused()) apply("unreachable"); }
     }
     verify.current = () => { void check(); };
     const onLock = (event: Event) => { void lock(event); };
+    const onTransition = (event: Event) => {
+      const kind = (event as CustomEvent<"pause" | "resume" | "expire">).detail;
+      if (kind === "pause" || isTransitionPaused()) {
+        ++generation;
+        delete document.documentElement.dataset.browserHidden;
+        return;
+      }
+      if (kind === "expire" && !locking && !disposed && !document.hidden) {
+        void check(false);
+      }
+    };
     const receive = (next: unknown) => {
       if (next === "locking" || next === "retry" || next === "locked") apply(next);
     };
@@ -149,10 +233,10 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     if (channel) channel.onmessage = event => receive(event.data);
     const hide = () => {
       ++generation;
-      if (!locking) document.documentElement.dataset.browserHidden = "true";
+      if (!locking && !isTransitionPaused()) document.documentElement.dataset.browserHidden = "true";
     };
     const resume = () => {
-      if (!locking) void check();
+      if (!locking && !isTransitionPaused()) void check();
     };
     const show = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
     const visible = () => document.hidden ? hide() : resume();
@@ -164,6 +248,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     const remaining = Date.parse(expiresAt) - Date.now();
     const expiry = remaining <= 2147483647 ? setTimeout(() => void check(), Math.max(0, remaining)) : undefined;
     window.addEventListener(signal, onLock);
+    window.addEventListener(transitionSignal, onTransition);
     window.addEventListener("storage", storage);
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", show);
@@ -171,11 +256,13 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     return () => {
       disposed = true;
       ++generation;
+      if (mountedSessionKey === sessionKey) mountedSessionKey = null;
       clearWatchdog();
       channel?.close();
       clearInterval(timer);
       clearTimeout(expiry);
       window.removeEventListener(signal, onLock);
+      window.removeEventListener(transitionSignal, onTransition);
       window.removeEventListener("storage", storage);
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", show);
@@ -184,30 +271,31 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     };
   }, [sessionKey, expiresAt]);
 
-  const keepMounted = phase === "open" || phase === "unreachable";
+  const activePhase: Phase = sessionKey && expiresAt ? phase : "open";
+  const keepMounted = activePhase === "open" || activePhase === "unreachable";
   return (
     <>
       {keepMounted && (
         <div
-          style={{ display: phase === "unreachable" ? "none" : "contents" }}
-          hidden={phase === "unreachable"}
-          inert={phase === "unreachable" ? true : undefined}
+          style={{ display: activePhase === "unreachable" ? "none" : "contents" }}
+          hidden={activePhase === "unreachable"}
+          inert={activePhase === "unreachable" ? true : undefined}
         >
           {children}
         </div>
       )}
-      {phase !== "open" && (
+      {activePhase !== "open" && (
         <main className="m2-cinema-lock">
           <header><MediaryWordmark /></header>
           <section role="status">
-            <h1>{LOCK_HEADINGS[phase]}</h1>
-            {phase === "retry" && (
+            <h1>{LOCK_HEADINGS[activePhase]}</h1>
+            {activePhase === "retry" && (
               <>
                 <p>未能完成锁定，请点击下方按钮重试。</p>
                 <Button onClick={() => lockBrowser()}>重试锁定</Button>
               </>
             )}
-            {phase === "unreachable" && <Button onClick={() => verify.current()}>重试</Button>}
+            {activePhase === "unreachable" && <Button onClick={() => verify.current()}>重试</Button>}
           </section>
         </main>
       )}

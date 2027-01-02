@@ -74,4 +74,23 @@ describe("POST /api/auth/login", () => {
     expect(res.headers.get("cache-control")).toContain("no-store");
     expect(await res.json()).toEqual({ error: "暂时无法创建登录会话，请重试。" });
   });
+
+  it("shares one LAN throttle key across rotated private X-Forwarded-For headers", async () => {
+    await POST(post({ "x-forwarded-for": "192.168.3.1" }));
+    await POST(post({ "x-forwarded-for": "192.168.3.2" }));
+    expect(runtime.loginAccount).toHaveBeenNthCalledWith(
+      1,
+      "",
+      "correct horse",
+      "|lan",
+      expect.objectContaining({ remoteEntry: "lan" }),
+    );
+    expect(runtime.loginAccount).toHaveBeenNthCalledWith(
+      2,
+      "",
+      "correct horse",
+      "|lan",
+      expect.objectContaining({ remoteEntry: "lan" }),
+    );
+  });
 });

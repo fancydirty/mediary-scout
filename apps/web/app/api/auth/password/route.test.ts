@@ -181,4 +181,12 @@ describe("POST /api/auth/password", () => {
     expect(clear.status).toBe(200);
     expect(runtime.clearSingleUserPassword).toHaveBeenCalledTimes(1);
   });
+
+  it("uses the shared LAN throttle key when verifying currentPassword regardless of rotated X-Forwarded-For", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+    await POST(post({ "x-forwarded-for": "192.168.3.10" }, { password: "new-password", currentPassword: "original" }));
+    await POST(post({ "x-forwarded-for": "10.0.0.42" }, { password: "new-password", currentPassword: "original" }));
+    expect(runtime.verifyLoginPassword).toHaveBeenNthCalledWith(1, "original", "|lan");
+    expect(runtime.verifyLoginPassword).toHaveBeenNthCalledWith(2, "original", "|lan");
+  });
 });

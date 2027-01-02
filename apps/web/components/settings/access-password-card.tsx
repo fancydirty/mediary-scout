@@ -5,7 +5,7 @@ import { KeyRound, Laptop, LockKeyhole, LockKeyholeOpen } from "lucide-react";
 import { CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE } from "../../lib/request-boundary";
 import { useRouter } from "../../lib/use-router";
 import type { remoteBrowsers } from "../../lib/remote-identity";
-import { lockBrowser } from "../browser-lock";
+import { beginBrowserSessionTransition, lockBrowser } from "../browser-lock";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { Row, SettingsDialog, State } from "./companion-ui";
@@ -170,12 +170,25 @@ export function AccessPasswordPanel({ initialPasswordSet, remoteEnabled = false,
         if (!res.ok || (await res.json()).ok !== true) throw Error();
         setNotice("已撤销该浏览器的访问权限。");
       } else {
-        const change = popup === "clear" ? { clear: true } : popup === "password"
-          ? { password: password! } : { requireLanAuth: popup === "enableLan" };
-        const result = await submitAccessPasswordRequest({ ...change, currentPassword });
-        if (!result.ok) return setError(result.error);
-        if (popup === "password" && current && current.entry !== "lan") return lockBrowser(true);
-        setNotice(result.notice);
+        const transition = beginBrowserSessionTransition();
+        try {
+          const change = popup === "clear" ? { clear: true } : popup === "password"
+            ? { password: password! } : { requireLanAuth: popup === "enableLan" };
+          const result = await submitAccessPasswordRequest({ ...change, currentPassword });
+          if (!result.ok) {
+            transition.abort();
+            return setError(result.error);
+          }
+          if (popup === "password" && current && current.entry !== "lan") {
+            transition.abort();
+            return lockBrowser(true);
+          }
+          transition.commit();
+          setNotice(result.notice);
+        } catch (err) {
+          transition.abort();
+          throw err;
+        }
       }
       close();
       router.refresh();
