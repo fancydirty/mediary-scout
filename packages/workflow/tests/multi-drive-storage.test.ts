@@ -245,6 +245,10 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
         storageId: "cs_115_small",
       }),
     ).rejects.toThrow(/SANDBOX_DRIVE_OUT_OF_SPACE.*115 网盘（小号）/);
+    expect(coordinator.attempts()).toMatchObject([
+      { candidateId: "cQuark", status: "failed", providerMessage: expect.stringContaining("SANDBOX_DRIVE_OUT_OF_SPACE") },
+      { candidateId: "cBig115", status: "failed", providerMessage: expect.stringContaining("SANDBOX_DRIVE_OUT_OF_SPACE") },
+    ]);
 
     // Auto-routed transfer of 50 GB pack skips the 5 GB 115 drive and lands on the 20 TB 115 drive!
     const landed = await coordinator.transferCandidate({
@@ -253,6 +257,26 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
     });
     expect(landed.status).toBe("succeeded");
     expect(coordinator.driveOfFile(landed.materializedFileIds[0]!)).toBe("cs_115_large");
+  });
+
+  it("records TV directory preparation failures only, without blocking another drive", async () => {
+    const sim = new Storage115Simulator({ packs: { good: { files: [{ path: "S01E01.mkv", sizeBytes: 1000 }] } } });
+    const bad = makeDrive({ storageId: "bad", provider: "pan115", label: "115", sim });
+    const good = makeDrive({ storageId: "good", provider: "quark", label: "夸克", sim });
+    bad.storage.listChildDirectories = async () => { throw new Error("PAN115_LIST_TOO_LARGE: count=1239; limit=1000"); };
+    const coordinator = new MultiDriveStorageV2({
+      drives: [bad, good], buildDriveAdapter: () => sim,
+      target: { kind: "tv", categoryKey: "tv", title: "Show", year: 2026, tmdbId: 1, seasons: [1], workflowRunId: "tv" },
+      resolveCandidate: id => ({ url: id === "bad" ? "https://115.com/s/abc" : "https://pan.quark.cn/s/xyz" }),
+    });
+    const input = { candidateId: "bad", intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE };
+    await expect(coordinator.transferCandidate({ ...input, storageId: "good" })).rejects.toThrow("CROSS_BRAND");
+    await expect(coordinator.transferCandidate(input)).rejects.toThrow("PAN115_LIST_TOO_LARGE");
+    expect(coordinator.attempts()).toMatchObject([{
+      workflowRunId: "tv", candidateId: "bad", status: "failed", materializedFileIds: [],
+      providerMessage: expect.stringContaining("PAN115_LIST_TOO_LARGE"),
+    }]);
+    await expect(coordinator.transferCandidate({ ...input, candidateId: "good" })).resolves.toMatchObject({ status: "succeeded" });
   });
 
   it("protects unmovedFileIds per drive during cleanupMaterializedStagings", async () => {

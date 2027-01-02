@@ -117,5 +117,5 @@ export async function ensureMediaLibraryDirectory(input: {
     year: input.year,
     tmdbId: input.tmdbId,
   });
-  return input.executor.createDirectory({ name: preferred, parentId: input.parentId });
+  return input.executor.createDirectory({ name: preferred, parentId: input.parentId }, { nameCheckedAbsent: true });
 }

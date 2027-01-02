@@ -10,6 +10,7 @@ import type {
   TransferAttemptResult,
 } from "./storage-115-simulator.js";
 import { splitSandboxFileId } from "../episode-binding.js";
+import { classifyDriveBlock, recordStorageFailure } from "./transfer-block.js";
 import {
   withStagingCleanup,
   type StagingCleanupUnverified,
@@ -41,6 +42,8 @@ export interface MultiDriveTargetSpec {
 }
 
 export interface MultiDriveCandidateInfo {
+  /** Persisted candidate ID when the caller supplied a short sandbox alias. */
+  id?: string;
   url: string;
   type?: ResourceType;
   sizeBytes?: number;
@@ -88,6 +91,8 @@ interface DriveRuntimeState {
  */
 export class MultiDriveStorageV2 implements StorageV2 {
   readonly moveResultNeedsReadback = true;
+  readonly hasMultipleDrives: boolean;
+  private readonly preparationFailures: TransferAttempt[] = [];
   private readonly states = new Map<string, DriveRuntimeState>();
   private readonly orderedDrives: AcquisitionDriveContext[];
   private readonly primaryStorageId: string | null;
@@ -102,6 +107,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       throw new Error("MultiDriveStorageV2 requires at least one drive");
     }
     this.orderedDrives = [...options.drives];
+    this.hasMultipleDrives = options.drives.length > 1;
     this.primaryStorageId = options.primaryStorageId ?? options.drives[0]!.storageId;
     this.target = options.target;
     this.resolveCandidate = options.resolveCandidate;
@@ -141,14 +147,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
   /** Aggregate transfer attempts recorded across all drives this run, with
    *  `materializedFileIds` scoped so they match `TaskSandbox.materializedBy` keys. */
   attempts(): TransferAttempt[] {
-    const all: TransferAttempt[] = [];
-    const seenIds = new Set<string>();
-    const multiDrive = this.orderedDrives.length > 1;
+    const all = [...this.preparationFailures];
+    const seenIds = new Set(all.map(attempt => attempt.id));
     for (const state of this.states.values()) {
       if (state.adapter.attempts) {
         for (const [idx, attempt] of state.adapter.attempts().entries()) {
           let id = attempt.id;
-          if (multiDrive || seenIds.has(id)) {
+          if (this.hasMultipleDrives || seenIds.has(id)) {
             id = `${attempt.workflowRunId}_transfer_${state.drive.storageId}_${idx + 1}`;
           }
           seenIds.add(id);
@@ -515,8 +520,17 @@ export class MultiDriveStorageV2 implements StorageV2 {
     intoDirectoryId: string;
     storageId?: string;
   }): Promise<TransferAttemptResult> {
-    const state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
-    const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
+    let state: DriveRuntimeState;
+    let realDirId: string;
+    try {
+      state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
+      ({ realDirId } = await this.resolveRealDir(input.intoDirectoryId, state));
+    } catch (error) {
+      const candidateId = this.resolveCandidate(input.candidateId)?.id ?? input.candidateId;
+      recordStorageFailure(this.preparationFailures, this.target.workflowRunId, candidateId, "prepare", error);
+      throw error;
+    }
+    // The adapter records execution failures itself. Never count those twice.
     this.lastTouchedStorageId = state.drive.storageId;
     const result = await state.adapter.transferCandidate({
       candidateId: input.candidateId,
@@ -559,9 +573,28 @@ export class MultiDriveStorageV2 implements StorageV2 {
     return files;
   }
 
+  /** A directory cap or an open circuit can also block the forced reread after
+   * another drive lands a transfer. Keep file and wrapper views
+   * aligned. Never drop a drive with landed files or skip harness cleanup. */
+  private transferReadStates(): DriveRuntimeState[] {
+    const states = [...this.states.values()];
+    if (!this.hasMultipleDrives) return states;
+    let landed = false;
+    const blocked = new Set<DriveRuntimeState>();
+    for (const state of states) {
+      const attempts = state.adapter.attempts?.() ?? [];
+      if (attempts.some(a => a.materializedFileIds.length > 0)) {
+        landed = true;
+      } else if (attempts.some(a => a.status === "failed" && classifyDriveBlock(a.providerMessage)?.blocksRead)) {
+        blocked.add(state);
+      }
+    }
+    return landed ? states.filter(state => !blocked.has(state)) : states;
+  }
+
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
+      let activeStates = this.transferReadStates().filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         const discovered = await Promise.all(
           this.orderedDrives.map(async (drive) => {
@@ -596,7 +629,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     }
 
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       if (activeStates.length === 0) {
         return [];
       }
@@ -671,7 +704,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   async listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
+      let activeStates = this.transferReadStates().filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         const discovered = await Promise.all(
           this.orderedDrives.map(async (drive) => {
@@ -706,7 +739,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       return lists.flat();
     }
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       const lists = await Promise.all(
         activeStates.map(async (state) => {
           const subdirs = await state.adapter.listSubdirectories({

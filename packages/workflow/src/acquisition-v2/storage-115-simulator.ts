@@ -62,6 +62,8 @@ const SUBTITLE_EXTENSIONS = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
 /** The storage surface the sandbox depends on — the simulator and the real 115
  *  executor both satisfy it. */
 export interface StorageV2 {
+  /** A blocked destination can be retried on a different connected drive. */
+  readonly hasMultipleDrives?: boolean;
   createDirectory(input: { name: string; parentId: string }): Promise<string>;
   transferCandidate(input: {
     candidateId: string;

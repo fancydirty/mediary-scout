@@ -23,7 +23,7 @@ const PAN115_DOWNLOAD_LINK_TTL_MS = 15 * 60 * 1000;
 const PAN115_ANDROID_USER_AGENT =
   "Mozilla/5.0 115disk/99.99.99.99 115Browser/99.99.99.99 115wangpan_android/99.99.99.99";
 const DEFAULT_LIST_LIMIT = 200; // 115's per-page cap for /files
-const DEFAULT_MAX_LIST_TOTAL = 1000; // stitch up to this across pages; beyond it, fail loud
+export const DEFAULT_PAN115_MAX_LIST_ITEMS = 20_000;
 const DEFAULT_LIST_PAGE_DELAY_MS = 1_200; // 逆鳞 spacing between page fetches (matches the guard)
 const DEFAULT_USER_AGENT = "media-track/0.1";
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
@@ -43,7 +43,7 @@ export interface Pan115CookieClientOptions {
   cookie: string;
   fetchJson?: Pan115FetchJson;
   listLimit?: number;
-  /** Stitch pages up to this total; beyond it, fail loud (default 1000). */
+  /** Maximum total across all pages, independent of the per-request limit. */
   maxListTotal?: number;
   /** Delay between page fetches (逆鳞 spacing); 0 in tests (default 1200ms). */
   listPageDelayMs?: number;
@@ -56,6 +56,13 @@ export interface Pan115FileInfo {
   fileName: string;
   fileSize: number;
   durationSeconds: number;
+}
+
+/** Both pagination and tree traversal must use the same identity for a row. */
+export function isPan115Directory(item: Pan115Item): boolean {
+  if (item.isDirectory !== undefined) return item.isDirectory;
+  if (item.fc === "0" || item.fc === 0) return true;
+  return item.cid !== undefined && item.fid === undefined && item.file_id === undefined;
 }
 
 export class Pan115CookieClient implements Pan115StorageApi {
@@ -74,8 +81,10 @@ export class Pan115CookieClient implements Pan115StorageApi {
     }
     this.cookie = cookie;
     this.fetchJson = options.fetchJson ?? defaultFetchJson;
-    this.listLimit = options.listLimit ?? DEFAULT_LIST_LIMIT;
-    this.maxListTotal = options.maxListTotal ?? DEFAULT_MAX_LIST_TOTAL;
+    this.listLimit = Math.min(options.listLimit ?? DEFAULT_LIST_LIMIT, DEFAULT_LIST_LIMIT);
+    this.maxListTotal = options.maxListTotal ?? DEFAULT_PAN115_MAX_LIST_ITEMS;
+    if (!Number.isSafeInteger(this.listLimit) || this.listLimit <= 0) throw new Error("Invalid 115 listLimit");
+    if (!Number.isSafeInteger(this.maxListTotal) || this.maxListTotal <= 0) throw new Error("Invalid 115 maxListTotal");
     this.listPageDelayMs = options.listPageDelayMs ?? DEFAULT_LIST_PAGE_DELAY_MS;
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
   }
@@ -117,45 +126,62 @@ export class Pan115CookieClient implements Pan115StorageApi {
     if (!responseState(response)) {
       throwResponseFailure(response, `PAN115_LIST_ITEMS_FAILED: ${responseMessage(response)}`);
     }
-    return response;
-  }
-
-  async listItems(input: { directoryId: string }): Promise<Pan115Item[]> {
-    const first = await this.listPage(input.directoryId, 0);
-    // 115 silently treats a deleted/invalid cid as the account ROOT and returns
-    // root's children. The /files response echoes the cid it actually resolved;
-    // a mismatch means the directory is gone — refuse, never hand back root's
-    // contents (enumerating then deleting them would wipe the user's library).
-    if (!this.listResolvedToRequested(first, input.directoryId)) {
+    // A directory can disappear between pages. 115 silently falls back to the
+    // account root; never mix those children into a listing used for cleanup.
+    if (!this.listResolvedToRequested(response, directoryId)) {
       throw new Error(
-        `PAN115_DIRECTORY_NOT_FOUND: requested cid=${input.directoryId} but 115 resolved to ` +
-          `${stringValue(recordValue(first, "cid"))}. The directory was likely deleted; ` +
+        `PAN115_DIRECTORY_NOT_FOUND: requested cid=${directoryId} but 115 resolved to ` +
+          `${stringValue(recordValue(response, "cid"))}. The directory was likely deleted; ` +
           `refusing to operate on the fallback (root) directory.`,
       );
     }
-    const totalCount = numberValue(recordValue(first, "count"));
-    // Hard cap: a directory bigger than this is a real outlier — fail loud rather
-    // than paginate forever (and re-fetch it every step). 335-file donghua packs
-    // sit comfortably under 1000; this only stops pathological dirs.
-    if (totalCount > this.maxListTotal) {
-      throw new Error(
-        `PAN115_LIST_TOO_LARGE: cid=${input.directoryId}; count=${totalCount}; limit=${this.maxListTotal}`,
-      );
-    }
-    const items = arrayValue(recordValue(first, "data")).filter(isRecord) as Pan115Item[];
-    // Stitch the remaining pages (each is one /files call, 逆鳞-spaced).
-    while (items.length < totalCount) {
-      if (this.listPageDelayMs > 0) {
-        await sleep(this.listPageDelayMs);
+    return response;
+  }
+
+  async listItems({ directoryId }: { directoryId: string }): Promise<Pan115Item[]> {
+    const items: Pan115Item[] = [];
+    const seen = new Set<string>();
+    let offset = 0;
+    let total: number | undefined;
+    // Bound short-page loops while still allowing explicitly larger libraries.
+    const maxPages = Math.max(100, Math.ceil(this.maxListTotal / this.listLimit));
+    for (let page = 1; page <= maxPages; page++) {
+      if (page > 1 && this.listPageDelayMs > 0) await sleep(this.listPageDelayMs);
+      const response = await this.listPage(directoryId, offset);
+      const data = recordValue(response, "data");
+      const count = recordValue(response, "count");
+      if (typeof count === "number" || (typeof count === "string" && count.trim())) {
+        const reported = Number(count);
+        if (Number.isSafeInteger(reported) && reported >= 0) total = reported;
       }
-      const page = await this.listPage(input.directoryId, items.length);
-      const pageItems = arrayValue(recordValue(page, "data")).filter(isRecord) as Pan115Item[];
-      if (pageItems.length === 0) {
-        break; // safety: a lying count must not loop forever
+      // Count and offset describe raw rows, not our deduplicated result.
+      const observed = Math.max(total ?? 0, offset + arrayValue(data).length);
+      if (observed > this.maxListTotal) {
+        throw new Error(`PAN115_LIST_TOO_LARGE: cid=${directoryId}; count=${observed}; limit=${this.maxListTotal}`);
       }
-      items.push(...pageItems);
+      if (!Array.isArray(data)) throw new Error(`PAN115_LIST_ITEMS_FAILED: missing data on page ${page}`);
+      const prior = items.length;
+      for (const item of data) {
+        if (!isRecord(item) || Array.isArray(item)) {
+          throw new Error(`PAN115_LIST_ITEMS_FAILED: malformed entry on page ${page}`);
+        }
+        // A file's cid is its parent. File and folder IDs have separate namespaces.
+        const directory = isPan115Directory(item);
+        const id = stringValue(directory ? item.cid ?? item.id : item.fid ?? item.file_id ?? item.id);
+        if (id) {
+          const key = directory ? `dir:${id}` : `file:${id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        items.push(item);
+      }
+      if (items.length === prior && (data.length > 0 || offset < (total ?? 0))) {
+        throw new Error(`PAN115_LIST_ITEMS_FAILED: incomplete listing on page ${page} at offset ${offset}`);
+      }
+      offset += data.length;
+      if (total === undefined ? data.length < this.listLimit : offset >= total) return items;
     }
-    return items;
+    throw new Error(`PAN115_LIST_PAGE_LIMIT: cid=${directoryId} exceeded ${maxPages} pages`);
   }
 
   async getDirectoryInfo(input: { directoryId: string }): Promise<Pan115DirectoryInfo | null> {
@@ -189,12 +215,9 @@ export class Pan115CookieClient implements Pan115StorageApi {
    * the cid it actually listed in the /files response. So the resolved cid
    * equalling the requested cid is the one reliable proof the directory is real
    * and is itself — used both to fail `listItems` loud and to confirm existence
-   * in `getDirectoryInfo`. Root ("0") trivially resolves to itself.
+   * in `getDirectoryInfo`.
    */
   private listResolvedToRequested(response: unknown, directoryId: string): boolean {
-    if (directoryId === "0") {
-      return true;
-    }
     return stringValue(recordValue(response, "cid")) === directoryId;
   }
 

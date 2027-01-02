@@ -157,6 +157,35 @@ describe("RealStorageV2.candidateLinkKind — every fail-loud share brand", () =
 });
 
 describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
+  it("records thrown storage failures by real candidate ID, rethrows and never marks the share dead", async () => {
+    const store = new FakeDeadLinkStore();
+    const executor = new RecordingExecutor();
+    const failure = new Error("PAN115_RATE_LIMIT: circuit breaker open before listItems: 链接已过期");
+    executor.transfer = async () => { throw failure; };
+    const { storage, registry } = adapter(executor, new CandidateRegistry(), store);
+    registry.record(candidate("share"), "s1-1");
+    for (let i = 0; i < 2; i++) {
+      await expect(storage.transferCandidate({ candidateId: "s1-1", intoDirectoryId: "staging" })).rejects.toBe(failure);
+    }
+    const attempts = storage.attempts();
+    expect(attempts).toHaveLength(2);
+    expect(new Set(attempts.map(a => a.id))).toHaveLength(2);
+    expect(attempts[0]).toMatchObject({
+      workflowRunId: "run-7", candidateId: "share", status: "failed",
+      providerMessage: failure.message, materializedFileIds: [],
+    });
+    expect(store.recorded).toEqual([]);
+  });
+
+  it("never treats returned drive errors as proof of a dead link", async () => {
+    const store = new FakeDeadLinkStore();
+    const executor = new RecordingExecutor({ status: "failed", message: "PAN115_RATE_LIMIT: 链接已过期" });
+    const { storage, registry } = adapter(executor, new CandidateRegistry(), store);
+    registry.record(candidate("share"));
+    await storage.transferCandidate({ candidateId: "share", intoDirectoryId: "staging" });
+    expect(store.recorded).toEqual([]);
+  });
+
   it("transfers a registry candidate via the executor with the run id and maps success", async () => {
     const executor = new RecordingExecutor();
     const { storage, registry } = adapter(executor);
@@ -197,6 +226,7 @@ describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
     await expect(storage.transferCandidate({ candidateId: "ghost", intoDirectoryId: "staging" })).rejects.toThrow(
       /CANDIDATE_NOT_REGISTERED/,
     );
+    expect(storage.attempts()).toEqual([]);
   });
 
   it("maps listTree to SimTreeFile with id=providerFileId and extension-based isVideo/isSubtitle", async () => {

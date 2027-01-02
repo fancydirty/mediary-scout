@@ -290,7 +290,9 @@ function buildResult(input: {
   const t = input.request.title;
   const onDemandOnly = input.request.resourceProvider.web?.only === true;
   const sourceFault = classifySearchSourceFault(input.auditEvents);
-  const status = sourceFault?.webSearchIncomplete ? "failed" : input.status;
+  const transferBlock = classifyTransferBlock(input.attempts);
+  const status = sourceFault?.webSearchIncomplete || (input.status === "no_coverage" && transferBlock?.driveBlocked)
+    ? "failed" : input.status;
   const selectionPreference = appliedSelectionPreference(input.auditEvents);
   const meta = {
     posterPath: t.posterPath ?? null,
@@ -305,7 +307,7 @@ function buildResult(input: {
       movie: true,
       onDemandOnly,
       results: input.replacementResults ?? [],
-      transferBlockReason: classifyTransferBlock(input.attempts)?.reason ?? null,
+      transferBlockReason: transferBlock?.reason ?? null,
       searchSourceFaultReason: sourceFault?.reason ?? null,
       meta,
     });
@@ -356,7 +358,7 @@ function buildResult(input: {
     : {
         ...baseReport,
         ...emptyRunOutcome(
-          classifyTransferBlock(input.attempts)?.reason ?? null,
+          transferBlock?.reason ?? null,
           sourceFault?.reason ?? null,
           onDemandOnly,
         ),

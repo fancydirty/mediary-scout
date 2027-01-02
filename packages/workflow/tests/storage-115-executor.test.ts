@@ -1013,6 +1013,16 @@ describe("Storage115Executor", () => {
     ).toThrow("MEDIA_TRACK_115_GUARD_OPTION_INVALID");
   });
 
+  it("uses the configured total in the protected guard even for a custom API", async () => {
+    const api = new FakePan115Api({ directories: { movies: [{ cid: "1" }, { cid: "2" }] } });
+    const executor = createProtectedStorage115Executor({
+      api, env: { MEDIA_TRACK_115_TEST_ROOT_CID: "movies", MEDIA_TRACK_115_MAX_LIST_ITEMS: "1" },
+    });
+    await expect(executor.listChildDirectories("movies")).rejects.toThrow(/PAN115_RATE_LIMIT.*2 items.*maxListItemsPerResponse=1/);
+    await expect(executor.listChildDirectories("movies")).rejects.toThrow("circuit breaker open");
+    expect(api.listCalls).toEqual(["movies"]);
+  });
+
   it("stops scanning when a list response is too large for the guard policy", async () => {
     const api = new FakePan115Api({
       directories: {

@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createBootstrapPan115CookieStorageExecutor,
   createPan115CookieClientFromEnv,
   createProtectedPan115CookieStorageExecutorFromEnv,
   Pan115CookieClient,
   Storage115Executor,
 } from "../src/index.js";
+import { ensureMediaLibraryDirectory } from "../src/media-library-folder.js";
 
 /** A /files mock that pages a synthetic dataset by the URL's offset/limit. */
 function paginatedFetch(totalCount: number, cid = "dir_big") {
@@ -90,15 +92,99 @@ describe("Pan115CookieClient", () => {
     expect(requests.map((r) => r.method)).toEqual(["GET", "GET"]); // 335 → 2 pages
   });
 
-  it("fails closed ONLY when the count exceeds the hard cap (1000), not at 200", async () => {
+  it("allows 20,000 entries and refuses the first entry above the default total", async () => {
+    const full = new Pan115CookieClient({
+      cookie: "cookie", listPageDelayMs: 0, fetchJson: paginatedFetch(20_000),
+    });
+    await expect(full.listItems({ directoryId: "dir_big" })).resolves.toHaveLength(20_000);
     const client = new Pan115CookieClient({
       cookie: "cookie",
-      listLimit: 200,
       listPageDelayMs: 0,
-      fetchJson: paginatedFetch(1500, "dir_1"),
+      fetchJson: paginatedFetch(20_001, "dir_1"),
     });
 
-    await expect(client.listItems({ directoryId: "dir_1" })).rejects.toThrow("PAN115_LIST_TOO_LARGE");
+    await expect(client.listItems({ directoryId: "dir_1" })).rejects.toThrow(/PAN115_LIST_TOO_LARGE.*count=20001; limit=20000/);
+  });
+
+  it("rejects a later page silently redirected to the root", async () => {
+    const client = new Pan115CookieClient({
+      cookie: "cookie", listPageDelayMs: 0,
+      fetchJson: async (url) => ({
+        state: true, cid: new URL(url).searchParams.get("offset") === "0" ? "movies" : "0",
+        count: 2, data: [{ cid: "child" }],
+      }),
+    });
+    await expect(client.listItems({ directoryId: "movies" })).rejects.toThrow(/PAN115_DIRECTORY_NOT_FOUND.*movies.*0/);
+  });
+
+  it("advances by raw rows on overlap, deduplicating folders and files by their own IDs", async () => {
+    const offsets: number[] = [];
+    const pages = [
+      [{ cid: "1" }, { fid: 1, cid: "parent" }],
+      [{ fid: "1", cid: "parent" }, { fid: "2", cid: "parent" }],
+      [{ cid: 1 }, { cid: "3" }],
+    ];
+    const client = new Pan115CookieClient({
+      cookie: "cookie", listLimit: 2, listPageDelayMs: 0,
+      fetchJson: async (url) => {
+        offsets.push(Number(new URL(url).searchParams.get("offset")));
+        return { state: true, cid: "parent", count: 6, data: pages.shift() ?? [] };
+      },
+    });
+    expect(await client.listItems({ directoryId: "parent" })).toEqual([
+      { cid: "1" }, { fid: 1, cid: "parent" }, { fid: "2", cid: "parent" }, { cid: "3" },
+    ]);
+    expect(offsets).toEqual([0, 2, 4]);
+  });
+
+  it("uses the same file and directory identities as the executor even with placeholder fids", async () => {
+    const data = [
+      { cid: 1, fc: "0", fid: "0" }, { cid: 2, fc: 0, fid: 0 },
+      { isDirectory: false, id: "1", cid: "parent" }, { isDirectory: false, id: "2", cid: "parent" },
+    ];
+    const client = new Pan115CookieClient({
+      cookie: "cookie", fetchJson: async () => ({ state: true, cid: "parent", data, count: data.length }),
+    });
+    await expect(client.listItems({ directoryId: "parent" })).resolves.toEqual(data);
+  });
+
+  it("never accepts a zero page size or an unbounded total", () => {
+    expect(() => new Pan115CookieClient({ cookie: "cookie", listLimit: 0 })).toThrow(/listLimit/);
+    expect(() => new Pan115CookieClient({ cookie: "cookie", maxListTotal: Infinity })).toThrow(/maxListTotal/);
+  });
+
+  it.each([{ second: [] }, { second: [{ cid: "same" }] }])("refuses incomplete empty/replayed pages ($second)", async ({ second }) => {
+    let calls = 0;
+    const client = new Pan115CookieClient({
+      cookie: "cookie", listPageDelayMs: 0,
+      fetchJson: async () => ({
+        state: true, cid: "parent", count: 4, data: ++calls === 1 ? [{ cid: "same" }] : second,
+      }),
+    });
+    await expect(client.listItems({ directoryId: "parent" })).rejects.toThrow("PAN115_LIST_ITEMS_FAILED");
+    expect(calls).toBe(2);
+  });
+
+  it("bounds the page count even when the server trickles out new entries forever", async () => {
+    let calls = 0;
+    const client = new Pan115CookieClient({
+      cookie: "cookie", listPageDelayMs: 0,
+      fetchJson: async () => ({ state: true, cid: "parent", count: 20_000, data: [{ cid: ++calls }] }),
+    });
+    await expect(client.listItems({ directoryId: "parent" })).rejects.toThrow("PAN115_LIST_PAGE_LIMIT");
+    expect(calls).toBe(100);
+  });
+
+  it("enforces the total on later pages and on raw results even if the count is understated", async () => {
+    for (const count of [2, 3]) {
+      const client = new Pan115CookieClient({
+        cookie: "cookie", maxListTotal: 2, listPageDelayMs: 0,
+        fetchJson: async (url) => new URL(url).searchParams.get("offset") === "0"
+          ? { state: true, cid: "a", count: 2, data: [{ cid: "1" }] }
+          : { state: true, cid: "a", count, data: [{ cid: "2" }, { cid: "3" }] },
+      });
+      await expect(client.listItems({ directoryId: "a" })).rejects.toThrow(/PAN115_LIST_TOO_LARGE.*count=3; limit=2/);
+    }
   });
 
   it("returns the ancestor breadcrumb from a single /files call (incl. the dir itself as leaf)", async () => {
@@ -415,6 +501,109 @@ describe("Pan115CookieClient", () => {
         fetchJson: async () => ({ state: true, data: [] }),
       }),
     ).toBeInstanceOf(Storage115Executor);
+  });
+});
+
+describe("115 library listing through the production factories", () => {
+  const env = { PAN115_COOKIE: "cookie", MEDIA_TRACK_115_WRITE_SCOPE_CIDS: "movies" };
+  const title = { parentId: "movies", title: "Inception", year: 2010, tmdbId: 27205 };
+  const name = "Inception (2010) {tmdb-27205}";
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  function library(count: number) {
+    const entries = Array.from({ length: count }, (_, i) => ({ cid: String(i + 1), n: `Movie ${i}` }));
+    const pages: Array<{ offset: number; time: number }> = [];
+    let creates = 0;
+    const fetchJson = async (url: string) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === "/files/add") {
+        creates++;
+        entries.push({ cid: "new", n: name });
+        return { state: true, cid: "new" };
+      }
+      expect(searchParams.get("limit")).toBe("200");
+      const offset = Number(searchParams.get("offset"));
+      pages.push({ offset, time: Date.now() });
+      return { state: true, cid: "movies", count: entries.length, data: entries.slice(offset, offset + 200) };
+    };
+    return { entries, pages, fetchJson, creates: () => creates };
+  }
+
+  it.each([1000, 1001, 1239])("reuses the last folder of %i without a guard trip, preserving request spacing", async (count) => {
+    vi.useFakeTimers();
+    const remote = library(count);
+    remote.entries[count - 1]!.n = name;
+    const executor = createProtectedPan115CookieStorageExecutorFromEnv({ env, fetchJson: remote.fetchJson });
+    const start = Date.now();
+    const check = expect(executor.createDirectory({ name, parentId: "movies" })).resolves.toBe(String(count));
+    await Promise.all([check, vi.runAllTimersAsync()]);
+    expect(remote.pages).toEqual(Array.from({ length: Math.ceil(count / 200) }, (_, page) => ({
+      offset: page * 200, time: start + page * 1_200,
+    })));
+    const reuse = expect(ensureMediaLibraryDirectory({ executor, ...title })).resolves.toBe(String(count));
+    await Promise.all([reuse, vi.runAllTimersAsync()]);
+    expect(remote.pages).toHaveLength(2 * Math.ceil(count / 200));
+    expect(remote.creates()).toBe(0);
+  });
+
+  it("scans a 1,239-folder parent once on creation and performs a fresh read on the next listing", async () => {
+    vi.useFakeTimers();
+    const remote = library(1239);
+    const executor = createProtectedPan115CookieStorageExecutorFromEnv({ env, fetchJson: remote.fetchJson });
+    const create = expect(ensureMediaLibraryDirectory({ executor, ...title })).resolves.toBe("new");
+    await Promise.all([create, vi.runAllTimersAsync()]);
+    expect(remote.pages.map(p => p.offset)).toEqual([0, 200, 400, 600, 800, 1000, 1200]);
+    expect(remote.creates()).toBe(1);
+    remote.entries.splice(0, remote.entries.length, { cid: "other", n: "Changed remotely" });
+    const fresh = expect(executor.listChildDirectories("movies")).resolves.toEqual([{ id: "other", name: "Changed remotely" }]);
+    await Promise.all([fresh, vi.runAllTimersAsync()]);
+    expect(remote.pages).toHaveLength(8);
+  });
+
+  it("uses the same configurable total in protected and bootstrap executors", async () => {
+    const limited = { ...env, MEDIA_TRACK_115_MAX_LIST_ITEMS: "2" };
+    const remote = library(3);
+    for (const executor of [
+      createProtectedPan115CookieStorageExecutorFromEnv({ env: limited, fetchJson: remote.fetchJson }),
+      createBootstrapPan115CookieStorageExecutor({ cookie: "cookie", env: limited, fetchJson: remote.fetchJson }),
+    ]) {
+      await expect(executor.listChildDirectories("movies")).rejects.toThrow(/PAN115_LIST_TOO_LARGE.*count=3; limit=2/);
+    }
+    expect(remote.pages).toHaveLength(2);
+  });
+
+  it("still verifies write scope after the caller has checked for an existing name", async () => {
+    const remote = library(0);
+    const executor = createProtectedPan115CookieStorageExecutorFromEnv({
+      env: { ...env, MEDIA_TRACK_115_WRITE_SCOPE_CIDS: "other" },
+      apiGuardOptions: { minDelayMs: 0 },
+      fetchJson: async url => new URL(url).searchParams.get("limit") === "1"
+        ? { state: true, cid: "movies", path: [{ cid: "0" }, { cid: "movies" }] }
+        : remote.fetchJson(url),
+    });
+    await expect(ensureMediaLibraryDirectory({ executor, ...title })).rejects.toThrow("WRITE_SCOPE_VIOLATION");
+    expect(remote.creates()).toBe(0);
+  });
+
+  it("honours a raised total through both factories beyond page 100", async () => {
+    vi.useFakeTimers();
+    const raised = { ...env, MEDIA_TRACK_115_MAX_LIST_ITEMS: "20001" };
+    const remote = library(20_001);
+    for (const executor of [
+      createProtectedPan115CookieStorageExecutorFromEnv({ env: raised, fetchJson: remote.fetchJson }),
+      createBootstrapPan115CookieStorageExecutor({ cookie: "cookie", env: raised, fetchJson: remote.fetchJson }),
+    ]) {
+      const listing = expect(executor.listChildDirectories("movies")).resolves.toHaveLength(20_001);
+      await Promise.all([listing, vi.runAllTimersAsync()]);
+    }
+    expect(remote.pages).toHaveLength(202);
+  });
+
+  it.each(["0", "-1", "1.5", "many"])("rejects invalid list totals (%s)", value => {
+    const invalid = { ...env, MEDIA_TRACK_115_MAX_LIST_ITEMS: value };
+    expect(() => createPan115CookieClientFromEnv(invalid)).toThrow("MEDIA_TRACK_115_GUARD_OPTION_INVALID");
+    expect(() => createProtectedPan115CookieStorageExecutorFromEnv({ env: invalid })).toThrow("MEDIA_TRACK_115_GUARD_OPTION_INVALID");
   });
 });
 

@@ -1,5 +1,6 @@
 import {
   createProtectedStorage115Executor,
+  pan115MaxListItemsFromEnv,
   Storage115Executor,
   PAN115_TRANSFER_RESERVE_CALLS,
   PAN115_HARNESS_RESERVE_CALLS,
@@ -13,7 +14,7 @@ import {
 } from "./pan115-cookie-client.js";
 
 export function createPan115CookieClientFromEnv(env: Record<string, string | undefined> = process.env): Pan115CookieClient {
-  return new Pan115CookieClient({ cookie: env["PAN115_COOKIE"] ?? "" });
+  return new Pan115CookieClient({ cookie: env["PAN115_COOKIE"] ?? "", maxListTotal: pan115MaxListItemsFromEnv(env) });
 }
 
 export interface ProtectedPan115CookieStorageExecutorFromEnvOptions {
@@ -30,6 +31,7 @@ export function createProtectedPan115CookieStorageExecutorFromEnv(
   const env = options.env ?? process.env;
   const clientOptions: Pan115CookieClientOptions = {
     cookie: env["PAN115_COOKIE"] ?? "",
+    maxListTotal: pan115MaxListItemsFromEnv(env),
   };
   if (options.fetchJson !== undefined) {
     clientOptions.fetchJson = options.fetchJson;
@@ -68,7 +70,8 @@ export function createBootstrapPan115CookieStorageExecutor(options: {
   fetchJson?: Pan115FetchJson;
 }): Storage115Executor {
   const env = options.env ?? process.env;
-  const clientOptions: Pan115CookieClientOptions = { cookie: options.cookie };
+  const maxListTotal = pan115MaxListItemsFromEnv(env);
+  const clientOptions: Pan115CookieClientOptions = { cookie: options.cookie, maxListTotal };
   if (options.fetchJson !== undefined) {
     clientOptions.fetchJson = options.fetchJson;
   }
@@ -86,7 +89,7 @@ export function createBootstrapPan115CookieStorageExecutor(options: {
       // Same wrap-up reserve and harness reserve as createProtectedStorage115Executor.
       transferReserveCalls: PAN115_TRANSFER_RESERVE_CALLS,
       harnessReserveCalls: PAN115_HARNESS_RESERVE_CALLS,
-      maxListItemsPerResponse: 1_000,
+      maxListItemsPerResponse: maxListTotal,
     },
   });
 }

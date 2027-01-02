@@ -9,8 +9,8 @@ import type { TransferAttempt } from "../domain.js";
  * distinguishes "account is blocked" from "these particular links are dead", so the
  * report can say "转存失败:配额不足" (actionable: top up / re-login) instead.
  *
- * Returns the block reason when: NOTHING landed (no succeeded attempt) AND at least
- * one failure carries a SYSTEMIC message (quota / auth / VIP). Dead-link messages
+ * Returns the block reason when nothing landed and at least one failure carries
+ * a drive or account error. Dead-link messages
  * (过期/取消/错误的链接/不存在) are NOT systemic — they don't trigger a block.
  */
 const SYSTEMIC_PATTERNS: RegExp[] = [
@@ -24,13 +24,45 @@ const SYSTEMIC_PATTERNS: RegExp[] = [
   /(?:云下载|离线下载).*(?:配额|额度|VIP|会员)|(?:配额|额度|VIP|会员).*(?:云下载|离线下载)/i,
   /登录|重新登陆|未登录|登陆超时|登录超时/,
   /PAN115_AUTH|AUTH_FAILED|未授权|鉴权/i,
-  // Storage full ("网盘容量不足"/"容量已满"): the drive itself is out of space —
-  // every further save fails identically. Real scenario: multi-account free-tier
-  // drives (123's 15GB 级小号) fill up. Anchored on 不足/已满 so a PER-FILE
-  // size-limit error ("单文件容量超过上限") is NOT misread as an account-level
-  // block — smaller candidates can still succeed there, iteration must continue.
-  /容量不足|容量已满/,
 ];
+
+/** A failure of one destination is conclusive at settlement only if no drive
+ * landed anything. Some failures also block the forced reread after failover. */
+export function classifyDriveBlock(message: string): { reason: string; blocksRead: boolean } | null {
+  const largeList = /listItems returned (\d+) items, above maxListItemsPerResponse=(\d+)/.exec(message);
+  if (largeList || message.includes("PAN115_LIST_TOO_LARGE")) {
+    const count = largeList?.[1] ?? /\bcount=(\d+)/.exec(message)?.[1];
+    const limit = largeList?.[2] ?? /\blimit=(\d+)/.exec(message)?.[1];
+    const detail = count && limit ? `有 ${count} 个条目，超过读取上限 ${limit} 条` : "条目数超过读取上限";
+    return { reason: `115 网盘目录${detail}。请拆分目录或调高 MEDIA_TRACK_115_MAX_LIST_ITEMS。`, blocksRead: true };
+  }
+  const pageLimit = /\b(PAN115|QUARK|UC)_LIST_PAGE_LIMIT\b/.exec(message);
+  if (pageLimit) {
+    const drive = pageLimit[1] === "PAN115" ? "115 网盘" : pageLimit[1] === "QUARK" ? "夸克网盘" : "UC网盘";
+    const pages = /exceeded (\d+) pages/.exec(message)?.[1];
+    return { reason: `${drive}目录超过分页读取上限${pages ? `（${pages} 页）` : ""}，请拆分目录后重试。`, blocksRead: true };
+  }
+  if (message.includes("PAN115_RATE_LIMIT")) {
+    const reason = message.includes("budget exhausted")
+      ? "115 网盘本轮接口调用已达上限，请稍后重试。"
+      : "115 网盘触发限流，请稍后重试或换用其他网盘。";
+    // A transfer-only refusal leaves a reserve for inspection and cleanup.
+    return { reason, blocksRead: !message.includes("transfer budget exhausted") };
+  }
+  if (message.includes("SANDBOX_DRIVE_OUT_OF_SPACE")) {
+    const label = /SANDBOX_DRIVE_OUT_OF_SPACE:\s*(.+?) (?:空间已满|剩余空间)/.exec(message)?.[1];
+    return { reason: `${label || "网盘"}空间不足，请清理空间或换用其他网盘。`, blocksRead: false };
+  }
+  // A per-file limit ("单文件容量超过上限") does not mean the drive is full.
+  if (/容量不足|容量已满|空间不足|空间已满/.test(message)) return { reason: message.trim(), blocksRead: false };
+  if (/PAN115_(?:DIRECTORY_NOT_FOUND|LIST_ITEMS_FAILED)/.test(message)) {
+    return { reason: "115 网盘目录读取失败，请检查目录是否存在并重试。", blocksRead: true };
+  }
+  if (message.includes("PAN115_CREATE_FOLDER_FAILED")) {
+    return { reason: "115 网盘创建目录失败，请检查目录权限后重试。", blocksRead: false };
+  }
+  return null;
+}
 
 /**
  * Per-message predicate: is this providerMessage a SYSTEMIC account-level block
@@ -38,19 +70,38 @@ const SYSTEMIC_PATTERNS: RegExp[] = [
  * on a systemic block (every candidate will fail); it iterates to the next on a
  * dead link. Reused by the sandbox (transferCandidate / transferUntilLanded).
  */
-export function isSystemicTransferBlockMessage(message: string | null | undefined): boolean {
+export function isSystemicTransferBlockMessage(message: string | null | undefined, hasMultipleDrives = false): boolean {
   const normalized = (message ?? "").trim();
+  if (classifyDriveBlock(normalized)) return !hasMultipleDrives;
   return normalized.length > 0 && SYSTEMIC_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/** Record only recognized storage errors. Sandbox input refusals and arbitrary
+ * exceptions must not turn into persistent provider failures. */
+export function recordStorageFailure(
+  attempts: TransferAttempt[],
+  workflowRunId: string,
+  candidateId: string,
+  phase: "prepare" | "execute",
+  error: unknown,
+): void {
+  const providerMessage = error instanceof Error ? error.message : String(error);
+  if (providerMessage.startsWith("SANDBOX_") && !providerMessage.startsWith("SANDBOX_DRIVE_OUT_OF_SPACE")) return;
+  if (!isSystemicTransferBlockMessage(providerMessage)) return;
+  attempts.push({
+    id: `${workflowRunId}_${phase}_error_${attempts.length + 1}`,
+    workflowRunId, candidateId, status: "failed", providerMessage, materializedFileIds: [],
+  });
 }
 
 export function classifyTransferBlock(
   attempts: TransferAttempt[],
-): { reason: string } | null {
+): { reason: string; driveBlocked?: true } | null {
   if (attempts.length === 0) {
     return null;
   }
   // Something landed → not a systemic block (the account can transfer).
-  if (attempts.some((a) => a.status === "succeeded")) {
+  if (attempts.some((a) => a.status === "succeeded" || a.materializedFileIds.length > 0)) {
     return null;
   }
   for (const attempt of attempts) {
@@ -60,7 +111,9 @@ export function classifyTransferBlock(
     if (attempt.status !== "failed") {
       continue;
     }
-    if (isSystemicTransferBlockMessage(attempt.providerMessage)) {
+    const drive = classifyDriveBlock(attempt.providerMessage);
+    if (drive) return { reason: drive.reason, driveBlocked: true };
+    if (SYSTEMIC_PATTERNS.some(pattern => pattern.test(attempt.providerMessage))) {
       return { reason: attempt.providerMessage.trim() };
     }
   }

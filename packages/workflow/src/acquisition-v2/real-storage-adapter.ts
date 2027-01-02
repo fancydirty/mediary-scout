@@ -9,6 +9,7 @@ import {
   type DeadLinkStore,
 } from "./dead-links.js";
 import { brandOfUrl } from "./resource-link.js";
+import { recordStorageFailure } from "./transfer-block.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 
 /**
@@ -113,11 +114,18 @@ export class RealStorageV2 implements StorageV2 {
         `REAL_STORAGE_CANDIDATE_NOT_REGISTERED: ${input.candidateId} was never observed in a search this run`,
       );
     }
-    const attempt = await this.executor.transfer({
-      workflowRunId: this.workflowRunId,
-      directoryId: input.intoDirectoryId,
-      candidate,
-    });
+    let attempt: TransferAttempt;
+    try {
+      attempt = await this.executor.transfer({
+        workflowRunId: this.workflowRunId,
+        directoryId: input.intoDirectoryId,
+        candidate,
+      });
+    } catch (error) {
+      // Keep the original refusal as tool evidence, without marking a share dead.
+      recordStorageFailure(this.recordedAttempts, this.workflowRunId, candidate.id, "execute", error);
+      throw error;
+    }
     this.recordedAttempts.push(attempt);
     await this.maybeRecordDeadLink(candidate.providerPayload?.["url"], attempt);
     // Only a real materialization counts as success; no_target_change (115 has no
