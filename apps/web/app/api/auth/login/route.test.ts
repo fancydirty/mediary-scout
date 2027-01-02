@@ -7,6 +7,7 @@ vi.mock("../../../../lib/workflow-runtime", () => ({
   SESSION_COOKIE_NAME: "mt_session",
   isCookieSecure: vi.fn(() => false),
   hasLoginPassword: vi.fn(async () => true),
+  lanAuthRequired: vi.fn(async () => true),
   loginAccount: vi.fn(async () => ({ ok: true, signedCookie: "signed-token" })),
 }));
 

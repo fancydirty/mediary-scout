@@ -30,9 +30,22 @@ vi.mock("../../lib/workflow-runtime", () => ({
   currentBrowser: vi.fn(async () => null),
   getWorkflowRepository: () => ({ listRemoteSessions: async () => [] }),
   hasLoginPassword: vi.fn(async () => sectionState.passwordSet),
+  lanAuthRequired: vi.fn(async () => false),
 }));
 
 describe("AccessPasswordCard", () => {
+  it("shows the optional LAN switch only after setup and distinguishes LAN sessions from public entrances", () => {
+    const label = "局域网访问也需要密码";
+    expect(renderToStaticMarkup(createElement(AccessPasswordPanel, { initialPasswordSet: false }))).not.toContain(label);
+    const panel = renderToStaticMarkup(createElement(AccessPasswordPanel, {
+      initialPasswordSet: true, requireLanAuth: true, lanAuthForced: true, current: { entry: "lan", remember: true },
+      devices: [{ key: "ref", label: "Firefox", entry: "lan", origin: "http://192.168.0.1", createdAt: "t", expiresAt: "t" }],
+    }));
+    expect(panel).toContain(label);
+    expect(panel).toMatch(/<button[^>]*(?=[^>]*aria-label="局域网访问也需要密码")(?=[^>]*aria-checked="true")(?=[^>]*disabled=)/);
+    expect(panel).toMatch(/局域网 · 保留 30 天.*锁定此浏览器.*Firefox.*局域网.*撤销访问/);
+    expect(panel).not.toContain("关闭 OpenTunnel");
+  });
   it.each([true, false, "unknown"] as const)("only renders a summary row for %s, without fields or browser data", initialPasswordSet => {
     const html = renderToStaticMarkup(createElement(AccessPasswordCard, { initialPasswordSet,
       devices: [{ key: "ref", label: "Chrome", entry: "proxy", origin: "https://other.example", createdAt: "t", expiresAt: "t" }] }));

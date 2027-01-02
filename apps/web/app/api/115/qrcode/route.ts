@@ -1,9 +1,10 @@
-import { isDemoMode } from "../../../../lib/demo-mode";
+import { guardQrCreation } from "../../cloud-family/qrcode-auth";
 import { NextResponse } from "next/server";
 import { Pan115QrLoginClient } from "@media-track/workflow";
 
-export async function POST(): Promise<NextResponse> {
-  if (isDemoMode()) return NextResponse.json({ error: "演示站只读" }, { status: 403 });
+export async function POST(request: Request): Promise<NextResponse> {
+  const denied = await guardQrCreation(request);
+  if (denied) return denied;
   try {
     const session = await new Pan115QrLoginClient().getToken();
     return NextResponse.json({ ok: true, session });

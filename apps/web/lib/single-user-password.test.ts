@@ -33,7 +33,7 @@ describe("single-user password gate", () => {
   );
 
   it(
-    "resolveSingleUserAccount：LAN 一律开放；远程一律需 session（与密码状态无关）",
+    "resolveSingleUserAccount：局域网默认开放，启用验证后只认站主会话，远程始终需要会话",
     async () => {
       const rt = await boot();
       // 纯函数，覆盖全部内外/有无 session 组合（这是本 plan 的安全核心判定）
@@ -42,6 +42,12 @@ describe("single-user password gate", () => {
       // Cloudflare Access 移除后这是活的公网洞，已收紧为哨兵。
       expect(rt.resolveSingleUserAccount({ hasPassword: false, isRemote: true, sessionAccountId: null })).toBe("acct_unauthenticated");
       expect(rt.resolveSingleUserAccount({ hasPassword: true, isRemote: false, sessionAccountId: null })).toBe("acct_default"); // LAN 免登录
+      const gated = { requireLanAuth: true, isRemote: false, sessionAccountId: null };
+      expect(rt.resolveSingleUserAccount({ ...gated, hasPassword: false })).toBe("acct_default");
+      expect(rt.resolveSingleUserAccount({ ...gated, hasPassword: true })).toBe("acct_unauthenticated");
+      expect(rt.resolveSingleUserAccount({ ...gated, hasPassword: "unknown" })).toBe("acct_unauthenticated");
+      expect(rt.resolveSingleUserAccount({ ...gated, hasPassword: true, sessionAccountId: "acct_other" })).toBe("acct_unauthenticated");
+      expect(rt.resolveSingleUserAccount({ ...gated, hasPassword: true, sessionAccountId: "acct_default" })).toBe("acct_default");
       expect(rt.resolveSingleUserAccount({ hasPassword: true, isRemote: true, sessionAccountId: null })).toBe("acct_unauthenticated"); // 远程无 session → 哨兵
       expect(rt.resolveSingleUserAccount({ hasPassword: true, isRemote: true, sessionAccountId: "acct_default" })).toBe("acct_default"); // 远程已登录 → 放行
     },

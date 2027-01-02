@@ -13,8 +13,11 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
     isRemoteRequest: actual.isRemoteRequest,
     getWorkflowRepository: vi.fn(),
     hasLoginPassword: vi.fn(),
+    lanAuthRequired: vi.fn(async () => false),
+    isCookieSecure: actual.isCookieSecure,
+    verifyLoginPassword: vi.fn(async () => ({ ok: true, hash: "verified", key: "local" })),
     setSingleUserPassword: vi.fn(async () => ({ ok: true })),
-    clearSingleUserPassword: vi.fn(async () => undefined),
+    clearSingleUserPassword: vi.fn(async () => true),
     requireAuthenticatedAccountId: vi.fn(async () => "acct_default"),
     UnauthenticatedAccountError: actual.UnauthenticatedAccountError,
   };
@@ -27,7 +30,7 @@ import * as runtime from "../../../../lib/workflow-runtime";
 // the owner's own tunnel) carries Cloudflare headers; a LAN request has none.
 const TUNNEL = { "cf-ray": "8f3-abc", "cf-connecting-ip": "203.0.113.7" };
 
-function post(headers: Record<string, string> = {}, body: unknown = { password: "correct horse" }): NextRequest {
+function post(headers: Record<string, string> = {}, body: object | string = { password: "correct horse", currentPassword: "original" }): NextRequest {
   return new NextRequest("http://localhost:3000/api/auth/password", {
     method: "POST",
     headers: {
@@ -74,9 +77,22 @@ describe("POST /api/auth/password", () => {
 
   it("sets the first password from the LAN", async () => {
     vi.mocked(runtime.hasLoginPassword).mockResolvedValue(false);
-    const res = await POST(post());
+    const res = await POST(post({}, { password: "correct horse" }));
     expect(res.status).toBe(200);
-    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse", true);
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse", "", undefined);
+  });
+
+  it("rejects mixed or malformed operations before checking credentials", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
+    for (const body of [
+      { requireLanAuth: true, password: null }, { requireLanAuth: "false" }, { clear: true, password: 123 },
+      { clear: true, requireLanAuth: false }, { password: "valid-pass", currentPassword: [] },
+    ]) {
+      expect((await POST(post({}, body))).status).toBe(400);
+    }
+    expect(runtime.verifyLoginPassword).not.toHaveBeenCalled();
+    expect(runtime.setSingleUserPassword).not.toHaveBeenCalled();
+    expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
   });
 
   it("lets a signed-in owner change an existing password over the tunnel", async () => {
@@ -84,7 +100,7 @@ describe("POST /api/auth/password", () => {
     const res = await POST(post(TUNNEL));
     expect(res.status).toBe(200);
     expect(runtime.requireAuthenticatedAccountId).toHaveBeenCalled();
-    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse");
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("correct horse", "verified", undefined);
   });
 
   it("answers 401, not 500, when an existing password is changed or cleared without signing in", async () => {
@@ -140,9 +156,9 @@ describe("POST /api/auth/password", () => {
     });
     expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
 
-    const change = await POST(post({}, { password: "new correct horse" }));
+    const change = await POST(post({}, { password: "new correct horse", currentPassword: "original" }));
     expect(change.status).toBe(200);
-    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("new correct horse");
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("new correct horse", "verified", undefined);
   });
 
   it("refuses clearing the password with 409 from a remote/reverse-proxy session even when OpenTunnel and proxy env are unset (R3.43)", async () => {
@@ -154,14 +170,14 @@ describe("POST /api/auth/password", () => {
       expect(runtime.clearSingleUserPassword).not.toHaveBeenCalled();
     }
 
-    const change = await POST(post(TUNNEL, { password: "rotated password" }));
+    const change = await POST(post(TUNNEL, { password: "rotated password", currentPassword: "original" }));
     expect(change.status).toBe(200);
-    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("rotated password");
+    expect(runtime.setSingleUserPassword).toHaveBeenCalledWith("rotated password", "verified", undefined);
   });
 
   it("still allows clearing the password from LAN when OpenTunnel and self-hosted reverse proxy are off", async () => {
     vi.mocked(runtime.hasLoginPassword).mockResolvedValue(true);
-    const clear = await POST(post({}, { clear: true }));
+    const clear = await POST(post({}, { clear: true, currentPassword: "original" }));
     expect(clear.status).toBe(200);
     expect(runtime.clearSingleUserPassword).toHaveBeenCalledTimes(1);
   });

@@ -56,10 +56,10 @@ describe("/api/workflows/run-next", () => {
     expect(runNextQueuedWorkflow).toHaveBeenCalledOnce();
   });
 
-  it("preserves secretless single-user cron compatibility", async () => {
-    const response = await GET(request("GET"));
-
-    expect(response.status).toBe(200);
-    expect(runNextQueuedWorkflow).toHaveBeenCalledOnce();
+  it.each([undefined, "", "   "])("fails closed without a usable secret (%s)", async secret => {
+    vi.stubEnv("MEDIA_TRACK_WORKER_SECRET", secret);
+    expect((await GET(request("GET"))).status).toBe(401);
+    expect((await POST(request("POST", "guess"))).status).toBe(401);
+    expect(runNextQueuedWorkflow).not.toHaveBeenCalled();
   });
 });

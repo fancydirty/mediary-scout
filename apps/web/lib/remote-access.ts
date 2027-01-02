@@ -261,11 +261,10 @@ export class RemoteAccess {
     });
   }
 
-  clearPasswordIfOff() {
+  clearPasswordIfOff(expectedHash: string) {
     return this.serial(async () => {
       if (this.config?.enabled) return false;
-      await clearSingleUserPassword();
-      return true;
+      return clearSingleUserPassword(expectedHash);
     });
   }
 

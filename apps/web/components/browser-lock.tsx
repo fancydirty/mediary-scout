@@ -20,13 +20,13 @@ export function lockBrowser(alreadyRevoked = false) {
   window.dispatchEvent(new CustomEvent(signal, { detail: alreadyRevoked }));
 }
 
-// Mount only around a password-authenticated browser. The public fingerprint
-// identifies this login without ever passing the cookie or session ID to JS.
-export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: string; expiresAt: string; children: ReactNode }) {
+// The public fingerprint identifies a login without passing the cookie or session ID to JS.
+export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: string | null; expiresAt: string | null; children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>("open");
   const verify = useRef<() => void>(() => {});
   const hiddenPortalsRef = useRef<Array<{ el: HTMLElement; hidden: boolean; inert: boolean; ariaHidden: string | null }>>([]);
   useEffect(() => {
+    if (!sessionKey || !expiresAt) return;
     let generation = 0;
     let locking = false;
     let settled = false;

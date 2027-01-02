@@ -92,6 +92,7 @@ import {
   userMessageDrive,
 } from "./user-requests.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -593,7 +594,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
         }
       }
-      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL");
+      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_entry NOT IN ('opentunnel', 'proxy', 'lan') OR remote_origin IS NULL");
     }).immediate();
     const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
     if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
@@ -2511,19 +2512,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    return this.db.transaction(() => {
-      if (!hash || !this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
-          .run(hash, accountId).changes) return false;
-      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
-      return true;
-    })();
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   private sessionFromRow(row: Record<string, unknown>): Session {
     return {
       ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
       ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" || row.remote_entry === "lan" ? { remoteEntry: row.remote_entry } : {}),
       id: String(row.id),
       accountId: String(row.account_id),
       expiresAt: String(row.expires_at),
@@ -2572,9 +2568,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    this.db.transaction(() => {
-      this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ?").run(passwordHash, accountId);
-      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !change.expectedHash)) return false;
+    return this.db.transaction(() => {
+      const updated = this.db.prepare(
+        "UPDATE accounts SET password_hash = COALESCE(?, password_hash) WHERE id = ? AND (? IS NULL OR password_hash = ?)",
+      ).run(toggle ? null : change.passwordHash, accountId, change.expectedHash ?? null, change.expectedHash ?? null);
+      if (!updated.changes) return false;
+      if (toggle && change.requireLanAuth) {
+        this.db.prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'").run(LAN_AUTH_SETTING_KEY);
+      } else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) {
+        this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(LAN_AUTH_SETTING_KEY);
+      }
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ? AND (? = 0 OR remote_entry = 'lan')").run(accountId, Number(toggle));
+      const s = change.replacement;
+      if (s) this.db.prepare(
+        "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry) VALUES (?,?,?,?,?,?,?)",
+      ).run(s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice, s.remoteOrigin, s.remoteEntry);
+      return true;
     })();
   }
 

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { GuangYaDeviceLogin } from "@media-track/workflow";
-import { isDemoMode } from "../../../../lib/demo-mode";
+import { guardQrCreation } from "../../cloud-family/qrcode-auth";
 
 /**
  * Mint a 光鸭 login session. This is the SAME device-code flow the 光鸭 website's
@@ -12,8 +12,9 @@ import { isDemoMode } from "../../../../lib/demo-mode";
  * carries to /status and /confirm, exactly like the 夸克/UC QR token. Nothing is
  * stored server-side, so a multi-instance deployment behaves the same as one.
  */
-export async function POST(): Promise<NextResponse> {
-  if (isDemoMode()) return NextResponse.json({ ok: false, error: "演示站只读" }, { status: 403 });
+export async function POST(request: Request): Promise<NextResponse> {
+  const denied = await guardQrCreation(request);
+  if (denied) return denied;
   try {
     const code = await new GuangYaDeviceLogin().start();
     return NextResponse.json({ ok: true, ...code });

@@ -106,7 +106,7 @@ function setupBrowserEnv() {
   return { win, doc, store, replace };
 }
 
-function render(sessionKey: string, expiresAt: string, child: ReactNode = createElement("form", { id: "draft" })) {
+function render(sessionKey: string | null, expiresAt: string | null, child: ReactNode = createElement("form", { id: "draft" })) {
   index = 0;
   const tree = BrowserLock({ sessionKey, expiresAt, children: child });
   for (const effect of effects.splice(0)) effect();
@@ -160,6 +160,23 @@ describe("BrowserLock", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the same shell but installs lock listeners only while LAN login is active", () => {
+    const { win, doc } = setupBrowserEnv();
+    const draft = createElement("form");
+    const network = vi.fn();
+    vi.stubGlobal("fetch", network);
+    expect(findChildWrapper(render(null, null, draft))?.props.children).toBe(draft);
+    expect(FakeChannel.instances).toHaveLength(0);
+    vi.advanceTimersByTime(60_000);
+    expect(network).not.toHaveBeenCalled();
+    expect(findChildWrapper(render("key", new Date(Date.now() + 3600_000).toISOString(), draft))?.props.children).toBe(draft);
+    expect(FakeChannel.instances).toHaveLength(1);
+    render(null, null, draft);
+    win.dispatchEvent(new Event("pagehide"));
+    expect(doc.documentElement.dataset.browserHidden).toBeUndefined();
+    expect(FakeChannel.instances[0]?.closed).toBe(true);
   });
 
   it("covers a returning tab until the current session is confirmed, even if an old poll succeeds", async () => {

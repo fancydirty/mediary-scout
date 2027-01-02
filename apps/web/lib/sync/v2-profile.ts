@@ -13,7 +13,7 @@ import type { ManagedCinema } from "./v2";
 
 const profiles = new Set<keyof WorkflowRepository>([
   "createAccount", "getAccountById", "getAccountByUsername", "listAccounts", "createSession", "listRemoteSessions",
-  "setInitialPassword", "getSession", "deleteSession", "adoptDefaultAccount", "setAccountPassword", "deleteSessionsForAccount",
+  "setInitialPassword", "getSession", "deleteSession", "adoptDefaultAccount", "setAccountPassword", "updateBrowserAccess", "deleteSessionsForAccount",
   "getSetting", "setSetting", "deleteSetting", "setSettingIfAbsent", "findAccountBySetting",
 ]);
 const chat = new Set<keyof WorkflowRepository>([

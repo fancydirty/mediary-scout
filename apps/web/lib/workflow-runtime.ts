@@ -1,4 +1,4 @@
-import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { isRemoteRequest, browserScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
 import { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY } from "@media-track/workflow";
 export { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY };
 import { DEFAULT_DAILY_SWEEP_TIME, HHMM_RE } from "./daily-sweep";
@@ -132,6 +132,8 @@ import {
   verifySession,
   isSessionExpired,
   generateSessionId,
+  LAN_AUTH_SETTING_KEY,
+  type BrowserAccessChange,
   DEFAULT_ACCOUNT_ID,
   pickWorkspaceStorageId,
   resolveQueueStorageChoice,
@@ -252,6 +254,18 @@ export async function loginAccount(
   throttleKey?: string,
   browser?: BrowserLogin,
 ): Promise<{ ok: true; accountId: string; signedCookie: string; expiresAt: string } | { ok: false; error: string }> {
+  const verified = await verifyLoginPassword(password, throttleKey);
+  if (!verified.ok) return verified;
+  const { session, signedCookie } = await prepareBrowserSession(browser);
+  const issued = await getWorkflowRepository().createSession(session, verified.hash);
+  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
+  // A failed insert must never reset the login backoff.
+  recordLoginSuccess(verified.key);
+  return { ok: true, accountId: session.accountId, signedCookie, expiresAt: session.expiresAt };
+}
+
+/** Password management and login share the same failure counter. */
+export async function verifyLoginPassword(password: string, throttleKey?: string) {
   // 无显式 throttleKey 时（库级调用，无请求上下文）退化为仅按身份。
   // 单用户模式忽略用户名（永远是 acct_default），故身份用常量——否则换个
   // 用户名就换一个桶，限流可被直接绕过。
@@ -262,7 +276,7 @@ export async function loginAccount(
   const now = Date.now();
   const verdict = checkLoginAllowed(key, now);
   if (!verdict.allowed) {
-    return { ok: false, error: `尝试过于频繁，请 ${verdict.retryAfterSec} 秒后再试。` };
+    return { ok: false, error: `尝试过于频繁，请 ${verdict.retryAfterSec} 秒后再试。` } as const;
   }
   // 账号缺失时也要走完整验密，否则耗时差异会泄露账号是否存在
   // （空 hash 会在 verifyPassword 的格式校验处提前 return，所以必须给一个真格式的 hash）。
@@ -278,24 +292,23 @@ export async function loginAccount(
   if (!account || !valid || account.passwordHash.length === 0) {
     recordLoginFailure(key, now);
     return {
-      ok: false,
+      ok: false as const,
       error: "密码不正确。",
     };
   }
-  // 先建 session 再清限流桶：建 session 可能抛（DB 故障、取密钥失败），
-  // 那种情况下这次登录并未成功，桶必须保留，否则服务端间歇故障期间
-  // 反复尝试就能一直重置退避。
+  return { ok: true, hash, key } as const;
+}
+
+async function prepareBrowserSession(browser?: BrowserLogin) {
   const id = generateSessionId();
   const signedCookie = signSession(id, await getSessionSecret());
   const createdAt = Date.now();
   const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : TEMPORARY_SESSION_SECONDS) * 1000).toISOString();
-  const issued = await repo.createSession({
-    id, accountId: account.id, createdAt: new Date(createdAt).toISOString(), expiresAt,
+  const session = {
+    id, accountId: DEFAULT_ACCOUNT_ID, createdAt: new Date(createdAt).toISOString(), expiresAt,
     ...(browser && { remoteDevice: browser.remoteDevice, remoteEntry: browser.remoteEntry, remoteOrigin: browser.remoteOrigin }),
-  }, hash);
-  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
-  recordLoginSuccess(key);
-  return { ok: true, accountId: account.id, signedCookie, expiresAt };
+  };
+  return { session, signedCookie };
 }
 
 export async function logoutSession(
@@ -321,8 +334,7 @@ export async function logoutSession(
  *
  * 三态而非布尔：`"unknown"` 表示**读不出来**（DB 抖动、连接池耗尽、故障切换），
  * 它和「没设密码」是完全不同的两件事。若把二者合并，一次数据库抖动就会让
- * 公网访客直接拿到站主身份——读不到状态时必须由调用方按「本地宽容、远程收紧」
- * 分别决策，而不是在这里一律当作开放。
+ * 访客直接拿到站主身份。门禁开启时读取失败必须拒绝访问。
  */
 export type LoginPasswordState = boolean | "unknown";
 
@@ -335,25 +347,38 @@ export async function hasLoginPassword(): Promise<LoginPasswordState> {
   }
 }
 
-/** 单用户模式设置/更新登录密码（`acct_default`）。设置后远程访问即需登录。 */
-export async function setSingleUserPassword(
-  newPassword: string, initial = false,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (newPassword.length < 6) {
-    return { ok: false, error: "密码至少 6 位。" };
-  }
-  const repo = getWorkflowRepository();
-  const hash = await hashPassword(newPassword);
-  if (initial) {
-    if (!await repo.setInitialPassword(DEFAULT_ACCOUNT_ID, hash)) return { ok: false, error: "密码已设置，请刷新后重试。" };
-  } else await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, hash);
-  return { ok: true };
+export async function lanAuthRequired(passwordSet?: LoginPasswordState): Promise<boolean> {
+  if (resolveIsDesktop() || passwordSet === false) return false;
+  if (process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH !== "1" &&
+      await getWorkflowRepository().getSetting(LAN_AUTH_SETTING_KEY) !== "1") return false;
+  const state = passwordSet ?? await hasLoginPassword();
+  if (state === "unknown") throw new Error("Cannot verify LAN access");
+  return state;
+}
+
+async function updateBrowserAccess(change: BrowserAccessChange, browser?: BrowserLogin) {
+  const replacement = browser && await prepareBrowserSession(browser);
+  const saved = await getWorkflowRepository().updateBrowserAccess(DEFAULT_ACCOUNT_ID, {
+    ...change, ...(replacement && { replacement: replacement.session }),
+  });
+  if (!saved) return { ok: false, error: "访问密码已改变，请刷新后重试。" } as const;
+  return { ok: true, ...(replacement && { signedCookie: replacement.signedCookie, expiresAt: replacement.session.expiresAt }) } as const;
+}
+
+export async function setSingleUserPassword(newPassword: string, expectedHash?: string, browser?: BrowserLogin) {
+  if (newPassword.length < 6) return { ok: false, error: "密码至少 6 位。" } as const;
+  return updateBrowserAccess({
+    passwordHash: await hashPassword(newPassword), ...(expectedHash !== undefined && { expectedHash }),
+  }, browser);
+}
+
+export function setLanAuth(requireLanAuth: boolean, expectedHash: string, browser?: BrowserLogin) {
+  return updateBrowserAccess({ requireLanAuth, expectedHash }, browser);
 }
 
 /** 清除后公网拒绝新会话。 */
-export async function clearSingleUserPassword(): Promise<void> {
-  const repo = getWorkflowRepository();
-  await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "");
+export async function clearSingleUserPassword(expectedHash: string) {
+  return getWorkflowRepository().updateBrowserAccess(DEFAULT_ACCOUNT_ID, { passwordHash: "", expectedHash });
 }
 
 /** Whether `accountId` holds owner privileges (implicit true in single-user mode,
@@ -489,10 +514,12 @@ export async function resolveSessionAccountId(signed: string, scope: BrowserScop
   return (await browserSession(signed, scope))?.accountId ?? null;
 }
 
-export async function currentBrowser(h: Headers) {
-  const scope = publicScope(h);
+export async function currentBrowser(h: Headers, lanRequired?: boolean) {
   const cookie = singleCookie(h);
-  return scope && cookie ? browserSession(cookie, scope) : null;
+  if (!cookie) return null;
+  const scope = browserScope(h);
+  if (!scope || (scope.remoteEntry === "lan" && !(lanRequired ?? await lanAuthRequired()))) return null;
+  return browserSession(cookie, scope);
 }
 
 /**
@@ -1012,35 +1039,34 @@ export { isRemoteRequest } from "./request-boundary";
 export function resolveSingleUserAccount(opts: {
   hasPassword: LoginPasswordState;
   isRemote: boolean;
+  requireLanAuth?: boolean;
   sessionAccountId: string | null;
 }): string {
-  if (!opts.isRemote) return DEFAULT_ACCOUNT_ID; // LAN 免登录（含状态未知）
+  if (!opts.isRemote && (!opts.requireLanAuth || opts.hasPassword === false)) return DEFAULT_ACCOUNT_ID;
   // 远程：必须持有 acct_default 自己的有效 session，与是否设过密码无关
   return opts.sessionAccountId === DEFAULT_ACCOUNT_ID
     ? DEFAULT_ACCOUNT_ID
     : UNAUTHENTICATED_ACCOUNT_ID;
 }
 
-export async function getCurrentAccountId(): Promise<string> {
-  let h: Headers;
-  try {
-    h = await (await import("next/headers")).headers();
-  } catch {
-    // The in-process worker has no Next request scope.
-    return DEFAULT_ACCOUNT_ID;
+export async function getCurrentAccountId(h?: Headers): Promise<string> {
+  if (!h) {
+    try {
+      h = await (await import("next/headers")).headers();
+    } catch {
+      // The in-process worker has no Next request scope.
+      return DEFAULT_ACCOUNT_ID;
+    }
   }
   if (isDemoMode() || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
   const isRemote = isRemoteRequest(h);
-  if (!isRemote) {
-    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: false, sessionAccountId: null });
-  }
-  let sessionAccountId: string | null = null;
   try {
-    sessionAccountId = (await currentBrowser(h))?.accountId ?? null;
+    const requireLanAuth = !isRemote && await lanAuthRequired();
+    const browser = isRemote || requireLanAuth ? await currentBrowser(h, requireLanAuth) : null;
+    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote, requireLanAuth, sessionAccountId: browser?.accountId ?? null });
   } catch {
-    sessionAccountId = null;
+    return UNAUTHENTICATED_ACCOUNT_ID;
   }
-  return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: true, sessionAccountId });
 }
 
 /**
@@ -1049,8 +1075,8 @@ export async function getCurrentAccountId(): Promise<string> {
  * reject it unconditionally rather than re-deriving whether the instance is
  * gated (that second read could disagree with the first).
  */
-export async function requireAuthenticatedAccountId(): Promise<string> {
-  const accountId = await getCurrentAccountId();
+export async function requireAuthenticatedAccountId(headers?: Headers): Promise<string> {
+  const accountId = await getCurrentAccountId(headers);
   if (accountId === UNAUTHENTICATED_ACCOUNT_ID) {
     throw new UnauthenticatedAccountError();
   }

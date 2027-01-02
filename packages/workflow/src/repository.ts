@@ -74,6 +74,7 @@ import {
   readTransferFate,
   userMessageDrive,
 } from "./user-requests.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -820,6 +821,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   adoptDefaultAccount(input: { username: string; passwordHash: string }): Promise<void>;
   /** Change the password and revoke all web sessions atomically. */
   setAccountPassword(accountId: string, passwordHash: string): Promise<void>;
+  /** Check the verified hash, revoke old sessions and issue the replacement in one transaction. */
+  updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean>;
   /** Revoke an account's sessions (after reset/change); optionally keep one. */
   deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void>;
   /** Cache a drive's probed space numbers (`drive_space_cache`). */
@@ -1749,10 +1752,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    const account = this.accounts.get(accountId);
-    if (!account || account.passwordHash || !hash) return false;
-    await this.setAccountPassword(accountId, hash);
-    return true;
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   async createSession(session: Session, expectedHash?: string): Promise<boolean> {
@@ -1788,11 +1788,22 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
     const acct = this.accounts.get(accountId);
-    if (acct) {
-      this.accounts.set(accountId, { ...acct, passwordHash });
-      await this.deleteSessionsForAccount(accountId);
+    if (!acct || (change.expectedHash !== undefined && acct.passwordHash !== change.expectedHash)) return false;
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !acct.passwordHash)) return false;
+    if (!toggle) this.accounts.set(accountId, { ...acct, passwordHash: change.passwordHash });
+    if (toggle && change.requireLanAuth) this.settings.set(LAN_AUTH_SETTING_KEY, "1");
+    else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) this.settings.delete(LAN_AUTH_SETTING_KEY);
+    for (const [id, row] of this.sessions) {
+      if (row.accountId === accountId && (!toggle || row.remoteEntry === "lan")) this.sessions.delete(id);
     }
+    if (change.replacement) this.sessions.set(change.replacement.id, { ...change.replacement, accountId });
+    return true;
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {

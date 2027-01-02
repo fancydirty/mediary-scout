@@ -20,6 +20,7 @@ describe("OpenTunnel must never inherit LAN trust", () => {
     }
   });
   it("a local operator may retire the legacy web path without affecting anyone else's connector", async () => {
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
     const req = (path: string, headers: Record<string,string>) => new NextRequest("https://gate.example"+path, {headers});
     const legacy = {"cf-ray":"1"};
     vi.stubEnv("MEDIA_TRACK_RETIRE_CF_WEB","0");

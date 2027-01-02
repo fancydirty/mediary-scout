@@ -4,7 +4,6 @@ import {
   hasUnsafeEmbyPathSegment,
   isPublicRequest,
   isRemoteRequest,
-  REMOTE_SESSION_COOKIE,
   resolveVirtualEmbyRoute,
   singleCookie,
 } from "./lib/request-boundary";
@@ -38,10 +37,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   if (action && !read && !isSameOriginMutation(request)) {
     return new NextResponse(null, { status: 403, headers: { "cache-control": "private, no-store" } });
   }
-  if (
-    isPublicRequest(request.method, path, action) ||
-    (!action && request.method === "POST" && path === "/api/auth/password")
-  ) {
+  if (isPublicRequest(request.method, path, action)) {
     return NextResponse.next();
   }
   // Dispatch Virtual Emby routes BEFORE the web session gate so both LAN and remote
@@ -59,43 +55,38 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     }
   }
 
-  const gated = !isDemoMode() && isRemoteRequest(request.headers) && !verifiedTailnet(request.headers);
   const rawPathname = extractRawRequestPathname(request.url);
   const hasUnsafeDotSegment =
     hasUnsafeEmbyPathSegment(request.nextUrl.pathname) ||
     (rawPathname !== null && hasUnsafeEmbyPathSegment(rawPathname));
-  if (!gated) {
-    if (hasUnsafeDotSegment) {
-      return new NextResponse("Bad Request", { status: 400 });
-    }
-    return NextResponse.next();
-  }
-  if (!action && HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+  if (!action && !hasUnsafeDotSegment && HANDLER_GUARDED_API_PREFIXES.some((prefix) => path.startsWith(prefix))) {
     return NextResponse.next();
   }
   // Allow read-only Desktop mpv subtitle fetches authenticated by Bearer Agent API token
   // (tightly scoped to `/api/subtitles/lsub_<hex>` IDs; handler fail-closed verifies `verifyAgentApiToken`;
   // search routes like `/api/subtitles/assrt` and mutating POST/DELETE stay strictly session-gated).
   if (
-    request.method === "GET" &&
+    !action && !hasUnsafeDotSegment && request.method === "GET" &&
     /^\/api\/subtitles\/lsub_[a-f0-9]{16,64}$/i.test(request.nextUrl.pathname) &&
     request.headers.has("authorization")
   ) {
     return NextResponse.next();
   }
-  if (hasUnsafeDotSegment) {
-    if (singleCookie(request.headers)) return new NextResponse("Bad Request", { status: 400 });
-  } else if (request.headers.get("cookie")?.includes(REMOTE_SESSION_COOKIE)) {
-    try {
+  try {
+    const gated = !isDemoMode() && !verifiedTailnet(request.headers) &&
+      (isRemoteRequest(request.headers) || await (await import("./lib/workflow-runtime")).lanAuthRequired());
+    if (!gated) return hasUnsafeDotSegment ? new NextResponse("Bad Request", { status: 400 }) : NextResponse.next();
+    if (singleCookie(request.headers)) {
+      if (hasUnsafeDotSegment) return new NextResponse("Bad Request", { status: 400 });
       const { currentBrowser } = await import("./lib/workflow-runtime");
-      if (await currentBrowser(request.headers)) {
+      if (await currentBrowser(request.headers, gated)) {
         const response = NextResponse.next();
         response.headers.set("cache-control", "private, no-store");
         return response;
       }
-    } catch {
-      return new NextResponse(null, { status: 503, headers: { "cache-control": "private, no-store" } });
     }
+  } catch {
+    return new NextResponse(null, { status: 503, headers: { "cache-control": "private, no-store" } });
   }
   if (!read || action) return new NextResponse(null, { status: 401, headers: { "cache-control": "private, no-store" } });
   const url = request.nextUrl.clone();

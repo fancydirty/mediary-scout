@@ -4,6 +4,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } from "@media-track/workflow";
 import type { CloudDriveQrProfile } from "@media-track/workflow";
 import { isDemoMode } from "../../../lib/demo-mode";
+import { guardQrCreation } from "./qrcode-auth";
 import { isSameOriginMutation } from "../../../lib/subtitle-api-auth";
 
 /**
@@ -34,8 +35,9 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
 
   return {
     /** POST — mint a fresh login session + the content to encode. */
-    async token(): Promise<NextResponse> {
-      if (isDemoMode()) return NextResponse.json({ error: "演示站只读" }, { status: 403 });
+    async token(request: Request): Promise<NextResponse> {
+      const denied = await guardQrCreation(request);
+      if (denied) return denied;
       try {
         const session = await client().getToken();
         return NextResponse.json({ ok: true, session });
@@ -105,8 +107,6 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
       }
       const serviceTicket = body.serviceTicket;
 
-      // Loaded here, not at module scope: workflow-runtime pulls in the DB
-      // layer, and token/status/image have no business loading it.
       let runtime: typeof import("../../../lib/workflow-runtime");
       try {
         runtime = await import("../../../lib/workflow-runtime");
@@ -135,8 +135,7 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
   };
 }
 
-/** Brand wiring. Only pure data here — the completion helpers are imported
- *  lazily inside `confirm` so the other three routes never load the DB layer. */
+/** Brand wiring. */
 export const quarkFamilyRoutes: FamilyQrRoutesConfig = {
   brand: "quark",
   profile: QUARK_QR_PROFILE,

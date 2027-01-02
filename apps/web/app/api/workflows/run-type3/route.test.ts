@@ -58,10 +58,18 @@ describe("/api/workflows/run-type3", () => {
     expect(runScheduledType3).toHaveBeenCalledWith({ force: true });
   });
 
-  it("preserves secretless single-user cron compatibility", async () => {
-    const response = await GET(request("GET"));
+  it.each([undefined, "", "   "])("fails closed without a usable secret (%s)", async secret => {
+    vi.stubEnv("MEDIA_TRACK_WORKER_SECRET", secret);
+    expect((await GET(request("GET", { force: true }))).status).toBe(401);
+    expect((await POST(request("POST"))).status).toBe(401);
+    expect(runScheduledType3).not.toHaveBeenCalled();
+  });
 
-    expect(response.status).toBe(200);
-    expect(runScheduledType3).toHaveBeenCalledWith({ force: false });
+  it("rejects cross-site forced sweeps even with the worker header", async () => {
+    vi.stubEnv("MEDIA_TRACK_WORKER_SECRET", "expected");
+    const req = request("GET", { secret: "expected", force: true });
+    req.headers.set("sec-fetch-site", "cross-site");
+    expect((await GET(req)).status).toBe(403);
+    expect(runScheduledType3).not.toHaveBeenCalled();
   });
 });
