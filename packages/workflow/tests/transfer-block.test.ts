@@ -33,12 +33,19 @@ describe("GuangYa token refresh (#436)", () => {
     expect(isSystemicTransferBlockMessage(expired, true)).toBe(false);
   });
 
-  it("C04 reports a missing credential writer separately from a revoked login", () => {
-    const providerMessage = "GUANGYA_REFRESH_FAILED: no durable credential writer";
-    const failure = classifyDriveBlock(providerMessage);
-    expect(failure).toMatchObject({ blocksRead: true, reason: expect.stringMatching(/光鸭.*保存.*授权/) });
-    expect(failure?.reason).not.toMatch(/失效|重新登录|writer/);
-    expect(classifyTransferBlock([attempt({ providerMessage })])?.reason).toBe(failure?.reason);
+  it("C04 reports a missing credential writer or token-persistence failure separately from a revoked login", () => {
+    for (const providerMessage of [
+      "GUANGYA_REFRESH_FAILED: no durable credential writer",
+      "GUANGYA_TRANSIENT: token persistence failed",
+    ]) {
+      const failure = classifyDriveBlock(providerMessage);
+      expect(failure).toMatchObject({ blocksRead: true, reason: expect.stringMatching(/光鸭.*保存.*授权/) });
+      expect(failure?.reason).not.toMatch(/失效|重新登录|writer|persistence/);
+      const attempts: TransferAttempt[] = [];
+      recordStorageFailure(attempts, "run", "c1", "execute", new Error(`${providerMessage} refresh_token=secret`));
+      expect(attempts[0]?.providerMessage).toBe(providerMessage);
+      expect(classifyTransferBlock(attempts)).toEqual({ driveBlocked: true, reason: failure?.reason });
+    }
   });
 
   it.each(["status=503", "登录超时，鉴权服务异常 VIP 配额 空间不足 分享不存在"])("C05 ignores transient refresh errors even with %s", suffix => {
@@ -60,6 +67,22 @@ describe("GuangYa token refresh (#436)", () => {
       expect(block?.reason.match(/光鸭/g)).toHaveLength(1);
       expect(block?.reason.match(/115 网盘/g)).toHaveLength(1);
     }
+
+    const mixedAuth = classifyTransferBlock([
+      attempt({ providerMessage: "GUANGYA_AUTH_FAILED: rejected after refresh" }),
+      attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }),
+    ]);
+    expect(mixedAuth?.driveBlocked).toBe(true);
+    expect(mixedAuth?.reason).toContain("光鸭云盘授权已失效");
+    expect(mixedAuth?.reason).toContain("115 网盘");
+
+    const mixedFallback = classifyTransferBlock([
+      attempt({ providerMessage: "云下载配额不足，请升级VIP" }),
+      attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }),
+    ]);
+    expect(mixedFallback?.driveBlocked).toBe(true);
+    expect(mixedFallback?.reason).toContain("115 网盘");
+    expect(mixedFallback?.reason).toContain("云下载配额不足，请升级VIP");
   });
 
   it("C07 preserves successful fallback and ignores a non-refusal", () => {

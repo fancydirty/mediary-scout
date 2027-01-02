@@ -32,18 +32,28 @@ export function isGuangYaRefreshTransient(message: string): boolean {
   return /\bGUANGYA_REFRESH_TRANSIENT\b/.test(message);
 }
 
+const TOKEN_PERSIST_FAILURE = /\b(GUANGYA|PIKPAK)_TRANSIENT:\s*token persistence failed\b/;
 const GUANGYA_REFRESH_REJECTION = /\bGUANGYA_REFRESH_FAILED\b(?::\s*(invalid_grant|no durable credential writer)\b)?/;
+const GUANGYA_AUTH_REJECTION = /\bGUANGYA_AUTH_FAILED\b/;
 
 /** A failure of one destination is conclusive at settlement only if no drive
  * landed anything. Some failures also block the forced reread after failover. */
 export function classifyDriveBlock(message: string): { reason: string; blocksRead: boolean } | null {
   if (isGuangYaRefreshTransient(message)) return null;
+  const persist = TOKEN_PERSIST_FAILURE.exec(message);
+  if (persist) {
+    const drive = persist[1] === "PIKPAK" ? "PikPak" : "光鸭云盘";
+    return { reason: `${drive}无法保存更新后的授权，请检查主机的凭据写入权限后重试。`, blocksRead: true };
+  }
   const refresh = GUANGYA_REFRESH_REJECTION.exec(message);
   if (refresh) {
     const reason = refresh[1] === "no durable credential writer"
       ? "光鸭云盘无法保存更新后的授权，请检查主机的凭据写入权限后重试。"
       : "光鸭云盘授权已失效，请重新登录后重试。";
     return { reason, blocksRead: true };
+  }
+  if (GUANGYA_AUTH_REJECTION.test(message)) {
+    return { reason: "光鸭云盘授权已失效，请重新登录后重试。", blocksRead: true };
   }
   const largeList = /listItems returned (\d+) items, above maxListItemsPerResponse=(\d+)/.exec(message);
   if (largeList || message.includes("PAN115_LIST_TOO_LARGE")) {
@@ -109,7 +119,11 @@ export function recordStorageFailure(
     id: `${workflowRunId}_${phase}_error_${attempts.length + 1}`,
     workflowRunId, candidateId, status: "failed",
     // Keep the refusal code, never the OAuth server's free-form description.
-    providerMessage: GUANGYA_REFRESH_REJECTION.exec(providerMessage)?.[0] ?? providerMessage,
+    providerMessage:
+      TOKEN_PERSIST_FAILURE.exec(providerMessage)?.[0] ??
+      GUANGYA_REFRESH_REJECTION.exec(providerMessage)?.[0] ??
+      GUANGYA_AUTH_REJECTION.exec(providerMessage)?.[0] ??
+      providerMessage,
     materializedFileIds: [],
   });
 }
@@ -125,7 +139,7 @@ export function classifyTransferBlock(
     return null;
   }
   const reasons = new Set<string>();
-  let fallback: string | undefined;
+  const fallbacks = new Set<string>();
   for (const attempt of attempts) {
     // Only a genuine FAILED transfer signals a block — a no_target_change (115 has
     // no cached copy / nothing new) can carry an incidental message that must NOT
@@ -135,10 +149,13 @@ export function classifyTransferBlock(
     }
     const drive = classifyDriveBlock(attempt.providerMessage);
     if (drive) reasons.add(drive.reason);
-    else if (!fallback && SYSTEMIC_PATTERNS.some(pattern => pattern.test(attempt.providerMessage))) {
-      fallback = attempt.providerMessage.trim();
+    else if (SYSTEMIC_PATTERNS.some(pattern => pattern.test(attempt.providerMessage))) {
+      const trimmed = attempt.providerMessage.trim();
+      if (trimmed) fallbacks.add(trimmed);
     }
   }
-  if (reasons.size) return { reason: [...reasons].join(" "), driveBlocked: true };
-  return fallback ? { reason: fallback } : null;
+  if (reasons.size) {
+    return { reason: [...reasons, ...fallbacks].join(" "), driveBlocked: true };
+  }
+  return fallbacks.size ? { reason: [...fallbacks].join(" ") } : null;
 }

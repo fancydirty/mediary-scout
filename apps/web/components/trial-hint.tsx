@@ -26,6 +26,23 @@ export function dismissTrialHint() {
   try { window.localStorage.setItem(HINT_KEY, "dismissed"); } catch { /* Already shown. */ }
 }
 
+export function revealTrialHintWhenVisible(
+  onClaim: () => void,
+  doc: Pick<Document, "hidden" | "addEventListener" | "removeEventListener"> = document,
+): (() => void) | undefined {
+  const tryClaim = () => {
+    if (doc.hidden) return false;
+    if (claimTrialHint()) onClaim();
+    return true;
+  };
+  if (tryClaim()) return undefined;
+  const onVisible = () => {
+    if (tryClaim()) doc.removeEventListener("visibilitychange", onVisible);
+  };
+  doc.addEventListener("visibilitychange", onVisible);
+  return () => doc.removeEventListener("visibilitychange", onVisible);
+}
+
 export type ReleaseForSync = (open: () => void) => void;
 
 export function TrialHint({ kind, visible, release }: {
@@ -38,7 +55,7 @@ export function TrialHint({ kind, visible, release }: {
   const pause = kind === "pause";
   useEffect(() => {
     if (!eligible) { setShown(false); return; }
-    if (!document.hidden && claimTrialHint()) setShown(true);
+    return revealTrialHintWhenVisible(() => setShown(true));
   }, [eligible]);
 
   const start = () => {

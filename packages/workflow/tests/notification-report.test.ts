@@ -212,6 +212,21 @@ describe("transferBlockReason — honest report when transfers were blocked (not
       expect(JSON.stringify(report)).not.toMatch(/暂未找到|private|invalid_grant|GUANGYA/);
     }
   });
+  it("reports GuangYa token-persistence failure ahead of degraded Prowlarr without blaming login revocation", () => {
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "execute", new Error("GUANGYA_TRANSIENT: token persistence failed"));
+    expect(attempts[0]?.providerMessage).toBe("GUANGYA_TRANSIENT: token persistence failed");
+    const transferBlockReason = classifyTransferBlock(attempts)?.reason ?? null;
+    const searchSourceFaultReason = classifySearchSourceFault([{
+      type: "no_coverage_refused_source_unhealthy", message: "拒绝无覆盖上报",
+      data: { status: "degraded", unhealthySources: ["Prowlarr"] },
+    }]);
+    const outcome = emptyRunOutcome(transferBlockReason, searchSourceFaultReason);
+    expect(outcome.status).toBe("failed");
+    expect(outcome.lines[0]).toMatch(/转存失败.*光鸭.*保存.*授权/);
+    expect(outcome.lines[0]).not.toMatch(/重新登录|失效/);
+    expect(outcome.lines[1]).toBe(searchSourceFaultReason?.reason);
+  });
   it("buildSeasonReport: noCoverage + block reason → status failed + 转存失败 line (not 暂未找到资源)", () => {
     const report = buildSeasonReport({
       titleName: "心灵奇旅",

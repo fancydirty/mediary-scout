@@ -121,3 +121,36 @@ it("shares only a shown/dismissed flag between the library and the player, even 
   expect(claimTrialHint()).toBe(false);
   expect(dismissTrialHint).not.toThrow();
 });
+
+it("waits until a hidden tab becomes visible before claiming the one-shot first-import hint", async () => {
+  const { revealTrialHintWhenVisible } = await import("./trial-hint");
+  const key = "mediary.sync.trialHint.v1";
+  const stored = new Map<string, string>();
+  vi.stubGlobal("window", {
+    localStorage: { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => stored.set(k, v) },
+  });
+  const listeners = new Set<EventListenerOrEventListenerObject>();
+  const doc = {
+    hidden: true,
+    addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => { listeners.add(listener); },
+    removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => { listeners.delete(listener); },
+  };
+  let revealed = 0;
+  const cancelCanceled = revealTrialHintWhenVisible(() => { revealed += 1; }, doc);
+  expect(revealed).toBe(0);
+  expect(stored.has(key)).toBe(false);
+  cancelCanceled?.();
+  expect(listeners.size).toBe(0);
+
+  const cleanup = revealTrialHintWhenVisible(() => { revealed += 1; }, doc);
+  expect(revealed).toBe(0);
+  expect(listeners.size).toBe(1);
+  doc.hidden = false;
+  for (const fn of [...listeners]) {
+    if (typeof fn === "function") fn(new Event("visibilitychange"));
+  }
+  expect(revealed).toBe(1);
+  expect([...stored]).toEqual([[key, "shown"]]);
+  expect(listeners.size).toBe(0);
+  cleanup?.();
+});
