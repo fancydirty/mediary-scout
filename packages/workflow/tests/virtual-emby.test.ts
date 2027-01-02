@@ -469,6 +469,22 @@ describe("Virtual Emby Server", () => {
     }
   });
 
+  it("permits header-free PikPak original redirects over a public entrance with proxying disabled", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const source = (await repo.listConnectedStorages(DEFAULT_ACCOUNT_ID)).find(row => row.id === "cs_115")!;
+    await repo.upsertConnectedStorage({ ...source, provider: "pikpak", providerUid: "pp",
+      payload: { accessToken: "access", refreshToken: "refresh" } });
+    const result = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/ep_tv_1399_1_1/stream", { token: ownerToken, userAgent: "mpv" }),
+      { repository: repo, allowProxyStreams: false, resolveDownloadLink: async ({ storage }) => {
+        expect(storage.provider).toBe("pikpak");
+        return { url: "https://cdn.example/original", headers: {}, supportsRedirect: true };
+      } },
+    );
+    expect(result).toMatchObject({ kind: "redirect", location: "https://cdn.example/original" });
+  });
+
   it("streams via 302 for 115, proxies for Quark, and lazily marks missing_on_drive + fails over on 404", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);

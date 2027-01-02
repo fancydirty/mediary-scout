@@ -53,6 +53,7 @@ export interface UnparsedVideoFile {
 }
 
 export interface DriveSpaceInfo {
+  /** -1 denotes an explicitly unlimited quota. */
   totalBytes: number;
   usedBytes: number;
 }

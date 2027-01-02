@@ -1161,7 +1161,7 @@ export function CinemaWebPlayer({
     >
       <VideoPlayer title={title}>
         <Container className="group @container/player relative aspect-video w-full bg-black select-none">
-          {/* NOTE: NEVER set crossOrigin="use-credentials" — 115/123/Tianyi/Guangya 302 CDN redirects fail CORS */}
+          {/* NOTE: NEVER set crossOrigin="use-credentials" — 115/123/Tianyi/Guangya/PikPak 302 CDN redirects fail CORS */}
           <Video
             ref={videoRef}
             playsInline

@@ -752,14 +752,15 @@ it("keeps transport failures distinct from expiry and seals on suspend, rollback
   await expect(guest.s.action({ op: "check" })).rejects.toMatchObject({ code: "login_required" });
 }, 30000);
 
-it("requires per-identity consent for all six drives and retains only subsequent independent logins", async () => {
+it("requires per-identity consent for all seven drives and retains only subsequent independent logins", async () => {
   const { f, host, device } = await setup(1, true);
-  const guest = device("six");
+  const guest = device("seven");
   const connected = [
     ["pan115", { cookie: "UID=x; SEID=private" }], ["quark", { cookie: "__uid=quark; __kps=private" }],
     ["uc", { cookie: "__uid=uc; __kps=private" }], ["pan123", { token: "private" }],
     ["guangya", { accessToken: "private", refreshToken: "refresh" }],
     ["tianyi", { accessToken: "private", refreshToken: "refresh", sessionKey: "ephemeral" }],
+    ["pikpak", { accessToken: "private", refreshToken: "refresh" }],
   ] as const;
   for (const [provider, payload] of connected) await guest.local.upsertConnectedStorage({
     id: provider, provider, providerUid: fileId, payload, accountId: profile, createdAt: date,
@@ -774,7 +775,7 @@ it("requires per-identity consent for all six drives and retains only subsequent
       .rejects.toMatchObject({ code: "drive_consent_required" });
   }), { seed: 520403, numRuns: 20 });
   await guest.s.action({ op: "join", choice: "merge", revision: p.revision, driveModes: choices });
-  expect(await guest.s.repository.listConnectedStorages(profile)).toHaveLength(7);
+  expect(await guest.s.repository.listConnectedStorages(profile)).toHaveLength(connected.length + 1);
   const drives = [...(await localData(guest.s.repository)).values()].filter(r => r.coll === "drive");
   expect(drives.filter(d => !!(d.payload as { credential?: unknown }).credential).map(r => r.key)).toEqual(["115:cloud"]);
   const shared = (await guest.s.repository.findConnectedStorageByUid("pan115", "cloud"))!;

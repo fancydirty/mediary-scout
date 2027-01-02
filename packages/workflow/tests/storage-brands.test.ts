@@ -22,11 +22,12 @@ function makeGuangYaJwt(payload: Record<string, unknown>): string {
 }
 
 describe("storage brand registry", () => {
-  it("registers exactly pan115 + quark + uc + guangya + tianyi + pan123", () => {
+  it("registers the seven native drives", () => {
     expect(STORAGE_BRANDS.map((b) => b.provider).sort()).toEqual([
       "guangya",
       "pan115",
       "pan123",
+      "pikpak",
       "quark",
       "tianyi",
       "uc",
@@ -128,8 +129,7 @@ describe("storage brand registry", () => {
   it("brandsSupportingProwlarr: the labels of every brand whose kinds include prowlarr, in registry order", async () => {
     const { brandsSupportingProwlarr, brandSupportsProwlarr } = await import("../src/index.js");
     const labels = brandsSupportingProwlarr();
-    // 115 / 光鸭 / 123 carry "prowlarr"; 夸克 / 天翼 don't (share-link only).
-    expect(labels).toEqual(["115 网盘", "光鸭云盘", "123网盘"]);
+    expect(labels).toEqual(["115 网盘", "光鸭云盘", "123网盘", "PikPak 网盘"]);
     // Consistent with the per-provider predicate — same source of truth.
     for (const brand of STORAGE_BRANDS) {
       expect(labels.includes(brand.label)).toBe(brandSupportsProwlarr(brand.provider));
@@ -153,7 +153,7 @@ describe("storage brand registry", () => {
       "quark",
     ]);
 
-    const multi = allowedResourceTypesForProviders(["pan115", "quark", "uc", "pan123", "tianyi", "guangya"]);
+    const multi = allowedResourceTypesForProviders(["pan115", "quark", "uc", "pan123", "tianyi", "guangya", "pikpak"]);
     expect(multi.allowedTypes.sort()).toEqual([
       "115",
       "123",

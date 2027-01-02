@@ -16,6 +16,7 @@ import type { ConnectorChannel } from "./connector-protocol.js";
 import { isGuangYaAuthError, parseGuangYaUid } from "./guangya-client.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import { isPan123AuthError, parsePan123Uid } from "./pan123-client.js";
+import { isPikPakAuthError, parsePikPakUid } from "./pikpak-client.js";
 import { isQuarkAuthError, parseCloudDriveUid, parseQuarkUid } from "./quark-cookie-client.js";
 import { STORAGE_BRAND_LABELS } from "./storage-brand-labels.js";
 import { isTianyiAuthError, parseTianyiUid } from "./tianyi-client.js";
@@ -41,6 +42,7 @@ const discoveryChannels: Record<StorageProvider, readonly DiscoveryMediaChannel[
   quark: ["quark"],
   uc: ["uc"],
   tianyi: ["tianyi"],
+  pikpak: ["magnet"],
 };
 
 export function brandDiscoveryChannels(provider: string): readonly DiscoveryMediaChannel[] {
@@ -66,7 +68,7 @@ export interface StorageBrand {
   /** Whether an error is this brand's dead-credential signal (drives freeze on it). */
   isAuthError: (err: unknown) => boolean;
   /** Resource providers applicable to this brand. Share-link brands (夸克/天翼)
-   *  have no magnet web API, so they omit "prowlarr" — magnet is 115/光鸭/123 only. */
+   *  have no magnet web API, so they omit "prowlarr". */
   resourceProviderKinds: ResourceProviderKind[];
   /** Whether to strengthen the Chinese-subs soft default for this brand. When true,
    *  the agent prompt emphasizes that Chinese-titled resources from this drive are
@@ -176,6 +178,19 @@ export const STORAGE_BRANDS: StorageBrand[] = [
     provisionRootId: "0", // 123 个人云根
     requiredCredentialKeys: ["token"],
     writeScope: "listed",
+  },
+  {
+    provider: "pikpak",
+    label: STORAGE_BRAND_LABELS.pikpak,
+    parseUid: parsePikPakUid,
+    isAuthError: isPikPakAuthError,
+    // The public client has cloud_download but no share grant.
+    resourceProviderKinds: ["connector-magnet", "prowlarr"],
+    assumeChineseSubsFromChineseTitle: false,
+    authKind: "token",
+    provisionRootId: "",
+    requiredCredentialKeys: ["accessToken", "refreshToken"],
+    writeScope: "parents",
   },
 ];
 

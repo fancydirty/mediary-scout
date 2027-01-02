@@ -28,7 +28,7 @@ type PlaybackSheet = {
 
 const drives = new Map([
   ["115", "115 网盘"], ["夸克", "夸克网盘"], ["123", "123 云盘"],
-  ["UC", "UC 网盘"], ["天翼", "天翼云盘"], ["光鸭", "光鸭云盘"],
+  ["UC", "UC 网盘"], ["天翼", "天翼云盘"], ["光鸭", "光鸭云盘"], ["PikPak", "PikPak 网盘"],
 ]);
 
 // Never reflect a URL, a credential, or the path of a temporary subtitle as a label.

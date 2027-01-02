@@ -33,8 +33,8 @@ function make(fetch: typeof globalThis.fetch, channels: readonly ConnectorChanne
 }
 
 describe("keyless web discovery", () => {
-  it("uses the real channel policy for all six drives and only canonical links in the returned evidence", async () => {
-    const brands = ["pan115", "pan123", "quark", "uc", "guangya", "tianyi"] as const;
+  it("uses the real channel policy for all seven drives and only canonical links in the returned evidence", async () => {
+    const brands = ["pan115", "pan123", "quark", "uc", "guangya", "tianyi", "pikpak"] as const;
     await fc.assert(fc.asyncProperty(fc.subarray([...brands], { minLength: 1 }), fc.boolean(), async (drives, sse) => {
       const fetch = vi.fn<typeof globalThis.fetch>(async () => rpc(header + all + "\n" + all, sse));
       const channels = discoveryChannelsForStorageBrand(drives);

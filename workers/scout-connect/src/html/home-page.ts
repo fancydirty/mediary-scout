@@ -459,10 +459,12 @@ ${BRAND_CSS}
       <span class="lbl">转存进你自己的</span>
       <span class="dv">115</span>
       <span class="dv">夸克</span>
+      <span class="dv">UC</span>
       <span class="dv">光鸭</span>
       <span class="dv">123</span>
       <span class="dv">天翼</span>
-      <span class="dv">五家网盘,任选</span>
+      <span class="dv">PikPak</span>
+      <span class="dv">七家网盘，任选</span>
     </div>
 
     <div class="endorse">
@@ -555,7 +557,7 @@ ${BRAND_CSS}
      这条走真实 DB 读路径,DB 没起来会 503)
    任一不过就<b>视为部署失败</b>,不要跟我说「装好了」。
 6. 告诉我用浏览器打开 \`http://&lt;这台机器的局域网IP&gt;:&lt;端口&gt;\`,在设置页里
-   连网盘(115 / 夸克 / 123 / 天翼 扫码,光鸭粘 token)、填 AI 模型(任意 OpenAI 兼容接口)。
+   在设置页连接网盘，选择 AI 模型（支持 OpenAI 兼容接口）。
    TMDB 元数据默认走作者的代理,开箱即用,不用问我要 token。
    网盘和模型的凭据由我自己在页面里填,你不要向我索要,也不要写进任何文件。
 7. 以后要远程访问的话,访问密码由我自己在局域网里打开

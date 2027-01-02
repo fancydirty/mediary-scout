@@ -58,6 +58,25 @@ function makeDrive(options: {
 }
 
 describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routing, and hard space gate (C4)", () => {
+  it("routes magnet candidates to PikPak with unlimited space, respecting an explicit drive", async () => {
+    const sim = new Storage115Simulator({ packs: { magnet: { files: [{ path: "Show.S01E01.mkv", sizeBytes: 1000 }] } } });
+    const createdDirs: string[] = [];
+    const drives = [makeDrive({ storageId: "uc", provider: "uc", label: "UC", sim }),
+      makeDrive({ storageId: "pp", provider: "pikpak", label: "PikPak", sim, createdDirs, space: { totalBytes: -1, usedBytes: 100 } }),
+      makeDrive({ storageId: "115", provider: "pan115", label: "115", sim })];
+    const coordinator = new MultiDriveStorageV2({ drives, buildDriveAdapter: () => sim,
+      resolveCandidate: id => id === "direct" ? { type: "manual", url: "https://cdn.example.org/video.mp4" }
+        : ({ url: id === "share" ? "https://mypikpak.com/s/example" : "magnet:?xt=urn:btih:" + "a".repeat(40) }),
+      target: { kind: "tv", categoryKey: "tv", title: "Show", year: 2024, tmdbId: 1, seasons: [1], workflowRunId: "pp" } });
+    expect(coordinator.resolveDriveForCandidate("direct").drive.storageId).toBe("pp");
+    expect(() => coordinator.resolveDriveForCandidate("direct", "115")).toThrow(/CROSS_BRAND/);
+    expect(coordinator.resolveDriveForCandidate("magnet").drive.storageId).toBe("pp");
+    expect(coordinator.resolveDriveForCandidate("magnet", "115").drive.storageId).toBe("115");
+    expect(() => coordinator.resolveDriveForCandidate("share", "uc")).toThrow(/CROSS_BRAND/);
+    expect((await coordinator.transferCandidate({ candidateId: "magnet", intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE })).status).toBe("succeeded");
+    expect(createdDirs).toContain("pp:staging-pp");
+  });
+
   it("lazily creates staging and season directories only on the drive that actually receives transfers", async () => {
     const sim115 = new Storage115Simulator({
       packs: { c115: { files: [{ path: "Show.S01E01.mkv", sizeBytes: 1000 }] } },

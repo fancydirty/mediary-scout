@@ -401,31 +401,31 @@ describe("tailscale emby-endpoints property-based invariants (3.5.3)", () => {
     );
   });
 
-  it("describes drive scope accurately across lan, public, and tailscale (true=6, false=4, undefined=honest conditional without claiming guaranteed 6)", () => {
+  it("describes drive scope accurately across lan, public, and tailscale (true=7, false=5, undefined=honest conditional without claiming guaranteed 7)", () => {
     fc.assert(
       fc.property(
         fc.option(fc.boolean(), { nil: undefined }),
         (tailnetMedia) => {
           const lan = describeEmbyDriveScope("lan", tailnetMedia);
           expect(lan.mode).toBe("lan");
-          expect(lan.driveCount).toBe(6);
+          expect(lan.driveCount).toBe(7);
 
           const pub = describeEmbyDriveScope("public", tailnetMedia);
           expect(pub.mode).toBe("public");
-          expect(pub.driveCount).toBe(4);
+          expect(pub.driveCount).toBe(5);
 
           const ts = describeEmbyDriveScope("tailscale", tailnetMedia);
           expect(ts.mode).toBe("tailscale");
           if (tailnetMedia === true) {
-            expect(ts.driveCount).toBe(6);
-            expect(ts.addressHint).toContain("6");
+            expect(ts.driveCount).toBe(7);
+            expect(ts.addressHint).toContain("7");
           } else if (tailnetMedia === false) {
-            expect(ts.driveCount).toBe(4);
-            expect(ts.addressHint).toContain("4");
-            expect(ts.addressHint).not.toContain("全部 6 类网盘");
+            expect(ts.driveCount).toBe(5);
+            expect(ts.addressHint).toContain("5");
+            expect(ts.addressHint).not.toContain("全部 7 类网盘");
           } else {
-            expect(ts.driveCount).toBe(4);
-            expect(ts.addressHint).not.toContain("全部 6 类网盘");
+            expect(ts.driveCount).toBe(5);
+            expect(ts.addressHint).not.toContain("全部 7 类网盘");
             expect(ts.addressHint).toMatch(/设备直连/);
             expect(ts.addressHint).toMatch(/私人中继|自建中继/);
           }

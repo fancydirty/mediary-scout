@@ -1,3 +1,9 @@
+import { DIRECT_REDIRECT_PROVIDERS, STORAGE_BRAND_LABELS, shortDriveLabel } from "@media-track/workflow/storage-brand-labels";
+
+const directNames = DIRECT_REDIRECT_PROVIDERS.map(provider => shortDriveLabel(STORAGE_BRAND_LABELS[provider]));
+export const DIRECT_DRIVE_NAMES = directNames.slice(0, -1).join("、") + "和 " + directNames.at(-1);
+export const LAN_DRIVE_COUNT = Object.keys(STORAGE_BRAND_LABELS).length;
+
 export type EmbyEndpointMode = "lan" | "tailscale" | "public";
 
 export interface VirtualEmbyEndpoints {
@@ -15,7 +21,7 @@ export interface ParsedEmbyEndpoint {
 
 export interface EmbyDriveScopeCopy {
   mode: EmbyEndpointMode;
-  driveCount: 4 | 6;
+  driveCount: number;
   addressHint: string;
 }
 
@@ -317,34 +323,34 @@ export function describeEmbyDriveScope(
   if (mode === "lan") {
     return {
       mode,
-      driveCount: 6,
-      addressHint: "支持全部 6 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。",
+      driveCount: LAN_DRIVE_COUNT,
+      addressHint: `支持全部 ${LAN_DRIVE_COUNT} 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。`,
     };
   }
   if (mode === "tailscale") {
     if (tailnetMedia === true) {
       return {
         mode,
-        driveCount: 6,
-        addressHint: "当前支持 6 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。",
+        driveCount: LAN_DRIVE_COUNT,
+        addressHint: `当前支持 ${LAN_DRIVE_COUNT} 类网盘。夸克和 UC 通过家里的主机串流，其余网盘直连。`,
       };
     }
     if (tailnetMedia === false) {
       return {
         mode,
-        driveCount: 4,
-        addressHint: "当前支持 4 类直连网盘（115、123、光鸭和天翼）。" + PRIVATE_PLAYBACK_HINT,
+        driveCount: directNames.length,
+        addressHint: `当前支持 ${directNames.length} 类直连网盘（${DIRECT_DRIVE_NAMES}）。${PRIVATE_PLAYBACK_HINT}`,
       };
     }
     return {
       mode,
-      driveCount: 4,
-      addressHint: "115、123、光鸭和天翼可直连。设备直连或使用私人中继时，也能播放夸克和 UC。",
+      driveCount: directNames.length,
+      addressHint: `${DIRECT_DRIVE_NAMES} 可直连。设备直连或使用私人中继时，也能播放夸克和 UC。`,
     };
   }
   return {
     mode,
-    driveCount: 4,
-    addressHint: "公网支持 4 类直连网盘（115、123、光鸭和天翼）。" + PRIVATE_PLAYBACK_HINT,
+    driveCount: directNames.length,
+    addressHint: `公网支持 ${directNames.length} 类直连网盘（${DIRECT_DRIVE_NAMES}）。${PRIVATE_PLAYBACK_HINT}`,
   };
 }

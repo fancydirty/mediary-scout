@@ -1386,11 +1386,12 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 }
 :is(.m2-sync-panel, .m2-sync-sheet) .lucide { stroke-width: 1.8; flex: none; }
 :is(.m2-sync-panel, .m2-sync-sheet) :is(button, a, input):focus-visible { outline: 2px solid #85f9b6; outline-offset: 3px; }
-:is(.m2-sync-panel, .m2-sync-sheet) button.rounded-full:not([role=switch], [role=tab]) {
+:is(.m2-sync-panel, .m2-sync-sheet) :is(button, a).rounded-full:not([role=switch], [role=tab]) {
   gap: 7px;
   flex-shrink: 0;
   max-width: 100%;
   white-space: normal;
+  text-decoration: none;
   line-height: 1.35;
   font-size: 13px;
   font-weight: 570;
@@ -1770,8 +1771,8 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 .sx-stream {text-align:center;padding:clamp(56px,8.4cqw,92px) 0 clamp(66px,9cqw,98px);margin-top:clamp(34px,5.7cqw,62px);border-top:1px solid var(--m2-rule-subtle)}
 .sx-stream p {max-width:37em;margin:18px auto 0;text-wrap:balance}
 .sx-stream strong,.sx-stream p span,.sx-join li p span,.sx-unit,.sx-table td div span {white-space:nowrap}
-.sx-stream ul {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;max-width:610px;margin:38px auto 0;list-style:none;padding:0}
-.sx-stream li {display:flex;flex-direction:column;gap:11px;align-items:center;font-size:14px;color:var(--m2-ink-2);font-weight:500}
+.sx-stream ul {display:flex;flex-wrap:wrap;justify-content:center;gap:12px;max-width:700px;margin:38px auto 0;list-style:none;padding:0}
+.sx-stream li {display:flex;flex:1 0 52px;flex-direction:column;gap:11px;align-items:center;font-size:14px;color:var(--m2-ink-2);font-weight:500}
 .sx-stream li img {width:clamp(42px,5.3cqw,52px);height:auto;border-radius:23%;filter:drop-shadow(0 6px 12px rgb(0 0 0/.24))}
 .sx-section {margin-top:clamp(70px,9.5cqw,104px)}
 .sx-benefits {margin-top:0}
@@ -1926,7 +1927,8 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
   .sx .sx-tabs {margin-top:32px}
   .sx-caption {padding-inline:3px}
   .sx-scrub {font-size:12px}
-  .sx-stream li {font-size:13px}
+  .sx-stream ul {row-gap:20px;max-width:300px}
+  .sx-stream li {flex:0 0 calc((100% - 24px) / 4);font-size:13px}
 }
 /* Preserve the artwork and both touch targets on short phone screens. */
 @media (max-width: 460px) and (max-height: 900px) {
@@ -1940,7 +1942,6 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
   .sx .sx-tabs button {font-size:14px}
   .sx-scrub span svg {display:none}
   .sx-prices>div {flex-direction:column;text-align:center;gap:5px}
-  .sx-stream ul {grid-template-columns:repeat(3,1fr);row-gap:20px;max-width:234px}
   .sx-table tbody tr td {grid-template-columns:64px minmax(0,1fr);font-size:14px}
   .sx-table td div span {white-space:normal}
 }

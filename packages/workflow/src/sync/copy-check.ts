@@ -12,7 +12,7 @@ export type CopyCheckTarget = { copyKey: string; fileId: string };
 export type CopyCheck = CopyCheckTarget & { v: 1; hostId: string; hostEpoch: number; sentAt: number };
 
 export function copyCheckAddress(key: string) {
-  const match = /^(movie|tv):([1-9]\d{0,14}):s(\d{1,4}):((115|123|uc|quark|tianyi|guangya):[\w.@+-]{1,180}):((?:S\d{1,4})?E\d{1,5}|MOVIE)$/.exec(key);
+  const match = /^(movie|tv):([1-9]\d{0,14}):s(\d{1,4}):((115|123|uc|quark|tianyi|guangya|pikpak):[\w.@+-]{1,180}):((?:S\d{1,4})?E\d{1,5}|MOVIE)$/.exec(key);
   if (!match) return null;
   const [, type, id, season, driveKey, provider, episodeCode] = match;
   return { type, tmdbId: Number(id), seasonNumber: Number(season), driveKey: driveKey!, provider: provider!, episodeCode: episodeCode! };

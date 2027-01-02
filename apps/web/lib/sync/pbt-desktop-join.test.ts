@@ -276,16 +276,20 @@ it("R1.05 stops on a changed scope and never publishes another partition's progr
   } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
 });
 
-const providers = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"] as const;
+const providers = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi", "pikpak"] as const;
 function credentials(provider: string, who: "shared" | "private") {
   const meta = { credentialEpoch: who === "private" ? 100 : 1 };
   if (provider === "pan123") return { token: who, meta };
+  if (provider === "pikpak") return {
+    accessToken: `header.${Buffer.from(JSON.stringify({ sub: "account" })).toString("base64url")}.${who}`,
+    refreshToken: who + "-refresh", meta,
+  };
   if (provider === "guangya" || provider === "tianyi") return { accessToken: who, refreshToken: who + "-refresh", meta };
   return { cookie: "UID=account; __uid=account; SEID=" + who + "; __kps=" + who, meta };
 }
 
 it.each(["offline", "refresh-401", "control-401", "pull-503", "pull-401", "upgrade", "expired-pass"] as const)(
-  "R1.08 %s cannot commit sharing or discard the independent login for any of six drives", async fault => {
+  "R1.08 %s cannot commit sharing or discard the independent login for any of seven drives", async fault => {
     const t = await managedFixture();
     try {
       const host = t.device("nas"), viewer = t.device();

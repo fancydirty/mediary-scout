@@ -5,7 +5,7 @@ import { Check, Copy, Eye, EyeOff, Info, RefreshCw, Tv } from "lucide-react";
 import { getVirtualEmbyTokenAction, regenerateVirtualEmbyTokenAction, setVirtualEmbyEnabledAction } from "../app/actions";
 import { copyText } from "../lib/copy-text";
 import {
-  chooseManualEmbyMode, describeEmbyDriveScope, INITIAL_EMBY_SELECTION_STATE, parseEmbyEndpoint,
+  chooseManualEmbyMode, describeEmbyDriveScope, DIRECT_DRIVE_NAMES, INITIAL_EMBY_SELECTION_STATE, LAN_DRIVE_COUNT, parseEmbyEndpoint,
   reconcileEmbySelection, resolveActiveEmbyMode, resolveEmbyEndpoints,
   type EmbyEndpointSelectionState, type VirtualEmbyEndpoints,
 } from "../lib/emby-endpoints";
@@ -206,7 +206,7 @@ export function VirtualEmbyPanel({
       <div className="actions"><Button variant="ghost" size="sm" onClick={() => confirm(true)} disabled={pending}><RefreshCw size={14} />重置密钥</Button></div>
       {rotate && <Confirm title="重置访问密钥？" body="旧密钥立即失效，已连接的播放器需要重新填写密码。"
         busy={pending} yes="确认重置" onClose={() => { if (!pending) confirm(false); }} onConfirm={() => keyAction("rotate")} />}
-    </> : <p className="notice">开启后会生成播放器专用的访问密钥。局域网支持六盘，公网支持 115、123、光鸭和天翼。</p>}
+    </> : <p className="notice">开启后会生成播放器专用的访问密钥。局域网支持 {LAN_DRIVE_COUNT} 类网盘，公网支持 {DIRECT_DRIVE_NAMES}。</p>}
     {message && <p role={message.ok ? "status" : "alert"} className={message.ok ? "notice ok" : "notice warn"}>{message.text}</p>}
   </>;
 }

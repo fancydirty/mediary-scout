@@ -506,7 +506,7 @@ describe("typed joins", () => {
     expect(appendWorkspaceAncestor(next, next.content, next.contentHash)).toEqual(next);
   });
 
-  it("joins drive credential epochs separately from CIDs, and sanitizes all six providers", () => {
+  it("joins drive credential epochs separately from CIDs, and sanitizes all seven providers", () => {
     const a = env(drive({ credentialEpoch: 9, credential: '{"accessToken":"durable"}', rootCid: "900719925474099313" }), 1);
     const b = env(drive({ credentialEpoch: 8, credential: null, rootCid: "", tvCid: "900719925474099312" }), 2);
     expect(mergeSyncEnvelope("drive", a, b).payload).toMatchObject({ credentialEpoch: 9, credential: a.payload?.credential,
@@ -527,6 +527,9 @@ describe("typed joins", () => {
     expect(() => sanitizeCredentialForSync("tianyi", "sessionKey=unstructured")).toThrow();
     const tuple = '{ "accessToken": "a", "refreshToken": "b", "deviceId": "did" }';
     expect(sanitizeCredentialForSync("guangya", tuple)).toBe(tuple);
+    expect(JSON.parse(sanitizeCredentialForSync("pikpak",
+      '{"accessToken":"a","refreshToken":"r","id_token":"private","deviceCode":"private","meta":{"credentialEpoch":2,"private":"value"}}')))
+      .toEqual({ accessToken: "a", refreshToken: "r", meta: { credentialEpoch: 2 } });
     expect(sanitizeCredentialForSync("115", "UID=1_A; CID=xyz")).toBe("UID=1_A; CID=xyz");
     expect(sanitizeCredentialForSync("123", '{"token":"b"}')).toBe('{"token":"b"}');
   });

@@ -23,11 +23,18 @@ export function brandOfUrl(url: string): Exclude<ResourceType, "manual"> | null 
   if (parsePan123ShareUrl(trimmed) !== null) return "123";
   if (parseTianyiShareUrl(trimmed) !== null) return "tianyi";
   if (parseGuangYaShareUrl(trimmed) !== null) return "guangya";
+  if (isPikPakShareUrl(trimmed)) return "pikpak";
   return null;
 }
 
+/** A manually supplied HTTP(S) file can use PikPak cloud download. Never
+ * reinterpret another brand's share or an arbitrary search result as a file. */
+export function transferChannel(url: string, type?: ResourceType) {
+  return brandOfUrl(url) ?? ((type === "manual" || type === "pikpak") && /^https?:\/\//i.test(url.trim()) ? "pikpak" : null);
+}
+
 /**
- * Map a candidate resource type ("115" | "quark" | "uc" | "123" | "tianyi" | "guangya")
+ * Map a candidate resource type ("115" | "quark" | "uc" | "123" | "tianyi" | "guangya" | "pikpak")
  * to its storage provider key, or null for protocol-level channels ("magnet" / "manual")
  * that can be served by multiple drive brands.
  */
@@ -47,6 +54,8 @@ export function storageProviderForResourceType(type: ResourceType | string | und
       return "tianyi";
     case "guangya":
       return "guangya";
+    case "pikpak":
+      return "pikpak";
     default:
       return null;
   }
@@ -69,6 +78,8 @@ export function candidateDriveLabel(type: ResourceType | string | undefined): st
       return "天翼";
     case "guangya":
       return "光鸭";
+    case "pikpak":
+      return "PikPak";
     case "magnet":
       return "磁力";
     default:
@@ -101,6 +112,15 @@ export function resourceLinkKey(url: string): string | null {
   const tianyi = parseTianyiShareUrl(url);
   if (tianyi) return `tianyi:${tianyi.shareCode}`;
   return null;
+}
+
+/** Recognize these to explain the unavailable share grant, never to
+ * submit a share landing page as an HTTP file download. */
+export function isPikPakShareUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return /^(?:https?):$/.test(url.protocol) && /(?:^|\.)(?:mypikpak\.com|pikpak\.ai|pikpak\.me)$/.test(url.hostname) &&
+    /^\/(?:drive\/)?(?:s|share)(?:\/|$)/i.test(url.pathname);
 }
 
 const shareHosts: Record<Exclude<ShareBrand, "123">, RegExp> = {

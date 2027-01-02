@@ -22,7 +22,7 @@ local white, muted, green, ink = "F6FCF9", "ADBFBA", "62F6AB", "0B1512"
 local brandColors = {
     ["115 网盘"] = "316CFF", ["夸克网盘"] = "6E56F5",
     ["123 云盘"] = "1EB874", ["UC 网盘"] = "0FA8B8",
-    ["天翼云盘"] = "E54352", ["光鸭云盘"] = "F29B1D",
+    ["天翼云盘"] = "E54352", ["光鸭云盘"] = "F29B1D", ["PikPak 网盘"] = "306EFF",
 }
 local speeds = {0.75, 1, 1.25, 1.5, 1.75, 2}
 local labels = {episode="选集", edition="版本", sub="字幕", audio="音轨", speed="倍速",
@@ -235,14 +235,15 @@ end
 local function brand(x,y,ed,r)
     local name = ed and ed.brand or ""
     local bg = brandColors[name] or "2B7462"
-    local s = r / 16
-    local function px(vx) return x + (vx - 16) * s end
-    local function py(vy) return y + (vy - 16) * s end
+    local center = name == "PikPak 网盘" and 21 or 16
+    local s = r / center
+    local function px(vx) return x + (vx - center) * s end
+    local function py(vy) return y + (vy - center) * s end
     local function vstroke(pts, fg, w, a)
         local scaled = {}
         for i=1,#pts,2 do
-            scaled[i] = (pts[i] - 16) * s
-            scaled[i+1] = (pts[i+1] - 16) * s
+            scaled[i] = (pts[i] - center) * s
+            scaled[i+1] = (pts[i+1] - center) * s
         end
         local d, half = assdraw.ass_new(), max(.65, (w or 2) * s / 2)
         d:draw_start()
@@ -271,6 +272,42 @@ local function brand(x,y,ed,r)
         vstroke(pts, fg or white, w or 2, a or 1)
     end
 
+    if name == "PikPak 网盘" then
+        -- Direct path conversion from /brands/pikpak.svg (42 x 42).
+        box(x-r,y-r,2*r,2*r,8.85932*s,bg)
+        local d = assdraw.ass_new()
+        d:draw_start()
+        d:move_to(px(23.5422),py(12.3999))
+        d:bezier_curve(px(23.1909),py(12.3555),px(22.8924),py(12.1218),px(22.7648),py(11.7915))
+        d:line_to(px(21.6989),py(9.03169))
+        d:bezier_curve(px(21.6115),py(8.80532),px(21.7972),py(8.56754),px(22.038),py(8.59751))
+        d:line_to(px(33.237),py(9.99142))
+        d:bezier_curve(px(33.8082),py(10.0625),px(34.2976),py(10.4341),px(34.5196),py(10.9652))
+        d:line_to(px(35.7656),py(13.9468))
+        d:line_to(px(23.5422),py(12.3999))
+        d:move_to(px(18.4812),py(12.3999))
+        d:bezier_curve(px(18.8325),py(12.3555),px(19.1311),py(12.1218),px(19.2587),py(11.7915))
+        d:line_to(px(20.3245),py(9.03169))
+        d:bezier_curve(px(20.4119),py(8.80532),px(20.2262),py(8.56754),px(19.9854),py(8.59751))
+        d:line_to(px(8.78646),py(9.99142))
+        d:bezier_curve(px(8.21522),py(10.0625),px(7.72582),py(10.4341),px(7.50385),py(10.9652))
+        d:line_to(px(6.25781),py(13.9468))
+        d:line_to(px(11.3192),py(13.3063))
+        d:line_to(px(18.4812),py(12.3999))
+        d:move_to(px(6.23438),py(13.9453))
+        d:line_to(px(35.7656),py(13.9453))
+        d:line_to(px(35.7656),py(30.186))
+        d:bezier_curve(px(35.7656),py(31.9982),px(34.2966),py(33.4673),px(32.4844),py(33.4673))
+        d:line_to(px(9.51561),py(33.4673))
+        d:bezier_curve(px(7.70343),py(33.4673),px(6.23438),py(31.9982),px(6.23438),py(30.186))
+        d:line_to(px(6.23438),py(13.9453))
+        d:draw_stop()
+        paint(d.text,"FFFFFF")
+        vstroke({17.7188,28.5469,17.90081,28.61514,18.39547,28.77788,19.12572,28.97212,20.01448,29.13486,20.9847,29.2031,21.95814,29.13486,22.8545,28.97212,23.59379,28.77788,24.09602,28.61514,24.2812,28.5469},bg,1.64062)
+        vstroke({15.7492,20.3455,15.7492,22.9705},bg,2.62498)
+        vstroke({26.2492,20.3455,26.2492,22.9705},bg,2.62498)
+        return
+    end
     box(x-r,y-r,2*r,2*r,r*.52,bg)
     box(x-r+1,y-r+1,2*r-2,r*.78,r*.45,"FFFFFF",.14,1.2)
     outline(x-r,y-r,2*r,2*r,r*.52,"FFFFFF",.24,.8)

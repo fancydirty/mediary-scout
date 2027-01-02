@@ -700,7 +700,7 @@ export async function saveJsonSource(
   const result = await provider.search({ keyword, ...(mediaContext ? { mediaContext } : {}), ...(episode ? { episode } : {}) });
   const observation = result.searches![0]!;
   if (observation.status === "skipped") return { ok: false, message: "测试条件不符合定义，请核对作品类型、编号和季集。" };
-  const matched = [...new Set(result.candidates.flatMap(c => c.type === "manual" ? [] : [c.type]))];
+  const matched = [...new Set(result.candidates.flatMap(c => c.type === "manual" || c.type === "pikpak" ? [] : [c.type]))];
   const check = { sourceId: id, media: { ...observation, matched } };
   const requiredChannels = channels ?? (opts?.test ? [] : definition.channels);
   const partialAllowed = canAcceptPartialInstall(check.media, requiredChannels, prior);

@@ -14,6 +14,8 @@ import { createProtectedPan115CookieStorageExecutorFromEnv } from "./pan115-stor
 import { Pan123Client } from "./pan123-client.js";
 import type { Pan123Credential } from "./pan123-client.js";
 import { Pan123StorageExecutor } from "./pan123-storage-executor.js";
+import { PikPakClient, type PikPakRotation, type PikPakTokens } from "./pikpak-client.js";
+import { PikPakStorageExecutor } from "./pikpak-storage-executor.js";
 import type { StorageExecutor } from "./ports.js";
 import { QuarkCookieClient, UC_PROFILE } from "./quark-cookie-client.js";
 import { QuarkStorageExecutor } from "./quark-storage-executor.js";
@@ -38,6 +40,7 @@ export function createExecutorForBrand(input: {
    *  天翼 session 自愈轮换 sessionKey/accessToken). */
   onCredentialRefresh?: (creds: unknown) => void | Promise<void>;
   rotateGuangYa?: GuangYaRotation;
+  rotatePikPak?: PikPakRotation;
 }): StorageExecutor {
   if (input.provider === "pan115") {
     const cookie = input.cookie ?? "";
@@ -87,6 +90,16 @@ export function createExecutorForBrand(input: {
       client: new GuangYaClient({ ...clientOptions, ...(input.rotateGuangYa && { rotate: input.rotateGuangYa }) }),
       writeScopeDirectoryIds: input.scopeCids,
     });
+  }
+  if (input.provider === "pikpak") {
+    const c = (input.credential ?? {}) as Partial<PikPakTokens>;
+    const client = new PikPakClient({
+      accessToken: c.accessToken ?? "", refreshToken: c.refreshToken ?? "",
+      ...(input.env?.PIKPAK_CLIENT_ID && { clientId: input.env.PIKPAK_CLIENT_ID }),
+      ...(input.rotatePikPak && { rotate: input.rotatePikPak }),
+      ...(input.onCredentialRefresh && { onTokensRefreshed: input.onCredentialRefresh }),
+    });
+    return new PikPakStorageExecutor({ client, writeScopeDirectoryIds: input.scopeCids });
   }
   if (input.provider === "pan123") {
     const c = (input.credential ?? {}) as Partial<Pan123Credential>;

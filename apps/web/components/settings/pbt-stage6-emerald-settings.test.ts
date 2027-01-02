@@ -218,7 +218,7 @@ describe("request-time settings surface", () => {
     expect(html).not.toMatch(/<article|测试连接|解绑|已连接 [0-9]|已用 [0-9]|选择网盘品牌|空间紧张/);
   });
 
-  it("supports an empty library, an environment-only 115 and six independent brands", async () => {
+  it("supports an empty library, an environment-only 115 and seven independent brands", async () => {
     const tabs = await serverTabs("standalone");
     state.drives.mockResolvedValue([]);
     const empty = await markup(tabs.props.drives);
@@ -230,12 +230,14 @@ describe("request-time settings surface", () => {
     expect(envOnly).toContain("115 网盘");
     expect(envOnly).toContain("来自环境变量");
     expect(envOnly).not.toMatch(/选择用来保存影片|测试连接|解绑/);
-    const providers = ["pan115", "quark", "uc", "pan123", "tianyi", "guangya"];
+    const providers = ["pan115", "quark", "uc", "pan123", "tianyi", "guangya", "pikpak"];
     const rows = providers.map((provider, index) => ({ id: "D-" + index, provider, providerUid: "9972134" + index,
-      status: "active", provisioned: true, space: index === 0 ? null : { totalBytes: 1000, usedBytes: [0, 0, 850, 851, 1000, 1250][index] } }));
+      status: "active", provisioned: true, space: index === 0 ? null : provider === "pikpak" ? { totalBytes: -1, usedBytes: 1024 }
+        : { totalBytes: 1000, usedBytes: [0, 0, 850, 851, 1000, 1250][index] } }));
     state.drives.mockResolvedValue(rows);
     const all = await markup(tabs.props.drives);
-    expect(all.match(/class="drive-line"/g)).toHaveLength(6);
+    expect(all.match(/class="drive-line"/g)).toHaveLength(providers.length);
+    expect(all).toContain("容量不限");
     for (const row of rows) {
       expect(all).not.toContain(row.providerUid);
       expect(all).toContain('src="/brands/' + row.provider + '.svg"');
@@ -245,16 +247,20 @@ describe("request-time settings surface", () => {
     expect(all).toContain('aria-valuenow="0"');
     expect(all).toContain('aria-valuenow="85"');
     const driveRows = [...all.matchAll(/<button[^>]+class="drive-line"[^>]*>(.*?)<\/button>/g)].map(m => m[1]!);
-    expect(driveRows).toHaveLength(6);
+    expect(driveRows).toHaveLength(providers.length);
     expect(driveRows.map(row => ["就绪", "空间紧张", "空间已满"].filter(status => row.includes(status)))).toEqual([
-      ["就绪"], ["就绪"], ["空间紧张"], ["空间紧张"], ["空间已满"], ["空间已满"],
+      ["就绪"], ["就绪"], ["空间紧张"], ["空间紧张"], ["空间已满"], ["空间已满"], ["就绪"],
     ]);
     expect(all).toContain("容量暂不可用");
     expect(all).not.toContain("来自环境变量");
     const repo = state.repo!;
     await repo.tryUnbindConnectedStorage(accountId, "stage6");
-    await repo.upsertConnectedStorage({ id: "nonmagnet", accountId, provider: "uc", providerUid: "uc123", payload: {}, createdAt: "2026-01-01" });
     state.env115 = false;
+    await repo.upsertConnectedStorage({ id: "magnet", accountId, provider: "pikpak", providerUid: "pk123", payload: {}, createdAt: "2026-01-01" });
+    state.drives.mockResolvedValue([rows.at(-1)]);
+    expect(await markup(tabs.props.drives)).toContain("Prowlarr");
+    await repo.tryUnbindConnectedStorage(accountId, "magnet");
+    await repo.upsertConnectedStorage({ id: "nonmagnet", accountId, provider: "uc", providerUid: "uc123", payload: {}, createdAt: "2026-01-01" });
     state.drives.mockResolvedValue([rows[2]]);
     expect(await markup(tabs.props.drives)).not.toContain("Prowlarr");
   });

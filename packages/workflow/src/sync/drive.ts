@@ -1,7 +1,7 @@
 import type { SyncEnvelope } from "./codec.js";
 import { canonicalJsonStringify } from "./json.js";
 
-const SYNC_DRIVE_PROVIDERS = ["115", "123", "quark", "uc", "guangya", "tianyi"] as const;
+const SYNC_DRIVE_PROVIDERS = ["115", "123", "quark", "uc", "guangya", "tianyi", "pikpak"] as const;
 export type SyncDriveProvider = typeof SYNC_DRIVE_PROVIDERS[number];
 export const isSyncDriveProvider = (provider: string): provider is SyncDriveProvider =>
   (SYNC_DRIVE_PROVIDERS as readonly string[]).includes(provider);
@@ -45,11 +45,23 @@ function cookieCredentialForSync(parsed: object): string {
 
 /** Sanitizes an explicitly opted-in credential. Deciding whether to sync it is the adapter's job. */
 export function sanitizeCredentialForSync(provider: SyncDriveProvider, raw: string): string {
-  if (provider !== "quark" && provider !== "uc" && provider !== "tianyi") return raw;
-  if (provider !== "tianyi" && !/^[{[\"]/.test(raw.trimStart())) return stripStreamCookie(raw);
+  if (provider !== "quark" && provider !== "uc" && provider !== "tianyi" && provider !== "pikpak") return raw;
+  if ((provider === "quark" || provider === "uc") && !/^[{[\"]/.test(raw.trimStart())) return stripStreamCookie(raw);
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { throw new TypeError("Invalid sync credential JSON"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError("Expected a sync credential object");
+  if (provider === "pikpak") {
+    // Only the encrypted drive record carries the pair for a host handoff.
+    // Never copy a device grant, verifier, id_token or incidental login data.
+    const { accessToken, refreshToken, meta } = parsed as { accessToken?: unknown; refreshToken?: unknown; meta?: { credentialEpoch?: unknown } };
+    if (typeof accessToken !== "string" || typeof refreshToken !== "string" ||
+        !accessToken.trim() || !refreshToken.trim() || /[\r\n\0]/.test(accessToken + refreshToken)) {
+      throw new TypeError("Invalid PikPak credential");
+    }
+    const epoch = meta?.credentialEpoch;
+    return canonicalJsonStringify({ accessToken, refreshToken,
+      ...(typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0 && { meta: { credentialEpoch: epoch } }) });
+  }
   if (provider !== "tianyi") return cookieCredentialForSync(parsed);
   function scrub(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(scrub);

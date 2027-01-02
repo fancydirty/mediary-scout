@@ -76,7 +76,7 @@ export function withStorageRunId<T>(runId: string | undefined, fn: () => T): T {
   return runId ? storageRunContext.run(runId, fn) : fn();
 }
 
-/** Fence every side-effecting method on the existing six-drive interface.
+/** Fence every side-effecting method on the drive interface.
  * Calls stay bound to their real class instance, including cleanup budgets. */
 export function guardedStorage<T extends StorageExecutor>(storage: T, repo: WorkflowRepository | null, boundRunId?: string) {
   const service = managedFor(repo);

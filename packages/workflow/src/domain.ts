@@ -58,7 +58,7 @@ export type WorkflowStatus =
    *  releases, but NOT queued/running — the worker never claims it and it is not an
    *  "active" run (see isActiveWorkflowStatus). The air-time gate runs the agent. */
   | "reserved";
-export type ResourceType = "115" | "magnet" | "manual" | "quark" | "uc" | "tianyi" | "123" | "guangya";
+export type ResourceType = "115" | "magnet" | "manual" | "quark" | "uc" | "tianyi" | "123" | "guangya" | "pikpak";
 export type TransferStatus = "succeeded" | "failed" | "no_target_change";
 export type Confidence = "low" | "medium" | "high";
 
@@ -303,6 +303,8 @@ export interface TransferAttempt {
 
 export interface VerifiedFile {
   id: string;
+  /** Provider content hash, e.g. PikPak GCID, not a whole-file SHA-1. */
+  hash?: string;
   storageDirectoryId: string;
   name: string;
   sizeBytes: number;
@@ -560,6 +562,7 @@ export interface AcquisitionSeasonScope {
 /** A file in a (recursively listed) provider package tree: path + handle + size. */
 export interface PackageTreeFile {
   path: string;
+  hash?: string;
   providerFileId: string;
   sizeBytes: number;
 }
@@ -1122,6 +1125,10 @@ export function formatDriveSpaceSummary(
   badgeText: string;
   agentText: string;
 } {
+  if (space?.totalBytes === -1 && Number.isFinite(space.usedBytes) && space.usedBytes >= 0) {
+    const text = `已用 ${formatByteSize(space.usedBytes)}（不限容量）`;
+    return { remainingBytes: null, overQuota: false, badgeText: text, agentText: text };
+  }
   if (!space || !Number.isFinite(space.totalBytes) || !Number.isFinite(space.usedBytes) || space.totalBytes <= 0) {
     return {
       remainingBytes: null,

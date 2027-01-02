@@ -19,7 +19,8 @@ const SYSTEMIC_PATTERNS: RegExp[] = [
   // Native offline resource failures are candidate-local. Only an explicit
   // cleanup failure is systemic because continuing could allow a late task to
   // land alongside another candidate.
-  /PAN123_OFFLINE_CLEANUP_FAILED/,
+  /(?:PAN123|PIKPAK)_OFFLINE_CLEANUP_FAILED|PIKPAK_SUBMISSION_UNCONFIRMED/,
+  /PIKPAK_API_FAILED: HTTP (?:429|403 insufficient_scope|503 service_unavailable)/,
   /(?:云下载|离线下载).*(?:配额|额度|VIP|会员)|(?:配额|额度|VIP|会员).*(?:云下载|离线下载)/i,
   /登录|重新登陆|未登录|登陆超时|登录超时/,
   /PAN115_AUTH|AUTH_FAILED|未授权|鉴权/i,

@@ -170,7 +170,7 @@ describe("Cue single approval", () => {
     expect(queue).not.toHaveBeenCalled();
   });
 
-  it.each(["pan115", "quark", "uc", "guangya", "pan123", "tianyi"] as const)(
+  it.each(["pan115", "quark", "uc", "guangya", "pan123", "tianyi", "pikpak"] as const)(
     "never accepts a model-picked %s drive without an independent selection in the current request", async provider => {
       const storageId = "local-drive";
       await repo.upsertConnectedStorage({ accountId, provider, id: storageId, providerUid: "owner", payload: {},

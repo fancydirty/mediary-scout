@@ -4,6 +4,17 @@ import { linkTarget, openAllowedExternal } from "./external-links.js";
 describe("linkTarget external player scheme whitelist & security", () => {
   const origin = "http://127.0.0.1:43210";
 
+  it("opens only the approved HTTPS PikPak OAuth origins in the system browser", async () => {
+    const open = vi.fn();
+    for (const host of ["user.mypikpak.com", "mypikpak.com", "pikpak.ai"]) {
+      await openAllowedExternal(`https://${host}/drive/auth-center`, false, open, vi.fn());
+      for (const bad of [`https://${host}.invalid`, `http://${host}`, `https://u@${host}`, `https://${host}:444`]) {
+        await openAllowedExternal(bad, false, open, vi.fn());
+      }
+    }
+    expect(open).toHaveBeenCalledTimes(3);
+  });
+
   it("hands off the exact checkout URL once and reports OS failures without disclosing the ticket", async () => {
     const checkout = "https://sync.mediaryscout.app/checkout?plan=year#t=" + "a".repeat(43);
     const open = vi.fn(async (_target: string) => {});

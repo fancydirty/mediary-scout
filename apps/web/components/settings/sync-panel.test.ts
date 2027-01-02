@@ -59,7 +59,7 @@ vi.mock("@radix-ui/react-dialog", async original => ({
 }));
 
 const now = 1_800_000_000_000;
-const drives: AccountView["drives"] = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"].map((provider, i) =>
+const drives: AccountView["drives"] = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi", "pikpak"].map((provider, i) =>
   ({ storageId: "drive-" + i, provider, label: "", mode: i === 4 ? "local_override" : "synced" }));
 const solo: AccountView = { enabled: false, role: "standalone", phase: "standalone", surface: "desktop", online: false,
   serverNow: now, passEnd: null, observedAt: null, lastSuccessAt: null, scope: "scope-hidden", revision: 1, localLabel: "书房电脑",
@@ -367,7 +367,7 @@ describe("v2 account and device controls", () => {
     expect(html.match(/role="tab"/g)).toHaveLength(4);
     for (const text of [
       "接着看", "片库与追更", "Cue 记得你", "客厅电视", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
-      "115", "夸克", "UC", "光鸭", "123", "天翼", "六大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
+      "115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "七大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
     ]) {
       expect(html).toContain(text);
     }
@@ -475,16 +475,16 @@ describe("v2 account and device controls", () => {
       expect(view).not.toMatch(/通行证|付款|开通|续费|¥|设为影院主机/);
     }
   });
-  it("keeps all six choices distinct, including an existing local-only 123 login", () => {
+  it("keeps all seven choices distinct, including an existing local-only 123 login", () => {
     const html = renderToStaticMarkup(createElement(DriveChoices, { drives, modes: {}, disabled: false, choose: vi.fn() }));
     expect(html).not.toContain("<select");
     for (const d of drives) {
       expect(html).toContain('src="/brands/' + d.provider + '.svg"');
     }
-    expect(html.match(/aria-checked="true"/g)).toHaveLength(5);
+    expect(html.match(/aria-checked="true"/g)).toHaveLength(6);
     expect(html.match(/aria-checked="false"/g)).toHaveLength(1);
     expect(html).toMatch(/pan123\.svg.*?仅本机登录.*?aria-checked="false"/);
-    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
+    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
   });
   it.each(drives)("R1 F4 never labels a pending $provider credential local-only or shared", drive => {
     const pending: AccountView = { ...active, drives: [{ ...drive, mode: "local_override", sharePending: true }] };
@@ -619,7 +619,7 @@ describe("v2 account and device controls", () => {
     expect(previewPrompt).toContain("本机已有的片库会先让你预览。");
     expect(renderSwitch({ ...solo, surface: "nas", hasCinema: true, hasLocalLibrary: true })).toContain("请先退出当前步骤并完成合并预览确认。");
   });
-  it("keeps four real seats first with six drives and a ten-day pass, without the order queue row", () => {
+  it("keeps four real seats first with seven drives and a ten-day pass, without the order queue row", () => {
     const state = { ...active, devices: active.devices!.slice(0, 4), orders: [{
       state: "running" as const, key: "job", title: "订单详情", op: "track" as const, since: now, requestedByLabel: null, executorLabel: null,
     }] };

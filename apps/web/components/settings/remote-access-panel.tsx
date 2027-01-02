@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Check, Copy, Globe, Info, Server, Wifi } from "lucide-react";
+import { DIRECT_REDIRECT_PROVIDERS } from "@media-track/workflow/storage-brand-labels";
 import type { TailnetStatus } from "../../lib/tailnet-access";
 import type { RemoteStatus } from "../../lib/remote-access";
 import { copyText } from "../../lib/copy-text";
@@ -20,7 +21,8 @@ const phases = {
 };
 const paths = {
   direct: "设备直连", "peer-relay": "私网设备中继", "private-derp": "自建中继",
-  derp: "公共中继 · 仅四盘直连", unknown: "路径待确认 · 仅四盘直连",
+  derp: `公共中继 · 仅 ${DIRECT_REDIRECT_PROVIDERS.length} 盘直连`,
+  unknown: `路径待确认 · 仅 ${DIRECT_REDIRECT_PROVIDERS.length} 盘直连`,
 };
 
 function phaseLabel(state: State): string {

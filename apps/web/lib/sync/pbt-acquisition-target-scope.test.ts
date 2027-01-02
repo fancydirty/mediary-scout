@@ -26,7 +26,7 @@ vi.mock("@media-track/workflow", async importOriginal => ({
   ...await importOriginal<typeof import("@media-track/workflow")>(),
   probeConnectorManifest: async () => ({
     ok: true,
-    manifest: { capabilities: { media: ["115", "quark", "uc", "guangya", "123", "tianyi"] } },
+    manifest: { capabilities: { media: ["115", "quark", "uc", "guangya", "123", "tianyi", "magnet"] } },
   }),
 }));
 vi.mock("./v2-runtime", async original => ({
@@ -45,7 +45,7 @@ vi.mock("../workflow-runtime", async importOriginal => ({
   getActiveWorkspaceScope: async (storageId?: string) => ({ accountId: state.account!(), connectedStorageId: storageId ?? null }),
 }));
 
-const SIX_PROVIDERS = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"] as const;
+const DRIVE_PROVIDERS = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi", "pikpak"] as const;
 const store = new AsyncLocalStorage<{ repo: SqliteWorkflowRepository; accountId: string }>();
 const cleanup: Array<() => Promise<void>> = [];
 
@@ -53,6 +53,9 @@ const movie = { id: "tmdb_movie_1311031", type: "movie" as const, tmdbId: 131103
 const seriesCandidate = "tmdb_tv_1396_s1";
 
 function fakeCredential(provider: StorageProvider): Record<string, string> {
+  if (provider === "pikpak") return {
+    accessToken: `header.${Buffer.from(JSON.stringify({ sub: "uid_pikpak" })).toString("base64url")}.test`, refreshToken: "tok-r",
+  };
   if (provider === "guangya" || provider === "tianyi") return { accessToken: "tok-a", refreshToken: "tok-r" };
   if (provider === "pan123") return { token: "tok-123" };
   return { cookie: "UID=fake; CID=1" };
@@ -70,7 +73,7 @@ function connectorConfig(providers: readonly string[]) {
         items: [{
           id, origin, baseUrl: origin, networkClass: "private", hasToken: true, enabled: true, rev: 1,
           manifest: { protocol: "mediary-connector", protocolVersion: 1, name: "Home", version: "1.0.0",
-            capabilities: { media: providers.map(p => p === "pan115" ? "115" : p === "pan123" ? "123" : p), subtitles: "none" } },
+            capabilities: { media: providers.map(p => p === "pan115" ? "115" : p === "pan123" ? "123" : p === "pikpak" ? "magnet" : p), subtitles: "none" } },
           createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         }],
       }),
@@ -124,7 +127,7 @@ async function makeHousehold() {
   return { replica };
 }
 
-async function seedSixDrives(repo: SqliteWorkflowRepository, accountId: string, providers: readonly StorageProvider[] = SIX_PROVIDERS) {
+async function seedDrives(repo: SqliteWorkflowRepository, accountId: string, providers: readonly StorageProvider[] = DRIVE_PROVIDERS) {
   const ids: Record<string, string> = {};
   for (const provider of providers) {
     const id = `cs_${provider}_${randomUUID().slice(0, 6)}`;
@@ -142,7 +145,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
   it("P4 desktop repair reaches the host once through an automatic ticket and never writes viewer inventory", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机"), viewer = replica("观影端");
-    const ids = await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    const ids = await seedDrives(host.repo, host.accountId, ["pan115", "uc"]);
     const now = new Date().toISOString();
     const season = movieAnchorSeason({ titleId: movie.id, qualityPreference: "4K", storageDirectoryId: "original" });
     await host.repo.saveWorkflowRunSnapshot({
@@ -177,15 +180,15 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     expect(copy).toMatchObject({ fileIds: ["old"], fileStatus: "missing_on_drive" });
   });
 
-  it("keeps auto viewer acquisitions unpinned (multi-drive) while explicit drives pin exact target across all six brands", async () => {
+  it("keeps auto viewer acquisitions unpinned (multi-drive) while explicit drives pin exact target across all seven brands", async () => {
     await fc.assert(fc.asyncProperty(
-      fc.constantFrom(...SIX_PROVIDERS),
+      fc.constantFrom(...DRIVE_PROVIDERS),
       fc.constantFrom("auto", "explicit") as fc.Arbitrary<"auto" | "explicit">,
       async (provider, mode) => {
         const { replica } = await makeHousehold();
         const host = replica("主机");
         const viewer = replica("观影端");
-        const driveIds = await seedSixDrives(host.repo, host.accountId);
+        const driveIds = await seedDrives(host.repo, host.accountId);
         void driveIds;
         expect(await host.run(() => host.start())).toMatchObject({ role: "host", enabled: true });
         await host.cycle();
@@ -214,13 +217,13 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
           expect(pinned).toBe(hostDrive.id);
         }
       },
-    ), { numRuns: 12, examples: SIX_PROVIDERS.flatMap(p => [[p, "auto"], [p, "explicit"]] as [StorageProvider, "auto" | "explicit"][]) });
+    ), { numRuns: DRIVE_PROVIDERS.length * 2, examples: DRIVE_PROVIDERS.flatMap(p => [[p, "auto"], [p, "explicit"]] as [StorageProvider, "auto" | "explicit"][]) });
   });
 
   it("re-selects an active routing carrier when the default drive is frozen on the host for auto mode, and refuses frozen explicit drives", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
-    const driveIds = await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    const driveIds = await seedDrives(host.repo, host.accountId, ["pan115", "uc"]);
     // Freeze pan115 (first/default drive), keep uc active.
     await host.repo.setConnectedStorageStatus(driveIds.pan115!, "frozen", "expired", new Date().toISOString());
 
@@ -259,7 +262,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     const v1 = replica("观影一");
     const v2 = replica("观影二");
     const v3 = replica("观影三");
-    await seedSixDrives(host.repo, host.accountId, ["pan115", "quark"]);
+    await seedDrives(host.repo, host.accountId, ["pan115", "quark"]);
     expect(await host.run(() => host.start())).toMatchObject({ role: "host", enabled: true });
     await host.cycle();
     await v1.join(); await v1.cycle();
@@ -322,7 +325,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
   it("does not inherit a browsing workspace or first storage in executeCueAction or channel turns when unspecified", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
-    const ids = await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    const ids = await seedDrives(host.repo, host.accountId, ["pan115", "uc"]);
     await host.repo.setAccountSetting(host.accountId, "llm_base_url", "https://llm.example/v1");
     await host.repo.setAccountSetting(host.accountId, "llm_model_id", "fixture");
     await host.repo.setAccountSetting(host.accountId, "llm_api_key", "key");
@@ -344,7 +347,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
       expectedStorage?: string,
     ) => {
       const target = replica(`通道-${channel}`);
-      const targetIds = await seedSixDrives(target.repo, target.accountId, ["pan115", "uc"]);
+      const targetIds = await seedDrives(target.repo, target.accountId, ["pan115", "uc"]);
       await target.repo.setAccountSetting(target.accountId, "llm_base_url", "https://llm.example/v1");
       await target.repo.setAccountSetting(target.accountId, "llm_model_id", "fixture");
       await target.repo.setAccountSetting(target.accountId, "llm_api_key", "key");
@@ -436,7 +439,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
   it("reconciles existing tickets across drives by requestId/requestedBy, scopes cross-drive dedup to auto, and indexes active titles", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
-    await seedSixDrives(host.repo, host.accountId, ["pan115", "quark"]);
+    await seedDrives(host.repo, host.accountId, ["pan115", "quark"]);
     expect(await host.run(() => host.start())).toMatchObject({ role: "host", enabled: true });
     await host.cycle();
     const rawCfg = JSON.parse((await host.repo.getAccountSetting(host.accountId, SYNC_LOCAL_CONFIG_KEY)) ?? "{}");
@@ -643,7 +646,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
   it("refuses ambiguous multi-drive replace_source and keeps workspace scope for replace_source while keeping auto direct-action scope consistent", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
-    const ids = await seedSixDrives(host.repo, host.accountId, ["pan115", "quark"]);
+    const ids = await seedDrives(host.repo, host.accountId, ["pan115", "quark"]);
     const createdAt = new Date().toISOString();
     // Same movie tracked on both pan115 and quark.
     for (const [storageId, fileId] of [[ids.pan115!, "f1"], [ids.quark!, "f2"]] as const) {
@@ -721,7 +724,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
   it("B2: negotiates orderScopeVersion via lease/patrol across host epochs and falls back safely when unnegotiated", async () => {
     const { replica } = await makeHousehold();
     const host = replica("主机");
-    await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    await seedDrives(host.repo, host.accountId, ["pan115", "uc"]);
     expect(await host.run(() => host.start())).toMatchObject({ role: "host", enabled: true });
     await host.cycle();
     const rawCfg = JSON.parse((await host.repo.getAccountSetting(host.accountId, SYNC_LOCAL_CONFIG_KEY)) ?? "{}");
@@ -894,7 +897,7 @@ describe("R4.03 acquisition targetMode scope across transport and execution", ()
     const { replica } = await makeHousehold();
     const host = replica("主机");
     const viewer = replica("观影端");
-    const ids = await seedSixDrives(host.repo, host.accountId, ["pan115", "uc"]);
+    const ids = await seedDrives(host.repo, host.accountId, ["pan115", "uc"]);
     expect(await host.run(() => host.start())).toMatchObject({ role: "host", enabled: true });
     await host.cycle();
     await viewer.join();

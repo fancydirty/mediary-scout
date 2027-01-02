@@ -187,7 +187,7 @@ async function SettingsModeContent({ children }: { children: React.ReactNode }) 
   return (
     <><header><h1>设置</h1></header><div className="m2-card">
       <p className="m-0 text-sm leading-relaxed text-[var(--m2-ink-2)]">
-        这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼、配大模型
+        这是只读演示站，不提供网盘连接、登录与任何写入设置。想真正使用（连 夸克/UC/115/光鸭/123/天翼/PikPak、配大模型
         Key、自定义画质与通知）请{" "}
         <a
           href="https://github.com/fancydirty/mediary-scout"
@@ -388,7 +388,8 @@ async function DriveSection() {
     return [{
       id: settingsDriveId(drive.id, drive.providerUid), provider: drive.provider,
       account: maskProviderUid(drive.providerUid) || "已绑定账号",
-      capacity: known ? formatByteSize(space.usedBytes) + " / " + formatByteSize(space.totalBytes) : "容量暂不可用",
+      capacity: known ? formatByteSize(space.usedBytes) + " / " + formatByteSize(space.totalBytes)
+        : space?.totalBytes === -1 ? `已用 ${formatByteSize(space.usedBytes)} · 容量不限` : "容量暂不可用",
       percent: known ? Math.min(100, space.usedBytes / space.totalBytes * 100) : null,
       frozen: drive.status === "frozen", provisioned: drive.provisioned,
     }];

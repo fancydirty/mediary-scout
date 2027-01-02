@@ -36,15 +36,16 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
     ).toBeNull();
   });
 
-  it("verifies item/account/copy ownership, live-tree fallback, missing-file 404, and remote proxy-only 403", async () => {
+  it.each(["pan115", "pikpak"])("%s verifies item/account/copy ownership, live-tree fallback, missing-file 404, and remote proxy-only 403", async provider => {
+    const storageId = "cs_" + provider;
     const repo = new InMemoryWorkflowRepository();
     await repo.upsertConnectedStorage({
-      id: "cs_115",
+      id: storageId,
       accountId: DEFAULT_ACCOUNT_ID,
-      provider: "pan115",
-      providerUid: "u115",
-      label: "115网盘",
-      payload: { cookie: "UID=1" },
+      provider,
+      providerUid: "user",
+      label: provider === "pikpak" ? "PikPak 网盘" : "115网盘",
+      payload: provider === "pikpak" ? { accessToken: "test", refreshToken: "refresh" } : { cookie: "UID=1" },
       createdAt: "2026-12-01T00:00:00.000Z",
     });
     await repo.upsertConnectedStorage({
@@ -59,7 +60,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
 
     await repo.saveWorkflowRunSnapshot({
       accountId: DEFAULT_ACCOUNT_ID,
-      connectedStorageId: "cs_115",
+      connectedStorageId: storageId,
       title: {
         id: "tmdb_anime_14223",
         tmdbId: 14223,
@@ -121,7 +122,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
       {
         trackedSeasonId: "tmdb_anime_14223_s1",
         episodeCode: "S01E01",
-        storageId: "cs_115",
+        storageId,
         fileIds: ["180000000000000001"],
         sizeBytes: 1_200_000_000,
         quality: "1080p",
@@ -134,7 +135,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
       {
         trackedSeasonId: "tmdb_anime_14223_s1",
         episodeCode: "S01E02",
-        storageId: "cs_115",
+        storageId,
         fileIds: ["180000000000000002"],
         sizeBytes: 1_200_000_000,
         quality: "1080p",
@@ -164,7 +165,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
         return {
           url: `https://cdn.example/${storage.id}/${fileId}`,
           headers: {},
-          supportsRedirect: storage.provider === "pan115",
+          supportsRedirect: storage.provider === provider,
         };
       },
       listDirectoryTree: async () => [
@@ -177,7 +178,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
     const boundOk = await resolveDriveSubtitleForWebPlayer({
       accountId: DEFAULT_ACCOUNT_ID,
       itemId: "ep_an_14223_1_1",
-      storageId: "cs_115",
+      storageId,
       videoFileId: "180000000000000001",
       subFileId: "180000000000000011",
       ctx,
@@ -189,7 +190,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
     const liveOk = await resolveDriveSubtitleForWebPlayer({
       accountId: DEFAULT_ACCOUNT_ID,
       itemId: "ep_an_14223_1_2",
-      storageId: "cs_115",
+      storageId,
       videoFileId: "180000000000000002",
       subFileId: "180000000000000022",
       ctx,
@@ -202,7 +203,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
       await resolveDriveSubtitleForWebPlayer({
         accountId: "acct_intruder",
         itemId: "ep_an_14223_1_1",
-        storageId: "cs_115",
+        storageId,
         videoFileId: "180000000000000001",
         subFileId: "180000000000000011",
         ctx,
@@ -214,7 +215,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
       await resolveDriveSubtitleForWebPlayer({
         accountId: DEFAULT_ACCOUNT_ID,
         itemId: "ep_an_14223_1_1",
-        storageId: "cs_115",
+        storageId,
         videoFileId: "180000000000000001",
         subFileId: "180000000000000022", // belongs to E02, NOT E01!
         ctx,
@@ -253,7 +254,7 @@ describe("drive-subtitle-web — dsub_ codec & resolveDriveSubtitleForWebPlayer 
       await resolveDriveSubtitleForWebPlayer({
         accountId: DEFAULT_ACCOUNT_ID,
         itemId: "ep_an_14223_1_1",
-        storageId: "cs_115",
+        storageId,
         videoFileId: "180000000000000001",
         subFileId: "180000000000000011",
         ctx,

@@ -12,7 +12,7 @@ import { Button } from "./ui/button";
 
 const services = {
   assrt: { label: "assrt Token", url: "https://secure.assrt.net/user/register.xml", site: "assrt.net",
-    hint: "自动查找中文字幕，六个网盘都可使用。", save: saveAssrtTokenAction, clear: clearAssrtTokenAction },
+    hint: "自动查找中文字幕，所有已连接的网盘都可使用。", save: saveAssrtTokenAction, clear: clearAssrtTokenAction },
   subdl: { label: "SubDL API Key", url: "https://subdl.com/panel/api", site: "SubDL",
     hint: "按 TMDB 编号匹配字幕，可与射手网同时使用。", save: saveSubdlApiKeyAction, clear: clearSubdlApiKeyAction },
   tmdb: { label: "TMDB API Read Token", url: "https://www.themoviedb.org/settings/api", site: "TMDB",
