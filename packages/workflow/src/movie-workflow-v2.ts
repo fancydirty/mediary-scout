@@ -133,6 +133,7 @@ export async function runMovieAcquisitionV2(
     target: {
       kind: "movie",
       title: request.title.title,
+      ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
       aliases: request.title.aliases,
       year: request.title.year ?? 0,
       qualityPreference: "4K",

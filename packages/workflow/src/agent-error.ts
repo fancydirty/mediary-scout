@@ -1,5 +1,6 @@
 import {
   extractHttpStatus,
+  HARD_QUOTA_TEXT_PATTERNS,
   nodeCarriesHttpStatusShape,
   normalizedErrorText,
   RATE_LIMIT_TEXT_PATTERNS as LLM_RATE_LIMIT_PATTERNS,
@@ -46,6 +47,9 @@ export const LLM_AUTH_GUIDANCE =
  */
 export const LLM_RATE_LIMIT_GUIDANCE =
   "AI 模型请求被限流（429），不是网盘故障。请稍后重试或降低同时处理数；若反复出现，主机用户请到 设置 → 影伴与模型 → 模型中心 检查模型渠道的额度，成员请联系影院主机。";
+
+export const LLM_QUOTA_GUIDANCE =
+  "AI 模型服务余额或配额不足（402），不是网盘空间或会员故障。主机用户请到「设置 → 影伴与模型 → 模型中心」为当前模型渠道充值、检查令牌额度或切换其他模型；成员请联系影院主机。";
 
 // LLM-SPECIFIC auth markers (case-insensitive). Deliberately NOT the bare numeric
 // "401"/"403" substrings — those over-match netdisk (brand) auth errors whose
@@ -179,9 +183,35 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
 // 方向 —— 与 BRAND_*_MARKERS 同款短路教训。
 const NON_LLM_UPSTREAM_MARKERS = [
   ...BRAND_AUTH_MARKERS, ...BRAND_RATE_LIMIT_MARKERS,
+  "云下载", "离线下载", "离线配额", "空间不足", "容量不足", "容量已满",
+  "syncpaymentrequirederror", "synchttperror",
   "prowlarr", "resource_source_fault:", "connector_", "discoveryendpointerror",
   "source_bad_response", "source_request_error", "sourceprotocolerror", "sourcerequesterror", "tmdbhttperror",
 ];
+
+/**
+ * True if `error` (or anything in its `cause` chain) is an LLM hard quota /
+ * billing exhaustion failure (HTTP 402, `insufficient_quota`, `Insufficient Balance`,
+ * `Insufficient credits`, NewAPI/OneAPI token quota exhausted, etc.).
+ * Short-circuits to false when any chain node carries a netdisk/search/Sync marker.
+ */
+export function isLlmQuotaError(error: unknown, depth = 0): boolean {
+  if (error === null || error === undefined || depth > 5) {
+    return false;
+  }
+  if (hasNonLlmUpstreamCause(error)) {
+    return false;
+  }
+  if (reportedHttpStatus(error) === 402) {
+    return true;
+  }
+  const msg = normalizedErrorText(error);
+  if (HARD_QUOTA_TEXT_PATTERNS.some((pattern) => msg.includes(pattern))) {
+    return true;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  return cause === undefined ? false : isLlmQuotaError(cause, depth + 1);
+}
 
 /** Brand and source markers short-circuit LLM classification on any cause-chain node. */
 function isNonLlmUpstreamError(error: unknown): boolean {
@@ -285,6 +315,9 @@ export function isLlmHttpStatusError(error: unknown, depth = 0): boolean {
  * logs keep the raw detail.
  */
 export function describeAgentRunError(error: unknown): string {
+  if (isLlmQuotaError(error)) {
+    return LLM_QUOTA_GUIDANCE;
+  }
   if (isLlmAuthError(error)) {
     return LLM_AUTH_GUIDANCE;
   }

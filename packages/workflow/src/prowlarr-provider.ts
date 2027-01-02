@@ -45,6 +45,162 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 // Prowlarr's interactive search treats -2 as all torrent indexers. Without a
 // selection even an instance with no available indexers returns HTTP 200 [].
 const torrentIndexers = "-2";
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const LATIN_RE = /[A-Za-z]/;
+const MAX_SUPPLEMENTAL_QUERY_LENGTH = 256;
+
+function parseChineseOrArabicPositiveInt(raw: string): number | null {
+  const s = raw.trim();
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  const digitOf: Record<string, number> = {
+    零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  };
+  if (!s.includes("十") && !s.includes("百")) {
+    let acc = 0;
+    for (const ch of s) {
+      const d = digitOf[ch];
+      if (d === undefined) return null;
+      acc = acc * 10 + d;
+    }
+    return acc > 0 ? acc : null;
+  }
+  let total = 0;
+  let current = 0;
+  for (const ch of s) {
+    if (ch === "百") {
+      total += (current || 1) * 100;
+      current = 0;
+    } else if (ch === "十") {
+      total += (current || 1) * 10;
+      current = 0;
+    } else {
+      const d = digitOf[ch];
+      if (d === undefined) return null;
+      current = d;
+    }
+  }
+  total += current;
+  return total > 0 ? total : null;
+}
+
+export function buildSupplementalProwlarrQuery(input: ResourceSearchInput): string | null {
+  const keyword = input.keyword.trim();
+  if (!keyword || !CJK_RE.test(keyword)) return null;
+  const rawOriginal = input.originalTitle?.trim();
+  if (!rawOriginal || !LATIN_RE.test(rawOriginal) || /[\p{Cc}\uD800-\uDFFF]/u.test(rawOriginal)) {
+    return null;
+  }
+  const baseOriginal = rawOriginal
+    .normalize("NFKC")
+    .replace(/\s*[:：/]+\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!baseOriginal || !LATIN_RE.test(baseOriginal)) return null;
+
+  const normKeyword = keyword
+    .normalize("NFKC")
+    .replace(/\s*[:：/]+\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  const normRawKeyword = keyword.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  const normOriginal = baseOriginal.toLowerCase();
+  const normRawOriginal = rawOriginal.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  if (
+    normOriginal === normKeyword ||
+    normRawOriginal === normRawKeyword ||
+    normKeyword.includes(normOriginal) ||
+    normRawKeyword.includes(normRawOriginal)
+  ) {
+    return null;
+  }
+
+  const tokens: string[] = [];
+  const enSeMatch = /(?:^|[^A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:-?E?(\d{1,4}))?(?![A-Za-z0-9])/i.exec(keyword);
+  if (enSeMatch) {
+    const s = String(Number(enSeMatch[1])).padStart(2, "0");
+    const e1 = String(Number(enSeMatch[2])).padStart(2, "0");
+    const seToken = enSeMatch[3]
+      ? `S${s}E${e1}-E${String(Number(enSeMatch[3])).padStart(2, "0")}`
+      : `S${s}E${e1}`;
+    if (!new RegExp(`\\b${seToken.replace("-", "\\-")}\\b`, "i").test(baseOriginal)) {
+      tokens.push(seToken);
+    }
+  } else {
+    const enSMatch = /(?:^|[^A-Za-z0-9])S(\d{1,2})(?![A-Za-z0-9])/i.exec(keyword);
+    const zhSMatch = /第\s*([0-9零〇一二两三四五六七八九十百]{1,5})\s*季/.exec(keyword);
+    const zhEMatch = /第\s*([0-9零〇一二两三四五六七八九十百]{1,5})\s*[集话話期]/.exec(keyword);
+    const parsedZhSeason = zhSMatch ? parseChineseOrArabicPositiveInt(zhSMatch[1]!) : null;
+    const seasonNum = enSMatch
+      ? Number(enSMatch[1])
+      : parsedZhSeason !== null && parsedZhSeason <= 99
+        ? parsedZhSeason
+        : undefined;
+    const parsedZhEpisode = zhEMatch ? parseChineseOrArabicPositiveInt(zhEMatch[1]!) : null;
+    const episodeNum = parsedZhEpisode !== null && parsedZhEpisode <= 9999 ? parsedZhEpisode : undefined;
+
+    if (episodeNum !== undefined) {
+      const contextSeason =
+        input.mediaContext?.season !== undefined && input.mediaContext.season > 0 && input.mediaContext.season <= 99
+          ? input.mediaContext.season
+          : undefined;
+      const effectiveSeason = seasonNum !== undefined && seasonNum > 0 ? seasonNum : contextSeason;
+      const epToken =
+        effectiveSeason !== undefined
+          ? `S${String(effectiveSeason).padStart(2, "0")}E${String(episodeNum).padStart(2, "0")}`
+          : `E${String(episodeNum).padStart(2, "0")}`;
+      if (!new RegExp(`\\b${epToken}\\b`, "i").test(baseOriginal)) {
+        tokens.push(epToken);
+      }
+    } else if (seasonNum !== undefined && seasonNum > 0 && seasonNum <= 99) {
+      const sToken = `S${String(seasonNum).padStart(2, "0")}`;
+      if (!new RegExp(`\\b${sToken}\\b`, "i").test(baseOriginal)) {
+        tokens.push(sToken);
+      }
+    }
+  }
+
+  const yearMatch = /(?:^|[^0-9A-Za-z])((?:19|20)\d{2})(?![0-9A-Za-z])/.exec(keyword);
+  if (yearMatch) {
+    const year = yearMatch[1]!;
+    if (!baseOriginal.includes(year)) {
+      tokens.push(year);
+    }
+  }
+
+  const assembled = [baseOriginal, ...tokens].join(" ").trim();
+  return assembled.length <= MAX_SUPPLEMENTAL_QUERY_LENGTH
+    ? assembled
+    : assembled.slice(0, MAX_SUPPLEMENTAL_QUERY_LENGTH).trim();
+}
+
+export function interleaveReleases<T>(primary: readonly T[], supplemental: readonly T[]): T[] {
+  const out: T[] = [];
+  const maxLen = Math.max(primary.length, supplemental.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i < primary.length) out.push(primary[i]!);
+    if (i < supplemental.length) out.push(supplemental[i]!);
+  }
+  return out;
+}
+
+function classifyProwlarrFailure(error: unknown): MergedSourceHealth {
+  const failure = error instanceof ProwlarrSearchError ? error : error instanceof DiscoveryEndpointError
+    ? new ProwlarrSearchError(error.reason === "auth_failed" ? "PROWLARR_AUTH_FAILED"
+      : error.reason === "invalid_json" || error.reason === "body_too_large" ? "PROWLARR_BAD_RESPONSE"
+      : "PROWLARR_UNREACHABLE", error.message)
+    : undefined;
+  const protocolError = failure?.code === "PROWLARR_BAD_RESPONSE" || error instanceof SyntaxError;
+  return {
+    status: protocolError ? "protocol_error" : "unreachable",
+    unhealthySources: ["Prowlarr"],
+    errorCode: failure?.code ?? (protocolError ? "PROWLARR_BAD_RESPONSE" : "PROWLARR_UNREACHABLE"),
+    message: failure?.message ?? (protocolError ? "Prowlarr search returned invalid JSON" : "Could not reach Prowlarr or read its response"),
+  };
+}
 
 function readReleases(response: unknown): unknown[] {
   if (!Array.isArray(response) || !response.every(row => isRecord(row) && stringValue(row.protocol).trim())) {
@@ -72,24 +228,39 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     let releases: unknown[] = [];
     let incomplete = false;
     let sourceHealth: MergedSourceHealth = { status: "healthy", unhealthySources: [] };
-    try {
+    let partialFailure: unknown;
+    const supplementalKeyword = buildSupplementalProwlarrQuery(input);
+
+    if (supplementalKeyword === null) {
+      try {
+        const started = Date.now();
+        const { response, inspect } = await this.query(input.keyword);
+        releases = readReleases(response);
+        incomplete = await hasUnavailableIndexers(inspect, started);
+      } catch (error) {
+        sourceHealth = classifyProwlarrFailure(error);
+      }
+    } else {
       const started = Date.now();
-      const { response, inspect } = await this.query(input.keyword);
-      releases = readReleases(response);
-      incomplete = await hasUnavailableIndexers(inspect, started);
-    } catch (error) {
-      const failure = error instanceof ProwlarrSearchError ? error : error instanceof DiscoveryEndpointError
-        ? new ProwlarrSearchError(error.reason === "auth_failed" ? "PROWLARR_AUTH_FAILED"
-          : error.reason === "invalid_json" || error.reason === "body_too_large" ? "PROWLARR_BAD_RESPONSE"
-          : "PROWLARR_UNREACHABLE", error.message)
-        : undefined;
-      const protocolError = failure?.code === "PROWLARR_BAD_RESPONSE" || error instanceof SyntaxError;
-      sourceHealth = {
-        status: protocolError ? "protocol_error" : "unreachable",
-        unhealthySources: ["Prowlarr"],
-        errorCode: failure?.code ?? (protocolError ? "PROWLARR_BAD_RESPONSE" : "PROWLARR_UNREACHABLE"),
-        message: failure?.message ?? (protocolError ? "Prowlarr search returned invalid JSON" : "Could not reach Prowlarr or read its response"),
+      const runLeg = async (kw: string) => {
+        const { response, inspect } = await this.query(kw);
+        return { releases: readReleases(response), inspect };
       };
+      const [primaryRes, supplementalRes] = await Promise.allSettled([
+        runLeg(input.keyword),
+        runLeg(supplementalKeyword),
+      ]);
+      if (primaryRes.status === "fulfilled" && supplementalRes.status === "fulfilled") {
+        releases = interleaveReleases(primaryRes.value.releases, supplementalRes.value.releases);
+        incomplete = await hasUnavailableIndexers(primaryRes.value.inspect, started);
+      } else if (primaryRes.status === "rejected" && supplementalRes.status === "rejected") {
+        sourceHealth = classifyProwlarrFailure(primaryRes.reason);
+      } else {
+        const okLeg = primaryRes.status === "fulfilled" ? primaryRes.value : (supplementalRes as PromiseFulfilledResult<{ releases: unknown[]; inspect: (path: "indexerstatus" | "indexer") => Promise<unknown> }>).value;
+        partialFailure = primaryRes.status === "rejected" ? primaryRes.reason : (supplementalRes as PromiseRejectedResult).reason;
+        releases = okLeg.releases;
+        incomplete = true;
+      }
     }
 
     const guard = createDiscoveryCredentialGuard({ apiKey: this.apiKey });
@@ -103,6 +274,8 @@ export class ProwlarrResourceProvider implements ResourceProvider {
           errorCode: "PROWLARR_BAD_RESPONSE",
           message: "Prowlarr response reflected configured credentials",
         };
+      } else if (partialFailure !== undefined && !facts.length) {
+        sourceHealth = classifyProwlarrFailure(partialFailure);
       } else if (releases.length && !facts.length && !incomplete) {
         sourceHealth = { status: "skipped", reason: "no_magnet", unhealthySources: ["Prowlarr"], errorCode: "PROWLARR_NO_MAGNET" };
       } else if (unsupported || truncated || tainted || incomplete) {
@@ -116,7 +289,7 @@ export class ProwlarrResourceProvider implements ResourceProvider {
     const searches = [discoveryObservation({ sourceId: "prowlarr" }, sourceHealth, facts.length, {
       channels: ["magnet"], ...(sourceHealth.status === "unreachable" || sourceHealth.status === "protocol_error" ? {} : { received: releases.length }),
     })];
-    const snapshotId = createSnapshotId(input.keyword, facts, sourceHealth, input.workflowRunId);
+    const snapshotId = createSnapshotId(input.keyword, facts, sourceHealth, input.workflowRunId, supplementalKeyword);
     const candidates: ResourceCandidate[] = facts.map((fact, index) => ({
       id: `${snapshotId}_candidate_${index + 1}`,
       snapshotId,
@@ -270,10 +443,17 @@ export function createProwlarrResourceProviderFromEnv(
   return new ProwlarrResourceProvider({ baseURL, apiKey });
 }
 
-function createSnapshotId(keyword: string, facts: ProwlarrFact[], sourceHealth: MergedSourceHealth, workflowRunId?: string): string {
+function createSnapshotId(
+  keyword: string,
+  facts: ProwlarrFact[],
+  sourceHealth: MergedSourceHealth,
+  workflowRunId?: string,
+  supplementalKeyword?: string | null,
+): string {
   const material = JSON.stringify({
     workflowRunId: workflowRunId ?? null,
     keyword,
+    ...(supplementalKeyword ? { supplementalKeyword } : {}),
     status: sourceHealth.status,
     errorCode: sourceHealth.errorCode ?? null,
     facts, reason: sourceHealth.reason,

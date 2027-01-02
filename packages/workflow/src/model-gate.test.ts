@@ -761,6 +761,38 @@ describe("probeModelToolCapability", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it("diagnoses HTTP 402 Payment Required / Insufficient Balance without retrying and redacts secrets (#355)", async () => {
+    const fetch402 = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({ error: { message: "Insufficient Balance for sk-secret-402", type: "invalid_request_error" } }),
+        { status: 402 },
+      ),
+    );
+    const res = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "deepseek-chat",
+      apiKey: "sk-secret-402",
+      fetchImpl: fetch402,
+    });
+    expect(fetch402).toHaveBeenCalledOnce();
+    expect(res).toMatchObject({
+      ok: false,
+      reason: "http_402",
+      summary: "模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道：[invalid_request_error] Insufficient Balance for [已隐藏]",
+    });
+
+    const empty402 = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "deepseek-chat",
+      fetchImpl: async () => new Response("", { status: 402 }),
+    });
+    expect(empty402).toMatchObject({
+      ok: false,
+      reason: "http_402",
+      summary: "模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道。",
+    });
+  });
+
   it("detects HTTP 200 { error } fake-success gateway envelopes", async () => {
     const mockFetch: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 503, message: "Upstream provider overloaded" } }), {

@@ -306,6 +306,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
   const target = request.target;
+  const distinctOriginal = distinctTargetOriginal(target);
+  const effectiveAliases = aliasesWithOriginal(target);
   const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
   const single = target.kind === "tv" && season !== undefined && target.missingEpisodes.length === 1
     ? episodePartsFromCode(target.missingEpisodes[0]!) : undefined;
@@ -326,6 +328,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     workflowRunId: request.workflowRunId,
     ...(parsedContext.success ? { mediaContext: parsedContext.data } : {}),
     ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episode: single.episodeNumber } : {}),
+    ...(distinctOriginal ? { originalTitle: distinctOriginal } : {}),
     ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
@@ -434,7 +437,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     need,
     // The agent's search keywords must reference the title — reject genre/year-only
     // fallbacks ("2026 电影") at the tool boundary so they never burn a search.
-    titleTerms: [request.target.title, ...request.target.aliases],
+    titleTerms: [request.target.title, ...effectiveAliases],
     ...(request.searchBudget === undefined ? {} : { searchBudget: request.searchBudget }),
     ...(request.presearchRetryDelayMs === undefined
       ? {}
@@ -1021,11 +1024,27 @@ function stripKind<T extends { kind: unknown }>(target: T): Omit<T, "kind"> {
  *  first-air/release year when it is actually known. A 0 (movie-workflow's
  *  `year ?? 0` for an undated film) or a NaN must NEVER reach the judge — its
  *  「候选标注年份比首播年份早2年及以上判否」 rule would then reject every dated candidate. */
+function distinctTargetOriginal(target: AcquisitionV2Target): string | undefined {
+  const clean = target.originalTitle?.trim();
+  if (!clean) return undefined;
+  return clean.toLowerCase() !== target.title.trim().toLowerCase() ? clean : undefined;
+}
+
+function aliasesWithOriginal(target: AcquisitionV2Target): string[] {
+  const distinct = distinctTargetOriginal(target);
+  if (!distinct) return target.aliases;
+  const lower = distinct.toLowerCase();
+  if (target.aliases.some((alias) => alias.trim().toLowerCase() === lower)) {
+    return target.aliases;
+  }
+  return [...target.aliases, distinct];
+}
+
 function jevTargetOf(target: AcquisitionV2Target): JevJudgeTarget {
   // `typeof` first so the narrowing is real, not a cast asserting what we hope is true.
   const y = target.year;
   const year = typeof y === "number" && Number.isFinite(y) && y > 0 ? y : undefined;
-  const base = { title: target.title, aliases: target.aliases, ...(year === undefined ? {} : { year }) };
+  const base = { title: target.title, aliases: aliasesWithOriginal(target), ...(year === undefined ? {} : { year }) };
   switch (target.kind) {
     case "movie":
       return { kind: "movie", ...base };

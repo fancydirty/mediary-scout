@@ -41,7 +41,7 @@ export interface RunAcquisitionV2WorkflowRequest {
   executor: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
-  title: { name: string; year: number; aliases: string[]; tmdbId: number };
+  title: { name: string; originalTitle?: string; year: number; aliases: string[]; tmdbId: number };
   mediaContext?: VerifiedMediaContext;
   mediaType?: "tv" | "anime";
   metadataProvider?: MetadataProvider;
@@ -206,6 +206,7 @@ export async function runAcquisitionV2Workflow(
     target: {
       kind: "tv",
       title: request.title.name,
+      ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
       aliases: request.title.aliases,
       year: request.title.year,
       seasons: request.seasons.map((season) => season.seasonNumber),

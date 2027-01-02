@@ -12,6 +12,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import type * as DnsModule from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -47,6 +48,154 @@ export const SUBTITLE_DEFAULTS_SETTING_PREFIX = "subtitle_defaults:";
 const SUBTITLE_DOWNLOAD_TIMEOUT_MS = 20_000;
 const MAX_DOWNLOAD_REDIRECT_HOPS = 5;
 const DOWNLOAD_CONCURRENCY = 3; // 3 × 20 MiB max per-file cap = 60 MiB <= 64 MiB cumulative cap
+const ASSRT_MIN_INTERVAL_MS = 350;
+const ASSRT_RETRY_DELAYS_MS = [1_200, 2_800] as const;
+const ASSRT_MAX_RETRY_AFTER_MS = 5_000;
+
+export const ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE =
+  "射手网（Assrt）字幕下载节点触发限流（HTTP 493），请稍等 1–2 分钟后再试，或换用其他字幕来源 / 手动上传本地字幕。";
+export const SUBTITLE_DOWNLOAD_RATE_LIMIT_MESSAGE =
+  "字幕来源下载过于频繁（HTTP 429），请稍后再试，或换用其他字幕来源 / 手动上传本地字幕。";
+
+export function isSubtitleRateLimitError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return (
+    /\bHTTP (?:429|493)\b/i.test(msg) ||
+    msg.includes("字幕下载节点触发限流") ||
+    msg.includes("字幕来源下载过于频繁")
+  );
+}
+
+export function describeSubtitleDownloadError(error: unknown, source?: LocalSubtitleSource): string {
+  const msg = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
+  if (/\bHTTP 493\b/i.test(msg) || msg.includes("字幕下载节点触发限流")) {
+    return ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE;
+  }
+  if (/\bHTTP 429\b/i.test(msg) || msg.includes("字幕来源下载过于频繁")) {
+    return source === "assrt"
+      ? "射手网（Assrt）字幕下载节点触发限流（HTTP 429），请稍等 1–2 分钟后再试，或换用其他字幕来源 / 手动上传本地字幕。"
+      : SUBTITLE_DOWNLOAD_RATE_LIMIT_MESSAGE;
+  }
+  return msg;
+}
+
+export function isAssrtHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.+$/, "");
+  return h === "assrt.net" || h.endsWith(".assrt.net");
+}
+
+let assrtThrottleChain: Promise<void> = Promise.resolve();
+let lastAssrtRequestAt = 0;
+let assrtCooldownUntil = 0;
+
+export function resetAssrtDownloadThrottleForTests(): void {
+  assrtThrottleChain = Promise.resolve();
+  lastAssrtRequestAt = 0;
+  assrtCooldownUntil = 0;
+}
+
+function sleepWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+  errorPrefix = "LOCAL_SUBTITLE_DOWNLOAD_FAILED",
+): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) return Promise.reject(new Error(`${errorPrefix}: download aborted`));
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error(`${errorPrefix}: download aborted`));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error(`${errorPrefix}: download aborted`));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseSubtitleRetryAfterMs(raw: string | string[] | undefined): number | undefined {
+  const header = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  if (!header) return undefined;
+  if (/^\d+$/.test(header)) {
+    return Number(header) * 1_000;
+  }
+  const date = Date.parse(header);
+  if (!Number.isFinite(date)) return undefined;
+  return Math.max(0, date - Date.now());
+}
+
+async function withAssrtHostSlot<T>(
+  options: {
+    minIntervalMs: number;
+    deadlineMs: number;
+    signal?: AbortSignal | undefined;
+    errorPrefix: string;
+  },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = assrtThrottleChain;
+  let release!: () => void;
+  assrtThrottleChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  if (options.signal) {
+    if (options.signal.aborted) {
+      void prev.finally(() => release());
+      throw new Error(`${options.errorPrefix}: download aborted`);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new Error(`${options.errorPrefix}: download aborted`));
+      options.signal!.addEventListener("abort", onAbort, { once: true });
+      void prev.then(
+        () => {
+          options.signal!.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        () => {
+          options.signal!.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      );
+    }).catch((err) => {
+      void prev.finally(() => release());
+      throw err;
+    });
+  } else {
+    await prev;
+  }
+
+  try {
+    if (options.signal?.aborted) {
+      throw new Error(`${options.errorPrefix}: download aborted`);
+    }
+    const now = Date.now();
+    const earliestNext = Math.max(
+      lastAssrtRequestAt > 0 ? lastAssrtRequestAt + options.minIntervalMs : 0,
+      assrtCooldownUntil,
+    );
+    const waitMs = Math.max(0, earliestNext - now);
+    if (waitMs > 0) {
+      if (now + waitMs >= options.deadlineMs) {
+        throw new Error(`${options.errorPrefix}: download timed out`);
+      }
+      await sleepWithSignal(waitMs, options.signal, options.errorPrefix);
+    }
+    if (Date.now() >= options.deadlineMs) {
+      throw new Error(`${options.errorPrefix}: download timed out`);
+    }
+    lastAssrtRequestAt = Date.now();
+    return await fn();
+  } finally {
+    release();
+  }
+}
 
 export function cinemaSubtitlePreferenceAt(envelope: SyncEnvelope<Record<string, unknown>>, file: LocalSubtitle) {
   const p = envelope.payload;
@@ -462,6 +611,9 @@ export async function downloadExternalSubtitleBytes(
     timeoutMs?: number;
     signal?: AbortSignal | undefined;
     source?: LocalSubtitleSource;
+    retryDelaysMs?: readonly number[];
+    minIntervalMs?: number;
+    lookupImpl?: typeof DnsModule.lookup;
   },
 ): Promise<Buffer> {
   if (options.source === "xunlei") {
@@ -473,122 +625,174 @@ export async function downloadExternalSubtitleBytes(
   }
   const maxBytes = options.maxBytes;
   const deadlineMs = Date.now() + (options.timeoutMs ?? SUBTITLE_DOWNLOAD_TIMEOUT_MS);
-  const guardedLookup = createGuardedDnsLookup(errorPrefix);
+  const retryDelaysMs = options.retryDelaysMs ?? ASSRT_RETRY_DELAYS_MS;
+  const minIntervalMs = options.minIntervalMs ?? ASSRT_MIN_INTERVAL_MS;
+  const guardedLookup = options.lookupImpl ?? createGuardedDnsLookup(errorPrefix);
 
   let currentUrl = assertSafeExternalHttpUrl(rawUrl, errorPrefix);
 
   for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECT_HOPS; hop += 1) {
-    if (options.signal?.aborted) {
-      throw new Error(`${errorPrefix}: download aborted`);
-    }
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      throw new Error(`${errorPrefix}: download timed out`);
-    }
     const parsed = new URL(currentUrl);
     const transport = parsed.protocol === "https:" ? https : http;
+    const assrtHost = isAssrtHost(parsed.hostname);
 
-    const response = await new Promise<{
-      status: number;
-      location: string | null;
-      contentEncoding: string | undefined;
-      body: Buffer;
-    }>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
+    let redirectedLocation: string | null = null;
+    for (let attempt = 0; ; attempt += 1) {
+      if (options.signal?.aborted) {
+        throw new Error(`${errorPrefix}: download aborted`);
+      }
+      if (Date.now() >= deadlineMs) {
+        throw new Error(`${errorPrefix}: download timed out`);
+      }
+
+      const doSingleRequest = () => {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          return Promise.reject(new Error(`${errorPrefix}: download timed out`));
         }
-        fn();
+        return new Promise<{
+          status: number;
+          location: string | null;
+          contentEncoding: string | undefined;
+          retryAfterMs: number | undefined;
+          body: Buffer;
+        }>((resolve, reject) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            fn();
+          };
+
+          const req = transport.request(
+            parsed,
+            {
+              method: "GET",
+              headers: {
+                "User-Agent": "MediaryScout/1.0",
+                Accept: "*/*",
+                "Accept-Encoding": "gzip, deflate, br",
+                ...(assrtHost ? { Referer: "https://assrt.net/" } : {}),
+              },
+              agent: false,
+              lookup: guardedLookup,
+              timeout: remainingMs,
+              ...(options.signal ? { signal: options.signal } : {}),
+            },
+            (res) => {
+              const status = res.statusCode ?? 0;
+              const rawLoc = res.headers["location"];
+              const location = Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : (rawLoc ?? null);
+              const rawEnc = res.headers["content-encoding"];
+              const contentEncoding = Array.isArray(rawEnc) ? rawEnc[0] : rawEnc;
+
+              if (status >= 300 && status < 400 && location) {
+                res.destroy();
+                finish(() =>
+                  resolve({ status, location, contentEncoding: undefined, retryAfterMs: undefined, body: Buffer.alloc(0) }),
+                );
+                return;
+              }
+              if (status === 493 || status === 429) {
+                const retryAfterMs = parseSubtitleRetryAfterMs(res.headers["retry-after"]);
+                res.destroy();
+                finish(() =>
+                  resolve({ status, location: null, contentEncoding: undefined, retryAfterMs, body: Buffer.alloc(0) }),
+                );
+                return;
+              }
+              if (status !== 200) {
+                res.destroy();
+                finish(() => reject(new Error(`${errorPrefix}: upstream returned HTTP ${status}`)));
+                return;
+              }
+              const declaredLen = Number(res.headers["content-length"] ?? "");
+              if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+                res.destroy();
+                finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
+                return;
+              }
+
+              const chunks: Buffer[] = [];
+              let total = 0;
+              res.on("data", (chunk: Buffer) => {
+                total += chunk.byteLength;
+                if (total > maxBytes) {
+                  res.destroy();
+                  finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              res.on("end", () => {
+                finish(() =>
+                  resolve({
+                    status,
+                    location: null,
+                    contentEncoding,
+                    retryAfterMs: undefined,
+                    body: Buffer.concat(chunks, total),
+                  }),
+                );
+              });
+              res.on("error", (err) => finish(() => reject(err)));
+            },
+          );
+
+          timer = setTimeout(() => {
+            req.destroy(new Error(`${errorPrefix}: download timed out`));
+          }, remainingMs);
+
+          req.on("timeout", () => {
+            req.destroy(new Error(`${errorPrefix}: download timed out`));
+          });
+          req.on("error", (err) => finish(() => reject(err)));
+          req.end();
+        });
       };
 
-      const req = transport.request(
-        parsed,
-        {
-          method: "GET",
-          headers: {
-            "User-Agent": "MediaryScout/1.0",
-            Accept: "*/*",
-            "Accept-Encoding": "gzip, deflate, br",
-          },
-          agent: false,
-          lookup: guardedLookup,
-          timeout: remainingMs,
-          ...(options.signal ? { signal: options.signal } : {}),
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          const rawLoc = res.headers["location"];
-          const location = Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : (rawLoc ?? null);
-          const rawEnc = res.headers["content-encoding"];
-          const contentEncoding = Array.isArray(rawEnc) ? rawEnc[0] : rawEnc;
+      const response = assrtHost
+        ? await withAssrtHostSlot(
+            { minIntervalMs, deadlineMs, signal: options.signal, errorPrefix },
+            doSingleRequest,
+          )
+        : await doSingleRequest();
 
-          if (status >= 300 && status < 400 && location) {
-            res.destroy();
-            finish(() => resolve({ status, location, contentEncoding: undefined, body: Buffer.alloc(0) }));
-            return;
-          }
-          if (status !== 200) {
-            res.destroy();
-            finish(() => reject(new Error(`${errorPrefix}: upstream returned HTTP ${status}`)));
-            return;
-          }
-          const declaredLen = Number(res.headers["content-length"] ?? "");
-          if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-            res.destroy();
-            finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
-            return;
-          }
+      if (response.status >= 300 && response.status < 400 && response.location) {
+        redirectedLocation = response.location;
+        break;
+      }
 
-          const chunks: Buffer[] = [];
-          let total = 0;
-          res.on("data", (chunk: Buffer) => {
-            total += chunk.byteLength;
-            if (total > maxBytes) {
-              res.destroy();
-              finish(() => reject(new Error(`${errorPrefix}: payload exceeds ${maxBytes} bytes`)));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("end", () => {
-            finish(() =>
-              resolve({
-                status,
-                location: null,
-                contentEncoding,
-                body: Buffer.concat(chunks, total),
-              }),
-            );
-          });
-          res.on("error", (err) => finish(() => reject(err)));
-        },
-      );
+      if (response.status === 493 || response.status === 429) {
+        if (attempt >= retryDelaysMs.length) {
+          throw new Error(`${errorPrefix}: upstream returned HTTP ${response.status}`);
+        }
+        const delayMs = response.retryAfterMs ?? retryDelaysMs[attempt]!;
+        if (delayMs > ASSRT_MAX_RETRY_AFTER_MS || Date.now() + delayMs >= deadlineMs) {
+          throw new Error(`${errorPrefix}: upstream returned HTTP ${response.status}`);
+        }
+        if (assrtHost && delayMs > 0) {
+          assrtCooldownUntil = Math.max(assrtCooldownUntil, Date.now() + delayMs);
+        }
+        await sleepWithSignal(delayMs, options.signal, errorPrefix);
+        continue;
+      }
 
-      timer = setTimeout(() => {
-        req.destroy(new Error(`${errorPrefix}: download timed out`));
-      }, remainingMs);
+      return decodeContentEncodingBounded(response.body, response.contentEncoding, maxBytes);
+    }
 
-      req.on("timeout", () => {
-        req.destroy(new Error(`${errorPrefix}: download timed out`));
-      });
-      req.on("error", (err) => finish(() => reject(err)));
-      req.end();
-    });
-
-    if (response.status >= 300 && response.status < 400 && response.location) {
+    if (redirectedLocation !== null) {
       if (hop === MAX_DOWNLOAD_REDIRECT_HOPS) {
         throw new Error(`${errorPrefix}: too many redirects`);
       }
-      currentUrl = assertSafeExternalHttpUrl(new URL(response.location, currentUrl).toString(), errorPrefix);
+      currentUrl = assertSafeExternalHttpUrl(new URL(redirectedLocation, currentUrl).toString(), errorPrefix);
       continue;
     }
-
-    return decodeContentEncodingBounded(response.body, response.contentEncoding, maxBytes);
   }
 
   throw new Error(`${errorPrefix}: redirect loop exhausted`);
@@ -1302,7 +1506,12 @@ function versionOf(file: PackageFile, cleanName: string, episodeCode: string,
   return { version, score, usable };
 }
 
-type InspectedPackage = { status: "inspected"; versions: SubtitlePackageVersion[] };
+export type InspectedPackage = {
+  status: "inspected";
+  versions: SubtitlePackageVersion[];
+  rateLimited?: boolean;
+  error?: string;
+};
 export function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & { inspectOnly: true }): Promise<InspectedPackage>;
 export function ingestAssrtSubtitlePackage(input: SubtitlePackageInput): Promise<LocalSubtitleLandResult>;
 export async function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & { inspectOnly?: boolean }):
@@ -1383,7 +1592,17 @@ export async function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & {
       }
     } catch (err) {
       if (isAbortError(err, input.signal)) throw err;
-      if (input.inspectOnly) return { status: "inspected", versions: [] };
+      const rateLimited = isSubtitleRateLimitError(err);
+      if (input.inspectOnly) {
+        return rateLimited
+          ? {
+              status: "inspected",
+              versions: [],
+              rateLimited: true,
+              error: describeSubtitleDownloadError(err, effectiveSource),
+            }
+          : { status: "inspected", versions: [] };
+      }
       return {
         status: "failed",
         landedCount: 0,
@@ -1392,7 +1611,9 @@ export async function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & {
         landedFilenames: [],
         episodes: [],
         savedSubtitles: [],
-        error: `字幕压缩包下载或解压失败：${err instanceof Error ? err.message : String(err)}`,
+        error: rateLimited
+          ? describeSubtitleDownloadError(err, effectiveSource)
+          : `字幕压缩包下载或解压失败：${err instanceof Error ? err.message : String(err)}`,
       };
     }
     entries = extracted.map(entry => ({ filename: entry.archivePath, url: "", data: entry.data }));
@@ -1547,18 +1768,32 @@ export async function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & {
       };
     }
   };
-  const outcomes = await mapWithConcurrency(capped, DOWNLOAD_CONCURRENCY, async (primary) => {
+  const concurrency = effectiveSource === "assrt" ? 1 : DOWNLOAD_CONCURRENCY;
+  let rateLimitAbortedError: string | undefined;
+  const outcomes = await mapWithConcurrency(capped, concurrency, async (primary) => {
+    if (rateLimitAbortedError !== undefined) {
+      return { kind: "download_error" as const, error: rateLimitAbortedError };
+    }
     const queue = explicitVersion
       ? [primary]
       : (candidatesByEpisode.get(primary.target.episodeCode) ?? [primary]).slice(0, 3);
     let lastOutcome = await attemptOne(primary);
+    if (lastOutcome.kind === "download_error" && isSubtitleRateLimitError(lastOutcome.error)) {
+      rateLimitAbortedError = describeSubtitleDownloadError(lastOutcome.error, effectiveSource);
+      return { kind: "download_error" as const, error: rateLimitAbortedError };
+    }
     if (lastOutcome.kind === "saved" || explicitVersion) return lastOutcome;
     for (let i = 1; i < queue.length; i += 1) {
+      if (rateLimitAbortedError !== undefined) break;
       const next = queue[i]!;
       const retryable = lastOutcome.kind === "download_error" ||
         (lastOutcome.kind === "persist_error" && /LOCAL_SUBTITLE_INVALID_CONTENT|no usable timed dialogue/i.test(lastOutcome.error));
       if (!retryable) break;
       lastOutcome = await attemptOne(next);
+      if (lastOutcome.kind === "download_error" && isSubtitleRateLimitError(lastOutcome.error)) {
+        rateLimitAbortedError = describeSubtitleDownloadError(lastOutcome.error, effectiveSource);
+        return { kind: "download_error" as const, error: rateLimitAbortedError };
+      }
       if (lastOutcome.kind === "saved") return lastOutcome;
     }
     return lastOutcome;
@@ -1585,6 +1820,9 @@ export async function ingestAssrtSubtitlePackage(input: SubtitlePackageInput & {
       failedFileCount += 1;
       lastError = outcome.error;
     }
+  }
+  if (lastError && isSubtitleRateLimitError(lastError)) {
+    lastError = describeSubtitleDownloadError(lastError, effectiveSource);
   }
 
   const succeeded = savedSubtitles.length > 0;

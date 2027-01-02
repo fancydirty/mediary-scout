@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { AssrtSubtitleProvider, type AssrtFetchJson } from "../src/subtitle-provider.js";
+import {
+  AssrtSubtitleProvider,
+  SubtitleSourceHttpError,
+  subtitleSearchIssue,
+  type AssrtFetchJson,
+} from "../src/subtitle-provider.js";
 
 function fakeFetch(byUrl: Record<string, unknown>): AssrtFetchJson {
   return async (url: string) => {
@@ -138,5 +143,12 @@ describe("AssrtSubtitleProvider.search — community-pick evidence fields", () =
     });
     const out = await provider.search("k");
     expect(Object.keys(out[0]!).sort()).toEqual(["id", "lang", "title"]);
+  });
+
+  it("classifies both HTTP 429 and Assrt HTTP 493 as rate_limited in subtitleSearchIssue (#399)", () => {
+    expect(subtitleSearchIssue(new SubtitleSourceHttpError(429))).toBe("rate_limited");
+    expect(subtitleSearchIssue(new SubtitleSourceHttpError(493))).toBe("rate_limited");
+    expect(subtitleSearchIssue(new SubtitleSourceHttpError(504))).toBe("timeout");
+    expect(subtitleSearchIssue(new SubtitleSourceHttpError(500))).toBe("source_failed");
   });
 });

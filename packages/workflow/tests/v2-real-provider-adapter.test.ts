@@ -424,4 +424,38 @@ describe("RealResourceProviderV2 — pansou → ResourceProviderV2 adapter", () 
     expect(adapter.snapshots()[0]?.candidates).toHaveLength(1);
     expect(adapter.snapshots()[0]?.candidates[0]?.title).toBe("莉可丽丝 [2.0G]");
   });
+
+  it("threads trimmed originalTitle to provider.search only when non-empty (#398)", async () => {
+    const calls: unknown[] = [];
+    const provider: ResourceProvider = {
+      search: async (input) => {
+        calls.push(input);
+        return realSnapshot();
+      },
+    };
+    const withOriginal = new RealResourceProviderV2({
+      provider,
+      registry: new CandidateRegistry(),
+      workflowRunId: "run-orig",
+      originalTitle: "  Lycoris Recoil  ",
+    });
+    await withOriginal.search("莉可丽丝");
+    expect(calls[0]).toEqual({
+      keyword: "莉可丽丝",
+      workflowRunId: "run-orig",
+      originalTitle: "Lycoris Recoil",
+    });
+
+    const blankOriginal = new RealResourceProviderV2({
+      provider,
+      registry: new CandidateRegistry(),
+      workflowRunId: "run-blank",
+      originalTitle: "   ",
+    });
+    await blankOriginal.search("莉可丽丝");
+    expect(calls[1]).toEqual({
+      keyword: "莉可丽丝",
+      workflowRunId: "run-blank",
+    });
+  });
 });

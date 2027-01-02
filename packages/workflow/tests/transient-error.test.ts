@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   extractHttpStatus,
+  HARD_QUOTA_TEXT_PATTERNS,
   isTransientAcquisitionError,
+  RATE_LIMIT_TEXT_PATTERNS,
 } from "../src/acquisition-v2/transient-error.js";
 
 // Workers enable HTTP backoff only for LLM (not drive/search) failures.
@@ -164,12 +166,41 @@ describe("isTransientAcquisitionError", () => {
     expect(isTransientAcquisitionError(new Error("PAN115_LIST_FAILED: fetch failed for folder 503"))).toBe(true);
   });
 
-  it.each(["status code 401", "HTTP/1.1 403", "HTTP 404", "501 Not Implemented"])(
+  it.each(["status code 401", "HTTP 402", "402 Payment Required", "HTTP/1.1 403", "HTTP 404", "501 Not Implemented"])(
     "fails fast for message-only %s despite incidental transport wording", (status) => {
       const error = new Error("fetch failed", { cause: new Error(status) });
       expect(isTransientAcquisitionError(error, 0, httpOn)).toBe(false);
     },
   );
+
+  it("fails fast on HTTP 402 and hard billing/quota exhaustion phrases even when wrapped in 429 (#355)", () => {
+    expect(RATE_LIMIT_TEXT_PATTERNS).not.toContain("insufficient_quota");
+    expect(RATE_LIMIT_TEXT_PATTERNS).toContain("quota exceeded");
+    expect(RATE_LIMIT_TEXT_PATTERNS).toContain("resource_exhausted");
+    expect(HARD_QUOTA_TEXT_PATTERNS).toContain("insufficient_quota");
+
+    // Gemini 429 RPM quota exceeded remains transient when HTTP classification is on
+    expect(isTransientAcquisitionError(new Error("RESOURCE_EXHAUSTED: Quota exceeded"), 0, httpOn)).toBe(true);
+
+    expect(isTransientAcquisitionError({ statusCode: 402, message: "Request failed" }, 0, httpOn)).toBe(false);
+    expect(isTransientAcquisitionError({ responseStatus: 402, message: "Payment Required" }, 0, httpOn)).toBe(false);
+
+    for (const phrase of [
+      "You exceeded your current quota, please check your plan and billing details.",
+      "insufficient_quota",
+      "Insufficient Balance",
+      "Insufficient credits",
+      "credit balance is too low",
+      "令牌额度已用尽",
+      "预扣费额度失败",
+      "账户已欠费",
+      "套餐已到期",
+    ]) {
+      const wrapped429 = Object.assign(new Error(phrase), { statusCode: 429 });
+      expect(isTransientAcquisitionError(wrapped429, 0, httpOn), phrase).toBe(false);
+      expect(isTransientAcquisitionError(new Error(phrase), 0, httpOn), phrase).toBe(false);
+    }
+  });
 
   it("WITHOUT the flag, HTTP status shapes are NOT transient, even with transport wording", () => {
     for (const [label, error] of [

@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   LLM_AUTH_GUIDANCE,
+  LLM_QUOTA_GUIDANCE,
   LLM_RATE_LIMIT_GUIDANCE,
   describeAgentRunError,
   isLlmHttpStatusError,
   isLlmModelGoneError,
+  isLlmQuotaError,
   isLlmServerError,
   summarizeErrorForNotification,
 } from "./agent-error.js";
@@ -423,5 +425,62 @@ describe("summarizeErrorForNotification", () => {
     const out = summarizeErrorForNotification(long);
     expect(out.length).toBeLessThanOrEqual(140);
     expect(out.endsWith("…")).toBe(true);
+  });
+});
+
+describe("isLlmQuotaError & describeAgentRunError — HTTP 402 / billing / hard quota (#355)", () => {
+  it.each([
+    ["DeepSeek 402 APICallError", Object.assign(new Error("Insufficient Balance"), { statusCode: 402 })],
+    ["OpenRouter 402 credits", Object.assign(new Error("Insufficient credits"), { responseStatus: 402 })],
+    ["bare status 402", Object.assign(new Error("Request failed"), { statusCode: 402 })],
+    ["message-only HTTP 402", new Error("Request failed with HTTP 402")],
+    ["402 Payment Required", new Error("402 Payment Required")],
+    [
+      "OpenAI 429 + insufficient_quota (takes priority over 429 rate limit)",
+      Object.assign(
+        new Error("Failed after 3 attempts. Last error: You exceeded your current quota [insufficient_quota]"),
+        { statusCode: 429 },
+      ),
+    ],
+    [
+      "NewAPI 403 + 令牌额度已用尽 (takes priority over 403 auth)",
+      Object.assign(new Error("预扣费额度失败: 令牌额度已用尽"), { statusCode: 403 }),
+    ],
+    ["Anthropic credit balance", new Error("Your credit balance is too low to access the Anthropic API.")],
+    ["Zhipu 1113 余额不足", new Error("账户余额不足，请充值")],
+    ["cause-wrapped 402", new Error("AI_RetryError", { cause: Object.assign(new Error("Insufficient Balance"), { statusCode: 402 }) })],
+  ] as const)("maps %s to LLM_QUOTA_GUIDANCE", (_label, error) => {
+    expect(isLlmQuotaError(error)).toBe(true);
+    expect(describeAgentRunError(error)).toBe(LLM_QUOTA_GUIDANCE);
+    expect(LLM_QUOTA_GUIDANCE).toContain("402");
+    expect(LLM_QUOTA_GUIDANCE).toContain("不是网盘空间或会员故障");
+  });
+
+  it("keeps Gemini RESOURCE_EXHAUSTED: Quota exceeded on LLM_RATE_LIMIT_GUIDANCE (not hard billing 402)", () => {
+    const gemini429 = Object.assign(new Error("RESOURCE_EXHAUSTED: Quota exceeded"), { statusCode: 429 });
+    expect(isLlmQuotaError(gemini429)).toBe(false);
+    expect(describeAgentRunError(gemini429)).toBe(LLM_RATE_LIMIT_GUIDANCE);
+  });
+
+  it.each([
+    ["115 cloud offline quota", new Error("PAN115_OFFLINE_FAILED: 云下载配额不足")],
+    ["bare cloud offline quota without brand prefix", new Error("离线配额不足，请清理任务")],
+    ["bare cloud download without brand prefix", new Error("云下载余额不足")],
+    ["drive storage space full", new Error("空间不足，无法完成文件写入")],
+    ["drive capacity full", new Error("容量不足")],
+    ["123 drive billing wording", new Error("123网盘会员套餐已到期")],
+    [
+      "Mediary Sync 402 SyncPaymentRequiredError",
+      Object.assign(new Error("Payment Required"), { name: "SyncPaymentRequiredError", statusCode: 402 }),
+    ],
+    [
+      "Mediary SyncHttpError 402",
+      Object.assign(new Error("HTTP 402"), { name: "SyncHttpError", statusCode: 402 }),
+    ],
+    ["episode 402 number", new Error("第 402 集缺少字幕文件")],
+    ["fileId 402 number", new Error("fileId 402 missing")],
+  ] as const)("never misclassifies non-LLM drive/Sync/episode error (%s) as AI 402", (_label, error) => {
+    expect(isLlmQuotaError(error)).toBe(false);
+    expect(describeAgentRunError(error)).toBe(error.message);
   });
 });

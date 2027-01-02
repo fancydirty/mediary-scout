@@ -26,6 +26,22 @@ it("points both stored and newly reported failures at the current settings", () 
   expect(formatFeedFailureReason("请前往「网盘连接」")).toBe("请前往「设置 → 网盘与片源」");
   expect(formatFeedFailureReason("请检查「设置 → AI 与服务」")).toBe("请检查「设置 → 影伴与模型」");
   expect(formatFeedFailureReason("HTTP 401")).toContain("设置 → 影伴与模型 → 模型中心");
+  expect(formatFeedFailureReason("HTTP 402 Payment Required")).toBe(
+    "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
+  );
+  expect(formatFeedFailureReason("AI_APICallError: Insufficient Balance")).toBe(
+    "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
+  );
+  expect(
+    formatFeedFailureReason("Failed after 3 attempts. Last error: You exceeded your current quota [insufficient_quota]"),
+  ).toBe("模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型");
+  expect(formatFeedFailureReason("Provider returned error: Insufficient credits (status 402)")).toBe(
+    "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型",
+  );
+  expect(formatFeedFailureReason("AI_RetryError: Failed after 3 attempts. Last error: 429 Too Many Requests")).toBe(
+    "模型请求触发限流，可稍后重试",
+  );
+  expect(formatFeedFailureReason("夸克网盘空间不足")).toBe("夸克网盘空间不足");
 });
 
 function makeSeriesState(input: {

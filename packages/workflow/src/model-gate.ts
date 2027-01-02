@@ -1000,7 +1000,7 @@ function readProbeThrottle(errText: string) {
     /每\s*(?:\d+\s*)?(?:秒|分钟)|per[-_ ](?:second|minute)\b|\bresets? in \d+\s*(?:seconds?|minutes?)\b/i.test(description);
   const hardQuota = [code, type].some((value) => /^(?:1113|1308|1309)$/.test(value)) ||
     /(?:^|\[)(?:1113|1308|1309)(?=\s|[:：\]]|$)/.test(detail) ||
-    /\binsufficient[_ ](?:quota|balance)\b|套餐已到期|余额不足/i.test(description) ||
+    /\binsufficient[_ ](?:quota|balance|credits)\b|payment required|套餐已到期|余额不足|令牌额度/i.test(description) ||
     (!rateWindow && description.includes("使用上限"));
   const quotaHint = hardQuota || (!rateWindow && /\b(?:balance|quota)\b|余额|配额|额度/i.test(description));
   return { detail, hardQuota, quotaHint };
@@ -1033,6 +1033,13 @@ function compactProbeDetail(text: string, secrets?: string | readonly string[] |
 function diagnoseHttpError(status: number, errText: string, secrets?: readonly string[]): string {
   if (status === 401) {
     return "API Key 无效或已过期（HTTP 401），请核对密钥后重试。";
+  }
+  if (status === 402) {
+    const { detail } = readProbeThrottle(errText);
+    const compact = compactProbeDetail(detail, secrets);
+    return compact
+      ? `模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道：${compact}`
+      : "模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道。";
   }
   if (status === 403) {
     return "接口拒绝访问（HTTP 403），请检查账号权限或地区限制。";
@@ -1135,7 +1142,7 @@ async function postProbe<T extends { error?: { message?: string; type?: string; 
       reason = "gateway_error";
       const fallbackDetail = typeof type === "string" ? type : "未知错误";
       const detail = typeof message === "string" ? message : fallbackDetail;
-      errText = status === 429 ? JSON.stringify({ error: body.error }) : detail;
+      errText = status === 429 || status === 402 ? JSON.stringify({ error: body.error }) : detail;
     } else {
       errText = await res.text().catch(() => "");
       signal.throwIfAborted();

@@ -1,21 +1,29 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE,
   InMemoryWorkflowRepository,
   createLocalSubtitleLandingPort,
   createSqliteWorkflowRepository,
   deleteLocalSubtitleFileAndRecord,
+  describeSubtitleDownloadError,
+  downloadExternalSubtitleBytes,
   extractSubtitlesFromZip,
   getSubtitleFormatSpec,
   ingestAssrtSubtitlePackage,
   ingestUploadedSubtitlePayload,
+  isAssrtHost,
+  isSubtitleRateLimitError,
   normalizeSubtitlePayload,
   normalizeSubtitleScopeKey,
   parseSubtitleDefaultsMap,
   readLocalSubtitleFile,
+  resetAssrtDownloadThrottleForTests,
   resolveLocalSubtitleFilePath,
   resolveSubtitleTargetForFile,
   saveLocalSubtitleFile,
@@ -971,4 +979,224 @@ it("P1 user-uploaded ZIPs keep one translation per requested episode and never d
   expect(only.savedSubtitles.map(row=>row.fileName)).toEqual(["S01E02.chs&eng.srt"]);
   const all = await ingestUploadedSubtitlePayload(input);
   expect(all.savedSubtitles.map(row=>row.fileName)).toEqual(["S01E01.chs&eng.srt","S01E02.chs&eng.srt"]);
+});
+
+describe("Assrt HTTP 493 / 429 rate-limit protection (#399)", () => {
+  let server: Server | undefined;
+
+  afterEach(async () => {
+    resetAssrtDownloadThrottleForTests();
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server!.close((err) => (err ? reject(err) : resolve())),
+    );
+    server = undefined;
+  });
+
+  const loopbackLookup = ((
+    _hostname: string,
+    options: unknown,
+    callback?: unknown,
+  ) => {
+    const cb = (typeof options === "function" ? options : callback) as (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void;
+    const all = typeof options === "object" && options !== null && (options as { all?: boolean }).all === true;
+    if (all) cb(null, [{ address: "127.0.0.1", family: 4 }]);
+    else cb(null, "127.0.0.1", 4);
+  }) as unknown as typeof import("node:dns").lookup;
+
+  it("attaches Referer only on *.assrt.net, strips it on cross-origin redirect, and retries HTTP 493/429 with bounded backoff", async () => {
+    expect(isAssrtHost("file0.assrt.net")).toBe(true);
+    expect(isAssrtHost("assrt.net.")).toBe(true);
+    expect(isAssrtHost("evil-assrt.net")).toBe(false);
+
+    const seen: Array<{ host: string; url: string; referer: string | undefined }> = [];
+    let port = 0;
+    let attempts493 = 0;
+    server = createServer((req, res) => {
+      seen.push({
+        host: req.headers.host ?? "",
+        url: req.url ?? "",
+        referer: req.headers.referer,
+      });
+      if (req.url === "/redirect-out") {
+        res.writeHead(302, { Location: `http://cdn.subdl.example:${port}/final.srt` });
+        res.end();
+        return;
+      }
+      if (req.url === "/final.srt") {
+        res.writeHead(200);
+        res.end("1\n00:00:01,000 --> 00:00:02,000\nCross-origin OK\n");
+        return;
+      }
+      if (req.url === "/flaky-493.srt") {
+        attempts493 += 1;
+        if (attempts493 < 3) {
+          res.writeHead(493);
+          res.end("Rate Limited");
+          return;
+        }
+        res.writeHead(200);
+        res.end("1\n00:00:01,000 --> 00:00:02,000\nRecovered after 493\n");
+        return;
+      }
+      res.writeHead(493);
+      res.end("Blocked");
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as AddressInfo).port;
+
+    const redirected = await downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/redirect-out`, {
+      maxBytes: 64 * 1024,
+      minIntervalMs: 0,
+      retryDelaysMs: [5, 10],
+      lookupImpl: loopbackLookup,
+    });
+    expect(redirected.toString("utf8")).toContain("Cross-origin OK");
+    expect(seen[0]).toMatchObject({ host: `file0.assrt.net:${port}`, referer: "https://assrt.net/" });
+    expect(seen[1]).toMatchObject({ host: `cdn.subdl.example:${port}`, referer: undefined });
+
+    const recovered = await downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/flaky-493.srt`, {
+      maxBytes: 64 * 1024,
+      minIntervalMs: 0,
+      retryDelaysMs: [5, 10],
+      lookupImpl: loopbackLookup,
+    });
+    expect(recovered.toString("utf8")).toContain("Recovered after 493");
+    expect(attempts493).toBe(3);
+
+    await expect(
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/always-493.srt`, {
+        maxBytes: 64 * 1024,
+        minIntervalMs: 0,
+        retryDelaysMs: [5, 10],
+        lookupImpl: loopbackLookup,
+      }),
+    ).rejects.toThrow("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+  });
+
+  it("serializes *.assrt.net requests with >=350ms default spacing without delaying non-assrt domains", async () => {
+    let activeAssrt = 0;
+    let maxConcurrentAssrt = 0;
+    const assrtTimestamps: number[] = [];
+    server = createServer((req, res) => {
+      const host = req.headers.host ?? "";
+      if (host.startsWith("file0.assrt.net")) {
+        activeAssrt += 1;
+        maxConcurrentAssrt = Math.max(maxConcurrentAssrt, activeAssrt);
+        assrtTimestamps.push(Date.now());
+        setTimeout(() => {
+          activeAssrt -= 1;
+          res.writeHead(200);
+          res.end("ok");
+        }, 25);
+        return;
+      }
+      res.writeHead(200);
+      res.end("fast");
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+
+    resetAssrtDownloadThrottleForTests();
+    await Promise.all([
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/1.srt`, {
+        maxBytes: 4096,
+        lookupImpl: loopbackLookup,
+      }),
+      downloadExternalSubtitleBytes(`http://file0.assrt.net:${port}/2.srt`, {
+        maxBytes: 4096,
+        lookupImpl: loopbackLookup,
+      }),
+      downloadExternalSubtitleBytes(`http://cdn.subdl.example:${port}/other.srt`, {
+        maxBytes: 4096,
+        lookupImpl: loopbackLookup,
+      }),
+    ]);
+
+    expect(maxConcurrentAssrt).toBe(1);
+    expect(assrtTimestamps).toHaveLength(2);
+    // Allow minor Windows timer jitter (350ms configured, >=330ms wall-clock)
+    expect(assrtTimestamps[1]! - assrtTimestamps[0]!).toBeGreaterThanOrEqual(330);
+  });
+
+  it("uses concurrency 1 for assrt, short-circuits fallback queue & remaining episodes on HTTP 493 without refreshing detail, and flags inspectOnly rateLimit", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const rootDir = await makeTempDir();
+    const refreshFiles = vi.fn(async () => []);
+    const requestedUrls: string[] = [];
+
+    const stormResult = await ingestAssrtSubtitlePackage({
+      repository,
+      rootDir,
+      accountId: "acct",
+      tmdbId: 500,
+      mediaType: "tv",
+      candidateId: 901,
+      source: "assrt",
+      defaultSeasonNumber: 1,
+      refreshFiles,
+      files: [
+        { filename: "Show.S01E01.chs&eng.srt", url: "https://file0.assrt.net/e1-a.srt" },
+        { filename: "Show.S01E01.chs.srt", url: "https://file0.assrt.net/e1-b.srt" },
+        { filename: "Show.S01E01.cht.srt", url: "https://file0.assrt.net/e1-c.srt" },
+        { filename: "Show.S01E02.chs&eng.srt", url: "https://file0.assrt.net/e2-a.srt" },
+        { filename: "Show.S01E03.chs&eng.srt", url: "https://file0.assrt.net/e3-a.srt" },
+      ],
+      fetchBinary: async (url) => {
+        requestedUrls.push(url);
+        throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+      },
+    });
+
+    // Stopped immediately on the very first 493 — zero fallback hits on E01[b/c] and zero hits on E02/E03!
+    expect(requestedUrls).toEqual(["https://file0.assrt.net/e1-a.srt"]);
+    expect(refreshFiles).not.toHaveBeenCalled();
+    expect(stormResult.status).toBe("failed");
+    expect(stormResult.error).toBe(ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE);
+    expect(isSubtitleRateLimitError(stormResult.error)).toBe(true);
+    expect(describeSubtitleDownloadError("upstream returned HTTP 493", "assrt")).toBe(ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE);
+
+    // ZIP inspectOnly and normal ZIP import surface rateLimited + Chinese 493 message
+    const zipInspected = await ingestAssrtSubtitlePackage({
+      repository,
+      rootDir,
+      accountId: "acct",
+      tmdbId: 500,
+      mediaType: "movie",
+      candidateId: 902,
+      source: "assrt",
+      inspectOnly: true,
+      files: [{ filename: "pack.zip", url: "https://file0.assrt.net/pack.zip" }],
+      fetchBinary: async () => {
+        throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+      },
+    });
+    expect(zipInspected).toEqual({
+      status: "inspected",
+      versions: [],
+      rateLimited: true,
+      error: ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE,
+    });
+
+    const zipImported = await ingestAssrtSubtitlePackage({
+      repository,
+      rootDir,
+      accountId: "acct",
+      tmdbId: 500,
+      mediaType: "movie",
+      candidateId: 902,
+      source: "assrt",
+      files: [{ filename: "pack.zip", url: "https://file0.assrt.net/pack.zip" }],
+      fetchBinary: async () => {
+        throw new Error("LOCAL_SUBTITLE_DOWNLOAD_FAILED: upstream returned HTTP 493");
+      },
+    });
+    expect(zipImported.status).toBe("failed");
+    expect(zipImported.error).toBe(ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE);
+  });
 });

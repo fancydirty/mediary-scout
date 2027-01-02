@@ -31,6 +31,7 @@ import {
   isLlmAuthError,
   isLlmHttpStatusError,
   isLlmModelGoneError,
+  isLlmQuotaError,
   isLlmRateLimitError,
   isLlmServerError,
   summarizeErrorForNotification,
@@ -305,6 +306,7 @@ function failureHeadline(input: {
     return FREE_LLM_MODEL_GONE_LINE;
   }
   if (
+    isLlmQuotaError(input.error) ||
     isLlmRateLimitError(input.error) ||
     isLlmAuthError(input.error) ||
     isLlmServerError(input.error)

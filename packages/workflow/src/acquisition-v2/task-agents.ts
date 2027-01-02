@@ -425,6 +425,7 @@ export function needForMovie(): string[] {
 
 export interface TvAnimeTarget {
   title: string;
+  originalTitle?: string;
   aliases: string[];
   /** First-air year (TMDB). Consumed only by the Jev prefilter's year rule; the
    *  prompt builders do not render it. */
@@ -440,6 +441,7 @@ export interface TvAnimeTarget {
 
 export interface MovieTarget {
   title: string;
+  originalTitle?: string;
   aliases: string[];
   year: number;
   qualityPreference: string;

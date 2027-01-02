@@ -1,5 +1,5 @@
 import { generateText, type LanguageModel } from "ai";
-import { createAgentModel, isUserVisibleWorkflowKind, resolveReleaseResolutionLabel, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
+import { buildSupplementalProwlarrQuery, createAgentModel, isUserVisibleWorkflowKind, resolveReleaseResolutionLabel, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
 import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup, type CueMovieTarget } from "@media-track/workflow/sync";
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
@@ -174,6 +174,7 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   const isMovie = target.mediaType === "movie";
   const query = {
     ...(!isMovie ? { episode: target.episodeNumber } : {}),
+    ...(identity.originalTitle ? { originalTitle: identity.originalTitle } : {}),
     mediaContext: { tmdbId: target.tmdbId, mediaType: target.mediaType, ...(!isMovie ? { season: target.seasonNumber } : {}),
       ...(identity.year && identity.year > 0 ? { year: identity.year } : {}) },
   };
@@ -223,9 +224,13 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   }
   async function reviewPrimary() {
     // Some indexers return a generic chart for localized queries. Retry the
-    // verified name on that route only, within the same semantic review budget.
+    // verified name on that route only when Prowlarr did not already supplement it
+    // concurrently in round 1 (e.g. non-Latin original titles), within the same budget.
     const original = identity.originalTitle;
-    if (!original || !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) {
+    const alreadySupplemented = original
+      ? buildSupplementalProwlarrQuery({ ...query, keyword: identity.title, originalTitle: original }) !== null
+      : false;
+    if (!original || alreadySupplemented || !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) {
       return review(snapshot);
     }
     const first = await review(snapshot, 1);

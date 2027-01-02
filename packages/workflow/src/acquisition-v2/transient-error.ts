@@ -24,12 +24,36 @@ export const RATE_LIMIT_TEXT_PATTERNS = [
   "quota exceeded",
   "resource_exhausted",
   "requests per minute",
-  "insufficient_quota",
   "速率限制",
   "请求频率",
   "频率超限",
   "并发数超限",
   "访问过于频繁",
+] as const;
+
+// Hard billing / account-balance exhaustion phrases. Shared by transient-error
+// (must fail fast without wasting auto-requeue retries) and agent-error (402 guidance).
+export const HARD_QUOTA_TEXT_PATTERNS = [
+  "payment required",
+  "insufficient_quota",
+  "insufficient quota",
+  "exceeded your current quota",
+  "exceeded_current_quota",
+  "insufficient balance",
+  "insufficient_balance",
+  "insufficient credits",
+  "account balance is insufficient",
+  "credit balance is too low",
+  "billing hard limit",
+  "余额不足",
+  "账户已欠费",
+  "账号已欠费",
+  "套餐已到期",
+  "预扣费额度失败",
+  "用户额度不足",
+  "令牌额度不足",
+  "令牌额度已用尽",
+  "账户额度不足",
 ] as const;
 
 export const SERVER_ERROR_TEXT_PATTERNS = [
@@ -87,6 +111,7 @@ export function reportedHttpStatus(error: unknown): number | null {
 }
 
 function isRetryableHttpEvidence(status: number | null, message: string): boolean {
+  if (HARD_QUOTA_TEXT_PATTERNS.some((pattern) => message.includes(pattern))) return false;
   return status === null
     ? HTTP_STATUS_TEXT_PATTERNS.some((pattern) => message.includes(pattern))
     : status === 429 || (status >= 500 && status <= 599 && status !== 501);
@@ -112,9 +137,10 @@ export function isTransientAcquisitionError(
   let transport = false;
   for (let node = error; node != null && depth <= 5; depth++, node = (node as { cause?: unknown }).cause) {
     const status = reportedHttpStatus(node);
-    // A definitive auth/model/config failure wins over incidental timeout wording.
-    if (status === 401 || status === 403 || status === 404 || status === 501) return false;
+    // A definitive auth/billing/model/config failure wins over incidental timeout or 429 wording.
+    if (status === 401 || status === 402 || status === 403 || status === 404 || status === 501) return false;
     const message = normalizedErrorText(node);
+    if (HARD_QUOTA_TEXT_PATTERNS.some((pattern) => message.includes(pattern))) return false;
     if (isRetryableHttpEvidence(status, message)) {
       http = true;
       explicitHttp ||= status !== null || message.includes("gateway timeout") || message.includes("bad gateway") ||

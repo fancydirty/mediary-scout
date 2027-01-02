@@ -297,11 +297,18 @@ export function formatFeedFailureReason(raw: string): string {
   if (!normalized) return "获取受阻，可点击重试或让影伴协助换源";
 
   const looksLikeRawSdkError =
-    /failed after \d+ attempts|last error:|provider returned error|ai_retryerror|ai_apicallerror|invalid json response|no output generated|headers timeout|fetch failed|econnrefused|econnreset|etimedout|enotfound|bad gateway|service unavailable|too many requests|\bhttp\s*(?:401|403|429|500|502|503|504)\b|\bstatus\s*(?:401|403|429|500|502|503|504)\b|\bat\s+\S+\s*\([^)]*:\d+:\d+\)/i.test(
+    /failed after \d+ attempts|last error:|provider returned error|ai_retryerror|ai_apicallerror|invalid json response|no output generated|headers timeout|fetch failed|econnrefused|econnreset|etimedout|enotfound|bad gateway|service unavailable|too many requests|payment required|insufficient[_ ](?:quota|balance|credits)|exceeded your current quota|\bhttp\s*(?:401|402|403|429|500|502|503|504)\b|\bstatus(?:\s*code)?\s*(?:401|402|403|429|500|502|503|504)\b|\bat\s+\S+\s*\([^)]*:\d+:\d+\)/i.test(
       normalized,
     );
   if (!looksLikeRawSdkError) return normalized;
 
+  if (
+    /\b402\b|payment required|insufficient[_ ](?:quota|balance|credits)|exceeded your current quota|credit balance is too low|account balance is insufficient/i.test(
+      normalized,
+    )
+  ) {
+    return "模型服务余额或配额不足（非网盘故障），请在「设置 → 影伴与模型 → 模型中心」检查额度或切换模型";
+  }
   if (/\b429\b|too many requests|rate\s*limit|quota/i.test(normalized)) {
     return "模型请求触发限流，可稍后重试";
   }
