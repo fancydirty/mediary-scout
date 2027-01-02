@@ -1487,6 +1487,10 @@ export function CinemaWebPlayer({
             </div>
           </div>
 
+          <div className="m2-pause-hint" data-hidden={!(controlsVisible || subtitleOpen)} {...popoverEvents}>
+            <TrialHint kind="pause" visible={pauseHint && !errorBanner && !interruption && !isDemo} release={releaseForSync} />
+          </div>
+
           {/* Resume Pill */}
           {resumeBannerSeconds !== null ? (
             <div className="absolute bottom-16 left-4 z-20 flex items-center gap-2.5 rounded-full border border-white/15 bg-black/80 px-3.5 py-1.5 text-xs text-white backdrop-blur-md">
@@ -1542,9 +1546,6 @@ export function CinemaWebPlayer({
               (controlsVisible || subtitleOpen) ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
           >
-            <div className="m2-pause-hint" {...popoverEvents}>
-              <TrialHint kind="pause" visible={pauseHint && !errorBanner && !interruption && !isDemo} release={releaseForSync} />
-            </div>
             {/* Accessible Time Slider — >=32px pointer/touch hit target around sleek 4px track */}
             <TimeSlider.Root className="group/slider relative -mt-1.5 mb-1 flex h-8 w-full cursor-pointer touch-none items-center py-2">
               <TimeSlider.Track className="relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/slider:h-1.5">

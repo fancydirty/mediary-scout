@@ -126,12 +126,14 @@ export function SyncPanel({ initialStatus }: { initialStatus: AccountView }) {
             <h3>{s.preparingActive ? "正在首次同步片库" : "首次同步尚未完成"}</h3>
             <p className="m2-pref-note">{preparingNote}</p>
           </div>
-          {tv}
-          {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled}
-            onClick={() => void resumePreparing({ needsConsent, summary: s, open, run })}>
-            <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />
-            {preparingActionLabel(localChanged, needsConsent)}
-          </Button>}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {tv}
+            {!s.preparingActive && <Button size="sm" variant="primary" disabled={disabled}
+              onClick={() => void resumePreparing({ needsConsent, summary: s, open, run })}>
+              <RefreshCw size={14} className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />
+              {preparingActionLabel(localChanged, needsConsent)}
+            </Button>}
+          </div>
         </div>
         {!s.preparingActive && !needsConsent && s.holder && <button type="button" className="m2-sync-safe" disabled={disabled}
           onClick={() => open(s.needsEmail ? "email" : "consent")}>重新确认网盘范围</button>}

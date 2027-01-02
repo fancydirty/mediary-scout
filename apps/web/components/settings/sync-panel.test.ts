@@ -801,8 +801,13 @@ describe("trial handoff", () => {
     const menu = draw(() => CinemaDevices({ visible: true, toggle: vi.fn() }));
     const row = findControl(menu, p => typeof p.className === "string" && p.className.includes("m2-trial-status"));
     for (const html of [panel, renderToStaticMarkup(row.children as ReactNode)]) {
-      expect(html).toContain(hours > 48 ? "免费体验中 · 还剩 " + Math.ceil(hours / 24) + " 天" :
-        hours < 24 ? "免费体验将在今天" : "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延");
+      if (hours > 48) {
+        expect(html).toContain("免费体验中 · 还剩 " + Math.ceil(hours / 24) + " 天");
+      } else if (hours < 24) {
+        expect(html).toMatch(/免费体验将在(?:今天|明天) \d{2}:\d{2} 结束 · 本机功能不受影响/);
+      } else {
+        expect(html).toContain("免费体验还剩 2 天 · 购买时长后剩余时间自动顺延");
+      }
       expect(html).toContain("购买时长");
       expect(html).not.toMatch(/剩 0 天|前往续费/);
     }

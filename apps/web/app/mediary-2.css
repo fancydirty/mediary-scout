@@ -1440,7 +1440,7 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 }
 .m2-trial-status {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   padding-block: 14px;
@@ -1451,16 +1451,17 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 }
 .m2-trial-status > span {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 9px;
   word-break: keep-all;
   overflow-wrap: anywhere;
-  text-wrap: balance;
+  text-wrap: pretty;
 }
 .m2-trial-status > span::before {
   content: "";
   width: 6px;
   height: 6px;
+  margin-top: .56em;
   flex: none;
   border-radius: 50%;
   background: currentColor;
@@ -1468,7 +1469,7 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 }
 .m2-trial-status[data-soon=true] { color: var(--m2-warn); }
 .m2-trial-status[data-soon=true] > span::before { box-shadow: 0 0 0 4px var(--m2-warn-soft); }
-.m2-trial-status button { display: flex; align-items: center; gap: 3px; font-weight: 540; flex: none; min-height: 32px; }
+.m2-trial-status button { display: flex; align-items: center; gap: 3px; font-weight: 540; flex: none; min-height: 32px; margin-top: -5px; }
 .m2-trial-status button:hover { text-decoration: underline; text-underline-offset: 4px; }
 .m2-devices-pop .m2-trial-status { border-top: 1px solid var(--m2-rule-subtle); }
 .m2-sync-panel .m2-trial-status { margin-top: 8px; }
@@ -1533,6 +1534,8 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
   flex-wrap: wrap;
   gap: 10px;
 }
+.m2-sync-panel .m2-sync-actions { justify-content: flex-start; }
+.m2-sync-panel .m2-sync-actions > button:not([class]) { margin-left: auto; }
 .m2-sync-panel, .m2-sync-sheet {
   --sync-line: #f0fff112;
   --sync-soft: #becac2;
@@ -1734,7 +1737,9 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 .m2-hint-start:hover { background: var(--m2-cta-hover); }
 .m2-hint-close { min-width: 34px; color: var(--m2-ink-2); padding-inline: 4px; }
 .m2-hint-close:hover { color: var(--m2-ink); background: var(--m2-ghost-bg); }
-.m2-pause-hint { position: absolute; inset: auto 14px calc(100% - 6px); pointer-events: none; }
+.m2-pause-hint { position: absolute; z-index: 25; inset: 52px 14px auto; pointer-events: none; transition: opacity .2s var(--m2-ease-out); }
+.m2-pause-hint[data-hidden=true] { opacity: 0; }
+.m2-pause-hint[data-hidden=true] .m2-trial-hint { pointer-events: none; }
 .m2-pause-hint .m2-trial-hint { pointer-events: auto; padding-right: 8px; }
 @media (prefers-reduced-motion: no-preference) {
   :is(.m2-playback-downloads, .m2-trial-hint) :is(button, a) { transition: transform .22s var(--m2-ease-out); }
@@ -1752,7 +1757,7 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
   .m2-trial-hint span { flex: 1 1 calc(100% - 34px); }
   .m2-hint-start { margin-left: 26px; }
   .m2-trial-hint[data-kind=pause] { padding: 8px 10px; font-size: 12px; }
-  .m2-pause-hint { bottom: calc(100% - 12px); }
+  .m2-pause-hint { top: 46px; }
 }
 /* A phone's video can be shorter than the recovery controls. Keep both
    the links and the player close button reachable without covering the HUD. */

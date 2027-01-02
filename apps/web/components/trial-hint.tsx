@@ -49,7 +49,7 @@ export function TrialHint({ kind, visible, release }: {
   };
   return <AnimatePresence>
     {eligible && shown && <motion.aside className="m2-trial-hint" data-kind={kind}
-      initial={reduce ? false : { opacity: 0, y: pause ? 8 : -8, scale: .985 }}
+      initial={reduce ? false : { opacity: 0, y: -8, scale: .985 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, transition: { duration: reduce ? 0 : .12 } }}
       transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 34, mass: .8 }}>

@@ -190,14 +190,20 @@ export function isTrialOnly(s: SyncPass) {
   return validTrialEnd(s.trialEndsAt) && s.trialEndsAt > s.serverNow && s.passEnd === s.trialEndsAt;
 }
 
+const SHANGHAI_DAY = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+});
+const SHANGHAI_TIME = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+});
+
 export function trialStatus(s: SyncPass) {
   if (!isTrialOnly(s)) return null;
   const remaining = s.trialEndsAt! - s.serverNow;
   if (remaining > 2 * DAY_MS) return `免费体验中 · 还剩 ${Math.ceil(remaining / DAY_MS)} 天`;
   if (remaining >= DAY_MS) return "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延";
-  const time = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hourCycle: "h23",
-    hour: "2-digit", minute: "2-digit" }).format(s.trialEndsAt);
-  return `免费体验将在今天 ${time} 结束 · 本机功能不受影响`;
+  const dayWord = SHANGHAI_DAY.format(s.serverNow) === SHANGHAI_DAY.format(s.trialEndsAt) ? "今天" : "明天";
+  return `免费体验将在${dayWord} ${SHANGHAI_TIME.format(s.trialEndsAt)} 结束 · 本机功能不受影响`;
 }
 
 export function deviceWarning(s: DeviceSummary): "soon" | "expired" | null {

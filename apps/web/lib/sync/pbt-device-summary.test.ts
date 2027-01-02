@@ -44,7 +44,8 @@ describe("local cinema device summary", () => {
     [2 * day + 1, null, "免费体验中 · 还剩 3 天"],
     [2 * day, "soon", "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延"],
     [day, "soon", "免费体验还剩 2 天 · 购买时长后剩余时间自动顺延"],
-    [day - 1, "soon", "免费体验将在今天 20:30 结束 · 本机功能不受影响"],
+    [day - 1, "soon", "免费体验将在明天 20:30 结束 · 本机功能不受影响"],
+    [20 * 3_600_000, "soon", "免费体验将在今天 20:30 结束 · 本机功能不受影响"],
     [1, "soon", "免费体验将在今天 20:30 结束 · 本机功能不受影响"],
   ] as const)("uses the server clock for the trial warning at %i ms", (remaining, warning, label) => {
     const end = Date.parse("2027-01-09T20:30:00+08:00");
