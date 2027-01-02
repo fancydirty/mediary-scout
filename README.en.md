@@ -116,7 +116,7 @@ Open `http://<host-lan-ip>:3000` (or your `WEB_PORT`) in your browser. Future up
 
 ## Security & Privacy
 
-- **Local-first encrypted credentials**: cloud-drive sessions, Model Center API keys, and sensitive instance settings stay encrypted at rest on your own machine (`AES-256-GCM` via OS `safeStorage`, protected keyfile, or `MEDIARY_MASTER_KEY`).
+- **Field-level encrypted credentials**: cloud-drive sessions, Model Center API keys, and sensitive instance settings are stored with field-level `AES-256-GCM` encryption at rest on your own machine (protected via OS `safeStorage`, protected keyfile, or `MEDIARY_MASTER_KEY`; protect database backups carefully as non-secret library and chat records remain plaintext).
 - **Default-OFF anonymous diagnostics**: optional anonymous diagnostics (`pulse.mediaryscout.app`) is **OFF by default**, stores zero client IPs or media/account metadata, can be previewed as live JSON in-app before opt-in, erased anytime on opt-out, and hard-locked off via `MEDIARY_TELEMETRY_DISABLED=1`.
 - **Vulnerability reporting**: please report security issues privately via [GitHub Private Vulnerability Reporting](https://github.com/fancydirty/mediary-scout/security/advisories/new) or `support@mediaryscout.app` — never in public issues. Full architecture and disclosure policy: [`SECURITY.md`](SECURITY.md).
 
