@@ -403,21 +403,59 @@ describe("TaskSandbox — episode & subtitle file bindings (§2.1, §2.9)", () =
       need: ["S01E01", "S01E02"],
     });
 
-    // Bare `codes` -> 0 storage reads + soft Chinese notice
+    // Bare `codes` -> 1 storage read to verify at least 1 video exists in target + soft Chinese notice
     const bareRes = await sandbox.markObtained({ codes: ["S01E02"] });
-    expect(listCalls).toBe(0);
+    expect(listCalls).toBe(1);
     expect(bareRes.unbound).toEqual(["S01E02"]);
     expect(bareRes.notice).toContain("episodes");
 
-    // Bind S01E01 then delete its video -> binding pruned + audit event emitted + obtained preserved!
+    // Bind S01E01 then delete its last video -> binding pruned + audit event emitted + obtained revoked!
     await sandbox.markObtained({ episodes: [{ code: "S01E01", videoFileIds: [vid1] }] });
-    expect(listCalls).toBe(1);
+    expect(listCalls).toBe(2);
     await sandbox.deleteFiles({ directory: "season", season: 1, fileIds: [vid1] });
 
     const finished = await sandbox.finish();
-    expect(finished.obtained).toEqual(["S01E01", "S01E02"]);
+    expect(finished.obtained).toEqual(["S01E02"]);
     expect(finished.bindings).toEqual([]);
-    expect(sandbox.auditTrail().some((e) => e.type === "episode_binding_pruned")).toBe(true);
+    const prunedEvent = sandbox.auditTrail().find((e) => e.type === "episode_binding_pruned");
+    expect(prunedEvent).toBeDefined();
+    expect(prunedEvent?.message).toContain("revoked obtained mark for S01E01");
+  });
+
+  it("rejects empty videoFileIds (SANDBOX_BINDING_VIDEO_REQUIRED) and 0-video target directories (SANDBOX_MARK_NO_VIDEO_IN_TARGET)", async () => {
+    const storage = new Storage115Simulator({
+      packs: {
+        archive_only: {
+          files: [
+            { path: "movie.rar", sizeBytes: 4_000_000_000 },
+            { path: "empty.mkv", sizeBytes: 0 },
+          ],
+        },
+      },
+    });
+    const movieDir = await storage.createDirectory({ name: "Movie (2026)", parentId: "root" });
+    await storage.transferCandidate({ candidateId: "archive_only", intoDirectoryId: movieDir });
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2(),
+      storage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+
+    await expect(
+      sandbox.markObtained({ episodes: [{ code: "MOVIE", videoFileIds: [] }] }),
+    ).rejects.toThrow(/SANDBOX_BINDING_VIDEO_REQUIRED/);
+
+    await expect(
+      sandbox.markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["   "] }] }),
+    ).rejects.toThrow(/SANDBOX_BINDING_VIDEO_REQUIRED/);
+
+    await expect(sandbox.markObtained({ codes: ["MOVIE"] })).rejects.toThrow(
+      /SANDBOX_MARK_NO_VIDEO_IN_TARGET/,
+    );
+    expect((await sandbox.finish()).obtained).toEqual([]);
   });
 
   it("enforces SANDBOX_BINDING_OLD_FILE on replace runs and filters finish().bindings by countsAsObtained", async () => {

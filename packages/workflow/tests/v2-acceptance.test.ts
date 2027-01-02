@@ -208,15 +208,22 @@ describe("§6b acceptance — the 12 invariants", () => {
     ).rejects.toThrow(/SIM_DIR_NOT_FOUND/);
   });
 
-  it("#10 markObtained records the agent's declared codes — no mechanical present-check", async () => {
-    // 2026-06-15: the system no longer re-reads 115 to verify a backing file (the
-    // mark is reversible, move/flatten already reread, §1.13 re-judges each
-    // patrol). markObtained is the agent's final declaration; ordering (mark LAST,
-    // after flatten) is enforced by the prompt, not a system gate.
-    const { sandbox } = await makeSandbox({ results: {}, packs: {}, need: episodes(1) });
-    const result = await sandbox.markObtained({ codes: ["S01E01"] });
+  it("#10 markObtained refuses bare codes on a 0-video target dir and records them once a video is present", async () => {
+    const empty = await makeSandbox({ results: {}, packs: {}, need: episodes(1) });
+    await expect(empty.sandbox.markObtained({ codes: ["S01E01"] })).rejects.toThrow(
+      /SANDBOX_MARK_NO_VIDEO_IN_TARGET/,
+    );
+    expect(empty.sandbox.isCoverageMet()).toBe(false);
+
+    const seeded = await makeSandbox({
+      results: {},
+      packs: {},
+      need: episodes(1),
+      seedSeason: { files: [{ path: "Show - 01.mkv", sizeBytes: 100 }] },
+    });
+    const result = await seeded.sandbox.markObtained({ codes: ["S01E01"] });
     expect(result.confirmed).toEqual(["S01E01"]);
-    expect(sandbox.isCoverageMet()).toBe(true);
+    expect(seeded.sandbox.isCoverageMet()).toBe(true);
   });
 
   it("#11 dedup keeps the larger files (Life Tree) when the agent groups duplicates", async () => {

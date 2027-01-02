@@ -13,6 +13,7 @@ import {
   type TrackedSeason,
   type VerifiedFile,
 } from "../src/index.js";
+import { runType2InitializationV2AndPersist } from "../src/runner-v2.js";
 
 const USAGE = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
@@ -537,5 +538,174 @@ describe("runner-v2 & movie-workflow-v2 — Agent episode & subtitle bindings (�
         ],
       },
     ]);
+  });
+
+  it("backfills non-empty fileIds and verifiedFileIds on single-drive bare-code Movie and TV runs without extra listVideoFiles calls (issue #405)", async () => {
+    // 1. Single-drive Movie with bare `codes: ["MOVIE"]` -> reuses movie-workflow's 1 listVideoFiles scan
+    const movieRepo = new InMemoryWorkflowRepository();
+    const movieExec = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "mov_single_legacy",
+              providerFileId: "mov_single_legacy",
+              storageDirectoryId: "",
+              name: "Interstellar.2014.1080p.BluRay.mkv",
+              sizeBytes: 15_000_000_000,
+              episodeCode: null,
+            },
+          ],
+        },
+      },
+    });
+    let movieListCalls = 0;
+    const origMovieList = movieExec.listVideoFiles.bind(movieExec);
+    movieExec.listVideoFiles = async (dirId: string) => {
+      movieListCalls += 1;
+      return origMovieList(dirId);
+    };
+    const movieProvider = new FakeResourceProvider({
+      keywordResults: { 星际穿越: [{ title: "星际穿越 1080p" }] },
+    });
+    let mStep = 0;
+    const movieModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        mStep += 1;
+        if (mStep === 1) return toolCallResponse("mc1", "viewResourceSnapshot", {});
+        if (mStep === 2) return toolCallResponse("mc2", "transferCandidate", { snapshotId: "raw", candidateId: "s1-1" });
+        if (mStep === 3) return toolCallResponse("mc3", "markObtained", { codes: ["MOVIE"] });
+        if (mStep === 4) return toolCallResponse("mc4", "finish", {});
+        return stopResponse();
+      },
+    });
+    const interstellar: MediaTitle = {
+      id: "tmdb_movie_157336",
+      tmdbId: 157336,
+      type: "movie",
+      title: "星际穿越",
+      originalTitle: "Interstellar",
+      year: 2014,
+      aliases: [],
+      releaseDate: "2014-11-07",
+    };
+
+    const movieOut = await runMovieAcquisitionV2AndPersist({
+      title: interstellar,
+      categoryParentId: "115_movies",
+      resourceProvider: movieProvider,
+      storage: movieExec,
+      model: movieModel,
+      repository: movieRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_single_legacy_mov", startedAt: "2026-12-03T00:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-03T00:00:00.000Z",
+    });
+
+    expect(movieOut.status).toBe("succeeded");
+    expect(movieListCalls).toBe(1);
+    const movieCopies = await movieRepo.listEpisodeCopies("tmdb_movie_157336_movie");
+    expect(movieCopies).toEqual([
+      expect.objectContaining({
+        episodeCode: "S01E01",
+        storageId: "cs_115",
+        fileIds: ["mov_single_legacy"],
+        sizeBytes: 15_000_000_000,
+        quality: "1080P",
+        bindingSource: "legacy",
+      }),
+    ]);
+    const movieState = await movieRepo.getTrackedSeasonState("tmdb_movie_157336_movie", {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(movieState?.episodes[0]?.verifiedFileIds).toEqual(["mov_single_legacy"]);
+
+    // 2. Single-drive TV with bare `codes: ["S01E01", "S01E02"]` -> reuses workflow-v2's 1 listVideoFiles scan
+    const tvRepo = new InMemoryWorkflowRepository();
+    const tvExec = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            { id: "tv_f1", providerFileId: "tv_f1", storageDirectoryId: "", name: "Show.S01E01.mkv", sizeBytes: 1_100_000_000, episodeCode: "S01E01" },
+            { id: "tv_f2", providerFileId: "tv_f2", storageDirectoryId: "", name: "Show.S01E02.mkv", sizeBytes: 1_200_000_000, episodeCode: "S01E02" },
+          ],
+        },
+      },
+    });
+    let tvListCalls = 0;
+    const origTvList = tvExec.listVideoFiles.bind(tvExec);
+    tvExec.listVideoFiles = async (dirId: string) => {
+      tvListCalls += 1;
+      return origTvList(dirId);
+    };
+    const tvProvider = new FakeResourceProvider({
+      keywordResults: { 双集剧: [{ title: "双集剧 S01" }] },
+    });
+    let tStep = 0;
+    const tvModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        tStep += 1;
+        if (tStep === 1) return toolCallResponse("tc1", "viewResourceSnapshot", {});
+        if (tStep === 2) return toolCallResponse("tc2", "transferCandidate", { snapshotId: "raw", candidateId: "s1-1" });
+        if (tStep === 3) return toolCallResponse("tc3", "moveToSeason", { moves: [{ season: 1, fileIds: ["tv_f1", "tv_f2"] }] });
+        if (tStep === 4) return toolCallResponse("tc4", "markObtained", { codes: ["S01E01", "S01E02"] });
+        if (tStep === 5) return toolCallResponse("tc5", "discardStaging", {});
+        if (tStep === 6) return toolCallResponse("tc6", "finish", {});
+        return stopResponse();
+      },
+    });
+    const tvShow: MediaTitle = {
+      id: "tmdb_tv_9090",
+      tmdbId: 9090,
+      type: "tv",
+      title: "双集剧",
+      originalTitle: "Two Ep Show",
+      year: 2026,
+      aliases: [],
+    };
+    const tvSeason: TrackedSeason = {
+      id: "tmdb_tv_9090_s1",
+      mediaTitleId: tvShow.id,
+      seasonNumber: 1,
+      status: "active",
+      qualityPreference: "1080p",
+      storageDirectoryId: "",
+      totalEpisodes: 2,
+      latestAiredEpisode: 2,
+      latestAiredSource: "metadata",
+    };
+
+    const tvOut = await runType2InitializationV2AndPersist({
+      title: tvShow,
+      season: tvSeason,
+      categoryParentId: "115_tv",
+      resourceProvider: tvProvider,
+      storage: tvExec,
+      model: tvModel,
+      repository: tvRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_single_legacy_tv2", startedAt: "2026-12-03T00:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-03T00:00:00.000Z",
+    });
+
+    expect(tvOut.status).toBe("succeeded");
+    expect(tvListCalls).toBe(1);
+    const tvCopies = await tvRepo.listEpisodeCopies(tvSeason.id);
+    expect(tvCopies.map((c) => ({ code: c.episodeCode, fileIds: c.fileIds, quality: c.quality }))).toEqual([
+      { code: "S01E01", fileIds: ["tv_f1"], quality: null },
+      { code: "S01E02", fileIds: ["tv_f2"], quality: null },
+    ]);
+    const tvState = await tvRepo.getTrackedSeasonState(tvSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(tvState?.episodes.map((e) => e.verifiedFileIds)).toEqual([["tv_f1"], ["tv_f2"]]);
   });
 });

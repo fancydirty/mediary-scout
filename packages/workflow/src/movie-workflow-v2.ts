@@ -12,6 +12,7 @@ import {
   type ResourceSnapshot,
   type TrackedSeason,
   type TransferAttempt,
+  type VerifiedFile,
   type WorkflowStatus,
 } from "./domain.js";
 import { buildMovieReport, buildReplacementReport, emptyRunOutcome, formatReportPushText } from "./notification-report.js";
@@ -20,7 +21,7 @@ import { classifySearchSourceFault } from "./acquisition-v2/search-source-fault.
 import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { VerifiedMediaContext } from "./connector-protocol.js";
 import type { DeadLinkStore } from "./acquisition-v2/dead-links.js";
-import { readLandedSize, type LandedSize } from "./acquisition-v2/landed-size.js";
+import { clearCachedLandedVideos, readLandedVideos, type LandedSize } from "./acquisition-v2/landed-size.js";
 import type { AgentToolEvent } from "./acquisition-v2/activity.js";
 import { runAcquisitionV2, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { JevJudge } from "./jev-judge.js";
@@ -95,6 +96,7 @@ export type MovieAcquisitionV2Result = MovieWorkflowResult & {
   episodeBindings?: import("./episode-binding.js").VerifiedEpisodeBinding[];
   replacement?: RunAcquisitionV2Result["replacement"];
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
+  landedVideoFiles?: VerifiedFile[];
 };
 
 export async function runMovieAcquisitionV2(
@@ -102,6 +104,10 @@ export async function runMovieAcquisitionV2(
 ): Promise<MovieAcquisitionV2Result> {
   const now = request.now ?? defaultNowIso;
   const multiDrive = Boolean(request.drives && request.drives.length > 0);
+  clearCachedLandedVideos(request.storage);
+  for (const drive of request.drives ?? []) {
+    clearCachedLandedVideos(drive.storage);
+  }
 
   // verify-or-create Movies/Title (Year) {tmdb-N} (legacy Title (Year) reused).
   // For a movie this dir IS the staging, the flatten target, and the final
@@ -173,15 +179,17 @@ export async function runMovieAcquisitionV2(
   // A replace run never un-obtains the film: the old file stays in the directory
   // whether or not a replacement landed (spec §4.5). One that was never obtained
   // is obtained only by what landed now.
-  const obtained = v2.coverage.coverageMet || (request.userRequest !== undefined && request.priorObtained === true);
+  let obtained = v2.coverage.coverageMet || (request.userRequest !== undefined && request.priorObtained === true);
 
   // Real landed volume for the push (best-effort; never fails the run). The
   // movie dir IS the staging+final location, so its video file(s) are the film.
   // Not on a replace run: the dir holds the old AND the new film (double count).
+  // Also acts as a workflow-level hard guard against 0-video fake `obtained` (#381 / #342-B).
   const firstTouchedMovieDrive = v2.touchedTargetDrives?.[0];
   const resolvedMovieDirectoryId =
     firstTouchedMovieDrive?.directoryIds[0] ?? movieDirectoryId;
   let landed: { fileCount: number; totalBytes: number } | undefined;
+  let landedVideoFiles: VerifiedFile[] | undefined;
   if (obtained && !request.userRequest) {
     const movieBinding = v2.coverage.bindings.find((b) => b.code === "MOVIE");
     const boundVideos = movieBinding?.files.filter((f) => f.role === "video") ?? [];
@@ -190,10 +198,38 @@ export async function runMovieAcquisitionV2(
         fileCount: boundVideos.length,
         totalBytes: boundVideos.reduce((sum, f) => sum + f.sizeBytes, 0),
       };
-    } else if (firstTouchedMovieDrive) {
-      landed = await readLandedSize(firstTouchedMovieDrive.executor, firstTouchedMovieDrive.directoryIds);
+    } else if (v2.touchedTargetDrives && v2.touchedTargetDrives.length > 0) {
+      const scans = await Promise.all(
+        v2.touchedTargetDrives.map((drive) => readLandedVideos(drive.executor, drive.directoryIds)),
+      );
+      let totalFiles = 0;
+      let totalBytes = 0;
+      for (const scan of scans) {
+        if (scan && scan.fileCount > 0) {
+          totalFiles += scan.fileCount;
+          totalBytes += scan.totalBytes;
+        }
+      }
+      if (totalFiles > 0) {
+        landed = { fileCount: totalFiles, totalBytes };
+        if (v2.touchedTargetDrives.length === 1 && scans[0]) {
+          landedVideoFiles = Object.values(scans[0].filesByDir).flat();
+        }
+      } else if (scans.every((scan) => scan !== undefined && scan.fileCount === 0)) {
+        obtained = false;
+      }
     } else if (!multiDrive) {
-      landed = await readLandedSize(request.storage, [movieDirectoryId]);
+      const scan = await readLandedVideos(request.storage, [movieDirectoryId]);
+      if (scan) {
+        if (scan.fileCount === 0) {
+          obtained = false;
+        } else {
+          landed = { fileCount: scan.fileCount, totalBytes: scan.totalBytes };
+          landedVideoFiles = Object.values(scan.filesByDir).flat();
+        }
+      }
+    } else {
+      obtained = false;
     }
   }
 
@@ -218,6 +254,7 @@ export async function runMovieAcquisitionV2(
     episodeBindings: v2.coverage.bindings,
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
+    ...(landedVideoFiles ? { landedVideoFiles } : {}),
   };
 }
 

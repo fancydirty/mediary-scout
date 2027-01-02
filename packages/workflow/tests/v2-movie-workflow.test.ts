@@ -140,13 +140,16 @@ describe("runMovieAcquisitionV2 — obtained comes from the AGENT'S coverage, ne
     expect(result.notification.kind).toBe("transfer_failed");
   });
 
-  it("obtained TRUE when the agent declares MOVIE coverage (agent mark, not files on disk)", async () => {
+  it("obtained TRUE when the agent declares MOVIE coverage over a landed target video", async () => {
     const executor = new FakeStorageExecutor();
+    const movieDir = await executor.createDirectory({ name: "盗梦空间 (2010)", parentId: "movies_root" });
+    executor.seedDirectoryFiles(movieDir, [
+      { id: "inc_v", storageDirectoryId: movieDir, name: "Inception.2010.mkv", sizeBytes: 8_000_000_000, episodeCode: null, providerFileId: "inc_v" },
+    ]);
     const result = await runMovieAcquisitionV2({
       title,
       resourceProvider: emptyProvider(),
       storage: executor,
-      // The agent declares MOVIE obtained; coverage is met by the mark, not a scan.
       model: scriptModel([
         { tool: "searchResources", input: { keyword: "盗梦空间" } },
         { tool: "markObtained", input: { codes: ["MOVIE"] } },
@@ -159,10 +162,35 @@ describe("runMovieAcquisitionV2 — obtained comes from the AGENT'S coverage, ne
 
     expect(result.status).toBe("succeeded");
     expect(result.episodes[0]!.obtained).toBe(true);
+    expect(result.landedVideoFiles?.map((f) => f.id)).toEqual(["inc_v"]);
+  });
+
+  it("refuses 0-video fake MOVIE markObtained and settles cleanly as no_coverage (#381 / #342-B)", async () => {
+    const executor = new FakeStorageExecutor();
+    const result = await runMovieAcquisitionV2({
+      title,
+      resourceProvider: emptyProvider(),
+      storage: executor,
+      model: scriptModel([
+        { tool: "searchResources", input: { keyword: "盗梦空间" } },
+        { tool: "markObtained", input: { codes: ["MOVIE"] } },
+        { tool: "reportNoCoverage", input: { reason: "target dir held no playable video" } },
+      ]),
+      workflowRunId: "run-m-zero-video",
+      moviesParentDirectoryId: "movies_root",
+      now: () => "2026-06-14T00:00:00.000Z",
+    });
+
+    expect(result.status).toBe("no_coverage");
+    expect(result.episodes[0]!.obtained).toBe(false);
   });
 
   it("中文字幕软兜底: markObtained({subtitleFallback:true}) flags 可能无中文字幕 in the notification (环太平洋)", async () => {
     const executor = new FakeStorageExecutor();
+    const movieDir = await executor.createDirectory({ name: "盗梦空间 (2010)", parentId: "movies_root" });
+    executor.seedDirectoryFiles(movieDir, [
+      { id: "inc_raw", storageDirectoryId: movieDir, name: "Inception.2010.RAW.mkv", sizeBytes: 8_000_000_000, episodeCode: null, providerFileId: "inc_raw" },
+    ]);
     const result = await runMovieAcquisitionV2({
       title,
       resourceProvider: emptyProvider(),

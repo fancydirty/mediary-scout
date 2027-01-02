@@ -1,8 +1,86 @@
+import type { VerifiedFile } from "../domain.js";
 import type { StorageExecutor } from "../ports.js";
 
 export interface LandedSize {
   fileCount: number;
   totalBytes: number;
+}
+
+export interface LandedVideosScan {
+  fileCount: number;
+  totalBytes: number;
+  filesByDir: Record<string, VerifiedFile[]>;
+}
+
+const landedVideosCache = new WeakMap<
+  Pick<StorageExecutor, "listVideoFiles">,
+  Map<string, VerifiedFile[] | null>
+>();
+
+export function clearCachedLandedVideos(
+  executor: Pick<StorageExecutor, "listVideoFiles">,
+  directoryIds?: readonly string[],
+): void {
+  const map = landedVideosCache.get(executor);
+  if (!map) return;
+  if (!directoryIds) {
+    landedVideosCache.delete(executor);
+    return;
+  }
+  for (const id of directoryIds) {
+    if (id) map.delete(id);
+  }
+}
+
+export function getCachedLandedVideos(
+  executor: Pick<StorageExecutor, "listVideoFiles">,
+  directoryId: string,
+): VerifiedFile[] | null | undefined {
+  if (!directoryId) return undefined;
+  return landedVideosCache.get(executor)?.get(directoryId);
+}
+
+/**
+ * Best-effort single-pass video file scan across the given storage dirs.
+ * Distinguishes read failure (`undefined`) from an explicit 0-video directory
+ * (`{ fileCount: 0, totalBytes: 0, filesByDir }`) while executing at most one
+ * `listVideoFiles` call per non-empty `directoryId` and caching the listing so
+ * `runner-v2` can reuse it with zero extra storage API calls.
+ */
+export async function readLandedVideos(
+  executor: Pick<StorageExecutor, "listVideoFiles">,
+  directoryIds: string[],
+): Promise<LandedVideosScan | undefined> {
+  let map = landedVideosCache.get(executor);
+  if (!map) {
+    map = new Map<string, VerifiedFile[] | null>();
+    landedVideosCache.set(executor, map);
+  }
+  try {
+    let fileCount = 0;
+    let totalBytes = 0;
+    const filesByDir: Record<string, VerifiedFile[]> = {};
+    for (const directoryId of directoryIds) {
+      if (!directoryId) {
+        continue;
+      }
+      try {
+        const files = await executor.listVideoFiles(directoryId);
+        map.set(directoryId, files);
+        filesByDir[directoryId] = files;
+        for (const file of files) {
+          fileCount += 1;
+          totalBytes += file.sizeBytes;
+        }
+      } catch (err) {
+        map.set(directoryId, null);
+        throw err;
+      }
+    }
+    return { fileCount, totalBytes, filesByDir };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -20,21 +98,6 @@ export async function readLandedSize(
   executor: Pick<StorageExecutor, "listVideoFiles">,
   directoryIds: string[],
 ): Promise<LandedSize | undefined> {
-  try {
-    let fileCount = 0;
-    let totalBytes = 0;
-    for (const directoryId of directoryIds) {
-      if (!directoryId) {
-        continue;
-      }
-      const files = await executor.listVideoFiles(directoryId);
-      for (const file of files) {
-        fileCount += 1;
-        totalBytes += file.sizeBytes;
-      }
-    }
-    return fileCount > 0 ? { fileCount, totalBytes } : undefined;
-  } catch {
-    return undefined;
-  }
+  const scan = await readLandedVideos(executor, directoryIds);
+  return scan && scan.fileCount > 0 ? { fileCount: scan.fileCount, totalBytes: scan.totalBytes } : undefined;
 }

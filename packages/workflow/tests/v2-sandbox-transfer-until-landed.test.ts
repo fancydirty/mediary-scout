@@ -93,11 +93,15 @@ describe("TaskSandbox — transferUntilLanded (movie-only, share-links-only, age
   });
 
   it("refuses once coverage is already met", async () => {
-    const { sandbox } = await movieSetup({
+    const { sandbox, storage, movieDir } = await movieSetup({
       results: [{ id: "live", title: "奥本海默" }],
-      packs: { live: { files: [{ path: "m.mkv", sizeBytes: 1 }] } },
+      packs: {
+        seed: { files: [{ path: "existing.mkv", sizeBytes: 1 }] },
+        live: { files: [{ path: "m.mkv", sizeBytes: 1 }] },
+      },
       linkKinds: { live: "share" },
     });
+    await storage.transferCandidate({ candidateId: "seed", intoDirectoryId: movieDir });
     await sandbox.searchResources("oppenheimer");
     await sandbox.markObtained({ codes: ["MOVIE"] });
     await expect(sandbox.transferUntilLanded({ candidateIds: ["live"] })).rejects.toThrow(/coverage/i);

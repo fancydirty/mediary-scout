@@ -16,6 +16,7 @@ import {
   loadVirtualEmbySettingsSummary,
   normalizeSubtitleScopeKey,
   resolveScopedPlayback,
+  resolveTitleGenres,
   regenerateVirtualEmbyToken,
   setVirtualEmbyEnabled,
   subtitleDefaultsSettingKey,
@@ -2219,5 +2220,236 @@ describe("Virtual Emby Server", () => {
       );
       expect(statusOf(r)).toBe(200);
     }
+  });
+
+  it("serves full Virtual Emby Genres endpoints, zero-HTTP TMDB_GENRES_ZH_V1 fallback, TV EN-to-ZH normalization, signed genre covers, and folder drill-down (issue #409)", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    // Add an un-enriched movie with portable numeric title.genres ([878, 12] -> 科幻, 冒险)
+    const unEnrichedMovie: MediaTitle = {
+      id: "tmdb_movie_157336",
+      tmdbId: 157336,
+      type: "movie",
+      title: "星际穿越",
+      originalTitle: "Interstellar",
+      year: 2014,
+      aliases: [],
+      genres: [878, 12, 999999], // 999999 unknown future ID silently skipped
+      posterPath: "/interstellar-p.jpg",
+      backdropPath: "/interstellar-bg.jpg",
+    };
+    const unEnrichedSeason: TrackedSeason = {
+      id: "tmdb_movie_157336_movie",
+      mediaTitleId: unEnrichedMovie.id,
+      seasonNumber: 1,
+      status: "completed",
+      qualityPreference: "4K",
+      storageDirectoryId: "dir_interstellar",
+      totalEpisodes: 1,
+      latestAiredEpisode: 1,
+      latestAiredSource: "manual",
+    };
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_115",
+      title: unEnrichedMovie,
+      season: unEnrichedSeason,
+      workflowRun: {
+        id: "run_interstellar",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: unEnrichedSeason.id,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:00:00.000Z",
+        auditEvents: [],
+      },
+      episodes: createEpisodeStates({
+        trackedSeasonId: unEnrichedSeason.id,
+        seasonNumber: 1,
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+      }).map((ep) => ({ ...ep, obtained: true, verifiedFileIds: ["fid_interstellar"] })),
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    // Enrich TV 1399 with TMDB's untranslated English TV labels ("Sci-Fi & Fantasy", "Action & Adventure", "War & Politics")
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1399,
+      seasonNumber: 0,
+      titleData: {
+        genres: ["Sci-Fi & Fantasy", "Action & Adventure", "War & Politics", "剧情"],
+        studios: ["HBO"],
+        people: [],
+      },
+      fetchedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    // Direct unit check on resolveTitleGenres: zero HTTP, preserves order, normalizes 10759/10765/10768
+    expect(resolveTitleGenres(unEnrichedMovie, null)).toEqual(["科幻", "冒险"]);
+    expect(
+      resolveTitleGenres(
+        { id: "tmdb_tv_1", tmdbId: 1, type: "tv", title: "T", originalTitle: "T", year: 2025, aliases: [], genres: [10765, 10759, 10768] },
+        null,
+      ),
+    ).toEqual(["科幻奇幻", "动作冒险", "战争政治"]);
+
+    const ensureTmdbSpy = vi.fn();
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
+      ensureTmdbEnrichment: ensureTmdbSpy,
+    };
+
+    // 1. Un-enriched movie DTO carries Genres + GenreItems from title.genres with 0 TMDB calls
+    const allMoviesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(allMoviesRes)).toBe(200);
+    expect(ensureTmdbSpy).not.toHaveBeenCalled();
+    const movieItems = allMoviesRes.kind === "json"
+      ? (allMoviesRes.body as { Items: Array<Record<string, unknown>> }).Items
+      : [];
+    const interstellarDto = movieItems.find((m) => m["Id"] === "mov_157336")!;
+    // Repository persistence normalizes title.genres in ascending ID order ([12, 878] -> ["冒险", "科幻"])
+    expect(interstellarDto["Genres"]).toEqual(["冒险", "科幻"]);
+    const sciFiGenreItem = (interstellarDto["GenreItems"] as Array<{ Name: string; Id: string }>).find(
+      (g) => g.Name === "科幻",
+    )!;
+    expect(sciFiGenreItem.Id).toMatch(/^genre_[0-9a-f]{12}$/);
+
+    // 2. GET /Items/Filters & Filters2 include un-enriched genres AND normalized TV Chinese genres
+    const rootFilters2 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters2", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(rootFilters2)).toBe(200);
+    const filterGenres = rootFilters2.kind === "json"
+      ? (rootFilters2.body as { Genres: Array<{ Name: string; Id: string }> }).Genres
+      : [];
+    expect(filterGenres.map((g) => g.Name)).toEqual(
+      expect.arrayContaining(["科幻", "冒险", "科幻奇幻", "动作冒险", "战争政治", "剧情"]),
+    );
+    expect(filterGenres.some((g) => g.Name === "Sci-Fi & Fantasy")).toBe(false);
+    expect(filterGenres.find((g) => g.Name === "科幻")?.Id).toBe(sciFiGenreItem.Id);
+
+    // 3. GET /Genres and GET /Users/{uid}/Genres return full Genre DTOs with counts & signed cover tags
+    const genresRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Genres", { token: ownerToken }),
+      ctx,
+    );
+    const userGenresRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Genres", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", IncludeItemTypes: "Movie,Genre" },
+      }),
+      ctx,
+    );
+    expect(statusOf(genresRes)).toBe(200);
+    expect(statusOf(userGenresRes)).toBe(200);
+    const rootGenres = genresRes.kind === "json"
+      ? (genresRes.body as { Items: Array<Record<string, unknown>>; TotalRecordCount: number })
+      : { Items: [], TotalRecordCount: 0 };
+    expect(rootGenres.TotalRecordCount).toBe(6);
+    const sciFiDto = rootGenres.Items.find((g) => g["Name"] === "科幻")!;
+    expect(sciFiDto).toMatchObject({
+      Id: sciFiGenreItem.Id,
+      Name: "科幻",
+      Type: "Genre",
+      IsFolder: true,
+      MovieCount: 1,
+      SeriesCount: 0,
+      ChildCount: 1,
+    });
+    const movieScopedGenres = userGenresRes.kind === "json"
+      ? (userGenresRes.body as { Items: Array<{ Name: string }> }).Items.map((g) => g.Name)
+      : [];
+    expect(movieScopedGenres).toEqual(["科幻", "冒险"]);
+
+    // 4. Signed genre cover artwork redirects to w780 and rejects wrong/missing tags
+    const coverTag = (sciFiDto["ImageTags"] as { Primary?: string }).Primary!;
+    expect(coverTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+    const imgOk = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Items/${sciFiGenreItem.Id}/Images/Primary`, { query: { tag: coverTag } }),
+      ctx,
+    );
+    expect(imgOk).toMatchObject({
+      kind: "redirect",
+      status: 302,
+      location: "https://tmdb-proxy.mediaryscout.app/img/t/p/w780/interstellar-bg.jpg",
+    });
+    const otherGenreId = (rootGenres.Items.find((g) => g["Name"] === "剧情")?.["Id"] as string)!;
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(
+          makeReq("GET", `/Items/${otherGenreId}/Images/Primary`, { query: { tag: coverTag } }),
+          ctx,
+        ),
+      ),
+    ).toBe(404);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("GET", `/Items/${sciFiGenreItem.Id}/Images/Primary`), ctx),
+      ),
+    ).toBe(404);
+
+    // 5. GET /Genres/{genreName}, GET /Users/{uid}/Genres/{genreName}, GET /Items/{genreId}, /Items?IncludeItemTypes=Genre, and /Items?ParentId=genre_...
+    const byNameRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Genres/${encodeURIComponent("科幻奇幻")}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(byNameRes)).toBe(200);
+    if (byNameRes.kind === "json") {
+      expect((byNameRes.body as Record<string, unknown>)["SeriesCount"]).toBe(1);
+    }
+    const byUserGenreIdRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/u1/Genres/${sciFiGenreItem.Id}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(byUserGenreIdRes)).toBe(200);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("GET", "/Genres/不存在的分类", { token: ownerToken }), ctx),
+      ),
+    ).toBe(404);
+
+    const singleItemGenreRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/u1/Items/${sciFiGenreItem.Id}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(singleItemGenreRes)).toBe(200);
+
+    const itemsTypeGenreRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_tv", IncludeItemTypes: "Genre", Recursive: "true" },
+      }),
+      ctx,
+    );
+    expect(statusOf(itemsTypeGenreRes)).toBe(200);
+    if (itemsTypeGenreRes.kind === "json") {
+      const names = (itemsTypeGenreRes.body as { Items: Array<{ Name: string }> }).Items.map((i) => i.Name);
+      expect(names).toEqual(["动作冒险", "剧情", "科幻奇幻", "战争政治"]);
+    }
+
+    const folderDrillRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: sciFiGenreItem.Id },
+      }),
+      ctx,
+    );
+    expect(statusOf(folderDrillRes)).toBe(200);
+    if (folderDrillRes.kind === "json") {
+      const ids = (folderDrillRes.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id);
+      expect(ids).toEqual(["mov_157336"]);
+    }
+    expect(ensureTmdbSpy).not.toHaveBeenCalled();
   });
 });

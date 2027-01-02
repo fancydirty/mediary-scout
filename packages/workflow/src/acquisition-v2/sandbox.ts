@@ -482,6 +482,8 @@ export class TaskSandbox {
    *  current copy — it must survive the run), keyed by id, with its dir label
    *  ("Season 01", or "" for the movie dir). Only these can be rejected. */
   private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string; season?: number }>();
+  /** Pre-existing subdirectories in the movie target dir when the run started (even empty ones). */
+  private readonly protectedSubdirIds = new Set<string>();
   /** Episodes already reported this run, with the outcome recorded. */
   private readonly reportedEpisodes = new Map<string, "replaced" | "not_found">();
   /** Episodes the agent rejected via rejectCurrentSource (in order). */
@@ -1424,8 +1426,10 @@ export class TaskSandbox {
         const owners = this.boundFileOwners.get(fileId); owners?.delete(code); if (owners?.size === 0) this.boundFileOwners.delete(fileId);
         if (!files.some((file) => file.role === "video")) {
           this.episodeBindings.delete(code);
+          this.obtainedCodes.delete(code);
+          this.subtitlePending?.delete(code);
           for (const file of files) { const otherOwners = this.boundFileOwners.get(file.fileId); otherOwners?.delete(code); if (otherOwners?.size === 0) this.boundFileOwners.delete(file.fileId); }
-          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding for ${code}; obtained mark retained`, data: { code, deletedFileId: fileId } });
+          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding and revoked obtained mark for ${code}`, data: { code, deletedFileId: fileId } });
         } else this.episodeBindings.set(code, { ...binding, files });
       }
     }
@@ -1478,6 +1482,12 @@ export class TaskSandbox {
       }
     }
     if (new Set(episodeCodes).size !== episodeCodes.length) throw new Error("SANDBOX_BINDING_DUPLICATE_CODE: a code may appear only once per call");
+    for (const episode of episodes) {
+      const normalizedVideoIds = [...new Set(episode.videoFileIds.map((id) => id.trim()).filter(Boolean))];
+      if (normalizedVideoIds.length === 0) {
+        throw new Error(`SANDBOX_BINDING_VIDEO_REQUIRED: ${episode.code} must bind at least one videoFileId`);
+      }
+    }
     const guarded = this.replaceGuardedEpisodes();
     if (this.replace && this.succeededCandidates.size === 0) {
       const early = [...codes, ...episodeCodes].filter((code) => guarded.has(code));
@@ -1501,7 +1511,10 @@ export class TaskSandbox {
     for (const episode of episodes) {
       const season = movie ? null : this.seasonOfEpisode(episode.code)!;
       const scene = trees.get(season)!;
-      const videoIds = [...new Set(episode.videoFileIds)];
+      const videoIds = [...new Set(episode.videoFileIds.map((id) => id.trim()).filter(Boolean))];
+      if (videoIds.length === 0) {
+        throw new Error(`SANDBOX_BINDING_VIDEO_REQUIRED: ${episode.code} must bind at least one videoFileId`);
+      }
       const videos: SimTreeFile[] = [];
       for (const id of videoIds) {
         if (this.repairBlocked && (!this.materializedBy.has(id) || this.protectedFiles.has(id) || this.repairBlocked.has(id))) {
@@ -1554,6 +1567,45 @@ export class TaskSandbox {
       };
       pending.set(episode.code, binding);
       for (const file of [...videos, ...subtitles]) { const owners = pendingOwners.get(file.id) ?? new Set<string>(); owners.add(episode.code); pendingOwners.set(file.id, owners); }
+    }
+    if (this.storage) {
+      const hasUsableTargetVideo = (scene: Map<string, SimTreeFile>): boolean =>
+        [...scene.values()].some(
+          (file) =>
+            file.isVideo &&
+            file.sizeBytes > 0 &&
+            (!this.repairBlocked ||
+              (this.materializedBy.has(file.id) &&
+                !this.protectedFiles.has(file.id) &&
+                !this.repairBlocked.has(file.id))),
+        );
+      for (const code of codes) {
+        if (reboundCodes.has(code) || guarded.has(code)) continue;
+        if (movie) {
+          if (code !== "MOVIE" || !this.movieDir) continue;
+          if (!trees.has(null)) {
+            trees.set(null, new Map((await this.listTreeOf(this.movieDir)).map((file) => [file.id, file])));
+          }
+          if (!hasUsableTargetVideo(trees.get(null)!)) {
+            throw new Error(
+              `SANDBOX_MARK_NO_VIDEO_IN_TARGET: cannot mark ${code} obtained because the target directory contains no video files (if files are still in staging, call moveToSeason first; if nothing playable landed, keep searching or call reportNoCoverage)`,
+            );
+          }
+        } else {
+          const season = this.seasonOfEpisode(code);
+          if (season === undefined) continue;
+          const directoryId = this.seasonDirs.get(season);
+          if (!directoryId) continue;
+          if (!trees.has(season)) {
+            trees.set(season, new Map((await this.listTreeOf(directoryId)).map((file) => [file.id, file])));
+          }
+          if (!hasUsableTargetVideo(trees.get(season)!)) {
+            throw new Error(
+              `SANDBOX_MARK_NO_VIDEO_IN_TARGET: cannot mark ${code} obtained because the target directory contains no video files (if files are still in staging, call moveToSeason first; if nothing playable landed, keep searching or call reportNoCoverage)`,
+            );
+          }
+        }
+      }
     }
     // Nothing mutates until all hard video checks succeed.
     for (const episode of episodes) for (const file of this.episodeBindings.get(episode.code)?.files ?? []) {
@@ -1632,21 +1684,29 @@ export class TaskSandbox {
       : (await this.storage.moveFiles({ fileIds: nested.map((file) => file.id), targetDirectoryId: root })).moved;
     const liftedIds = new Set(moved);
     const unlifted = nested.filter((file) => !liftedIds.has(file.id));
-    const protectedPaths = tree.filter((file) => this.protectedFiles.has(file.id)).map((file) => file.path);
+    const protectedTreeFiles = tree.filter((file) => this.protectedFiles.has(file.id));
     for (const wrapper of await this.storage.listSubdirectories({ directoryId: root })) {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
       // next throws WRITE_SCOPE_VIOLATION on a movie dir that is already clean.
       if (wrapper.path.includes("/")) continue;
-      if (protectedPaths.some((path) => path.startsWith(`${wrapper.path}/`))) continue;
+      if (this.protectedSubdirIds.has(wrapper.id)) continue;
+      const wrapperDrive = this.storage.driveOfFile?.(wrapper.id);
+      const sameDrive = (id: string) =>
+        wrapperDrive === undefined || this.storage?.driveOfFile?.(id) === wrapperDrive;
       const prefix = `${wrapper.path}/`;
-      if (unlifted.some((file) => file.path.startsWith(prefix))) continue;
+      if (protectedTreeFiles.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
+      if (unlifted.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
       const removed = await this.storage.removeDirectory({ directoryId: wrapper.id });
       // Real drives return the directory id, not the file ids that went with it.
       // The pre-move tree already names them: everything still under this wrapper
       // (nested subdirs included) except the video/subtitle that actually moved.
       if (removed.removed.length === 0) continue;
-      this.markThrown(tree.filter((file) => file.path.startsWith(prefix) && !liftedIds.has(file.id)).map((file) => file.id));
+      this.markThrown(
+        tree
+          .filter((file) => sameDrive(file.id) && file.path.startsWith(prefix) && !liftedIds.has(file.id))
+          .map((file) => file.id),
+      );
     }
     if (unlifted.length > 0) {
       throw new Error(
@@ -1834,6 +1894,9 @@ export class TaskSandbox {
     if (this.movieDir !== undefined) {
       for (const file of await this.listTreeOf(this.movieDir)) {
         this.protectedFiles.set(file.id, { file, dirLabel: "" });
+      }
+      for (const sub of await this.storage.listSubdirectories({ directoryId: this.movieDir })) {
+        this.protectedSubdirIds.add(sub.id);
       }
     }
     this.protectedCaptured = true;
