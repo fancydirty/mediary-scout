@@ -17,7 +17,7 @@ import {
   type AcquisitionDirectories,
 } from "./directory-lifecycle.js";
 import type { DeadLinkStore } from "./dead-links.js";
-import { clearCachedLandedVideos, readLandedVideos } from "./landed-size.js";
+import { clearCachedLandedVideos, readLandedVideos, summarizeLandedSize } from "./landed-size.js";
 import type { AgentToolEvent } from "./activity.js";
 import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./orchestrator.js";
 import type { JevJudge } from "../jev-judge.js";
@@ -114,6 +114,9 @@ export interface RunAcquisitionV2WorkflowResult {
   landedFileCount?: number;
   landedBytes?: number;
   landedVideosByDir?: Record<string, VerifiedFile[]>;
+  /** Real size of ONLY the newly obtained files in this run (subset of landed). */
+  newlyLandedFileCount?: number;
+  newlyLandedBytes?: number;
   auditEvents: AuditEvent[];
   /** Drives on which season target directories were materialized during this run. */
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
@@ -286,31 +289,48 @@ export async function runAcquisitionV2Workflow(
     }
   }
 
-  let landed: { fileCount: number; totalBytes: number } | undefined;
+  let landed: { fileCount: number; totalBytes: number; newlyFileCount?: number; newlyBytes?: number } | undefined;
   let landedVideosByDir: Record<string, VerifiedFile[]> | undefined;
   if (!request.userRequest) {
+    const afterMissingSet = new Set(after.missing);
+    const newlyObtainedCodes = before.missing.filter((code) => !afterMissingSet.has(code));
+    const newlyObtainedSet = new Set(newlyObtainedCodes);
+    const newlyFileIds = v2.outcome.transferAttempts.flatMap((attempt) => attempt.materializedFileIds);
+    const newlyMatch =
+      newlyObtainedCodes.length > 0 || newlyFileIds.length > 0
+        ? { episodeCodes: newlyObtainedCodes, fileIds: newlyFileIds }
+        : undefined;
     const boundCodeSet = new Set(v2.coverage.bindings.map((b) => b.code));
     const allObtainedBound =
       v2.coverage.obtained.length > 0 && v2.coverage.obtained.every((code) => boundCodeSet.has(code));
     if (allObtainedBound) {
       const uniqueVideos = new Map<string, number>();
+      const newlyVideos = new Map<string, number>();
       for (const b of v2.coverage.bindings) {
+        const isNewly = newlyObtainedSet.has(b.code);
         for (const f of b.files) {
-          if (f.role === "video") uniqueVideos.set(f.fileId, f.sizeBytes);
+          if (f.role === "video") {
+            uniqueVideos.set(f.fileId, f.sizeBytes);
+            if (isNewly) newlyVideos.set(f.fileId, f.sizeBytes);
+          }
         }
       }
       if (uniqueVideos.size > 0) {
         let totalBytes = 0;
         for (const sz of uniqueVideos.values()) totalBytes += sz;
-        landed = { fileCount: uniqueVideos.size, totalBytes };
+        let newlyBytes = 0;
+        for (const sz of newlyVideos.values()) newlyBytes += sz;
+        landed = {
+          fileCount: uniqueVideos.size,
+          totalBytes,
+          ...(newlyVideos.size > 0 && newlyBytes > 0 ? { newlyFileCount: newlyVideos.size, newlyBytes } : {}),
+        };
       }
     } else if (!multiDrive) {
       const scan = await readLandedVideos(request.executor, Object.values(directories.seasonDirectoryIds));
       if (scan) {
         landedVideosByDir = scan.filesByDir;
-        if (scan.fileCount > 0) {
-          landed = { fileCount: scan.fileCount, totalBytes: scan.totalBytes };
-        }
+        landed = summarizeLandedSize(scan, newlyMatch);
       }
     } else if (v2.touchedTargetDrives && v2.touchedTargetDrives.length > 0) {
       const parts = await Promise.all(
@@ -318,17 +338,28 @@ export async function runAcquisitionV2Workflow(
       );
       let totalFiles = 0;
       let totalBytes = 0;
+      let newlyFiles = 0;
+      let newlyBytes = 0;
       const mergedByDir: Record<string, VerifiedFile[]> = {};
       for (const part of parts) {
         if (part) {
           totalFiles += part.fileCount;
           totalBytes += part.totalBytes;
           Object.assign(mergedByDir, part.filesByDir);
+          const partSummary = summarizeLandedSize(part, newlyMatch);
+          if (partSummary?.newlyFileCount && partSummary.newlyBytes) {
+            newlyFiles += partSummary.newlyFileCount;
+            newlyBytes += partSummary.newlyBytes;
+          }
         }
       }
       landedVideosByDir = mergedByDir;
       if (totalFiles > 0) {
-        landed = { fileCount: totalFiles, totalBytes };
+        landed = {
+          fileCount: totalFiles,
+          totalBytes,
+          ...(newlyFiles > 0 && newlyBytes > 0 ? { newlyFileCount: newlyFiles, newlyBytes } : {}),
+        };
       }
     }
   }
@@ -344,7 +375,15 @@ export async function runAcquisitionV2Workflow(
     providerAhead: after.providerAhead,
     auditEvents: v2.auditEvents,
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
-    ...(landed ? { landedFileCount: landed.fileCount, landedBytes: landed.totalBytes } : {}),
+    ...(landed
+      ? {
+          landedFileCount: landed.fileCount,
+          landedBytes: landed.totalBytes,
+          ...(landed.newlyFileCount && landed.newlyBytes
+            ? { newlyLandedFileCount: landed.newlyFileCount, newlyLandedBytes: landed.newlyBytes }
+            : {}),
+        }
+      : {}),
     ...(landedVideosByDir ? { landedVideosByDir } : {}),
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
   };

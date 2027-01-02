@@ -1,6 +1,6 @@
 import type { NotificationEvent, NotificationReport } from "./domain.js";
 import { withRequestTimeout } from "./fetch-with-timeout.js";
-import { formatReportPushText, landedSize } from "./notification-report.js";
+import { formatReportPushText, landedSize, newlyObtainedSize } from "./notification-report.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 
 /** Human label for a drive in a push tag: the user-set nickname, else the brand
@@ -106,7 +106,8 @@ export function buildNotifyMessage(
   for (const line of report.lines) {
     md.push(`- ${line}`);
   }
-  const size = landedSize(report);
+  const size =
+    report.newlyObtained.length > 0 ? (newlyObtainedSize(report) ?? landedSize(report)) : landedSize(report);
   if (size) {
     md.push(`- ${size.label}：${size.value}`);
   }
@@ -283,20 +284,36 @@ function barkBody({ text, title, url }: NotifyMessage): string {
 export function createBarkChannel(options: {
   key: string;
   baseUrl?: string;
+  basicAuth?: string;
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
   const fetchImpl = pushRequest("bark", options.fetchImpl);
-  const baseUrl = (options.baseUrl ?? "https://api.day.app").replace(/\/$/, "");
+  const customBaseUrl = options.baseUrl?.trim().replace(/\/$/, "");
+  const baseUrl = customBaseUrl || "https://api.day.app";
   const trimmedKey = options.key.trim();
   const endpoint = /^https?:\/\//i.test(trimmedKey)
     ? trimmedKey.replace(/\/+$/, "")
     : `${baseUrl}/${trimmedKey.replace(/^\/+/, "")}`;
+  const authValue = options.basicAuth?.trim();
+  let sendBasicAuth = false;
+  if (authValue && customBaseUrl) {
+    try {
+      const baseOrigin = new URL(customBaseUrl).origin;
+      const endpointOrigin = new URL(endpoint).origin;
+      sendBasicAuth = baseOrigin === endpointOrigin && endpointOrigin !== "https://api.day.app";
+    } catch {
+      sendBasicAuth = false;
+    }
+  }
+  const authHeader = sendBasicAuth
+    ? { Authorization: `Basic ${Buffer.from(authValue!).toString("base64")}` }
+    : {};
   return {
     id: "bark",
     async send(message) {
       await fetchImpl(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeader },
         body: JSON.stringify({
           title: message.title,
           body: barkBody(message),
@@ -390,7 +407,7 @@ export function createWebhookChannel(options: {
 function createPushChannel(
   key: PushChannelKey,
   value: string,
-  options: { barkBaseUrl?: string; fetchImpl?: NotifyFetch },
+  options: { barkBaseUrl?: string; barkBasicAuth?: string; fetchImpl?: NotifyFetch },
 ): NotifyChannel {
   const shared = options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl };
   switch (key) {
@@ -398,6 +415,7 @@ function createPushChannel(
       return createBarkChannel({
         key: value,
         ...(options.barkBaseUrl ? { baseUrl: options.barkBaseUrl } : {}),
+        ...(options.barkBasicAuth ? { basicAuth: options.barkBasicAuth } : {}),
         ...shared,
       });
     case "serverchan":
@@ -415,11 +433,13 @@ export function createNotifyChannelsFromEnv(
 ): NotifyChannel[] {
   const channels: NotifyChannel[] = [];
   const barkBaseUrl = env["MEDIA_TRACK_PUSH_BARK_BASE_URL"]?.trim();
+  const barkBasicAuth = env["MEDIA_TRACK_PUSH_BARK_BASIC_AUTH"]?.trim();
   for (const key of PUSH_CHANNEL_KEYS) {
     const value = env[pushEnvironment[key]];
     if (!value) continue;
     channels.push(createPushChannel(key, value, {
       ...(barkBaseUrl ? { barkBaseUrl } : {}),
+      ...(barkBasicAuth ? { barkBasicAuth } : {}),
       ...(fetchImpl === undefined ? {} : { fetchImpl }),
     }));
   }
@@ -435,17 +455,33 @@ export async function dispatchNotifications(input: {
   channels: NotifyChannel[];
   notifications: NotificationEvent[];
   /** Public base URL for the tap-through link (absent → no link, e.g. local dev);
-   *  sourceLabel tags the source drive (set by the push layer when ≥2 drives). */
-  opts?: { posterBaseUrl?: string; webBaseUrl?: string; sourceLabel?: string };
+   *  sourceLabel tags the source drive (set by the push layer when ≥2 drives);
+   *  linkPath / posterPath enrich report-less pushes such as daily_digest. */
+  opts?: {
+    posterBaseUrl?: string;
+    webBaseUrl?: string;
+    sourceLabel?: string;
+    linkPath?: string;
+    posterPath?: string | null;
+  };
 }): Promise<NotifyDispatchResult> {
   let sent = 0;
   const failures: NotifyDispatchResult["failures"] = [];
+  const webBase = input.opts?.webBaseUrl?.replace(/\/$/, "");
+  const posterBase = (input.opts?.posterBaseUrl ?? TMDB_POSTER_BASE).replace(/\/$/, "");
   for (const notification of input.notifications) {
-    // A report → the rich L2 message (poster + markdown + link); otherwise the
-    // legacy plain {title, text} (foreign-work / legacy events have no report).
+    // A report → the rich L2 message (poster + markdown + link); otherwise plain
+    // {title, text} optionally enriched with a tap-through link + poster icon (e.g. daily_digest).
+    const fallbackUrl = webBase && input.opts?.linkPath ? `${webBase}${input.opts.linkPath}` : undefined;
+    const fallbackImage = input.opts?.posterPath ? `${posterBase}${input.opts.posterPath}` : undefined;
     const message: NotifyMessage = notification.report
       ? buildNotifyMessage(notification.report, input.opts)
-      : { title: notification.title, text: notification.body };
+      : {
+          title: notification.title,
+          text: notification.body,
+          ...(fallbackUrl ? { url: fallbackUrl } : {}),
+          ...(fallbackImage ? { imageUrl: fallbackImage } : {}),
+        };
     let delivered = false;
     for (const channel of input.channels) {
       try {
@@ -472,6 +508,10 @@ type PushInput = {
   overrideConfig?: Record<string, string>;
   fetchImpl?: NotifyFetch;
   sourceLabel?: string;
+  /** Optional relative tap-through path for report-less pushes (e.g. "/notifications"). */
+  linkPath?: string;
+  /** Optional TMDB poster path for report-less pushes (e.g. single-show daily digest). */
+  posterPath?: string | null;
   targets?: readonly PushChannelKey[];
   validate?: (key: PushChannelKey, value: string) => Promise<boolean>;
 };
@@ -485,9 +525,17 @@ export async function resolvePushValue(repository: PushInput["repository"], key:
 export async function sendPushNotificationDetails(input: PushInput): Promise<PushDelivery[]> {
   const selected = PUSH_CHANNEL_KEYS.filter(key => input.targets === undefined || input.targets.includes(key));
   const webBaseUrl = process.env.MEDIA_TRACK_PUBLIC_BASE_URL?.trim();
-  const message = input.notification.report ? buildNotifyMessage(input.notification.report, {
+  const webBase = webBaseUrl?.replace(/\/$/, "");
+  const fallbackUrl = webBase && input.linkPath ? `${webBase}${input.linkPath}` : undefined;
+  const fallbackImage = input.posterPath ? `${TMDB_POSTER_BASE}${input.posterPath}` : undefined;
+  const message: NotifyMessage = input.notification.report ? buildNotifyMessage(input.notification.report, {
     ...(webBaseUrl ? { webBaseUrl } : {}), ...(input.sourceLabel ? { sourceLabel: input.sourceLabel } : {}),
-  }) : { title: input.notification.title, text: input.notification.body };
+  }) : {
+    title: input.notification.title,
+    text: input.notification.body,
+    ...(fallbackUrl ? { url: fallbackUrl } : {}),
+    ...(fallbackImage ? { imageUrl: fallbackImage } : {}),
+  };
   const shared = input.fetchImpl === undefined ? {} : { fetchImpl: input.fetchImpl };
   return Promise.all(selected.map(async key => {
     try {
@@ -495,8 +543,10 @@ export async function sendPushNotificationDetails(input: PushInput): Promise<Pus
       if (!value) return { key, accepted: false, reason: "尚未配置该渠道" };
       if (input.validate && !await input.validate(key, value)) return { key, accepted: false, reason: "地址或凭据无效" };
       const barkBaseUrl = process.env.MEDIA_TRACK_PUSH_BARK_BASE_URL?.trim();
+      const barkBasicAuth = process.env.MEDIA_TRACK_PUSH_BARK_BASIC_AUTH?.trim();
       const channel = createPushChannel(key, value, {
         ...(barkBaseUrl ? { barkBaseUrl } : {}),
+        ...(barkBasicAuth ? { barkBasicAuth } : {}),
         ...(shared),
       });
       await channel.send(message);

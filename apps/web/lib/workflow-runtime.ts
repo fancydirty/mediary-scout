@@ -2874,11 +2874,17 @@ export async function pushNotificationsSince(
       }
 
       if (scheduled.length > 0) {
+        const changed = scheduled.filter(
+          (notification) => notification.kind !== "already_current" && notification.report !== undefined,
+        );
+        const singleReport = changed.length === 1 ? changed[0]!.report : undefined;
+        const linkPath =
+          singleReport?.tmdbId !== undefined ? `/show/${singleReport.tmdbId}` : "/notifications";
         const digest: NotificationEvent = {
           id: `digest_${accountId}_${sinceIso}`,
           workflowRunId: scheduled[0]!.workflowRunId,
           kind: "daily_digest",
-          title: "每日巡检",
+          title: "巡影 · 每日巡检",
           body: formatDailyDigestPushText(scheduled, { sourceLabelById: sourceLabels }),
           createdAt: new Date().toISOString(),
           trigger: "scheduled",
@@ -2898,6 +2904,8 @@ export async function pushNotificationsSince(
               repository: settings,
               notification: digest,
               fetchImpl: pushFetchImpl,
+              linkPath,
+              ...(singleReport?.posterPath ? { posterPath: singleReport.posterPath } : {}),
             });
           } catch (error) {
             console.error(
