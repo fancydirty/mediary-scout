@@ -33,6 +33,8 @@ export interface DrainDeps {
   /** The daily auto-update check — self-gated, reads a few settings and returns. Runs
    *  after the sweep, and also when no drive is connected: it touches no drive. */
   autoUpdate?: (() => Promise<void>) | undefined;
+  /** Opt-in anonymous daily diagnostic pulse flush — self-gated, runs even when no drive is connected. */
+  pulseFlush?: (() => Promise<void>) | undefined;
   /** Progressive Virtual Emby TMDB enrichment cache warmer — self-throttled, non-blocking. */
   warmEnrichment?: (() => Promise<void>) | undefined;
   /** Proactive `/feed` Cue edition cache refresher — runs after sweep when state fingerprint is dirty. */
@@ -61,6 +63,17 @@ async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
   } catch (error) {
     console.error(
       `[background-worker] auto-update check failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function runPulseFlush(deps: DrainDeps): Promise<void> {
+  if (!deps.pulseFlush) return;
+  try {
+    await deps.pulseFlush();
+  } catch (error) {
+    console.warn(
+      `[background-worker] pulse flush failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -123,6 +136,7 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     }
   }
   if (!hold.aborted) await whileInFlight(() => checkAutoUpdate(deps));
+  if (!hold.aborted) await runPulseFlush(deps);
   if (!configured || hold.aborted) return drained;
   void runCueEditionRefresh(deps);
   // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
@@ -248,6 +262,8 @@ export interface WorkerRuntime {
   isDriveConfigured?: () => Promise<boolean>;
   /** Daily auto-update check (see DrainDeps). Optional so test runtimes can omit it. */
   autoUpdate?: () => Promise<void>;
+  /** Opt-in anonymous daily diagnostic pulse flush (see DrainDeps). */
+  pulseFlush?: () => Promise<void>;
   /** Progressive Virtual Emby TMDB enrichment cache warmer (see DrainDeps). */
   warmEnrichment?: () => Promise<void>;
   /** Proactive `/feed` Cue edition cache refresher (see DrainDeps). */
@@ -278,6 +294,9 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runScheduled: () => runScheduledType3(),
     sync: async () => (await import("./sync")).runMediarySyncTickIfDue(),
     autoUpdate: () => runAutoUpdateIfDue(),
+    pulseFlush: async () => {
+      await (await import("./diagnostics/pulse")).runPulseFlushIfDue();
+    },
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
     refreshCueEdition: async () => {
       const signal = updateHoldSignal();

@@ -2,6 +2,7 @@ import { allowsTailnetMedia } from "../../../../lib/tailnet-media";
 import { resolveSettingsDriveId } from "../../../../lib/settings-drive";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
+import { classifyDiagnosticErrorCode, recordDiagnosticError } from "../../../../lib/diagnostics/pulse-state";
 import {
   asSchema,
   consumeStream,
@@ -1821,6 +1822,9 @@ export async function POST(request: NextRequest) {
         if (typeof usage?.inputTokens === "number" && usage.inputTokens > 0) {
           observedInputTokens = usage.inputTokens;
         }
+      },
+      onError: ({ error }) => {
+        recordDiagnosticError("llm_agent", classifyDiagnosticErrorCode(error));
       },
     });
 

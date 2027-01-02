@@ -3,7 +3,9 @@
 import { useId, useState, useTransition } from "react";
 import { ChevronRight, HardDrive, Mail } from "lucide-react";
 import { beginStandaloneCinemaAction } from "../../app/actions";
+import { saveTelemetryOptInAction } from "../../app/diagnostics-actions";
 import { CueFace, MediaryWordmark } from "../mediary-brand";
+import { PulsePayloadPreviewDialog } from "./diagnostics-controls";
 import { useCinemaAccount } from "./sync-client";
 import { needsHostSetup } from "./sync-payment";
 
@@ -35,16 +37,27 @@ function Projection() {
   );
 }
 
-export function CinemaWelcome({ desktop }: { desktop: boolean }) {
+export function CinemaWelcome({
+  desktop,
+  telemetryEnvDisabled = false,
+}: {
+  desktop: boolean;
+  telemetryEnvDisabled?: boolean;
+}) {
   const { open, summary } = useCinemaAccount();
   const setup = summary && needsHostSetup(summary);
   const [pending, start] = useTransition();
   const [error, setError] = useState("");
+  const [telemetryOptIn, setTelemetryOptIn] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
   function begin() {
     setError("");
     start(async () => {
       try {
-        const result = await beginStandaloneCinemaAction();
+        const result = telemetryOptIn
+          ? await beginStandaloneCinemaAction({ telemetryOptIn: true })
+          : await beginStandaloneCinemaAction();
         if (result.success) window.location.replace("/settings");
         else setError(result.message || "请重新打开片库。");
       } catch {
@@ -52,6 +65,14 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
       }
     });
   }
+
+  function handleOpenAccount() {
+    if (telemetryOptIn && !telemetryEnvDisabled) {
+      void saveTelemetryOptInAction(true);
+    }
+    open(setup ? "resume-host" : summary?.holder ? "consent" : "email");
+  }
+
   let startLabel = desktop ? "在这台电脑上开始" : "在这里开始";
   if (pending) startLabel = "正在准备…";
   return (
@@ -69,16 +90,37 @@ export function CinemaWelcome({ desktop }: { desktop: boolean }) {
               </span><ChevronRight size={18} aria-hidden />
             </button>
             {summary && <button className="m2-cinema-choice" type="button" disabled={pending}
-              onClick={() => open(setup ? "resume-host" : summary.holder ? "consent" : "email")}>
+              onClick={handleOpenAccount}>
               <Mail size={25} aria-hidden />
               <span>{setup ? "将本机设为影院主机" : summary.holder ? "继续设置同步" : "登录已有账号"}
                 <span className="m2-pref-note">{setup ? "同步通行证已生效。确认网盘范围后开始同步。" : "带上你的片库、观看进度和影伴记忆。"}</span></span>
               <ChevronRight size={18} aria-hidden />
             </button>}
           </div>
+          {!telemetryEnvDisabled && (
+            <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-[var(--m2-ink-2)]">
+              <label className="m2-sync-confirm !my-0 !text-[13px]">
+                <input
+                  type="checkbox"
+                  checked={telemetryOptIn}
+                  disabled={pending}
+                  onChange={(e) => setTelemetryOptIn(e.target.checked)}
+                />
+                <span>发送匿名诊断数据，帮助改进巡影（可选，随时可关）</span>
+              </label>
+              <button
+                type="button"
+                className="textbtn text-[13px]"
+                onClick={() => setPreviewOpen(true)}
+              >
+                查看将发送的数据
+              </button>
+            </div>
+          )}
           {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
         </div>
       </div>
+      {previewOpen && <PulsePayloadPreviewDialog onClose={() => setPreviewOpen(false)} />}
     </main>
   );
 }

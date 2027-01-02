@@ -14,6 +14,7 @@ import {
   type WorkflowRepository,
 } from "@media-track/workflow";
 import type { DiscoveryCheck } from "./discovery-verification";
+import { recordDiagnosticError } from "./diagnostics/pulse-state";
 import { z } from "zod";
 
 export const CONNECTOR_REGISTRY_KEY = "discovery:v1:registry";
@@ -869,6 +870,12 @@ export async function recordConnectorSearchHealth(
   status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
   outcome?: ConnectorHealth["outcome"], matched?: readonly ConnectorChannel[], channels?: readonly ConnectorChannel[],
 ): Promise<void> {
+  if (status === "fault") {
+    recordDiagnosticError(
+      "search_connector",
+      message === missingSecretMessage ? "auth_expired" : "upstream_5xx",
+    );
+  }
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {
     const item = registry.items.find((entry) => entry.id === connectorId);

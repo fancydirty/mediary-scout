@@ -134,17 +134,47 @@ describe("drainQueueOnce — the in-process queue drainer (one tick)", () => {
     }
   });
 
-  it("still checks auto-update when no drive is configured (it does not touch any drive)", async () => {
+  it("still checks auto-update and runs pulseFlush when no drive is configured (before !configured return)", async () => {
     const runNext = vi.fn(async () => ({ status: "idle" as const }));
     const runScheduled = vi.fn(async () => ({ outcomes: [] }));
     const autoUpdate = vi.fn(async () => undefined);
+    const pulseFlush = vi.fn(async () => undefined);
+    const warmEnrichment = vi.fn(async () => undefined);
 
-    const drained = await drainQueueOnce({ runNext, runScheduled, autoUpdate, isDriveConfigured: async () => false });
+    const drained = await drainQueueOnce({
+      runNext,
+      runScheduled,
+      autoUpdate,
+      pulseFlush,
+      warmEnrichment,
+      isDriveConfigured: async () => false,
+    });
 
     expect(drained).toBe(0);
     expect(runNext).not.toHaveBeenCalled();
     expect(runScheduled).not.toHaveBeenCalled();
     expect(autoUpdate).toHaveBeenCalledTimes(1);
+    expect(pulseFlush).toHaveBeenCalledTimes(1);
+    expect(warmEnrichment).not.toHaveBeenCalled();
+  });
+
+  it("survives a pulseFlush error quietly outside whileInFlight", async () => {
+    let seenInFlight = -1;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await drainQueueOnce({
+        runNext: async () => ({ status: "idle" }),
+        runScheduled: async () => undefined,
+        pulseFlush: async () => {
+          seenInFlight = inFlightCount();
+          throw new Error("network down");
+        },
+      });
+      expect(seenInFlight).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("pulse flush failed: network down"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("runs refreshCueEdition after the daily sweep and survives its failure without blocking", async () => {

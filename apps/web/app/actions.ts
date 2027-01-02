@@ -648,7 +648,9 @@ export async function clearPushChannelAction(key: string): Promise<PushSettingsA
   }
 }
 
-export async function beginStandaloneCinemaAction(): Promise<PushSettingsActionResult> {
+export async function beginStandaloneCinemaAction(
+  options?: { telemetryOptIn?: boolean },
+): Promise<PushSettingsActionResult> {
   assertNotDemo();
   const { requireAuthenticatedAccountId, getWorkflowRepository } = await import("../lib/workflow-runtime");
   const { CINEMA_STARTED_KEY, shouldOfferCinemaSetup } = await import("../lib/cinema-start");
@@ -656,6 +658,10 @@ export async function beginStandaloneCinemaAction(): Promise<PushSettingsActionR
   const repo = getWorkflowRepository();
   if (!await shouldOfferCinemaSetup(repo, accountId)) return { success: false, message: "本机设置已更改，请重新打开片库。" };
   await repo.setAccountSetting(accountId, CINEMA_STARTED_KEY, "1");
+  if (options?.telemetryOptIn === true) {
+    const { enableTelemetryOptIn } = await import("../lib/diagnostics/pulse");
+    await enableTelemetryOptIn(repo);
+  }
   revalidatePath("/");
   return { success: true };
 }
