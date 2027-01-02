@@ -1,9 +1,13 @@
+import { formatUtcDay } from "./schema.js";
+
 export const PULSE_IP_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 60 minutes
 export const PULSE_IP_RATE_LIMIT_MAX = 6; // max 6 POSTs per 60 minutes per IP
 export const MAX_RATE_BUCKETS = 5_000;
 
 export const MAX_ISOLATE_DEDUP_ENTRIES = 5_000;
-export const MAX_D1_BATCHES_PER_ISOLATE_MINUTE = 120;
+export const MAX_D1_BATCHES_PER_ISOLATE_MINUTE = 30;
+export const MAX_D1_BATCHES_PER_ISOLATE_DAY = 3_000;
+export const DAILY_CAP_SENTINEL_DIGEST = "__CAPPED__";
 
 interface RateBucket {
   resetAtMs: number;
@@ -75,33 +79,35 @@ export class IsolateRateLimiter {
 }
 
 /**
- * Per-isolate `(installId, day, payloadDigest)` in-memory LRU cache.
- * Duplicate snapshots short-circuit at the edge with `202 { ok: true, deduped: true }`
- * and 0 D1 reads/writes.
+ * Per-isolate `(installId, day) -> latestAcceptedPayloadDigest` in-memory LRU cache.
+ * - Stores ONLY the most recent accepted digest (or `DAILY_CAP_SENTINEL_DIGEST`) per `(installId, day)`,
+ *   so same-day `A -> B -> A` state rollbacks overwrite `B` back to `A` instead of matching a stale `A`,
+ *   while consecutive identical `A -> A` retries short-circuit at the edge with 0 D1 reads/writes.
  */
 export class IsolateSnapshotDeduper {
-  private readonly entries = new Map<string, true>();
+  private readonly entries = new Map<string, string>();
 
   constructor(private readonly maxEntries: number = MAX_ISOLATE_DEDUP_ENTRIES) {}
 
-  has(key: string): boolean {
-    if (!this.entries.has(key)) return false;
+  get(installDayKey: string): string | undefined {
+    const existing = this.entries.get(installDayKey);
+    if (existing === undefined) return undefined;
     // Refresh LRU order.
-    this.entries.delete(key);
-    this.entries.set(key, true);
-    return true;
+    this.entries.delete(installDayKey);
+    this.entries.set(installDayKey, existing);
+    return existing;
   }
 
-  record(key: string): void {
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
+  record(installDayKey: string, digestOrSentinel: string): void {
+    if (this.entries.has(installDayKey)) {
+      this.entries.delete(installDayKey);
     } else if (this.entries.size >= this.maxEntries) {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) {
         this.entries.delete(oldest);
       }
     }
-    this.entries.set(key, true);
+    this.entries.set(installDayKey, digestOrSentinel);
   }
 
   get size(): number {
@@ -110,27 +116,55 @@ export class IsolateSnapshotDeduper {
 }
 
 /**
- * Global per-isolate minute D1 write fuse (`MAX_D1_BATCHES_PER_ISOLATE_MINUTE = 120`).
- * Protects Cloudflare D1 billing against distributed botnet floods even across thousands of IPs.
+ * Multi-tier per-isolate D1 write fuse (`30` batches/minute AND `3,000` batches/UTC day per isolate).
+ *
+ * Design rationale: keeping this fuse strictly in isolate RAM avoids cross-isolate D1 or
+ * Durable Object shared-counter reads/writes that would themselves amplify Cloudflare billing
+ * during a distributed flood. Combined with per-IP rate limiting, per-(installId, day) digest
+ * dedup, and the `PULSE_INGEST_DISABLED="1"` emergency kill switch, it bounds edge D1 write rate.
  */
 export class IsolateMinuteWriteFuse {
-  private windowStartMs = 0;
-  private count = 0;
+  private minuteWindowStartMs = 0;
+  private minuteCount = 0;
+  private utcDay = "";
+  private dayCount = 0;
 
   constructor(
     private readonly maxBatchesPerMinute: number = MAX_D1_BATCHES_PER_ISOLATE_MINUTE,
+    private readonly maxBatchesPerDay: number = MAX_D1_BATCHES_PER_ISOLATE_DAY,
   ) {}
 
   tryAcquire(nowMs: number): boolean {
-    if (this.windowStartMs === 0 || nowMs - this.windowStartMs >= 60_000) {
-      this.windowStartMs = nowMs;
-      this.count = 1;
-      return this.maxBatchesPerMinute >= 1;
-    }
-    if (this.count >= this.maxBatchesPerMinute) {
+    if (this.maxBatchesPerMinute < 1 || this.maxBatchesPerDay < 1) {
       return false;
     }
-    this.count += 1;
+
+    const currentDay = formatUtcDay(new Date(nowMs));
+    const nextDayCount = this.utcDay === currentDay ? this.dayCount + 1 : 1;
+    if (nextDayCount > this.maxBatchesPerDay) {
+      if (this.utcDay !== currentDay) {
+        this.utcDay = currentDay;
+        this.dayCount = 0;
+      }
+      return false;
+    }
+
+    const minuteExpired =
+      this.minuteWindowStartMs === 0 || nowMs - this.minuteWindowStartMs >= 60_000;
+    const nextMinuteCount = minuteExpired ? 1 : this.minuteCount + 1;
+    if (nextMinuteCount > this.maxBatchesPerMinute) {
+      return false;
+    }
+
+    if (this.utcDay !== currentDay) {
+      this.utcDay = currentDay;
+    }
+    this.dayCount = nextDayCount;
+
+    if (minuteExpired) {
+      this.minuteWindowStartMs = nowMs;
+    }
+    this.minuteCount = nextMinuteCount;
     return true;
   }
 }

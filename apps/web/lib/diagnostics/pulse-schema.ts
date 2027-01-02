@@ -6,6 +6,7 @@ export const PULSE_RETENTION_DAYS = 90;
 export const PULSE_MAX_DRIVES = 10;
 export const PULSE_MAX_ERRORS = 32;
 export const PULSE_MAX_ERROR_COUNT = 10_000;
+export const SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT = 500 as const;
 
 export const TELEMETRY_OPT_IN_SETTING_KEY = "telemetry_opt_in";
 export const TELEMETRY_INSTALL_ID_SETTING_KEY = "telemetry_install_id";
@@ -13,6 +14,7 @@ export const TELEMETRY_LAST_SENT_DAY_SETTING_KEY = "telemetry_last_sent_day";
 export const TELEMETRY_LAST_SENT_HASH_SETTING_KEY = "telemetry_last_sent_hash";
 export const TELEMETRY_LAST_SENT_AT_SETTING_KEY = "telemetry_last_sent_at";
 export const TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY = "telemetry_daily_sent_count";
+export const TELEMETRY_BACKOFF_UNTIL_SETTING_KEY = "telemetry_pulse_backoff_until";
 
 export const PULSE_PLATFORMS = [
   "macos",
@@ -177,6 +179,8 @@ export interface SanitizedSupportBundleV1 {
   };
   workflowsLast7d: {
     windowDays: 7;
+    sampleLimit: 500;
+    truncated: boolean;
     activeCount: number;
     countsByKindAndStatus: Array<{
       kind:

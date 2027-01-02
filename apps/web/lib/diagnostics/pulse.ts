@@ -3,10 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_ACCOUNT_ID,
+  extractLandedMediaEvents,
   isVirtualEmbyEnabled,
   LAN_AUTH_SETTING_KEY,
   llmConfigError,
   type WorkflowRepository,
+  type WorkflowRunActivity,
 } from "@media-track/workflow";
 import { isFreeLlmPreset } from "@media-track/workflow/model-gate-shared";
 import {
@@ -39,6 +41,7 @@ import {
   PULSE_MAX_DRIVES,
   PULSE_PREVIEW_PLACEHOLDER_INSTALL_ID,
   PULSE_SCHEMA_VERSION,
+  TELEMETRY_BACKOFF_UNTIL_SETTING_KEY,
   TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY,
   TELEMETRY_INSTALL_ID_SETTING_KEY,
   TELEMETRY_LAST_SENT_AT_SETTING_KEY,
@@ -161,6 +164,10 @@ export async function enableTelemetryOptIn(
   };
 }
 
+class PulseOptedOutError extends Error {
+  override name = "PulseOptedOutError";
+}
+
 async function purgeTelemetryIdentityKeys(
   repo: Pick<WorkflowRepository, "deleteSetting">,
 ): Promise<void> {
@@ -170,6 +177,7 @@ async function purgeTelemetryIdentityKeys(
     repo.deleteSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY),
     repo.deleteSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY),
     repo.deleteSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY),
+    repo.deleteSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
   ]);
 }
 
@@ -341,6 +349,41 @@ function toTrackedSeasonsBucket(count: number): PulseTrackedSeasonsBucket {
   return "20+";
 }
 
+function isActiveWorkflowStatusForPulse(status: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+const PROGRESSIVE_ACTIVITY_LIMITS = [200, 600, 2_000] as const;
+
+/**
+ * Reads recently finished workflow runs even when >50 queued/running jobs sit ahead of
+ * finished entries in `listWorkflowRunActivity` (`ORDER BY activeFirst, finishedAt DESC`).
+ * Uses bounded progressive page sizes (200 -> 600 -> 2000) so typical instances run 1 query
+ * and saturated queues never trigger unbounded full-table scans.
+ */
+async function loadRecentFinishedWorkflowRuns(
+  repo: Pick<WorkflowRepository, "listWorkflowRunActivity">,
+  accountId: string,
+  cutoffIso: string,
+): Promise<WorkflowRunActivity[]> {
+  let rows: WorkflowRunActivity[] = [];
+  for (const limit of PROGRESSIVE_ACTIVITY_LIMITS) {
+    rows = await repo.listWorkflowRunActivity({ accountId, finishedSince: cutoffIso, limit });
+    const saturatedByActive =
+      rows.length >= limit &&
+      isActiveWorkflowStatusForPulse(rows[rows.length - 1]!.workflowRun.status);
+    if (!saturatedByActive) {
+      break;
+    }
+  }
+  return rows.filter(
+    (item) =>
+      (item.workflowRun.status === "succeeded" || item.workflowRun.status === "partial") &&
+      item.workflowRun.finishedAt !== null &&
+      item.workflowRun.finishedAt >= cutoffIso,
+  );
+}
+
 export interface BuildPulsePayloadOptions {
   repo: WorkflowRepository;
   accountId?: string;
@@ -368,13 +411,18 @@ export async function buildPulsePayload(
     // STRICT INVARIANT: Previewing while opted-out NEVER generates or writes an installId!
     installId = PULSE_PREVIEW_PLACEHOLDER_INSTALL_ID;
   } else {
-    installId = await ensurePersistedInstallId(repo);
+    // STRICT INVARIANT: Background flush NEVER creates/re-persists telemetry_install_id!
+    // Only explicit `enableTelemetryOptIn()` creates an installId, eliminating concurrent opt-out races.
+    throw new PulseOptedOutError(
+      "Persisted telemetry_install_id is absent during non-preview flush",
+    );
   }
 
   const desktop = resolveIsDesktop(env);
   const settings = getAccountScopedSettings(accountId, repo);
   const nowMs = now.getTime();
-  const cutoffIso = new Date(nowMs - 86_400_000).toISOString();
+  const cutoffMs = nowMs - 86_400_000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
 
   const [
     appVersion,
@@ -390,7 +438,8 @@ export async function buildPulsePayload(
     lanAuthEnabled,
     syncRole,
     playbackRows,
-    recentRuns,
+    recentNotifications,
+    recentFinishedRuns,
   ] = await Promise.all([
     resolvePulseAppVersion(env),
     repo.listConnectedStorages(accountId),
@@ -405,7 +454,13 @@ export async function buildPulsePayload(
     readLanAuthEnabledForDiagnostics(repo, env),
     resolvePulseSyncRole(repo, accountId),
     repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
-    repo.listWorkflowRunActivity({ accountId, finishedSince: cutoffIso, limit: 50 }),
+    repo.listNotifications({
+      accountId,
+      connectedStorageId: null,
+      since: cutoffIso,
+      limit: 200,
+    }),
+    loadRecentFinishedWorkflowRuns(repo, accountId, cutoffIso),
   ]);
 
   // Collect any connected drive whose provider is in PULSE_DRIVE_PROVIDERS (all 7 drives including `pikpak`).
@@ -423,8 +478,9 @@ export async function buildPulsePayload(
   const activeConnectors = connectorBindings.filter(
     (b) => b.item.enabled && !missingSourceKey(b),
   );
+  // Exclude subtitle-only connectors (`media: []`) so they only count toward `hasSubtitleKey`.
   const hasSearchConnector = Boolean(
-    activeConnectors.length > 0 ||
+    activeConnectors.some((b) => installedCapabilities(b.item).media.length > 0) ||
       (prowlarrCfg.baseURL?.trim() && prowlarrCfg.apiKey?.trim()),
   );
 
@@ -443,27 +499,86 @@ export async function buildPulsePayload(
   );
 
   const obtainedTitleIds = new Set<string>();
+  const obtainedSeasonKeys = new Set<string>();
+  const uniqueSeasonIds = new Set<string>();
   let trackedSeriesSeasonCount = 0;
   for (const state of trackedStates) {
+    uniqueSeasonIds.add(state.season.id);
     if (state.episodes.some((ep) => ep.obtained)) {
       obtainedTitleIds.add(state.title.id);
+      obtainedSeasonKeys.add(`${state.title.id}:${state.season.seasonNumber}`);
     }
     if (state.title.type !== "movie") {
       trackedSeriesSeasonCount += 1;
     }
   }
 
+  // Require real playback progress evidence (`positionTicks > 0` or watched-to-completion
+  // with real media `durationTicks > 0`), excluding manual mark-unwatched / reset (`positionTicks === 0, played: false`)
+  // and manual bulk mark-watched on unplayed items (`positionTicks === 0, durationTicks === 0`).
   const playbackSucceeded24h = playbackRows.some((row) => {
     const playedMs = Date.parse(row.lastPlayedAt);
-    return Number.isFinite(playedMs) && playedMs >= nowMs - 86_400_000;
+    if (!Number.isFinite(playedMs) || playedMs < cutoffMs) {
+      return false;
+    }
+    if (row.resetAt && Date.parse(row.resetAt) >= playedMs && row.positionTicks <= 0) {
+      return false;
+    }
+    return row.positionTicks > 0 || (row.played && row.durationTicks > 0);
   });
 
-  const acquisitionSucceeded24h = recentRuns.some(
-    (item) =>
-      (item.workflowRun.status === "succeeded" || item.workflowRun.status === "partial") &&
-      item.workflowRun.finishedAt !== null &&
-      item.workflowRun.finishedAt >= cutoffIso,
-  );
+  // 1) Landed media notifications (`acquired`, `replaced`, or episode reports with `newlyObtained.length > 0`)
+  //    or first-time haul reports carrying `fileCount > 0`.
+  let acquisitionSucceeded24h =
+    extractLandedMediaEvents(recentNotifications).length > 0 ||
+    recentNotifications.some(
+      (n) =>
+        n.kind !== "already_current" &&
+        n.kind !== "daily_digest" &&
+        typeof n.report?.fileCount === "number" &&
+        n.report.fileCount > 0 &&
+        (n.report.status === "complete" ||
+          n.report.status === "airing" ||
+          n.report.status === "partial"),
+    );
+
+  // 2) Batched physical `episode_copies` evidence recorded within the last 24h (O(1) single query).
+  if (
+    !acquisitionSucceeded24h &&
+    uniqueSeasonIds.size > 0 &&
+    typeof repo.listEpisodeCopiesForSeasons === "function"
+  ) {
+    const copies = await repo
+      .listEpisodeCopiesForSeasons([...uniqueSeasonIds])
+      .catch(() => []);
+    acquisitionSucceeded24h = copies.some((copy) => {
+      if (copy.fileStatus === "missing_on_drive" || copy.fileIds.length === 0) {
+        return false;
+      }
+      const recordedMs = Date.parse(copy.recordedAt);
+      return Number.isFinite(recordedMs) && recordedMs >= cutoffMs;
+    });
+  }
+
+  // 3) Bounded progressive workflow run fallback for initial hauls (`movie_init`, `type1_package_init`, `type2_init`)
+  //    that actually obtained episodes (or runs with explicit `progress.obtained > 0`), strictly excluding
+  //    0-new-episode routine `type3_monitor` patrols and empty `replace_request` runs.
+  if (!acquisitionSucceeded24h) {
+    acquisitionSucceeded24h = recentFinishedRuns.some((item) => {
+      const { kind, progress } = item.workflowRun;
+      if (typeof progress?.obtained === "number" && progress.obtained > 0) {
+        return true;
+      }
+      if (
+        kind === "movie_init" ||
+        kind === "type1_package_init" ||
+        kind === "type2_init"
+      ) {
+        return obtainedSeasonKeys.has(`${item.title.id}:${item.seasonNumber}`);
+      }
+      return false;
+    });
+  }
 
   return {
     schemaVersion: PULSE_SCHEMA_VERSION,
@@ -550,6 +665,32 @@ export interface RunPulseFlushOptions {
   now?: Date;
 }
 
+async function persistErrorBackoffOrAbortIfOptedOut(
+  repo: Pick<WorkflowRepository, "getSetting" | "setSetting" | "deleteSetting">,
+  env: NodeJS.ProcessEnv,
+  nowMs: number,
+): Promise<{ status: "backed_off_24h" } | { status: "aborted_opted_out" }> {
+  const state = getPulseState();
+  const [currentOptIn, currentInstallId] = await Promise.all([
+    repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+    repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+  ]);
+  if (
+    isTelemetryEnvDisabled(env) ||
+    currentOptIn !== "1" ||
+    !isStoredInstallIdValid(currentInstallId?.trim())
+  ) {
+    state.optedIn = false;
+    state.errors.clear();
+    await purgeTelemetryIdentityKeys(repo);
+    return { status: "aborted_opted_out" };
+  }
+  const untilMs = nowMs + PULSE_ERROR_BACKOFF_MS;
+  await repo.setSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY, String(untilMs));
+  state.nextFlushCheckAtMs = untilMs;
+  return { status: "backed_off_24h" };
+}
+
 export async function runPulseFlushIfDue(
   options: RunPulseFlushOptions = {},
 ): Promise<PulseFlushOutcome> {
@@ -575,8 +716,11 @@ export async function runPulseFlushIfDue(
       state.envCleanupDone = true;
       try {
         const repo = options.repo ?? getWorkflowRepository();
-        const leftoverId = await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY);
-        if (leftoverId) {
+        const [leftoverId, leftoverBackoff] = await Promise.all([
+          repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+          repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
+        ]);
+        if (leftoverId || leftoverBackoff) {
           await purgeTelemetryIdentityKeys(repo);
         }
       } catch {
@@ -604,12 +748,22 @@ export async function runPulseFlushIfDue(
     }
 
     const today = formatUtcDay(now);
-    const [lastSentAtRaw, lastSentDay, lastSentHash, rawDailyCount] = await Promise.all([
-      repo.getSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY),
-      repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY),
-      repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY),
-      repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY),
-    ]);
+    const [backoffUntilRaw, lastSentAtRaw, lastSentDay, lastSentHash, rawDailyCount] =
+      await Promise.all([
+        repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
+        repo.getSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY),
+        repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY),
+        repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY),
+        repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY),
+      ]);
+
+    // Client Circuit Breaker #0: Durable 24h error backoff persisted across process restarts.
+    const backoffUntilMs = backoffUntilRaw ? Number(backoffUntilRaw) : Number.NaN;
+    if (Number.isFinite(backoffUntilMs) && backoffUntilMs > nowMs) {
+      const effectiveBackoffUntilMs = Math.min(backoffUntilMs, nowMs + PULSE_ERROR_BACKOFF_MS);
+      state.nextFlushCheckAtMs = effectiveBackoffUntilMs;
+      return { status: "backed_off_24h" };
+    }
 
     // Client Circuit Breaker #1: Minimum 6 hours between flushes.
     const lastSentAtMs = lastSentAtRaw ? Number(lastSentAtRaw) : Number.NaN;
@@ -632,13 +786,24 @@ export async function runPulseFlushIfDue(
       return { status: "throttled_daily_cap" };
     }
 
-    const payload = await buildPulsePayload({
-      repo,
-      accountId: options.accountId ?? DEFAULT_ACCOUNT_ID,
-      env,
-      now,
-      preview: false,
-    });
+    let payload: PulsePayloadV1;
+    try {
+      payload = await buildPulsePayload({
+        repo,
+        accountId: options.accountId ?? DEFAULT_ACCOUNT_ID,
+        env,
+        now,
+        preview: false,
+      });
+    } catch (err) {
+      if (err instanceof PulseOptedOutError) {
+        state.optedIn = false;
+        state.errors.clear();
+        await purgeTelemetryIdentityKeys(repo);
+        return { status: "aborted_opted_out" };
+      }
+      throw err;
+    }
 
     // Client Circuit Breaker #3: Skip sending if payload hash matches today's last sent snapshot.
     const snapshotHash = computePulseSnapshotHash(payload);
@@ -649,17 +814,22 @@ export async function runPulseFlushIfDue(
 
     const bodyJson = JSON.stringify(payload);
     if (Buffer.byteLength(bodyJson, "utf8") > PULSE_MAX_BODY_BYTES) {
-      state.nextFlushCheckAtMs = nowMs + PULSE_ERROR_BACKOFF_MS;
-      return { status: "backed_off_24h" };
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
     }
 
-    // Re-check opt-in right before outbound network call in case user toggled OFF mid-assembly.
+    // Re-check opt-in AND persisted install_id right before outbound network call in case user toggled OFF mid-assembly.
+    const [preFlightOptIn, preFlightId] = await Promise.all([
+      repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+      repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+    ]);
     if (
       isTelemetryEnvDisabled(env) ||
-      (await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)) !== "1"
+      preFlightOptIn !== "1" ||
+      !isStoredInstallIdValid(preFlightId?.trim())
     ) {
       state.optedIn = false;
       state.errors.clear();
+      await purgeTelemetryIdentityKeys(repo);
       return { status: "aborted_opted_out" };
     }
 
@@ -678,22 +848,26 @@ export async function runPulseFlushIfDue(
         signal: AbortSignal.timeout(PULSE_HTTP_TIMEOUT_MS),
       });
     } catch {
-      // Client Circuit Breaker #4: Back off for 24 hours on ANY network error.
-      state.nextFlushCheckAtMs = nowMs + PULSE_ERROR_BACKOFF_MS;
-      return { status: "backed_off_24h" };
+      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY network error.
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
     }
 
     if (!response.ok) {
-      // Client Circuit Breaker #4: Back off for 24 hours on ANY 4xx / 5xx status.
-      state.nextFlushCheckAtMs = nowMs + PULSE_ERROR_BACKOFF_MS;
-      return { status: "backed_off_24h" };
+      // Client Circuit Breaker #4: Persist 24-hour backoff on ANY 4xx / 5xx status.
+      return await persistErrorBackoffOrAbortIfOptedOut(repo, env, nowMs);
     }
 
     // Guard against post-flight opt-out race before persisting throttle state.
-    if ((await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)) !== "1") {
-      state.optedIn = false;
-      state.errors.clear();
-      await purgeTelemetryIdentityKeys(repo);
+    const [postFlightOptIn, postFlightId] = await Promise.all([
+      repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+      repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
+    ]);
+    if (postFlightOptIn !== "1" || !isStoredInstallIdValid(postFlightId?.trim())) {
+      if (postFlightOptIn !== "1") {
+        state.optedIn = false;
+        state.errors.clear();
+        await purgeTelemetryIdentityKeys(repo);
+      }
       return { status: "aborted_opted_out" };
     }
 
@@ -702,6 +876,7 @@ export async function runPulseFlushIfDue(
       repo.setSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY, snapshotHash),
       repo.setSetting(TELEMETRY_LAST_SENT_AT_SETTING_KEY, String(nowMs)),
       repo.setSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY, String(dailyCount + 1)),
+      repo.deleteSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
     ]);
     state.nextFlushCheckAtMs = nowMs + PULSE_MIN_FLUSH_INTERVAL_MS;
     return { status: "sent", payload };

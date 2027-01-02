@@ -14,7 +14,8 @@ import {
   type WorkflowRepository,
 } from "@media-track/workflow";
 import type { DiscoveryCheck } from "./discovery-verification";
-import { recordDiagnosticError } from "./diagnostics/pulse-state";
+import type { PulseErrorCode } from "./diagnostics/pulse-schema";
+import { classifyDiagnosticErrorCode, recordDiagnosticError } from "./diagnostics/pulse-state";
 import { z } from "zod";
 
 export const CONNECTOR_REGISTRY_KEY = "discovery:v1:registry";
@@ -865,16 +866,78 @@ export async function removeConnector(repo: RegistryWriter, accountId: string, c
   });
 }
 
+export function mapConnectorFaultToDiagnosticCode(
+  reasonOrMessage?: string,
+): PulseErrorCode {
+  const raw = reasonOrMessage?.trim() ?? "";
+  if (!raw) return "internal_error";
+  if (
+    raw === missingSecretMessage ||
+    raw === "missing_secret" ||
+    raw === "invalid_url" ||
+    raw === "CONNECTOR_INVALID_URL" ||
+    raw === "unsupported_context" ||
+    raw === "no_source" ||
+    /访问密钥缺失|密钥缺失|必须使用 HTTPS|网络地址|网络范围/.test(raw)
+  ) {
+    return "config_invalid";
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "timeout" || lower === "connector_timeout" || /超时/.test(raw)) {
+    return "timeout";
+  }
+  if (
+    lower === "rate_limited" ||
+    lower === "connector_rate_limited" ||
+    /过于频繁|频繁|限流|限速/.test(raw)
+  ) {
+    return "rate_limited";
+  }
+  if (
+    lower === "auth" ||
+    lower === "auth_failed" ||
+    lower === "unauthorized" ||
+    lower === "connector_auth" ||
+    /拒绝了访问密钥|未授权|认证失败|登录失效|密钥无效/.test(raw)
+  ) {
+    return "auth_expired";
+  }
+  if (lower === "forbidden" || lower === "connector_forbidden" || /无权限|禁止访问/.test(raw)) {
+    return "permission_denied";
+  }
+  if (
+    lower === "unreachable" ||
+    lower === "connector_unreachable" ||
+    /无法连接|连接失败|不可达/.test(raw)
+  ) {
+    return "network_unreachable";
+  }
+  if (
+    lower === "protocol" ||
+    lower === "protocol_error" ||
+    lower === "bad_response" ||
+    lower === "invalid_response" ||
+    lower === "invalid_hits" ||
+    lower === "truncated" ||
+    lower === "connector_protocol" ||
+    lower === "connector_bad_hits" ||
+    /协议|格式不符|格式无效|清单无效|响应格式/.test(raw)
+  ) {
+    return "invalid_response";
+  }
+  if (lower === "upstream" || lower === "http_error" || lower === "connector_upstream") {
+    return "upstream_5xx";
+  }
+  return classifyDiagnosticErrorCode(raw);
+}
+
 export async function recordConnectorSearchHealth(
   repo: RegistryWriter, accountId: string, connectorId: string, expectedRev: number,
   status: ConnectorHealth["status"], message?: string, check: ConnectorCheck = "lastHealth",
   outcome?: ConnectorHealth["outcome"], matched?: readonly ConnectorChannel[], channels?: readonly ConnectorChannel[],
 ): Promise<void> {
   if (status === "fault") {
-    recordDiagnosticError(
-      "search_connector",
-      message === missingSecretMessage ? "auth_expired" : "upstream_5xx",
-    );
+    recordDiagnosticError("search_connector", mapConnectorFaultToDiagnosticCode(message));
   }
   const observedAt = new Date().toISOString();
   await mutateRegistry(repo, accountId, (registry) => {

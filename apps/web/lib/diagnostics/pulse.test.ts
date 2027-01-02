@@ -8,8 +8,13 @@ import {
   setVirtualEmbyEnabled,
 } from "@media-track/workflow";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CONNECTOR_REGISTRY_KEY } from "../connector-registry";
+import {
+  CONNECTOR_REGISTRY_KEY,
+  mapConnectorFaultToDiagnosticCode,
+  recordConnectorSearchHealth,
+} from "../connector-registry";
 import { connectorFixture } from "../connector-test-fixtures";
+import { recordObservation } from "../discovery-sources";
 import {
   __resetPulseStateForTests,
   buildPulsePayload,
@@ -27,6 +32,8 @@ import {
 import {
   PULSE_ENDPOINT_URL,
   PULSE_PREVIEW_PLACEHOLDER_INSTALL_ID,
+  SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT,
+  TELEMETRY_BACKOFF_UNTIL_SETTING_KEY,
   TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY,
   TELEMETRY_INSTALL_ID_SETTING_KEY,
   TELEMETRY_LAST_SENT_AT_SETTING_KEY,
@@ -567,11 +574,555 @@ describe("Opt-in Anonymous Diagnostics (pulse.ts) & Sanitized Support Bundle", (
       assrtConfigured: true,
       subdlConfigured: true,
     });
+    expect(bundle.workflowsLast7d.sampleLimit).toBe(SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT);
+    expect(bundle.workflowsLast7d.truncated).toBe(false);
     expect(bundle.workflowsLast7d.countsByKindAndStatus).toEqual([
       { kind: "type2_init", status: "failed", count: 1 },
     ]);
     expect(bundle.workflowsLast7d.todayDiagnosticErrors).toEqual([
       { subsystem: "drive_auth", code: "storage_frozen", count: 1 },
     ]);
+  });
+
+  it("maps structured and free-text search connector faults to precise PulseErrorCode values", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test" };
+    await enableTelemetryOptIn(repo, env);
+
+    expect(
+      mapConnectorFaultToDiagnosticCode("访问密钥缺失或与当前地址不匹配，请重新填写密钥。"),
+    ).toBe("config_invalid");
+    expect(mapConnectorFaultToDiagnosticCode("invalid_url")).toBe("config_invalid");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_INVALID_URL")).toBe("config_invalid");
+    expect(mapConnectorFaultToDiagnosticCode("timeout")).toBe("timeout");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_TIMEOUT")).toBe("timeout");
+    expect(mapConnectorFaultToDiagnosticCode("rate_limited")).toBe("rate_limited");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_RATE_LIMITED")).toBe("rate_limited");
+    expect(mapConnectorFaultToDiagnosticCode("auth")).toBe("auth_expired");
+    expect(mapConnectorFaultToDiagnosticCode("unauthorized")).toBe("auth_expired");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_AUTH")).toBe("auth_expired");
+    expect(mapConnectorFaultToDiagnosticCode("unreachable")).toBe("network_unreachable");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_UNREACHABLE")).toBe("network_unreachable");
+    expect(mapConnectorFaultToDiagnosticCode("bad_response")).toBe("invalid_response");
+    expect(mapConnectorFaultToDiagnosticCode("protocol_error")).toBe("invalid_response");
+    expect(mapConnectorFaultToDiagnosticCode("CONNECTOR_BAD_HITS")).toBe("invalid_response");
+    expect(mapConnectorFaultToDiagnosticCode("upstream")).toBe("upstream_5xx");
+    expect(mapConnectorFaultToDiagnosticCode("HTTP 402 insufficient balance")).toBe(
+      "quota_exceeded",
+    );
+
+    const item = connectorFixture({ enabled: true });
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      CONNECTOR_REGISTRY_KEY,
+      JSON.stringify({ v: 1, rev: 1, items: [item] }),
+    );
+    await recordObservation(
+      { repo, accountId: DEFAULT_ACCOUNT_ID },
+      item,
+      "lastHealth",
+      {
+        sourceId: item.id,
+        status: "failed",
+        count: 0,
+        reason: "timeout",
+      },
+    );
+    await recordConnectorSearchHealth(
+      repo,
+      DEFAULT_ACCOUNT_ID,
+      item.id,
+      item.rev,
+      "fault",
+      "访问密钥缺失或与当前地址不匹配，请重新填写密钥。",
+      "lastProbe",
+    );
+
+    expect(getTodayDiagnosticErrors(new Date(), env)).toEqual([
+      { subsystem: "search_connector", code: "config_invalid", count: 1 },
+      { subsystem: "search_connector", code: "timeout", count: 1 },
+    ]);
+  });
+
+  it("never recreates telemetry_install_id when opt-out races with an in-flight background flush", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+
+    // Case 1: telemetry_opt_in transiently read as "1", but concurrent disableTelemetryOptIn already deleted install_id
+    await enableTelemetryOptIn(repo, env);
+    let interceptedOptInReads = 0;
+    const origGetSetting = repo.getSetting.bind(repo);
+    vi.spyOn(repo, "getSetting").mockImplementation(async (key: string) => {
+      if (key === TELEMETRY_OPT_IN_SETTING_KEY && interceptedOptInReads === 0) {
+        interceptedOptInReads += 1;
+        // Simulate user clicking OFF right after runPulseFlushIfDue checked telemetry_opt_in === "1"
+        await disableTelemetryOptIn(repo);
+        return "1";
+      }
+      return origGetSetting(key);
+    });
+
+    const fetchSpy = vi.fn<typeof fetch>();
+    const race1 = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: fetchSpy,
+      now: new Date("2027-01-02T10:00:00Z"),
+    });
+    expect(race1).toEqual({ status: "aborted_opted_out" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await origGetSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBeNull();
+    expect(await origGetSetting(TELEMETRY_OPT_IN_SETTING_KEY)).toBe("0");
+
+    vi.restoreAllMocks();
+    __resetPulseStateForTests();
+
+    // Case 2: user toggles OFF while outbound HTTP POST is in flight
+    await enableTelemetryOptIn(repo, env);
+    const midFlightFetch = vi.fn<typeof fetch>(async () => {
+      await disableTelemetryOptIn(repo);
+      return new Response(JSON.stringify({ ok: true }), { status: 202 });
+    });
+    const race2 = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: midFlightFetch,
+      now: new Date("2027-01-02T11:00:00Z"),
+    });
+    expect(race2).toEqual({ status: "aborted_opted_out" });
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY)).toBeNull();
+  });
+
+  it("excludes subtitle-only connectors (media: []) from hasSearchConnector while counting them in hasSubtitleKey", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+
+    const subtitleOnly = {
+      ...connectorFixture({ enabled: true }),
+      id: "c1111111-1111-4111-8111-111111111111",
+      hasToken: false,
+      manifest: {
+        protocol: "mediary-connector" as const,
+        protocolVersion: 1 as const,
+        name: "纯字幕连接器",
+        version: "1.0.0",
+        capabilities: { media: [], subtitles: "text-v1" as const },
+      },
+    };
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      CONNECTOR_REGISTRY_KEY,
+      JSON.stringify({ v: 1, rev: 1, items: [subtitleOnly] }),
+    );
+
+    const subOnlyPayload = await buildPulsePayload({
+      repo,
+      env,
+      now: new Date("2027-01-02T10:00:00Z"),
+      preview: true,
+    });
+    expect(subOnlyPayload.funnel.hasSubtitleKey).toBe(true);
+    expect(subOnlyPayload.funnel.hasSearchConnector).toBe(false);
+
+    // Adding a media-capable connector flips hasSearchConnector to true
+    const mediaCapable = {
+      ...connectorFixture({ enabled: true }),
+      id: "c2222222-2222-4222-8222-222222222222",
+      hasToken: false,
+    };
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      CONNECTOR_REGISTRY_KEY,
+      JSON.stringify({ v: 1, rev: 2, items: [subtitleOnly, mediaCapable] }),
+    );
+
+    const bothPayload = await buildPulsePayload({
+      repo,
+      env,
+      now: new Date("2027-01-02T10:00:00Z"),
+      preview: true,
+    });
+    expect(bothPayload.funnel.hasSubtitleKey).toBe(true);
+    expect(bothPayload.funnel.hasSearchConnector).toBe(true);
+  });
+
+  it("playbackSucceeded24h excludes manual mark-unwatched and manual bulk mark-watched without real duration/position", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+    const now = new Date("2027-01-02T12:00:00Z");
+
+    // 1) Manual batch mark-watched on an unplayed show (positionTicks: 0, durationTicks: 0, played: true)
+    await repo.markTitlePlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      mediaType: "tv",
+      tmdbId: 1001,
+      played: true,
+      targets: [{ seasonNumber: 1, episodeNumber: 1 }],
+      now: "2027-01-02T11:30:00Z",
+    });
+    let payload = await buildPulsePayload({ repo, env, now, preview: true });
+    expect(payload.funnel.playbackSucceeded24h).toBe(false);
+
+    // 2) Previously played 10 days ago (has durationTicks > 0), then manually marked unwatched today
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1002,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 12_000_000_000,
+      durationTicks: 72_000_000_000,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-12-20T10:00:00Z",
+    });
+    await repo.markTitlePlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      mediaType: "movie",
+      tmdbId: 1002,
+      played: false,
+      now: "2027-01-02T11:45:00Z",
+    });
+    payload = await buildPulsePayload({ repo, env, now, preview: true });
+    expect(payload.funnel.playbackSucceeded24h).toBe(false);
+
+    // 3) Real mid-stream playback in last 24h (positionTicks > 0) -> true
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1003,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 2,
+      positionTicks: 3_000_000_000,
+      durationTicks: 24_000_000_000,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2027-01-02T11:50:00Z",
+    });
+    payload = await buildPulsePayload({ repo, env, now, preview: true });
+    expect(payload.funnel.playbackSucceeded24h).toBe(true);
+  });
+
+  it("acquisitionSucceeded24h ignores 0-new-episode type3_monitor patrols and survives >50 active queued tasks", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+    const now = new Date("2027-01-02T12:00:00Z");
+
+    // Seed an already-populated season acquired 10 days ago, plus an empty type3_monitor patrol today (0 new episodes)
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "title_old_show",
+        tmdbId: 2001,
+        type: "tv",
+        title: "老剧集",
+        originalTitle: "Old Show",
+        year: 2026,
+        aliases: [],
+      },
+      season: {
+        id: "season_old_1",
+        mediaTitleId: "title_old_show",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "1080p",
+        storageDirectoryId: "dir_1",
+        totalEpisodes: 12,
+        latestAiredEpisode: 4,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "run_patrol_empty",
+        trackedSeasonId: "season_old_1",
+        kind: "type3_monitor",
+        status: "succeeded",
+        startedAt: "2027-01-02T04:00:00Z",
+        finishedAt: "2027-01-02T04:01:00Z",
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "season_old_1",
+          episodeCode: "S01E01",
+          airDate: "2026-12-01",
+          title: "第 1 集",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["f_old_1"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [
+        {
+          id: "notif_already_current",
+          workflowRunId: "run_patrol_empty",
+          kind: "already_current",
+          title: "巡检完成",
+          body: "无新增集数",
+          createdAt: "2027-01-02T04:01:00Z",
+        },
+      ],
+    });
+    await repo.insertEpisodeCopiesIfAbsent([
+      {
+        trackedSeasonId: "season_old_1",
+        episodeCode: "S01E01",
+        storageId: "cs_1",
+        fileIds: ["f_old_1"],
+        sizeBytes: 1_000_000_000,
+        quality: "1080p",
+        runId: "run_init_old",
+        recordedAt: "2026-12-20T00:00:00Z",
+        fileStatus: "present",
+        verifiedAt: "2026-12-20T00:00:00Z",
+      },
+    ]);
+
+    const afterEmptyPatrol = await buildPulsePayload({ repo, env, now, preview: true });
+    expect(afterEmptyPatrol.funnel.libraryTitlesBucket).toBe("1-5");
+    expect(afterEmptyPatrol.funnel.acquisitionSucceeded24h).toBe(false);
+
+    // Now seed 55 active (`queued` / `running`) tasks ahead in the queue + 1 newly succeeded acquisition today
+    for (let i = 1; i <= 55; i += 1) {
+      await repo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID,
+        connectedStorageId: "cs_1",
+        title: {
+          id: `title_queued_${i}`,
+          tmdbId: 3000 + i,
+          type: "movie",
+          title: `排队影片 ${i}`,
+          originalTitle: `Queued ${i}`,
+          year: 2026,
+          aliases: [],
+        },
+        season: {
+          id: `season_queued_${i}`,
+          mediaTitleId: `title_queued_${i}`,
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "1080p",
+          storageDirectoryId: "",
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: `run_queued_${i}`,
+          trackedSeasonId: `season_queued_${i}`,
+          kind: "movie_init",
+          status: i % 2 === 0 ? "queued" : "running",
+          startedAt: "2027-01-02T11:00:00Z",
+          finishedAt: null,
+          auditEvents: [],
+        },
+        episodes: [],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+    }
+
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_1",
+      title: {
+        id: "title_fresh_acquired",
+        tmdbId: 9001,
+        type: "movie",
+        title: "新入库影片",
+        originalTitle: "Fresh Movie",
+        year: 2026,
+        aliases: [],
+      },
+      season: {
+        id: "season_fresh_1",
+        mediaTitleId: "title_fresh_acquired",
+        seasonNumber: 1,
+        status: "completed",
+        qualityPreference: "1080p",
+        storageDirectoryId: "dir_fresh",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "run_fresh_movie",
+        trackedSeasonId: "season_fresh_1",
+        kind: "movie_init",
+        status: "succeeded",
+        startedAt: "2027-01-02T10:00:00Z",
+        finishedAt: "2027-01-02T10:02:00Z",
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "season_fresh_1",
+          episodeCode: "MOVIE",
+          airDate: "2026-10-01",
+          title: "正片",
+          airStatus: "aired",
+          obtained: true,
+          metadataStatus: "confirmed",
+          verifiedFileIds: ["f_fresh_movie"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    const with55Active = await buildPulsePayload({ repo, env, now, preview: true });
+    expect(with55Active.funnel.acquisitionSucceeded24h).toBe(true);
+  });
+
+  it("persists 24h error backoff across process restarts and clears it on opt-out or eventual 2xx", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+    await enableTelemetryOptIn(repo, env);
+
+    const t0 = Date.parse("2027-01-02T08:00:00Z");
+    const fetchSpy = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("upstream error", { status: 500 }))
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 202 }));
+
+    const first = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: fetchSpy,
+      now: new Date(t0),
+    });
+    expect(first).toEqual({ status: "backed_off_24h" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(await repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY)).toBe(
+      String(t0 + PULSE_ERROR_BACKOFF_MS),
+    );
+
+    // Simulate process/container restart: wipe all in-memory state
+    __resetPulseStateForTests();
+
+    // 10 hours later after restart -> still blocked by persisted backoff with 0 network calls!
+    const afterRestart = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: fetchSpy,
+      now: new Date(t0 + 10 * 3600_000),
+    });
+    expect(afterRestart).toEqual({ status: "backed_off_24h" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Simulate another restart right after 24h expires -> succeeds and clears persisted backoff key
+    __resetPulseStateForTests();
+    const afterExpiry = await runPulseFlushIfDue({
+      repo,
+      env,
+      fetchImpl: fetchSpy,
+      now: new Date(t0 + PULSE_ERROR_BACKOFF_MS + 1_000),
+    });
+    expect(afterExpiry.status).toBe("sent");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(await repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY)).toBeNull();
+
+    // Trigger another network throw -> backoff persisted -> disableTelemetryOptIn purges backoff key
+    __resetPulseStateForTests();
+    fetchSpy.mockRejectedValueOnce(new Error("ECONNRESET"));
+    const t2 = t0 + 2 * PULSE_ERROR_BACKOFF_MS;
+    await setVirtualEmbyEnabled(repo, true);
+    expect(
+      await runPulseFlushIfDue({ repo, env, fetchImpl: fetchSpy, now: new Date(t2) }),
+    ).toEqual({ status: "backed_off_24h" });
+    expect(await repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY)).toBe(
+      String(t2 + PULSE_ERROR_BACKOFF_MS),
+    );
+
+    await disableTelemetryOptIn(repo);
+    expect(await repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY)).toBeNull();
+  });
+
+  it("caps support bundle workflowsLast7d sample at 500 and marks truncated=true when >500 runs exist", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      MEDIA_TRACK_APP_VERSION: "v2027.01.02",
+    };
+
+    for (let i = 1; i <= 505; i += 1) {
+      await repo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID,
+        connectedStorageId: "cs_bulk",
+        title: {
+          id: "title_bulk",
+          tmdbId: 8888,
+          type: "tv",
+          title: "大批量巡检测试",
+          originalTitle: "Bulk Test",
+          year: 2026,
+          aliases: [],
+        },
+        season: {
+          id: "season_bulk_1",
+          mediaTitleId: "title_bulk",
+          seasonNumber: 1,
+          status: "active",
+          qualityPreference: "1080p",
+          storageDirectoryId: "dir_bulk",
+          totalEpisodes: 12,
+          latestAiredEpisode: 6,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: `run_bulk_${String(i).padStart(4, "0")}`,
+          trackedSeasonId: "season_bulk_1",
+          kind: "type3_monitor",
+          status: "succeeded",
+          startedAt: "2027-01-02T01:00:00Z",
+          finishedAt: "2027-01-02T01:01:00Z",
+          auditEvents: [],
+        },
+        episodes: [],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+    }
+
+    const bundle = await buildSanitizedSupportBundle({
+      repo,
+      accountId: DEFAULT_ACCOUNT_ID,
+      env,
+      now: new Date("2027-01-02T05:00:00Z"),
+      probeUpdater: false,
+    });
+    expect(bundle.workflowsLast7d.sampleLimit).toBe(500);
+    expect(bundle.workflowsLast7d.truncated).toBe(true);
+    const totalCounted = bundle.workflowsLast7d.countsByKindAndStatus.reduce(
+      (sum, row) => sum + row.count,
+      0,
+    );
+    expect(totalCounted).toBe(500);
   });
 });

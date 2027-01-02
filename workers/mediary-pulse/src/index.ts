@@ -3,6 +3,7 @@ import { renderAdminPage } from "./admin-html.js";
 import { verifyAdminBearer } from "./auth.js";
 import { createD1PulseDb, type D1Database } from "./db.js";
 import {
+  DAILY_CAP_SENTINEL_DIGEST,
   IsolateMinuteWriteFuse,
   IsolateRateLimiter,
   IsolateSnapshotDeduper,
@@ -206,20 +207,20 @@ export async function handlePulseRequest(
       return jsonResponse({ error: "invalid_payload", reason: validated.reason }, 400);
     }
 
-    // Circuit Breaker #4a: Per-isolate (installId, day, payloadDigest) in-memory LRU dedup (max 5,000 entries -> 0 D1 calls).
+    // Circuit Breaker #4a: Per-isolate (installId, day) -> latestAcceptedDigest LRU dedup (max 5,000 entries -> 0 D1 calls).
     const canonical = canonicalizePulsePayload(validated.payload);
     const digest = createHash("sha256").update(canonical, "utf8").digest("hex");
-    const dedupKey = `${validated.payload.installId}:${validated.payload.day}:${digest}`;
-    const capKey = `${validated.payload.installId}:${validated.payload.day}:capped`;
+    const installDayKey = `${validated.payload.installId}:${validated.payload.day}`;
     const deduper = options?.deduper ?? defaultDeduper;
-    if (deduper.has(capKey)) {
+    const cachedDigest = deduper.get(installDayKey);
+    if (cachedDigest === DAILY_CAP_SENTINEL_DIGEST) {
       return jsonResponse({ ok: true, throttled: true }, 202);
     }
-    if (deduper.has(dedupKey)) {
+    if (cachedDigest === digest) {
       return jsonResponse({ ok: true, deduped: true }, 202);
     }
 
-    // Circuit Breaker #4b: Global per-isolate minute write fuse (120 D1 batches / min -> 0 D1 calls).
+    // Circuit Breaker #4b: Multi-tier per-isolate write fuse (30 D1 batches/min & 3,000/UTC day -> 0 D1 calls).
     const writeFuse = options?.writeFuse ?? defaultWriteFuse;
     if (!writeFuse.tryAcquire(nowMs)) {
       return jsonResponse({ ok: true, throttled: true }, 202);
@@ -227,11 +228,11 @@ export async function handlePulseRequest(
 
     const db = createD1PulseDb(env.DB);
     const { throttledByDailyCap } = await db.upsertDailyPulseBatch(validated.payload, nowIso);
-    deduper.record(dedupKey);
     if (throttledByDailyCap) {
-      deduper.record(capKey);
+      deduper.record(installDayKey, DAILY_CAP_SENTINEL_DIGEST);
       return jsonResponse({ ok: true, throttled: true }, 202);
     }
+    deduper.record(installDayKey, digest);
     return jsonResponse({ ok: true }, 202);
   }
 

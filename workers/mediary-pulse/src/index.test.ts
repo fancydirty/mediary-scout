@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import type { AdminOverviewReport, D1Database, D1PreparedStatement } from "./db.js";
+import {
+  MAX_DAILY_PULSE_UPDATES_PER_INSTALL,
+  type AdminOverviewReport,
+  type D1Database,
+  type D1PreparedStatement,
+} from "./db.js";
 import workerDefault, {
   handlePulseRequest,
   runPulseRetentionSweep,
@@ -11,6 +16,8 @@ import {
   IsolateMinuteWriteFuse,
   IsolateRateLimiter,
   IsolateSnapshotDeduper,
+  MAX_D1_BATCHES_PER_ISOLATE_DAY,
+  MAX_D1_BATCHES_PER_ISOLATE_MINUTE,
 } from "./rate-limit.js";
 import {
   PULSE_MAX_BODY_BYTES,
@@ -24,28 +31,25 @@ const WRANGLER_JSONC = readFileSync(new URL("../wrangler.jsonc", import.meta.url
 interface SqlSpyStats {
   totalCalls: number;
   batchCalls: number;
-  selectQueries: string[];
+  standaloneReadQueries: string[];
   allQueries: string[];
 }
 
 interface BoundStatement extends D1PreparedStatement {
   readonly __sql: string;
-  readonly __executeRun: () => { meta: { changes: number } };
+  readonly __executeBatchItem: () => { results?: unknown[]; meta: { changes: number } };
 }
 
-function createSqliteD1(sqlite: Database.Database): { d1: D1Database; stats: SqlSpyStats; resetStats: () => void } {
+function createSqliteD1(sqlite: Database.Database): {
+  d1: D1Database;
+  stats: SqlSpyStats;
+  resetStats: () => void;
+} {
   const stats: SqlSpyStats = {
     totalCalls: 0,
     batchCalls: 0,
-    selectQueries: [],
+    standaloneReadQueries: [],
     allQueries: [],
-  };
-  const recordSql = (sql: string) => {
-    stats.totalCalls += 1;
-    stats.allQueries.push(sql);
-    if (/\bSELECT\b/i.test(sql)) {
-      stats.selectQueries.push(sql);
-    }
   };
 
   const d1: D1Database = {
@@ -54,25 +58,36 @@ function createSqliteD1(sqlite: Database.Database): { d1: D1Database; stats: Sql
       let bound: unknown[] = [];
       const api: BoundStatement = {
         __sql: query,
-        __executeRun() {
-          recordSql(query);
+        __executeBatchItem() {
+          stats.totalCalls += 1;
+          stats.allQueries.push(query);
+          if (stmt.reader) {
+            return { results: stmt.all(...bound), meta: { changes: 0 } };
+          }
           const info = stmt.run(...bound);
-          return { meta: { changes: info.changes } };
+          return { results: [], meta: { changes: info.changes } };
         },
         bind(...values: unknown[]) {
           bound = values;
           return api;
         },
         async first<T>() {
-          recordSql(query);
+          stats.totalCalls += 1;
+          stats.allQueries.push(query);
+          stats.standaloneReadQueries.push(query);
           return (stmt.get(...bound) as T | undefined) ?? null;
         },
         async all<T>() {
-          recordSql(query);
+          stats.totalCalls += 1;
+          stats.allQueries.push(query);
+          stats.standaloneReadQueries.push(query);
           return { results: stmt.all(...bound) as T[] };
         },
         async run() {
-          return api.__executeRun();
+          stats.totalCalls += 1;
+          stats.allQueries.push(query);
+          const info = stmt.run(...bound);
+          return { meta: { changes: info.changes } };
         },
       };
       return api;
@@ -80,7 +95,7 @@ function createSqliteD1(sqlite: Database.Database): { d1: D1Database; stats: Sql
     async batch(statements: D1PreparedStatement[]) {
       stats.batchCalls += 1;
       const runTx = sqlite.transaction((stmts: BoundStatement[]) =>
-        stmts.map((s) => s.__executeRun()),
+        stmts.map((s) => s.__executeBatchItem()),
       );
       return runTx(statements as BoundStatement[]);
     },
@@ -92,7 +107,7 @@ function createSqliteD1(sqlite: Database.Database): { d1: D1Database; stats: Sql
     resetStats() {
       stats.totalCalls = 0;
       stats.batchCalls = 0;
-      stats.selectQueries.length = 0;
+      stats.standaloneReadQueries.length = 0;
       stats.allQueries.length = 0;
     },
   };
@@ -188,7 +203,7 @@ describe("workers/mediary-pulse schema.sql & wrangler.jsonc invariants", () => {
     expect(WRANGLER_JSONC).toContain('"pattern": "pulse.mediaryscout.app"');
   });
 
-  it("never stores any IP, User-Agent, CF-Ray, or free-text column in any SQLite table", () => {
+  it("never stores any IP, User-Agent, CF-Ray, or free-text column in any SQLite table and keeps GLOB <= 50 bytes", () => {
     const { sqlite } = freshFixture();
     const tables = ["daily_pulses", "daily_pulse_drives", "daily_error_counts"];
     for (const table of tables) {
@@ -208,20 +223,26 @@ describe("workers/mediary-pulse schema.sql & wrangler.jsonc invariants", () => {
       expect(Buffer.byteLength(pat, "utf8"), `D1 50-byte GLOB limit exceeded: ${pat}`).toBeLessThanOrEqual(50);
     }
   });
+
+  it("serves /robots.txt with Disallow: /", async () => {
+    const fx = freshFixture();
+    const res = await fx.send(new Request("https://pulse.mediaryscout.app/robots.txt"));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("User-agent: *\nDisallow: /\n");
+  });
 });
 
-describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing circuit breakers", () => {
-  it("executes ZERO SELECT queries on D1 during POST /v1/pulse and keeps DAU=1 + monotonic flags across updates", async () => {
+describe("POST /v1/pulse — idempotent D1 upserts, atomic child gating, A->B->A rollback, and 4 billing circuit breakers", () => {
+  it("executes 0 standalone first()/all() read RTTs (single d1.batch) and keeps DAU=1 + monotonic flags across updates", async () => {
     const fx = freshFixture();
 
-    // Flush 1: initial day snapshot with playbackSucceeded24h=true, errors count=3
     const p1 = validPayload({
       errors: [{ subsystem: "llm_agent", code: "rate_limited", count: 3 }],
     });
     const res1 = await fx.send(postPulse(p1, "198.51.100.1"));
     expect(res1.status).toBe(202);
     expect(await res1.json()).toEqual({ ok: true });
-    expect(fx.stats.selectQueries).toEqual([]);
+    expect(fx.stats.standaloneReadQueries).toEqual([]);
     expect(fx.stats.batchCalls).toBe(1);
 
     // Exact retry of identical snapshot -> short-circuited by in-memory LRU dedup with 0 D1 calls!
@@ -234,8 +255,7 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
     expect(fx.stats.totalCalls).toBe(0);
     expect(fx.stats.batchCalls).toBe(0);
 
-    // Evolved snapshot on the same day: playbackSucceeded24h false in payload must NOT regress stored 1 -> 0,
-    // error count=2 must NOT overwrite 3 -> 2 (MAX semantics), error count=5 advances 3 -> 5, drives updated to include pikpak+uc
+    // Evolved snapshot on the same day
     const p2 = validPayload({
       funnel: {
         ...p1.funnel,
@@ -246,7 +266,8 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
     });
     const res2 = await fx.send(postPulse(p2, "198.51.100.2"));
     expect(res2.status).toBe(202);
-    expect(fx.stats.selectQueries).toEqual([]);
+    expect(fx.stats.standaloneReadQueries).toEqual([]);
+    expect(fx.stats.batchCalls).toBe(1);
 
     const storedPulse = fx.sqlite
       .prepare(`SELECT * FROM daily_pulses WHERE install_id = ? AND day = ?`)
@@ -263,6 +284,146 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
       .prepare(`SELECT count FROM daily_error_counts WHERE day = ? AND install_id = ? AND subsystem = 'llm_agent' AND code = 'rate_limited'`)
       .get(p1.day, p1.installId) as { count: number };
     expect(storedError.count).toBe(5);
+  });
+
+  it("supports same-day A -> B -> A state rollback without misclassifying the second A as deduped", async () => {
+    const fx = freshFixture();
+
+    const snapA = validPayload({
+      funnel: {
+        ...validPayload().funnel,
+        driveProviders: ["pan115", "quark"],
+        virtualEmbyEnabled: true,
+      },
+    });
+    const snapB = validPayload({
+      funnel: {
+        ...validPayload().funnel,
+        driveProviders: ["pikpak"],
+        virtualEmbyEnabled: false,
+      },
+    });
+
+    // 1. Send A
+    const rA1 = await fx.send(postPulse(snapA, "198.51.100.31"));
+    expect(await rA1.json()).toEqual({ ok: true });
+
+    // 2. Send B (user toggled Virtual Emby off & changed drives)
+    const rB = await fx.send(postPulse(snapB, "198.51.100.32"));
+    expect(await rB.json()).toEqual({ ok: true });
+
+    const afterB = fx.sqlite
+      .prepare(`SELECT virtual_emby_enabled FROM daily_pulses WHERE install_id = ? AND day = ?`)
+      .get(snapA.installId, snapA.day) as { virtual_emby_enabled: number };
+    expect(afterB.virtual_emby_enabled).toBe(0);
+
+    // 3. Send A again (user reverted back to A on the same day) -> MUST write back A, NOT return deduped!
+    const rA2 = await fx.send(postPulse(snapA, "198.51.100.33"));
+    expect(await rA2.json()).toEqual({ ok: true });
+
+    const afterA2 = fx.sqlite
+      .prepare(`SELECT virtual_emby_enabled, flush_count FROM daily_pulses WHERE install_id = ? AND day = ?`)
+      .get(snapA.installId, snapA.day) as { virtual_emby_enabled: number; flush_count: number };
+    expect(afterA2.virtual_emby_enabled).toBe(1);
+    expect(afterA2.flush_count).toBe(3);
+
+    const drivesAfterA2 = fx.sqlite
+      .prepare(`SELECT provider FROM daily_pulse_drives WHERE day = ? AND install_id = ? ORDER BY provider ASC`)
+      .all(snapA.day, snapA.installId) as Array<{ provider: string }>;
+    expect(drivesAfterA2.map((d) => d.provider)).toEqual(["pan115", "quark"]);
+
+    // 4. Consecutive duplicate A -> now deduped with 0 D1 calls
+    fx.resetStats();
+    const rA3 = await fx.send(postPulse(snapA, "198.51.100.34"));
+    expect(await rA3.json()).toEqual({ ok: true, deduped: true });
+    expect(fx.stats.batchCalls).toBe(0);
+  });
+
+  it("atomically freezes daily_pulses, daily_pulse_drives, and daily_error_counts at flush #24 across 26+ distinct snapshots (even across cold isolates)", async () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec(SCHEMA_SQL);
+    const { d1, stats, resetStats } = createSqliteD1(sqlite);
+    const env: PulseWorkerEnv = { DB: d1, PULSE_ADMIN_TOKEN: "tok" };
+    // Allow high fuse cap so we directly exercise the per-(install_id, day) 24-flush DB cap
+    const fuse = new IsolateMinuteWriteFuse(100, 1000);
+    const now = new Date("2027-01-02T10:00:00.000Z");
+
+    expect(MAX_DAILY_PULSE_UPDATES_PER_INSTALL).toBe(24);
+
+    // Send 24 distinct snapshots (1..24) -> all accepted
+    for (let i = 1; i <= 24; i += 1) {
+      const res = await handlePulseRequest(
+        postPulse(
+          validPayload({
+            appVersion: i === 24 ? "v2027.01.02.24" : "v2027.01.02",
+            funnel: {
+              ...validPayload().funnel,
+              driveProviders: i === 24 ? ["pan115", "quark"] : ["pan115"],
+              virtualEmbyEnabled: i === 24,
+            },
+            errors: [{ subsystem: "updater", code: "timeout", count: i }],
+          }),
+          `198.51.101.${i}`,
+        ),
+        env,
+        { now: () => now, deduper: new IsolateSnapshotDeduper(), writeFuse: fuse },
+      );
+      expect(res.status).toBe(202);
+      expect(await res.json()).toEqual({ ok: true });
+    }
+
+    // Snapshot #25 & #26 from fresh cold-isolate dedupers try to mutate appVersion, drives, and errors!
+    for (const attempt of [25, 26, 27]) {
+      resetStats();
+      const res = await handlePulseRequest(
+        postPulse(
+          validPayload({
+            appVersion: "dev",
+            funnel: {
+              ...validPayload().funnel,
+              driveProviders: ["pikpak", "tianyi", "uc"],
+              virtualEmbyEnabled: false,
+            },
+            errors: [
+              { subsystem: "drive_auth", code: "storage_frozen", count: 999 },
+              { subsystem: "updater", code: "timeout", count: 999 },
+            ],
+          }),
+          `198.51.101.${attempt}`,
+        ),
+        env,
+        { now: () => now, deduper: new IsolateSnapshotDeduper(), writeFuse: fuse },
+      );
+      expect(res.status).toBe(202);
+      expect(await res.json()).toEqual({ ok: true, throttled: true });
+      expect(stats.standaloneReadQueries).toEqual([]);
+      expect(stats.batchCalls).toBe(1);
+    }
+
+    // Parent table business columns remain strictly frozen at flush #24 (with sentinel flush_count = 25)
+    const parentRow = sqlite
+      .prepare(`SELECT app_version, drive_count, virtual_emby_enabled, flush_count FROM daily_pulses`)
+      .get() as Record<string, unknown>;
+    expect(parentRow).toEqual({
+      app_version: "v2027.01.02.24",
+      drive_count: 2,
+      virtual_emby_enabled: 1,
+      flush_count: 25,
+    });
+
+    // Child drives remain strictly frozen at flush #24 (["pan115", "quark"], NOT overwritten by ["pikpak", "tianyi", "uc"])
+    const childDrives = (
+      sqlite.prepare(`SELECT provider FROM daily_pulse_drives ORDER BY provider ASC`).all() as Array<{
+        provider: string;
+      }>
+    ).map((r) => r.provider);
+    expect(childDrives).toEqual(["pan115", "quark"]);
+
+    // Child errors remain strictly frozen at flush #24 (count = 24, zero drive_auth:storage_frozen row added!)
+    const childErrors = sqlite
+      .prepare(`SELECT subsystem, code, count FROM daily_error_counts ORDER BY subsystem ASC, code ASC`)
+      .all();
+    expect(childErrors).toEqual([{ subsystem: "updater", code: "timeout", count: 24 }]);
   });
 
   it("Circuit Breaker #1: PULSE_INGEST_DISABLED='1' returns 202 { ok: true, disabled: true } with 0 D1 calls", async () => {
@@ -304,7 +465,6 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
     expect(fx.stats.totalCalls).toBe(0);
     expect(fx.stats.batchCalls).toBe(0);
 
-    // Ensure IP string is nowhere in SQLite dump
     const dump = JSON.stringify(
       fx.sqlite.prepare(`SELECT * FROM daily_pulses`).all(),
     );
@@ -327,7 +487,6 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
     const fx = freshFixture();
     expect(PULSE_MAX_BODY_BYTES).toBe(4096);
 
-    // Oversized stream without Content-Length header
     const oversizedChunk = new TextEncoder().encode("{" + " ".repeat(4100) + "}");
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -347,46 +506,89 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
     expect(fx.stats.totalCalls).toBe(0);
   });
 
-  it("Circuit Breaker #4: global per-isolate minute write fuse (120 D1 batches/min) returns 202 throttled with 0 D1 calls", async () => {
+  it("Circuit Breaker #4: enforces multi-tier isolate write fuse (30 batches/min & 3,000 batches/UTC day) with 0 D1 calls when tripped", async () => {
+    expect(MAX_D1_BATCHES_PER_ISOLATE_MINUTE).toBe(30);
+    expect(MAX_D1_BATCHES_PER_ISOLATE_DAY).toBe(3_000);
+    const defaultFuse = new IsolateMinuteWriteFuse();
+    expect(defaultFuse["maxBatchesPerMinute"]).toBe(30);
+    expect(defaultFuse["maxBatchesPerDay"]).toBe(3_000);
+
     const sqlite = new Database(":memory:");
     sqlite.exec(SCHEMA_SQL);
     const { d1, stats, resetStats } = createSqliteD1(sqlite);
-    const fuse = new IsolateMinuteWriteFuse(3); // test with cap=3, default verified separately
-    expect(new IsolateMinuteWriteFuse()["maxBatchesPerMinute"]).toBe(120);
-
+    // Test minute cap = 2 and daily cap = 3 across minute rollover + UTC day rollover
+    const fuse = new IsolateMinuteWriteFuse(2, 3);
     const env: PulseWorkerEnv = { DB: d1, PULSE_ADMIN_TOKEN: "tok" };
-    const now = new Date("2027-01-02T08:00:00.000Z");
+    let now = new Date("2027-01-02T08:00:00.000Z");
 
-    for (let i = 1; i <= 3; i += 1) {
+    for (let i = 1; i <= 2; i += 1) {
       const r = await handlePulseRequest(
         postPulse(
-          validPayload({
-            installId: `f47ac10b-58cc-4372-a567-0e02b2c3d40${i}`,
-          }),
+          validPayload({ installId: `f47ac10b-58cc-4372-a567-0e02b2c3d40${i}` }),
           `192.0.2.${i}`,
         ),
         env,
         { now: () => now, writeFuse: fuse },
       );
-      expect(r.status).toBe(202);
       expect(await r.json()).toEqual({ ok: true });
     }
 
+    // 3rd request in same minute -> tripped by minute fuse (0 D1 calls)
     resetStats();
-    const throttled = await handlePulseRequest(
+    const minThrottled = await handlePulseRequest(
       postPulse(
-        validPayload({
-          installId: "f47ac10b-58cc-4372-a567-0e02b2c3d499",
-        }),
+        validPayload({ installId: "f47ac10b-58cc-4372-a567-0e02b2c3d499" }),
         "192.0.2.99",
       ),
       env,
       { now: () => now, writeFuse: fuse },
     );
-    expect(throttled.status).toBe(202);
-    expect(await throttled.json()).toEqual({ ok: true, throttled: true });
+    expect(minThrottled.status).toBe(202);
+    expect(await minThrottled.json()).toEqual({ ok: true, throttled: true });
     expect(stats.totalCalls).toBe(0);
     expect(stats.batchCalls).toBe(0);
+
+    // Advance 61 seconds (next minute, same UTC day): 3rd daily write succeeds, 4th trips daily fuse!
+    now = new Date("2027-01-02T08:01:01.000Z");
+    const thirdDaily = await handlePulseRequest(
+      postPulse(
+        validPayload({ installId: "f47ac10b-58cc-4372-a567-0e02b2c3d403" }),
+        "192.0.2.3",
+      ),
+      env,
+      { now: () => now, writeFuse: fuse },
+    );
+    expect(await thirdDaily.json()).toEqual({ ok: true });
+
+    // Even in another minute on the same UTC day, daily cap = 3 blocks with 0 D1 calls
+    now = new Date("2027-01-02T09:05:00.000Z");
+    resetStats();
+    const dayThrottled = await handlePulseRequest(
+      postPulse(
+        validPayload({ installId: "f47ac10b-58cc-4372-a567-0e02b2c3d404" }),
+        "192.0.2.4",
+      ),
+      env,
+      { now: () => now, writeFuse: fuse },
+    );
+    expect(await dayThrottled.json()).toEqual({ ok: true, throttled: true });
+    expect(stats.totalCalls).toBe(0);
+    expect(stats.batchCalls).toBe(0);
+
+    // Next UTC day resets daily counter
+    now = new Date("2027-01-03T00:00:05.000Z");
+    const nextDayOk = await handlePulseRequest(
+      postPulse(
+        validPayload({
+          installId: "f47ac10b-58cc-4372-a567-0e02b2c3d405",
+          day: "2027-01-03",
+        }),
+        "192.0.2.5",
+      ),
+      env,
+      { now: () => now, writeFuse: fuse },
+    );
+    expect(await nextDayOk.json()).toEqual({ ok: true });
   });
 
   it("rejects unknown fields, preview placeholder UUID, free-text error strings, unsorted drives, and out-of-window days with 400", async () => {
@@ -413,11 +615,10 @@ describe("POST /v1/pulse — idempotent D1 upserts, zero SELECTs, and 4 billing 
   });
 });
 
-describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention sweep", () => {
+describe("Admin auth (timingSafeEqual), cumulative monotonic 7-step funnel math, and 90-day retention sweep", () => {
   it("enforces constant-time Bearer auth (empty secret, wrong length, 1-bit flip all 401) and serves unlocked shell vs JSON/SSR HTML", async () => {
     const fx = freshFixture("correct-horse-battery-staple");
 
-    // Empty secret fails closed
     const noSecretRes = await handlePulseRequest(
       new Request("https://pulse.mediaryscout.app/v1/admin/overview", {
         headers: { Authorization: "Bearer " },
@@ -426,7 +627,6 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
     );
     expect(noSecretRes.status).toBe(401);
 
-    // Wrong length & 1-char flip fail with 401
     for (const badAuth of [
       "Bearer short",
       "Bearer correct-horse-battery-staplX",
@@ -447,7 +647,6 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
       expect(r2.status).toBe(401);
     }
 
-    // Browser visiting /admin without Authorization gets zero-data unlock shell with noindex
     const shellRes = await fx.send(
       new Request("https://pulse.mediaryscout.app/admin", {
         headers: { Accept: "text/html" },
@@ -458,17 +657,22 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
     expect(shellHtml).toContain('content="noindex, nofollow, noarchive"');
     expect(shellHtml).toContain("const INITIAL = null;");
 
-    // Non-HTML request to / without Authorization gets 401
     const curlUnauth = await fx.send(new Request("https://pulse.mediaryscout.app/"));
     expect(curlUnauth.status).toBe(401);
   });
 
-  it("computes accurate 7-step activation funnel percentages, pikpak drive penetration, and error blast radius", async () => {
+  it("computes monotonically non-increasing cumulative 7-step funnel (0 <= pctOfPrevious <= 100) even with non-intersecting installs", async () => {
     const fx = freshFixture("admin-tok");
 
-    // Seed 2 distinct opt-in installs across yesterday & today
-    const installA = "11111111-1111-4111-8111-111111111111"; // full funnel including pikpak
-    const installB = "22222222-2222-4222-8222-222222222222"; // fresh install: drive connected only, no search/llm/library
+    // Seed 3 distinct opt-in installs:
+    // - Install A: full 7-step funnel completed
+    // - Install B: drive connected ONLY (no search, no LLM, no library)
+    // - Install C: NON-INTERSECTING install (configured custom LLM & library via factory free-preset without search connector,
+    //              and played an existing file without 24h acquisition!). Under independent sums this used to make
+    //              llm_configured > search_configured (pctOfPrevious > 100%), which cumulative intersection prevents!
+    const installA = "11111111-1111-4111-8111-111111111111";
+    const installB = "22222222-2222-4222-8222-222222222222";
+    const installC = "44444444-4444-4444-8444-444444444444";
 
     fx.setNow("2027-01-01T12:00:00.000Z");
     await fx.send(
@@ -525,6 +729,34 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
       ),
     );
 
+    await fx.send(
+      postPulse(
+        validPayload({
+          installId: installC,
+          day: "2027-01-02",
+          appVersion: "v2027.01.02",
+          platform: "macos",
+          arch: "arm64",
+          funnel: {
+            driveProviders: ["quark"],
+            hasSearchConnector: false, // skipped step 3!
+            hasLlmConfigured: true,
+            hasSubtitleKey: true,
+            libraryTitlesBucket: "1-5",
+            trackedSeasonsBucket: "1-5",
+            virtualEmbyEnabled: false,
+            remoteAccessMode: "none",
+            lanAuthEnabled: false,
+            syncRole: "viewer",
+            playbackSucceeded24h: true,
+            acquisitionSucceeded24h: false,
+          },
+          errors: [],
+        }),
+        "198.51.100.23",
+      ),
+    );
+
     const overviewRes = await fx.send(
       new Request("https://pulse.mediaryscout.app/v1/admin/overview?days=7", {
         headers: { Authorization: "Bearer admin-tok" },
@@ -534,26 +766,35 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
     const report = (await overviewRes.json()) as AdminOverviewReport;
 
     expect(report.summary).toEqual({
-      activeInstalls: 2,
-      dauToday: 1,
+      activeInstalls: 3,
+      dauToday: 2,
       dauYesterday: 1,
     });
-    expect(report.funnel.map((f: { step: string; installs: number; pctOfTotal: number }) => [
-      f.step,
-      f.installs,
-      f.pctOfTotal,
-    ])).toEqual([
-      ["active_opt_in", 2, 100],
-      ["drive_connected", 2, 100],
-      ["search_configured", 1, 50],
-      ["llm_configured", 1, 50],
-      ["library_populated", 1, 50],
-      ["acquisition_succeeded", 1, 50],
-      ["playback_succeeded", 1, 50],
+    expect(
+      report.funnel.map((f) => [f.step, f.installs, f.pctOfTotal, f.pctOfPrevious]),
+    ).toEqual([
+      ["active_opt_in", 3, 100, 100],
+      ["drive_connected", 3, 100, 100],
+      ["search_configured", 1, 33.3, 33.3],
+      ["llm_configured", 1, 33.3, 100],
+      ["library_populated", 1, 33.3, 100],
+      ["acquisition_succeeded", 1, 33.3, 100],
+      ["playback_succeeded", 1, 33.3, 100],
     ]);
+    for (let idx = 1; idx < report.funnel.length; idx += 1) {
+      expect(report.funnel[idx]!.installs).toBeLessThanOrEqual(report.funnel[idx - 1]!.installs);
+      expect(report.funnel[idx]!.pctOfPrevious).toBeGreaterThanOrEqual(0);
+      expect(report.funnel[idx]!.pctOfPrevious).toBeLessThanOrEqual(100);
+    }
+
+    // Independent feature adoption still reflects Install C's subtitle key & tracked seasons!
+    expect(report.featureAdoption.subtitleKeyConfigured).toEqual({ installs: 2, pct: 66.7 });
+    expect(report.featureAdoption.trackedSeasonsActive).toEqual({ installs: 2, pct: 66.7 });
+
     expect(report.drives).toEqual([
-      { provider: "pikpak", installs: 2, pct: 100 },
-      { provider: "pan115", installs: 1, pct: 50 },
+      { provider: "pikpak", installs: 2, pct: 66.7 },
+      { provider: "pan115", installs: 1, pct: 33.3 },
+      { provider: "quark", installs: 1, pct: 33.3 },
     ]);
     expect(report.topErrors).toEqual([
       {
@@ -564,7 +805,6 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
       },
     ]);
 
-    // Curl on root `/` with Bearer token returns the same JSON directly
     const rootCurl = await fx.send(
       new Request("https://pulse.mediaryscout.app/?days=30", {
         headers: { Authorization: "Bearer admin-tok", Accept: "*/*" },
@@ -576,7 +816,6 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
 
   it("prunes rows strictly older than 90 UTC days during scheduled() retention sweep", async () => {
     const fx = freshFixture();
-    // Insert an old row directly at 91 days before 2027-01-02 -> 2026-10-03, and a boundary row at 90 days -> 2026-10-04
     const id = "33333333-3333-4333-8333-333333333333";
     for (const day of ["2026-10-03", "2026-10-04"]) {
       fx.sqlite
@@ -624,7 +863,6 @@ describe("Admin auth (timingSafeEqual), 7-step funnel math, and 90-day retention
     ).map((r) => r.day);
     expect(remainingErrorDays).toEqual(["2026-10-04"]);
 
-    // Verify runPulseRetentionSweep return metrics too
     const sweep2 = await runPulseRetentionSweep(fx.env, new Date("2027-01-03T04:15:00.000Z"));
     expect(sweep2).toEqual({
       cutoffDay: "2026-10-05",

@@ -92,8 +92,14 @@ function roundPct(numerator: number, denominator: number): number {
 export function createD1PulseDb(d1: D1Database): PulseDb {
   return {
     async upsertDailyPulseBatch(payload, nowIso) {
-      // HARD CIRCUIT BREAKER: ZERO `SELECT` queries on D1 during POST /v1/pulse.
-      // Single atomic d1.batch([...]) RTT using primary-key UPSERTs only.
+      // Single atomic d1.batch([...]) RTT (0 standalone pre-read RTTs):
+      // - Flushes #1..#24 result in `flush_count` 1..24 and update parent + child tables atomically.
+      // - Flush #25 transitions `flush_count` from 24 -> sentinel 25 while keeping EVERY business
+      //   column on `daily_pulses` unchanged, and every child statement predicates on
+      //   `flush_count <= 24` so `daily_pulse_drives` and `daily_error_counts` remain 100% untouched.
+      // - Flushes #26+ match `WHERE daily_pulses.flush_count <= 24` as false (0 changes on parent
+      //   AND 0 changes on child tables).
+      const cap = MAX_DAILY_PULSE_UPDATES_PER_INSTALL;
       const statements: D1PreparedStatement[] = [
         d1
           .prepare(
@@ -106,24 +112,24 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
               flush_count, first_seen_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT (install_id, day) DO UPDATE SET
-              app_version = excluded.app_version,
-              platform = excluded.platform,
-              arch = excluded.arch,
-              drive_count = excluded.drive_count,
-              has_search_connector = excluded.has_search_connector,
-              has_llm_configured = excluded.has_llm_configured,
-              has_subtitle_key = excluded.has_subtitle_key,
-              library_titles_bucket = excluded.library_titles_bucket,
-              tracked_seasons_bucket = excluded.tracked_seasons_bucket,
-              virtual_emby_enabled = excluded.virtual_emby_enabled,
-              remote_access_mode = excluded.remote_access_mode,
-              lan_auth_enabled = excluded.lan_auth_enabled,
-              sync_role = excluded.sync_role,
-              playback_succeeded_24h = MAX(daily_pulses.playback_succeeded_24h, excluded.playback_succeeded_24h),
-              acquisition_succeeded_24h = MAX(daily_pulses.acquisition_succeeded_24h, excluded.acquisition_succeeded_24h),
-              flush_count = daily_pulses.flush_count + 1,
-              updated_at = excluded.updated_at
-            WHERE daily_pulses.flush_count < ?`,
+              app_version = CASE WHEN daily_pulses.flush_count < ? THEN excluded.app_version ELSE daily_pulses.app_version END,
+              platform = CASE WHEN daily_pulses.flush_count < ? THEN excluded.platform ELSE daily_pulses.platform END,
+              arch = CASE WHEN daily_pulses.flush_count < ? THEN excluded.arch ELSE daily_pulses.arch END,
+              drive_count = CASE WHEN daily_pulses.flush_count < ? THEN excluded.drive_count ELSE daily_pulses.drive_count END,
+              has_search_connector = CASE WHEN daily_pulses.flush_count < ? THEN excluded.has_search_connector ELSE daily_pulses.has_search_connector END,
+              has_llm_configured = CASE WHEN daily_pulses.flush_count < ? THEN excluded.has_llm_configured ELSE daily_pulses.has_llm_configured END,
+              has_subtitle_key = CASE WHEN daily_pulses.flush_count < ? THEN excluded.has_subtitle_key ELSE daily_pulses.has_subtitle_key END,
+              library_titles_bucket = CASE WHEN daily_pulses.flush_count < ? THEN excluded.library_titles_bucket ELSE daily_pulses.library_titles_bucket END,
+              tracked_seasons_bucket = CASE WHEN daily_pulses.flush_count < ? THEN excluded.tracked_seasons_bucket ELSE daily_pulses.tracked_seasons_bucket END,
+              virtual_emby_enabled = CASE WHEN daily_pulses.flush_count < ? THEN excluded.virtual_emby_enabled ELSE daily_pulses.virtual_emby_enabled END,
+              remote_access_mode = CASE WHEN daily_pulses.flush_count < ? THEN excluded.remote_access_mode ELSE daily_pulses.remote_access_mode END,
+              lan_auth_enabled = CASE WHEN daily_pulses.flush_count < ? THEN excluded.lan_auth_enabled ELSE daily_pulses.lan_auth_enabled END,
+              sync_role = CASE WHEN daily_pulses.flush_count < ? THEN excluded.sync_role ELSE daily_pulses.sync_role END,
+              playback_succeeded_24h = CASE WHEN daily_pulses.flush_count < ? THEN MAX(daily_pulses.playback_succeeded_24h, excluded.playback_succeeded_24h) ELSE daily_pulses.playback_succeeded_24h END,
+              acquisition_succeeded_24h = CASE WHEN daily_pulses.flush_count < ? THEN MAX(daily_pulses.acquisition_succeeded_24h, excluded.acquisition_succeeded_24h) ELSE daily_pulses.acquisition_succeeded_24h END,
+              updated_at = CASE WHEN daily_pulses.flush_count < ? THEN excluded.updated_at ELSE daily_pulses.updated_at END,
+              flush_count = daily_pulses.flush_count + 1
+            WHERE daily_pulses.flush_count <= ?`,
           )
           .bind(
             payload.installId,
@@ -146,20 +152,43 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
             payload.funnel.acquisitionSucceeded24h ? 1 : 0,
             nowIso,
             nowIso,
-            MAX_DAILY_PULSE_UPDATES_PER_INSTALL,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
+            cap,
           ),
         d1
-          .prepare(`DELETE FROM daily_pulse_drives WHERE day = ? AND install_id = ?`)
-          .bind(payload.day, payload.installId),
+          .prepare(
+            `DELETE FROM daily_pulse_drives
+             WHERE day = ? AND install_id = ?
+               AND (SELECT flush_count FROM daily_pulses WHERE install_id = ? AND day = ?) <= ?`,
+          )
+          .bind(payload.day, payload.installId, payload.installId, payload.day, cap),
       ];
 
       for (const provider of payload.funnel.driveProviders) {
         statements.push(
           d1
             .prepare(
-              `INSERT OR IGNORE INTO daily_pulse_drives (day, install_id, provider) VALUES (?, ?, ?)`,
+              `INSERT OR IGNORE INTO daily_pulse_drives (day, install_id, provider)
+               SELECT ?, ?, ?
+               FROM daily_pulses
+               WHERE install_id = ? AND day = ? AND flush_count <= ?`,
             )
-            .bind(payload.day, payload.installId, provider),
+            .bind(payload.day, payload.installId, provider, payload.installId, payload.day, cap),
         );
       }
 
@@ -168,18 +197,42 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
           d1
             .prepare(
               `INSERT INTO daily_error_counts (day, subsystem, code, install_id, count, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+               SELECT ?, ?, ?, ?, ?, ?
+               FROM daily_pulses
+               WHERE install_id = ? AND day = ? AND flush_count <= ?
                ON CONFLICT (day, subsystem, code, install_id) DO UPDATE SET
                  count = MAX(daily_error_counts.count, excluded.count),
                  updated_at = excluded.updated_at`,
             )
-            .bind(payload.day, err.subsystem, err.code, payload.installId, err.count, nowIso),
+            .bind(
+              payload.day,
+              err.subsystem,
+              err.code,
+              payload.installId,
+              err.count,
+              nowIso,
+              payload.installId,
+              payload.day,
+              cap,
+            ),
         );
       }
 
+      // Final PK lookup inside the SAME d1.batch transaction reads the post-upsert `flush_count`
+      // without adding any extra round-trip: `<= 24` means accepted, `> 24` (25) means throttled.
+      statements.push(
+        d1
+          .prepare(`SELECT flush_count FROM daily_pulses WHERE install_id = ? AND day = ?`)
+          .bind(payload.installId, payload.day),
+      );
+
       const results = await d1.batch(statements);
       const pulseChanges = results[0]?.meta?.changes ?? 1;
-      return { throttledByDailyCap: pulseChanges === 0 };
+      const checkRows = results.at(-1)?.results as Array<{ flush_count?: unknown }> | undefined;
+      const postFlushCount = Number(checkRows?.[0]?.flush_count ?? 0);
+      const throttledByDailyCap =
+        pulseChanges === 0 || (Number.isFinite(postFlushCount) && postFlushCount > cap);
+      return { throttledByDailyCap };
     },
 
     async queryAdminOverview(days, todayDay, nowIso) {
@@ -207,12 +260,12 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
           .prepare(
             `SELECT
               COUNT(*) AS activeInstalls,
-              COALESCE(SUM(driveConnected), 0) AS driveConnected,
-              COALESCE(SUM(searchConfigured), 0) AS searchConfigured,
-              COALESCE(SUM(llmConfigured), 0) AS llmConfigured,
-              COALESCE(SUM(libraryPopulated), 0) AS libraryPopulated,
-              COALESCE(SUM(acquisitionSucceeded), 0) AS acquisitionSucceeded,
-              COALESCE(SUM(playbackSucceeded), 0) AS playbackSucceeded,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 THEN 1 ELSE 0 END), 0) AS stepDriveConnected,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 AND searchConfigured = 1 THEN 1 ELSE 0 END), 0) AS stepSearchConfigured,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 AND searchConfigured = 1 AND llmConfigured = 1 THEN 1 ELSE 0 END), 0) AS stepLlmConfigured,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 AND searchConfigured = 1 AND llmConfigured = 1 AND libraryPopulated = 1 THEN 1 ELSE 0 END), 0) AS stepLibraryPopulated,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 AND searchConfigured = 1 AND llmConfigured = 1 AND libraryPopulated = 1 AND acquisitionSucceeded = 1 THEN 1 ELSE 0 END), 0) AS stepAcquisitionSucceeded,
+              COALESCE(SUM(CASE WHEN driveConnected = 1 AND searchConfigured = 1 AND llmConfigured = 1 AND libraryPopulated = 1 AND acquisitionSucceeded = 1 AND playbackSucceeded = 1 THEN 1 ELSE 0 END), 0) AS stepPlaybackSucceeded,
               COALESCE(SUM(trackedSeasonsActive), 0) AS trackedSeasonsActive,
               COALESCE(SUM(virtualEmbyEnabled), 0) AS virtualEmbyEnabled,
               COALESCE(SUM(subtitleKeyConfigured), 0) AS subtitleKeyConfigured,
@@ -238,12 +291,12 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
           .bind(sinceDay, todayDay)
           .first<{
             activeInstalls: number;
-            driveConnected: number;
-            searchConfigured: number;
-            llmConfigured: number;
-            libraryPopulated: number;
-            acquisitionSucceeded: number;
-            playbackSucceeded: number;
+            stepDriveConnected: number;
+            stepSearchConfigured: number;
+            stepLlmConfigured: number;
+            stepLibraryPopulated: number;
+            stepAcquisitionSucceeded: number;
+            stepPlaybackSucceeded: number;
             trackedSeasonsActive: number;
             virtualEmbyEnabled: number;
             subtitleKeyConfigured: number;
@@ -314,12 +367,12 @@ export function createD1PulseDb(d1: D1Database): PulseDb {
         installs: number;
       }> = [
         { step: "active_opt_in", label: "活跃匿名诊断实例", installs: activeInstalls },
-        { step: "drive_connected", label: "已连接至少 1 个网盘", installs: Number(funnelRow?.driveConnected ?? 0) },
-        { step: "search_configured", label: "已配置搜索连接器或 Prowlarr", installs: Number(funnelRow?.searchConfigured ?? 0) },
-        { step: "llm_configured", label: "已配置自有大模型", installs: Number(funnelRow?.llmConfigured ?? 0) },
-        { step: "library_populated", label: "片库已有入库作品", installs: Number(funnelRow?.libraryPopulated ?? 0) },
-        { step: "acquisition_succeeded", label: "24h 内成功获取过影片", installs: Number(funnelRow?.acquisitionSucceeded ?? 0) },
-        { step: "playback_succeeded", label: "24h 内成功播放过影片", installs: Number(funnelRow?.playbackSucceeded ?? 0) },
+        { step: "drive_connected", label: "已连接至少 1 个网盘", installs: Number(funnelRow?.stepDriveConnected ?? 0) },
+        { step: "search_configured", label: "已配置搜索连接器或 Prowlarr", installs: Number(funnelRow?.stepSearchConfigured ?? 0) },
+        { step: "llm_configured", label: "已配置自有大模型", installs: Number(funnelRow?.stepLlmConfigured ?? 0) },
+        { step: "library_populated", label: "片库已有入库作品", installs: Number(funnelRow?.stepLibraryPopulated ?? 0) },
+        { step: "acquisition_succeeded", label: "24h 内成功获取过影片", installs: Number(funnelRow?.stepAcquisitionSucceeded ?? 0) },
+        { step: "playback_succeeded", label: "24h 内成功播放过影片", installs: Number(funnelRow?.stepPlaybackSucceeded ?? 0) },
       ];
 
       const funnel: FunnelStepMetric[] = rawSteps.map((item, idx) => {

@@ -33,6 +33,7 @@ import {
 } from "./pulse";
 import {
   isPulseDriveProvider,
+  SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT,
   type SanitizedSupportBundleV1,
 } from "./pulse-schema";
 
@@ -157,7 +158,11 @@ export async function buildSanitizedSupportBundle(
     readConnectorBindings(repo, accountId).catch(() => []),
     getAssrtToken(settings),
     getSubdlApiKey(settings),
-    repo.listWorkflowRunActivity({ accountId, finishedSince: sevenDaysAgoIso, limit: 200 }),
+    repo.listWorkflowRunActivity({
+      accountId,
+      finishedSince: sevenDaysAgoIso,
+      limit: SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT + 1,
+    }),
   ]);
 
   const drives: SanitizedSupportBundleV1["drives"] = [];
@@ -232,9 +237,13 @@ export async function buildSanitizedSupportBundle(
     },
   );
 
+  const truncated = runs7d.length > SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT;
+  const sampledRuns7d = truncated
+    ? runs7d.slice(0, SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT)
+    : runs7d;
   let activeCount = 0;
   const runBuckets = new Map<string, { kind: AllowedWorkflowKind; status: AllowedWorkflowStatus; count: number }>();
-  for (const entry of runs7d) {
+  for (const entry of sampledRuns7d) {
     const kind = entry.workflowRun.kind;
     const status = entry.workflowRun.status;
     if (status === "queued" || status === "running") {
@@ -324,6 +333,8 @@ export async function buildSanitizedSupportBundle(
     },
     workflowsLast7d: {
       windowDays: 7,
+      sampleLimit: SUPPORT_BUNDLE_WORKFLOW_SAMPLE_LIMIT,
+      truncated,
       activeCount,
       countsByKindAndStatus,
       todayDiagnosticErrors: getTodayDiagnosticErrors(now, env),
