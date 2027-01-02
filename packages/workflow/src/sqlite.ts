@@ -2588,7 +2588,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       const s = change.replacement;
       if (s) this.db.prepare(
         "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry) VALUES (?,?,?,?,?,?,?)",
-      ).run(s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice, s.remoteOrigin, s.remoteEntry);
+      ).run(s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice ?? null, s.remoteOrigin ?? null, s.remoteEntry ?? null);
       return true;
     })();
   }

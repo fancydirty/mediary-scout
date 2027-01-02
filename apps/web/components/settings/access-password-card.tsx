@@ -138,7 +138,7 @@ export function AccessPasswordCard(props: PasswordProps) {
     <Row id="access-password" openOnHash icon={LockKeyhole} name="访问密码与浏览器" hint="首次设置请使用本机、局域网或 Tailscale" onClick={() => setOpen(true)}>
       <State tone={badge.tone}>{badge.label}</State>
     </Row>
-    {open && <SettingsDialog title="访问密码" body="OpenTunnel 与自建反代共用实例访问密码。" onClose={() => setOpen(false)}
+    {open && <SettingsDialog title="访问密码" body="局域网验证、OpenTunnel 与自建反代共用实例访问密码。" onClose={() => setOpen(false)}
       className="service-dialog" footer={<Button onClick={() => setOpen(false)}>完成</Button>}>
       <AccessPasswordPanel {...props} />
     </SettingsDialog>}

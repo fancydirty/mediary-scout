@@ -11,3 +11,11 @@ export async function guardQrCreation(request: Request) {
   }
   return null;
 }
+
+export async function guardQrRead(request: Request) {
+  if (isDemoMode()) return NextResponse.json({ ok: false, error: "演示站只读" }, { status: 403 });
+  if (await getCurrentAccountId(request.headers) === UNAUTHENTICATED_ACCOUNT_ID) {
+    return NextResponse.json({ ok: false, error: "未登录" }, { status: 401 });
+  }
+  return null;
+}

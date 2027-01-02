@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
+import { useRouter } from "../lib/use-router";
 import { MediaryWordmark } from "./mediary-brand";
 import { Button } from "./ui/button";
 
@@ -16,6 +17,11 @@ let mountedSessionKey: string | null = null;
 let supersededSessionKey: string | null = null;
 let supersededTimer: ReturnType<typeof setTimeout> | undefined;
 
+type TransitionMessage = {
+  kind: "pause" | "commit" | "resume" | "expire";
+  supersededKey?: string | null;
+};
+
 function clearSupersededSession() {
   supersededSessionKey = null;
   if (supersededTimer !== undefined) {
@@ -24,38 +30,53 @@ function clearSupersededSession() {
   }
 }
 
-function notifyTransition(kind: "pause" | "resume" | "expire") {
+function holdSupersededSession(key: string) {
+  clearSupersededSession();
+  supersededSessionKey = key;
+  supersededTimer = setTimeout(() => {
+    clearSupersededSession();
+    notifyTransition({ kind: "expire" });
+  }, SESSION_TRANSITION_TIMEOUT_MS);
+}
+
+function notifyTransition(detail: TransitionMessage, broadcast = false) {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(transitionSignal, { detail: kind }));
+    window.dispatchEvent(new CustomEvent(transitionSignal, { detail }));
+  }
+  if (broadcast && typeof BroadcastChannel === "function") {
+    try {
+      const ch = new BroadcastChannel(transitionSignal);
+      ch.postMessage(detail);
+      ch.close();
+    } catch { /* BroadcastChannel optional */ }
   }
 }
 
 export function beginBrowserSessionTransition() {
   let ended = false;
+  const targetKey = mountedSessionKey;
   inFlightTransitions += 1;
-  notifyTransition("pause");
+  notifyTransition({ kind: "pause", supersededKey: targetKey }, true);
   return {
     commit() {
       if (ended) return;
       ended = true;
       inFlightTransitions = Math.max(0, inFlightTransitions - 1);
-      if (mountedSessionKey) {
-        clearSupersededSession();
-        supersededSessionKey = mountedSessionKey;
-        supersededTimer = setTimeout(() => {
-          clearSupersededSession();
-          notifyTransition("expire");
-        }, SESSION_TRANSITION_TIMEOUT_MS);
-        notifyTransition("pause");
+      if (targetKey) {
+        holdSupersededSession(targetKey);
+        notifyTransition({ kind: "commit", supersededKey: targetKey }, true);
       } else {
-        notifyTransition("resume");
+        notifyTransition({ kind: "resume", supersededKey: null }, true);
       }
     },
     abort() {
       if (ended) return;
       ended = true;
       inFlightTransitions = Math.max(0, inFlightTransitions - 1);
-      notifyTransition(inFlightTransitions > 0 || supersededSessionKey !== null ? "pause" : "resume");
+      notifyTransition(
+        { kind: inFlightTransitions > 0 || supersededSessionKey !== null ? "pause" : "resume", supersededKey: targetKey },
+        true,
+      );
     },
   };
 }
@@ -80,6 +101,9 @@ export function lockBrowser(alreadyRevoked = false) {
 // The public fingerprint identifies a login without passing the cookie or session ID to JS.
 export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: string | null; expiresAt: string | null; children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>("open");
+  const router = useRouter();
+  const routerRef = useRef(router);
+  routerRef.current = router;
   const verify = useRef<() => void>(() => {});
   const hiddenPortalsRef = useRef<Array<{ el: HTMLElement; hidden: boolean; inert: boolean; ariaHidden: string | null }>>([]);
   useEffect(() => {
@@ -105,7 +129,8 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     if (supersededSessionKey !== null && supersededSessionKey !== sessionKey) {
       clearSupersededSession();
     }
-    const isTransitionPaused = () => inFlightTransitions > 0 || supersededSessionKey === sessionKey;
+    let remoteInFlight = false;
+    const isTransitionPaused = () => remoteInFlight || inFlightTransitions > 0 || supersededSessionKey === sessionKey;
     let generation = 0;
     let locking = false;
     let settled = false;
@@ -215,17 +240,44 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
     }
     verify.current = () => { void check(); };
     const onLock = (event: Event) => { void lock(event); };
-    const onTransition = (event: Event) => {
-      const kind = (event as CustomEvent<"pause" | "resume" | "expire">).detail;
-      if (kind === "pause" || isTransitionPaused()) {
+    const transitionChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(transitionSignal) : null;
+    const handleTransition = (msg: TransitionMessage | undefined, fromPeerTab: boolean) => {
+      if (!msg) return;
+      if (fromPeerTab) {
+        if (msg.kind === "pause" && (!msg.supersededKey || msg.supersededKey === sessionKey)) {
+          remoteInFlight = true;
+          ++generation;
+          delete document.documentElement.dataset.browserHidden;
+          return;
+        }
+        if (msg.kind === "commit" && msg.supersededKey === sessionKey) {
+          remoteInFlight = false;
+          holdSupersededSession(sessionKey);
+          ++generation;
+          delete document.documentElement.dataset.browserHidden;
+          routerRef.current.refresh();
+          return;
+        }
+        if (msg.kind === "resume") {
+          remoteInFlight = false;
+          return;
+        }
+      }
+      if (msg.kind === "pause" || msg.kind === "commit" || isTransitionPaused()) {
         ++generation;
         delete document.documentElement.dataset.browserHidden;
         return;
       }
-      if (kind === "expire" && !locking && !disposed && !document.hidden) {
+      if (msg.kind === "expire" && !locking && !disposed && !document.hidden) {
         void check(false);
       }
     };
+    const onTransition = (event: Event) => {
+      handleTransition((event as CustomEvent<TransitionMessage>).detail, false);
+    };
+    if (transitionChannel) {
+      transitionChannel.onmessage = (event) => handleTransition(event.data as TransitionMessage, true);
+    }
     const receive = (next: unknown) => {
       if (next === "locking" || next === "retry" || next === "locked") apply(next);
     };
@@ -259,6 +311,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       if (mountedSessionKey === sessionKey) mountedSessionKey = null;
       clearWatchdog();
       channel?.close();
+      transitionChannel?.close();
       clearInterval(timer);
       clearTimeout(expiry);
       window.removeEventListener(signal, onLock);

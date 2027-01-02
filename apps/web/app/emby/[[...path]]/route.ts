@@ -10,7 +10,7 @@ import {
   type VirtualEmbyLoginThrottle,
 } from "@media-track/workflow";
 import {
-  buildThrottleKey,
+  buildBrowserThrottleKey,
   checkLoginAllowed,
   recordLoginFailure,
   recordLoginSuccess,
@@ -142,9 +142,9 @@ async function parseRequestBody(request: NextRequest): Promise<unknown> {
 }
 
 const embyLoginThrottle: VirtualEmbyLoginThrottle = {
-  check: (headers, username) => checkLoginAllowed(buildThrottleKey(headers, username), Date.now()),
-  recordFailure: (headers, username) => recordLoginFailure(buildThrottleKey(headers, username), Date.now()),
-  recordSuccess: (headers, username) => recordLoginSuccess(buildThrottleKey(headers, username)),
+  check: (headers) => checkLoginAllowed(buildBrowserThrottleKey(headers, ""), Date.now()),
+  recordFailure: (headers) => recordLoginFailure(buildBrowserThrottleKey(headers, ""), Date.now()),
+  recordSuccess: (headers) => recordLoginSuccess(buildBrowserThrottleKey(headers, "")),
 };
 
 async function dispatch(

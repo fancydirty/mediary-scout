@@ -1,5 +1,6 @@
 
 import { isRemoteRequest, REMOTE_INGRESS_HEADER } from "./request-boundary";
+import { verifiedTailnet } from "./tailnet-media";
 
 /**
  * 登录限流（暴力破解防护）。单进程自托管，用进程内 Map 即可——无需 DB、天然可测。
@@ -234,6 +235,7 @@ export function buildBrowserThrottleKey(
   identity = "",
 ): string {
   const user = boundedPart(identity.trim());
+  if (verifiedTailnet(headers)) return `${user}|tailscale`;
   if (!isRemoteRequest(headers)) return `${user}|lan`;
   if (headers.get(REMOTE_INGRESS_HEADER) === "proxy") return `${user}|proxy`;
   const cfIp = headers.get("cf-connecting-ip")?.trim();

@@ -76,7 +76,7 @@ export async function POST(request: NextRequest) {
     return fail(CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE, 409);
   }
   if (toggle && !state) return fail("请先设置访问密码。", 409);
-  if (toggle && process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH === "1") return fail("已由环境变量强制开启。", 409);
+  if (toggle && process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH?.trim() === "1") return fail("已由环境变量强制开启。", 409);
   if (state && !body.currentPassword) return fail("请输入当前访问密码。", 401);
   try {
     const verified = state && body.currentPassword

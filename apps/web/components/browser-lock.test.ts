@@ -35,6 +35,9 @@ vi.mock("react", async (load) => ({
   },
 }));
 
+const routerRefresh = vi.fn();
+vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: routerRefresh }) }));
+
 import {
   _resetBrowserLockTransitionsForTest,
   beginBrowserSessionTransition,
@@ -155,6 +158,7 @@ function findButton(node: ReactNode, label: string): (() => void) | null {
 describe("BrowserLock", () => {
   beforeEach(() => {
     FakeChannel.instances = [];
+    routerRefresh.mockReset();
     vi.useFakeTimers();
   });
   afterEach(() => {
@@ -174,15 +178,15 @@ describe("BrowserLock", () => {
     const network = vi.fn();
     vi.stubGlobal("fetch", network);
     expect(findChildWrapper(render(null, null, draft))?.props.children).toBe(draft);
-    expect(FakeChannel.instances).toHaveLength(0);
+    expect(FakeChannel.instances.filter(c => c.name.startsWith("mediary:browser-lock:"))).toHaveLength(0);
     vi.advanceTimersByTime(60_000);
     expect(network).not.toHaveBeenCalled();
     expect(findChildWrapper(render("key", new Date(Date.now() + 3600_000).toISOString(), draft))?.props.children).toBe(draft);
-    expect(FakeChannel.instances).toHaveLength(1);
+    expect(FakeChannel.instances.filter(c => c.name.startsWith("mediary:browser-lock:"))).toHaveLength(1);
     render(null, null, draft);
     win.dispatchEvent(new Event("pagehide"));
     expect(doc.documentElement.dataset.browserHidden).toBeUndefined();
-    expect(FakeChannel.instances[0]?.closed).toBe(true);
+    expect(FakeChannel.instances.every(c => c.closed)).toBe(true);
   });
 
   it("covers a returning tab until the current session is confirmed, even if an old poll succeeds", async () => {
@@ -426,5 +430,23 @@ describe("BrowserLock", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     pendingPolls[2]!(new Response(null, { status: 401 }));
     await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/login?locked=1"));
+  });
+
+  it("notifies sibling tabs via BroadcastChannel to pause old session checks and refresh in place on LAN renewal", () => {
+    const { replace } = setupBrowserEnv();
+    const oldKey = "s".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(oldKey, expires);
+    const peerTransition = new FakeChannel("mediary:browser-session-transition");
+    peerTransition.postMessage({ kind: "pause", supersededKey: oldKey });
+    vi.advanceTimersByTime(60_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    peerTransition.postMessage({ kind: "commit", supersededKey: oldKey });
+    expect(routerRefresh).toHaveBeenCalledTimes(1);
+    expect(replace).not.toHaveBeenCalled();
   });
 });

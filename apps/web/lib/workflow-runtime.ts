@@ -349,7 +349,7 @@ export async function hasLoginPassword(): Promise<LoginPasswordState> {
 
 export async function lanAuthRequired(passwordSet?: LoginPasswordState): Promise<boolean> {
   if (resolveIsDesktop() || passwordSet === false) return false;
-  if (process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH !== "1" &&
+  if (process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH?.trim() !== "1" &&
       await getWorkflowRepository().getSetting(LAN_AUTH_SETTING_KEY) !== "1") return false;
   const state = passwordSet ?? await hasLoginPassword();
   if (state === "unknown") throw new Error("Cannot verify LAN access");

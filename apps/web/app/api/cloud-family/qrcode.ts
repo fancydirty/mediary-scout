@@ -4,7 +4,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } from "@media-track/workflow";
 import type { CloudDriveQrProfile } from "@media-track/workflow";
 import { isDemoMode } from "../../../lib/demo-mode";
-import { guardQrCreation } from "./qrcode-auth";
+import { guardQrCreation, guardQrRead } from "./qrcode-auth";
 import { isSameOriginMutation } from "../../../lib/subtitle-api-auth";
 
 /**
@@ -48,6 +48,8 @@ export function createFamilyQrRoutes(config: FamilyQrRoutesConfig) {
 
     /** GET ?token= — one poll tick. `waiting` | `scanned` | `confirmed` | `expired`. */
     async status(request: NextRequest): Promise<NextResponse> {
+      const denied = await guardQrRead(request);
+      if (denied) return denied;
       const token = request.nextUrl.searchParams.get("token") ?? "";
       if (!token) {
         return NextResponse.json({ ok: false, error: "missing token" }, { status: 400 });

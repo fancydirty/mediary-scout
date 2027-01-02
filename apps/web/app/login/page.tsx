@@ -43,6 +43,7 @@ export default function LoginPage() {
       .then(async res => {
         const data = await res.json();
         if (!res.ok || typeof data.passwordSet !== "boolean") throw Error();
+        if (data.authenticated === true) return location.replace("/");
         const lan = data.remote === false && data.entry === "lan" && data.passwordSet;
         if (data.remote === false && !lan) return location.replace("/");
         setEntry(lan ? "lan" : data.entry === "opentunnel" || data.entry === "proxy" ? data.entry : null);
