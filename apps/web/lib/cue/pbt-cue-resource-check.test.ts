@@ -232,6 +232,15 @@ it("tries the verified original title only on a usable magnet route after a sema
     await drive("pan115");
     await drive("quark");
     const target = { ...movie, originalTitle: "Studio Feature" };
+    await repo.upsertConnectedStorage({ accountId, id: "pp", provider: "pikpak", providerUid: "owner", createdAt,
+      payload: { accessToken: "header." + Buffer.from('{"sub":"owner"}').toString("base64url") + ".test", refreshToken: "private-refresh" } });
+    const pikpak = tools(["[]", "[1]"], [target], target, "pp");
+    const receipt = await pikpak.lookup();
+    expect(receipt).toMatchObject({ status: "found", count: 1 });
+    expect(requested).toEqual([movie.title, target.originalTitle]);
+    expect(state.providerCall.mock.calls.at(-1)?.[1]).toEqual(["pikpak"]);
+    expect(JSON.stringify(receipt)).not.toMatch(/private-index|private-refresh|magnet:/);
+    expect(state.dispatch).not.toHaveBeenCalled();
     await fc.assert(fc.asyncProperty(fc.constantFrom("normal", "empty", "already", "download-only", "auth", "other-drive"), async mode => {
       requested.length = 0;
       type = mode;

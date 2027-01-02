@@ -2,6 +2,27 @@ import { describe, expect, it } from "vitest";
 import { DirectPlayError, resolveDirectLink, type DirectPlayHttp } from "./index.js";
 
 const FILE_ID = "524523266676301530";
+
+describe("portable PikPak direct playback", () => {
+  it.each([200, 401, 404, 409])("only uses a bearer for the links API and leaves refresh to the host (%i)", async status => {
+    const calls: string[] = [];
+    const link = resolveDirectLink({
+      credential: { provider: "pikpak", accessToken: "test", credentialEpoch: 4 }, fileId: FILE_ID,
+      playerUserAgent: "mpv", networkTag: "wifi", onDurableRotation: async () => { throw new Error("no local rotation"); },
+      http: async request => {
+        calls.push(request.url);
+        expect(request.headers.Authorization).toBe("Bearer test");
+        expect(request.credentials).toBe("omit");
+        return { status, headers: new Headers(), text: JSON.stringify(status === 200
+          ? { file_id: FILE_ID, links: [{ kind: "content", url: "https://cdn.example/file" }] }
+          : { error: { code: "not_found" } }) };
+      },
+    });
+    if (status === 200) await expect(link).resolves.toMatchObject({ headers: {}, supportsRedirect: true, url: "https://cdn.example/file" });
+    else await expect(link).rejects.toMatchObject({ code: status === 401 ? "auth" : status === 404 ? "file_not_found" : "protocol" });
+    expect(calls).toEqual(["https://pikpak.ai/api/v1/files/" + FILE_ID + "/links"]);
+  });
+});
 const TIANYI_CREDENTIAL = {
   provider: "tianyi",
   credentialEpoch: 1,

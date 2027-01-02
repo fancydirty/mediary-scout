@@ -1,16 +1,16 @@
-import { SYNC_DRIVE_ALIASES_KEY, hasUsableCredential, syncPortableDriveKey, type ConnectedStorage, type SyncProjectionRow, type WorkflowRepository } from "@media-track/workflow";
+import { SYNC_DRIVE_ALIASES_KEY, hasUsableCredential, parsePikPakUid, syncPortableDriveKey, type ConnectedStorage, type SyncProjectionRow, type WorkflowRepository } from "@media-track/workflow";
 import { driveLogicalKey, sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "@media-track/workflow/sync";
 import type { SyncDriveCredentialMode, SyncDrivePolicyItem } from "../sync-types";
 
 export const DRIVE_MODES_KEY = "sync:v1:drive_modes";
 export const UNSCOPED_DRIVE_KEY = "unscoped:default";
 export type DriveModes = Record<string, SyncDriveCredentialMode>;
-export type DbDriveProvider = "pan115" | "quark" | "uc" | "guangya" | "pan123" | "tianyi";
-const providers: Record<DbDriveProvider, SyncDriveProvider> = { pan115: "115", quark: "quark", uc: "uc", guangya: "guangya", pan123: "123", tianyi: "tianyi" };
+export type DbDriveProvider = "pan115" | "quark" | "uc" | "guangya" | "pan123" | "tianyi" | "pikpak";
+const providers: Record<DbDriveProvider, SyncDriveProvider> = { pan115: "115", quark: "quark", uc: "uc", guangya: "guangya", pan123: "123", tianyi: "tianyi", pikpak: "pikpak" };
 export const toSyncProvider = (provider: string): SyncDriveProvider | undefined => Object.hasOwn(providers, provider) ? providers[provider as DbDriveProvider] : undefined;
 export const toDbProvider = (provider: SyncDriveProvider): DbDriveProvider | undefined => (Object.keys(providers) as DbDriveProvider[]).find(p => providers[p] === provider);
 export const portableDriveKey = syncPortableDriveKey;
-export const isPortableDriveKey = (key: string) => /^(?:115|123|quark|uc|guangya|tianyi):\S(?:.*\S)?$/.test(key);
+export const isPortableDriveKey = (key: string) => /^(?:115|123|quark|uc|guangya|tianyi|pikpak):\S(?:.*\S)?$/.test(key);
 
 export async function driveStorageIdForBinding(repo: WorkflowRepository, accountId: string, provider: string, uid: string, fallback: string) {
   const key = portableDriveKey(provider, uid);
@@ -70,9 +70,11 @@ export function exportDrive(row: SyncProjectionRow, modes: DriveModes): DrivePay
 export function receiveDriveCredential(provider: DbDriveProvider, incoming: DrivePayload, existing: SyncProjectionRow | undefined) {
   const old = objectValue(existing?.payload);
   const localEpoch = credentialEpoch(old, existing ? 1 : 0);
-  if (!incoming.credential || !Number.isSafeInteger(incoming.credentialEpoch) || incoming.credentialEpoch < 0 ||
+  if (toSyncProvider(provider) !== incoming.provider || !incoming.credential || !Number.isSafeInteger(incoming.credentialEpoch) || incoming.credentialEpoch < 0 ||
       (incoming.credentialEpoch < localEpoch && hasUsableCredential(provider, old))) return null;
-  const received = objectValue(sanitizeCredentialForSync(incoming.provider, incoming.credential));
+  let received: Record<string, unknown>;
+  try { received = objectValue(sanitizeCredentialForSync(incoming.provider, incoming.credential)); } catch { return null; }
+  if (provider === "pikpak" && (typeof received.accessToken !== "string" || parsePikPakUid(received.accessToken) !== incoming.providerUid)) return null;
   if (!hasUsableCredential(provider, received)) return null;
   const payload = provider === "tianyi" ? tianyiDurable(received) : received;
   if (provider === "tianyi" && old.accessToken === payload.accessToken && old.sessionKey) {

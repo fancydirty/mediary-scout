@@ -35,12 +35,15 @@ const live = { NODE_ENV: "test", MEDIA_TRACK_WORKFLOW_ADAPTER: "connector" } as 
 const now = "2026-06-01T01:00:00.000Z";
 const accountId = DEFAULT_ACCOUNT_ID;
 
-async function attachDrive(repo: WorkflowRepository, provider: "pan115" | "quark", owner = accountId) {
+async function attachDrive(repo: WorkflowRepository, provider: "pan115" | "quark" | "pikpak", owner = accountId) {
   if (!(await repo.getAccountById(owner))) await repo.createAccount({
     id: owner, username: owner, groupId: null, passwordHash: "unused", isOwner: true, createdAt: now,
   });
   const id = `cs_${owner}_${provider}`;
-  await repo.upsertConnectedStorage({ id, accountId: owner, provider, providerUid: id, payload: { cookie: "session" }, createdAt: now });
+  const payload = provider === "pikpak" ? {
+    accessToken: "header." + Buffer.from(JSON.stringify({ sub: id })).toString("base64url") + ".test", refreshToken: "pair",
+  } : { cookie: "session" };
+  await repo.upsertConnectedStorage({ id, accountId: owner, provider, providerUid: id, payload, createdAt: now });
   return id;
 }
 
@@ -152,18 +155,18 @@ describe("discovery configuration at the queue and provider boundaries", () => {
     expect(await repo.listActiveWorkflowRuns(accountId)).toHaveLength(0);
   });
 
-  it("allows Prowlarr for 115 but not pinned Quark, and excludes frozen 115 from the union", async () => {
+  it.each(["pan115", "pikpak"] as const)("allows Prowlarr for %s, keeps pinned Quark separate and excludes frozen drives", async provider => {
     vi.stubEnv("MEDIA_TRACK_EXA_MCP", "0");
-    const pan = await attachDrive(repo, "pan115");
+    const pan = await attachDrive(repo, provider);
     const quark = await attachDrive(repo, "quark");
     await repo.setAccountSetting(accountId, "prowlarr_base_url", "https://indexer.example");
     await repo.setAccountSetting(accountId, "prowlarr_api_key", "key");
     await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
-    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live, targetStorageProvider: "pan115" })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
+    await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live, targetStorageProvider: provider })).resolves.toEqual({ eligible: true, channels: ["magnet"] });
     await expect(rt.queueCandidateTracking("tmdb_movie_1", quark, accountId)).resolves.toMatchObject({ status: "unsupported", code: "drive_channel_mismatch", message: expect.stringContaining("磁力") });
     await repo.setConnectedStorageStatus(pan, "frozen", "expired", now);
     await expect(rt.resolveDiscoveryEligibility(repo, accountId, { env: live })).resolves.toMatchObject({ eligible: false, code: "drive_channel_mismatch" });
-    expect((await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), "pan115")).constructor.name).toBe("ProwlarrResourceProvider");
+    expect((await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), provider)).constructor.name).toBe("ProwlarrResourceProvider");
     expect(await (await rt.getWorkerResourceProvider(rt.getAccountScopedSettings(accountId), "quark")).search({ keyword: "Movie" })).toMatchObject({ sourceHealth: { errorCode: "NO_SEARCH_SOURCE" } });
   });
 

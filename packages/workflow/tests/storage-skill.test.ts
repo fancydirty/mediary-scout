@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { buildMultiDriveAllocationBlock, getStorageSkill, readSkillSection } from "../src/index.js";
 
 describe("brand-aware storage skill", () => {
+  it("gives PikPak cloud download and cleanup guidance without suggesting share restores", () => {
+    expect(getStorageSkill("pikpak")).toMatch(/PikPak[\s\S]*磁力[\s\S]*inspectStaging[\s\S]*PIKPAK_OFFLINE_CLEANUP_FAILED/);
+  });
   it("getStorageSkill('quark') teaches 转存分享, 无磁力, and fail-loud codes", () => {
     const quark = getStorageSkill("quark");
     expect(quark).toContain("转存分享");
@@ -117,7 +120,7 @@ describe("brand-aware storage skill", () => {
     expect(() => getStorageSkill("baidu")).toThrowError(/unknown storage brand/i);
   });
 
-  it.each(["pan115", "quark", "guangya", "tianyi", "pan123"])(
+  it.each(["pan115", "quark", "guangya", "tianyi", "pan123", "pikpak"])(
     "%s teaches the systemic-block STOP rule (quota/auth = account problem, not a dead link)",
     (brand) => {
       const skill = getStorageSkill(brand);
@@ -138,6 +141,7 @@ describe("brand-aware storage skill", () => {
     expect(readSkillSection("dead-links-black-box", "guangya")).toBe(getStorageSkill("guangya"));
     expect(readSkillSection("dead-links-black-box", "tianyi")).toBe(getStorageSkill("tianyi"));
     expect(readSkillSection("dead-links-black-box", "pan123")).toBe(getStorageSkill("pan123"));
+    expect(readSkillSection("dead-links-black-box", "pikpak")).toBe(getStorageSkill("pikpak"));
     // defaults to 115 when no brand is given (single-user / legacy)
     expect(readSkillSection("dead-links-black-box")).toBe(getStorageSkill("pan115"));
   });

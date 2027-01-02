@@ -183,7 +183,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
       createElement(VirtualEmbyPanel, baseProps({ initialServerUrl: "http://192.168.10.10:3300", isRemote: false })),
     );
     expect(lanHtml).toContain("http://192.168.10.10:3300");
-    expect(lanHtml).toContain("6 类网盘");
+    expect(lanHtml).toContain("7 类网盘");
     expect(lanHtml).toContain('data-endpoint-mode="lan"');
 
     resetHookRuntime();
@@ -196,7 +196,8 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     // Remote CF origin is selected as Public and never mislabeled as LAN
     expect(cfHtml).toContain("https://home.example.com");
     expect(cfHtml).toContain('data-endpoint-mode="public"');
-    expect(cfHtml).toContain("4 类直连网盘");
+    expect(cfHtml).toContain("5 类直连网盘");
+    expect(cfHtml).toContain("PikPak");
   });
 
   it("uses the viewer's route for Tailscale counts and drops a disconnected address", () => {
@@ -219,7 +220,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(removed).not.toContain('data-endpoint-mode="tailscale"');
   });
 
-  it("switches LAN <-> Public coherently (full URL, host/IP, protocol, port, 6-drive vs 4-drive copy) without touching token, backend service, or session permissions", async () => {
+  it("switches LAN <-> Public coherently (full URL, host/IP, protocol, port, 7-drive vs 5-drive copy) without touching token, backend service, or session permissions", async () => {
     vi.stubGlobal("window", { location: { origin: "http://192.168.10.10:3300" }, isSecureContext: true });
     const props = baseProps({
       endpoints: {
@@ -239,7 +240,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(html).toContain(">HTTP<");
     expect(html).toContain(">192.168.10.10<");
     expect(html).toContain(">3300<");
-    expect(html).toContain("全部 6 类网盘");
+    expect(html).toContain("全部 7 类网盘");
     expect(html).not.toContain("历史片源索引");
     expect(html).not.toContain("待补 2 个目录");
 
@@ -268,7 +269,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(html).toContain(">8443<");
     expect(html).toContain("8 部电影 · 3 部剧集（57 集）");
     expect(html).not.toContain("12 部电影");
-    expect(html).toContain("4 类直连网盘");
+    expect(html).toContain("5 类直连网盘");
     expect(html).not.toContain("已复制域名或 IP");
 
     // Copy Public URL and Public domain
@@ -380,7 +381,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(html).toContain(">[fd00::99]<");
     expect(html).toContain(">HTTP<");
     expect(html).toContain(">3300<");
-    expect(html).toContain("全部 6 类网盘");
+    expect(html).toContain("全部 7 类网盘");
 
     // User clicks unconfigured Public tab on pure LAN: shows honest unavailable message without fake URL/copy button
     findControls(tree)
@@ -390,7 +391,7 @@ describe("VirtualEmbyPanel LAN / Public endpoint switcher", () => {
     expect(html).toContain('data-testid="virtual-emby-endpoint-unavailable"');
     expect(html).toContain("公网地址尚未配置或当前未在线");
     expect(html).not.toContain("复制域名或 IP");
-    expect(html).toContain("4 类直连网盘");
+    expect(html).toContain("5 类直连网盘");
   });
 
   it("rejects unsafe protocols, credentials, paths, and public-as-LAN mislabeling in props", () => {

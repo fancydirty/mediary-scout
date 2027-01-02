@@ -1,3 +1,4 @@
+import { parsePikPakUid } from "../pikpak-portable.js";
 import { sanitizeCredentialForSync, type DrivePayload } from "./drive.js";
 import { driveLogicalKey } from "./identity.js";
 import { canonicalJsonStringify } from "./json.js";
@@ -6,6 +7,7 @@ import { authorReplicaRecordInTransaction, type ReplicaStore } from "./replica.j
 export type SyncedDriveCredential = { credentialEpoch: number } & (
   | { provider: "115" | "quark" | "uc"; cookie: string }
   | { provider: "123"; token: string }
+  | { provider: "pikpak"; accessToken: string }
   | { provider: "guangya"; accessToken: string; refreshToken: string; deviceId?: string }
   | { provider: "tianyi"; accessToken: string; refreshToken?: string }
 );
@@ -39,6 +41,12 @@ export function parseSyncedDriveCredential(payload: DrivePayload): SyncedDriveCr
     case "123": {
       const token = credentialString(parsed.token);
       return token ? { ...identity, provider, token } : null;
+    }
+    case "pikpak": {
+      // The host alone consumes the rotating grant. On 401 the player asks
+      // for a newer replica before attempting playback again.
+      const accessToken = credentialString(parsed.accessToken);
+      return accessToken && parsePikPakUid(accessToken) === payload.providerUid ? { ...identity, provider, accessToken } : null;
     }
     case "guangya": case "tianyi": {
       const accessToken = credentialString(parsed.accessToken);

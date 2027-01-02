@@ -1,5 +1,5 @@
 /**
- * Local persistent-volume external subtitle store ("本地持久化卷六盘统一字幕").
+ * Local persistent-volume external subtitle store ("本地持久化卷多盘统一字幕").
  *
  * Replaces cloud-drive offline subtitle tasks across all 6 drives (115 / 夸克 /
  * UC / 光鸭 / 123 / 天翼):

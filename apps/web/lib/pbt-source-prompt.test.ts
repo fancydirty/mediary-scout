@@ -16,6 +16,7 @@ it("offers one version-matched set of install files with no account data or fall
     const prompt = sourceSetupPrompt(repair);
     expect(prompt).toContain("/" + SOURCE_KIT_REVISION + "/docs/agent-setup.md ");
     expect(prompt).toContain("--desktop");
+    expect(prompt).toMatch(/PikPak.*magnet/);
     expect(prompt).not.toMatch(/--ticket|127\.0|localhost|\.env|TOKEN|agent\.json|\/main\//);
   }
 });

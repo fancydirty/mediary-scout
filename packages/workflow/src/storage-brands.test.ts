@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   allowedResourceTypesForKinds,
   brandSupportsProwlarr,
+  brandDiscoveryChannels,
+  allowedResourceTypesForProviders,
   getStorageBrand,
 } from "./storage-brands.js";
 
@@ -31,6 +33,13 @@ describe("allowedResourceTypesForKinds", () => {
 });
 
 describe("STORAGE_BRANDS registry", () => {
+  it("offers PikPak only usable search channels and supports native magnet downloads", () => {
+    expect(brandSupportsProwlarr("pikpak")).toBe(true);
+    expect(getStorageBrand("pikpak")).toMatchObject({ provider: "pikpak", label: "PikPak 网盘",
+      requiredCredentialKeys: ["accessToken", "refreshToken"], authKind: "token", writeScope: "parents", provisionRootId: "" });
+    expect(brandDiscoveryChannels("pikpak")).toEqual(["magnet"]);
+    expect(allowedResourceTypesForProviders(["pikpak"]).allowedTypes).toEqual(["magnet"]);
+  });
   it("registers tianyi as a token-auth share brand with connector-tianyi kind", () => {
     const b = getStorageBrand("tianyi");
     expect(b.label).toBe("天翼云盘");

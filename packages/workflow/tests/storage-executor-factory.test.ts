@@ -11,6 +11,13 @@ import { TianyiStorageExecutor } from "../src/tianyi-storage-executor.js";
 import * as barrel from "../src/index.js";
 
 describe("createExecutorForBrand", () => {
+  it("creates a PikPak Open API executor with its own scope", () => {
+    const executor = createExecutorForBrand({ provider: "pikpak", scopeCids: ["root"],
+      credential: { accessToken: "access", refreshToken: "refresh" } });
+    expect(executor).toBeInstanceOf(barrel.PikPakStorageExecutor);
+    expect(typeof barrel.PikPakClient).toBe("function");
+    expect(typeof barrel.PikPakDeviceLogin).toBe("function");
+  });
   it("pan115 → Storage115Executor (write scope from scopeCids)", () => {
     const exec = createExecutorForBrand({ provider: "pan115", cookie: "UID=1;CID=2", scopeCids: ["root"] });
     expect(exec).toBeInstanceOf(Storage115Executor);

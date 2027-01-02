@@ -8,6 +8,7 @@ import { CloudFamilyQrConnect } from "./cloud-family-qr-connect";
 import { Pan115QrConnect } from "./pan115-qr-connect";
 import { Pan123QrConnect } from "./pan123-qr-connect";
 import { TianyiQrConnect } from "./tianyi-qr-connect";
+import { PikPakQrConnect } from "./pikpak-qr-connect";
 import { GuangYaQrConnect } from "./guangya-qr-connect";
 
 vi.mock("react", async load => ({ ...await load<typeof import("react")>() }));
@@ -20,10 +21,10 @@ afterEach(() => {
 });
 
 const providers = Object.keys(brands) as DriveBrand[];
-it("keeps all six brands as real SVG rows, with one selected method and no credentials before manual entry", () => {
-  expect(providers).toEqual(["pan115", "quark", "pan123", "uc", "tianyi", "guangya"]);
+it("keeps all seven brands as real SVG rows, with one selected method and no credentials before manual entry", () => {
+  expect(providers).toEqual(["pan115", "quark", "pan123", "uc", "tianyi", "guangya", "pikpak"]);
   const html = renderToStaticMarkup(createElement(BrandChoices, { connected: ["quark"], onChoose: vi.fn() }));
-  expect(html.match(/<button /g)).toHaveLength(6);
+  expect(html.match(/<button /g)).toHaveLength(7);
   expect(html).not.toMatch(/<select|<details|<input|<textarea|生成二维码/);
   for (const provider of providers) {
     expect(html).toContain('src="/brands/' + provider + '.svg"');
@@ -63,10 +64,12 @@ it.each(providers)("aborts in-flight %s polling on close, without redeeming a la
   const family = provider === "quark" || provider === "uc" ? CloudFamilyQrConnect({ brand: provider, expected }) : null;
   const tree = family ? family.type(family.props) :
     provider === "pan115" ? Pan115QrConnect({ expected }) : provider === "pan123" ? Pan123QrConnect({ expected }) :
+    provider === "pikpak" ? PikPakQrConnect({ expected }) :
     provider === "guangya" ? GuangYaQrConnect({ expected }) : TianyiQrConnect({ expected });
   let confirm!: (result: Response) => void;
   const request = vi.fn(async (url: string, _init: RequestInit) => {
     if (url.endsWith("/qrcode")) return Response.json({ ok: true,
+      sessionId: "opaque", image: "data:image/png;base64,AA", interval: 2, expiresIn: 300, mode: "device",
       deviceCode: "device", userCode: "code", verificationUrl: "https://unit.example",
       session: { token: "poll", uid: "qr", time: 1, sign: "q", uniID: "id" } });
     return new Promise<Response>(done => { confirm = done; });
@@ -79,6 +82,7 @@ it.each(providers)("aborts in-flight %s polling on close, without redeeming a la
   expect(request).toHaveBeenCalledTimes(2);
   const [url, options] = request.mock.calls[1]!;
   expect(url).toContain("/api/" + (provider === "pan115" ? "115" : provider) + "/qrcode/status");
+  if (provider === "pikpak") expect(JSON.parse(String(request.mock.calls[0]![1].body))).toMatchObject({ expected });
   if (provider === "guangya") expect(JSON.parse(String(options.body))).toMatchObject({ expected });
   expect(options.signal?.aborted).toBe(false);
   unmount.forEach(fn => fn());

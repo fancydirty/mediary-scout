@@ -122,7 +122,10 @@ import {
   generateGuangYaDeviceId,
   GuangYaClient,
   type GuangYaRotation,
-  type GuangYaTokens,
+  PikPakClient,
+  type PikPakRotation,
+  type PikPakTokens,
+  parsePikPakUid,
   isRunOrItsSeasonRecord,
   type QueueClaimOptions,
   type ResolveAccountWorkerContext,
@@ -4150,7 +4153,7 @@ function extractStorageCredential(
 }
 
 /** Build a fresh StorageExecutor for interactive playback URL resolution (`getDownloadUrl`).
- *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi)
+ *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi / PikPak)
  *  while zeroing 115's acquisition pacing delay so clicking Play starts instantaneously. */
 export function createPlaybackExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
   const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
@@ -4232,6 +4235,7 @@ async function provisionDriveCategoryDirs(
   credential: TokenCredential | null,
   onCredentialRefresh?: (blob: unknown) => Promise<void>,
   rotateGuangYa?: GuangYaRotation,
+  rotatePikPak?: PikPakRotation,
 ): Promise<{ rootCid: string; moviesCid: string; tvCid: string; animeCid: string }> {
   // Per-brand provisioning root is DATA in the registry ("0"/"0"/""/"-11"), not
   // logic — one lookup drives every arm below (was hardcoded per branch).
@@ -4245,7 +4249,8 @@ async function provisionDriveCategoryDirs(
   // and the provision silently failed, leaving the drive with no CIDs.
   let executor: StorageExecutor;
   if (brand.authKind === "token") {
-    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [], ...(onCredentialRefresh ? { onCredentialRefresh } : {}), ...(rotateGuangYa && { rotateGuangYa }) });
+    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [],
+      ...(onCredentialRefresh && { onCredentialRefresh }), ...(rotateGuangYa && { rotateGuangYa }), ...(rotatePikPak && { rotatePikPak }) });
   } else if (provider === "pan115") {
     executor = createBootstrapPan115CookieStorageExecutor({ cookie });
   } else {
@@ -4263,27 +4268,29 @@ async function provisionDriveCategoryDirs(
 
 // Instrumentation and Next route handlers have separate module graphs. Keep
 // only pending exchanges and bind every waiter to its repository and partition.
-const hostRefreshCode = "GUANGYA_HOST_REFRESH_REQUIRED";
+const hostRefreshCode = "DRIVE_HOST_REFRESH_REQUIRED";
 const requiresHostRefresh = (err: unknown) => err instanceof Error && "code" in err && err.code === hostRefreshCode;
+type RotatingTokens = PikPakTokens & { deviceId?: string };
 type PendingRotation = {
+  provider: string;
   accountId: string;
   storageId: string;
   forget: () => void;
   epoch: number;
   partition: AbortSignal | undefined;
   refreshToken: string;
-  promise?: Promise<{ tokens: GuangYaTokens; epoch: number; adopted?: boolean }>;
+  promise?: Promise<{ tokens: RotatingTokens; epoch: number; adopted?: boolean }>;
   retryWrite?: () => Promise<void>;
-  unpublished?: GuangYaTokens;
+  unpublished?: RotatingTokens;
   releaseHandoff?: () => void;
   retryTimer?: ReturnType<typeof setTimeout>;
 };
 const driveRotations = (globalThis as typeof globalThis & {
-  __mediaryGuangYa?: WeakMap<WorkflowRepository, Map<string, PendingRotation>>;
-}).__mediaryGuangYa ??= new WeakMap<WorkflowRepository, Map<string, PendingRotation>>();
+  __mediaryDriveRotations?: WeakMap<WorkflowRepository, Map<string, PendingRotation>>;
+}).__mediaryDriveRotations ??= new WeakMap<WorkflowRepository, Map<string, PendingRotation>>();
 
 /**
- * Build the persist hook handed to a token-auth executor/probe (光鸭/天翼): when
+ * Build the persist hook handed to a token-auth executor/probe (光鸭/天翼/PikPak): when
  * the brand client rotates its credential (光鸭 token refresh on 401; 天翼会话
  * 续期), write the WHOLE refreshed blob back into this drive's connected_storage
  * payload so the next run starts from the fresh credential. Brand-agnostic — the
@@ -4296,7 +4303,7 @@ const driveRotations = (globalThis as typeof globalThis & {
  * (missing the brand's required keys per extractStorageCredential) is never
  * persisted — it would silently turn the drive into "not connected". Re-reads
  * the row at call time to keep its CIDs/label (mirrors the cookie-refresh upsert
- * in connectGuangYa). Never publish a GuangYa pair before the durable write.
+ * in connectGuangYa). Never publish a rotated pair before the durable write.
  */
 function tokenHooks(
   accountId: string,
@@ -4339,11 +4346,11 @@ function tokenHooks(
         createdAt: drive.createdAt,
       });
       writer.expectedEpoch = payload.meta.credentialEpoch;
-      // Push rotated rotating-token credentials (GuangYa/Tianyi) immediately so
+      // Push the durable pair immediately so
       // read-only viewers and TVs never stay stuck on an expired accessToken.
       wakeProgressSync(activeRepository, accountId);
     } catch {
-      if (provider === "guangya") throw new Error("GUANGYA_TRANSIENT: token persistence failed");
+      if (provider === "guangya" || provider === "pikpak") throw new Error(`${provider.toUpperCase()}_TRANSIENT: token persistence failed`);
       console.error(`[media-track] ${provider} token refresh persist failed`);
     }
   });
@@ -4359,9 +4366,9 @@ function tokenHooks(
     guard.expectedEpoch = epoch;
     return { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId };
   };
-  const exchangeGrant: GuangYaRotation["exchange"] = async (refreshToken, deviceId, exchange) => {
+  const exchangeGrant = async (refreshToken: string, deviceId: string | undefined, exchange: () => Promise<RotatingTokens>) => {
     partition?.throwIfAborted();
-    const key = JSON.stringify([accountId, storageId, guard.expectedEpoch]);
+    const key = JSON.stringify([accountId, provider, storageId, guard.expectedEpoch]);
     const rotations = driveRotations.get(boundRepository) ?? new Map<string, PendingRotation>();
     driveRotations.set(boundRepository, rotations);
     const pending = rotations.get(key);
@@ -4369,7 +4376,7 @@ function tokenHooks(
       pending.refreshToken === refreshToken;
     if (pending && !same && !pending.partition?.aborted) throw new Error("Drive rotation changed");
     const entry: PendingRotation = same ? pending : {
-      accountId, storageId, partition, epoch: guard.expectedEpoch, refreshToken,
+      accountId, provider, storageId, partition, epoch: guard.expectedEpoch, refreshToken,
       forget() {
         if (rotations.get(key) === entry) rotations.delete(key);
         partition?.removeEventListener("abort", entry.forget);
@@ -4383,16 +4390,16 @@ function tokenHooks(
     const rotate = async () => {
       const drive = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
       partition?.throwIfAborted();
-      if (!drive || drive.provider !== "guangya") {
+      if (!drive || drive.provider !== provider) {
         entry.forget();
         throw new Error("Drive changed");
       }
       const payload = objectValue(drive.payload);
       const epoch = credentialEpoch(payload);
-      if (epoch > entry.epoch && payload.deviceId === deviceId && hasUsableCredential(provider, payload)) {
+      if (epoch > entry.epoch && (provider !== "guangya" || payload.deviceId === deviceId) && hasUsableCredential(provider, payload)) {
         // A sibling committed between the peer lookup and slot acquisition.
         delete entry.unpublished;
-        return { tokens: { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId }, epoch, adopted: true };
+        return { tokens: { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), ...(deviceId && { deviceId }) }, epoch, adopted: true };
       }
       if (epoch !== entry.epoch || String(payload.refreshToken).trim() !== refreshToken) {
         delete entry.unpublished;
@@ -4412,6 +4419,9 @@ function tokenHooks(
       if (shared && managed) entry.releaseHandoff ??= managed.holdCredentialHandoff();
       const writer = { expectedEpoch: entry.epoch };
       const tokens = entry.unpublished ?? await exchange();
+      if (provider === "pikpak" && parsePikPakUid(tokens.accessToken) !== drive.providerUid) {
+        throw new Error("PIKPAK_REFRESH_IDENTITY_CHANGED");
+      }
       partition?.throwIfAborted();
       if (tokens.accessToken !== payload.accessToken || tokens.refreshToken !== payload.refreshToken) {
         entry.unpublished = tokens;
@@ -4447,7 +4457,15 @@ function tokenHooks(
     guard.expectedEpoch = result.epoch;
     return result.adopted ? { ...result.tokens, adopted: true } : result.tokens;
   };
-  return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa: { peer, exchange: exchangeGrant } }) };
+  const rotateGuangYa: GuangYaRotation = {
+    peer,
+    exchange: async (refreshToken, deviceId, exchange) => ({ ...await exchangeGrant(refreshToken, deviceId, exchange), deviceId }),
+  };
+  const rotatePikPak: PikPakRotation = async (refreshToken, exchange) => {
+    const { accessToken, refreshToken: next } = await exchangeGrant(refreshToken, undefined, exchange);
+    return { accessToken, refreshToken: next };
+  };
+  return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa }), ...(provider === "pikpak" && { rotatePikPak }) };
 }
 
 function refreshedTokenPayload(provider: string, blob: TokenCredential, previous: Record<string, unknown>) {
@@ -4493,7 +4511,7 @@ export function parseJwtExpMs(token: string): number | null {
 }
 
 /**
- * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi`).
+ * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi` / `pikpak`).
  * Viewers/TVs are read-only consumers and cannot safely burn single-use refresh tokens,
  * so the host refreshes expiring access tokens proactively, persists the bumped
  * `credentialEpoch` (preserving `deviceId`), wakes Sync immediately, and freezes only
@@ -4527,7 +4545,7 @@ export async function keepaliveRotatingDriveTokens(
   const retried = new Map<string, boolean>();
   for (const entry of pendingWrites) {
     if (entry.accountId !== accountId || entry.promise) continue;
-    const drive = drives.find(row => row.id === entry.storageId && row.provider === "guangya");
+    const drive = drives.find(row => row.id === entry.storageId && row.provider === entry.provider);
     if (!drive || entry.partition !== partition || credentialEpoch(drive.payload) !== entry.epoch ||
         String(objectValue(drive.payload).refreshToken).trim() !== entry.refreshToken) {
       entry.forget();
@@ -4545,7 +4563,7 @@ export async function keepaliveRotatingDriveTokens(
       results.push({ storageId: drive.id, provider: drive.provider, outcome: retried.get(drive.id) ? "ok" : "transient" });
       continue;
     }
-    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi")) continue;
+    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi" && drive.provider !== "pikpak")) continue;
     const driveKey = portableDriveKey(drive.provider, drive.providerUid);
     if (credentialMode(modes, drive.id, driveKey) === "local_override") {
       results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
@@ -4559,7 +4577,8 @@ export async function keepaliveRotatingDriveTokens(
     const accessToken = typeof (credential as Record<string, unknown>).accessToken === "string"
       ? String((credential as Record<string, unknown>).accessToken)
       : "";
-    const expMs = drive.provider === "guangya" ? parseJwtExpMs(accessToken) : null;
+    const jwtToken = drive.provider === "guangya" || drive.provider === "pikpak";
+    const expMs = jwtToken ? parseJwtExpMs(accessToken) : null;
     const expiringSoon = expMs !== null && expMs - nowMs <= ROTATING_TOKEN_EXPIRY_SKEW_MS;
     const prevSchedule = rotatingTokenSchedule.get(drive.id);
     // Allow one proactive refresh per expiring JWT window, then obey nextCheckAt/backoff
@@ -4575,6 +4594,11 @@ export async function keepaliveRotatingDriveTokens(
     try {
       if (opts?.probe) {
         await opts.probe(drive, credential, hooks.onCredentialRefresh);
+      } else if (drive.provider === "pikpak" && expiringSoon) {
+        await new PikPakClient({
+          accessToken, refreshToken: String(credential.refreshToken),
+          ...(hooks.rotatePikPak && { rotate: hooks.rotatePikPak }),
+        }).refreshAccessToken();
       } else if (drive.provider === "guangya" && expiringSoon) {
         const blob = credential as { accessToken?: string; refreshToken?: string; deviceId?: string };
         await new GuangYaClient({
@@ -4592,7 +4616,7 @@ export async function keepaliveRotatingDriveTokens(
       }
       const rotated = guard.expectedEpoch > initialEpoch;
       let nextExpMs = expMs;
-      if (rotated && drive.provider === "guangya") {
+      if (rotated && jwtToken) {
         const refreshedRow = (await repo.listConnectedStorages(accountId)).find(d => d.id === drive.id);
         const refreshedCred = refreshedRow && extractStorageCredential(refreshedRow.provider, refreshedRow.payload).credential;
         const refreshedToken = refreshedCred && typeof (refreshedCred as Record<string, unknown>).accessToken === "string"
@@ -4625,8 +4649,10 @@ export async function keepaliveRotatingDriveTokens(
       }
       const brand = isRegisteredStorageProvider(drive.provider) ? getStorageBrand(drive.provider) : null;
       if (brand?.isAuthError(error)) {
-        const freezeFn = opts?.onFreeze ?? freezeConnectedStorage;
-        const froze = await freezeFn(drive.id, "网盘登录已失效", guard.expectedEpoch, accountId);
+        const reason = drive.provider === "pikpak" ? "PikPak 登录已失效，请重新扫码授权。" : "网盘登录已失效";
+        const froze = opts?.onFreeze
+          ? await opts.onFreeze(drive.id, reason, guard.expectedEpoch, accountId)
+          : await freezeConnectedStorage(drive.id, reason, guard.expectedEpoch, accountId, repo);
         if (froze) {
           rotatingTokenSchedule.delete(drive.id);
           results.push({ storageId: drive.id, provider: drive.provider, outcome: "frozen" });
@@ -4728,7 +4754,7 @@ async function getAccountStorageCredentials(
         provisioned = await provisionDriveCategoryDirs(drive.provider, cookie, credential, async refreshed => {
           const blob = objectValue(refreshed);
           if (extractStorageCredential(drive.provider, blob).credential) latestBlob = blob;
-        }, hooks.rotateGuangYa);
+        }, hooks.rotateGuangYa, hooks.rotatePikPak);
         console.log(`[media-track] auto-provisioned ${drive.provider} dirs`);
       } catch {
         console.error(`[media-track] auto-provision failed for ${drive.provider}`);
@@ -5119,7 +5145,7 @@ export async function testConnection(
       }
     }
   }
-  if (waitingForHost) return { ok: false, status: creds.status, message: "正在等待主机刷新光鸭登录，请稍后重试。" };
+  if (waitingForHost) return { ok: false, status: creds.status, message: `正在等待主机刷新${creds.provider === "pikpak" ? "PikPak" : "光鸭"}登录，请稍后重试。` };
   const frozen = await freezeConnectedStorage(creds.id, "网盘登录已失效", failedEpoch, accountId);
   if (!frozen) {
     const latest = (await getWorkflowRepository().listConnectedStorages(accountId)).find(row => row.id === creds.id);
@@ -5143,6 +5169,13 @@ async function probeStorageConnection(
   const { Pan115CookieClient, Pan123Client, QuarkCookieClient, TianyiClient } = await import(
     "@media-track/workflow"
   );
+  if (provider === "pikpak") {
+    await new PikPakClient({
+      accessToken: String(credential?.accessToken ?? ""), refreshToken: String(credential?.refreshToken ?? ""),
+      ...(hooks?.rotatePikPak && { rotate: hooks.rotatePikPak }),
+    }).getProfileUid();
+    return;
+  }
   if (provider === "guangya") {
     const blob = (credential ?? {}) as { accessToken?: string; refreshToken?: string; deviceId?: string };
     // Token-auth: validateToken() does account/v1/user/me + refresh-retry on 401;
@@ -5963,8 +5996,14 @@ export async function resolveCachedDriveSpace(
       if (!executor.getSpace) {
         return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
       }
-      const fresh = await executor.getSpace();
-      if (fresh && Number.isFinite(fresh.totalBytes) && Number.isFinite(fresh.usedBytes) && fresh.totalBytes > 0) {
+      const fresh = await executor.getSpace().catch(async (error: unknown) => {
+        if (drive.provider === "pikpak" && getStorageBrand("pikpak").isAuthError(error)) {
+          // Respect the same Sync ownership and epoch checks as a playback failure.
+          await freezePlaybackDrive(repository, drive);
+        }
+        throw error;
+      });
+      if (fresh && Number.isFinite(fresh.totalBytes) && Number.isFinite(fresh.usedBytes) && (fresh.totalBytes > 0 || fresh.totalBytes === -1)) {
         await repository.upsertDriveSpaceCache?.({
           storageId,
           totalBytes: fresh.totalBytes,
@@ -6466,6 +6505,18 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
     credentialBlob: { accessToken: currentAccessToken, refreshToken: currentRefreshToken, deviceId: pinnedDeviceId },
     meta: { connectedAt: new Date().toISOString() },
     existing, // reuse the row we just fetched for deviceId-pinning (no double lookup)
+  });
+}
+
+/** Bind only the authenticated subject. No ID token or login session enters storage. */
+export async function connectPikPak(tokens: PikPakTokens, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
+  let current = { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+  const providerUid = await new PikPakClient({
+    ...current, onTokensRefreshed: pair => { current = pair; },
+  }).getProfileUid();
+  return bindTokenConnectedStorage({
+    expected, provider: "pikpak", providerUid, credentialBlob: current, meta: { connectedAt: new Date().toISOString() },
   });
 }
 

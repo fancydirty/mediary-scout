@@ -953,7 +953,7 @@ function createStorageAdapter(
         const rawSize = c.providerPayload?.["sizeBytes"];
         const sizeBytes =
           typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
-        return { url, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
+        return { url, type: c.type, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
       },
     });
   }

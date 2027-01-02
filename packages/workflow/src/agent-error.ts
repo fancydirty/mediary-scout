@@ -90,6 +90,7 @@ const BRAND_RATE_LIMIT_MARKERS = [
 
 const BRAND_AUTH_MARKERS = [
   "guangya",
+  "pikpak",
   "quark",
   // NOT a bare "uc": that is a substring of "no such model" ("no s-uc-h"), which
   // would misclassify an LLM 404 as a netdisk auth failure — caught by the full

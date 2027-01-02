@@ -76,7 +76,7 @@ export function hasUsableCredential(provider: string, payload: unknown): boolean
   const blob = payload as Record<string, unknown>;
   const has = (key: string) => typeof blob[key] === "string" && blob[key].trim().length > 0;
   switch (provider) {
-    case "guangya": case "tianyi": return has("accessToken") && has("refreshToken");
+    case "guangya": case "tianyi": case "pikpak": return has("accessToken") && has("refreshToken");
     case "pan123": return has("token");
     case "pan115": case "quark": case "uc": return has("cookie");
     default: return false;

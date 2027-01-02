@@ -170,7 +170,7 @@ describe("Security invariants: IPC dir 0o700, symlink rejection, header strippin
     const longTmp = "/var/folders/xx/0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789/T";
     const macSock = buildMpvIpcPath("darwin", "abc123", { tmpDir: longTmp, createDir: false });
     expect(Buffer.byteLength(macSock, "utf8")).toBeLessThanOrEqual(96);
-    expect(macSock.startsWith("/tmp/mt-")).toBe(true);
+    expect(macSock.startsWith(path.join("/tmp", "mt-"))).toBe(true);
 
     const winPipe = buildMpvIpcPath("win32", "abc123", { createDir: false });
     expect(winPipe.startsWith("\\\\.\\pipe\\mediary-mpv-")).toBe(true);
@@ -1060,7 +1060,7 @@ function testVideo(seconds: number) {
 
 describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)", () => {
   const videos = [testVideo(125), testVideo(144)];
-  const drives = ["115","夸克","123","UC","天翼","光鸭"];
+  const drives = ["115","夸克","123","UC","天翼","光鸭","PikPak"];
   function setupMedia(preview = false) {
     const requests: string[] = [];
     const editions = drives.map((brandLabel, i) => ({
@@ -1202,7 +1202,7 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
     expect(p.writes.every(w => w.durationSeconds !== 60)).toBe(true);
   }, 16000);
 
-  it("handshakes, uses all six short references in one real window and preserves fractional seconds, pause, speed and writer", async () => {
+  it("handshakes, uses all seven short references in one real window and preserves fractional seconds, pause, speed and writer", async () => {
     const p = await player();
     try {
       expect(p.args).toEqual(expect.arrayContaining(["--no-config","--load-scripts=no","--osc=no",
@@ -1218,7 +1218,8 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       await p.until(async () => (await p.prop("time-pos") as number) >= 42.5 && await p.prop("seeking") === false);
       await p.until(() => p.writes.some(w => w.event === "seek" && Math.abs(w.positionSeconds - 42.6) < .2));
       const initialPid = p.child.pid;
-      for (let i=1; i<=5; i++) {
+      expect(first?.editions).toContainEqual(expect.objectContaining({ brand: "PikPak 网盘" }));
+      for (let i=1; i<drives.length; i++) {
         await p.choose("v",1);
         await p.until(() => p.published("mediary.result").some(r => r.trackRev===i+1 && r.state==="applied"));
         const msg = JSON.parse(p.intents.at(-1)!);
@@ -1233,10 +1234,10 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       expect(p.ui.some(ev => ev.type==="ended" || ev.type==="error")).toBe(false);
       expect(p.writes.some(ev => ev.event==="ended" || ev.track?.episodeNumber!==1)).toBe(false);
       expect(new Set(p.writes.map(w=>w.clientSessionId)).size).toBe(1);
-      expect(p.ipc.mock.calls.filter(([cmd]) => cmd[0]==="loadfile")).toHaveLength(6);
+      expect(p.ipc.mock.calls.filter(([cmd]) => cmd[0]==="loadfile")).toHaveLength(drives.length);
       expect(p.requests.some(r => r.includes("ep_tv_42_1_2"))).toBe(false);
       await p.choose("e",1);
-      await p.until(() => p.published("mediary.result").some(r => r.trackRev===7 && r.state==="applied"));
+      await p.until(() => p.published("mediary.result").some(r => r.trackRev===drives.length+1 && r.state==="applied"));
       expect(await p.prop("time-pos")).toBeCloseTo(32,0);
       await p.until(() => p.writes.some(ev => ev.track?.episodeNumber===2 && ev.positionSeconds>=32));
       expect(p.writes.filter(ev=>ev.event==="close").map(ev=>ev.track?.episodeNumber)).toEqual([1]);
@@ -1246,7 +1247,7 @@ describe.runIf(supportedPlatform)("bundled mpv 0.42.0 + Mediary Cinema (offline)
       await p.until(() => p.ui.some(ev => ev.type==="started" && ev.episodeNumber===3));
       expect(p.ui.filter(ev => ev.type==="ended").map(ev => [ev.reason,ev.episodeNumber])).toEqual([["eof_next",2]]);
       expect(p.writes.filter(ev=>ev.event==="ended").map(ev=>ev.track?.episodeNumber)).toEqual([2]);
-      expect(p.requests.some(r => r.includes("ep_tv_42_1_3 ms_5"))).toBe(true);
+      expect(p.requests.some(r => r.includes("ep_tv_42_1_3 ms_" + (drives.length - 1)))).toBe(true);
     } finally { await p.close(); }
   }, 25000);
 
@@ -1830,7 +1831,7 @@ describe("Stage 3 desktop regression checks", () => {
     let activeConn: net.Socket | null = null;
     const snapshots: Array<{ sessionId: string; generation: number; trackRev: number; selection: { episode: string } }> = [];
     const results: Array<{ requestId: number; state: string; code?: string }> = [];
-    const sock2 = path.join(os.tmpdir(), "mpv-aba2-" + process.pid + ".sock");
+    const sock2 = buildMpvIpcPath(process.platform, "aba2-" + process.pid, { createDir: true });
     localPaths.push(sock2);
     try {
       const server2 = net.createServer(conn => {
@@ -1971,7 +1972,7 @@ describe("Stage 3 desktop regression checks", () => {
     let activeConn: net.Socket | null = null;
     const snapshots: Array<{ sessionId: string; generation: number; trackRev: number }> = [];
     const results: Array<{ requestId: number; state: string }> = [];
-    const sock = path.join(os.tmpdir(), "mpv-suboff-" + process.pid + ".sock");
+    const sock = buildMpvIpcPath(process.platform, "suboff-" + process.pid, { createDir: true });
     localPaths.push(sock);
     let nextEntry = 1;
     let currentSid: number | false = false;
@@ -2118,7 +2119,7 @@ describe("Stage 3 desktop regression checks", () => {
       darwinMajor: 24,
       env: {},
       resourcesPath: "/App/Contents/Resources",
-      isExecutable: (p) => p.startsWith("/App/Contents/Resources") && p.endsWith("mpv.app/Contents/MacOS/mpv"),
+      isExecutable: (p) => p === path.join("/App/Contents/Resources", "bin", "mpv.app", "Contents", "MacOS", "mpv"),
     });
     expect(mac24).toBe(path.join("/App/Contents/Resources", "bin", "mpv.app", "Contents", "MacOS", "mpv"));
 
@@ -2127,7 +2128,7 @@ describe("Stage 3 desktop regression checks", () => {
       darwinMajor: 23,
       env: {},
       resourcesPath: "/App/Contents/Resources",
-      isExecutable: (p) => p.startsWith("/App/Contents/Resources") && p.endsWith("mpv.app/Contents/MacOS/mpv"),
+      isExecutable: (p) => p === path.join("/App/Contents/Resources", "bin", "mpv.app", "Contents", "MacOS", "mpv"),
     });
     expect(mac23).toBeNull();
   });
@@ -2787,7 +2788,7 @@ real_command("quit")
       const subAdded: string[] = [];
       let snapshots: Array<{ sessionId: string; generation: number; trackRev: number }> = [];
       let activeConn: net.Socket | null = null;
-      const sock = path.join(os.tmpdir(), `mpv-subready-${mode}-${process.pid}.sock`);
+      const sock = buildMpvIpcPath(process.platform, `subready-${mode}`, { createDir: true });
       localPaths.push(sock);
       let nextEntry = 1;
       const child = new MiniFakeChild();

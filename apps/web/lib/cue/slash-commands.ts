@@ -35,6 +35,7 @@ const STORAGE_PROVIDER_LABELS: Record<string, string> = {
   uc: "UC网盘",
   guangya: "光鸭云盘",
   tianyi: "天翼云盘",
+  pikpak: "PikPak 网盘",
   pan123: "123网盘",
 };
 

@@ -26,7 +26,7 @@ const prefs = new Set<string>(SYNC_PREFERENCE_KEYS);
 const mediaTypes = new Set(["movie", "tv", "anime"]);
 const subtitleExtensions = new Set(["srt", "ass", "ssa", "vtt", "sup"]);
 const flags = new Set(["played", "is_forced", "is_hearing_impaired", "permanent", "urgent", "pinned"]);
-const keyedDrive = /^(?:115|123|quark|uc|guangya|tianyi|unscoped):/;
+const keyedDrive = /^(?:115|123|quark|uc|guangya|tianyi|pikpak|unscoped):/;
 
 const text = (x: unknown) => String(x ?? "");
 const json = (x: unknown): unknown => typeof x === "string" ? JSON.parse(x) : x;

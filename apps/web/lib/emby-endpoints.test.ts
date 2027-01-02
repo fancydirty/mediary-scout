@@ -192,8 +192,8 @@ describe("emby-endpoints concrete edge cases", () => {
       }),
     ).toBe("lan");
 
-    expect(describeEmbyDriveScope("lan").driveCount).toBe(6);
-    expect(describeEmbyDriveScope("public").driveCount).toBe(4);
+    expect(describeEmbyDriveScope("lan").driveCount).toBe(7);
+    expect(describeEmbyDriveScope("public").driveCount).toBe(5);
     const publicHint = describeEmbyDriveScope("public").addressHint;
     expect(publicHint).toContain("Tailscale 设备直连");
     expect(publicHint).toContain("私人中继");
@@ -261,11 +261,11 @@ describe("emby-endpoints concrete edge cases", () => {
       public: null,
     });
 
-    expect(describeEmbyDriveScope("tailscale", true).driveCount).toBe(6);
-    expect(describeEmbyDriveScope("tailscale", false).driveCount).toBe(4);
+    expect(describeEmbyDriveScope("tailscale", true).driveCount).toBe(7);
+    expect(describeEmbyDriveScope("tailscale", false).driveCount).toBe(5);
     const unknownTailnet = describeEmbyDriveScope("tailscale");
-    expect(unknownTailnet.driveCount).toBe(4);
-    expect(unknownTailnet.addressHint).not.toContain("全部 6 类网盘");
+    expect(unknownTailnet.driveCount).toBe(5);
+    expect(unknownTailnet.addressHint).not.toContain("全部 7 类网盘");
     expect(unknownTailnet.addressHint).toContain("设备直连");
   });
 });

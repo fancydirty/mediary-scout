@@ -7,6 +7,7 @@ import {
   InMemoryWorkflowRepository,
   Pan115CookieClient,
   Pan123Client,
+  PikPakClient,
   QuarkCookieClient,
   resolveWorkerDeps,
   sortDrivesByOrder,
@@ -15,7 +16,15 @@ import {
   type AcquisitionDriveContext,
 } from "../src/index.js";
 
-describe("drive space querying across all six brands + cache + summary formatting", () => {
+describe("drive space querying across all seven brands + cache + summary formatting", () => {
+  it("PikPak unlimited accounts still report usage without a full-disk warning", async () => {
+    const space = await new PikPakClient({ accessToken: "access", refreshToken: "refresh",
+      fetchImpl: async () => Response.json({ quota: { usage: "12000", is_unlimited: true } }),
+    }).getSpace();
+    expect(space).toEqual({ totalBytes: -1, usedBytes: 12000 });
+    expect(formatDriveSpaceSummary(space).badgeText).toContain("不限容量");
+  });
+
   it("Pan115CookieClient.getSpace parses /user/space all_total.size and all_use.size", async () => {
     let calledUrl = "";
     const client = new Pan115CookieClient({

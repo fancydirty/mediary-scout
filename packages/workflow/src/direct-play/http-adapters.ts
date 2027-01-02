@@ -145,11 +145,11 @@ export function bindDriveHttp(http: DirectPlayHttp, external?: AbortSignal) {
       return false;
     }
   };
-  const api = async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; timeoutMs?: number }) => {
-    const { timeoutMs = DEFAULT_TIMEOUT_MS, ...request } = init;
+  const api = async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; timeoutMs?: number; inspectNotFound?: boolean }) => {
+    const { timeoutMs = DEFAULT_TIMEOUT_MS, inspectNotFound, ...request } = init;
     const reply = await send(url, { ...request, destination: "provider_api", readBody: "text", maxBodyBytes: API_BODY_LIMIT }, timeoutMs);
     if (reply.status === 403 && !isTianyiInvalidSession(reply.text)) throw safePlayError("protocol", "Drive API refused the request");
-    if (reply.status === 404 || reply.status === 410) throw safePlayError("protocol", "Drive API refused the request");
+    if ((!inspectNotFound && reply.status === 404) || reply.status === 410) throw safePlayError("protocol", "Drive API refused the request");
     if (reply.status >= 300 && reply.status < 400) throw safePlayError("protocol", "Unexpected drive API redirect");
     return reply;
   };

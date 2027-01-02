@@ -259,7 +259,8 @@ function collect(
       if (!canIgnoreUnparsedRow(item, group, url, bucket, allowed, guard)) invalid = true;
       return;
     }
-    if (!allowed.has(channel)) return;
+    // Recognized for manual feedback, but not a restorable share channel.
+    if (channel === "pikpak" || !allowed.has(channel)) return;
     const key = resourceLinkKey(url);
     if (!key) { invalid = true; return; }
     const ownTitle = text(item.work_title) || text(group?.title) || text(item.note);

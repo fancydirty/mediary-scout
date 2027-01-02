@@ -1,6 +1,7 @@
 import { isGuangYaAuthError } from "./guangya-client.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import { isPan123AuthError } from "./pan123-client.js";
+import { isPikPakAuthError } from "./pikpak-client.js";
 import { isQuarkAuthError } from "./quark-cookie-client.js";
 import { isTianyiAuthError } from "./tianyi-client.js";
 
@@ -15,6 +16,7 @@ export function isBrandStorageAuthError(error: unknown): boolean {
     isQuarkAuthError(error) ||
     isGuangYaAuthError(error) ||
     isTianyiAuthError(error) ||
+    isPikPakAuthError(error) ||
     isPan123AuthError(error)
   );
 }

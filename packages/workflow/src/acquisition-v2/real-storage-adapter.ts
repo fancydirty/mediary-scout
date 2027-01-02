@@ -60,7 +60,7 @@ export class RealStorageV2 implements StorageV2 {
     const url = String(this.registry.get(candidateId)?.providerPayload?.["url"] ?? "");
     const brand = brandOfUrl(url);
     if (brand === "magnet") return "magnet";
-    if (brand !== null) return "share";
+    if (brand !== null && brand !== "pikpak") return "share";
     return "unknown";
   }
 

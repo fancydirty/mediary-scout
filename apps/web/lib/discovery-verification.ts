@@ -53,7 +53,7 @@ export async function checkSourceCapabilities(
   const checkMedia = async () => {
     if (provider) {
       const snapshot = await provider.search(input);
-      const matched = [...new Set(snapshot.candidates.flatMap(c => c.type === "manual" ? [] : [c.type]))];
+      const matched = [...new Set(snapshot.candidates.flatMap(c => c.type === "manual" || c.type === "pikpak" ? [] : [c.type]))];
       result.media = { ...snapshot.searches![0]!, matched };
     } else if (prowlarr || capabilities?.media.length) {
       result.media = { sourceId, status: "skipped", count: 0, reason: "channel_mismatch" };

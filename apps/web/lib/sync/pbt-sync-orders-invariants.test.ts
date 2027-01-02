@@ -171,7 +171,7 @@ async function foundTicket(replica: Replica, key?: string): Promise<AcquireTicke
 
 describe("Mediary sync group across real SQLite replicas", () => {
   it("never creates a cinema from a stale form that omits a local drive", async () => {
-    await fc.assert(fc.asyncProperty(fc.constantFrom("pan115", "pan123", "tianyi", "uc", "quark", "guangya"), async provider => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom("pan115", "pan123", "tianyi", "uc", "quark", "guangya", "pikpak"), async provider => {
       const { replica, fetch, fixture } = await replicas();
       const a = replica("主机");
       await configure(a);
@@ -183,7 +183,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
       await expect(a.s.action({ op: "start", driveModes: { ["cs_" + a.accountId]: "synced" } })).rejects.toMatchObject({ code: "drive_consent_required" });
       expect(await a.raw()).toBeNull();
       expect(fetch).not.toHaveBeenCalled();
-    }), { numRuns: 6, examples: [["pan115"], ["pan123"], ["tianyi"], ["uc"], ["quark"], ["guangya"]] });
+    }), { numRuns: 7, examples: [["pan115"], ["pan123"], ["tianyi"], ["uc"], ["quark"], ["guangya"], ["pikpak"]] });
   });
 
   it.each(["primary", "follower"])("refuses a stale %s role and keeps host duties separate from scanner account rights", async role => {
@@ -857,7 +857,7 @@ describe("Mediary sync group across real SQLite replicas", () => {
     expect((await viewer.repo.listConnectedStorages(viewer.accountId))[0]?.payload).toMatchObject({ cookie: "local-fake" });
   });
 
-  it("defaults all six drive credentials to synced and never overwrites an existing opt-out", async () => {
+  it("defaults all seven drive credentials to synced and never overwrites an existing opt-out", async () => {
     const { replica } = await replicas();
     const a = replica("主机"), b = replica("其他设备");
     const tokenPair = { accessToken: "fake-access", refreshToken: "fake-refresh" };
@@ -865,12 +865,13 @@ describe("Mediary sync group across real SQLite replicas", () => {
       ["pan115", { cookie: "UID=fake-cookie" }], ["quark", { cookie: "__uid=quark; __pus=fake-quark" }],
       ["uc", { cookie: "__uid=uc; __pus=fake-uc" }], ["guangya", tokenPair],
       ["pan123", { token: "fake-token" }], ["tianyi", tokenPair],
+      ["pikpak", { ...tokenPair, accessToken: `header.${Buffer.from(JSON.stringify({ sub: "pikpak" })).toString("base64url")}.test` }],
     ] as const) {
       await a.repo.upsertConnectedStorage({ id: `cs_${provider}`, provider, providerUid: provider, accountId: a.accountId,
         payload, createdAt: new Date().toISOString() });
     }
     await enable(a);
-    expect((await a.status()).drives.map(d => d.credentialMode)).toEqual(Array(6).fill("synced"));
+    expect((await a.status()).drives.map(d => d.credentialMode)).toEqual(Array(7).fill("synced"));
     await a.s.action({ op: "drive", storageId: (await a.status()).drives.find(d => d.provider === "pan123")!.storageId, mode: "local_override" });
     await a.cycle();
     await b.repo.setAccountSetting(b.accountId, DRIVE_MODES_KEY, JSON.stringify({ "123:pan123": "local_override" }));

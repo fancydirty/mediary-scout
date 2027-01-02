@@ -37,7 +37,9 @@ const title = { id: "tmdb_tv_701", type: "anime" as const, tmdbId: 701, title: "
 const longestId = "987654321234567890";
 const watch = { accountId, tmdbId: title.tmdbId, mediaType: title.type, seasonNumber: 1, episodeNumber: 1,
   positionTicks: 15_000_000, durationTicks: 20_000_000, played: true, playCount: 1, lastPlayedAt: now };
+const pikpakAccess = (version: number) => "header." + Buffer.from(JSON.stringify({ sub: "pikpak-uid", version })).toString("base64url") + ".test";
 const driveList = [
+  ["pikpak", { accessToken: pikpakAccess(2), refreshToken: "pikpak-second", deviceCode: "private-login" }],
   ["pan115", { cookie: "UID=one" }], ["quark", { cookie: "UID=two; __puus=local-only", streamHeaders: { Authorization: "private" } }],
   ["uc", { cookie: "UID=three; __puus=other" }], ["guangya", { accessToken: "AT", refreshToken: "RT", deviceId: "phone" }],
   ["pan123", { token: "123-source" }], ["tianyi", { accessToken: "TAT", refreshToken: "TRT", sson: "SSO", sessionKey: "local-session", sessionSecret: "local-secret", familySessionKey: "local-family" }],
@@ -371,7 +373,7 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
       { key: "discovery:v1:registry", value: JSON.stringify({ v: 1, rev: 2, items: [{ id: connectorId, origin, baseUrl: origin, networkClass: "public", hasToken: true, enabled: true }] }) },
       { key: `discovery:v1:secret:${connectorId}`, value: JSON.stringify({ v: 1, origin, token: "private-token" }) },
       { key: "virtual_emby_token", value: "NEVER SYNC" }, { key: "patrol_concurrency", value: "4" },
-      { key: "drive_order", value: JSON.stringify(["cs_a_tianyi", "cs_a_pan115"]) },
+      { key: "drive_order", value: JSON.stringify(["cs_a_pikpak", "cs_a_tianyi", "cs_a_pan115"]) },
     ]);
     await a.repo.appendMuseMessage({ id: "muse-message", accountId, role: "user", partsJson: '[{"type":"text","text":"hi"}]', channel: "web", createdAt: now });
     await a.repo.upsertUserMemory({ id: "memory-id", accountId, key: "taste", content: "indie movies", updatedAt: now });
@@ -389,7 +391,9 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     await cycleB();
     const storages = await b.repo.listConnectedStorages(accountId);
     const byProvider = Object.fromEntries(storages.map(d => [d.provider, d]));
-    expect(storages).toHaveLength(6);
+    expect(storages).toHaveLength(driveList.length);
+    expect(byProvider.pikpak!.payload).toEqual({ accessToken: pikpakAccess(2), refreshToken: "pikpak-second", meta: { credentialEpoch: 2 } });
+    expect((await b.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "pikpak:pikpak-uid" }))!.envelopeJson).not.toContain("private-login");
     expect(byProvider.pan115).toMatchObject({ status: "active", frozenAt: null, frozenReason: null });
     expect(byProvider.pan115!.id).not.toBe("cs_a_pan115");
     expect(byProvider.quark!.payload).toEqual({ cookie: "UID=two", meta: { credentialEpoch: 2 } });
@@ -399,7 +403,7 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     expect((await b.repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey: "123:pan123-uid" }))!.envelopeJson).not.toContain("LOCAL ONLY");
     expect(await b.repo.getAccountSetting(accountId, "virtual_emby_token")).toBeNull();
     expect(await b.repo.getAccountSetting(accountId, "patrol_concurrency")).toBeNull();
-    expect(JSON.parse((await b.repo.getAccountSetting(accountId, "drive_order"))!)).toEqual([byProvider.tianyi!.id, byProvider.pan115!.id]);
+    expect(JSON.parse((await b.repo.getAccountSetting(accountId, "drive_order"))!)).toEqual([byProvider.pikpak!.id, byProvider.tianyi!.id, byProvider.pan115!.id]);
     expect(await b.repo.getAccountSetting(accountId, `discovery:v1:secret:${connectorId}`)).toContain("private-token");
     expect(await b.repo.getAccountSetting(accountId, "discovery:v1:registry")).toContain(connectorId);
     expect(await b.repo.listUserMemories(accountId)).toEqual([expect.objectContaining({ content: "indie movies" })]);
@@ -469,6 +473,12 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     await cycleA();
     await cycleB();
     expect((await loadCueWorkspace(b.repo, accountId)).filter(f => f.path.includes("films-conflict-")).length).toBe(1);
+
+    const pikpak = (await a.repo.findConnectedStorageByUid("pikpak", "pikpak-uid"))!;
+    const latest = { accessToken: pikpakAccess(3), refreshToken: "pikpak-third", meta: { credentialEpoch: 3 } };
+    await a.repo.upsertConnectedStorage({ ...pikpak, payload: latest });
+    await cycleA(); await cycleB();
+    expect(await b.repo.findConnectedStorageByUid("pikpak", "pikpak-uid")).toMatchObject({ id: byProvider.pikpak!.id, payload: latest });
 
     const target = byProvider.tianyi!;
     await b.repo.upsertConnectedStorage({ ...target, payload: { ...(target.payload as object), sessionKey: "b-session", sessionSecret: "b-secret" } });

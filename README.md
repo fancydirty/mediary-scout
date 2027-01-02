@@ -16,7 +16,7 @@
   <a href="README.en.md">English</a>
 </p>
 
-把 **115、夸克、UC、光鸭、123、天翼** 六大网盘，变成一座由 **AI Agent 自动收片追更、四端原画直连开看** 的私人影院。
+把 **115、夸克、UC、光鸭、123、天翼、PikPak** 七大网盘，变成一座由 **AI Agent 自动收片追更、四端原画直连开看** 的私人影院。
 
 传统找片工具只管往网盘塞文件不管播放，纯网盘播放器又得靠你手动到处找链接转存。巡影 2.0 把「AI 自动化管盘」和「跨设备原生观影」真正打通成完整闭环：说出想看的电影、剧集或番剧（哪怕只记得一段剧情），确认后由后台 **Agent** 自动联合你已连接的网盘检索片源、按画质与字幕偏好挑版本、转存进你自己的网盘并**读回真实目录核实验收**；连载新集定时自动巡检补齐，哪一集音画不对跟影伴 **Cue** 说一句就能只换这一集。文件落盘那一刻——**无需挂载 FUSE、无需生成 STRM、无需等待媒体库扫库**——打开电脑桌面端、安卓手机或客厅电视直接原画开播。
 
@@ -54,7 +54,7 @@
 |---|---|---|
 | **macOS**（Apple 芯片，macOS 15+） | [**下载 `.dmg`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg) | Apple 公证签名，内置独立原生 `mpv` 窗口，支持后台静默验签更新 |
 | **Windows**（64 位 x64） | [**下载 `.exe`**](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe) | 内置独立原生 `mpv` 窗口（安装包未签名，SmartScreen 提示时点「仍要运行」） |
-| **Android 手机**（ARM64） | [**下载 `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | 观影设备客户端（登录同步账号或扫主机二维码接入影院），六盘直连 + 联网 Cue |
+| **Android 手机**（ARM64） | [**下载 `.apk`**](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk) | 观影设备客户端（登录同步账号或扫主机二维码接入影院），七盘直连 + 联网 Cue |
 | **Android TV 电视**（ARM64 / ARMv7） | [**下载 `.apk`**](https://updates.mediaryscout.app/tv/Mediary-TV.apk) | 客厅电视客户端（扫码或输入配对短码加入影院），遥控器选版、切字幕与直连播放 |
 
 > 历史版本归档于 [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases)。暂不提供 iOS 直装包；iPhone / iPad / Apple TV 用户可通过 Docker 主机的[内置虚拟 Emby](docs/virtual-emby.md) 搭配 Infuse、VidHub 或网易爆米花直连播放。
@@ -98,7 +98,7 @@ docker compose up -d
 
 ## 2.0 核心能力
 
-- **确定性门禁下的 Agent 管盘与多盘容灾**：支持 **115、夸克、UC、光鸭、123、天翼** 全部扫码登录（光鸭、123、天翼同时提供网页令牌手动填写教程，见 [部署指南](docs/deploy.md)）。Agent 负责语义选片与版本判断，工作流确定性核查余量并在转存后读盘验真，杜绝假入库；同一部作品在多块网盘都有副本时，遇到单盘文件失效会自动切换至其他健康网盘续播，登录过期在「需要处理」中明确提醒重登。
+- **确定性门禁下的 Agent 管盘与多盘容灾**：支持 **115、夸克、UC、光鸭、123、天翼、PikPak**。可扫码或打开 [PikPak 授权页](docs/pikpak.md) 连接，使用磁力链接和 HTTP(S) 直链云下载。其他网盘的登录方式见 [部署指南](docs/deploy.md)。Agent 负责语义选片与版本判断，工作流确定性核查余量并在转存后读盘验真，杜绝假入库；同一部作品在多块网盘都有副本时，遇到单盘文件失效会自动切换至其他健康网盘续播，登录过期在「需要处理」中明确提醒重登。
 - **跨设备首选字幕与进度合并**：在手机或桌面观影端打开字幕面板即可由在线影院主机并行查找字幕，合集压缩包一包一行、默认只收录所选的那一份。在电脑上选好的双语或特效字幕会自动同步为该片首选，拿起手机或打开电视接着看自动挂载同一份字幕；播放进度按作品季集跨网盘自动合并。
 - **多服务商模型中心与联网 Cue**：仅走标准 OpenAI Chat Completions 协议，内置 DeepSeek、Kimi、通义千问、火山方舟、智谱、硅基流动、OpenRouter、OpenAI 等 14 家常用平台预设与支持加密自定义请求头的自定义网关，「测试并使用」一步生效。分配给 Cue 且已保存的公网 HTTPS 模型会自动加密同步给整座影院（手机端 Cue 无需重复填 Key），本机 Ollama 与内网模型仅留本机；原始聊天记录与附件不进入多端同步（调用公网模型时，当轮对话上下文与附图会发送至你所选的模型服务商）。
 - **纯净开源边界与自带搜源 Skill**：主仓遵循 `0BSD` 许可，不内置任何公共影视搜索源或免 Key 字幕爬虫，但并非把找源甩给用户手动折腾。网盘已有媒体可直接整理归库（桌面端开箱即播，Docker 网页端开启[私人影院直连](docs/virtual-emby.md)即可播放）；主动找片可借助[公开网页联网补查](docs/web-research.md)；需要稳定查源或按季定时自动追更时，直接用内置的**搜源 Skill（[`skills/mediary-sources`](docs/sources.md)）**一键交给 Claude Code / Codex 等 AI Agent，由 Agent 自动完成片源调研、资源连接器构建与联调验收。
@@ -107,8 +107,8 @@ docker compose up -d
 
 ## 更多文档
 
-- [部署指南](docs/deploy.md)：Docker Compose 部署、国内镜像加速、六大网盘登录、Tailscale / OpenTunnel / 自建反代远程访问、1.x 自动快照升级与备份恢复
-- [内置虚拟 Emby 服务端](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，网页与第三方播放器直连六大网盘与外挂字幕
+- [部署指南](docs/deploy.md)：Docker Compose 部署、国内镜像加速、七大网盘登录、Tailscale / OpenTunnel / 自建反代远程访问、1.x 自动快照升级与备份恢复
+- [内置虚拟 Emby 服务端](docs/virtual-emby.md)：零 STRM、零挂载、零扫库，网页与第三方播放器直连七大网盘与外挂字幕
 - [接入搜索服务与连接器](docs/sources.md) · [公开网页联网查证](docs/web-research.md)：自定义来源协议与 AI 编程助手自动接入流程
 - [Agent API](docs/agent-api.md)：让 Claude Code、Codex、OpenClaw 等编程助手直接调用巡影
 - [官网首页](https://mediaryscout.app) · [交互预览](https://mediaryscout.app/#library)

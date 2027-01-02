@@ -31,6 +31,7 @@ const drives = [
   ["光鸭", asset("guangya.svg")],
   ["123", asset("pan123.svg")],
   ["天翼", asset("tianyi.svg")],
+  ["PikPak", asset("pikpak.svg")],
 ] as const;
 const prints = [
   ["人生切割术", asset("severance.avif")],
@@ -300,7 +301,7 @@ function Comparison({ viewers }: { viewers: number }) {
     [
       "网盘播放",
       <>
-        六大网盘接入与播放，<span>支持私人影院直连</span>
+        七大网盘接入与播放，<span>支持私人影院直连</span>
       </>,
       <>
         每个网盘可选<span>「组内共用」</span>
@@ -444,7 +445,7 @@ export function SyncShowcase({
         <section className="sx-stream" aria-labelledby="stream-title">
           <h3 id="stream-title">在家或出门，都直连原盘。</h3>
           <p>
-            六大网盘组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放。<wbr />
+            七大网盘组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放。<wbr />
             <strong>巡影不做公网中转。</strong>
           </p>
           <ul>

@@ -211,7 +211,7 @@ async function dispatch(
     const managed = managedFor(repository);
     const managedAttached = !!managed?.attached;
     // Hosts keep 302 direct play (they degrade to free standalone on expiry,
-    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼).
+    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼/PikPak).
     // Attached viewers/standbys must proxy through the server so lease expiry
     // or demotion hard-cuts active streams without CDN redirect escape.
     const managedViewer = managedAttached && managed?.role !== "host";

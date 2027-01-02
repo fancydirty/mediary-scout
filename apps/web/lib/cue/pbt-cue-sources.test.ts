@@ -15,6 +15,8 @@ const source = (media: ConnectorChannel[], enabled = true) => ({
 it("only reports a usable path when the actual drive can use it, regardless of source order", () => {
   fc.assert(fc.property(fc.shuffledSubarray([...channels]), fc.boolean(), (selected, magnetic) => {
     const items = [source([]), ...selected.map(([, channel]) => source([channel]))];
+    expect(sourceSetupForDrive("pikpak", items, magnetic)).toBe(magnetic ? "ready" : "configure");
+    expect(sourceSetupForDrive("pikpak", [...items, source(["magnet"])], false)).toBe("ready");
     for (const [provider, channel, supportsMagnet] of channels) {
       const ready = selected.some(([, c]) => c === channel) || (supportsMagnet && magnetic);
       expect(sourceSetupForDrive(provider, items, magnetic)).toBe(ready ? "ready" : "configure");

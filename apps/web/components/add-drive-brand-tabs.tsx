@@ -6,6 +6,7 @@ import { CloudFamilyCookieConnect } from "./cloud-family-cookie-connect";
 import { CloudFamilyQrConnect } from "./cloud-family-qr-connect";
 import { GuangYaTokenConnect } from "./guangya-token-connect";
 import { GuangYaQrConnect } from "./guangya-qr-connect";
+import { PikPakQrConnect } from "./pikpak-qr-connect";
 import { Pan115QrConnect } from "./pan115-qr-connect";
 import { Pan123QrConnect } from "./pan123-qr-connect";
 import { Pan123TokenConnect } from "./pan123-token-connect";
@@ -20,6 +21,7 @@ export const brands = {
   uc: ["UC 网盘", "Cookie"],
   tianyi: ["天翼云盘", "SSON"],
   guangya: ["光鸭云盘", "Token"],
+  pikpak: ["PikPak 网盘", ""],
 } as const;
 export type DriveBrand = keyof typeof brands;
 
@@ -32,7 +34,7 @@ export function BrandChoices({ connected, onChoose }: { connected: string[]; onC
     {(Object.keys(brands) as DriveBrand[]).map(id => {
       const [label, fallback] = brands[id];
       return <Row key={id} name={label} graphic={<DriveIcon provider={id} />}
-        hint={"扫码登录" + (fallback && " / " + fallback)} onClick={() => onChoose(id)}>
+        hint={id === "pikpak" ? "扫码或打开授权页" : "扫码登录" + (fallback && " / " + fallback)} onClick={() => onChoose(id)}>
         {connected.includes(id) && <small>已连接</small>}
       </Row>;
     })}
@@ -47,6 +49,7 @@ export function DriveLogin({ provider, expected }: { provider: DriveBrand; expec
   return <div className="drive-login">
     {fallback && <Segments label="登录方式" value={mode} onChange={setMode}
       options={[["qr", "扫码登录"], ["manual", "手动填写 " + fallback]]} />}
+    {provider === "pikpak" && <PikPakQrConnect expected={expected} />}
     {provider === "pan115" && <Pan115QrConnect expected={expected} />}
     {(provider === "quark" || provider === "uc") && (manual
       ? <CloudFamilyCookieConnect key={provider} brand={provider} expected={expected} />

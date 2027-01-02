@@ -1,6 +1,7 @@
 import { GuangYaClient, isGuangYaAuthError } from "../guangya-client.js";
 import { Pan115CookieClient, isPan115AuthError, parsePan115Json } from "../pan115-cookie-client.js";
 import { Pan123Client, isPan123AuthError } from "../pan123-client.js";
+import { PIKPAK_API, pikPakDownloadLink, pikPakLinksPath } from "../pikpak-portable.js";
 import { isDriveFileNotFoundError } from "../ports.js";
 import { QUARK_PROFILE, QuarkCookieClient, UC_PROFILE, isQuarkAuthError } from "../quark-cookie-client.js";
 import { assertSafeExternalHttpUrl } from "../safe-url.js";
@@ -129,6 +130,13 @@ async function resolve(options: ResolveDirectLinkOptions): Promise<DirectPlayLin
         return { status, text };
       } });
       return { ...await client.getDownloadUrl({ fileId }), overlay: null };
+    }
+    case "pikpak": {
+      const reply = await api(PIKPAK_API + pikPakLinksPath(fileId), {
+        method: "GET", headers: { Authorization: "Bearer " + credential.accessToken }, inspectNotFound: true,
+      });
+      if (reply.status === 401) throw safePlayError("auth", "Drive rejected its credential");
+      return { ...pikPakDownloadLink(fileId, reply.status, JSON.parse(reply.text)), overlay: null };
     }
     case "guangya": {
       const hooks = tokenHooks(options, credential);

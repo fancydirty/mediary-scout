@@ -54,6 +54,7 @@ const BRAND_ICON_FILES: Readonly<Record<string, string>> = {
   pan123: "pan123",
   guangya: "guangya",
   tianyi: "tianyi",
+  pikpak: "pikpak",
 };
 
 export interface ApprovalDecisionOverrides {

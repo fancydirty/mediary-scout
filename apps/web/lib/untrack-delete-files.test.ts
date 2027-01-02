@@ -119,7 +119,7 @@ async function bindDrive(
     provider: opts.provider,
     providerUid: `uid_${opts.id}`,
     label: opts.label,
-    payload: { cookie: `UID=uid_${opts.id};` },
+    payload: opts.provider === "pikpak" ? { accessToken: "test", refreshToken: "refresh" } : { cookie: `UID=uid_${opts.id};` },
     rootCid: "root_1",
     moviesCid: "movies_1",
     tvCid: "tv_1",
@@ -207,8 +207,8 @@ describe("C1-3 untrackTrackedTitle with optional cloud-drive & local-subtitle de
     ).toHaveLength(1);
   });
 
-  it("checked: enforces strict order `plan(list) -> repo.untrackTitle -> removeDirectory` and clears title_intent_note", async () => {
-    await bindDrive(repo, { id: "cs_a", provider: "pan115", label: "115 网盘" });
+  it.each([["pan115", "115"], ["pikpak", "PikPak"]])("checked %s enforces plan -> untrackTitle -> removeDirectory and clears title_intent_note", async (provider, label) => {
+    await bindDrive(repo, { id: "cs_a", provider, label: label + " 网盘" });
     await repo.saveWorkflowRunSnapshot(
       makeSeasonSnapshot({ tmdbId: 501, seasonNumber: 1, storageId: "cs_a", storageDirectoryId: "s1_dir" }),
     );
@@ -237,7 +237,7 @@ describe("C1-3 untrackTrackedTitle with optional cloud-drive & local-subtitle de
     expect(res.fileCleanup?.drives).toEqual([
       expect.objectContaining({
         storageId: "cs_a",
-        driveLabel: "115",
+        driveLabel: label,
         outcome: "deleted",
         removedDirectories: 1,
       }),

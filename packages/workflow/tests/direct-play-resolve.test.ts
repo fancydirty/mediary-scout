@@ -14,7 +14,32 @@ const base = { fileId, playerUserAgent, networkTag: "wifi" };
 const cdn = "https://cdn.example/video";
 afterEach(() => { vi.restoreAllMocks(); });
 
-describe("six-provider direct link resolution", () => {
+describe("seven-provider direct link resolution", () => {
+  it.each([true, false])("PikPak uses the host pair after a 401 and never sends its rotating grant (durable rotation %s)", async allowDurableRotation => {
+    const driveKey = "pikpak:example-uid";
+    const store = createMemoryReplicaStore(), local = new LocalDriveState();
+    const token = (epoch: number) => "header." + Buffer.from(JSON.stringify({ sub: "example-uid", epoch })).toString("base64url") + ".test";
+    const publish = (epoch: number) => authorReplicaRecord({ store, coll: "drive", logicalKey: driveKey, deviceId: "host", nowMs,
+      payload: makeDrive("pikpak", { accessToken: token(epoch), refreshToken: "host-only" }, epoch),
+    });
+    await publish(1);
+    const pullNow = vi.fn(async () => publish(2)), pushNow = vi.fn();
+    const http = vi.fn(async (req: DirectPlayHttpRequest) => {
+      expect(req.url).toBe("https://pikpak.ai/api/v1/files/" + fileId + "/links");
+      expect(JSON.stringify(req)).not.toContain("host-only");
+      if (access(req) === token(1)) return jsonReply({ error: { code: "unauthenticated" } }, 401);
+      expect(access(req)).toBe(token(2));
+      return jsonReply({ file_id: fileId, links: [{ kind: "content", url: cdn }] });
+    });
+    const broker = createDirectPlayBroker({ store, local, http, deviceId: "phone", pullNow, pushNow, allowDurableRotation,
+      peerBackoffMs: [0], nowMs: () => nowMs });
+    await expect(broker.resolve({ ...base, driveKey })).resolves.toMatchObject({ url: cdn, headers: {}, overlay: null });
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(pullNow).toHaveBeenCalledTimes(1);
+    expect(pushNow).not.toHaveBeenCalled();
+    expect(await local.getHealth(driveKey)).toEqual({ state: "ready", epoch: 2 });
+  });
+
   it.each([QUARK_PROFILE, UC_PROFILE])("binds $key cookies to the durable epoch and retries without stale stream cookies", async profile => {
     const cdn = profile.key === "quark" ? "https://dl-pc-zb.drive.quark.cn/video" : "https://dl-pc-sz-cf.pds.uc.cn/video";
     const credential = parseSyncedDriveCredential(makeDrive(profile.key, { cookie: "__uid=durable; __puus=do-not-use" }, 5))!;

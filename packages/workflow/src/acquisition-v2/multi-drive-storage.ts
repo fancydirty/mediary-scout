@@ -1,8 +1,9 @@
-import type { TransferAttempt } from "../domain.js";
+import type { ResourceType, TransferAttempt } from "../domain.js";
+import { brandSupportsProwlarr } from "../storage-brands.js";
 import { ensureMediaLibraryDirectory, findExistingMediaLibraryDirectory } from "../media-library-folder.js";
 import { formatByteSize, formatDriveSpaceSummary } from "../domain.js";
 import type { AcquisitionDriveContext, StorageExecutor } from "../ports.js";
-import { brandOfUrl, candidateDriveLabel, storageProviderForResourceType } from "./resource-link.js";
+import { candidateDriveLabel, storageProviderForResourceType, transferChannel } from "./resource-link.js";
 import type {
   SimTreeFile,
   StorageV2,
@@ -28,8 +29,6 @@ export function parseMultiDriveSeasonHandle(directoryId: string): number | null 
   return m ? Number(m[1]) : null;
 }
 
-const MAGNET_CAPABLE_PROVIDERS = new Set(["pan115", "guangya", "pan123"]);
-
 export interface MultiDriveTargetSpec {
   kind: "tv" | "movie";
   /** Category key in `drive.parents` ("tv" | "anime" | "movies"). */
@@ -43,6 +42,7 @@ export interface MultiDriveTargetSpec {
 
 export interface MultiDriveCandidateInfo {
   url: string;
+  type?: ResourceType;
   sizeBytes?: number;
 }
 
@@ -210,7 +210,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   resolveDriveForCandidate(candidateId: string, explicitStorageId?: string): DriveRuntimeState {
     const info = this.resolveCandidate(candidateId);
     const url = info?.url ?? "";
-    const channel = brandOfUrl(url);
+    const channel = transferChannel(url, info?.type);
     const requiredProvider = channel ? storageProviderForResourceType(channel) : null;
 
     if (explicitStorageId) {
@@ -221,10 +221,10 @@ export class MultiDriveStorageV2 implements StorageV2 {
       if (requiredProvider && explicit.drive.provider !== requiredProvider) {
         const expectedLabel = candidateDriveLabel(channel ?? "") ?? requiredProvider;
         throw new Error(
-          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}`,
+          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} requires ${expectedLabel} and cannot be transferred into ${explicit.drive.label}`,
         );
       }
-      if (channel === "magnet" && !MAGNET_CAPABLE_PROVIDERS.has(explicit.drive.provider)) {
+      if (channel === "magnet" && !brandSupportsProwlarr(explicit.drive.provider)) {
         throw new Error(
           `SANDBOX_MAGNET_UNSUPPORTED_ON_DRIVE: ${explicit.drive.label} does not support magnet/offline transfers`,
         );
@@ -237,7 +237,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       .map((d) => this.states.get(d.storageId)!)
       .filter((s) => {
         if (requiredProvider) return s.drive.provider === requiredProvider;
-        if (channel === "magnet") return MAGNET_CAPABLE_PROVIDERS.has(s.drive.provider);
+        if (channel === "magnet") return brandSupportsProwlarr(s.drive.provider);
         return true;
       });
 
@@ -261,7 +261,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   private hasEnoughSpace(drive: AcquisitionDriveContext, requiredBytes?: number): boolean {
-    if (!drive.space) return true;
+    if (!drive.space || drive.space.totalBytes === -1) return true;
     const summary = formatDriveSpaceSummary(drive.space);
     if (summary.overQuota || summary.remainingBytes === null || summary.remainingBytes <= 0) {
       return false;

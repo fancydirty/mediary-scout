@@ -339,7 +339,7 @@ describe("emby-endpoints property-based invariants", () => {
                 detectCurrentAccessMode({ endpoints: resolved, currentOrigin, isRemote }),
               );
             }
-            expect(describeEmbyDriveScope(mode).driveCount).toBe(mode === "lan" ? 6 : 4);
+            expect(describeEmbyDriveScope(mode).driveCount).toBe(mode === "lan" ? 7 : 5);
           };
 
           checkAutoSelectionInvariant();
@@ -353,7 +353,7 @@ describe("emby-endpoints property-based invariants", () => {
                 isRemote,
               });
               expect(mode).toBe(step.mode);
-              expect(describeEmbyDriveScope(mode).driveCount).toBe(mode === "lan" ? 6 : 4);
+              expect(describeEmbyDriveScope(mode).driveCount).toBe(mode === "lan" ? 7 : 5);
             } else {
               const prevManualMode = state.manualMode;
               const prevWasLive = state.manualOriginAtSelect !== null;

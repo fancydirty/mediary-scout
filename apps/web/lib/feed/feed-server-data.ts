@@ -336,7 +336,7 @@ function isDriveCapacityOrOfflineLine(line: string): boolean {
 
 function mentionsAnyDriveName(line: string, driveLabel: string | undefined): boolean {
   if (driveLabel && line.includes(driveLabel)) return true;
-  return /115|夸克|quark|天翼|123|光鸭|阿里云|alipan|百度|UC\s*网盘|\bUC\b/i.test(line);
+  return /115|夸克|quark|天翼|123|光鸭|PikPak|阿里云|alipan|百度|UC\s*网盘|\bUC\b/i.test(line);
 }
 
 export interface BuildFeedTimelineInput {

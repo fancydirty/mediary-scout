@@ -149,6 +149,8 @@ describe("RealStorageV2.candidateLinkKind — every fail-loud share brand", () =
     const { storage } = adapter(new RecordingExecutor(), registry);
     registry.record({ ...candidate("m"), type: "magnet", providerPayload: { url: "magnet:?xt=urn:btih:abc" } });
     registry.record({ ...candidate("u"), type: "quark", providerPayload: { url: "https://example.com/nope" } });
+    registry.record({ ...candidate("pp"), type: "pikpak", providerPayload: { url: "https://mypikpak.com/s/123" } });
+    expect(storage.candidateLinkKind("pp")).toBe("unknown");
     expect(storage.candidateLinkKind("m")).toBe("magnet");
     expect(storage.candidateLinkKind("u")).toBe("unknown");
   });

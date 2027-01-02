@@ -8,7 +8,7 @@
  * library scanning.
  *
  * Playback delivery:
- *  - 115 / 123 / 光鸭 / 天翼 → pure HTTP 302 redirect straight to cloud CDN
+ *  - 115 / 123 / 光鸭 / 天翼 / PikPak → pure HTTP 302 redirect straight to cloud CDN
  *    (0 server bandwidth; 115 forwards the player's exact User-Agent).
  *  - 夸克 / UC → directive for the HTTP layer's zero-buffering Range proxy
  *    (injects rotated `__puus` Cookie + Referer + desktop UA).
@@ -53,6 +53,7 @@ import { PLAYBACK_TICKS_PER_SECOND, hasPlaybackResume } from "./playback-thresho
 import { distinctPlaybackEpisodes, withPlaybackTitle, writePlaybackReport } from "./playback-report.js";
 import type { PlaybackSeason, PlaybackSeasonScope, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
+import { DIRECT_REDIRECT_PROVIDERS } from "./storage-brand-labels.js";
 import {
   isTmdbEnrichmentFresh,
   isTmdbSeriesStatusEnded,
@@ -89,7 +90,7 @@ export const VIRTUAL_EMBY_VERSION = "4.8.10.0";
 const DEFAULT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 const EMBY_TICKS_PER_SECOND = PLAYBACK_TICKS_PER_SECOND;
 
-const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
+const REDIRECT_PRIORITY_PROVIDERS = new Set<string>(DIRECT_REDIRECT_PROVIDERS);
 export const PRIVATE_PLAYBACK_REQUIRED =
   "This source requires LAN access, a direct Tailscale connection or a private relay";
 
