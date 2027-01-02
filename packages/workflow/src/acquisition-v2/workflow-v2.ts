@@ -2,7 +2,7 @@ import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
 import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
 import type { VerifiedMediaContext } from "../connector-protocol.js";
-import type { AuditEvent } from "../domain.js";
+import type { AuditEvent, VerifiedFile } from "../domain.js";
 import {
   bindRecoveryDirectories,
   ensureSeasonAcquisitionDirectories,
@@ -17,7 +17,7 @@ import {
   type AcquisitionDirectories,
 } from "./directory-lifecycle.js";
 import type { DeadLinkStore } from "./dead-links.js";
-import { readLandedSize } from "./landed-size.js";
+import { clearCachedLandedVideos, readLandedVideos } from "./landed-size.js";
 import type { AgentToolEvent } from "./activity.js";
 import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./orchestrator.js";
 import type { JevJudge } from "../jev-judge.js";
@@ -113,6 +113,7 @@ export interface RunAcquisitionV2WorkflowResult {
    *  the notification's true per-episode size. Absent when the read failed/empty. */
   landedFileCount?: number;
   landedBytes?: number;
+  landedVideosByDir?: Record<string, VerifiedFile[]>;
   auditEvents: AuditEvent[];
   /** Drives on which season target directories were materialized during this run. */
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
@@ -155,6 +156,10 @@ export async function runAcquisitionV2Workflow(
   request: RunAcquisitionV2WorkflowRequest,
 ): Promise<RunAcquisitionV2WorkflowResult> {
   const multiDrive = Boolean(!request.stagingRecovery && request.drives && request.drives.length > 0);
+  clearCachedLandedVideos(request.executor);
+  for (const drive of request.drives ?? []) {
+    clearCachedLandedVideos(drive.storage);
+  }
   const directories = await resolveAcquisitionDirectories(request, multiDrive);
 
   // Harness-level leak guard: whatever the agent does (covers, fails, or
@@ -282,6 +287,7 @@ export async function runAcquisitionV2Workflow(
   }
 
   let landed: { fileCount: number; totalBytes: number } | undefined;
+  let landedVideosByDir: Record<string, VerifiedFile[]> | undefined;
   if (!request.userRequest) {
     const boundCodeSet = new Set(v2.coverage.bindings.map((b) => b.code));
     const allObtainedBound =
@@ -299,19 +305,28 @@ export async function runAcquisitionV2Workflow(
         landed = { fileCount: uniqueVideos.size, totalBytes };
       }
     } else if (!multiDrive) {
-      landed = await readLandedSize(request.executor, Object.values(directories.seasonDirectoryIds));
+      const scan = await readLandedVideos(request.executor, Object.values(directories.seasonDirectoryIds));
+      if (scan) {
+        landedVideosByDir = scan.filesByDir;
+        if (scan.fileCount > 0) {
+          landed = { fileCount: scan.fileCount, totalBytes: scan.totalBytes };
+        }
+      }
     } else if (v2.touchedTargetDrives && v2.touchedTargetDrives.length > 0) {
       const parts = await Promise.all(
-        v2.touchedTargetDrives.map((touched) => readLandedSize(touched.executor, touched.directoryIds)),
+        v2.touchedTargetDrives.map((touched) => readLandedVideos(touched.executor, touched.directoryIds)),
       );
       let totalFiles = 0;
       let totalBytes = 0;
+      const mergedByDir: Record<string, VerifiedFile[]> = {};
       for (const part of parts) {
         if (part) {
           totalFiles += part.fileCount;
           totalBytes += part.totalBytes;
+          Object.assign(mergedByDir, part.filesByDir);
         }
       }
+      landedVideosByDir = mergedByDir;
       if (totalFiles > 0) {
         landed = { fileCount: totalFiles, totalBytes };
       }
@@ -330,6 +345,7 @@ export async function runAcquisitionV2Workflow(
     auditEvents: v2.auditEvents,
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
     ...(landed ? { landedFileCount: landed.fileCount, landedBytes: landed.totalBytes } : {}),
+    ...(landedVideosByDir ? { landedVideosByDir } : {}),
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
   };
   };

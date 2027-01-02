@@ -5,9 +5,23 @@ import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator
 
 async function sandboxWithNeed(need: string[]) {
   const provider = new FakeResourceProviderV2({ results: {} });
-  const storage = new Storage115Simulator({ packs: {} });
+  const storage = new Storage115Simulator({
+    packs: { seed: { files: [{ path: "Show - 01.mkv", sizeBytes: 100 }] } },
+  });
+  if (need.length === 1 && need[0] === "MOVIE") {
+    const movieDir = await storage.createDirectory({ name: "Movie (2026)", parentId: "root" });
+    await storage.transferCandidate({ candidateId: "seed", intoDirectoryId: movieDir });
+    return new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need,
+    });
+  }
   const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
   const targetSeasonDirectoryId = await storage.createDirectory({ name: "Season 1", parentId: "root" });
+  await storage.transferCandidate({ candidateId: "seed", intoDirectoryId: targetSeasonDirectoryId });
   return new TaskSandbox({
     provider,
     storage,
@@ -83,17 +97,22 @@ describe("TaskSandbox — markObtained (agent's final declaration; NO mechanical
     expect(summary.obtained).toEqual(["S01E09", "S01E10", "S01E99", "S01E100"]);
   });
 
-  it("does NOT re-read 115 to verify presence — the mark is the agent's call", async () => {
-    // The system no longer mechanically re-reads the target dir to confirm a
-    // backing file exists. move/flatten already force-reread and handed the
-    // truth back; the mark is reversible; §1.13 has the agent re-judge from real
-    // files every patrol, so a stale mark self-heals. Correctness is the prompt
-    // ordering (clean/flatten → mark LAST), not a system gate.
-    const sandbox = await sandboxWithNeed(["S01E01"]);
+  it("refuses bare codes when storage is configured and the target directory holds 0 valid video files (#381 / #342-B)", async () => {
+    const provider = new FakeResourceProviderV2({ results: {} });
+    const storage = new Storage115Simulator({ packs: {} });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const targetSeasonDirectoryId = await storage.createDirectory({ name: "Season 1", parentId: "root" });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 1: targetSeasonDirectoryId },
+      need: ["S01E01"],
+    });
 
-    const result = await sandbox.markObtained({ codes: ["S01E01"] });
-
-    expect(result.confirmed).toEqual(["S01E01"]);
-    expect((await sandbox.finish()).coverageMet).toBe(true);
+    await expect(sandbox.markObtained({ codes: ["S01E01"] })).rejects.toThrow(
+      /SANDBOX_MARK_NO_VIDEO_IN_TARGET/,
+    );
+    expect((await sandbox.finish()).coverageMet).toBe(false);
   });
 });

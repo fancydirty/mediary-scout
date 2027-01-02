@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { VerifiedFile } from "../src/index.js";
-import { readLandedSize } from "../src/acquisition-v2/landed-size.js";
+import { getCachedLandedVideos, readLandedSize, readLandedVideos } from "../src/acquisition-v2/landed-size.js";
 
 const MB = 1024 * 1024;
 
@@ -38,5 +38,17 @@ describe("readLandedSize", () => {
       },
     };
     expect(await readLandedSize(executor, ["d1"])).toBeUndefined();
+  });
+
+  it("filters out 0-byte .mkv stubs from readLandedVideos, readLandedSize, and cached listings", async () => {
+    const stubOnly = { listVideoFiles: async () => [file("zero_stub", 0)] };
+    expect(await readLandedSize(stubOnly, ["d_zero"])).toBeUndefined();
+    const stubScan = await readLandedVideos(stubOnly, ["d_zero"]);
+    expect(stubScan).toEqual({ fileCount: 0, totalBytes: 0, filesByDir: { d_zero: [] } });
+    expect(getCachedLandedVideos(stubOnly, "d_zero")).toEqual([]);
+
+    const mixed = { listVideoFiles: async () => [file("zero_stub", 0), file("real_feature", 250 * MB)] };
+    expect(await readLandedSize(mixed, ["d_mix"])).toEqual({ fileCount: 1, totalBytes: 250 * MB });
+    expect(getCachedLandedVideos(mixed, "d_mix")?.map((f) => f.id)).toEqual(["real_feature"]);
   });
 });

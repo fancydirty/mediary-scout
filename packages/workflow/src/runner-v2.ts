@@ -26,6 +26,7 @@ import { knownCopyQuality, resolveCopyQualityFromVideos, sameFileIdSet } from ".
 import { explicitSeasonEpisodeCode } from "./virtual-emby-subtitles.js";
 
 export { explicitSeasonEpisodeCode };
+import { getCachedLandedVideos, readLandedVideos } from "./acquisition-v2/landed-size.js";
 import { makeProgressSink } from "./acquisition-v2/progress-sink.js";
 import { makeAgentTraceSink, combineToolEventSinks } from "./acquisition-v2/agent-trace-sink.js";
 import { runMovieAcquisitionV2, type MovieAcquisitionV2Result, type RunMovieAcquisitionV2Request } from "./movie-workflow-v2.js";
@@ -383,7 +384,9 @@ async function scanTouchedSeasonDrives(
       if (!seasonDirId) return null;
       let videoFiles: Array<{ id: string; name?: string; sizeBytes: number; episodeCode: string | null }> = [];
       try {
-        videoFiles = await drive.executor.listVideoFiles(seasonDirId);
+        const cached = getCachedLandedVideos(drive.executor, seasonDirId);
+        const raw = cached !== undefined ? (cached ?? []) : await drive.executor.listVideoFiles(seasonDirId);
+        videoFiles = raw.filter((f) => f.sizeBytes > 0);
       } catch {
         videoFiles = [];
       }
@@ -536,61 +539,390 @@ function resolveUpsertQuality(
   return inferred;
 }
 
+function addClaimedFileOwner(
+  ownersByFileId: Map<string, Set<string>>,
+  fileId: string,
+  episodeCode: string,
+): void {
+  if (!fileId) return;
+  let owners = ownersByFileId.get(fileId);
+  if (!owners) {
+    owners = new Set<string>();
+    ownersByFileId.set(fileId, owners);
+  }
+  owners.add(episodeCode);
+}
+
+function isFileClaimedByOtherEpisode(
+  ownersByFileId: ReadonlyMap<string, ReadonlySet<string>>,
+  fileId: string,
+  candidateCode: string,
+): boolean {
+  const owners = ownersByFileId.get(fileId);
+  return Boolean(owners && owners.size > 0 && !owners.has(candidateCode));
+}
+
+interface VerifiedSeasonReplacement {
+  episode: string;
+  fileIds: string[];
+  sizeBytes?: number;
+  storageId: string | null;
+}
+
+function buildDriveFileOwnershipMap(input: {
+  persistedPairs: Iterable<readonly [episodeCode: string, fileIds: readonly string[]]>;
+  explicitPairs: Iterable<readonly [episodeCode: string, fileIds: readonly string[]]>;
+}): {
+  ownersByFileId: Map<string, Set<string>>;
+  explicitOwnersByFileId: Map<string, Set<string>>;
+} {
+  const explicitOwnersByFileId = new Map<string, Set<string>>();
+  for (const [code, fileIds] of input.explicitPairs) {
+    for (const fid of fileIds) {
+      addClaimedFileOwner(explicitOwnersByFileId, fid, code);
+    }
+  }
+  const ownersByFileId = new Map<string, Set<string>>();
+  for (const [fid, owners] of explicitOwnersByFileId) {
+    ownersByFileId.set(fid, new Set(owners));
+  }
+  for (const [code, fileIds] of input.persistedPairs) {
+    for (const fid of fileIds) {
+      // Current explicit bindings and verified replacements supersede prior persisted ownership.
+      if (explicitOwnersByFileId.has(fid)) continue;
+      addClaimedFileOwner(ownersByFileId, fid, code);
+    }
+  }
+  return { ownersByFileId, explicitOwnersByFileId };
+}
+
+async function safeGetTrackedSeasonState(
+  repository: WorkflowRepository,
+  trackedSeasonId: string,
+  accountId: string,
+  connectedStorageId: string | null,
+): Promise<Awaited<ReturnType<WorkflowRepository["getTrackedSeasonState"]>>> {
+  try {
+    return await repository.getTrackedSeasonState(
+      trackedSeasonId,
+      connectedStorageId !== null ? { accountId, connectedStorageId } : accountId,
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function inferSingleDriveLegacySeasonFiles(input: {
+  storage?: StorageExecutor | undefined;
+  seasonDirId: string | undefined;
+  seasonNumber: number;
+  targetCodes: readonly string[];
+  claimedOwnersByFileId?: ReadonlyMap<string, ReadonlySet<string>>;
+  persistedFilesByCode?: ReadonlyMap<string, readonly string[]>;
+}): Promise<Map<string, { fileIds: string[]; sizeBytes: number | null }>> {
+  const byCode = new Map<string, { fileIds: string[]; sizeBytes: number | null }>();
+  const dirId = realDirId(input.seasonDirId);
+  if (!input.storage || !dirId || input.targetCodes.length === 0) {
+    return byCode;
+  }
+  let videoFiles = getCachedLandedVideos(input.storage, dirId);
+  if (videoFiles === undefined) {
+    const scan = await readLandedVideos(input.storage, [dirId]);
+    videoFiles = scan?.filesByDir[dirId] ?? [];
+  } else if (videoFiles === null) {
+    videoFiles = [];
+  }
+  videoFiles = videoFiles.filter((f) => f.sizeBytes > 0);
+  if (videoFiles.length === 0) {
+    return byCode;
+  }
+  const videoById = new Map(videoFiles.map((vf) => [vf.id, vf]));
+  const claimedOwners = input.claimedOwnersByFileId ?? new Map<string, ReadonlySet<string>>();
+  const byEp = new Map<string, { fileIds: string[]; sizeBytes: number }>();
+  const claimed = new Set<string>(claimedOwners.keys());
+  for (const vf of videoFiles) {
+    const code = legacyInferSeasonFileEpisodeCode(vf.name, input.seasonNumber, vf.episodeCode);
+    if (!code) continue;
+    if (isFileClaimedByOtherEpisode(claimedOwners, vf.id, code)) continue;
+    const cur = byEp.get(code) ?? { fileIds: [], sizeBytes: 0 };
+    cur.fileIds.push(vf.id);
+    cur.sizeBytes += vf.sizeBytes;
+    byEp.set(code, cur);
+    claimed.add(vf.id);
+  }
+  const unmappedTargetCodes: string[] = [];
+  for (const code of input.targetCodes) {
+    const hit = byEp.get(code);
+    if (hit && hit.fileIds.length > 0) {
+      byCode.set(code, { fileIds: hit.fileIds, sizeBytes: hit.sizeBytes });
+      continue;
+    }
+    const livePersisted = (input.persistedFilesByCode?.get(code) ?? []).filter((id) => videoById.has(id));
+    if (livePersisted.length > 0) {
+      byCode.set(code, {
+        fileIds: livePersisted,
+        sizeBytes: livePersisted.reduce((sum, id) => sum + (videoById.get(id)?.sizeBytes ?? 0), 0),
+      });
+      continue;
+    }
+    unmappedTargetCodes.push(code);
+  }
+  if (unmappedTargetCodes.length === 1) {
+    const unclaimed = videoFiles.filter(
+      (vf) => !claimed.has(vf.id) && !vf.episodeCode && !episodeCodeFromFileName(vf.name ?? ""),
+    );
+    if (unclaimed.length === 1) {
+      byCode.set(unmappedTargetCodes[0]!, {
+        fileIds: [unclaimed[0]!.id],
+        sizeBytes: claimedOwners.size === 0 ? unclaimed[0]!.sizeBytes : null,
+      });
+    }
+  }
+  return byCode;
+}
+
 async function resolvePrimaryDriveSeasonEpisodes(input: {
   repository: WorkflowRepository;
   accountId: string;
   primaryStorageId: string | null;
   seasonResult: BridgedV2Result["seasons"][number];
   touchedTargetDrives: BridgedV2Result["touchedTargetDrives"];
+  storage?: StorageExecutor | undefined;
+  seasonDirId?: string | undefined;
   getScans?: () => Promise<TouchedSeasonDriveScan[]>;
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
   bindings?: ReadonlyMap<string, VerifiedEpisodeBinding>;
+  replacements?: ReadonlyMap<string, VerifiedSeasonReplacement>;
+  notFoundEpisodes?: ReadonlySet<string>;
 }): Promise<EpisodeState[]> {
   const touched = input.touchedTargetDrives ?? [];
   const known = new Set(touched.map((drive) => drive.storageId));
   const fallback = input.primaryStorageId ?? (known.size === 1 ? [...known][0]! : null);
   const prior = input.priorObtained ?? new Set<string>();
   const bindings = input.bindings;
+  const replacements = input.replacements;
+  const notFound = input.notFoundEpisodes ?? new Set<string>();
 
   if (touched.length === 0 || !input.primaryStorageId) {
-    if (!bindings?.size) return input.seasonResult.episodes;
-    return input.seasonResult.episodes.map((episode) => {
-      const binding = bindings.get(episode.episodeCode);
-      if (!binding) return episode;
-      const { byDrive, unscopedVideoIds } = groupBindingFilesByDrive(binding, known, fallback);
-      const primaryIds = fallback ? (byDrive.get(fallback)?.videoIds ?? []) : unscopedVideoIds;
-      if (primaryIds.length === 0 && fallback && byDrive.size > 0) {
-        return { ...episode, obtained: false, verifiedFileIds: [] };
+    let baseEpisodes = input.seasonResult.episodes;
+    const explicitPairs: Array<readonly [string, readonly string[]]> = [];
+    const resolvedExplicitCodes = new Set<string>();
+    if (bindings?.size) {
+      baseEpisodes = baseEpisodes.map((episode) => {
+        const binding = bindings.get(episode.episodeCode);
+        if (!binding) return episode;
+        resolvedExplicitCodes.add(episode.episodeCode);
+        const { byDrive, unscopedVideoIds } = groupBindingFilesByDrive(binding, known, fallback);
+        const primaryIds = fallback ? (byDrive.get(fallback)?.videoIds ?? []) : unscopedVideoIds;
+        if (primaryIds.length === 0 && fallback && byDrive.size > 0) {
+          return { ...episode, obtained: false, verifiedFileIds: [] };
+        }
+        if (primaryIds.length > 0) {
+          explicitPairs.push([episode.episodeCode, primaryIds]);
+        }
+        return { ...episode, verifiedFileIds: primaryIds.length > 0 ? primaryIds : episode.verifiedFileIds };
+      });
+    }
+    if (replacements?.size) {
+      baseEpisodes = baseEpisodes.map((episode) => {
+        if (resolvedExplicitCodes.has(episode.episodeCode)) return episode;
+        const rep = replacements.get(episode.episodeCode);
+        if (!rep) return episode;
+        resolvedExplicitCodes.add(episode.episodeCode);
+        const onPrimary = !input.primaryStorageId || !rep.storageId || rep.storageId === input.primaryStorageId;
+        if (onPrimary && rep.fileIds.length > 0) {
+          explicitPairs.push([episode.episodeCode, rep.fileIds]);
+          return episode.obtained ? { ...episode, verifiedFileIds: [...rep.fileIds] } : episode;
+        }
+        return episode;
+      });
+    }
+    const unresolvedObtained = baseEpisodes.filter(
+      (ep) => ep.obtained && !resolvedExplicitCodes.has(ep.episodeCode),
+    );
+    if (unresolvedObtained.length === 0) {
+      return baseEpisodes;
+    }
+    const [existingCopiesMap, existingState] = await Promise.all([
+      loadExistingCopiesMap(input.repository, input.seasonResult.season.id),
+      safeGetTrackedSeasonState(
+        input.repository,
+        input.seasonResult.season.id,
+        input.accountId,
+        input.primaryStorageId,
+      ),
+    ]);
+    const persistedByCode = new Map<string, string[]>();
+    for (const ep of existingState?.episodes ?? []) {
+      if (ep.obtained && ep.verifiedFileIds.length > 0) {
+        persistedByCode.set(ep.episodeCode, [...ep.verifiedFileIds]);
       }
-      return { ...episode, verifiedFileIds: primaryIds.length > 0 ? primaryIds : episode.verifiedFileIds };
+    }
+    if (input.primaryStorageId) {
+      for (const row of existingCopiesMap.values()) {
+        if (row.storageId === input.primaryStorageId && row.fileIds.length > 0) {
+          const prev = persistedByCode.get(row.episodeCode);
+          persistedByCode.set(
+            row.episodeCode,
+            prev ? [...new Set([...row.fileIds, ...prev])] : [...row.fileIds],
+          );
+        }
+      }
+    }
+    for (const ep of baseEpisodes) {
+      if (!resolvedExplicitCodes.has(ep.episodeCode) && ep.verifiedFileIds.length > 0) {
+        const prev = persistedByCode.get(ep.episodeCode);
+        persistedByCode.set(
+          ep.episodeCode,
+          prev ? [...new Set([...ep.verifiedFileIds, ...prev])] : [...ep.verifiedFileIds],
+        );
+      }
+    }
+    const { ownersByFileId: claimedOwners, explicitOwnersByFileId } = buildDriveFileOwnershipMap({
+      persistedPairs: persistedByCode.entries(),
+      explicitPairs,
+    });
+    const availablePersistedByCode = new Map<string, string[]>();
+    for (const [code, fids] of persistedByCode) {
+      const avail = fids.filter((fid) => !isFileClaimedByOtherEpisode(explicitOwnersByFileId, fid, code));
+      if (avail.length > 0) availablePersistedByCode.set(code, avail);
+    }
+    baseEpisodes = baseEpisodes.map((ep) => {
+      if (!ep.obtained || resolvedExplicitCodes.has(ep.episodeCode)) return ep;
+      if (ep.verifiedFileIds.length > 0) {
+        const filtered = ep.verifiedFileIds.filter(
+          (fid) => !isFileClaimedByOtherEpisode(explicitOwnersByFileId, fid, ep.episodeCode),
+        );
+        return filtered.length === ep.verifiedFileIds.length ? ep : { ...ep, verifiedFileIds: filtered };
+      }
+      if (prior.has(ep.episodeCode) || notFound.has(ep.episodeCode)) {
+        const kept = availablePersistedByCode.get(ep.episodeCode);
+        return kept && kept.length > 0 ? { ...ep, verifiedFileIds: [...kept] } : ep;
+      }
+      return ep;
+    });
+    const unboundLandedCodes = baseEpisodes
+      .filter(
+        (ep) =>
+          ep.obtained &&
+          !prior.has(ep.episodeCode) &&
+          !notFound.has(ep.episodeCode) &&
+          !resolvedExplicitCodes.has(ep.episodeCode) &&
+          ep.verifiedFileIds.length === 0,
+      )
+      .map((ep) => ep.episodeCode);
+    if (unboundLandedCodes.length === 0) {
+      return baseEpisodes;
+    }
+    if (!input.storage) {
+      return baseEpisodes.map((ep) => {
+        if (!ep.obtained || ep.verifiedFileIds.length > 0 || resolvedExplicitCodes.has(ep.episodeCode)) return ep;
+        const kept = availablePersistedByCode.get(ep.episodeCode);
+        return kept && kept.length > 0 ? { ...ep, verifiedFileIds: [...kept] } : ep;
+      });
+    }
+    const inferred = await inferSingleDriveLegacySeasonFiles({
+      storage: input.storage,
+      seasonDirId: input.seasonDirId ?? input.seasonResult.season.storageDirectoryId,
+      seasonNumber: input.seasonResult.season.seasonNumber,
+      targetCodes: unboundLandedCodes,
+      claimedOwnersByFileId: claimedOwners,
+      persistedFilesByCode: availablePersistedByCode,
+    });
+    if (inferred.size === 0) return baseEpisodes;
+    return baseEpisodes.map((ep) => {
+      if (!ep.obtained || ep.verifiedFileIds.length > 0 || resolvedExplicitCodes.has(ep.episodeCode)) return ep;
+      const hit = inferred.get(ep.episodeCode);
+      return hit && hit.fileIds.length > 0 ? { ...ep, verifiedFileIds: hit.fileIds } : ep;
     });
   }
 
   const unboundLanded = input.seasonResult.episodes
-    .filter((ep) => ep.obtained && !prior.has(ep.episodeCode) && !bindings?.has(ep.episodeCode))
+    .filter(
+      (ep) =>
+        ep.obtained &&
+        !prior.has(ep.episodeCode) &&
+        !notFound.has(ep.episodeCode) &&
+        !bindings?.has(ep.episodeCode) &&
+        !replacements?.has(ep.episodeCode),
+    )
     .map((ep) => ep.episodeCode);
 
-  if (unboundLanded.length === 0 && bindings?.size) {
-    const existingState =
-      prior.size > 0 || touched.length > 1
-        ? await input.repository.getTrackedSeasonState(input.seasonResult.season.id, {
-            accountId: input.accountId,
-            connectedStorageId: input.primaryStorageId,
-          })
-        : null;
-    const priorByCode = new Map(
-      (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, e.verifiedFileIds]),
+  if (unboundLanded.length === 0 && (bindings?.size || replacements?.size)) {
+    const [existingCopiesMap, existingState] = await Promise.all([
+      loadExistingCopiesMap(input.repository, input.seasonResult.season.id),
+      prior.size > 0 || touched.length > 1 || replacements?.size || notFound.size > 0
+        ? safeGetTrackedSeasonState(
+            input.repository,
+            input.seasonResult.season.id,
+            input.accountId,
+            input.primaryStorageId,
+          )
+        : Promise.resolve(null),
+    ]);
+    const hadPriorOnPrimary = new Set<string>(
+      (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => e.episodeCode),
     );
-    const singlePrimaryTouch = touched.length === 1 && touched[0]!.storageId === input.primaryStorageId;
+    const persistedByCode = new Map<string, string[]>(
+      (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, [...e.verifiedFileIds]]),
+    );
+    for (const row of existingCopiesMap.values()) {
+      if (row.storageId === input.primaryStorageId && row.fileIds.length > 0) {
+        hadPriorOnPrimary.add(row.episodeCode);
+        const prev = persistedByCode.get(row.episodeCode);
+        persistedByCode.set(
+          row.episodeCode,
+          prev && prev.length > 0 ? [...new Set([...row.fileIds, ...prev])] : [...row.fileIds],
+        );
+      }
+    }
+    const explicitPairs: Array<readonly [string, readonly string[]]> = [];
+    if (bindings?.size) {
+      for (const [code, binding] of bindings) {
+        const { byDrive } = groupBindingFilesByDrive(binding, known, fallback);
+        const primaryVideos = byDrive.get(input.primaryStorageId)?.videoIds ?? [];
+        if (primaryVideos.length > 0) explicitPairs.push([code, primaryVideos]);
+      }
+    }
+    if (replacements?.size) {
+      for (const [code, rep] of replacements) {
+        if (bindings?.has(code)) continue;
+        if (rep.storageId === input.primaryStorageId && rep.fileIds.length > 0) {
+          explicitPairs.push([code, rep.fileIds]);
+        }
+      }
+    }
+    const { explicitOwnersByFileId } = buildDriveFileOwnershipMap({
+      persistedPairs: persistedByCode.entries(),
+      explicitPairs,
+    });
+    const priorFilesFor = (code: string): string[] | undefined => {
+      if (!hadPriorOnPrimary.has(code)) return undefined;
+      return (persistedByCode.get(code) ?? []).filter(
+        (fid) => !isFileClaimedByOtherEpisode(explicitOwnersByFileId, fid, code),
+      );
+    };
+    const singlePrimaryTouch =
+      touched.length === 1 && touched[0]!.storageId === input.primaryStorageId && !replacements?.size && !notFound.size;
     return input.seasonResult.episodes.map((episode) => {
-      const binding = bindings.get(episode.episodeCode);
-      const priorFiles = priorByCode.get(episode.episodeCode);
+      const binding = bindings?.get(episode.episodeCode);
+      const rep = !binding ? replacements?.get(episode.episodeCode) : undefined;
+      const priorFiles = priorFilesFor(episode.episodeCode);
       if (binding) {
         const { byDrive } = groupBindingFilesByDrive(binding, known, fallback);
         const primaryVideos = byDrive.get(input.primaryStorageId!)?.videoIds ?? [];
         if (primaryVideos.length > 0) {
           return { ...episode, obtained: true, verifiedFileIds: primaryVideos };
+        }
+        if (priorFiles !== undefined) {
+          return { ...episode, obtained: true, verifiedFileIds: priorFiles };
+        }
+        return { ...episode, obtained: false, verifiedFileIds: [] };
+      }
+      if (rep) {
+        if (rep.storageId === input.primaryStorageId && rep.fileIds.length > 0) {
+          return { ...episode, obtained: true, verifiedFileIds: [...rep.fileIds] };
         }
         if (priorFiles !== undefined) {
           return { ...episode, obtained: true, verifiedFileIds: priorFiles };
@@ -615,33 +947,91 @@ async function resolvePrimaryDriveSeasonEpisodes(input: {
   const primaryScan = scans.find((s) => s.drive.storageId === input.primaryStorageId);
   if (
     !bindings?.size &&
+    !replacements?.size &&
+    !notFound.size &&
     ((touched.length === 1 && primaryScan) ||
       (nonEmptyScans.length === 1 && nonEmptyScans[0]!.drive.storageId === input.primaryStorageId))
   ) {
     return input.seasonResult.episodes;
   }
+  const [existingCopiesMap, existingState] = await Promise.all([
+    loadExistingCopiesMap(input.repository, input.seasonResult.season.id),
+    safeGetTrackedSeasonState(
+      input.repository,
+      input.seasonResult.season.id,
+      input.accountId,
+      input.primaryStorageId,
+    ),
+  ]);
+  const hadPriorOnPrimary = new Set<string>(
+    (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => e.episodeCode),
+  );
+  const persistedByCode = new Map<string, string[]>(
+    (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, [...e.verifiedFileIds]]),
+  );
+  for (const row of existingCopiesMap.values()) {
+    if (row.storageId === input.primaryStorageId && row.fileIds.length > 0) {
+      hadPriorOnPrimary.add(row.episodeCode);
+      const prev = persistedByCode.get(row.episodeCode);
+      persistedByCode.set(
+        row.episodeCode,
+        prev && prev.length > 0 ? [...new Set([...row.fileIds, ...prev])] : [...row.fileIds],
+      );
+    }
+  }
+  const explicitPairs: Array<readonly [string, readonly string[]]> = [];
+  if (bindings?.size) {
+    for (const [code, binding] of bindings) {
+      const { byDrive } = groupBindingFilesByDrive(binding, known, fallback);
+      const primaryVideos = byDrive.get(input.primaryStorageId)?.videoIds ?? [];
+      if (primaryVideos.length > 0) explicitPairs.push([code, primaryVideos]);
+    }
+  }
+  if (replacements?.size) {
+    for (const [code, rep] of replacements) {
+      if (bindings?.has(code)) continue;
+      if (rep.storageId === input.primaryStorageId && rep.fileIds.length > 0) {
+        explicitPairs.push([code, rep.fileIds]);
+      }
+    }
+  }
+  const { ownersByFileId: primaryOwnersByFileId, explicitOwnersByFileId } = buildDriveFileOwnershipMap({
+    persistedPairs: persistedByCode.entries(),
+    explicitPairs,
+  });
+  const priorFilesFor = (code: string): string[] | undefined => {
+    if (!hadPriorOnPrimary.has(code)) return undefined;
+    return (persistedByCode.get(code) ?? []).filter(
+      (fid) => !isFileClaimedByOtherEpisode(explicitOwnersByFileId, fid, code),
+    );
+  };
   const byEp = new Map<string, string[]>();
   if (primaryScan) {
     for (const [code, info] of primaryScan.byEp) {
-      byEp.set(code, info.fileIds);
+      if (prior.has(code) || notFound.has(code) || bindings?.has(code) || replacements?.has(code)) continue;
+      const available = info.fileIds.filter((fid) => !isFileClaimedByOtherEpisode(primaryOwnersByFileId, fid, code));
+      if (available.length > 0) byEp.set(code, available);
     }
   }
-  const existingState = await input.repository.getTrackedSeasonState(
-    input.seasonResult.season.id,
-    { accountId: input.accountId, connectedStorageId: input.primaryStorageId },
-  );
-  const priorByCode = new Map(
-    (existingState?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, e.verifiedFileIds]),
-  );
   const onPrimary = attributeLandedEpisodes(scans, unboundLanded, input.primaryStorageId).get(input.primaryStorageId);
   return input.seasonResult.episodes.map((ep) => {
     const binding = bindings?.get(ep.episodeCode);
-    const priorFiles = priorByCode.get(ep.episodeCode);
+    const rep = !binding ? replacements?.get(ep.episodeCode) : undefined;
+    const priorFiles = priorFilesFor(ep.episodeCode);
     if (binding) {
       const { byDrive } = groupBindingFilesByDrive(binding, known, fallback);
       const primaryVideos = byDrive.get(input.primaryStorageId!)?.videoIds ?? [];
       if (primaryVideos.length > 0) {
         return { ...ep, obtained: true, verifiedFileIds: primaryVideos };
+      }
+      if (priorFiles !== undefined) {
+        return { ...ep, obtained: true, verifiedFileIds: priorFiles };
+      }
+      return { ...ep, obtained: false, verifiedFileIds: [] };
+    }
+    if (rep) {
+      if (rep.storageId === input.primaryStorageId && rep.fileIds.length > 0) {
+        return { ...ep, obtained: true, verifiedFileIds: [...rep.fileIds] };
       }
       if (priorFiles !== undefined) {
         return { ...ep, obtained: true, verifiedFileIds: priorFiles };
@@ -770,6 +1160,8 @@ async function recordTouchedSeasonCopies(input: {
   title: MediaTitle;
   seasonResult: BridgedV2Result["seasons"][number];
   touchedTargetDrives: BridgedV2Result["touchedTargetDrives"];
+  storage?: StorageExecutor | undefined;
+  seasonDirId?: string | undefined;
   runId: string;
   recordedAt: string;
   getScans?: () => Promise<TouchedSeasonDriveScan[]>;
@@ -778,25 +1170,35 @@ async function recordTouchedSeasonCopies(input: {
    *  record them again, nor hand them to another drive. */
   priorObtained?: ReadonlySet<string>;
   bindings?: ReadonlyMap<string, VerifiedEpisodeBinding>;
+  replacements?: ReadonlyMap<string, VerifiedSeasonReplacement>;
+  notFoundEpisodes?: ReadonlySet<string>;
 }): Promise<EpisodeCopy[]> {
   if (!input.repository.upsertEpisodeCopies) {
     return [];
   }
   const touched = input.touchedTargetDrives ?? [];
   const obtainedEpisodes = input.seasonResult.episodes.filter((ep) => ep.obtained);
+  const obtainedCodeSet = new Set(obtainedEpisodes.map((ep) => ep.episodeCode));
   const boundCopies: EpisodeCopy[] = [];
+  const replacedCopies: EpisodeCopy[] = [];
   const boundSecondaryFilesByDrive = new Map<string, Map<string, string[]>>();
   let existingCopiesPromise: Promise<Map<string, EpisodeCopy>> | undefined;
   const getExistingCopies = () => {
     existingCopiesPromise ??= loadExistingCopiesMap(input.repository, input.seasonResult.season.id);
     return existingCopiesPromise;
   };
+  let lazyScansPromise: Promise<TouchedSeasonDriveScan[]> | undefined;
+  const getLazyScans = () => {
+    lazyScansPromise ??= input.getScans
+      ? input.getScans()
+      : scanTouchedSeasonDrives(touched, input.seasonResult.season.seasonNumber);
+    return lazyScansPromise;
+  };
 
   if (input.bindings?.size) {
     const existingByKey = await getExistingCopies();
     const known = new Set(touched.map((drive) => drive.storageId));
     const fallback = input.primaryStorageId ?? (known.size === 1 ? [...known][0]! : null);
-    const obtainedCodeSet = new Set(obtainedEpisodes.map((ep) => ep.episodeCode));
     // Heal `prior` episodes too if the agent submitted verified bindings for them (§2.3 #3).
     const candidateCodes = new Set<string>([
       ...obtainedCodeSet,
@@ -832,18 +1234,96 @@ async function recordTouchedSeasonCopies(input: {
         }
       }
     }
-    if (boundCopies.length > 0) {
-      await input.repository.upsertEpisodeCopies(boundCopies);
-    }
   }
 
   const boundCodes = new Set(input.bindings?.keys() ?? []);
-  const unboundObtained = obtainedEpisodes.filter((episode) => !boundCodes.has(episode.episodeCode));
+  const replacedCodes = new Set<string>();
+  if (input.replacements?.size) {
+    const existingByKey = await getExistingCopies();
+    let singleDirVideos: Array<{ id: string; name?: string; sizeBytes: number }> | undefined;
+    let singleDirLoaded = false;
+    const loadSingleDirVideos = async () => {
+      if (singleDirLoaded) return singleDirVideos ?? [];
+      singleDirLoaded = true;
+      const dirId = realDirId(input.seasonDirId ?? input.seasonResult.season.storageDirectoryId);
+      if (!input.storage || !dirId) {
+        singleDirVideos = [];
+        return singleDirVideos;
+      }
+      const cached = getCachedLandedVideos(input.storage, dirId);
+      if (cached !== undefined) {
+        singleDirVideos = (cached ?? []).filter((f) => f.sizeBytes > 0);
+      } else {
+        const scan = await readLandedVideos(input.storage, [dirId]);
+        singleDirVideos = (scan?.filesByDir[dirId] ?? []).filter((f) => f.sizeBytes > 0);
+      }
+      return singleDirVideos;
+    };
+    for (const [code, rep] of input.replacements) {
+      if (boundCodes.has(code)) continue;
+      replacedCodes.add(code);
+      if (!obtainedCodeSet.has(code) || rep.fileIds.length === 0) continue;
+      const targetStorageId =
+        touched.length === 0
+          ? input.primaryStorageId
+          : (rep.storageId ?? (touched.length === 1 ? touched[0]!.storageId : input.primaryStorageId));
+      if (!targetStorageId) continue;
+      const dirVideos =
+        touched.length === 0
+          ? await loadSingleDirVideos()
+          : ((await getLazyScans()).find((s) => s.drive.storageId === targetStorageId)?.videoFiles ?? []);
+      const videoById = new Map(dirVideos.map((vf) => [vf.id, vf]));
+      const matched = rep.fileIds
+        .map((id) => videoById.get(id))
+        .filter((v): v is NonNullable<typeof v> => v !== undefined);
+      const allMatched = matched.length === rep.fileIds.length && matched.every((v) => v.sizeBytes > 0);
+      const summedBytes = matched.reduce((sum, v) => sum + v.sizeBytes, 0);
+      const sizeBytes =
+        (allMatched && summedBytes > 0 ? summedBytes : 0) ||
+        (typeof rep.sizeBytes === "number" && rep.sizeBytes > 0 ? rep.sizeBytes : summedBytes || null);
+      const inferredQuality = allMatched
+        ? resolveCopyQualityFromVideos(matched.map((v) => ({ path: v.name })))
+        : null;
+      const existing = existingByKey.get(episodeCopyLookupKey(targetStorageId, code));
+      replacedCopies.push({
+        trackedSeasonId: input.seasonResult.season.id,
+        episodeCode: code,
+        storageId: targetStorageId,
+        fileIds: [...rep.fileIds],
+        sizeBytes,
+        quality: resolveUpsertQuality(existing, rep.fileIds, inferredQuality),
+        runId: input.runId,
+        recordedAt: input.recordedAt,
+        bindingSource: "legacy",
+      });
+      if (targetStorageId !== input.primaryStorageId) {
+        let map = boundSecondaryFilesByDrive.get(targetStorageId);
+        if (!map) {
+          map = new Map();
+          boundSecondaryFilesByDrive.set(targetStorageId, map);
+        }
+        map.set(code, [...rep.fileIds]);
+      }
+    }
+  }
+
+  const explicitUpserts = [...boundCopies, ...replacedCopies];
+  if (explicitUpserts.length > 0) {
+    await input.repository.upsertEpisodeCopies(explicitUpserts);
+  }
+
+  const notFound = input.notFoundEpisodes ?? new Set<string>();
+  const unboundObtained = obtainedEpisodes.filter(
+    (episode) =>
+      !boundCodes.has(episode.episodeCode) &&
+      !replacedCodes.has(episode.episodeCode) &&
+      !notFound.has(episode.episodeCode),
+  );
   const prior = input.priorObtained ?? new Set<string>();
   const landedThisRun = unboundObtained.filter((ep) => !prior.has(ep.episodeCode));
   const landedCodes = new Set(landedThisRun.map((ep) => ep.episodeCode));
 
-  // All newly landed episodes were bound: persist any secondary drive snapshots without scanning!
+  // All newly landed episodes were bound or replaced: persist any secondary drive snapshots without scanning!
   if (landedThisRun.length === 0) {
     for (const [storageId, fileMap] of boundSecondaryFilesByDrive) {
       const touchedDrive = touched.find((d) => d.storageId === storageId);
@@ -866,43 +1346,119 @@ async function recordTouchedSeasonCopies(input: {
         fileIdsByCode: fileMap,
       });
     }
-    return boundCopies;
+    return explicitUpserts;
   }
 
   // If no multi-drive coordinator ran (or only the primary drive was touched),
   // record episode_copies against the primary drive when known — only for what
   // landed this run: an already-current patrol has nothing to record (issue #369).
   if (touched.length === 0) {
-    if (!input.primaryStorageId || landedThisRun.length === 0) return boundCopies;
-    const copies: EpisodeCopy[] = landedThisRun.map((ep) => ({
-      trackedSeasonId: input.seasonResult.season.id,
-      episodeCode: ep.episodeCode,
-      storageId: input.primaryStorageId!,
-      fileIds: [...ep.verifiedFileIds],
-      sizeBytes: null,
-      quality: null,
-      runId: input.runId,
-      recordedAt: input.recordedAt,
-      bindingSource: "legacy",
-    }));
-    await input.repository.upsertEpisodeCopies(copies);
-    return [...boundCopies, ...copies];
+    if (!input.primaryStorageId || landedThisRun.length === 0) return explicitUpserts;
+    const [existingByKey, existingPrimaryState] = await Promise.all([
+      getExistingCopies(),
+      safeGetTrackedSeasonState(
+        input.repository,
+        input.seasonResult.season.id,
+        input.accountId,
+        input.primaryStorageId,
+      ),
+    ]);
+    const persistedByCode = new Map<string, string[]>();
+    for (const ep of existingPrimaryState?.episodes ?? []) {
+      if (ep.obtained && ep.verifiedFileIds.length > 0) {
+        persistedByCode.set(ep.episodeCode, [...ep.verifiedFileIds]);
+      }
+    }
+    for (const row of existingByKey.values()) {
+      if (row.storageId === input.primaryStorageId && row.fileIds.length > 0) {
+        const prev = persistedByCode.get(row.episodeCode);
+        persistedByCode.set(
+          row.episodeCode,
+          prev ? [...new Set([...row.fileIds, ...prev])] : [...row.fileIds],
+        );
+      }
+    }
+    for (const ep of input.seasonResult.episodes) {
+      if (prior.has(ep.episodeCode) && ep.verifiedFileIds.length > 0) {
+        const prev = persistedByCode.get(ep.episodeCode);
+        persistedByCode.set(
+          ep.episodeCode,
+          prev ? [...new Set([...ep.verifiedFileIds, ...prev])] : [...ep.verifiedFileIds],
+        );
+      }
+    }
+    const explicitPairs: Array<readonly [string, readonly string[]]> = explicitUpserts
+      .filter((c) => c.storageId === input.primaryStorageId)
+      .map((c) => [c.episodeCode, c.fileIds] as const);
+    const { ownersByFileId: claimedOwners, explicitOwnersByFileId } = buildDriveFileOwnershipMap({
+      persistedPairs: persistedByCode.entries(),
+      explicitPairs,
+    });
+    const availablePersistedByCode = new Map<string, string[]>();
+    for (const [code, fids] of persistedByCode) {
+      const avail = fids.filter((fid) => !isFileClaimedByOtherEpisode(explicitOwnersByFileId, fid, code));
+      if (avail.length > 0) availablePersistedByCode.set(code, avail);
+    }
+    const inferred = await inferSingleDriveLegacySeasonFiles({
+      storage: input.storage,
+      seasonDirId: input.seasonDirId ?? input.seasonResult.season.storageDirectoryId,
+      seasonNumber: input.seasonResult.season.seasonNumber,
+      targetCodes: landedThisRun.map((ep) => ep.episodeCode),
+      claimedOwnersByFileId: claimedOwners,
+      persistedFilesByCode: availablePersistedByCode,
+    });
+    const copies: EpisodeCopy[] = landedThisRun
+      .map((ep) => {
+        const hit = inferred.get(ep.episodeCode);
+        const fallbackVerified = ep.verifiedFileIds.filter(
+          (fid) => !isFileClaimedByOtherEpisode(claimedOwners, fid, ep.episodeCode),
+        );
+        const fileIds =
+          hit && hit.fileIds.length > 0 ? hit.fileIds : fallbackVerified;
+        const existing = existingByKey.get(episodeCopyLookupKey(input.primaryStorageId!, ep.episodeCode));
+        const unchangedExisting = Boolean(existing && fileIds.length > 0 && sameFileIdSet(existing.fileIds, fileIds));
+        return {
+          trackedSeasonId: input.seasonResult.season.id,
+          episodeCode: ep.episodeCode,
+          storageId: input.primaryStorageId!,
+          fileIds,
+          sizeBytes: hit?.sizeBytes ?? (unchangedExisting ? existing!.sizeBytes : null),
+          quality: resolveUpsertQuality(existing, fileIds, null),
+          runId: input.runId,
+          recordedAt: input.recordedAt,
+          ...(unchangedExisting && existing?.subtitleFiles ? { subtitleFiles: existing.subtitleFiles } : {}),
+          bindingSource: unchangedExisting ? (existing!.bindingSource ?? "legacy") : ("legacy" as const),
+        };
+      })
+      .filter((c) => c.fileIds.length > 0);
+    if (copies.length > 0) {
+      await input.repository.upsertEpisodeCopies(copies);
+    }
+    return [...explicitUpserts, ...copies];
   }
 
   // Inspect each touched drive's season directory to attribute episodes and file sizes
   // to the exact storageId where they landed (C8 single source of truth).
   // An empty directory created during a read-only probe on another drive (0 videoFiles)
   // must not prevent single-drive attribution when only one drive actually holds files.
-  const scans = input.getScans
-    ? await input.getScans()
-    : await scanTouchedSeasonDrives(touched, input.seasonResult.season.seasonNumber);
+  const scans = await getLazyScans();
   // A read-only inspection also counts a drive as touched; its directory shows the
   // earlier episodes too, which were recorded when they landed — only this run's are
   // attributed.
   const attribution = attributeLandedEpisodes(scans, [...landedCodes], input.primaryStorageId);
 
   const copies: EpisodeCopy[] = [];
-  const existingByKey = await getExistingCopies();
+  const [existingByKey, existingPrimaryState] = await Promise.all([
+    getExistingCopies(),
+    input.primaryStorageId
+      ? safeGetTrackedSeasonState(
+          input.repository,
+          input.seasonResult.season.id,
+          input.accountId,
+          input.primaryStorageId,
+        )
+      : Promise.resolve(null),
+  ]);
   const verifiedByCode = new Map(
     unboundObtained.map((e) => [e.episodeCode, e.verifiedFileIds]),
   );
@@ -936,10 +1492,83 @@ async function recordTouchedSeasonCopies(input: {
       byEp.size === 0 && videoFiles.length > 0 && driveCodes.length > 0 && dirHoldsOnlyThisRun
         ? Math.round(videoFiles.reduce((sum, vf) => sum + vf.sizeBytes, 0) / driveCodes.length)
         : null;
+    const persistedPairs: Array<readonly [string, readonly string[]]> = [];
+    for (const row of existingByKey.values()) {
+      if (row.storageId === drive.storageId && row.fileIds.length > 0) {
+        persistedPairs.push([row.episodeCode, row.fileIds]);
+      }
+    }
+    const stateForDrive = drive.storageId === input.primaryStorageId ? existingPrimaryState : existingDriveState;
+    for (const ep of stateForDrive?.episodes ?? []) {
+      if (ep.obtained && ep.verifiedFileIds.length > 0) {
+        persistedPairs.push([ep.episodeCode, ep.verifiedFileIds]);
+      }
+    }
+    if (drive.storageId === input.primaryStorageId) {
+      for (const ep of input.seasonResult.episodes) {
+        if (prior.has(ep.episodeCode) && ep.verifiedFileIds.length > 0) {
+          persistedPairs.push([ep.episodeCode, ep.verifiedFileIds]);
+        }
+      }
+    }
+    const explicitPairs: Array<readonly [string, readonly string[]]> = [];
+    if (boundForDrive) {
+      for (const [code, ids] of boundForDrive) {
+        if (ids.length > 0) explicitPairs.push([code, ids]);
+      }
+    }
+    for (const c of explicitUpserts) {
+      if (c.storageId === drive.storageId && c.fileIds.length > 0) {
+        explicitPairs.push([c.episodeCode, c.fileIds]);
+      }
+    }
+    const { ownersByFileId: ownersOnDrive } = buildDriveFileOwnershipMap({
+      persistedPairs,
+      explicitPairs,
+    });
+    const claimedOnDrive = new Set<string>(ownersOnDrive.keys());
+    const availableInfoFor = (code: string) => {
+      const rawInfo = byEp.get(code);
+      if (!rawInfo) return undefined;
+      const keptIndices: number[] = [];
+      for (let idx = 0; idx < rawInfo.fileIds.length; idx += 1) {
+        if (!isFileClaimedByOtherEpisode(ownersOnDrive, rawInfo.fileIds[idx]!, code)) {
+          keptIndices.push(idx);
+        }
+      }
+      if (keptIndices.length === 0) return undefined;
+      const fileIds = keptIndices.map((idx) => rawInfo.fileIds[idx]!);
+      const videoNames = keptIndices.map((idx) => rawInfo.videoNames[idx]);
+      const sizeBytes = fileIds.reduce((sum, fid) => sum + (videoById.get(fid)?.sizeBytes ?? 0), 0);
+      return { fileIds, videoNames, sizeBytes };
+    };
+    for (const info of byEp.values()) {
+      for (const fid of info.fileIds) claimedOnDrive.add(fid);
+    }
+    const unmappedCodesOnDrive = driveCodes.filter(
+      (c) => !(availableInfoFor(c)?.fileIds.length) && !(verifiedByCode.get(c)?.length),
+    );
+    const unclaimedOpaqueVideos = videoFiles.filter(
+      (vf) => !claimedOnDrive.has(vf.id) && !vf.episodeCode && !episodeCodeFromFileName(vf.name ?? ""),
+    );
+    const singleUnclaimedPairId =
+      unmappedCodesOnDrive.length === 1 && unclaimedOpaqueVideos.length === 1
+        ? unclaimedOpaqueVideos[0]!.id
+        : undefined;
     for (const code of driveCodes) {
-      const info = byEp.get(code);
-      const fallbackFileIds = verifiedByCode.get(code) ?? [];
-      const fileIds = info && info.fileIds.length > 0 ? info.fileIds : [...fallbackFileIds];
+      const info = availableInfoFor(code);
+      const fallbackFileIds = (verifiedByCode.get(code) ?? []).filter(
+        (fid) => !isFileClaimedByOtherEpisode(ownersOnDrive, fid, code),
+      );
+      const fileIds =
+        info && info.fileIds.length > 0
+          ? info.fileIds
+          : fallbackFileIds.length > 0
+            ? [...fallbackFileIds]
+            : singleUnclaimedPairId && unmappedCodesOnDrive[0] === code
+              ? [singleUnclaimedPairId]
+              : [];
+      if (fileIds.length === 0) continue;
       const inferredQuality =
         info && info.fileIds.length > 0
           ? resolveCopyQualityFromVideos(info.videoNames.map((name) => ({ path: name })))
@@ -967,8 +1596,12 @@ async function recordTouchedSeasonCopies(input: {
       handledSecondaryDrives.add(drive.storageId);
       const fileIdsByCode = new Map<string, string[]>();
       for (const code of driveCodes) {
-        const info = byEp.get(code);
-        if (info && info.fileIds.length > 0) fileIdsByCode.set(code, info.fileIds);
+        const info = availableInfoFor(code);
+        if (info && info.fileIds.length > 0) {
+          fileIdsByCode.set(code, info.fileIds);
+        } else if (singleUnclaimedPairId && unmappedCodesOnDrive[0] === code) {
+          fileIdsByCode.set(code, [singleUnclaimedPairId]);
+        }
       }
       if (boundForDrive) {
         for (const [code, ids] of boundForDrive) fileIdsByCode.set(code, ids);
@@ -1011,16 +1644,18 @@ async function recordTouchedSeasonCopies(input: {
     });
   }
   // The primary can be given episodes without a scan of its own (no season dir was
-  // touched there): record them like its episode_states do.
+  // touched there): record them in episode_copies only when real fileIds exist.
   const scanned = new Set(scans.map((scan) => scan.drive.storageId));
   for (const [storageId, codes] of attribution) {
     if (scanned.has(storageId)) continue;
     for (const code of codes) {
+      const effectiveFileIds = (verifiedByCode.get(code) ?? []).filter(Boolean);
+      if (effectiveFileIds.length === 0) continue;
       copies.push({
         trackedSeasonId: input.seasonResult.season.id,
         episodeCode: code,
         storageId,
-        fileIds: [...(verifiedByCode.get(code) ?? [])],
+        fileIds: effectiveFileIds,
         sizeBytes: null,
         quality: null,
         runId: input.runId,
@@ -1032,7 +1667,7 @@ async function recordTouchedSeasonCopies(input: {
   if (copies.length > 0) {
     await input.repository.upsertEpisodeCopies(copies);
   }
-  return [...boundCopies, ...copies];
+  return [...explicitUpserts, ...copies];
 }
 
 function appendMultiDriveBreakdownToNotifications(
@@ -1092,6 +1727,7 @@ async function persistSingleSeason(input: {
   bridged: BridgedV2Result;
   workflowRun: WorkflowRunMetadata;
   repository: WorkflowRepository;
+  storage?: StorageExecutor;
   accountId?: string;
   connectedStorageId?: string | null;
   multiDrive?: boolean;
@@ -1117,6 +1753,8 @@ async function persistSingleSeason(input: {
     primaryStorageId,
     seasonResult,
     touchedTargetDrives: input.bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: primarySeason.storageDirectoryId,
     getScans,
     ...(input.priorObtained ? { priorObtained: input.priorObtained } : {}),
     ...(input.bridged.episodeBindings ? { bindings: new Map(input.bridged.episodeBindings.map((binding) => [binding.code, binding])) } : {}),
@@ -1128,6 +1766,8 @@ async function persistSingleSeason(input: {
     title: input.title,
     seasonResult,
     touchedTargetDrives: input.bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: primarySeason.storageDirectoryId,
     runId: input.workflowRun.id,
     recordedAt: input.workflowRun.finishedAt ?? input.workflowRun.startedAt,
     getScans,
@@ -1327,6 +1967,7 @@ export async function runType2InitializationV2AndPersist(
     // be the real completion time, not the claim time.
     workflowRun: { ...input.workflowRun, finishedAt: now() },
     repository: input.repository,
+    storage: input.storage,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
     multiDrive: Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined),
@@ -1403,6 +2044,7 @@ export async function runType3MonitoringV2AndPersist(
     },
     workflowRun: { ...input.workflowRun, finishedAt: now() },
     repository: input.repository,
+    storage: input.storage,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
     multiDrive: Boolean(input.drives?.length || bridged.touchedTargetDrives !== undefined),
@@ -1510,6 +2152,8 @@ export async function runSeriesInitializationV2AndPersist(
       primaryStorageId,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: primarySeason.storageDirectoryId,
       getScans,
       ...(bridged.episodeBindings ? { bindings: new Map(bridged.episodeBindings.filter((binding) => binding.season === seasonResult.season.seasonNumber).map((binding) => [binding.code, binding])) } : {}),
     });
@@ -1520,6 +2164,8 @@ export async function runSeriesInitializationV2AndPersist(
       title: input.title,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: primarySeason.storageDirectoryId,
       runId: seasonRunId,
       recordedAt: finishedAt,
       getScans,
@@ -1666,6 +2312,57 @@ export async function runReplaceRequestV2AndPersist(
         .filter((episode) => episode.obtained && !replaced.has(episode.episodeCode))
         .map((episode) => episode.episodeCode),
     );
+  const allKnownTvDriveIds = new Set<string>([
+    ...(bridged.touchedTargetDrives ?? []).map((d) => d.storageId),
+    ...(input.drives ?? []).map((d) => d.storageId),
+    ...(input.connectedStorageId ? [input.connectedStorageId] : []),
+  ]);
+  const replacementsForSeason = (seasonNumber: number): ReadonlyMap<string, VerifiedSeasonReplacement> => {
+    const map = new Map<string, VerifiedSeasonReplacement>();
+    for (const r of bridged.replacement?.results ?? []) {
+      if (r.outcome !== "replaced") continue;
+      let sn: number;
+      try {
+        sn = episodePartsFromCode(r.episode).seasonNumber;
+      } catch {
+        continue;
+      }
+      if (sn !== seasonNumber) continue;
+      const storageId = multiDrive
+        ? (r.driveId && allKnownTvDriveIds.has(r.driveId)
+            ? r.driveId
+            : (bridged.touchedTargetDrives?.length === 1 ? bridged.touchedTargetDrives[0]!.storageId : primaryStorageId))
+        : primaryStorageId;
+      const rawFileIds = [
+        ...new Set(
+          (r.fileIds ?? [])
+            .map((fid) => splitSandboxFileId(fid, allKnownTvDriveIds, storageId).rawId)
+            .filter(Boolean),
+        ),
+      ];
+      map.set(r.episode, {
+        episode: r.episode,
+        fileIds: rawFileIds,
+        ...(typeof r.sizeBytes === "number" ? { sizeBytes: r.sizeBytes } : {}),
+        storageId,
+      });
+    }
+    return map;
+  };
+  const notFoundForSeason = (seasonNumber: number): ReadonlySet<string> => {
+    const set = new Set<string>();
+    for (const r of bridged.replacement?.results ?? []) {
+      if (r.outcome !== "not_found") continue;
+      let sn: number;
+      try {
+        sn = episodePartsFromCode(r.episode).seasonNumber;
+      } catch {
+        continue;
+      }
+      if (sn === seasonNumber) set.add(r.episode);
+    }
+    return set;
+  };
   const bindingsForSeason = (seasonNumber: number) =>
     bridged.episodeBindings
       ? new Map(
@@ -1683,17 +2380,23 @@ export async function runReplaceRequestV2AndPersist(
       seasonResult.season.seasonNumber,
     );
     const seasonBindings = bindingsForSeason(seasonResult.season.seasonNumber);
+    const seasonReplacements = replacementsForSeason(seasonResult.season.seasonNumber);
+    const seasonNotFound = notFoundForSeason(seasonResult.season.seasonNumber);
+    const primarySeason = await primarySeasonOf(seasonResult, runId);
     const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
       repository: input.repository,
       accountId,
       primaryStorageId,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: primarySeason.storageDirectoryId,
       getScans,
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
+      replacements: seasonReplacements,
+      notFoundEpisodes: seasonNotFound,
       ...(seasonBindings ? { bindings: seasonBindings } : {}),
     });
-    const primarySeason = await primarySeasonOf(seasonResult, runId);
     await input.repository.saveWorkflowRunSnapshot({
       ...owner,
       title: input.title,
@@ -1720,10 +2423,14 @@ export async function runReplaceRequestV2AndPersist(
       title: input.title,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: primarySeason.storageDirectoryId,
       runId,
       recordedAt: finishedAt,
       getScans,
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
+      replacements: seasonReplacements,
+      notFoundEpisodes: seasonNotFound,
       ...(seasonBindings ? { bindings: seasonBindings } : {}),
     });
     allReplaceCopies.push(...copies);
@@ -1733,17 +2440,23 @@ export async function runReplaceRequestV2AndPersist(
     lock.season.seasonNumber,
   );
   const lockBindings = bindingsForSeason(lock.season.seasonNumber);
+  const lockReplacements = replacementsForSeason(lock.season.seasonNumber);
+  const lockNotFound = notFoundForSeason(lock.season.seasonNumber);
+  const lockPrimarySeason = await primarySeasonOf(lock, input.workflowRun.id);
   const lockPrimaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
     repository: input.repository,
     accountId,
     primaryStorageId,
     seasonResult: lock,
     touchedTargetDrives: bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: lockPrimarySeason.storageDirectoryId,
     getScans: getLockScans,
     priorObtained: heldBefore(lock.season.seasonNumber),
+    replacements: lockReplacements,
+    notFoundEpisodes: lockNotFound,
     ...(lockBindings ? { bindings: lockBindings } : {}),
   });
-  const lockPrimarySeason = await primarySeasonOf(lock, input.workflowRun.id);
   const lockCopies = await recordTouchedSeasonCopies({
     repository: input.repository,
     accountId,
@@ -1751,10 +2464,14 @@ export async function runReplaceRequestV2AndPersist(
     title: input.title,
     seasonResult: lock,
     touchedTargetDrives: bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: lockPrimarySeason.storageDirectoryId,
     runId: input.workflowRun.id,
     recordedAt: finishedAt,
     getScans: getLockScans,
     priorObtained: heldBefore(lock.season.seasonNumber),
+    replacements: lockReplacements,
+    notFoundEpisodes: lockNotFound,
     ...(lockBindings ? { bindings: lockBindings } : {}),
   });
   allReplaceCopies.push(...lockCopies);
@@ -1887,6 +2604,8 @@ export async function runStagingRecoveryV2AndPersist(
       primaryStorageId,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: seasonResult.season.storageDirectoryId,
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
       ...(seasonBindings ? { bindings: seasonBindings } : {}),
     });
@@ -1917,6 +2636,8 @@ export async function runStagingRecoveryV2AndPersist(
       title: input.title,
       seasonResult,
       touchedTargetDrives: bridged.touchedTargetDrives,
+      storage: input.storage,
+      seasonDirId: seasonResult.season.storageDirectoryId,
       runId,
       recordedAt: finishedAt,
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
@@ -1930,6 +2651,8 @@ export async function runStagingRecoveryV2AndPersist(
     primaryStorageId,
     seasonResult: lock,
     touchedTargetDrives: bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: lock.season.storageDirectoryId,
     priorObtained: heldBefore(lock.season.seasonNumber),
     ...(lockRecoveryBindings ? { bindings: lockRecoveryBindings } : {}),
   });
@@ -1960,6 +2683,8 @@ export async function runStagingRecoveryV2AndPersist(
     title: input.title,
     seasonResult: lock,
     touchedTargetDrives: bridged.touchedTargetDrives,
+    storage: input.storage,
+    seasonDirId: lock.season.storageDirectoryId,
     runId: input.workflowRun.id,
     recordedAt: finishedAt,
     priorObtained: heldBefore(lock.season.seasonNumber),
@@ -2174,8 +2899,11 @@ export async function runMovieAcquisitionV2AndPersist(input: {
             };
           }
           try {
-            const videoFiles = await drive.executor.listVideoFiles(movieDirId);
-            return { drive, movieDirId, scanOk: true, videoFiles };
+            const cached = getCachedLandedVideos(drive.executor, movieDirId);
+            const raw =
+              cached !== undefined ? (cached ?? []) : await drive.executor.listVideoFiles(movieDirId);
+            const videoFiles = raw.filter((f) => f.sizeBytes > 0);
+            return { drive, movieDirId, scanOk: cached !== null, videoFiles };
           } catch {
             return {
               drive,
@@ -2187,15 +2915,32 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         }),
       );
   const isReplaceRun = Boolean(input.userRequest || result.replacement);
+  const multiDriveMovie = Boolean(input.drives?.length || result.touchedTargetDrives !== undefined);
   const replacedMovieResult = (result.replacement?.results ?? []).find(
     (r) => r.outcome === "replaced" && r.episode === "MOVIE",
   );
-  const replacedMovieDriveIds = new Set(
-    (result.replacement?.results ?? [])
-      .filter((r) => r.outcome === "replaced" && r.driveId)
-      .map((r) => r.driveId!),
-  );
-  let activeMovieScans = movieDriveScans;
+  const replacedMovieDriveIds = multiDriveMovie
+    ? new Set(
+        (result.replacement?.results ?? [])
+          .filter((r) => r.outcome === "replaced" && r.driveId)
+          .map((r) => r.driveId!),
+      )
+    : new Set<string>();
+  const allKnownMovieDriveIds = new Set([
+    ...knownMovieDriveIds,
+    ...(input.drives ?? []).map((d) => d.storageId),
+    ...(input.connectedStorageId ? [input.connectedStorageId] : []),
+    ...(replacedMovieResult?.driveId ? [replacedMovieResult.driveId] : []),
+  ]);
+  const replacedMovieRawFileIds = [
+    ...new Set(
+      (replacedMovieResult?.fileIds ?? [])
+        .map((fid) => splitSandboxFileId(fid, allKnownMovieDriveIds, replacedMovieResult?.driveId ?? effectiveStorageId).rawId)
+        .filter(Boolean),
+    ),
+  ];
+  let activeMovieScans: Array<(typeof movieDriveScans)[number] & { allVideosMatched?: boolean }> =
+    movieDriveScans;
   if (replacedMovieDriveIds.size > 0) {
     activeMovieScans = movieDriveScans.filter((s) => replacedMovieDriveIds.has(s.drive.storageId));
   } else if (isReplaceRun && !replacedMovieResult) {
@@ -2204,19 +2949,85 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     const nonEmpty = movieDriveScans.filter((s) => s.videoFiles.length > 0);
     activeMovieScans = nonEmpty.length > 0 ? nonEmpty : movieDriveScans.slice(0, 1);
   }
+  if (isReplaceRun && !hasBoundMovieVideos) {
+    // Restrict multi-drive unbound replacement scans to reportReplacement.fileIds so
+    // protected old copies in the same movie directory are never included in replacement copies.
+    activeMovieScans =
+      replacedMovieRawFileIds.length > 0
+        ? activeMovieScans.map((scan) => {
+            const scannedById = new Map(scan.videoFiles.map((f) => [f.id, f]));
+            return {
+              ...scan,
+              allVideosMatched: replacedMovieRawFileIds.every((id) => (scannedById.get(id)?.sizeBytes ?? 0) > 0),
+              videoFiles: replacedMovieRawFileIds.map((id) => scannedById.get(id) ?? { id, sizeBytes: 0 }),
+            };
+          })
+        : [];
+  }
   let movieDrive = activeMovieScans[0]?.drive;
-  if (!movieDrive && replacedMovieDriveIds.size === 0 && !(isReplaceRun && !replacedMovieResult)) {
+  if (!movieDrive && !isReplaceRun && replacedMovieDriveIds.size === 0) {
     movieDrive = touchedMovieDrives[0];
   }
   const primaryScan = input.connectedStorageId
     ? movieDriveScans.find((s) => s.drive.storageId === input.connectedStorageId)
     : undefined;
+  const singleDriveGotNewMovie =
+    touchedMovieDrives.length === 0 &&
+    (isReplaceRun ? Boolean(replacedMovieResult) : result.episodes.some((ep) => ep.obtained));
   const primaryGotNewMovie =
     input.connectedStorageId !== null &&
     input.connectedStorageId !== undefined &&
-    (activeMovieScans.some((s) => s.drive.storageId === input.connectedStorageId && s.videoFiles.length > 0) ||
-      (!hasBoundMovieVideos && touchedMovieDrives.length === 1 && movieDrive?.storageId === input.connectedStorageId) ||
+    (singleDriveGotNewMovie ||
+      activeMovieScans.some((s) => s.drive.storageId === input.connectedStorageId && s.videoFiles.length > 0) ||
+      (!isReplaceRun && !hasBoundMovieVideos && touchedMovieDrives.length === 1 && movieDrive?.storageId === input.connectedStorageId) ||
       (hasBoundMovieVideos && (boundMovieGroups!.byDrive.get(input.connectedStorageId)?.videoIds.length ?? 0) > 0));
+  // Whole-directory backfill is restricted strictly to initial acquisition (!isReplaceRun);
+  // on replace runs the movie directory also holds the protected old copy.
+  let singleDriveMovieVideos: Array<{ id: string; name?: string; sizeBytes: number }> | undefined =
+    !isReplaceRun ? result.landedVideoFiles : undefined;
+  if (
+    !isReplaceRun &&
+    !hasBoundMovieVideos &&
+    touchedMovieDrives.length === 0 &&
+    singleDriveMovieVideos === undefined &&
+    result.season.storageDirectoryId
+  ) {
+    const cached = getCachedLandedVideos(input.storage, result.season.storageDirectoryId);
+    if (cached !== undefined) {
+      singleDriveMovieVideos = cached ?? undefined;
+    } else if (result.episodes.some((ep) => ep.obtained)) {
+      const scan = await readLandedVideos(input.storage, [result.season.storageDirectoryId]);
+      singleDriveMovieVideos = scan?.filesByDir[result.season.storageDirectoryId];
+    }
+  }
+  let singleDriveReplacedScan:
+    | {
+        videoFiles: Array<{ id: string; name?: string; sizeBytes: number }>;
+        allVideosMatched: boolean;
+      }
+    | undefined;
+  if (
+    isReplaceRun &&
+    !hasBoundMovieVideos &&
+    touchedMovieDrives.length === 0 &&
+    replacedMovieRawFileIds.length > 0
+  ) {
+    let dirVideos: Array<{ id: string; name?: string; sizeBytes: number }> | undefined;
+    if (result.season.storageDirectoryId) {
+      const cached = getCachedLandedVideos(input.storage, result.season.storageDirectoryId);
+      if (cached !== undefined) {
+        dirVideos = cached ?? undefined;
+      } else {
+        const scan = await readLandedVideos(input.storage, [result.season.storageDirectoryId]);
+        dirVideos = scan?.filesByDir[result.season.storageDirectoryId];
+      }
+    }
+    const scannedById = new Map((dirVideos ?? []).map((f) => [f.id, f]));
+    singleDriveReplacedScan = {
+      videoFiles: replacedMovieRawFileIds.map((id) => scannedById.get(id) ?? { id, sizeBytes: 0 }),
+      allVideosMatched: replacedMovieRawFileIds.every((id) => (scannedById.get(id)?.sizeBytes ?? 0) > 0),
+    };
+  }
   let primaryMovieEpisodes = result.episodes;
   if (hasBoundMovieVideos) {
     const primaryBoundIds = effectiveStorageId
@@ -2227,6 +3038,21 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         ep.obtained ? { ...ep, verifiedFileIds: primaryBoundIds } : ep,
       );
     }
+  } else if (isReplaceRun) {
+    if (
+      replacedMovieRawFileIds.length > 0 &&
+      (!multiDriveMovie ||
+        (input.connectedStorageId != null && replacedMovieDriveIds.has(input.connectedStorageId)))
+    ) {
+      primaryMovieEpisodes = result.episodes.map((ep) =>
+        ep.obtained ? { ...ep, verifiedFileIds: [...replacedMovieRawFileIds] } : ep,
+      );
+    }
+  } else if (touchedMovieDrives.length === 0 && singleDriveMovieVideos && singleDriveMovieVideos.length > 0) {
+    const singleIds = singleDriveMovieVideos.map((f) => f.id);
+    primaryMovieEpisodes = result.episodes.map((ep) =>
+      ep.obtained && ep.verifiedFileIds.length === 0 ? { ...ep, verifiedFileIds: singleIds } : ep,
+    );
   }
   if (
     input.connectedStorageId &&
@@ -2240,7 +3066,8 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     const priorByCode = new Map(
       (existingPrimary?.episodes ?? []).filter((e) => e.obtained).map((e) => [e.episodeCode, e.verifiedFileIds]),
     );
-    const primaryDiskFiles = primaryScan && primaryScan.scanOk ? primaryScan.videoFiles.map((f) => f.id) : undefined;
+    const primaryDiskFiles =
+      !isReplaceRun && primaryScan && primaryScan.scanOk ? primaryScan.videoFiles.map((f) => f.id) : undefined;
     primaryMovieEpisodes = result.episodes.map((ep) => {
       const priorFiles = priorByCode.get(ep.episodeCode);
       const effectiveFiles = primaryDiskFiles !== undefined && primaryDiskFiles.length > 0 ? primaryDiskFiles : priorFiles;
@@ -2251,6 +3078,20 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         verifiedFileIds: effectiveFiles ?? [],
       };
     });
+  } else if (!input.connectedStorageId && isReplaceRun && !replacedMovieResult) {
+    const existingPrimary = await input.repository.getTrackedSeasonState(
+      result.season.id,
+      input.connectedStorageId === null ? { accountId, connectedStorageId: null } : accountId,
+    );
+    if (existingPrimary) {
+      const priorByCode = new Map(
+        existingPrimary.episodes.filter((e) => e.obtained).map((e) => [e.episodeCode, e.verifiedFileIds]),
+      );
+      primaryMovieEpisodes = result.episodes.map((ep) => ({
+        ...ep,
+        verifiedFileIds: priorByCode.get(ep.episodeCode) ?? ep.verifiedFileIds,
+      }));
+    }
   }
   const obtainedMovie = result.episodes.filter((ep) => ep.obtained);
   let movieDriveLabels: string[] = [];
@@ -2295,7 +3136,6 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       body: n.report.status === "replaced" ? formatReportPushText(nextReport) : n.body,
     };
   });
-  const multiDriveMovie = Boolean(input.drives?.length || result.touchedTargetDrives !== undefined);
   const movieSeasonOf = (storageId: string | null | undefined, multi: boolean, runId?: string, dirId?: string) =>
     resolvePersistedSeason({
       repository: input.repository, accountId, ...(runId ? { workflowRunId: runId } : {}), connectedStorageId: storageId,
@@ -2369,7 +3209,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
       return;
     }
     let targetScans = activeMovieScans;
-    if (targetScans.length === 0 && movieDrive) {
+    if (targetScans.length === 0 && !isReplaceRun && movieDrive) {
       targetScans = [
         {
           drive: movieDrive,
@@ -2379,8 +3219,30 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         },
       ];
     }
+    if (targetScans.length === 0 && touchedMovieDrives.length === 0) {
+      const singleVideos = isReplaceRun ? singleDriveReplacedScan?.videoFiles : singleDriveMovieVideos;
+      if (singleVideos !== undefined) {
+        targetScans = [
+          {
+            drive: {
+              storageId: effectiveStorageId,
+              provider: input.storageProvider ?? "",
+              label: "",
+              executor: input.storage,
+              directoryIds: result.season.storageDirectoryId ? [result.season.storageDirectoryId] : [],
+              seasonDirectoryIds: {},
+            },
+            movieDirId: result.season.storageDirectoryId || undefined,
+            scanOk: true,
+            ...(singleDriveReplacedScan ? { allVideosMatched: singleDriveReplacedScan.allVideosMatched } : {}),
+            videoFiles: singleVideos,
+          },
+        ];
+      }
+    }
     if (targetScans.length === 0) {
-      const fallbackStorageId = replacedMovieResult?.driveId ?? effectiveStorageId;
+      const fallbackStorageId = (multiDriveMovie ? replacedMovieResult?.driveId : undefined) ?? effectiveStorageId;
+      const fallbackVideoIds = isReplaceRun ? replacedMovieRawFileIds : [];
       if (input.connectedStorageId && fallbackStorageId !== input.connectedStorageId) {
         const sideRunId = `${input.workflowRun.id}_drv_${fallbackStorageId.slice(-8)}`;
         await input.repository.saveWorkflowRunSnapshot({
@@ -2397,41 +3259,65 @@ export async function runMovieAcquisitionV2AndPersist(input: {
             finishedAt,
             auditEvents: [],
           },
-          episodes: result.episodes,
+          episodes:
+            fallbackVideoIds.length > 0
+              ? result.episodes.map((ep) =>
+                  ep.obtained ? { ...ep, verifiedFileIds: [...fallbackVideoIds] } : ep,
+                )
+              : result.episodes,
           resourceSnapshots: [],
           decisions: [],
           transferAttempts: [],
           notifications: [],
         });
       }
-      await input.repository.upsertEpisodeCopies(
-        obtainedMovie.map((ep) => ({
+      const fallbackCopies = obtainedMovie
+        .map((ep) => {
+          const primaryEp =
+            !input.connectedStorageId || fallbackStorageId === input.connectedStorageId
+              ? primaryMovieEpisodes.find((item) => item.episodeCode === ep.episodeCode)
+              : undefined;
+          const fids =
+            fallbackVideoIds.length > 0
+              ? [...fallbackVideoIds]
+              : !isReplaceRun
+                ? [...(primaryEp?.verifiedFileIds ?? ep.verifiedFileIds)]
+                : [];
+          return { ep, fids };
+        })
+        .filter(({ fids }) => fids.length > 0)
+        .map(({ ep, fids }) => ({
           trackedSeasonId: result.season.id,
           episodeCode: ep.episodeCode,
           storageId: fallbackStorageId,
-          fileIds: [...ep.verifiedFileIds],
+          fileIds: fids,
           sizeBytes: replacedMovieResult?.sizeBytes ?? null,
           quality: null,
           runId: input.workflowRun.id,
           recordedAt: finishedAt,
-          bindingSource: "legacy",
-        })),
-      );
+          bindingSource: "legacy" as const,
+        }));
+      if (fallbackCopies.length > 0) {
+        await input.repository.upsertEpisodeCopies(fallbackCopies);
+      }
       return;
     }
     const existingByKey = await loadExistingCopiesMap(input.repository, result.season.id);
     const copiesToUpsert: EpisodeCopy[] = [];
     const secondaryWrites: Array<Promise<void>> = [];
     for (const scan of targetScans) {
-      const { drive, movieDirId, videoFiles } = scan;
+      const { drive, movieDirId, videoFiles, allVideosMatched } = scan;
       const fileIds = videoFiles.map((f) => f.id);
       const inferredQuality =
         fileIds.length > 0 ? resolveCopyQualityFromVideos(videoFiles.map((f) => ({ path: f.name }))) : null;
+      const summedVideoBytes = videoFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+      const isReplacedTargetDrive =
+        replacedMovieDriveIds.has(drive.storageId) || (!multiDriveMovie && Boolean(replacedMovieResult));
       const sizeBytes =
-        videoFiles.reduce((sum, f) => sum + f.sizeBytes, 0) ||
-        (replacedMovieDriveIds.has(drive.storageId) && typeof replacedMovieResult?.sizeBytes === "number"
+        (allVideosMatched !== false && summedVideoBytes > 0 ? summedVideoBytes : 0) ||
+        (isReplacedTargetDrive && typeof replacedMovieResult?.sizeBytes === "number" && replacedMovieResult.sizeBytes > 0
           ? replacedMovieResult.sizeBytes
-          : null);
+          : summedVideoBytes || null);
       if (input.connectedStorageId && drive.storageId !== input.connectedStorageId) {
         const sideRunId = `${input.workflowRun.id}_drv_${drive.storageId.slice(-8)}`;
         const season = await secondarySeason(drive.storageId, movieDirId);
@@ -2450,7 +3336,10 @@ export async function runMovieAcquisitionV2AndPersist(input: {
               finishedAt,
               auditEvents: [],
             },
-            episodes: result.episodes,
+            episodes:
+              fileIds.length > 0
+                ? result.episodes.map((ep) => (ep.obtained ? { ...ep, verifiedFileIds: fileIds } : ep))
+                : result.episodes,
             resourceSnapshots: [],
             decisions: [],
             transferAttempts: [],
@@ -2459,7 +3348,17 @@ export async function runMovieAcquisitionV2AndPersist(input: {
         );
       }
       for (const ep of obtainedMovie) {
-        const effectiveFileIds = fileIds.length > 0 ? fileIds : [...ep.verifiedFileIds];
+        const primaryEp =
+          !input.connectedStorageId || drive.storageId === input.connectedStorageId
+            ? primaryMovieEpisodes.find((item) => item.episodeCode === ep.episodeCode)
+            : undefined;
+        const effectiveFileIds =
+          fileIds.length > 0
+            ? fileIds
+            : !isReplaceRun
+              ? [...(primaryEp?.verifiedFileIds ?? ep.verifiedFileIds)]
+              : [];
+        if (effectiveFileIds.length === 0) continue;
         const existing = existingByKey.get(episodeCopyLookupKey(drive.storageId, ep.episodeCode));
         copiesToUpsert.push({
           trackedSeasonId: result.season.id,

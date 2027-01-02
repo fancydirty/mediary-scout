@@ -54,6 +54,7 @@ import { distinctPlaybackEpisodes, withPlaybackTitle, writePlaybackReport } from
 import type { PlaybackSeason, PlaybackSeasonScope, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import { DIRECT_REDIRECT_PROVIDERS } from "./storage-brand-labels.js";
+import { TMDB_GENRES_ZH_V1, normalizeGenreIds } from "./sync/genres.js";
 import {
   isTmdbEnrichmentFresh,
   isTmdbSeriesStatusEnded,
@@ -1818,6 +1819,80 @@ function verifyPersonImageTag(
   return verifySignedTmdbImageTag(imageSecret, `person:${serverId}:${personId}`, tag);
 }
 
+const GENRE_ITEM_ID_RE = /^genre_[0-9a-f]{12}$/i;
+
+const EN_TV_GENRE_TO_ZH: Readonly<Record<string, string>> = {
+  "action & adventure": "动作冒险",
+  "sci-fi & fantasy": "科幻奇幻",
+  "war & politics": "战争政治",
+};
+
+function normalizeVirtualEmbyGenreName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return EN_TV_GENRE_TO_ZH[trimmed.toLowerCase()] ?? trimmed;
+}
+
+/** Resolve localized genre labels for a catalog title with zero network calls:
+ *  prefers cached `enrichment.genres` (normalizing TMDB's untranslated English TV
+ *  labels for 10759/10765/10768 to match `TMDB_GENRES_ZH_V1.tv`), falling back to
+ *  `title.genres` / `enrichment.genreIds` mapped via `TMDB_GENRES_ZH_V1`. */
+export function resolveTitleGenres(
+  title: MediaTitle,
+  enrichment: TmdbTitleEnrichment | null | undefined,
+): string[] {
+  if (enrichment && enrichment.genres.length > 0) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of enrichment.genres) {
+      const name = normalizeVirtualEmbyGenreName(raw);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  const sourceIds =
+    normalizeGenreIds(title.genres) !== undefined
+      ? title.genres!
+      : normalizeGenreIds(enrichment?.genreIds) !== undefined
+        ? enrichment!.genreIds!
+        : undefined;
+  if (!sourceIds || sourceIds.length === 0) return [];
+  const primaryDict = TMDB_GENRES_ZH_V1[title.type === "movie" ? "movie" : "tv"];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of sourceIds) {
+    const raw = primaryDict[id] ?? TMDB_GENRES_ZH_V1.movie[id] ?? TMDB_GENRES_ZH_V1.tv[id];
+    if (!raw) continue;
+    const name = normalizeVirtualEmbyGenreName(raw);
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+function issueGenreCoverTag(
+  serverId: string,
+  imageSecret: string,
+  genreId: string,
+  coverImagePath: string,
+): string | undefined {
+  return issueSignedTmdbImageTag(imageSecret, `genrecover:${serverId}:${genreId.toLowerCase()}`, coverImagePath);
+}
+
+function verifyGenreCoverTag(
+  serverId: string,
+  imageSecret: string,
+  genreId: string,
+  tag: string,
+): string | null {
+  return verifySignedTmdbImageTag(imageSecret, `genrecover:${serverId}:${genreId.toLowerCase()}`, tag);
+}
+
 function deterministicNamedId(prefix: string, name: string): string {
   return `${prefix}_${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
 }
@@ -1825,41 +1900,49 @@ function deterministicNamedId(prefix: string, name: string): string {
 function buildCinemaMetadataFields(
   enrichment: TmdbTitleEnrichment | null | undefined,
   dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
+  title?: MediaTitle,
 ): Record<string, unknown> {
-  if (!enrichment) return {};
+  const genres = title
+    ? resolveTitleGenres(title, enrichment)
+    : (enrichment?.genres ?? [])
+        .map(normalizeVirtualEmbyGenreName)
+        .filter((g, idx, arr) => g.length > 0 && arr.indexOf(g) === idx);
+  if (!enrichment && genres.length === 0) return {};
   const out: Record<string, unknown> = {};
-  if (enrichment.voteAverage !== undefined && enrichment.voteAverage > 0) {
+  if (enrichment?.voteAverage !== undefined && enrichment.voteAverage > 0) {
     out["CommunityRating"] = enrichment.voteAverage;
   }
-  if (enrichment.tagline) {
+  if (enrichment?.tagline) {
     out["Taglines"] = [enrichment.tagline];
   }
-  if (enrichment.genres.length > 0) {
-    out["Genres"] = enrichment.genres;
-    out["GenreItems"] = enrichment.genres.map((name) => ({
+  if (genres.length > 0) {
+    out["Genres"] = genres;
+    out["GenreItems"] = genres.map((name) => ({
       Name: name,
       Id: deterministicNamedId("genre", name),
     }));
   }
-  if (enrichment.studios.length > 0) {
-    out["Studios"] = enrichment.studios.map((name) => ({
-      Name: name,
-      Id: deterministicNamedId("studio", name),
-    }));
-  }
-  if (enrichment.people.length > 0) {
-    out["People"] = enrichment.people.map((person: TmdbEnrichedPerson) => {
-      const primaryImageTag = person.profilePath
-        ? issuePersonImageTag(dtoCtx.serverId, dtoCtx.imageSecret, person.id, person.profilePath)
-        : undefined;
-      return {
-        Name: person.name,
-        Id: buildEmbyItemId({ kind: "person", personId: person.id }),
-        ...(person.role ? { Role: person.role } : {}),
-        Type: person.type,
-        ...(primaryImageTag ? { PrimaryImageTag: primaryImageTag } : {}),
-      };
-    });
+  if (enrichment) {
+    if (enrichment.studios.length > 0) {
+      out["Studios"] = enrichment.studios.map((name) => ({
+        Name: name,
+        Id: deterministicNamedId("studio", name),
+      }));
+    }
+    if (enrichment.people.length > 0) {
+      out["People"] = enrichment.people.map((person: TmdbEnrichedPerson) => {
+        const primaryImageTag = person.profilePath
+          ? issuePersonImageTag(dtoCtx.serverId, dtoCtx.imageSecret, person.id, person.profilePath)
+          : undefined;
+        return {
+          Name: person.name,
+          Id: buildEmbyItemId({ kind: "person", personId: person.id }),
+          ...(person.role ? { Role: person.role } : {}),
+          Type: person.type,
+          ...(primaryImageTag ? { PrimaryImageTag: primaryImageTag } : {}),
+        };
+      });
+    }
   }
   return out;
 }
@@ -1940,6 +2023,39 @@ function buildLibraryDto(
   };
 }
 
+interface CatalogGenreEntry {
+  id: string;
+  name: string;
+  movieCount: number;
+  seriesCount: number;
+  episodeCount: number;
+  coverPath: string | null;
+}
+
+function buildGenreDto(
+  entry: CatalogGenreEntry,
+  dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
+): Record<string, unknown> {
+  const coverTag = entry.coverPath
+    ? issueGenreCoverTag(dtoCtx.serverId, dtoCtx.imageSecret, entry.id, entry.coverPath)
+    : undefined;
+  return {
+    Name: entry.name,
+    SortName: entry.name,
+    ServerId: dtoCtx.serverId,
+    Id: entry.id,
+    Type: "Genre",
+    IsFolder: true,
+    ChildCount: entry.movieCount + entry.seriesCount,
+    MovieCount: entry.movieCount,
+    SeriesCount: entry.seriesCount,
+    EpisodeCount: entry.episodeCount,
+    ImageTags: coverTag ? { Primary: coverTag, Thumb: coverTag } : {},
+    BackdropImageTags: coverTag ? [coverTag] : [],
+    UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false },
+  };
+}
+
 interface DtoContext {
   serverId: string;
   imageSecret: string;
@@ -1993,7 +2109,7 @@ function buildMovieDto(
       ? true
       : undefined,
     CanDownload: true,
-    ...buildCinemaMetadataFields(movie.enrichment, dtoCtx),
+    ...buildCinemaMetadataFields(movie.enrichment, dtoCtx, movie.title),
     ...images,
     MediaSources: mediaSources,
     UserData: buildUserDataDto(movie.progress),
@@ -2031,7 +2147,7 @@ function buildSeriesDto(
     ProviderIds: { Tmdb: String(series.tmdbId) },
     ChildCount: series.seasons.length,
     RecursiveItemCount: allEpisodes.length,
-    ...buildCinemaMetadataFields(series.enrichment, dtoCtx),
+    ...buildCinemaMetadataFields(series.enrichment, dtoCtx, series.title),
     ...images,
     UserData: folderUserData(allEpisodes.length, unplayedCount),
   };
@@ -3063,8 +3179,65 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
-  // Genres / Studios / Persons (empty valid collections)
-  if (method === "GET" && (lower[0] === "genres" || lower[0] === "studios" || lower[0] === "persons")) {
+  // Genres: GET /Genres, GET /Users/{uid}/Genres, GET /Genres/{genreName}, GET /Users/{uid}/Genres/{genreName}
+  if (
+    method === "GET" &&
+    ((lower[0] === "genres" && lower.length === 1) ||
+      (lower[0] === "users" && Boolean(segments[1]) && lower[2] === "genres" && lower.length === 3))
+  ) {
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const includeItemTypes = parseCsvSet(req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"));
+    const excludeItemTypes = parseCsvSet(req.query.get("ExcludeItemTypes") ?? req.query.get("excludeItemTypes"));
+    const searchTerm = (req.query.get("SearchTerm") ?? req.query.get("searchTerm") ?? "").trim() || undefined;
+    const sortOrder = req.query.get("SortOrder") ?? req.query.get("sortOrder") ?? "Ascending";
+    const startIndex = parseNonNegInt(req.query.get("StartIndex") ?? req.query.get("startIndex"), 0);
+    const limitParam = req.query.get("Limit") ?? req.query.get("limit");
+    const limit = limitParam ? clampLimit(limitParam, 200) : undefined;
+
+    const entries = collectCatalogGenreEntries(catalog, {
+      ...(parentId ? { parentId } : {}),
+      ...(includeItemTypes.size > 0 ? { includeItemTypes } : {}),
+      ...(excludeItemTypes.size > 0 ? { excludeItemTypes } : {}),
+      ...(searchTerm ? { searchTerm } : {}),
+      sortOrder,
+    });
+    const allDtos = entries.map((entry) => buildGenreDto(entry, dtoCtx));
+    const paged = limit !== undefined ? allDtos.slice(startIndex, startIndex + limit) : allDtos.slice(startIndex);
+    return {
+      kind: "json",
+      status: 200,
+      body: { Items: paged, TotalRecordCount: allDtos.length, StartIndex: startIndex },
+    };
+  }
+
+  if (
+    method === "GET" &&
+    ((lower[0] === "genres" && Boolean(segments[1]) && lower.length === 2) ||
+      (lower[0] === "users" &&
+        Boolean(segments[1]) &&
+        lower[2] === "genres" &&
+        Boolean(segments[3]) &&
+        lower.length === 4))
+  ) {
+    const rawGenre = lower[0] === "users" ? segments[3]! : segments[1]!;
+    let decodedGenre = rawGenre;
+    try {
+      decodedGenre = decodeURIComponent(rawGenre);
+    } catch {
+      decodedGenre = rawGenre;
+    }
+    const key = decodedGenre.trim().toLowerCase();
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const entries = collectCatalogGenreEntries(catalog, parentId ? { parentId } : undefined);
+    const hit = entries.find((entry) => entry.name.toLowerCase() === key || entry.id.toLowerCase() === key);
+    if (!hit) {
+      return { kind: "json", status: 404, body: { error: `Genre not found: ${decodedGenre}` } };
+    }
+    return { kind: "json", status: 200, body: buildGenreDto(hit, dtoCtx) };
+  }
+
+  // Studios / Persons (empty valid collections)
+  if (method === "GET" && (lower[0] === "studios" || lower[0] === "persons")) {
     return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
   }
 
@@ -3178,11 +3351,31 @@ async function handleItemImageRequest(
   tmdbImageBaseUrl: string,
   opts: { serverId: string; nowMs: number; tag?: string },
 ): Promise<VirtualEmbyResult> {
+  const base = tmdbImageBaseUrl.replace(/\/+$/, "");
+  const trimmedItemId = itemId.trim();
+  if (GENRE_ITEM_ID_RE.test(trimmedItemId)) {
+    const trimmedTag = opts.tag?.trim();
+    if (!trimmedTag) {
+      return { kind: "empty", status: 404 };
+    }
+    const imageSecret = await ensureVirtualEmbyImageSecret(repo);
+    const coverPath = verifyGenreCoverTag(opts.serverId, imageSecret, trimmedItemId, trimmedTag);
+    if (!coverPath) {
+      return { kind: "empty", status: 404 };
+    }
+    return {
+      kind: "redirect",
+      status: 302,
+      location: `${base}/w1280${coverPath}`,
+      headers: { "Cache-Control": "public, max-age=86400" },
+      tmdbImage: { size: "w1280", fileName: coverPath.slice(1) },
+    };
+  }
+
   const ref = parseEmbyItemId(itemId);
   if (!ref) {
     return { kind: "empty", status: 404 };
   }
-  const base = tmdbImageBaseUrl.replace(/\/+$/, "");
 
   if (ref.kind === "library") {
     const trimmedTag = opts.tag?.trim();
@@ -3934,7 +4127,145 @@ function findSingleItemDto(
   const episode = catalog.episodeById.get(itemId);
   if (episode) return buildEpisodeDto(episode, dtoCtx);
 
+  if (GENRE_ITEM_ID_RE.test(itemId)) {
+    const key = itemId.toLowerCase();
+    const hit = collectCatalogGenreEntries(catalog).find((entry) => entry.id.toLowerCase() === key);
+    if (hit) return buildGenreDto(hit, dtoCtx);
+  }
+
   return null;
+}
+
+function collectCatalogGenreEntries(
+  catalog: AccountCatalog,
+  opts?: {
+    parentId?: string;
+    includeItemTypes?: Set<string>;
+    excludeItemTypes?: Set<string>;
+    searchTerm?: string;
+    sortOrder?: string;
+  },
+): CatalogGenreEntry[] {
+  let movies: CatalogMovie[] = [];
+  let seriesEntries: Array<{ series: CatalogSeries; episodeCount: number }> = [];
+
+  if (!opts?.parentId) {
+    movies = catalog.movies;
+    seriesEntries = [...catalog.tvSeries, ...catalog.animeSeries].map((series) => ({
+      series,
+      episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+    }));
+  } else {
+    const parent = parseEmbyItemId(opts.parentId);
+    if (parent?.kind === "library") {
+      if (parent.library === "movies") {
+        movies = catalog.movies;
+      } else if (parent.library === "tv") {
+        seriesEntries = catalog.tvSeries.map((series) => ({
+          series,
+          episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+        }));
+      } else if (parent.library === "anime") {
+        seriesEntries = catalog.animeSeries.map((series) => ({
+          series,
+          episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+        }));
+      }
+    } else if (parent?.kind === "movie") {
+      const m = catalog.movieById.get(opts.parentId);
+      if (m) movies = [m];
+    } else if (parent?.kind === "series") {
+      const s = catalog.seriesById.get(opts.parentId);
+      if (s) {
+        seriesEntries = [
+          {
+            series: s,
+            episodeCount: s.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+          },
+        ];
+      }
+    } else if (parent?.kind === "season") {
+      const sea = catalog.seasonById.get(opts.parentId);
+      const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
+      if (s && sea) {
+        seriesEntries = [{ series: s, episodeCount: sea.episodes.length }];
+      }
+    } else if (parent?.kind === "episode") {
+      const ep = catalog.episodeById.get(opts.parentId);
+      const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
+      if (s) {
+        seriesEntries = [{ series: s, episodeCount: 1 }];
+      }
+    }
+  }
+
+  // Ignore "genre" itself inside includeItemTypes so /Genres?IncludeItemTypes=Genre does not zero out media items.
+  const mediaInclude = opts?.includeItemTypes
+    ? new Set([...opts.includeItemTypes].filter((t) => t !== "genre"))
+    : undefined;
+  const allowMovies =
+    (!mediaInclude || mediaInclude.size === 0 || mediaInclude.has("movie")) &&
+    !opts?.excludeItemTypes?.has("movie");
+  const allowSeries =
+    (!mediaInclude ||
+      mediaInclude.size === 0 ||
+      mediaInclude.has("series") ||
+      mediaInclude.has("season") ||
+      mediaInclude.has("episode")) &&
+    !opts?.excludeItemTypes?.has("series");
+
+  const byName = new Map<string, CatalogGenreEntry>();
+  const ensureEntry = (name: string): CatalogGenreEntry => {
+    let entry = byName.get(name);
+    if (!entry) {
+      entry = {
+        id: deterministicNamedId("genre", name),
+        name,
+        movieCount: 0,
+        seriesCount: 0,
+        episodeCount: 0,
+        coverPath: null,
+      };
+      byName.set(name, entry);
+    }
+    return entry;
+  };
+
+  if (allowMovies) {
+    for (const m of movies) {
+      const cover = m.title.backdropPath ?? m.enrichment?.backdropPath ?? m.title.posterPath ?? null;
+      for (const name of resolveTitleGenres(m.title, m.enrichment)) {
+        const entry = ensureEntry(name);
+        entry.movieCount += 1;
+        if (!entry.coverPath && cover) entry.coverPath = cover;
+      }
+    }
+  }
+
+  if (allowSeries) {
+    for (const { series, episodeCount } of seriesEntries) {
+      const cover = series.title.backdropPath ?? series.enrichment?.backdropPath ?? series.title.posterPath ?? null;
+      for (const name of resolveTitleGenres(series.title, series.enrichment)) {
+        const entry = ensureEntry(name);
+        entry.seriesCount += 1;
+        entry.episodeCount += episodeCount;
+        if (!entry.coverPath && cover) entry.coverPath = cover;
+      }
+    }
+  }
+
+  let list = [...byName.values()];
+  if (opts?.searchTerm) {
+    const q = opts.searchTerm.trim().toLowerCase();
+    if (q) {
+      list = list.filter((entry) => entry.name.toLowerCase().includes(q));
+    }
+  }
+
+  const desc = (opts?.sortOrder ?? "Ascending").trim().toLowerCase() === "descending";
+  const dir = desc ? -1 : 1;
+  list.sort((a, b) => dir * a.name.localeCompare(b.name, "zh-Hans-CN"));
+  return list;
 }
 
 function collectCatalogFilters(
@@ -3944,41 +4275,41 @@ function collectCatalogFilters(
   const genreSet = new Set<string>();
   const studioSet = new Set<string>();
   const yearSet = new Set<number>();
-  const absorb = (year: number | undefined, enrichment: TmdbTitleEnrichment | null) => {
-    if (year && Number.isInteger(year) && year > 1800) yearSet.add(year);
+  const absorb = (title: MediaTitle, enrichment: TmdbTitleEnrichment | null) => {
+    if (title.year && Number.isInteger(title.year) && title.year > 1800) yearSet.add(title.year);
+    for (const g of resolveTitleGenres(title, enrichment)) genreSet.add(g);
     if (!enrichment) return;
-    for (const g of enrichment.genres) genreSet.add(g);
     for (const s of enrichment.studios) studioSet.add(s);
   };
 
   if (!parentId) {
-    for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
-    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
-    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+    for (const m of catalog.movies) absorb(m.title, m.enrichment);
+    for (const s of catalog.tvSeries) absorb(s.title, s.enrichment);
+    for (const s of catalog.animeSeries) absorb(s.title, s.enrichment);
   } else {
     const parent = parseEmbyItemId(parentId);
     if (parent?.kind === "library") {
       if (parent.library === "movies") {
-        for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
+        for (const m of catalog.movies) absorb(m.title, m.enrichment);
       } else if (parent.library === "tv") {
-        for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
+        for (const s of catalog.tvSeries) absorb(s.title, s.enrichment);
       } else if (parent.library === "anime") {
-        for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+        for (const s of catalog.animeSeries) absorb(s.title, s.enrichment);
       }
     } else if (parent?.kind === "movie") {
       const m = catalog.movieById.get(parentId);
-      if (m) absorb(m.title.year, m.enrichment);
+      if (m) absorb(m.title, m.enrichment);
     } else if (parent?.kind === "series") {
       const s = catalog.seriesById.get(parentId);
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     } else if (parent?.kind === "season") {
       const sea = catalog.seasonById.get(parentId);
       const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     } else if (parent?.kind === "episode") {
       const ep = catalog.episodeById.get(parentId);
       const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     }
   }
 
@@ -4018,6 +4349,34 @@ function queryItems(
     for (const id of opts.ids) {
       const dto = findSingleItemDto(catalog, id, dtoCtx);
       if (dto) dtos.push(dto);
+    }
+  } else if (opts.includeItemTypes && opts.includeItemTypes.size === 1 && opts.includeItemTypes.has("genre")) {
+    dtos = collectCatalogGenreEntries(catalog, {
+      ...(opts.parentId ? { parentId: opts.parentId } : {}),
+      ...(opts.excludeItemTypes ? { excludeItemTypes: opts.excludeItemTypes } : {}),
+    }).map((entry) => buildGenreDto(entry, dtoCtx));
+  } else if (opts.parentId && GENRE_ITEM_ID_RE.test(opts.parentId)) {
+    const targetGenreId = opts.parentId.toLowerCase();
+    const matchesGenre = (dto: Record<string, unknown>): boolean => {
+      const list = Array.isArray(dto["GenreItems"]) ? dto["GenreItems"] : [];
+      return list.some((g) => isRecord(g) && typeof g["Id"] === "string" && g["Id"].toLowerCase() === targetGenreId);
+    };
+    for (const m of catalog.movies) {
+      const dto = buildMovieDto(m, dtoCtx);
+      if (matchesGenre(dto)) dtos.push(dto);
+    }
+    for (const s of [...catalog.tvSeries, ...catalog.animeSeries]) {
+      const dto = buildSeriesDto(s, dtoCtx);
+      if (!matchesGenre(dto)) continue;
+      dtos.push(dto);
+      if (opts.recursive) {
+        for (const sea of s.seasons) {
+          dtos.push(buildSeasonDto(sea, dtoCtx.serverId));
+          for (const ep of sea.episodes) {
+            dtos.push(buildEpisodeDto(ep, dtoCtx));
+          }
+        }
+      }
     }
   } else if (opts.parentId) {
     const parent = parseEmbyItemId(opts.parentId);

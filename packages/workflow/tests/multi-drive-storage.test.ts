@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  FakeResourceProviderV2,
+  MULTI_DRIVE_MOVIE_HANDLE,
   MULTI_DRIVE_STAGING_HANDLE,
   MultiDriveStorageV2,
   multiDriveSeasonHandle,
   Storage115Simulator,
+  TaskSandbox,
   type AcquisitionDriveContext,
   type StorageExecutor,
 } from "../src/index.js";
@@ -444,5 +447,123 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
       "S01E04.mp4",
     ]);
     expect(files.every((f) => f.id.startsWith("cs_quark::"))).toBe(true);
+  });
+
+  it("removes newly transferred movie wrapper shells after read-only captureProtectedFiles while preserving pre-existing empty and same-name cross-drive subdirs, and blocks MULTI_DRIVE_STAGING_HANDLE removal in movie mode (issue #377)", async () => {
+    const sim115 = new Storage115Simulator({
+      packs: {
+        old_film: { files: [{ path: "SharedWrapper/old.mkv", sizeBytes: 1_000 }] },
+        new_115: {
+          files: [
+            { path: "FreshWrapper/feature_4k.mkv", sizeBytes: 8_000 },
+            { path: "FreshWrapper/feature_4k.chs.ass", sizeBytes: 50 },
+            { path: "FreshWrapper/poster.jpg", sizeBytes: 10 },
+          ],
+        },
+      },
+    });
+    const simQuark = new Storage115Simulator({
+      packs: {
+        new_quark: {
+          files: [
+            { path: "SharedWrapper/new_quark_4k.mkv", sizeBytes: 9_000 },
+            { path: "SharedWrapper/readme.nfo", sizeBytes: 5 },
+          ],
+        },
+      },
+    });
+
+    // Pre-seed 115 with movie dir containing an EMPTY user subdir ("KeepEmpty") and a protected wrapper ("SharedWrapper/old.mkv")
+    const dir115 = await sim115.createDirectory({ name: "沙丘2 (2024) {tmdb-693134}", parentId: "root" });
+    await sim115.createDirectory({ name: "KeepEmpty", parentId: dir115 });
+    await sim115.transferCandidate({ candidateId: "old_film", intoDirectoryId: dir115 });
+
+    const drive115 = makeDrive({ storageId: "cs_115", provider: "pan115", label: "115网盘", sim: sim115 });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克网盘", sim: simQuark });
+    drive115.storage.listChildDirectories = async (parentId) =>
+      parentId === "root" ? [{ id: dir115, name: "沙丘2 (2024) {tmdb-693134}" }] : [];
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [drive115, driveQuark],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "movie",
+        categoryKey: "movies",
+        title: "沙丘2",
+        year: 2024,
+        tmdbId: 693134,
+        seasons: [],
+        workflowRunId: "run_377",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? sim115 : simQuark),
+      resolveCandidate: (id) =>
+        id === "new_115"
+          ? { url: "https://115.com/s/sw3abcd377" }
+          : id === "new_quark"
+            ? { url: "https://pan.quark.cn/s/377quark" }
+            : undefined,
+    });
+
+    // Safety guard: removeDirectory must refuse MULTI_DRIVE_STAGING_HANDLE in movie mode!
+    await expect(coordinator.removeDirectory({ directoryId: MULTI_DRIVE_STAGING_HANDLE })).rejects.toThrow(
+      /SAFETY_VIOLATION/,
+    );
+
+    const provider = new FakeResourceProviderV2({
+      results: {
+        dune: [
+          { id: "new_115", title: "沙丘2 115 4K" },
+          { id: "new_quark", title: "沙丘2 Quark 4K" },
+        ],
+      },
+    });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage: coordinator,
+      stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      need: ["MOVIE"],
+      protectExistingFiles: true,
+    });
+
+    // Step 1: captureProtectedFiles runs read-only listTree + listSubdirectories BEFORE any transfer
+    await sandbox.captureProtectedFiles();
+
+    // Step 2: Transfer new_115 onto 115 (same drive that was probed read-only) AND new_quark onto Quark (same wrapper name "SharedWrapper" as 115's protected dir)
+    const search = await sandbox.searchResources("dune");
+    await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "new_115", storageId: "cs_115" });
+    await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "new_quark", storageId: "cs_quark" });
+
+    // Step 3: flattenMovie lifts videos + subtitles and cleans up ONLY the newly created wrapper shells!
+    await sandbox.flattenMovie();
+
+    const subdirs115 = await sim115.listSubdirectories({ directoryId: dir115 });
+    // KeepEmpty (pre-existing empty subdir) and SharedWrapper (holding protected old.mkv) on 115 BOTH survived, while FreshWrapper was deleted!
+    expect(subdirs115.map((s) => s.path).sort()).toEqual(["KeepEmpty", "SharedWrapper"]);
+
+    const touchedQuark = coordinator.touchedTargetDrives().find((d) => d.storageId === "cs_quark")!;
+    const subdirsQuark = await simQuark.listSubdirectories({ directoryId: touchedQuark.directoryIds[0]! });
+    // Quark's newly created "SharedWrapper" shell was NOT blocked by 115's protected "SharedWrapper"!
+    expect(subdirsQuark).toEqual([]);
+
+    // Single-drive coordinator: driveOfFile resolves unscoped subdirectory IDs via dirToDrive
+    const singleCoordinator = new MultiDriveStorageV2({
+      drives: [drive115],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "movie",
+        categoryKey: "movies",
+        title: "沙丘2",
+        year: 2024,
+        tmdbId: 693134,
+        seasons: [],
+        workflowRunId: "run_377_single",
+      },
+      buildDriveAdapter: () => sim115,
+      resolveCandidate: () => undefined,
+    });
+    const singleSubs = await singleCoordinator.listSubdirectories({ directoryId: MULTI_DRIVE_MOVIE_HANDLE });
+    expect(singleSubs.length).toBeGreaterThan(0);
+    expect(singleCoordinator.driveOfFile(singleSubs[0]!.id)).toBe("cs_115");
   });
 });

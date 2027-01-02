@@ -343,7 +343,7 @@ export function buildSandboxToolSet(
     },
     markObtained: {
       description:
-        "Your FINAL video verification: use episodes to submit each code with videoFileIds (and same-directory subtitleFileIds), using IDs from the inspectTargetDir / moveToSeason results you just read. The system only verifies that the named files are in that season directory, non-empty and not claimed by another episode; it does not decide episode semantics. The legacy codes field still works but may leave playback indexing missing. MOVIE last-resort fallback: pass subtitleFallback:true when applicable." +
+        "Your FINAL video verification: pass episodes to bind each obtained code in the target season/movie directory to its non-empty target videoFileIds (and matching same-directory subtitleFileIds), using the exact IDs from the inspectTargetDir / moveToSeason / flattenMovie results you just read. Never mark an episode or MOVIE without a verified non-empty video file in the target directory. The system verifies that the named files are in that target directory, non-empty and not claimed by another episode; it does not decide episode semantics. MOVIE last-resort fallback: pass subtitleFallback:true when applicable." +
         (options.subtitle ? " Read subtitleSnapshot in the result before finishing. Pick compatible backups with transferSubtitle for neededEpisodes." : "") +
         // `?.` like the replace tools below: partial test doubles typed as TaskSandbox.
         (sandbox.hasReplace?.()

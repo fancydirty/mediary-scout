@@ -367,17 +367,23 @@ describe("TaskSandbox — episode & subtitle file bindings (§2.1, §2.9)", () =
     ]);
   });
 
-  it("performs 0 storage reads on bare codes while returning a soft TV notice, and prunes bindings on deleteFiles without revoking obtained", async () => {
+  it("verifies target video presence on bare codes with a soft TV notice, and revokes bound/unbound obtained marks when deleteFiles removes their backing videos", async () => {
     const storage = new Storage115Simulator({
       packs: {
-        pack: { files: [{ path: "ep01.mkv", sizeBytes: 500_000_000 }] },
+        pack: {
+          files: [
+            { path: "ep01.mkv", sizeBytes: 500_000_000 },
+            { path: "ep02.mkv", sizeBytes: 510_000_000 },
+          ],
+        },
       },
     });
     const staging = await storage.createDirectory({ name: "staging", parentId: "root" });
     const s1 = await storage.createDirectory({ name: "Season 01", parentId: "root" });
     await storage.transferCandidate({ candidateId: "pack", intoDirectoryId: s1 });
     const tree = await storage.listTree({ directoryId: s1 });
-    const vid1 = tree[0]!.id;
+    const vid1 = tree.find((f) => f.path === "ep01.mkv")!.id;
+    const vid2 = tree.find((f) => f.path === "ep02.mkv")!.id;
 
     let listCalls = 0;
     const countingStorage: StorageV2 = {
@@ -403,21 +409,119 @@ describe("TaskSandbox — episode & subtitle file bindings (§2.1, §2.9)", () =
       need: ["S01E01", "S01E02"],
     });
 
-    // Bare `codes` -> 0 storage reads + soft Chinese notice
+    // Bare `codes` -> 1 storage read to verify at least 1 video exists in target + soft Chinese notice
     const bareRes = await sandbox.markObtained({ codes: ["S01E02"] });
-    expect(listCalls).toBe(0);
+    expect(listCalls).toBe(1);
     expect(bareRes.unbound).toEqual(["S01E02"]);
     expect(bareRes.notice).toContain("episodes");
 
-    // Bind S01E01 then delete its video -> binding pruned + audit event emitted + obtained preserved!
+    // Bind S01E01 then delete vid1 -> S01E01 binding pruned & obtained revoked, while S01E02 stays (vid2 remains)
     await sandbox.markObtained({ episodes: [{ code: "S01E01", videoFileIds: [vid1] }] });
-    expect(listCalls).toBe(1);
+    expect(listCalls).toBe(2);
     await sandbox.deleteFiles({ directory: "season", season: 1, fileIds: [vid1] });
 
     const finished = await sandbox.finish();
-    expect(finished.obtained).toEqual(["S01E01", "S01E02"]);
+    expect(finished.obtained).toEqual(["S01E02"]);
     expect(finished.bindings).toEqual([]);
-    expect(sandbox.auditTrail().some((e) => e.type === "episode_binding_pruned")).toBe(true);
+    const prunedEvent = sandbox.auditTrail().find((e) => e.type === "episode_binding_pruned");
+    expect(prunedEvent).toBeDefined();
+    expect(prunedEvent?.message).toContain("revoked obtained mark for S01E01");
+
+    // Deleting vid2 leaves 0 usable videos in Season 01 -> unbound S01E02 is revoked too
+    await sandbox.deleteFiles({ directory: "season", season: 1, fileIds: [vid2] });
+    expect((await sandbox.finish()).obtained).toEqual([]);
+  });
+
+  it("rejects empty videoFileIds (SANDBOX_BINDING_VIDEO_REQUIRED) and 0-video target directories (SANDBOX_MARK_NO_VIDEO_IN_TARGET)", async () => {
+    const storage = new Storage115Simulator({
+      packs: {
+        archive_only: {
+          files: [
+            { path: "movie.rar", sizeBytes: 4_000_000_000 },
+            { path: "empty.mkv", sizeBytes: 0 },
+          ],
+        },
+      },
+    });
+    const movieDir = await storage.createDirectory({ name: "Movie (2026)", parentId: "root" });
+    await storage.transferCandidate({ candidateId: "archive_only", intoDirectoryId: movieDir });
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2(),
+      storage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+
+    await expect(
+      sandbox.markObtained({ episodes: [{ code: "MOVIE", videoFileIds: [] }] }),
+    ).rejects.toThrow(/SANDBOX_BINDING_VIDEO_REQUIRED/);
+
+    await expect(
+      sandbox.markObtained({ episodes: [{ code: "MOVIE", videoFileIds: ["   "] }] }),
+    ).rejects.toThrow(/SANDBOX_BINDING_VIDEO_REQUIRED/);
+
+    await expect(sandbox.markObtained({ codes: ["MOVIE"] })).rejects.toThrow(
+      /SANDBOX_MARK_NO_VIDEO_IN_TARGET/,
+    );
+    expect((await sandbox.finish()).obtained).toEqual([]);
+  });
+
+  it("revokes unbound bare-code obtained marks when deleteFiles removes the last usable video in that target directory", async () => {
+    // 1. Multi-season TV: deleting Season 1's last video revokes S01E01 while preserving Season 2's S02E01
+    const tvStorage = new Storage115Simulator({
+      packs: {
+        s1_pack: { files: [{ path: "s1e01.mkv", sizeBytes: 500_000_000 }, { path: "s1e01.srt", sizeBytes: 20_000 }] },
+        s2_pack: { files: [{ path: "s2e01.mkv", sizeBytes: 600_000_000 }] },
+      },
+    });
+    const staging = await tvStorage.createDirectory({ name: "staging", parentId: "root" });
+    const s1 = await tvStorage.createDirectory({ name: "Season 01", parentId: "root" });
+    const s2 = await tvStorage.createDirectory({ name: "Season 02", parentId: "root" });
+    await tvStorage.transferCandidate({ candidateId: "s1_pack", intoDirectoryId: s1 });
+    await tvStorage.transferCandidate({ candidateId: "s2_pack", intoDirectoryId: s2 });
+    const s1VideoId = (await tvStorage.listTree({ directoryId: s1 })).find((f) => f.isVideo)!.id;
+
+    const tvSandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2(),
+      storage: tvStorage,
+      stagingDirectoryId: staging,
+      targetSeasonDirectoryIds: { 1: s1, 2: s2 },
+      need: ["S01E01", "S02E01"],
+    });
+    await tvSandbox.markObtained({ codes: ["S01E01", "S02E01"] });
+    expect((await tvSandbox.finish()).obtained).toEqual(["S01E01", "S02E01"]);
+
+    await tvSandbox.deleteFiles({ directory: "season", season: 1, fileIds: [s1VideoId] });
+    const tvAfter = await tvSandbox.finish();
+    expect(tvAfter.obtained).toEqual(["S02E01"]);
+    expect(tvAfter.coverageMet).toBe(false);
+
+    // 2. Movie: deleting the last usable video from movieDir revokes bare MOVIE mark
+    const movStorage = new Storage115Simulator({
+      packs: {
+        film: { files: [{ path: "feature.mkv", sizeBytes: 2_000_000_000 }, { path: "zero.mkv", sizeBytes: 0 }] },
+      },
+    });
+    const movieDir = await movStorage.createDirectory({ name: "Film (2026)", parentId: "root" });
+    await movStorage.transferCandidate({ candidateId: "film", intoDirectoryId: movieDir });
+    const featureId = (await movStorage.listTree({ directoryId: movieDir })).find((f) => f.sizeBytes > 0)!.id;
+
+    const movSandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2(),
+      storage: movStorage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+    await movSandbox.markObtained({ codes: ["MOVIE"] });
+    expect((await movSandbox.finish()).coverageMet).toBe(true);
+
+    await movSandbox.deleteFiles({ directory: "staging", fileIds: [featureId] });
+    const movAfter = await movSandbox.finish();
+    expect(movAfter.obtained).toEqual([]);
+    expect(movAfter.coverageMet).toBe(false);
   });
 
   it("enforces SANDBOX_BINDING_OLD_FILE on replace runs and filters finish().bindings by countsAsObtained", async () => {

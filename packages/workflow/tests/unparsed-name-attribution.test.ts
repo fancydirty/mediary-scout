@@ -243,7 +243,7 @@ describe("a mark on an opaquely named file is kept on the drive that has it (伟
     expect((await obtainedOn(repository, "cs_uc")) ?? []).toEqual([]);
   });
 
-  it("an episode no drive's files account for still lands on the primary — state and copy alike", async () => {
+  it("an episode no drive's files account for still lands on the primary state without writing an empty-fileIds copy", async () => {
     const repository = new InMemoryWorkflowRepository();
     await seed115(repository);
     // 115 has no folder for the show this run; the other two hold only what their names say.
@@ -253,10 +253,13 @@ describe("a mark on an opaquely named file is kept on the drive that has it (伟
 
     expect(await obtainedOn(repository, "cs_uc")).toEqual(["S01E38"]);
     expect(await obtainedOn(repository, "cs_115")).toEqual(["S01E01", "S01E40"]);
+    const union = (await repository.obtainedEpisodesForSeason(season.id, "acct_default"))
+      .filter((c) => c.obtained)
+      .map((c) => c.episodeCode);
+    expect(union).toEqual(["S01E01", "S01E38", "S01E40"]);
     const copies = await repository.listEpisodeCopies(season.id);
-    expect(copies.map((c) => [c.episodeCode, c.storageId])).toEqual([
-      ["S01E38", "cs_uc"],
-      ["S01E40", "cs_115"],
+    expect(copies.map((c) => [c.episodeCode, c.storageId, c.fileIds])).toEqual([
+      ["S01E38", "cs_uc", ["cs_uc_f0"]],
     ]);
   });
 
