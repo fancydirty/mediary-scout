@@ -1851,3 +1851,24 @@ it("B2/B4 exposes replace-host recovery from preparing roster/waiting/consent ev
   expect(findControl(drawReplace(), p => p.title === "确认同步范围")).toBeTruthy();
   expect(() => findControl(drawReplace(), p => p.title === "正在更新影院状态")).toThrow();
 });
+
+it("cancels an unconfirmed preview partition when dismissing setup-tv from its initial consent stage", async () => {
+  const previewAccount: AccountView = {
+    ...solo,
+    phase: "preview",
+    hasCinema: true,
+    online: true,
+    observedAt: now,
+    serverNow: now,
+    passEnd: now + 86_400_000,
+    mayRequestOwnDeletion: true,
+    mayBill: true,
+    drives: [drives[0]!],
+  };
+  const { draw, run, api } = dialogSession(previewAccount, "setup-tv");
+  run.mockResolvedValue(solo);
+  const sheet = draw(() => SyncDialogs()) as React.ReactElement<Record<string, unknown>>;
+  await fireControl(sheet.props, "dismiss");
+  expect(run).toHaveBeenCalledWith({ op: "cancel" });
+  expect(api.back).toHaveBeenCalledOnce();
+});

@@ -358,7 +358,7 @@ function Flow({ start, onStep }: { start: SyncScreen; onStep?: (step: Step) => v
     }
   };
   const cancel = async () => {
-    if (s.phase === "preview" && (step === "merge" || step === "consent")) {
+    if (s.phase === "preview" && (step === "merge" || step === "consent" || step === "resume-host")) {
       if (!await run({ op: "cancel" })) return;
     }
     back();
@@ -982,6 +982,7 @@ export function SyncDialogs() {
   const { screen, summary, trigger, back, open, run, busy, error, notice } = useCinemaAccount();
   const [step, setStep] = useState<Step | null>(screen);
   useEffect(() => { if (screen) setStep(screen); }, [screen]);
+  const stage = step === "setup-tv" && summary ? tvStep(summary) : step;
   const offered = useRef<string | null>(null);
   const scope = summary && canCreateHost(summary) ? summary.scope : null;
   const paid = !!summary && needsHostSetup(summary);
@@ -990,7 +991,7 @@ export function SyncDialogs() {
     if (!scope || busy) return;
     if (paid) {
       // Never reopen a dismissed consent sheet or reuse consent after unmount.
-      if (screen && screen !== "setup-tv" && step !== "consent" && step !== "resume-host") return;
+      if (screen && screen !== "setup-tv" && stage !== "consent" && stage !== "resume-host") return;
       if (!screen && offered.current !== scope) offerSetup();
       offered.current = scope;
       return;
@@ -1000,16 +1001,15 @@ export function SyncDialogs() {
     const stop = watchPayment(async () => {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
       await run({ op: "check" }, { silent: true, signal });
-    }, undefined, step === "waiting" ? "dismissed" : "restart");
+    }, undefined, stage === "waiting" ? "dismissed" : "restart");
     return () => { stop(); controller.abort(); };
-  }, [scope, paid, screen, step, busy, run]);
+  }, [scope, paid, screen, stage, busy, run]);
   if (!screen) return null;
   const dismiss = async () => {
-    if (busy && step !== "quick" && step !== "android-download" && step !== "downloads" && !(step === "scan" && busy !== "redeem")) return;
-    if (summary?.phase === "preview" && (step === "merge" || step === "consent") && !await run({ op: "cancel" })) return;
+    if (busy && stage !== "quick" && stage !== "android-download" && stage !== "downloads" && !(stage === "scan" && busy !== "redeem")) return;
+    if (summary?.phase === "preview" && (stage === "merge" || stage === "consent" || stage === "resume-host") && !await run({ op: "cancel" })) return;
     back();
   };
-  const stage = step === "setup-tv" && summary ? tvStep(summary) : step;
   const tvStage = stage === "tv-ready" ? "pair" : stage === "uploading" ? "upload" :
     stage === "email" || stage === "otp" ? "verify" : "share";
   return <SyncSheet dismiss={() => void dismiss()} restore={trigger}
