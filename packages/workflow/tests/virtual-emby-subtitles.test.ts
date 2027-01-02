@@ -44,6 +44,29 @@ describe("parseSubtitleMetadata", () => {
     expect(parseSubtitleMetadata(`Film.${language}.forced.srt`)).toMatchObject({ language, title, isForced: true });
   });
 
+  it.each([
+    ["Just.Go.With.It.nl.srt", "dut", "Nederlands", 18],
+    ["Just.Go.With.It.pl.srt", "pol", "Polski", 19],
+    ["Just.Go.With.It.pt.srt", "por", "Português", 20],
+    ["It.2017.pt-BR.srt", "por", "Português", 20],
+    ["Film.Fr.de.srt", "ger", "Deutsch", 14],
+    ["Film.De.it.srt", "ita", "Italiano", 17],
+    ["Film.En.fr.srt", "fre", "Français", 13],
+  ])("prefers the explicit language suffix over title words in %s", (file, language, title, rank) => {
+    expect(parseSubtitleMetadata(file)).toMatchObject({ language, title, rank });
+  });
+
+  it.each([
+    ["Film.chs.eng.srt", "简英双语", 0],
+    ["Film.en.chs.srt", "简英双语", 0],
+    ["Film.sc.jp.srt", "简日双语", 1],
+    ["Film.zh.en.srt", "中英双语", 2],
+    ["Film.zh-Hant.en.srt", "繁英双语", 4],
+    ["Film.cht.jpn.srt", "繁日双语", 5],
+  ])("keeps both language tags for bilingual subtitles in %s", (file, title, rank) => {
+    expect(parseSubtitleMetadata(file)).toMatchObject({ language: "chi", title, rank });
+  });
+
   it("parses Chinese simplified, traditional, bilingual, and foreign tags without false-matching title words", () => {
     expect(parseSubtitleMetadata("[Nekomoe kissaten][Lycoris Recoil][01][1080p][CHS].zh-Hans.ass")).toMatchObject({
       language: "chi",

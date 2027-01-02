@@ -168,7 +168,7 @@ function normalizeRegionTags(text: string): string {
     .replace(/(^|[\s._\-[\]()&+/])(?:ko|kor)[-_]kr(?=$|[\s._\-[\]()&+/])/gi, "$1kor");
 }
 
-function matchTagZoneLanguage(zone: string): LangMatch | null {
+function matchTagZoneLanguage(zone: string, mode: "any" | "bilingual" = "any"): LangMatch | null {
   const norm = normalizeRegionTags(zone).trim();
   if (!norm) return null;
   const token = (pattern: string) =>
@@ -189,7 +189,7 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   ) {
     return { language: "chi", title: "简日双语", rank: 1 };
   }
-  if (/中英|英中|双语|雙語|bilingual/i.test(norm)) {
+  if (/中英|英中|双语|雙語|bilingual/i.test(norm) || /^(?:zh\.eng?|eng?\.zh)$/i.test(norm)) {
     return { language: "chi", title: "中英双语", rank: 2 };
   }
   if (
@@ -206,6 +206,7 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   ) {
     return { language: "chi", title: "繁日双语", rank: 5 };
   }
+  if (mode === "bilingual") return null;
   if (/简中|简体|中文简体|zh_hans/i.test(norm) || has(token("(?:chs|sc|gb)"))) {
     return { language: "chi", title: "简体中文", rank: 3 };
   }
@@ -278,21 +279,20 @@ export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
   //    We inspect ONLY the consecutive language/modifier suffix at the end of the filename so
   //    title words like `The.English.Patient.fr.srt` never override `.fr`.
   if (dotParts.length > 1) {
-    const trailingLangTokens: string[] = [];
+    let rightmost: { token: string; match: LangMatch } | undefined;
     for (let i = dotParts.length - 1; i >= 1; i -= 1) {
       const seg = dotParts[i]!;
       if (MODIFIER_TAG_RE.test(seg)) continue;
-      if (matchTagZoneLanguage(seg)) {
-        trailingLangTokens.unshift(seg);
-        if (trailingLangTokens.length >= 2) break;
-      } else {
-        break;
+      const match = matchTagZoneLanguage(seg);
+      if (!match) break;
+      if (rightmost) {
+        // A title word like "It" can look like a language. Only a bilingual pair overrides the suffix.
+        const bilingual = matchTagZoneLanguage(`${seg}.${rightmost.token}`, "bilingual");
+        return finish(bilingual ?? rightmost.match);
       }
+      rightmost = { token: seg, match };
     }
-    if (trailingLangTokens.length > 0) {
-      const joined = matchTagZoneLanguage(trailingLangTokens.join("."));
-      if (joined) return finish(joined);
-    }
+    if (rightmost) return finish(rightmost.match);
   }
 
   // 3. Trailing `_tag` / `-tag` right before extension (e.g. `Movie_chs.srt`, `Movie-en-GB.srt`)
