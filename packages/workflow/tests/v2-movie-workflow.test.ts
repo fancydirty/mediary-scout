@@ -104,23 +104,53 @@ describe("movie acquisition with lazy drive preparation (#431)", () => {
     expect(result.notification.body).not.toContain("暂未找到");
   });
 
-  it.each(["directory", "rate-limit", "listing", "space", "capacity"])("allows the agent to retry the same share on a healthy drive after %s failure", async failure => {
+  it("reports a blocked replacement as failed while preserving the previously obtained movie", async () => {
+    const storage = new FakeStorageExecutor();
+    const movieDir = await storage.createDirectory({ parentId: "movies", name: "盗梦空间 (2010) {tmdb-27205}" });
+    storage.seedDirectoryFiles(movieDir, [{
+      id: "old", providerFileId: "old", storageDirectoryId: movieDir, name: "Inception.mkv", sizeBytes: 4_000_000_000, episodeCode: null,
+    }]);
+    storage.transfer = async () => { throw new Error("PAN115_RATE_LIMIT: circuit breaker open before listItems"); };
+    const result = await runMovieAcquisitionV2({
+      title, storage, drives: [drive("main", storage)], resourceProvider: provider,
+      moviesParentDirectoryId: "movies", workflowRunId: "run-replace-blocked", priorObtained: true,
+      userRequest: {
+        requestedEpisodes: ["MOVIE"],
+        prompt: { messages: [{ body: "换个版本", episodeTags: ["MOVIE"], createdAt: "2026-09-26T08:00:00.000Z" }], rejected: [], pending: [] },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      model: scriptModel([
+        { tool: "inspectTargetDir", input: {} },
+        { tool: "rejectCurrentSource", input: { rejections: [{ fileIds: ["old"] }], reason: "换个版本" } },
+        search, transfer("main"),
+        { tool: "reportReplacement", input: { results: [{ episode: "MOVIE", outcome: "not_found" }] } },
+      ]),
+    });
+    expect(result.transferAttempts).toMatchObject([{ status: "failed", materializedFileIds: [] }]);
+    expect(result.notification).toMatchObject({ kind: "transfer_failed", report: { status: "failed" } });
+    expect(result.episodes[0]!.obtained).toBe(true);
+    expect(await storage.listTree({ directoryId: movieDir })).toMatchObject([{ providerFileId: "old" }]);
+    expect(result.status).toBe("failed");
+  });
+
+  it.each(["directory", "rate-limit", "listing", "transient", "space", "capacity"])("allows the agent to retry the same share on a healthy drive after %s failure", async failure => {
     const storage = new FakeStorageExecutor();
     const primary = drive("main", storage);
     if (failure === "directory") {
       storage.listChildDirectories = async () => { throw new Error("PAN115_LIST_TOO_LARGE: count=1239; limit=1000"); };
     } else if (failure === "rate-limit" || failure === "listing") {
-      storage.transfer = async () => {
-        // Subsequent reads on this drive also fail. The healthy drive's
-        // reread and markObtained must still work.
+      storage.transfer = async ({ candidate, workflowRunId }) => {
+        // A definite refusal with no files lets the backup reread skip this drive.
         const message = failure === "rate-limit"
           ? "PAN115_RATE_LIMIT: circuit breaker open before listItems"
           : "PAN115_LIST_TOO_LARGE: count=1239; limit=1000";
         const refused = async () => { throw new Error(message); };
         storage.listTree = refused;
         storage.listSubdirectories = refused;
-        throw new Error(message);
+        return { id: "a", candidateId: candidate.id, workflowRunId, status: "failed", providerMessage: message, materializedFileIds: [] };
       };
+    } else if (failure === "transient") {
+      storage.transfer = async () => { throw new Error("PAN115_RATE_LIMIT: listing failed"); };
     } else if (failure === "space") {
       primary.space = { totalBytes: 100, usedBytes: 100 };
     } else {

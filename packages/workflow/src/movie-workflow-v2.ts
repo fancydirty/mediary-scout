@@ -331,7 +331,8 @@ function buildResult(input: {
       report,
     };
     return {
-      status,
+      // A kept old copy stays obtained even when this replacement failed.
+      status: report.status === "failed" && transferBlock ? "failed" : status,
       title: t,
       season,
       episodes,

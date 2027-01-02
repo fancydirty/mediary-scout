@@ -117,7 +117,7 @@ describe("Pan115CookieClient", () => {
     await expect(client.listItems({ directoryId: "movies" })).rejects.toThrow(/PAN115_DIRECTORY_NOT_FOUND.*movies.*0/);
   });
 
-  it("advances by raw rows on overlap, deduplicating folders and files by their own IDs", async () => {
+  it.each([6, undefined])("advances by raw rows and checks distinct files and folders against count=%s", async count => {
     const offsets: number[] = [];
     const pages = [
       [{ cid: "1" }, { fid: 1, cid: "parent" }],
@@ -128,13 +128,19 @@ describe("Pan115CookieClient", () => {
       cookie: "cookie", listLimit: 2, listPageDelayMs: 0,
       fetchJson: async (url) => {
         offsets.push(Number(new URL(url).searchParams.get("offset")));
-        return { state: true, cid: "parent", count: 6, data: pages.shift() ?? [] };
+        return { state: true, cid: "parent", count, data: pages.shift() ?? [] };
       },
     });
-    expect(await client.listItems({ directoryId: "parent" })).toEqual([
-      { cid: "1" }, { fid: 1, cid: "parent" }, { fid: "2", cid: "parent" }, { cid: "3" },
-    ]);
-    expect(offsets).toEqual([0, 2, 4]);
+    const listing = client.listItems({ directoryId: "parent" });
+    if (count !== undefined) {
+      await expect(listing).rejects.toThrow(/PAN115_LIST_ITEMS_FAILED.*4.*6/);
+      expect(offsets).toEqual([0, 2, 4]);
+    } else {
+      await expect(listing).resolves.toEqual([
+        { cid: "1" }, { fid: 1, cid: "parent" }, { fid: "2", cid: "parent" }, { cid: "3" },
+      ]);
+      expect(offsets).toEqual([0, 2, 4, 6]);
+    }
   });
 
   it("uses the same file and directory identities as the executor even with placeholder fids", async () => {
@@ -559,6 +565,17 @@ describe("115 library listing through the production factories", () => {
     const fresh = expect(executor.listChildDirectories("movies")).resolves.toEqual([{ id: "other", name: "Changed remotely" }]);
     await Promise.all([fresh, vi.runAllTimersAsync()]);
     expect(remote.pages).toHaveLength(8);
+  });
+
+  it("does not create a duplicate when a page overlap hides a folder", async () => {
+    vi.useFakeTimers();
+    const remote = library(202);
+    remote.entries[200] = remote.entries[199]!;
+    const executor = createProtectedPan115CookieStorageExecutorFromEnv({ env, fetchJson: remote.fetchJson });
+    const create = expect(ensureMediaLibraryDirectory({ executor, ...title })).rejects.toThrow("PAN115_LIST_ITEMS_FAILED");
+    await Promise.all([create, vi.runAllTimersAsync()]);
+    expect(remote.pages.map(p => p.offset)).toEqual([0, 200]);
+    expect(remote.creates()).toBe(0);
   });
 
   it("uses the same configurable total in protected and bootstrap executors", async () => {

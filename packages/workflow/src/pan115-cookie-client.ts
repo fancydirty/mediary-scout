@@ -179,7 +179,14 @@ export class Pan115CookieClient implements Pan115StorageApi {
         throw new Error(`PAN115_LIST_ITEMS_FAILED: incomplete listing on page ${page} at offset ${offset}`);
       }
       offset += data.length;
-      if (total === undefined ? data.length < this.listLimit : offset >= total) return items;
+      if (total === undefined ? data.length < this.listLimit : offset >= total) {
+        // Overlapping pages can exhaust the raw count while hiding a sibling.
+        // A partial list cannot establish that a folder is safe to create.
+        if (total !== undefined && items.length < total) {
+          throw new Error(`PAN115_LIST_ITEMS_FAILED: only ${items.length} distinct entries of ${total} for cid=${directoryId}`);
+        }
+        return items;
+      }
     }
     throw new Error(`PAN115_LIST_PAGE_LIMIT: cid=${directoryId} exceeded ${maxPages} pages`);
   }
