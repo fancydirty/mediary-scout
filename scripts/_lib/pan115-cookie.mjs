@@ -1,7 +1,5 @@
-// Shared probe-script helper: load .env and pull the live 115 cookie from
-// Postgres (app_settings key "pan115.cookie"), then set process.env.PAN115_COOKIE.
-// The SQLite dev DB has been retired — credentials now live in Postgres, decoupled
-// from disposable test data. Returns the cookie string (also sets the env var).
+// Direct SQL probes have no access to the app's protected key service.
+// Only legacy databases expose a usable cookie through app_settings.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -40,6 +38,11 @@ export async function loadPan115Cookie() {
   try {
     const result = await client.query("SELECT value FROM app_settings WHERE key = $1", ["pan115.cookie"]);
     const cookie = result.rows[0]?.value;
+    if (cookie?.startsWith("mediary:vault:v1:")) {
+      const supplied = process.env.PAN115_COOKIE?.trim();
+      if (supplied && !supplied.startsWith("mediary:vault:v1:")) return supplied;
+      throw new Error("The database cookie is encrypted. Supply PAN115_COOKIE for this probe.");
+    }
     if (!cookie) {
       throw new Error("No pan115.cookie in Postgres app_settings — is the 115 account scanned/connected?");
     }

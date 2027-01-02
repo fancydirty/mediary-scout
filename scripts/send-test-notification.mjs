@@ -15,6 +15,10 @@ const { createPostgresWorkflowRepositorySync, buildMovieReport, formatReportPush
   await import(path.join(repoRoot, "packages/workflow/dist/index.js"));
 const POSTGRES = process.env.MEDIA_TRACK_POSTGRES_URL || "postgresql://mediatrack:mediatrack@localhost:5432/media_track";
 const repo = createPostgresWorkflowRepositorySync({ connectionString: POSTGRES });
+if (await repo.getSetting("primary_vault:v1") !== null) {
+  await repo.close();
+  throw new Error("Push credentials are encrypted. Test notifications from the app settings.");
+}
 
 // 热辣滚烫 — real tracked movie, real TMDB poster.
 const report = buildMovieReport("热辣滚烫", "2160p", {

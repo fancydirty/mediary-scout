@@ -35,6 +35,9 @@ const check = (name, cond) => {
 
 try {
   const globalCookie = (await repo.getSetting("pan115.cookie"))?.trim();
+  if (await repo.getSetting("primary_vault:v1") !== null || globalCookie?.startsWith("mediary:vault:v1:")) {
+    throw new Error("This legacy migration probe requires an unencrypted test database.");
+  }
   check("dev DB has a legacy global cookie to migrate", !!globalCookie);
   const expectedUid = globalCookie ? parsePan115Uid(globalCookie) ?? "pan115_default" : null;
 

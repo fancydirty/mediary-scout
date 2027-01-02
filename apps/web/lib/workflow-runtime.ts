@@ -187,6 +187,7 @@ import { DriveLoginMismatch, settingsDriveId } from "./settings-drive";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
 import { managedFor, subtitleRoot, wakeProgressSync } from "./sync/v2-access";
 import { createProfile, guardedStorage } from "./sync/v2-runtime";
+import { LEGACY_DISCOVERY_CONFIG_KEYS, PrimaryVaultError } from "./sync/primary-vault";
 import { credentialEpoch, credentialMode, DRIVE_MODES_KEY, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
@@ -1218,12 +1219,14 @@ export async function recoverOrphanedRuns(): Promise<number> {
  * single global 115 cookie into a `connected_storages` row owned by the implicit
  * default account, with CIDs from the env the worker used to read. Single-user
  * deployments see no behavior change — the worker resolves the same cookie, just
- * from the per-account connection record. Only a failed pre-upgrade snapshot
- * must stop startup. Ordinary transient DB failures recover on the next poll.
+ * from the per-account connection record. Snapshot and credential protection
+ * failures stop startup. Ordinary transient DB failures recover on the next poll.
  */
 export async function runStartupMigrations(): Promise<void> {
   try {
     const managed = managedFor(getWorkflowRepository());
+    // The first local read authenticates the primary vault and backfills legacy
+    // credentials even if restore switches immediately to a mounted cinema.
     await managed?.start();
     if (managed?.attached) {
       // Never import an environment cookie, recover queued runs or start
@@ -1251,6 +1254,7 @@ export async function runStartupMigrations(): Promise<void> {
   } catch (error) {
     // A rejected Next instrumentation hook can leave standalone listening
     // forever with HTTP 500. The snapshot transaction has already rolled back.
+    if (error instanceof PrimaryVaultError) throw error;
     if (error instanceof MigrationSnapshotError) {
       console.error("[media-track]", error.message);
       process.exit(1);
@@ -2203,7 +2207,6 @@ export async function getTmdbAccesses(
 
 export { resolveIsDesktop };
 
-const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
 export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
 
 function parseV1UpgradedAt(raw: string | null): number | null {

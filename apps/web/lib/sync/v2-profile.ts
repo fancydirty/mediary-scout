@@ -84,6 +84,8 @@ export function profileRepository(local: WorkflowRepository, service: ManagedCin
             settingNames = (args[1] as { key: string }[]).map(e => e.key);
           } else if (prop === "compareAndSetAccountSettingsBatch") {
             settingNames = [String(args[1]), ...(args[3] as { key: string }[]).map(e => e.key)];
+          } else if (prop === "compareAndSetAccountSettingsGuarded") {
+            settingNames = [...args[1] as { key: string }[], ...args[2] as { key: string }[]].map(e => e.key);
           } else {
             settingNames = [String(args[1])];
           }

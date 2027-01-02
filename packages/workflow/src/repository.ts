@@ -523,7 +523,42 @@ export function assertPatrolRevisionGuard(revisionKey: string | null, guard: Set
   if (!revisionKey || guard.revision === guard.expected) throw new Error("setting_conflict");
 }
 
+/** Only credential-bearing fields participate in startup rewrapping. SQL
+ * compares their original representation, including SQLite's exact JSON text. */
+export interface CredentialRow {
+  scope: "app" | "account" | "drive" | "state";
+  accountId: string | null;
+  name: string;
+  uid: string | null;
+  value: string;
+}
+export function credentialRowsSql(count: number, sqlite: boolean) {
+  const args = Array.from({ length: count }, (_, i) => (sqlite ? "?" : "$") + (i + 1));
+  const filter = `key IN (${args.join(",")}) OR key LIKE 'discovery:v1:secret:%'`;
+  return `SELECT 'app' AS scope, NULL AS "accountId", key AS name, NULL AS uid, value FROM app_settings WHERE ${filter}
+    UNION ALL SELECT 'account', account_id, key, NULL, value FROM account_settings WHERE ${filter}
+    UNION ALL SELECT 'drive', account_id, provider, provider_uid, CAST(payload AS TEXT) FROM connected_storages
+    UNION ALL SELECT 'state', account_id, coll, logical_key, envelope_json FROM sync_state
+      WHERE coll IN ('drive', 'connector_secret', 'setting')`;
+}
+
+export function credentialUpdate(row: CredentialRow, next: string, sqlite: boolean) {
+  const { scope, accountId, name, uid, value } = row;
+  const [table, column, identity] = {
+    app: ["app_settings", "value", { key: name }],
+    account: ["account_settings", "value", { account_id: accountId, key: name }],
+    drive: ["connected_storages", "payload", { account_id: accountId, provider: name, provider_uid: uid }],
+    state: ["sync_state", "envelope_json", { account_id: accountId, coll: name, logical_key: uid }],
+  }[scope] as [string, string, Record<string, string | null>];
+  const param = (i: number) => sqlite ? "?" : "$" + i;
+  const match = Object.keys(identity).map((key, i) => key + " = " + param(i + 3)).join(" AND ");
+  return { sql: `UPDATE ${table} SET ${column} = ${param(1)} WHERE ${column} = ${param(2)} AND ${match}`,
+    values: [next, value, ...Object.values(identity)] };
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
+  /** Raw SQL repositories only. A null result leaves the row untouched. */
+  migrateCredentials?(names: readonly string[], transform: (row: CredentialRow) => string | null): Promise<void>;
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
   listSyncAcquisitionTickets?(accountId: string): Promise<SyncStateRow[]>;
@@ -791,8 +826,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   setSettingIfAbsent?(key: string, value: string): Promise<string>;
   /** Atomically set an account-scoped setting only if absent, returning the winning stored value. */
   setAccountSettingIfAbsent?(accountId: string, key: string, value: string): Promise<string>;
-  /** Look up an account by exact `(key, value)` in `account_settings` via a single indexed query. */
-  findAccountBySetting?(key: string, value: string): Promise<Account | null>;
+  /** Indexed exact lookup, optionally including a 64-character blind index in the same duplicate check. */
+  findAccountBySetting?(key: string, value: string, blindIndex?: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
   /** Insert missing copies or heal only present rows whose file_ids are empty. */

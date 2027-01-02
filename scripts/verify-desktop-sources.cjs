@@ -219,7 +219,19 @@ async function run() {
         assert.ok(merged.candidates.some(c => c.title === test.keyword + " B"));
         checkNoOrders(db);
         const drive = db.prepare("SELECT status, payload FROM connected_storages WHERE id = 'qa'").get();
-        assert.ok(drive.status === "active" && JSON.parse(drive.payload).cookie === cookie);
+        assert.equal(drive.status, "active");
+        // The fixture inserts a legacy row after startup. The next launch
+        // must migrate it without breaking the live queries checked above.
+        if (restart) {
+          assert.match(JSON.parse(drive.payload).sealed, /^mediary:vault:v1:/);
+          assert.ok(!drive.payload.includes(cookie));
+        } else assert.equal(JSON.parse(drive.payload).cookie, cookie);
+        const secrets = db.prepare("SELECT value FROM account_settings WHERE key LIKE 'discovery:v1:secret:%'").all();
+        assert.equal(secrets.length, 2);
+        for (const { value } of secrets) {
+          assert.match(value, /^mediary:vault:v1:/);
+          assert.ok(!value.includes(accessKey));
+        }
         console.log(restart ? "Windows restart and re-query passed." : "Windows onboarding, copy and source setup passed.");
       } finally {
         db?.close();
