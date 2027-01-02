@@ -1956,23 +1956,30 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanedKey);
         }).immediate();
       }
-      const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
-        busy?: number;
-        log?: number;
-        checkpointed?: number;
-      }>;
-      const status = checkpoint[0];
-      if (
-        !status ||
-        Number(status.busy ?? 0) !== 0 ||
-        (Number(status.log ?? 0) > 0 && Number(status.checkpointed ?? 0) < Number(status.log ?? 0))
-      ) {
-        throw new Error("SQLite WAL checkpoint busy during credential migration");
-      }
+      const runTruncateCheckpoint = () => {
+        const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+          busy?: number;
+          log?: number;
+          checkpointed?: number;
+        }>;
+        const status = checkpoint[0];
+        if (
+          !status ||
+          Number(status.busy ?? 0) !== 0 ||
+          (Number(status.log ?? 0) > 0 && Number(status.checkpointed ?? 0) < Number(status.log ?? 0))
+        ) {
+          throw new Error("SQLite WAL checkpoint busy during credential migration");
+        }
+      };
+      runTruncateCheckpoint();
+      // Rebuild the main DB file once so pre-upgrade deleted/rotated plaintext
+      // remnants in cell slack or freelist pages (freed while secure_delete was
+      // off) are eliminated before marking cleanup complete.
+      this.db.exec("VACUUM");
       this.db
         .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
         .run(walCleanedKey);
-      this.db.pragma("wal_checkpoint(TRUNCATE)");
+      runTruncateCheckpoint();
     } finally {
       this.db.pragma("secure_delete = " + previous);
     }

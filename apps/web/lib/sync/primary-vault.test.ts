@@ -360,23 +360,33 @@ it("retries WAL truncation across busy read transactions even after rows are alr
   expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
 }, 25_000);
 
-it("truncates pre-upgrade WAL plaintext frames even when legacy credential rows were deleted before startup", async () => {
+it("truncates pre-upgrade WAL plaintext frames and scrubs checkpointed deleted credentials from mediary.db", async () => {
   const path = join(dir, "mediary.db");
   const writer = new Database(path);
   cleanups.push(() => { if (writer.open) writer.close(); });
   writer.pragma("journal_mode = WAL");
+  writer.pragma("secure_delete = OFF");
   writer.exec("CREATE TABLE account_settings(account_id TEXT, key TEXT, value TEXT, PRIMARY KEY(account_id, key));");
   writer.prepare("INSERT INTO account_settings VALUES (?, ?, ?)").run(accountId, token, cookie);
+  writer.pragma("wal_checkpoint(FULL)");
   writer.prepare("DELETE FROM account_settings WHERE account_id = ? AND key = ?").run(accountId, token);
+  writer.pragma("wal_checkpoint(TRUNCATE)");
+  writer.prepare("INSERT INTO account_settings VALUES (?, ?, ?)").run("wal-only", token, "wal-plaintext-secret");
+  writer.prepare("DELETE FROM account_settings WHERE account_id = ? AND key = ?").run("wal-only", token);
 
+  // Confirm pre-upgrade freed cell bytes exist in mediary.db AND WAL frames exist in mediary.db-wal
+  expect((await readFile(path)).includes("live-secret")).toBe(true);
   const raw = await database("sqlite");
   writer.close();
-  expect((await readFile(path + "-wal")).includes("live-secret")).toBe(true);
+  expect((await readFile(path + "-wal")).includes("wal-plaintext-secret")).toBe(true);
 
   const repo = profile(raw);
   await start(repo);
   expect(await raw.getSetting("primary_vault:v1:wal_cleaned")).toBe("1");
+  expect((await readFile(path)).includes("live-secret")).toBe(false);
+  expect((await readFile(path)).includes("wal-plaintext-secret")).toBe(false);
   expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
+  expect((await readFile(path + "-wal")).includes("wal-plaintext-secret")).toBe(false);
 });
 
 it("imports the protected standalone drive, registers a mounted login and shares it with a viewer", async () => {
