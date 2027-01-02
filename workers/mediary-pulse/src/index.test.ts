@@ -200,6 +200,13 @@ describe("workers/mediary-pulse schema.sql & wrangler.jsonc invariants", () => {
     }
     expect(SCHEMA_SQL).not.toMatch(/BEGIN\s+TRANSACTION/i);
     expect(SCHEMA_SQL).not.toMatch(/^\s*SAVEPOINT\b/im);
+
+    // Cloudflare D1 enforces SQLITE_MAX_LIKE_PATTERN_LENGTH = 50 bytes on GLOB / LIKE patterns.
+    const globLiterals = [...SCHEMA_SQL.matchAll(/\b(?:GLOB|LIKE)\s+'([^']*)'/gi)].map((m) => m[1]!);
+    expect(globLiterals.length).toBeGreaterThan(0);
+    for (const pat of globLiterals) {
+      expect(Buffer.byteLength(pat, "utf8"), `D1 50-byte GLOB limit exceeded: ${pat}`).toBeLessThanOrEqual(50);
+    }
   });
 });
 

@@ -5,7 +5,13 @@ CREATE TABLE daily_pulses (
   install_id TEXT NOT NULL CHECK (
     length(install_id) = 36
     AND install_id != '00000000-0000-4000-8000-000000000000'
-    AND install_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+    AND length(replace(install_id, '-', '')) = 32
+    AND substr(install_id, 9, 1) = '-'
+    AND substr(install_id, 14, 2) = '-4'
+    AND substr(install_id, 19, 1) = '-'
+    AND substr(install_id, 20, 1) IN ('8', '9', 'a', 'b')
+    AND substr(install_id, 24, 1) = '-'
+    AND NOT (replace(install_id, '-', '') GLOB '*[^0-9a-f]*')
   ),
   day TEXT NOT NULL CHECK (
     length(day) = 10
