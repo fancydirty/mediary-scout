@@ -199,7 +199,11 @@ export async function handlePulseRequest(
     const canonical = canonicalizePulsePayload(validated.payload);
     const digest = createHash("sha256").update(canonical, "utf8").digest("hex");
     const dedupKey = `${validated.payload.installId}:${validated.payload.day}:${digest}`;
+    const capKey = `${validated.payload.installId}:${validated.payload.day}:capped`;
     const deduper = options?.deduper ?? defaultDeduper;
+    if (deduper.has(capKey)) {
+      return jsonResponse({ ok: true, throttled: true }, 202);
+    }
     if (deduper.has(dedupKey)) {
       return jsonResponse({ ok: true, deduped: true }, 202);
     }
@@ -214,6 +218,7 @@ export async function handlePulseRequest(
     const { throttledByDailyCap } = await db.upsertDailyPulseBatch(validated.payload, nowIso);
     deduper.record(dedupKey);
     if (throttledByDailyCap) {
+      deduper.record(capKey);
       return jsonResponse({ ok: true, throttled: true }, 202);
     }
     return jsonResponse({ ok: true }, 202);
