@@ -59,6 +59,37 @@ const ALLOWED_WORKFLOW_STATUSES = new Set<
   "reserved",
 ]);
 
+const ALLOWED_UPDATER_PHASES = new Set<string>([
+  "idle",
+  "waiting",
+  "backing_up",
+  "building",
+  "switching",
+  "verifying",
+  "done",
+  "rolled_back",
+  "failed",
+]);
+
+const ISO_8601_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function sanitizeUpdaterPhase(phase: unknown): string {
+  return typeof phase === "string" && ALLOWED_UPDATER_PHASES.has(phase)
+    ? phase
+    : "unknown";
+}
+
+export function sanitizeUpdaterFinishedAt(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || !ISO_8601_TIMESTAMP_RE.test(trimmed)) {
+    return null;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
 type AllowedWorkflowKind =
   SanitizedSupportBundleV1["workflowsLast7d"]["countsByKindAndStatus"][number]["kind"];
 type AllowedWorkflowStatus =
@@ -284,11 +315,11 @@ export async function buildSanitizedSupportBundle(
     updater = {
       mode: "self_host",
       updaterInstalled,
-      phase: updaterStatus ? updaterStatus.phase : "unreachable",
+      phase: updaterStatus ? sanitizeUpdaterPhase(updaterStatus.phase) : "unreachable",
       pendingRestore: Boolean(updaterStatus?.pendingRestore),
       needsManualRecovery: Boolean(updaterStatus?.needsManualRecovery),
       servingUnknown: Boolean(updaterStatus?.servingUnknown),
-      finishedAt: updaterStatus?.finishedAt ?? null,
+      finishedAt: sanitizeUpdaterFinishedAt(updaterStatus?.finishedAt),
       autoUpdateEnabled: autoSettings.enabled,
       autoUpdatePaused: isAutoUpdatePaused(rawFailStreak, updaterStatus?.targetTag ?? undefined),
     };

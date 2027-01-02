@@ -1406,4 +1406,62 @@ describe("Opt-in Anonymous Diagnostics (pulse.ts) & Sanitized Support Bundle", (
       expect(cleanSent.payload.installId).toBe(rotatedMidErrorId);
     }
   });
+
+  it("retries MEDIARY_TELEMETRY_DISABLED cleanup after transient DB errors and wipes leftover throttle keys", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const optedIn = await enableTelemetryOptIn(repo, { NODE_ENV: "production" });
+    expect(optedIn.ok).toBe(true);
+    await repo.setSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY, "2027-01-02");
+    await repo.setSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY, "a".repeat(64));
+    await repo.setSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY, "2");
+
+    __resetPulseStateForTests();
+    let failFirstDelete = true;
+    const origDelete = repo.deleteSetting.bind(repo);
+    vi.spyOn(repo, "deleteSetting").mockImplementation(async (key: string) => {
+      if (failFirstDelete && key === TELEMETRY_INSTALL_ID_SETTING_KEY) {
+        failFirstDelete = false;
+        throw new Error("transient sqlite busy");
+      }
+      return origDelete(key);
+    });
+
+    const lockedEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      MEDIARY_TELEMETRY_DISABLED: "1",
+    };
+    // First tick encounters transient DB failure -> must NOT permanently mark envCleanupDone
+    expect(await runPulseFlushIfDue({ repo, env: lockedEnv })).toEqual({
+      status: "disabled_by_env",
+    });
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).not.toBeNull();
+
+    // Second tick succeeds and purges remaining identity + throttle keys even though opt_in was already deleted
+    expect(await runPulseFlushIfDue({ repo, env: lockedEnv })).toEqual({
+      status: "disabled_by_env",
+    });
+    expect(await repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_LAST_SENT_DAY_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_LAST_SENT_HASH_SETTING_KEY)).toBeNull();
+    expect(await repo.getSetting(TELEMETRY_DAILY_SENT_COUNT_SETTING_KEY)).toBeNull();
+  });
+
+  it("allowlists updater phase and normalizes or rejects updater finishedAt in support bundle", async () => {
+    const { sanitizeUpdaterFinishedAt, sanitizeUpdaterPhase } = await import("./support-bundle");
+    expect(sanitizeUpdaterPhase("done")).toBe("done");
+    expect(sanitizeUpdaterPhase("rolled_back")).toBe("rolled_back");
+    expect(sanitizeUpdaterPhase("arbitrary:/app/data/secret")).toBe("unknown");
+    expect(sanitizeUpdaterPhase(123)).toBe("unknown");
+
+    expect(sanitizeUpdaterFinishedAt("2027-01-02T05:30:00+08:00")).toBe(
+      "2027-01-01T21:30:00.000Z",
+    );
+    expect(sanitizeUpdaterFinishedAt("2027-01-02T05:30:00.123Z")).toBe(
+      "2027-01-02T05:30:00.123Z",
+    );
+    expect(sanitizeUpdaterFinishedAt("not-a-timestamp /secret/token")).toBeNull();
+    expect(sanitizeUpdaterFinishedAt("2027-02-30T99:99:99Z")).toBeNull();
+    expect(sanitizeUpdaterFinishedAt({ nested: "leak" })).toBeNull();
+  });
 });

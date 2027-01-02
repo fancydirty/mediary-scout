@@ -751,22 +751,15 @@ export async function runPulseFlushIfDue(
     state.optedIn = false;
     state.errors.clear();
     if (!state.envCleanupDone) {
-      state.envCleanupDone = true;
       try {
         const repo = options.repo ?? getWorkflowRepository();
-        const [leftoverOptIn, leftoverId, leftoverBackoff] = await Promise.all([
-          repo.getSetting(TELEMETRY_OPT_IN_SETTING_KEY),
-          repo.getSetting(TELEMETRY_INSTALL_ID_SETTING_KEY),
-          repo.getSetting(TELEMETRY_BACKOFF_UNTIL_SETTING_KEY),
+        await Promise.all([
+          repo.deleteSetting(TELEMETRY_OPT_IN_SETTING_KEY),
+          purgeTelemetryIdentityKeys(repo),
         ]);
-        if (leftoverOptIn === "1") {
-          await repo.deleteSetting(TELEMETRY_OPT_IN_SETTING_KEY);
-        }
-        if (leftoverOptIn === "1" || leftoverId || leftoverBackoff) {
-          await purgeTelemetryIdentityKeys(repo);
-        }
+        state.envCleanupDone = true;
       } catch {
-        // Ignore DB transient errors during passive env cleanup.
+        state.envCleanupDone = false;
       }
     }
     return { status: "disabled_by_env" };
