@@ -40,6 +40,22 @@ function setup(initial: PikPakItem[] = [], scope = ["library"]) {
 }
 
 describe("PikPakStorageExecutor", () => {
+  it("only identifies a 503 on directory trash as a cleanup outage", async () => {
+    const { client, executor } = setup([file("film", "stage")]);
+    const outage = new PikPakApiError(503, "service_unavailable", "", new Headers());
+    client.getFile.mockRejectedValueOnce(outage);
+    await expect(executor.removeDirectory("stage")).rejects.toBe(outage);
+    expect(client.trashFiles).not.toHaveBeenCalled();
+    client.trashFiles.mockRejectedValue(outage);
+    await expect(executor.deleteFiles({ directoryId: "stage", fileIds: ["film"] })).rejects.toBe(outage);
+    await expect(executor.removeDirectory("stage")).rejects.toMatchObject({
+      name: "DirectoryCleanupUnavailableError", message: expect.stringContaining("503"), cause: outage,
+    });
+    const denied = new PikPakApiError(403, "permission_denied", "", new Headers());
+    client.trashFiles.mockRejectedValueOnce(denied);
+    await expect(executor.removeDirectory("stage")).rejects.toBe(denied);
+  });
+
   it("provisions the empty-string root idempotently and refuses destructive bootstrap operations", async () => {
     const { executor, client } = setup([], []);
     const provision = () => provisionCategoryDirs({ baseParentId: "", storage: {

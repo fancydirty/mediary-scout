@@ -236,6 +236,7 @@ async function dispatch(
             storage: input.storage,
             directoryId: input.directoryId,
             ...(input.cacheOnly ? { cacheOnly: true } : {}),
+            ...(input.waitMs !== undefined ? { waitMs: input.waitMs } : {}),
             signal,
           }),
         loginThrottle: embyLoginThrottle,

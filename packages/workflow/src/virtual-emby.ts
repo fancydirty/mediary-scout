@@ -378,6 +378,8 @@ export interface VirtualEmbyContext {
     directoryId: string;
     maxDepth?: number;
     cacheOnly?: boolean;
+    /** Remaining time for this PlaybackInfo caller, independent of the shared loader. */
+    waitMs?: number;
   }) => Promise<PackageTreeFile[] | null>;
   tmdbImageBaseUrl?: string;
   now?: () => string;
@@ -721,6 +723,8 @@ function parseClientHeader(headers: Headers): {
 const MAX_DIR_LISTS_PER_REQUEST = 4;
 const MAX_CONCURRENT_DIR_LISTS = 2;
 const METADATA_REQUEST_BUDGET_MS = 3_500;
+// A cold PikPak listing can take over four seconds, including nested wrappers.
+const PIKPAK_METADATA_REQUEST_BUDGET_MS = 8_000;
 
 /** Resolve the cloud drive directory ID for a copy from `seasonStates`, which callers
  *  pre-scope to a single `(tmdbId, mediaType, seasonNumber)` group. Always matches the
@@ -806,17 +810,19 @@ async function resolveMetadataForCopies(
     }
 
     if (uniqueDirs.length > 0) {
-      const deadlineMs = Date.now() + METADATA_REQUEST_BUDGET_MS;
+      const startedAt = Date.now();
       let nextIdx = 0;
 
       const worker = async (): Promise<void> => {
         while (true) {
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs <= 0) return;
           const idx = nextIdx;
           if (idx >= uniqueDirs.length) return;
           nextIdx += 1;
           const target = uniqueDirs[idx]!;
+          const pikpak = !cacheOnly && target.storage.provider === "pikpak";
+          const budgetMs = pikpak ? PIKPAK_METADATA_REQUEST_BUDGET_MS : METADATA_REQUEST_BUDGET_MS;
+          const remainingMs = startedAt + budgetMs - Date.now();
+          if (remainingMs <= 0) continue;
           let timer: ReturnType<typeof setTimeout> | null = null;
           try {
             const listPromise = Promise.resolve().then(() =>
@@ -825,6 +831,7 @@ async function resolveMetadataForCopies(
                 directoryId: target.directoryId,
                 maxDepth: 3,
                 ...(cacheOnly ? { cacheOnly: true } : {}),
+                ...(pikpak ? { waitMs: remainingMs } : {}),
               }),
             );
             listPromise.catch(() => undefined);

@@ -101,6 +101,12 @@ export function isDriveFileNotFoundError(error: unknown): error is DriveFileNotF
   return error instanceof DriveFileNotFoundError;
 }
 
+/** A provider explicitly refused the final directory cleanup. Never use this
+ * for a failed scope check, move, readback or explicit file deletion. */
+export class DirectoryCleanupUnavailableError extends Error {
+  override name = "DirectoryCleanupUnavailableError";
+}
+
 /** A transport message or part of a sentence is not a file verdict. Only
  * compare complete provider messages, after checking the API envelope. */
 export function confirmsFileAbsence(message: string): boolean {

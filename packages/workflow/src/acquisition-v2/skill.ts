@@ -418,7 +418,8 @@ export function getStorageSkill(provider: string): string {
 使用 transferCandidate 逐条提交磁力链接或 HTTP(S) 直链。当前应用不支持分享链接转存、ed2k 或 transferUntilLanded。
 用 inspectStaging 核对新视频的文件名、大小和集数。任务已提交或已完成都不能单独证明入库。
 遇到 systemicBlock 时立即停止。资源可能存在，请向用户说明账号限制或服务异常和恢复方法。
-如果发生 PIKPAK_OFFLINE_CLEANUP_FAILED、PIKPAK_SUBMISSION_UNCONFIRMED、配额耗尽或登录失效，停止重试并说明原因，避免重复下载。单条资源失败且任务已清理时，可换下一个候选。`;
+若转存已成功但任务清理失败，或 flattenMovie / discardStaging 提示无法回收目录，保留清理提示，继续核实并绑定已落盘的视频和字幕，不要重复下载。
+未落盘且发生 PIKPAK_OFFLINE_CLEANUP_FAILED、PIKPAK_SUBMISSION_UNCONFIRMED、配额耗尽或登录失效时，停止重试并说明原因。单条资源失败且任务已清理时，可换下一个候选。`;
   }
   if (provider === "pan115") {
     return DEAD_LINKS_BLACK_BOX;

@@ -63,7 +63,7 @@ import {
   type MpvStructuredSubtitleRef,
   type MpvUiEvent,
 } from "./mpv-player.js";
-import { sanitizePreferredSubtitleId, sanitizeSubtitleRefs } from "./mpv-subtitles.js";
+import { mpvSubtitleFetchSignal, sanitizePreferredSubtitleId, sanitizeSubtitleRefs } from "./mpv-subtitles.js";
 import { cinemaCatalog, resolveCinemaTrack } from "./cinema-catalog.js";
 
 let serverProc: ChildProcess | null = null;
@@ -438,7 +438,7 @@ function prefetchSubtitlesForMpv(
       if (cancel.signal.aborted || !permit || permit.aborted || !playback?.cutoff.allowed()) return false;
       const res = await net.fetch(`${base}api/subtitles/${encodeURIComponent(sub.id)}`, {
         headers, redirect: "manual",
-        signal: AbortSignal.any([cancel.signal, permit, AbortSignal.timeout(8_000)]),
+        signal: mpvSubtitleFetchSignal(cancel.signal, permit),
       });
       if (res.status !== 200 || Number(res.headers.get("content-length")) > MAX_SUBTITLE_BYTES) {
         await res.body?.cancel();

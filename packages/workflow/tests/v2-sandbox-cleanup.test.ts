@@ -2,6 +2,49 @@ import { describe, expect, it } from "vitest";
 import { TaskSandbox } from "../src/acquisition-v2/sandbox.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator.js";
+import { PikPakApiError } from "../src/pikpak-client.js";
+import { DirectoryCleanupUnavailableError } from "../src/ports.js";
+
+describe("PikPak destructive-route outage", () => {
+  const unavailable = () => new DirectoryCleanupUnavailableError("PikPak HTTP 503");
+
+  it("keeps verified root bindings and reports the remaining wrapper when trash is unavailable", async () => {
+    const provider = new FakeResourceProviderV2({ results: { film: [{ id: "c", title: "Film" }] } });
+    const storage = Object.assign(new Storage115Simulator({
+      packs: { c: { files: [{ path: "Pack/Film.mp4", sizeBytes: 100 }, { path: "Pack/Film.en.srt", sizeBytes: 7 },
+        { path: "Pack/cover.jpg", sizeBytes: 1 }] } },
+    }), { moveResultNeedsReadback: true });
+    const root = await storage.createDirectory({ name: "Film", parentId: "root" });
+    const sandbox = new TaskSandbox({ provider, storage, stagingDirectoryId: root, targetMovieDirectoryId: root, need: ["MOVIE"] });
+    const search = await sandbox.searchResources("film");
+    await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "c" });
+    storage.removeDirectory = async () => { throw unavailable(); };
+    const result = await sandbox.flattenMovie();
+    expect(result).toMatchObject({ notice: expect.stringContaining("503") });
+    expect(result.movie.map(f => f.path).sort()).toEqual(["Film.en.srt", "Film.mp4", "Pack/cover.jpg"]);
+    expect(await sandbox.inspectStagingDirs()).toHaveLength(1);
+    expect(sandbox.auditTrail()).toContainEqual(expect.objectContaining({ type: "movie_wrapper_cleanup_failed" }));
+    const video = result.movie.find(f => f.isVideo)!;
+    const sub = result.movie.find(f => f.isSubtitle)!;
+    expect((await sandbox.markObtained({ episodes: [
+      { code: "MOVIE", videoFileIds: [video.id], subtitleFileIds: [sub.id] },
+    ] })).bound).toEqual(["MOVIE"]);
+  });
+
+  it("never declares a refused staging deletion done or downgrades other errors", async () => {
+    const storage = new Storage115Simulator({ packs: {} });
+    const staging = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const sandbox = new TaskSandbox({ provider: new FakeResourceProviderV2({ results: {} }), storage,
+      stagingDirectoryId: staging, targetSeasonDirectoryIds: { 1: "season" }, need: ["S01E01"] });
+    storage.removeDirectory = async () => { throw unavailable(); };
+    await expect(sandbox.discardStaging()).resolves.toMatchObject({ removed: [], notice: expect.stringContaining("503") });
+    expect(sandbox.stagingDiscarded()).toBe(false);
+    for (const error of [new Error("WRITE_SCOPE_VIOLATION"), new PikPakApiError(403, "permission_denied", "", new Headers())]) {
+      storage.removeDirectory = async () => { throw error; };
+      await expect(sandbox.discardStaging()).rejects.toBe(error);
+    }
+  });
+});
 
 describe("TaskSandbox.discardStaging — harnessed wholesale staging wipe (TV/anime)", () => {
   it("wipes the whole staging dir after the agent distributed what it needs; the season dir survives", async () => {

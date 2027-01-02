@@ -24,6 +24,14 @@ const base: PlayerSubtitle = {
   deletable: true,
   variant: "hans",
 };
+it.each([
+  ["ita", "Italiano"], ["dut", "Nederlands"], ["pol", "Polski"], ["por", "Português"],
+])("keeps %s sidecars identifiable in both the web and desktop menus", (language, label) => {
+  const track = { ...base, language, variant: subtitleVariant(language) };
+  expect(subtitleLabel(track)).toBe(label);
+  expect(desktopSubtitle(track).displayTitle).toBe(label);
+});
+
 it("limits a sidecar to its exact video version and episode, including drive switches", () => {
   fc.assert(
     fc.property(fc.integer({ min: 1, max: 99 }), fc.integer({ min: 1, max: 300 }), fc.uuid(), (s, n, id) => {

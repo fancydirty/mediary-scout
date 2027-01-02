@@ -282,6 +282,7 @@ export async function listCachedDriveDirectoryTree(input: {
   directoryId: string;
   cache?: DriveDirectoryTreeCache;
   cacheOnly?: boolean;
+  waitMs?: number;
   signal?: AbortSignal;
 }): Promise<PackageTreeFile[] | null> {
   if (!input.directoryId.trim()) return null;
@@ -321,6 +322,7 @@ export async function listCachedDriveDirectoryTree(input: {
       }
     },
     input.signal,
+    input.waitMs,
   );
 }
 

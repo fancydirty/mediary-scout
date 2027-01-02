@@ -168,7 +168,7 @@ function normalizeRegionTags(text: string): string {
     .replace(/(^|[\s._\-[\]()&+/])(?:ko|kor)[-_]kr(?=$|[\s._\-[\]()&+/])/gi, "$1kor");
 }
 
-function matchTagZoneLanguage(zone: string): LangMatch | null {
+function matchTagZoneLanguage(zone: string, mode: "any" | "bilingual" = "any"): LangMatch | null {
   const norm = normalizeRegionTags(zone).trim();
   if (!norm) return null;
   const token = (pattern: string) =>
@@ -189,7 +189,7 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   ) {
     return { language: "chi", title: "简日双语", rank: 1 };
   }
-  if (/中英|英中|双语|雙語|bilingual/i.test(norm)) {
+  if (/中英|英中|双语|雙語|bilingual/i.test(norm) || /^(?:zh\.eng?|eng?\.zh)$/i.test(norm)) {
     return { language: "chi", title: "中英双语", rank: 2 };
   }
   if (
@@ -206,6 +206,7 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   ) {
     return { language: "chi", title: "繁日双语", rank: 5 };
   }
+  if (mode === "bilingual") return null;
   if (/简中|简体|中文简体|zh_hans/i.test(norm) || has(token("(?:chs|sc|gb)"))) {
     return { language: "chi", title: "简体中文", rank: 3 };
   }
@@ -236,6 +237,18 @@ function matchTagZoneLanguage(zone: string): LangMatch | null {
   if (has(token("(?:rus|ru|russian)"))) {
     return { language: "rus", title: "Русский", rank: 16 };
   }
+  if (has(token("(?:ita|it|italian)"))) {
+    return { language: "ita", title: "Italiano", rank: 17 };
+  }
+  if (has(token("(?:dut|nld|nl|dutch)"))) {
+    return { language: "dut", title: "Nederlands", rank: 18 };
+  }
+  if (has(token("(?:pol|pl|polish)"))) {
+    return { language: "pol", title: "Polski", rank: 19 };
+  }
+  if (has(token("(?:por|pt|portuguese)"))) {
+    return { language: "por", title: "Português", rank: 20 };
+  }
   return null;
 }
 
@@ -253,7 +266,7 @@ export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
   const finish = (match: LangMatch | null): ParsedSubtitleLang =>
     match
       ? { ...match, isForced, isHearingImpaired }
-      : { language: "und", title: "外挂字幕", rank: 20, isForced, isHearingImpaired };
+      : { language: "und", title: "外挂字幕", rank: 21, isForced, isHearingImpaired };
 
   // 1. Standalone language-only stem (e.g. `Subs/en.srt`, `Subs/zh-Hans.ass`, `Subs/chs.srt`)
   const dotParts = lower.split(".").filter((p) => p.length > 0);
@@ -266,21 +279,20 @@ export function parseSubtitleMetadata(fileName: string): ParsedSubtitleLang {
   //    We inspect ONLY the consecutive language/modifier suffix at the end of the filename so
   //    title words like `The.English.Patient.fr.srt` never override `.fr`.
   if (dotParts.length > 1) {
-    const trailingLangTokens: string[] = [];
+    let rightmost: { token: string; match: LangMatch } | undefined;
     for (let i = dotParts.length - 1; i >= 1; i -= 1) {
       const seg = dotParts[i]!;
       if (MODIFIER_TAG_RE.test(seg)) continue;
-      if (matchTagZoneLanguage(seg)) {
-        trailingLangTokens.unshift(seg);
-        if (trailingLangTokens.length >= 2) break;
-      } else {
-        break;
+      const match = matchTagZoneLanguage(seg);
+      if (!match) break;
+      if (rightmost) {
+        // A title word like "It" can look like a language. Only a bilingual pair overrides the suffix.
+        const bilingual = matchTagZoneLanguage(`${seg}.${rightmost.token}`, "bilingual");
+        return finish(bilingual ?? rightmost.match);
       }
+      rightmost = { token: seg, match };
     }
-    if (trailingLangTokens.length > 0) {
-      const joined = matchTagZoneLanguage(trailingLangTokens.join("."));
-      if (joined) return finish(joined);
-    }
+    if (rightmost) return finish(rightmost.match);
   }
 
   // 3. Trailing `_tag` / `-tag` right before extension (e.g. `Movie_chs.srt`, `Movie-en-GB.srt`)
@@ -866,6 +878,7 @@ export class DriveDirectoryTreeCache {
     directoryId: string,
     loader: (signal: AbortSignal) => Promise<PackageTreeFile[]>,
     signal?: AbortSignal,
+    waitMs = this.timeoutMs,
   ): Promise<PackageTreeFile[] | null> {
     if (!directoryId.trim()) return null;
     if (signal?.aborted) return null;
@@ -949,7 +962,8 @@ export class DriveDirectoryTreeCache {
         resolve(value);
       };
       const onAbort = () => finish(null);
-      const timer = setTimeout(() => finish(null), this.timeoutMs);
+      // Only this caller's wait changes. The shared loader retains its hard deadline.
+      const timer = setTimeout(() => finish(null), Math.min(waitMs, this.inFlightTimeoutMs));
       if (signal) {
         if (signal.aborted) {
           finish(null);
