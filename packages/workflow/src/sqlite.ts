@@ -1934,27 +1934,26 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     transform: (row: CredentialRow) => string | null,
     options?: { dryRun?: boolean },
   ) {
-    const walCleanupKey = "primary_vault:v1:wal_cleanup";
+    const walCleanedKey = "primary_vault:v1:wal_cleaned";
     const rows = this.db.prepare(credentialRowsSql(names.length, true)).all(bindSync([...names])) as CredentialRow[];
     const updates = rows.flatMap(row => {
       const next = transform(row);
       return next === null ? [] : [credentialUpdate(row, next, true)];
     });
     if (options?.dryRun) return;
-    const pendingWalCleanup = Boolean(
-      this.db.prepare("SELECT 1 FROM app_settings WHERE key = ?").pluck().get(walCleanupKey),
-    );
-    if (!updates.length && !pendingWalCleanup) return;
-    // Wipe freed cells and retire pre-migration WAL frames on desktop.
+    const alreadyCleaned =
+      !updates.length &&
+      Boolean(this.db.prepare("SELECT 1 FROM app_settings WHERE key = ?").pluck().get(walCleanedKey));
+    if (alreadyCleaned) return;
+    // Wipe freed cells and retire pre-migration WAL frames on desktop, even when
+    // earlier plaintext rows were deleted before upgrade and only remain in WAL.
     const previous = this.db.pragma("secure_delete", { simple: true });
     this.db.pragma("secure_delete = ON");
     try {
       if (updates.length) {
         this.db.transaction(() => {
           for (const { sql, values } of updates) this.db.prepare(sql).run(...values);
-          this.db
-            .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
-            .run(walCleanupKey);
+          this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanedKey);
         }).immediate();
       }
       const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
@@ -1970,10 +1969,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       ) {
         throw new Error("SQLite WAL checkpoint busy during credential migration");
       }
-      if (updates.length || pendingWalCleanup) {
-        this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanupKey);
-        this.db.pragma("wal_checkpoint(TRUNCATE)");
-      }
+      this.db
+        .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .run(walCleanedKey);
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
     } finally {
       this.db.pragma("secure_delete = " + previous);
     }

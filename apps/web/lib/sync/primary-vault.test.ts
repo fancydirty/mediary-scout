@@ -341,7 +341,7 @@ it("retries WAL truncation across busy read transactions even after rows are alr
 
   const repo1 = profile(raw);
   await expect(start(repo1)).rejects.toThrow(/WAL checkpoint busy/);
-  expect(await raw.getSetting("primary_vault:v1:wal_cleanup")).toBe("1");
+  expect(await raw.getSetting("primary_vault:v1:wal_cleaned")).toBeNull();
   expect((await readFile(path + "-wal")).includes("live-secret")).toBe(true);
 
   // Even though all credential rows are now encrypted (updates.length === 0),
@@ -354,11 +354,30 @@ it("retries WAL truncation across busy read transactions even after rows are alr
   reader.close();
 
   await start(repo2);
-  expect(await raw.getSetting("primary_vault:v1:wal_cleanup")).toBeNull();
+  expect(await raw.getSetting("primary_vault:v1:wal_cleaned")).toBe("1");
   expect(await repo2.getAccountSetting(accountId, token)).toBe(cookie);
   expect((await readFile(path)).includes("live-secret")).toBe(false);
   expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
 }, 25_000);
+
+it("truncates pre-upgrade WAL plaintext frames even when legacy credential rows were deleted before startup", async () => {
+  const path = join(dir, "mediary.db");
+  const writer = new Database(path);
+  cleanups.push(() => { if (writer.open) writer.close(); });
+  writer.pragma("journal_mode = WAL");
+  writer.exec("CREATE TABLE account_settings(account_id TEXT, key TEXT, value TEXT, PRIMARY KEY(account_id, key));");
+  writer.prepare("INSERT INTO account_settings VALUES (?, ?, ?)").run(accountId, token, cookie);
+  writer.prepare("DELETE FROM account_settings WHERE account_id = ? AND key = ?").run(accountId, token);
+
+  const raw = await database("sqlite");
+  writer.close();
+  expect((await readFile(path + "-wal")).includes("live-secret")).toBe(true);
+
+  const repo = profile(raw);
+  await start(repo);
+  expect(await raw.getSetting("primary_vault:v1:wal_cleaned")).toBe("1");
+  expect((await readFile(path + "-wal")).includes("live-secret")).toBe(false);
+});
 
 it("imports the protected standalone drive, registers a mounted login and shares it with a viewer", async () => {
   const raw = await database("sqlite"), repo = profile(raw);
