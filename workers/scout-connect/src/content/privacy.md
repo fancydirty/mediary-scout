@@ -2,9 +2,9 @@
 
 ## 隐私政策
 
-Last updated: 2026-10-02
+Last updated: 2027-01-02
 
-最后更新:2026-10-02
+最后更新:2027-01-02
 
 ## In one sentence
 
@@ -41,6 +41,22 @@ Mediary Connect 只经手「让你从外网打开自己实例」所必需的最�
 - 你的网盘 Cookie、115/夸克/123/天翼等任何凭据;
 - 你的 LLM API 密钥与对话内容;
 - 经隧道传输的业务数据 —— 隧道流量端到端经过 Cloudflare,我们的控制面**不在数据路径上**。
+
+## Optional anonymous diagnostics in Mediary Scout
+
+## Mediary Scout 应用内的可选匿名诊断
+
+In the Mediary Scout desktop and self-hosted app, anonymous diagnostics (`pulse.mediaryscout.app`) is **OFF by default** and can also be locked off via `MEDIARY_TELEMETRY_DISABLED=1`. No anonymous installation UUID is generated or sent unless you explicitly opt in, and you can inspect the exact JSON payload in the app before turning it on.
+
+在 Mediary Scout 桌面版与自部署版应用内,匿名诊断与体验改进(`pulse.mediaryscout.app`)**默认关闭**,也可通过环境变量 `MEDIARY_TELEMETRY_DISABLED=1` 锁定关闭。在你主动开启前不会生成或发送任何匿名安装 UUID,你随时可以在应用内点击「查看将发送的数据」完整预览实时 JSON 内容。
+
+- **Strict allowlist only** — when opted in, your instance sends at most a periodic snapshot of app version, OS/architecture enum, connected drive brand names (no account UIDs), feature toggle booleans, coarse library size buckets, and sanitized subsystem error-code counts.
+- **Zero personal or media data** — client IP addresses are never stored in the diagnostics database, and payloads never include media titles, filenames, paths, URLs, cookies, API keys, or Cue chat messages.
+- **Immediate opt-out & 90-day retention** — turning the switch off immediately deletes the local anonymous installation UUID (`installId`), and aggregate daily records on `pulse.mediaryscout.app` are automatically pruned after 90 days.
+
+- **严格白名单字段**:仅在主动开启后,实例才会定期发送应用版本号、操作系统与架构枚举、已连接网盘品牌枚举(不含任何账号 UID)、功能开关布尔值、片库规模粗粒度分桶以及脱敏子系统错误码计数。
+- **零个人身份与媒体信息**:诊断数据库绝不存储客户端 IP 地址,数据包绝不包含任何片名、文件名、路径、网址、Cookie、API 密钥或影伴对话文本。
+- **随时关闭即删与 90 天自动清理**:关闭开关会立即删除本机匿名安装标识(`installId`),且 `pulse.mediaryscout.app` 上的每日聚合快照在保留 90 天后自动清理删除。
 
 ## Where data lives
 

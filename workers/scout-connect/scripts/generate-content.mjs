@@ -23,7 +23,7 @@ const files = readdirSync(contentDir)
 
 const entries = files.map((f) => {
   const key = f.replace(/\.md$/, "");
-  const raw = readFileSync(join(contentDir, f), "utf8");
+  const raw = readFileSync(join(contentDir, f), "utf8").replace(/\r\n/g, "\n");
   return `  ${JSON.stringify(key)}: ${JSON.stringify(raw)},`;
 });
 
@@ -47,7 +47,7 @@ const assetsDir = join(root, "..", "assets");
 const assetOut = join(root, "..", "src", "html", "assets.gen.ts");
 const assetFiles = readdirSync(assetsDir).filter((f) => f.endsWith(".sh")).sort();
 const assetEntries = assetFiles.map((f) => {
-  const raw = readFileSync(join(assetsDir, f), "utf8");
+  const raw = readFileSync(join(assetsDir, f), "utf8").replace(/\r\n/g, "\n");
   return `  ${JSON.stringify(f)}: ${JSON.stringify(raw)},`;
 });
 // 独立 banner:这个文件来自 assets/*.sh,不是 content/*.md(复用 compliance

@@ -1,0 +1,26 @@
+{
+  "name": "mediary-pulse",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "limits": {
+    "cpu_ms": 10
+  },
+  "routes": [
+    { "pattern": "pulse.mediaryscout.app", "custom_domain": true }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mediary-pulse",
+      "database_id": "6e5831c7-4178-468d-a897-94f9afca789c"
+    }
+  ],
+  // 每日 04:15 UTC 自动清理超过 90 天的过期聚合快照，保持 D1 体量恒定。
+  "triggers": {
+    "crons": ["15 4 * * *"]
+  }
+  // 管理端鉴权密钥通过 `wrangler secret put PULSE_ADMIN_TOKEN` 注入，绝不写入 vars 或源码。
+  // 紧急熔断开关可在 Cloudflare Dashboard / wrangler secret 设置 `PULSE_INGEST_DISABLED="1"`（0 D1 读写立即返回 202）。
+}

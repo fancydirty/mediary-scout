@@ -182,6 +182,7 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+import { classifyDiagnosticErrorCode, recordDiagnosticError } from "./diagnostics/pulse-state";
 import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
   isMediarySyncAcquisitionHeldByPeer, isMediarySyncFollower, isMediarySyncQuarantined,
   PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
@@ -3157,6 +3158,7 @@ async function checkDailyAutoUpdate(): Promise<void> {
   try {
     view = await loadUpdateView();
   } catch (error) {
+    recordDiagnosticError("updater", classifyDiagnosticErrorCode(error));
     console.warn("[auto-update] release check failed", error instanceof Error ? error.message : String(error));
   }
   const updater = view?.updater;
@@ -3180,8 +3182,10 @@ async function checkDailyAutoUpdate(): Promise<void> {
     const at = updater.finishedAt ?? updater.startedAt ?? "";
     if (!failStreak || failStreak.tag !== tag) {
       failStreak = { tag, count: 1, at };
+      recordDiagnosticError("updater", "internal_error");
     } else if (failStreak.at !== at) {
       failStreak = { tag, count: failStreak.count + 1, at };
+      recordDiagnosticError("updater", "internal_error");
     }
     await repository.setSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY, JSON.stringify(failStreak));
   }
@@ -5108,6 +5112,7 @@ async function freezeConnectedStorage(storageId: string, reason: string, failedE
         const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
         if (!latest || latest.status === "frozen" || credentialEpoch(latest.payload) !== epoch || signal?.aborted) return false;
         await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
+        recordDiagnosticError("drive_auth", "storage_frozen");
         wakeProgressSync(repository, owner);
         console.warn("[media-track] 网盘认证失效，已暂停使用。");
         return true;

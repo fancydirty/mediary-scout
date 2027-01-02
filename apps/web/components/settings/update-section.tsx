@@ -8,9 +8,11 @@ import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import type { UpdaterPhase, UpdaterStatus } from "../../lib/updater-client";
 import { isAutoUpdatePaused } from "../../lib/auto-update-schedule";
 import { canManageCinema } from "../../lib/sync/access";
+import { getTelemetrySettingsView } from "../../lib/diagnostics/pulse";
 import { ActiveSettingsContent } from "../settings-tabs";
 import { ReleaseBanner } from "./release-banner";
 import { DesktopDownloadPreference, DesktopUpdateControls } from "../desktop-update";
+import { DiagnosticsSection, type DiagnosticsViewProps } from "./diagnostics-controls";
 import { AutoUpdateSwitch, CheckUpdatesButton, CopyCommandButton, UpdateNowButton, ReleaseNotes, UpdateFailure } from "./update-actions";
 
 const MIGRATE_COMMAND = "./scripts/deploy.sh";
@@ -23,13 +25,14 @@ export async function UpdateSection() {
   const desktop = resolveIsDesktop();
   const repo = getWorkflowRepository();
   const manager = !desktop && await canManageCinema(await getCurrentAccountId(), repo);
-  const [view, auto, streak] = await Promise.all([
+  const [view, auto, streak, diagnostics] = await Promise.all([
     loadUpdateView({ updaterStatus: manager }),
     manager ? getAutoUpdateSettings(repo) : { enabled: false, time: "04:00" },
     manager ? repo.getSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY).then(parseAutoUpdateFailStreak) : null,
+    getTelemetrySettingsView(repo),
   ]);
   const paused = isAutoUpdatePaused(streak, view.available?.tag);
-  return <UpdateTab view={view} desktop={desktop} manager={manager} autoUpdate={{ ...auto, paused }} />;
+  return <UpdateTab view={view} desktop={desktop} manager={manager} autoUpdate={{ ...auto, paused }} diagnostics={diagnostics} />;
 }
 
 const KIND_BADGE_CLASS = {
@@ -125,12 +128,13 @@ function renderUpdateBannerAction(opts: {
   return null;
 }
 
-export function UpdateTab({ view, desktop, autoUpdate, manager = true, platform }: {
+export function UpdateTab({ view, desktop, autoUpdate, manager = true, platform, diagnostics }: {
   view: UpdateView;
   desktop: boolean;
   autoUpdate: { enabled: boolean; time: string; paused?: boolean };
   manager?: boolean;
   platform?: "macos" | "windows" | null;
+  diagnostics?: DiagnosticsViewProps | undefined;
 }) {
   const updater = !desktop && manager ? view.updater : null;
   const running = !!updater && ACTIVE_UPDATER_PHASES.has(updater.phase);
@@ -160,5 +164,6 @@ export function UpdateTab({ view, desktop, autoUpdate, manager = true, platform 
     </>}
     <ReleaseNotes><ReleaseNotesContent releases={view.releases} /></ReleaseNotes>
     {desktop ? <DesktopDownloadPreference /> : manager && view.updaterInstalled && <AutoUpdateSwitch initial={autoUpdate} canRetry={canManualRetry} />}
+    <DiagnosticsSection initial={diagnostics} />
   </ActiveSettingsContent></section>;
 }

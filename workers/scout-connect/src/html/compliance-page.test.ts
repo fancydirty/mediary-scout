@@ -18,7 +18,7 @@ describe("generated content freshness", () => {
     for (const f of files) {
       const key = f.replace(/\.md$/, "");
       expect(COMPLIANCE_MARKDOWN[key], `${f} 与生成文件不一致——跑 node scripts/generate-content.mjs`).toBe(
-        readFileSync(join(contentDir, f), "utf8"),
+        readFileSync(join(contentDir, f), "utf8").replace(/\r\n/g, "\n"),
       );
     }
   });
@@ -90,12 +90,18 @@ describe("compliance pages", () => {
     expect(compliancePage("pricing", "en")).toContain("never auto-charged");
   });
 
-  it("privacy page keeps the honesty guardrails", () => {
+  it("privacy page keeps the honesty guardrails and discloses optional Default-OFF anonymous diagnostics", () => {
     const zh = compliancePage("privacy", "zh");
     const en = compliancePage("privacy", "en");
     expect(zh).toContain("始终只在你自己的机器上");
     expect(en).toContain("always stay on your own machine");
     expect(zh).not.toMatch(/我们会存储你的(媒体|内容)/);
+    expect(zh).toContain("pulse.mediaryscout.app");
+    expect(en).toContain("pulse.mediaryscout.app");
+    expect(zh).toContain("默认关闭");
+    expect(en).toContain("OFF by default");
+    expect(zh).toContain("90 天");
+    expect(en).toContain("90 days");
   });
 
   // ---- 双语页的规范化信号(SEO 基线审计发现:此前 head 里既无 canonical
@@ -209,7 +215,7 @@ describe("合规页与 Waffo 支付现实的一致性", () => {
   });
 
   it("所有本轮修改页的 Last updated 都是切换日期(terms / pricing 10-04 又改过续期恢复的说法)", () => {
-    const LATER: Record<string, string> = { terms: "2026-10-04", pricing: "2026-10-04" };
+    const LATER: Record<string, string> = { terms: "2026-10-04", pricing: "2026-10-04", privacy: "2027-01-02" };
     for (const key of ALL) {
       const date = LATER[key] ?? "2026-10-02";
       expect(compliancePage(key, "en")).toContain(`Last updated: ${date}`);

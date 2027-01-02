@@ -272,8 +272,11 @@ describe("request-time settings surface", () => {
     expect(visible).not.toMatch(/生成二维码|选择网盘品牌|添加网盘|预选巡检整点/);
     expect(visible).not.toMatch(/访问密码与浏览器|使用自建反代|每日自动更新|重设密码/);
     const security = await markup(tabs.props.update);
-    expect(security).toMatch(/系统与更新.*更新日志.*访问与安全.*访问密码与浏览器.*使用自建反代/s);
-    expect(security).not.toMatch(/<details|<summary|<input|MEDIA_TRACK_PROXY_ORIGIN|锁定此浏览器|重设密码/);
+    expect(security).toMatch(/系统与更新.*更新日志.*诊断与隐私.*访问与安全.*访问密码与浏览器.*使用自建反代/s);
+    // 匿名诊断与体验改进 is an unchecked Radix switch (renders one aria-hidden bubble checkbox during SSR).
+    const diagnosticsBubble = /<input type="checkbox" aria-hidden="true" tabindex="-1" style="[^"]*" value="on"\/>/g;
+    expect(security.match(diagnosticsBubble)).toHaveLength(1);
+    expect(security.replace(diagnosticsBubble, "")).not.toMatch(/<details|<summary|<input|MEDIA_TRACK_PROXY_ORIGIN|锁定此浏览器|重设密码/);
     const html = visible + security + await markup([tabs.props.drives, tabs.props.playback, tabs.props.patrol]);
     expect(html).not.toMatch(/<details|<summary/);
     for (const id of ["sources", "source-list", "subtitle-sources", "drive-stage6", "virtual-emby", "model-center-entry",

@@ -20,7 +20,15 @@ export function visibleSettingsTabs(visibility: SettingsTabVisibility, viewer = 
   }).map(tab => viewer && tab.id === "cue" ? { ...tab, label: "影伴与隐私" } : tab);
 }
 
-const ACCESS_HASHES = new Set(["#remote-access", "#tailnet", "#opentunnel", "#reverse-proxy", "#access-password"]);
+const ACCESS_HASHES = new Set([
+  "#remote-access",
+  "#tailnet",
+  "#opentunnel",
+  "#reverse-proxy",
+  "#access-password",
+  "#diagnostics",
+  "#export-diagnostics",
+]);
 const VIEWER_UNAVAILABLE_HASHES = new Set([
   ...ACCESS_HASHES, "#llm", "#companion-channels",
   "#virtual-emby", "#sources", "#source-list", "#subtitle-sources",

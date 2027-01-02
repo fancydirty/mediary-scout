@@ -757,7 +757,13 @@ async function startServer(): Promise<string> {
     // The standalone server reads BUILD_COMMIT relative to its own folder; Next's server.js also chdirs there, this just does not depend on it.
     cwd: path.dirname(entry),
     env: {
-      ...buildServerEnv({ port, sqlitePath, baseEnv: process.env, packaged: app.isPackaged }),
+      ...buildServerEnv({
+        port,
+        sqlitePath,
+        baseEnv: process.env,
+        packaged: app.isPackaged,
+        appVersion: app.getVersion(),
+      }),
       MEDIA_TRACK_AGENT_TOKEN: agentToken,
     },
     stdio: ["inherit", "inherit", "inherit", "ipc"],

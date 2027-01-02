@@ -12,7 +12,13 @@ export function pickFreePort(): Promise<number> {
   });
 }
 
-export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv; packaged?: boolean }): NodeJS.ProcessEnv {
+export function buildServerEnv(input: {
+  port: number;
+  sqlitePath: string;
+  baseEnv: NodeJS.ProcessEnv;
+  packaged?: boolean;
+  appVersion?: string;
+}): NodeJS.ProcessEnv {
   const base = { ...input.baseEnv };
   if (input.packaged) {
     delete base.MEDIARY_SYNC_URL;
@@ -46,6 +52,7 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     // Desktop shell identity, including desktop-specific update handling.
     MEDIA_TRACK_DESKTOP: "1",
     MEDIARY_SYNC_DESKTOP_PIPE: "1",
+    ...(input.appVersion ? { MEDIA_TRACK_APP_VERSION: input.appVersion } : {}),
   };
 }
 

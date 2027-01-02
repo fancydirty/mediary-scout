@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { redirect } from "next/navigation";
 import { CinemaWelcome } from "../../components/settings/cinema-welcome";
 import { shouldOfferCinemaSetup } from "../../lib/cinema-start";
+import { isTelemetryEnvDisabled } from "../../lib/diagnostics/pulse-state";
 import { resolveIsDesktop } from "../../lib/playback-mode";
 
 import { getCurrentAccountId, getWorkflowRepository } from "../../lib/workflow-runtime";
@@ -16,5 +17,5 @@ async function WelcomeContent() {
   const accountId = await getCurrentAccountId();
   if (!accountId || accountId === "acct_unauthenticated") redirect("/login");
   if (!await shouldOfferCinemaSetup(getWorkflowRepository(), accountId)) redirect("/");
-  return <CinemaWelcome desktop={resolveIsDesktop()} />;
+  return <CinemaWelcome desktop={resolveIsDesktop()} telemetryEnvDisabled={isTelemetryEnvDisabled()} />;
 }
