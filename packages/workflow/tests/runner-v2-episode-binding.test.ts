@@ -708,4 +708,178 @@ describe("runner-v2 & movie-workflow-v2 — Agent episode & subtitle bindings (�
     });
     expect(tvState?.episodes.map((e) => e.verifiedFileIds)).toEqual([["tv_f1"], ["tv_f2"]]);
   });
+
+  it("prevents filename inference from double-claiming a video explicitly bound to a different episode, and never writes empty fileIds onto an unscanned primary drive", async () => {
+    // 1. Copilot R1 #5: Agent binds misnamed `Show.S01E01.mkv` to S01E02 and marks S01E01 + S01E03 via bare codes
+    const repo1 = new InMemoryWorkflowRepository();
+    const exec1 = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            { id: "f_misnamed_e1", providerFileId: "f_misnamed_e1", storageDirectoryId: "", name: "Show.S01E01.mkv", sizeBytes: 1_000_000_000, episodeCode: "S01E01" },
+            { id: "f_real_e3", providerFileId: "f_real_e3", storageDirectoryId: "", name: "Show.S01E03.mkv", sizeBytes: 1_100_000_000, episodeCode: "S01E03" },
+          ],
+        },
+      },
+    });
+    const provider1 = new FakeResourceProvider({
+      keywordResults: { 错名剧: [{ title: "错名剧 S01" }] },
+    });
+    let step1 = 0;
+    const model1 = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step1 += 1;
+        if (step1 === 1) return toolCallResponse("b1", "viewResourceSnapshot", {});
+        if (step1 === 2) return toolCallResponse("b2", "transferCandidate", { snapshotId: "raw", candidateId: "s1-1" });
+        if (step1 === 3) return toolCallResponse("b3", "moveToSeason", { moves: [{ season: 1, fileIds: ["f_misnamed_e1", "f_real_e3"] }] });
+        if (step1 === 4) {
+          return toolCallResponse("b4", "markObtained", {
+            episodes: [{ code: "S01E02", videoFileIds: ["f_misnamed_e1"] }],
+            codes: ["S01E01", "S01E03"],
+          });
+        }
+        if (step1 === 5) return toolCallResponse("b5", "discardStaging", {});
+        if (step1 === 6) return toolCallResponse("b6", "finish", {});
+        return stopResponse();
+      },
+    });
+    const show1: MediaTitle = {
+      id: "tmdb_tv_9191",
+      tmdbId: 9191,
+      type: "tv",
+      title: "错名剧",
+      originalTitle: "Misnamed Show",
+      year: 2026,
+      aliases: [],
+    };
+    const season1: TrackedSeason = {
+      id: "tmdb_tv_9191_s1",
+      mediaTitleId: show1.id,
+      seasonNumber: 1,
+      status: "active",
+      qualityPreference: "1080p",
+      storageDirectoryId: "",
+      totalEpisodes: 3,
+      latestAiredEpisode: 3,
+      latestAiredSource: "metadata",
+    };
+
+    await runType2InitializationV2AndPersist({
+      title: show1,
+      season: season1,
+      categoryParentId: "115_tv",
+      resourceProvider: provider1,
+      storage: exec1,
+      model: model1,
+      repository: repo1,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_no_hijack", startedAt: "2026-12-03T00:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-03T00:00:00.000Z",
+    });
+
+    const copies1 = await repo1.listEpisodeCopies(season1.id);
+    // S01E02 owns f_misnamed_e1; S01E03 legitimately backfills f_real_e3; S01E01 must NOT hijack f_misnamed_e1 or write empty fileIds!
+    expect(copies1.map((c) => ({ code: c.episodeCode, fileIds: c.fileIds, source: c.bindingSource }))).toEqual([
+      { code: "S01E02", fileIds: ["f_misnamed_e1"], source: "agent" },
+      { code: "S01E03", fileIds: ["f_real_e3"], source: "legacy" },
+    ]);
+    const state1 = await repo1.getTrackedSeasonState(season1.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(state1?.episodes.find((e) => e.episodeCode === "S01E01")?.verifiedFileIds).toEqual([]);
+    expect(state1?.episodes.find((e) => e.episodeCode === "S01E02")?.verifiedFileIds).toEqual(["f_misnamed_e1"]);
+    expect(state1?.episodes.find((e) => e.episodeCode === "S01E03")?.verifiedFileIds).toEqual(["f_real_e3"]);
+
+    // 2. Copilot R1 #6: Unscanned primary drive with two secondary sibling drives holding unrelated videos writes NO empty fileIds copy
+    const repo2 = new InMemoryWorkflowRepository();
+    const show2: MediaTitle = {
+      id: "tmdb_tv_9292",
+      tmdbId: 9292,
+      type: "tv",
+      title: "多盘兜底剧",
+      originalTitle: "Multi Sibling Fallback",
+      year: 2026,
+      aliases: [],
+    };
+    const season2: TrackedSeason = {
+      id: "tmdb_tv_9292_s1",
+      mediaTitleId: show2.id,
+      seasonNumber: 1,
+      status: "active",
+      qualityPreference: "4K",
+      storageDirectoryId: "",
+      totalEpisodes: 5,
+      latestAiredEpisode: 5,
+      latestAiredSource: "metadata",
+    };
+    const exec115 = new FakeStorageExecutor();
+    const execUc = new FakeStorageExecutor();
+    const ucShow = await execUc.createDirectory({ name: "多盘兜底剧 (2026) {tmdb-9292}", parentId: "uc_tv" });
+    const ucS1 = await execUc.createDirectory({ name: "Season 01", parentId: ucShow });
+    execUc.seedDirectoryFiles(ucS1, [
+      { id: "uc_e02", providerFileId: "uc_e02", storageDirectoryId: ucS1, name: "Show.S01E02.mkv", sizeBytes: 900_000_000, episodeCode: "S01E02" },
+    ]);
+    const execQuark = new FakeStorageExecutor();
+    const qkShow = await execQuark.createDirectory({ name: "多盘兜底剧 (2026) {tmdb-9292}", parentId: "qk_tv" });
+    const qkS1 = await execQuark.createDirectory({ name: "Season 01", parentId: qkShow });
+    execQuark.seedDirectoryFiles(qkS1, [
+      { id: "qk_e05", providerFileId: "qk_e05", storageDirectoryId: qkS1, name: "Show.S01E05.mkv", sizeBytes: 950_000_000, episodeCode: "S01E05" },
+    ]);
+    const drives: AcquisitionDriveContext[] = [
+      { storageId: "cs_115", provider: "pan115", label: "115网盘", storage: exec115, parents: { tv: "115_tv", anime: "115_an", movies: "115_mv" }, space: null },
+      { storageId: "cs_uc", provider: "uc", label: "UC网盘", storage: execUc, parents: { tv: "uc_tv", anime: "uc_an", movies: "uc_mv" }, space: null },
+      { storageId: "cs_quark", provider: "quark", label: "夸克网盘", storage: execQuark, parents: { tv: "qk_tv", anime: "qk_an", movies: "qk_mv" }, space: null },
+    ];
+    let step2 = 0;
+    const model2 = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step2 += 1;
+        if (step2 === 1) return toolCallResponse("u1", "inspectTargetDir", { season: 1 });
+        if (step2 === 2) return toolCallResponse("u2", "markObtained", { codes: ["S01E02", "S01E03"] });
+        if (step2 === 3) return toolCallResponse("u3", "finish", {});
+        return stopResponse();
+      },
+    });
+    const seedEps = createEpisodeStates({ trackedSeasonId: season2.id, seasonNumber: 1, totalEpisodes: 5, latestAiredEpisode: 5 }).map((ep) =>
+      ep.episodeCode === "S01E01" ? { ...ep, obtained: true, verifiedFileIds: ["f115_e1"] } : ep,
+    );
+    await repo2.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: show2,
+      season: season2,
+      workflowRun: { id: "run_seed_9292", kind: "type2_init", status: "partial", trackedSeasonId: season2.id, startedAt: "2026-12-01T00:00:00.000Z", finishedAt: "2026-12-01T00:00:00.000Z", auditEvents: [] },
+      episodes: seedEps,
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    await runType3MonitoringV2AndPersist({
+      title: show2,
+      season: season2,
+      episodes: seedEps,
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+      storage: exec115,
+      drives,
+      model: model2,
+      repository: repo2,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_patrol_9292", startedAt: "2026-12-03T00:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-03T00:00:00.000Z",
+    });
+
+    const copies2 = await repo2.listEpisodeCopies(season2.id);
+    expect(copies2.every((c) => c.fileIds.length > 0)).toBe(true);
+    expect(copies2.map((c) => [c.episodeCode, c.storageId, c.fileIds])).toEqual([
+      ["S01E02", "cs_uc", ["uc_e02"]],
+    ]);
+  });
 });

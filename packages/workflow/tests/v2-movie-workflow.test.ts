@@ -185,6 +185,48 @@ describe("runMovieAcquisitionV2 — obtained comes from the AGENT'S coverage, ne
     expect(result.episodes[0]!.obtained).toBe(false);
   });
 
+  it("downgrades movie obtained to false when target directory holds only a 0-byte .mkv stub even if sandbox returns coverageMet", async () => {
+    const executor = new FakeStorageExecutor();
+    const movieDir = await executor.createDirectory({ name: "盗梦空间 (2010)", parentId: "movies_root" });
+    const realFile = {
+      id: "tmp_v",
+      storageDirectoryId: movieDir,
+      name: "Inception.2010.mkv",
+      sizeBytes: 5_000_000_000,
+      episodeCode: null,
+      providerFileId: "tmp_v",
+    };
+    const zeroStub = {
+      id: "zero_stub",
+      storageDirectoryId: movieDir,
+      name: "0byte_stub.mkv",
+      sizeBytes: 0,
+      episodeCode: null,
+      providerFileId: "zero_stub",
+    };
+    executor.seedDirectoryFiles(movieDir, [realFile]);
+    // Simulate a drive whose post-run listVideoFiles returns only a 0-byte stub (real file vanished/corrupted)
+    executor.listVideoFiles = async () => [zeroStub];
+
+    const result = await runMovieAcquisitionV2({
+      title,
+      resourceProvider: emptyProvider(),
+      storage: executor,
+      model: scriptModel([
+        { tool: "searchResources", input: { keyword: "盗梦空间" } },
+        { tool: "markObtained", input: { codes: ["MOVIE"] } },
+        { tool: "finish", input: {} },
+      ]),
+      workflowRunId: "run-m-zero-stub-guard",
+      moviesParentDirectoryId: "movies_root",
+      now: () => "2026-06-14T00:00:00.000Z",
+    });
+
+    expect(result.status).toBe("no_coverage");
+    expect(result.episodes[0]!.obtained).toBe(false);
+    expect(result.landedVideoFiles).toBeUndefined();
+  });
+
   it("中文字幕软兜底: markObtained({subtitleFallback:true}) flags 可能无中文字幕 in the notification (环太平洋)", async () => {
     const executor = new FakeStorageExecutor();
     const movieDir = await executor.createDirectory({ name: "盗梦空间 (2010)", parentId: "movies_root" });

@@ -2372,7 +2372,7 @@ describe("Virtual Emby Server", () => {
       : [];
     expect(movieScopedGenres).toEqual(["科幻", "冒险"]);
 
-    // 4. Signed genre cover artwork redirects to w780 and rejects wrong/missing tags
+    // 4. Signed genre cover artwork redirects to w1280 (tmdb-proxy allowlist) and rejects wrong/missing tags
     const coverTag = (sciFiDto["ImageTags"] as { Primary?: string }).Primary!;
     expect(coverTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
     const imgOk = await handleVirtualEmbyRequest(
@@ -2382,7 +2382,7 @@ describe("Virtual Emby Server", () => {
     expect(imgOk).toMatchObject({
       kind: "redirect",
       status: 302,
-      location: "https://tmdb-proxy.mediaryscout.app/img/t/p/w780/interstellar-bg.jpg",
+      location: "https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/interstellar-bg.jpg",
     });
     const otherGenreId = (rootGenres.Items.find((g) => g["Name"] === "剧情")?.["Id"] as string)!;
     expect(
@@ -2449,6 +2449,35 @@ describe("Virtual Emby Server", () => {
     if (folderDrillRes.kind === "json") {
       const ids = (folderDrillRes.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id);
       expect(ids).toEqual(["mov_157336"]);
+    }
+
+    // Recursive drill-down under a TV genre expands matching Series into Seasons and Episodes
+    const tvFantasyGenreId = (rootGenres.Items.find((g) => g["Name"] === "科幻奇幻")?.["Id"] as string)!;
+    const recursiveEpisodesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: tvFantasyGenreId, Recursive: "true", IncludeItemTypes: "Episode" },
+      }),
+      ctx,
+    );
+    expect(statusOf(recursiveEpisodesRes)).toBe(200);
+    if (recursiveEpisodesRes.kind === "json") {
+      const epItems = (recursiveEpisodesRes.body as { Items: Array<{ Id: string; Type: string }> }).Items;
+      expect(epItems.length).toBeGreaterThan(0);
+      expect(epItems.every((i) => i.Type === "Episode")).toBe(true);
+      expect(epItems.map((i) => i.Id)).toContain("ep_tv_1399_1_1");
+    }
+    const recursiveSeasonsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: tvFantasyGenreId, Recursive: "true", IncludeItemTypes: "Season" },
+      }),
+      ctx,
+    );
+    expect(statusOf(recursiveSeasonsRes)).toBe(200);
+    if (recursiveSeasonsRes.kind === "json") {
+      const seaItems = (recursiveSeasonsRes.body as { Items: Array<{ Id: string; Type: string }> }).Items;
+      expect(seaItems.map((i) => i.Id)).toEqual(["sea_tv_1399_1"]);
     }
     expect(ensureTmdbSpy).not.toHaveBeenCalled();
   });

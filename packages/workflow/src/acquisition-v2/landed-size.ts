@@ -66,9 +66,10 @@ export async function readLandedVideos(
       }
       try {
         const files = await executor.listVideoFiles(directoryId);
-        map.set(directoryId, files);
-        filesByDir[directoryId] = files;
-        for (const file of files) {
+        const validFiles = files.filter((f) => f.sizeBytes > 0);
+        map.set(directoryId, validFiles);
+        filesByDir[directoryId] = validFiles;
+        for (const file of validFiles) {
           fileCount += 1;
           totalBytes += file.sizeBytes;
         }

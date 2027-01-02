@@ -3366,7 +3366,7 @@ async function handleItemImageRequest(
     return {
       kind: "redirect",
       status: 302,
-      location: `${base}/w780${coverPath}`,
+      location: `${base}/w1280${coverPath}`,
       headers: { "Cache-Control": "public, max-age=86400" },
       tmdbImage: { size: "w1280", fileName: coverPath.slice(1) },
     };
@@ -4367,7 +4367,16 @@ function queryItems(
     }
     for (const s of [...catalog.tvSeries, ...catalog.animeSeries]) {
       const dto = buildSeriesDto(s, dtoCtx);
-      if (matchesGenre(dto)) dtos.push(dto);
+      if (!matchesGenre(dto)) continue;
+      dtos.push(dto);
+      if (opts.recursive) {
+        for (const sea of s.seasons) {
+          dtos.push(buildSeasonDto(sea, dtoCtx.serverId));
+          for (const ep of sea.episodes) {
+            dtos.push(buildEpisodeDto(ep, dtoCtx));
+          }
+        }
+      }
     }
   } else if (opts.parentId) {
     const parent = parseEmbyItemId(opts.parentId);

@@ -1433,7 +1433,52 @@ export class TaskSandbox {
         } else this.episodeBindings.set(code, { ...binding, files });
       }
     }
-    return { deleted, directory: await this.listTreeOf(directoryId) };
+    const directory = await this.listTreeOf(directoryId);
+    const guarded = this.replaceGuardedEpisodes();
+    const hasUsableTargetVideoFor = (code: string): boolean =>
+      directory.some(
+        (file) =>
+          file.isVideo &&
+          file.sizeBytes > 0 &&
+          (!this.repairBlocked ||
+            (this.materializedBy.has(file.id) &&
+              !this.protectedFiles.has(file.id) &&
+              !this.repairBlocked.has(file.id))) &&
+          !(guarded.has(code) && this.protectedFiles.has(file.id)),
+      );
+    if (this.isMovieRun()) {
+      if (
+        directoryId === this.movieDir &&
+        this.obtainedCodes.has("MOVIE") &&
+        !this.episodeBindings.has("MOVIE") &&
+        !hasUsableTargetVideoFor("MOVIE")
+      ) {
+        this.obtainedCodes.delete("MOVIE");
+        this.subtitlePending?.delete("MOVIE");
+        this.auditEvents.push({
+          type: "episode_binding_pruned",
+          message: "Deleted last usable target video; revoked unbound obtained mark for MOVIE",
+          data: { code: "MOVIE", directoryId },
+        });
+      }
+    } else {
+      for (const [season, targetDirId] of this.seasonDirs) {
+        if (targetDirId !== directoryId) continue;
+        for (const code of [...this.obtainedCodes]) {
+          if (this.episodeBindings.has(code) || this.seasonOfEpisode(code) !== season) continue;
+          if (!hasUsableTargetVideoFor(code)) {
+            this.obtainedCodes.delete(code);
+            this.subtitlePending?.delete(code);
+            this.auditEvents.push({
+              type: "episode_binding_pruned",
+              message: `Deleted last usable target video; revoked unbound obtained mark for ${code}`,
+              data: { code, directoryId },
+            });
+          }
+        }
+      }
+    }
+    return { deleted, directory };
   }
 
   /** The agent called discardStaging and it returned. */
