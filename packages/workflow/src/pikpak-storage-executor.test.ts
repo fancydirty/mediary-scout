@@ -195,6 +195,29 @@ describe("PikPakStorageExecutor", () => {
     expect(client.deleteTasks).toHaveBeenCalledExactlyOnceWith(["task"], false);
   });
 
+  it("treats unindexed completed outputs that cannot be discarded as systemic while keeping discarded non-video archives candidate-local", async () => {
+    // 1. Late/unindexed completed output: getFile fails (404 unindexed or 502) -> deleteTasks(false) preserves late output -> systemic block stops duplicate downloads
+    const unindexed = setup();
+    unindexed.client.getTask.mockResolvedValueOnce(phase("COMPLETE", "late-unindexed"));
+    const systemicRes = await unindexed.transfer();
+    expect(systemicRes.status).toBe("failed");
+    expect(unindexed.client.deleteTasks).toHaveBeenCalledExactlyOnceWith(["task"], false);
+    expect(systemicRes.providerMessage).toMatch(/^PIKPAK_OFFLINE_CLEANUP_FAILED:/);
+    expect(isSystemicTransferBlockMessage(systemicRes.providerMessage)).toBe(true);
+
+    // 2. Indexed non-video archive inside stage: getFile confirms scope -> deleteTasks(true) discards output -> candidate-local PIKPAK_NO_VIDEO
+    const archive = setup();
+    archive.client.getTask.mockImplementationOnce(async () => {
+      archive.nodes.set("rar1", file("rar1", "stage", "archive.rar"));
+      return phase("COMPLETE", "rar1");
+    });
+    const localRes = await archive.transfer();
+    expect(localRes.status).toBe("failed");
+    expect(archive.client.deleteTasks).toHaveBeenCalledExactlyOnceWith(["task"], true);
+    expect(localRes.providerMessage).toMatch(/^PIKPAK_NO_VIDEO:/);
+    expect(isSystemicTransferBlockMessage(localRes.providerMessage)).toBe(false);
+  });
+
   it("surfaces auth errors, treats failed cancellation as systemic, never logs raw provider data", async () => {
     const { client, transfer } = setup();
     client.getTask.mockRejectedValueOnce(new PikPakAuthError());

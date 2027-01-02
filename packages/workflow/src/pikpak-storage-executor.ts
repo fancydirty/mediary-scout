@@ -270,15 +270,29 @@ export class PikPakStorageExecutor implements StorageExecutor {
         // Delete only this submitted task. Never clear the account task list
         // or remove a pre-existing file on a repeated download.
         let discard = false;
-        if (attempt.status !== "succeeded" && !conflictingOutput) {
-          if (!output) discard = task.phase !== "PHASE_TYPE_COMPLETE";
-          else if (!before.has(output)) {
+        let unconfirmedCompletedOutput = false;
+        if (attempt.status !== "succeeded") {
+          if (conflictingOutput) {
+            unconfirmedCompletedOutput = true;
+          } else if (!output) {
+            if (task.phase === "PHASE_TYPE_COMPLETE") unconfirmedCompletedOutput = true;
+            else discard = true;
+          } else if (!before.has(output)) {
             // Never let a stale result remove an existing file elsewhere.
-            const entry = await this.client.getFile(output).catch(() => null);
+            const entry = await this.client.getFile(output).catch((err: unknown) => {
+              if (isPikPakAuthError(err)) throw err;
+              return null;
+            });
             discard = !!entry && !entry.trashed && entry.parentId === directoryId;
+            if (task.phase === "PHASE_TYPE_COMPLETE" && !discard && !entry?.trashed) {
+              unconfirmedCompletedOutput = true;
+            }
           }
         }
         await this.cleanTask(task.id, discard);
+        if (unconfirmedCompletedOutput) {
+          throw new Error("PIKPAK_OFFLINE_CLEANUP_FAILED: 无法确认云下载新产物已清理，请检查 PikPak 目录后再试。");
+        }
       } catch (error) {
         if (!isPikPakAuthError(failure)) failure = error;
       }
