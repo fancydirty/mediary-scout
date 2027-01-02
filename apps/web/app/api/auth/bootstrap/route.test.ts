@@ -12,6 +12,8 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   return {
     isRemoteRequest: actual.isRemoteRequest,
     hasLoginPassword: vi.fn(async () => false),
+    lanAuthRequired: vi.fn(async () => false),
+    currentBrowser: vi.fn(async () => null),
   };
 });
 

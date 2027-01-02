@@ -27,6 +27,8 @@ vi.mock("./workflow-runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("./workflow-runtime")>(),
   getWorkflowRepository: () => new InMemoryWorkflowRepository(),
   hasLoginPassword: vi.fn(),
+  lanAuthRequired: async () => false,
+  verifyLoginPassword: async () => ({ ok: true, hash: "verified", key: "test" }),
   setSingleUserPassword: vi.fn(),
   clearSingleUserPassword: vi.fn(),
   requireAuthenticatedAccountId: vi.fn(),
@@ -422,14 +424,14 @@ it("allows only same-origin, non-demo password mutations with the required local
       stored = value;
       return { ok: true };
     });
-    const unset = vi.mocked(runtime.clearSingleUserPassword).mockReset().mockImplementation(async () => { stored = null; });
+    const unset = vi.mocked(runtime.clearSingleUserPassword).mockReset().mockImplementation(async () => { stored = null; return true; });
     const response = await POST(new NextRequest("http://192.168.1.2/api/auth/password", {
       method: "POST",
       headers: {
         host: "192.168.1.2", origin: sameOrigin ? "http://192.168.1.2" : "http://other.example",
         "content-type": "application/json", ...(cloudflareHeader ? { [cloudflareHeader]: "present" } : {}),
       },
-      body: JSON.stringify(clear ? { clear: true } : { password: "new-password" }),
+      body: JSON.stringify({ currentPassword: initial ?? undefined, ...(clear ? { clear: true } : { password: "new-password" }) }),
     }));
     const forbidden = !sameOrigin || demoMode || (hasPassword === false && cloudflareHeader !== null);
     const blockedRemoteClear = !forbidden && hasPassword !== "unknown" && isAuthenticated && clear && cloudflareHeader !== null;

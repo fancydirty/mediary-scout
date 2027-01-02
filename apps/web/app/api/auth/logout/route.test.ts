@@ -53,7 +53,8 @@ describe("POST /api/auth/logout", () => {
     });
     const res = await POST(req);
     expect(res.status).toBe(200);
-    expect(runtime.logoutSession).toHaveBeenCalledWith("session-abc");
+    expect(runtime.logoutSession).toHaveBeenCalledWith("session-abc", { remoteEntry: "lan", remoteOrigin: "http://localhost:3000" });
+    expect(res.cookies.get("mt_session")?.secure).toBeFalsy();
     expect(res.cookies.get("mt_session")?.value).toBe("");
   });
   it("does not clear the cookie or acknowledge a failed revocation", async () => {

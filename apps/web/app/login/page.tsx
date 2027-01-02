@@ -7,7 +7,7 @@ import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
 import "./login.css";
 
-type GateEntry = "opentunnel" | "proxy" | null;
+type GateEntry = "opentunnel" | "proxy" | "lan" | null;
 
 function gateHeading(state: "unknown" | "setup" | "ready", locked: boolean): string {
   if (state === "unknown") return "暂时无法确认访问状态";
@@ -15,7 +15,8 @@ function gateHeading(state: "unknown" | "setup" | "ready", locked: boolean): str
   return locked ? "此浏览器已锁定" : "解锁影院";
 }
 
-function publicLabel(entry: GateEntry): string {
+function entryLabel(entry: GateEntry): string {
+  if (entry === "lan") return "局域网";
   if (entry === "opentunnel") return "OpenTunnel 公网";
   if (entry === "proxy") return "自建反代";
   return "公网访问";
@@ -42,8 +43,10 @@ export default function LoginPage() {
       .then(async res => {
         const data = await res.json();
         if (!res.ok || typeof data.passwordSet !== "boolean") throw Error();
-        if (data.remote === false) return location.replace("/");
-        setEntry(data.entry === "opentunnel" || data.entry === "proxy" ? data.entry : null);
+        if (data.authenticated === true) return location.replace("/");
+        const lan = data.remote === false && data.entry === "lan" && data.passwordSet;
+        if (data.remote === false && !lan) return location.replace("/");
+        setEntry(lan ? "lan" : data.entry === "opentunnel" || data.entry === "proxy" ? data.entry : null);
         setState(data.passwordSet ? "ready" : "setup");
       }).catch(() => { if (!controller.signal.aborted) { setEntry(null); setState("unknown"); } });
     return () => { controller.abort(); window.removeEventListener("hashchange", clearLegacy); };
@@ -72,11 +75,11 @@ export default function LoginPage() {
     <header><MediaryWordmark /></header>
     <section className="gate-content" aria-labelledby="gate-heading">
       {state === "loading" ? <LoaderCircle className="animate-spin" aria-label="正在确认访问状态" /> : <>
-        <div className="entry-line"><Globe2 size={15} />{publicLabel(entry)}</div>
+        <div className="entry-line"><Globe2 size={15} />{entryLabel(entry)}</div>
         <h1 id="gate-heading">{gateHeading(state, locked)}</h1>
         {state !== "ready" ? <>
           <p className="gate-note">{state === "setup"
-            ? "请从本机、局域网或 Tailscale 私网打开主机，在「设置 → 更新与安全 → 访问锁」中设置实例访问密码，然后刷新本页。"
+            ? "请从本机、局域网或 Tailscale 私网打开主机，在「设置 → 系统与更新 → 访问密码与浏览器」中设置实例访问密码，然后刷新本页。"
             : "请检查主机连接后重试。"}</p>
           <Button className="mt-5" variant="secondary" onClick={() => location.reload()}>重新检查</Button>
         </> : <form className="pw" method="post" autoComplete="on" onSubmit={unlock}>
@@ -92,8 +95,8 @@ export default function LoginPage() {
           </div>
           {error && <p className="field-error" role="alert" id="error">{error}</p>}
           <fieldset className="keep"><legend className="sr-only">解锁时长</legend>
-            <label><input type="radio" name="duration" value="8h" defaultChecked />本次访问（最长 8 小时）</label>
-            <label><input type="radio" name="duration" value="30d" />在此浏览器保留 30 天</label>
+            <label><input type="radio" name="duration" value="8h" defaultChecked={entry !== "lan"} />本次访问（最长 8 小时）</label>
+            <label><input type="radio" name="duration" value="30d" defaultChecked={entry === "lan"} />在此浏览器保留 30 天</label>
           </fieldset>
           <Button type="submit" className="cta" disabled={busy}>{busy ? "正在解锁…" : "解锁此浏览器"}<ArrowRight size={17} /></Button>
         </form>}
@@ -102,7 +105,7 @@ export default function LoginPage() {
     <Dialog open={recovery} onOpenChange={setRecovery}>
       <DialogContent className="max-w-md p-6">
         <DialogTitle className="m2-card-title">忘记访问密码？</DialogTitle>
-        <DialogDescription className="m2-card-note my-4">从本机、局域网或 Tailscale 私网进入「设置 → 更新与安全 → 访问锁」重设密码。所有公网浏览器都将需要重新解锁。</DialogDescription>
+        <DialogDescription className="m2-card-note my-4">请在主机部署目录运行 <code>docker compose exec web node scripts/reset-password.mjs</code> 生成新密码。所有已登录浏览器都需要重新解锁。</DialogDescription>
         <Button onClick={() => setRecovery(false)}>知道了</Button>
       </DialogContent>
     </Dialog>

@@ -3118,16 +3118,20 @@ async function handleAuthenticateByName(
   }
 
   const storedToken = (await repo.getAccountSetting(account.id, VIRTUAL_EMBY_SETTING_KEYS.token))?.trim() ?? "";
-  let authenticated = Boolean(storedToken && safeTokenEquals(pw.trim(), storedToken));
-  if (!authenticated && account.passwordHash) {
-    authenticated = await verifyPassword(pw, account.passwordHash);
-  }
-  if (!authenticated) {
+  const matchedStoredToken = Boolean(storedToken && safeTokenEquals(pw.trim(), storedToken));
+  const matchedPassword = !matchedStoredToken && Boolean(account.passwordHash)
+    ? await verifyPassword(pw, account.passwordHash!)
+    : false;
+  if (!matchedStoredToken && !matchedPassword) {
     loginThrottle?.recordFailure(req.headers, throttleIdentity);
     return { kind: "json", status: 401, body: { error: "Invalid username or password" } };
   }
 
-  loginThrottle?.recordSuccess(req.headers, throttleIdentity);
+  // Only reset the password failure counter after verifying the actual account password,
+  // never when authenticating with the independent Virtual Emby player token.
+  if (matchedPassword) {
+    loginThrottle?.recordSuccess(req.headers, throttleIdentity);
+  }
   const accessToken = await ensureVirtualEmbyToken(repo, account.id);
   const clientInfo = parseClientHeader(req.headers);
   const userDto = buildUserDto(account, serverId);

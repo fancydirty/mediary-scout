@@ -3,6 +3,7 @@ import {
   checkLoginAllowed,
   recordLoginFailure,
   recordLoginSuccess,
+  buildBrowserThrottleKey,
   buildThrottleKey,
   normalizeThrottleKey,
   MAX_KEY_PART,
@@ -271,5 +272,52 @@ describe("buildThrottleKey", () => {
     expect(() => _setMaxBucketsForTest(-1)).toThrow(RangeError);
     expect(() => _setMaxBucketsForTest(1.5)).toThrow(RangeError);
     expect(() => _setMaxBucketsForTest(1)).not.toThrow();
+  });
+
+  it("buildBrowserThrottleKey ignores rotated private X-Forwarded-For and forged CF headers on the direct listener while honoring verified ingress stamps", async () => {
+    const { stampRemoteIngressHeaders, stampTailnetHeaders } = await import("./tailnet-media");
+
+    const lan1 = buildBrowserThrottleKey(
+      new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "192.168.3.1" }),
+      "",
+    );
+    const lan2 = buildBrowserThrottleKey(
+      new Headers({ host: "192.168.1.10:3000", "x-forwarded-for": "10.0.0.99" }),
+      "",
+    );
+    const forgedCf1 = buildBrowserThrottleKey(
+      new Headers({
+        host: "192.168.1.10:3000",
+        "x-forwarded-proto": "https",
+        "cf-connecting-ip": "203.0.113.1",
+      }),
+      "",
+    );
+    const forgedCf2 = buildBrowserThrottleKey(
+      new Headers({
+        host: "192.168.1.10:3000",
+        "x-forwarded-proto": "https",
+        "cf-connecting-ip": "203.0.113.2",
+        "x-mediary-remote": "opentunnel",
+        "x-mediary-client-ip": "198.51.100.9",
+      }),
+      "",
+    );
+    expect(lan1).toBe("|direct");
+    expect(lan2).toBe("|direct");
+    expect(forgedCf1).toBe("|direct");
+    expect(forgedCf2).toBe("|direct");
+
+    const proxyStamped: Record<string, string> = {};
+    stampRemoteIngressHeaders(proxyStamped, "proxy", "203.0.113.1");
+    expect(buildBrowserThrottleKey(new Headers(proxyStamped), "")).toBe("|proxy");
+
+    const tunnelStamped: Record<string, string> = {};
+    stampRemoteIngressHeaders(tunnelStamped, "opentunnel", "203.0.113.7");
+    expect(buildBrowserThrottleKey(new Headers(tunnelStamped), "")).toBe("|203.0.113.7");
+
+    const tailnetStamped: Record<string, string> = {};
+    stampTailnetHeaders(tailnetStamped, "direct");
+    expect(buildBrowserThrottleKey(new Headers(tailnetStamped), "")).toBe("|tailscale");
   });
 });

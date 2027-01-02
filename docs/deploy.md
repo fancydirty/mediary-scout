@@ -67,7 +67,7 @@ Mediary Scout 有两种部署方式:
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 单用户单实例：局域网内免密访问。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
+- 单用户单实例，局域网默认免密。共享网络可[开启局域网访问密码](#访问锁)。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
 - 选 OpenTunnel 时，由用户在「设置 → 系统与更新 → 访问与安全」开启。不要在聊天里传密码。
 - 选择 Tailscale 时，由用户从「设置 → 系统与更新 → 访问与安全 → Tailscale 私网」完成授权。观看设备需连接同一私网。不要代替用户在聊天里传授权链接、登录码或设备凭据。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
@@ -268,12 +268,13 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 ### 访问锁
 
-在 **设置 → 系统与更新 → 访问与安全** 管理实例访问密码和远程访问。本机和局域网直接进入。内置 Tailscale 验真后免密进入。OpenTunnel 与自建公网反代共用实例访问密码。**四个入口进入后都拥有完整主机管理权限**（可管理网盘、模型凭证、片源、追更、远程入口及重设访问密码；涉及 Mediary Sync 账号持有人专属操作时仍需验证同步账号）。浏览器不占同步设备名额，独立同步客户端的角色不变。
+在 **设置 → 系统与更新 → 访问与安全** 管理实例访问密码和远程访问。本机和局域网浏览器默认直接进入。内置 Tailscale 验真后免密进入。OpenTunnel 与自建公网反代共用实例访问密码。**四个入口进入后都拥有完整主机管理权限**（可管理网盘、模型凭证、片源、追更和远程入口，涉及 Mediary Sync 账号持有人专属操作时仍需验证同步账号）。浏览器不占同步设备名额，独立同步客户端的角色不变。
 
 - 首次设密请从本机、局域网或已连接的内置 Tailscale 打开 **访问与安全 → 访问密码与浏览器**。公网未设密码时只显示指引。
-- 默认「本次访问（最长 8 小时）」使用会话 Cookie。浏览器可能恢复上次会话。选「在此浏览器保留 30 天」可持久解锁。两者都从解锁时计时，不随使用续期。
-- 公网解锁后可选「锁定此浏览器」，只撤销当前会话。同源标签页会一起遮挡。断网时请在遮挡页重试，直到确认锁定。展开浏览器列表可按入口和地址逐个撤销。
-- 重设或清除密码将撤销**所有**网页会话，包括发起改密的浏览器。**清除密码仅限从本机、局域网或已验证的 Tailscale 执行，且须先关闭 OpenTunnel 并取消配置 `MEDIA_TRACK_PROXY_ORIGIN`**（公网浏览器或仍有任一公网入口启用时禁止清密）。锁定或改密不会退出同步、删除设备或轮换独立播放器密钥。已签发的网盘直链可能继续有效到期。
+- 在公司、宿舍或合租网络中，设密后打开 **局域网访问也需要密码**，输入当前密码确认。当前局域网浏览器保持登录，其他本机和局域网浏览器需解锁。也可在 `.env` 中设置 `MEDIA_TRACK_REQUIRE_LAN_AUTH=1` 强制开启，设密后才生效。桌面版内嵌窗口和已验真的内置 Tailscale 不受影响。
+- 公网默认「本次访问（最长 8 小时）」，局域网默认「在此浏览器保留 30 天」。前者使用会话 Cookie，浏览器可能恢复上次会话。两者都从解锁时计时，不随使用续期。局域网支持 HTTP，但 HTTP 不加密密码和会话，网络不可信时请使用 HTTPS 或内置 Tailscale。
+- 解锁后可选「锁定此浏览器」，只撤销当前会话。同源标签页会一起遮挡。断网时请在遮挡页重试，直到确认锁定。展开浏览器列表可按入口和地址逐个撤销。
+- 重设、清除密码和切换局域网验证都需要当前密码。改密撤销所有旧会话，已开启局域网验证时会为发起改密的局域网浏览器续签。清密会复位局域网开关。**清除密码仅限从本机、局域网或已验证的 Tailscale 执行，且须先关闭 OpenTunnel 并取消配置 `MEDIA_TRACK_PROXY_ORIGIN`**。锁定或改密不会退出同步、删除设备或轮换独立播放器密钥。已签发的网盘直链可能继续有效到期。
 - 升级前备份数据库与数据卷，确认能从本机或局域网进入。升级保留密码、节点身份和域名，旧网页会话和临时邀请失效。回退前先关闭旧版不兼容的入口并重设密码，保留局域网恢复路径。Go 和 Web 必须使用同一版本。
 
 ### Tailscale 私有组网
@@ -320,18 +321,17 @@ cinema.example.org {
 
 ## 安全
 
-- 局域网访问始终免密，请限制能访问主机端口的设备。关闭路由器上的端口映射、DMZ 和 UPnP 自动打洞。公网 VPS 应限制宿主监听地址，例如 `127.0.0.1:3000:3000`。
+- 局域网访问默认免密，请限制能访问主机端口的设备。关闭路由器上的端口映射、DMZ 和 UPnP 自动打洞。公网 VPS 应限制宿主监听地址，例如 `127.0.0.1:3000:3000`。
+- 内置后台任务无需配置密钥。如用外部定时任务调用 `/api/workflows/run-next` 或 `/api/workflows/run-type3`，请设置非空 `MEDIA_TRACK_WORKER_SECRET` 并在请求头 `x-media-track-worker-secret` 中传入相同密钥。
 - 内置 OpenTunnel 有独立的远程鉴权入口。请勿用外部隧道工具直接转发局域网端口。
 - 只连接你有权访问的网盘及服务。
 
 ## 忘记访问密码怎么办
 
-从本机、局域网或已连接的 Tailscale 打开「设置 → 系统与更新 → 访问与安全」即可重设密码。仍解锁的公网浏览器也可重设。如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
+在主机部署目录运行随镜像提供的重置命令。它会生成并显示新密码，撤销所有浏览器会话，保留局域网验证设置。请妥善保存新密码。
 
 ```bash
-printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
-printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json","origin":"http://127.0.0.1:3000"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
-unset PW
+docker compose exec web node scripts/reset-password.mjs
 ```
 
 ## 国内构建加速(Docker Hub 常年不稳定)

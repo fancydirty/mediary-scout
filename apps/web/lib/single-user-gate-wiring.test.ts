@@ -134,7 +134,7 @@ describe("single-user gate wiring (failure paths)", () => {
   );
 
   it(
-    "LAN + 密码状态读失败 → 保持开放（不因读不到就把本地用户锁死）",
+    "局域网未开启验证时无需查询密码状态",
     async () => {
       vi.doMock("next/headers", () => ({
         headers: async () => new Headers({ host:"localhost:3000", "user-agent": "curl" }), // 无 CF 头 = LAN
@@ -152,7 +152,7 @@ describe("single-user gate wiring (failure paths)", () => {
       const accountId = await rt.getCurrentAccountId();
       repo.getAccountById = original;
 
-      // 局域网是可信网段：读不到状态时维持现状行为，不制造运维事故
+      // 默认未开启局域网验证，无需读取密码。
       expect(accountId).toBe("acct_default");
     },
     CRYPTO_TIMEOUT_MS,
@@ -180,7 +180,7 @@ describe("single-user gate wiring (failure paths)", () => {
  *
  * 这在 Cloudflare Access 挡在前面时尚可存活；本分支移除了 Access，它就变成
  * 一个活的公网洞。新规则：**远程一律需要 session，与密码状态无关**；
- * 局域网维持开放（既定的可信网段设计）。
+ * 局域网默认开放，站主可主动开启密码验证。
  */
 describe("未设密码 + 远程 = 必须 fail-closed（移除 Access 后的公网洞）", () => {
   it(
@@ -209,7 +209,7 @@ describe("未设密码 + 远程 = 必须 fail-closed（移除 Access 后的公�
     "纯函数：状态未知/已设密码的既有组合不受影响",
     async () => {
       const rt = await boot();
-      // LAN 一律开放
+      // 未打开开关时局域网免密
       expect(
         rt.resolveSingleUserAccount({ hasPassword: true, isRemote: false, sessionAccountId: null }),
       ).toBe("acct_default");

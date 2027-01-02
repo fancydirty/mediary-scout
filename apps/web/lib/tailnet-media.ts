@@ -27,6 +27,29 @@ export function stampTailnetHeaders(headers: Record<string, string>, path: unkno
   headers["x-mediary-proof"] = proof();
 }
 
+export function stampRemoteIngressHeaders(
+  headers: Record<string, string>,
+  entry: "opentunnel" | "proxy",
+  clientIp?: string,
+) {
+  headers[REMOTE_INGRESS_HEADER] = entry;
+  headers["x-mediary-proof"] = proof();
+  if (entry === "opentunnel" && clientIp?.trim()) {
+    headers["x-mediary-client-ip"] = clientIp.trim();
+  }
+}
+
+export function verifiedRemoteIngress(
+  headers: Pick<Headers, "has" | "get">,
+): { entry: "opentunnel" | "proxy"; clientIp: string | null } | null {
+  const entry = headers.get(REMOTE_INGRESS_HEADER);
+  if ((entry !== "opentunnel" && entry !== "proxy") || headers.get("x-mediary-proof") !== proof()) {
+    return null;
+  }
+  const clientIp = entry === "opentunnel" ? headers.get("x-mediary-client-ip")?.trim() || null : null;
+  return { entry, clientIp };
+}
+
 export function verifiedTailnet(headers: Pick<Headers, "has" | "get">) {
   return headers.get(REMOTE_INGRESS_HEADER) === TAILNET_INGRESS &&
     !fromCloudflare(headers) && headers.get("x-mediary-proof") === proof();

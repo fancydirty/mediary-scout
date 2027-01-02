@@ -1567,6 +1567,34 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.getSession("here")).toBeNull();
       });
 
+      it("changes LAN access only for the verified password and replaces just the intended browsers", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const accountId = "acct_default";
+        const lan = { id: "local", accountId, createdAt: "2026-01-01", expiresAt: "2026-01-03",
+          remoteDevice: "Safari", remoteEntry: "lan" as const, remoteOrigin: "http://192.168.1.2:3000" };
+        await repo.setAccountPassword(accountId, "one");
+        await repo.createSession({ ...lan, id: "public", remoteEntry: "proxy", remoteOrigin: "https://cinema.example" });
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: true, replacement: lan })).toBe(true);
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.getSession("public")).toBeTruthy();
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "old", requireLanAuth: false })).toBe(false);
+        expect(await repo.getSetting("require_lan_auth")).toBe("1");
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: false })).toBe(true);
+        expect(await repo.getSession(lan.id)).toBeNull();
+        expect(await repo.getSession("public")).toBeTruthy();
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: true })).toBe(true);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", passwordHash: "two", replacement: lan })).toBe(true);
+        expect(await repo.getSession("public")).toBeNull();
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", passwordHash: "" })).toBe(false);
+        expect(await repo.getSetting("require_lan_auth")).toBe("1");
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "two", passwordHash: "" })).toBe(true);
+        expect(await repo.getSetting("require_lan_auth")).toBeNull();
+        expect(await repo.getSession(lan.id)).toBeNull();
+      });
+
       it("lists only live remote browsers for this account, keeping legacy sessions separate", async () => {
         const repo = await fresh();
         const base = { accountId: "acct_x", createdAt: "2026-01-01", expiresAt: "2026-01-03" };

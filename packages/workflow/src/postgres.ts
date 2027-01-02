@@ -141,6 +141,7 @@ import {
   type WorkflowRunReservationResult,
   type WorkflowRepository,
 } from "./repository.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -277,7 +278,7 @@ const SCHEMA = `
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_device text;
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_entry text;
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_origin text;
-  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL;
+  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_entry NOT IN ('opentunnel', 'proxy', 'lan') OR remote_origin IS NULL;
   CREATE TABLE IF NOT EXISTS connected_storages (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -2297,21 +2298,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    if (!hash) return false;
-    return this.withTransaction(async client => {
-      const updated = await client.query(
-        "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId]);
-      if (!updated.rowCount) return false;
-      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
-      return true;
-    });
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   private sessionFromRow(row: Record<string, unknown>): Session {
     return {
       ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
       ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" || row.remote_entry === "lan" ? { remoteEntry: row.remote_entry } : {}),
       id: String(row.id),
       accountId: String(row.account_id),
       expiresAt: String(row.expires_at),
@@ -2375,9 +2369,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    await this.withTransaction(async client => {
-      await client.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
-      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !change.expectedHash)) return false;
+    return this.withTransaction(async client => {
+      const updated = await client.query(
+        "UPDATE accounts SET password_hash = COALESCE($1, password_hash) WHERE id = $2 AND ($3::text IS NULL OR password_hash = $3)",
+        [toggle ? null : change.passwordHash, accountId, change.expectedHash ?? null]);
+      if (!updated.rowCount) return false;
+      if (toggle && change.requireLanAuth) {
+        await client.query("INSERT INTO app_settings (key, value) VALUES ($1, '1') ON CONFLICT (key) DO UPDATE SET value = '1'", [LAN_AUTH_SETTING_KEY]);
+      } else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) {
+        await client.query("DELETE FROM app_settings WHERE key = $1", [LAN_AUTH_SETTING_KEY]);
+      }
+      await client.query("DELETE FROM sessions WHERE account_id = $1 AND (NOT $2::boolean OR remote_entry = 'lan')", [accountId, toggle]);
+      const s = change.replacement;
+      if (s) await client.query(
+        "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        [s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice, s.remoteOrigin, s.remoteEntry]);
+      return true;
     });
   }
 

@@ -74,7 +74,8 @@ async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
   const shell = <CinemaPersistentShell initialDevices={summary}>
     {summary?.access.view === "locked" ? null : children}
   </CinemaPersistentShell>;
-  return browser
-    ? <BrowserLock sessionKey={deviceKey(browser.id)} expiresAt={browser.expiresAt}>{shell}</BrowserLock>
-    : shell;
+  // Keep the settings dialog mounted when a LAN session starts or ends.
+  return <BrowserLock sessionKey={browser ? deviceKey(browser.id) : null} expiresAt={browser?.expiresAt ?? null}>
+    {shell}
+  </BrowserLock>;
 }

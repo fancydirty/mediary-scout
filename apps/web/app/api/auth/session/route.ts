@@ -22,7 +22,7 @@ export async function DELETE(request: NextRequest) {
   if (isDemoMode() || !isSameOriginMutation(request)) return denied(403);
   if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return denied(415);
   try {
-    const accountId = await requireAuthenticatedAccountId();
+    const accountId = await requireAuthenticatedAccountId(request.headers);
     const repo = getWorkflowRepository();
     if (resolveIsDesktop() || !await canManageRemoteAccess(accountId, repo)) return denied(403);
     let input: { key?: unknown } | null;

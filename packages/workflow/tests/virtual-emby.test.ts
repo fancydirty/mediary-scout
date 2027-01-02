@@ -837,6 +837,24 @@ describe("Virtual Emby Server", () => {
       expect(throttled.headers?.["Retry-After"]).toBe("45");
     }
 
+    // Player-token authentication succeeds when allowed, without resetting password failure counters
+    const recordSuccessSpy = vi.fn();
+    const rotatedTok = (await repo.getAccountSetting(DEFAULT_ACCOUNT_ID, "virtual_emby_token"))!;
+    const playerTokenLogin = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/AuthenticateByName", { body: { Username: "owner", Pw: rotatedTok } }),
+      {
+        repository: repo,
+        resolveDownloadLink: resolveLink,
+        loginThrottle: {
+          check: () => ({ allowed: true }),
+          recordFailure: vi.fn(),
+          recordSuccess: recordSuccessSpy,
+        },
+      },
+    );
+    expect(statusOf(playerTokenLogin)).toBe(200);
+    expect(recordSuccessSpy).not.toHaveBeenCalled();
+
     // Playable counts exclude tombstoned copies
     expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID)).toEqual({
       movies: 1,

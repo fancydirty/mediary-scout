@@ -35,7 +35,15 @@ vi.mock("react", async (load) => ({
   },
 }));
 
-import { BrowserLock, lockBrowser } from "./browser-lock";
+const routerRefresh = vi.fn();
+vi.mock("../lib/use-router", () => ({ useRouter: () => ({ refresh: routerRefresh }) }));
+
+import {
+  _resetBrowserLockTransitionsForTest,
+  beginBrowserSessionTransition,
+  BrowserLock,
+  lockBrowser,
+} from "./browser-lock";
 
 class FakeEventTarget {
   private listeners = new Map<string, Set<EventListener>>();
@@ -106,7 +114,7 @@ function setupBrowserEnv() {
   return { win, doc, store, replace };
 }
 
-function render(sessionKey: string, expiresAt: string, child: ReactNode = createElement("form", { id: "draft" })) {
+function render(sessionKey: string | null, expiresAt: string | null, child: ReactNode = createElement("form", { id: "draft" })) {
   index = 0;
   const tree = BrowserLock({ sessionKey, expiresAt, children: child });
   for (const effect of effects.splice(0)) effect();
@@ -150,16 +158,35 @@ function findButton(node: ReactNode, label: string): (() => void) | null {
 describe("BrowserLock", () => {
   beforeEach(() => {
     FakeChannel.instances = [];
+    routerRefresh.mockReset();
     vi.useFakeTimers();
   });
   afterEach(() => {
     unmount();
+    _resetBrowserLockTransitionsForTest();
     effects.length = 0;
     slots.length = 0;
     index = 0;
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the same shell but installs lock listeners only while LAN login is active", () => {
+    const { win, doc } = setupBrowserEnv();
+    const draft = createElement("form");
+    const network = vi.fn();
+    vi.stubGlobal("fetch", network);
+    expect(findChildWrapper(render(null, null, draft))?.props.children).toBe(draft);
+    expect(FakeChannel.instances.filter(c => c.name.startsWith("mediary:browser-lock:"))).toHaveLength(0);
+    vi.advanceTimersByTime(60_000);
+    expect(network).not.toHaveBeenCalled();
+    expect(findChildWrapper(render("key", new Date(Date.now() + 3600_000).toISOString(), draft))?.props.children).toBe(draft);
+    expect(FakeChannel.instances.filter(c => c.name.startsWith("mediary:browser-lock:"))).toHaveLength(1);
+    render(null, null, draft);
+    win.dispatchEvent(new Event("pagehide"));
+    expect(doc.documentElement.dataset.browserHidden).toBeUndefined();
+    expect(FakeChannel.instances.every(c => c.closed)).toBe(true);
   });
 
   it("covers a returning tab until the current session is confirmed, even if an old poll succeeds", async () => {
@@ -313,5 +340,135 @@ describe("BrowserLock", () => {
     lockBrowser();
     await vi.waitFor(() => expect(env.replace).toHaveBeenCalledWith("/login?locked=1"));
     expect(env.store.get("mediary:browser-lock:" + key)).toBe("locked");
+  });
+
+  it("resets unreachable phase, verification callback, and hidden portals when LAN auth is disabled (null session)", async () => {
+    const { doc } = setupBrowserEnv();
+    const key = "u".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const attrs = new Map<string, string>();
+    const portal = {
+      role: "dialog",
+      hidden: false,
+      inert: false,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => { attrs.set(name, value); },
+      removeAttribute: (name: string) => { attrs.delete(name); },
+    };
+    Object.assign(doc, { querySelectorAll: () => [portal] });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("offline")));
+    const draft = createElement("form", { id: "settings-draft" });
+
+    render(key, expires, draft);
+    vi.advanceTimersByTime(60_000);
+    await vi.waitFor(() => expect(findByText(render(key, expires, draft), "暂时无法确认访问状态")).toBe(true));
+    expect(portal.hidden).toBe(true);
+    expect(portal.inert).toBe(true);
+    expect(attrs.get("aria-hidden")).toBe("true");
+
+    // LAN auth disabled or password cleared -> refreshed layout renders null session
+    const recovered = render(null, null, draft);
+    expect(findByText(recovered, "暂时无法确认访问状态")).toBe(false);
+    const wrapper = findChildWrapper(recovered);
+    expect(wrapper?.props.hidden).toBe(false);
+    expect(wrapper?.props.inert).toBeUndefined();
+    expect(wrapper?.props.children).toBe(draft);
+    expect(portal.hidden).toBe(false);
+    expect(portal.inert).toBe(false);
+    expect(attrs.has("aria-hidden")).toBe(false);
+  });
+
+  it("invalidates in-flight polls and suppresses periodic/visibility checks during LAN session renewal until refreshed key arrives", async () => {
+    const { doc, replace } = setupBrowserEnv();
+    const oldKey = "a".repeat(43);
+    const newKey = "b".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const pendingPolls: Array<(res: Response) => void> = [];
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => pendingPolls.push(resolve)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(oldKey, expires);
+    // Start an overlapping background poll right before password rotation
+    vi.advanceTimersByTime(60_000);
+    expect(pendingPolls).toHaveLength(1);
+
+    const transition = beginBrowserSessionTransition();
+    // In-flight poll completes with 401 (old session revoked) or replacement key while rotation is in progress
+    pendingPolls[0]!(new Response(JSON.stringify({ key: newKey }), { status: 200 }));
+    await Promise.resolve();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Periodic and visibility checks while request is in flight are suppressed
+    vi.advanceTimersByTime(60_000);
+    doc.hidden = true;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(doc.documentElement.dataset.browserHidden).toBeUndefined();
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Password request succeeds and commits transition while router.refresh() is still in flight
+    transition.commit();
+    vi.advanceTimersByTime(10_000);
+    doc.hidden = true;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(replace).not.toHaveBeenCalled();
+
+    // router.refresh() delivers the replacement sessionKey -> monitoring resumes cleanly
+    render(newKey, expires);
+    vi.advanceTimersByTime(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    pendingPolls[1]!(new Response(JSON.stringify({ key: newKey }), { status: 200 }));
+    await Promise.resolve();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Later real revocation of newKey still locks the browser
+    vi.advanceTimersByTime(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    pendingPolls[2]!(new Response(null, { status: 401 }));
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/login?locked=1"));
+  });
+
+  it("notifies sibling tabs via BroadcastChannel to pause old session checks and refresh in place on LAN renewal", () => {
+    const { replace } = setupBrowserEnv();
+    const oldKey = "s".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(oldKey, expires);
+    vi.advanceTimersByTime(50_000);
+    const peerTransition = new FakeChannel("mediary:browser-session-transition");
+    peerTransition.postMessage({ kind: "pause", supersededKey: oldKey });
+    // Crosses the 60s periodic poll boundary while still inside the 15s peer pause window
+    vi.advanceTimersByTime(12_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    peerTransition.postMessage({ kind: "commit", supersededKey: oldKey });
+    expect(routerRefresh).toHaveBeenCalledTimes(1);
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("recovers verification via watchdog if a peer tab closes after broadcasting pause without commit or resume", async () => {
+    const { replace } = setupBrowserEnv();
+    const oldKey = "w".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(oldKey, expires);
+    const peerTransition = new FakeChannel("mediary:browser-session-transition");
+    peerTransition.postMessage({ kind: "pause", supersededKey: oldKey });
+    peerTransition.close();
+
+    vi.advanceTimersByTime(14_999);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(2);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/login?locked=1"));
   });
 });

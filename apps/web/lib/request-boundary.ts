@@ -12,7 +12,7 @@ export const PASSWORD_BODY_LIMIT_BYTES = 16 * 1024;
 export const LOGIN_BODY_LIMIT_BYTES = PASSWORD_BODY_LIMIT_BYTES + 256;
 export const CLEAR_PASSWORD_REMOTE_ACTIVE_MESSAGE =
   "清除密码前请先关闭 OpenTunnel 或自建反代，并从本机、局域网或 Tailscale 操作。";
-export type BrowserScope = { remoteEntry: "opentunnel" | "proxy"; remoteOrigin: string };
+export type BrowserScope = { remoteEntry: "opentunnel" | "proxy" | "lan"; remoteOrigin: string };
 
 export function isProxyIngressConfigured(
   env: Record<string, string | undefined> = process.env,
@@ -98,6 +98,13 @@ export function publicScope(h: Fields): BrowserScope | null {
   if (new URL(origin).host !== hostUrl.host) return null;
   if (entry === "proxy" && origin !== process.env.MEDIA_TRACK_PROXY_ORIGIN) return null;
   return { remoteEntry: entry === "opentunnel" ? entry : "proxy", remoteOrigin: origin };
+}
+
+/** Never fall back to LAN when a public origin is absent or invalid. */
+export function browserScope(h: Fields): BrowserScope | null {
+  if (isRemoteRequest(h)) return publicScope(h);
+  const origin = resolveRequestOriginOrNull(h);
+  return origin ? { remoteEntry: "lan", remoteOrigin: origin } : null;
 }
 
 export function sessionCookieName(h: Fields) {

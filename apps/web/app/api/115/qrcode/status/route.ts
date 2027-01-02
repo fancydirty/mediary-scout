@@ -1,10 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { Pan115QrLoginClient } from "@media-track/workflow";
+import { guardQrRead } from "../../../cloud-family/qrcode-auth";
 
 // One long-poll round per request: the upstream endpoint holds the
 // connection until the status changes or ~30s passes; the browser just
 // re-calls this route until a terminal status arrives.
 export async function GET(request: NextRequest): Promise<NextResponse> {
+  const denied = await guardQrRead(request);
+  if (denied) return denied;
   const uid = request.nextUrl.searchParams.get("uid") ?? "";
   const time = Number(request.nextUrl.searchParams.get("time") ?? "0");
   const sign = request.nextUrl.searchParams.get("sign") ?? "";

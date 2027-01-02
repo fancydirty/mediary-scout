@@ -1,4 +1,6 @@
 
+import { verifiedRemoteIngress, verifiedTailnet } from "./tailnet-media";
+
 /**
  * 登录限流（暴力破解防护）。单进程自托管，用进程内 Map 即可——无需 DB、天然可测。
  * 时钟以 `now` 参数注入，保证测试确定性。远程访问上线前这是登录入口的命门。
@@ -216,4 +218,26 @@ export function buildThrottleKey(headers: Headers, identity: string): string {
   const ip = boundedPart((cfIp || xff || "unknown").trim());
   const user = boundedPart(identity.trim());
   return `${user}|${ip}`;
+}
+
+/**
+ * 浏览器登录、当前密码校验与虚拟 Emby 登录共用的可信入口限流键：
+ * - 已验真 Tailscale 桥接（`verifiedTailnet`）单独使用 `tailscale` 桶；
+ * - 经进程内 `remote-ingress` 密码学印章验真的公网入口（`verifiedRemoteIngress`）：
+ *   OpenTunnel 使用经边缘剥离验真后注入的客户端 IP（缺省 `opentunnel`），自建反代使用 `proxy`；
+ * - 直连监听端口（`:3000`）：任何客户端伪造的 `x-forwarded-for`、`cf-connecting-ip`、
+ *   `x-forwarded-proto` 或未验真的 `x-mediary-remote` 均无进程内印章，统一收敛到共享的
+ *   `direct` 账户级预算桶，彻底杜绝直连轮换请求头绕过限流。
+ */
+export function buildBrowserThrottleKey(
+  headers: Pick<Headers, "get" | "has">,
+  identity = "",
+): string {
+  const user = boundedPart(identity.trim());
+  if (verifiedTailnet(headers)) return `${user}|tailscale`;
+  const ingress = verifiedRemoteIngress(headers);
+  if (ingress) {
+    return `${user}|${boundedPart(ingress.clientIp || ingress.entry)}`;
+  }
+  return `${user}|direct`;
 }

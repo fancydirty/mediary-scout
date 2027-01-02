@@ -446,7 +446,7 @@ it("R3.42 gives LAN, OpenTunnel and proxy owners the same host controls and enfo
     expect(await canManageNasUpdates()).toBe(false);
     await expect(actions.saveDailySweepTimesAction(["23:57"])).rejects.toThrow(/只读/);
     vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
-    expect((await change(post("/api/auth/password", { password: password + "2" }, sessions[1]))).status).toBe(200);
+    expect((await change(post("/api/auth/password", { password: password + "2", currentPassword: password }, sessions[1]))).status).toBe(200);
     for (const h of sessions.slice(1)) await denied(h);
     expect(await repo.getAccountSetting(account, "push_serverchan")).toBe("local-4");
     expect(await rt.getDailySweepTimes(repo)).toEqual(["04:00"]);

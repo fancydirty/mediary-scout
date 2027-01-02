@@ -1,14 +1,15 @@
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
-import { isCookieSecure, logoutSession } from "../../../../lib/workflow-runtime";
-import { isRemoteRequest, publicScope, sessionCookieName, singleCookie } from "../../../../lib/request-boundary";
+import { logoutSession } from "../../../../lib/workflow-runtime";
+import { browserScope, sessionCookieName, singleCookie } from "../../../../lib/request-boundary";
+import { setBrowserCookie } from "../browser-cookie";
 
 export async function POST(request: NextRequest) {
   await connection();
   const headers = { "Cache-Control": "private, no-store" };
   const h = request.headers;
-  const scope = publicScope(h);
-  if (!isSameOriginMutation(request) || (isRemoteRequest(h) && (!scope || h.get("origin") !== scope.remoteOrigin)))
+  const scope = browserScope(h);
+  if (!scope || !isSameOriginMutation(request) || (scope.remoteEntry !== "lan" && h.get("origin") !== scope.remoteOrigin))
     return NextResponse.json({ error: "请在当前影院内锁定浏览器。" }, { status: 403, headers });
   let expectedSessionKey: string | undefined;
   if (h.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json") {
@@ -32,10 +33,8 @@ export async function POST(request: NextRequest) {
   let outcome: "logged_out" | "mismatch" | void;
   try {
     outcome = expectedSessionKey !== undefined
-      ? await logoutSession(cookie, scope ?? undefined, expectedSessionKey)
-      : scope
-        ? await logoutSession(cookie, scope)
-        : await logoutSession(cookie);
+      ? await logoutSession(cookie, scope, expectedSessionKey)
+      : await logoutSession(cookie, scope);
   } catch {
     return NextResponse.json({ ok: false }, { status: 503, headers });
   }
@@ -43,6 +42,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: false, mismatch: true }, { status: 409, headers });
   }
   const response = NextResponse.json({ ok: true }, { headers });
-  response.cookies.set(name, "", { httpOnly: true, sameSite: "lax", secure: !!scope || isCookieSecure(request), path: "/", maxAge: 0 });
+  setBrowserCookie(response, request, null);
   return response;
 }
