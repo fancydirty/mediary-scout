@@ -1,5 +1,5 @@
 import { generateText, type LanguageModel } from "ai";
-import { createAgentModel, isUserVisibleWorkflowKind, resolveReleaseResolutionLabel, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
+import { buildSupplementalProwlarrQuery, createAgentModel, isUserVisibleWorkflowKind, ProwlarrResourceProvider, resolveReleaseResolutionLabel, type ConnectedStorage, type ResourceProvider, type ResourceSnapshot, type WorkflowRepository } from "@media-track/workflow";
 import { cueEpisodeCode, isCueEpisode, type CueLookupResult, type CueLookup, type CueMovieTarget } from "@media-track/workflow/sync";
 import { playbackMode } from "../playback-mode";
 import { createDetailSourceInventory, loadDetailEpisodeCopies } from "../library-catalog";
@@ -164,6 +164,11 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   const providers = [...new Set(drives.filter(usableCueDrive).map(d => d.provider))];
   if (!providers.length && !input.provider) return { status: "unconfigured", count: 0, sourceSetup: "connect_drive" };
   const settings = getAccountScopedSettings(accountId, repo);
+  const latinOriginal = identity.originalTitle && /[A-Za-z]/.test(identity.originalTitle)
+    ? identity.originalTitle
+    : undefined;
+  const prowlarrCfg = !input.provider && latinOriginal ? await getProwlarrConfig(settings) : undefined;
+  const hasProwlarr = Boolean(prowlarrCfg?.baseURL && prowlarrCfg?.apiKey) || input.provider instanceof ProwlarrResourceProvider;
   const provider = input.provider ?? await getWorkerResourceProvider(settings, providers, accountId, repo, {
     readOnly: true, signal,
     // A paired phone may query installed sources. Its public web tools run on
@@ -177,7 +182,12 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
     mediaContext: { tmdbId: target.tmdbId, mediaType: target.mediaType, ...(!isMovie ? { season: target.seasonNumber } : {}),
       ...(identity.year && identity.year > 0 ? { year: identity.year } : {}) },
   };
-  const snapshot = await provider.search({ ...query, keyword: identity.title });
+  const passOriginal = hasProwlarr ? latinOriginal : undefined;
+  const snapshot = await provider.search({
+    ...query,
+    keyword: identity.title,
+    ...(passOriginal ? { originalTitle: passOriginal } : {}),
+  });
   signal?.throwIfAborted();
   if (snapshot.provider === "unconfigured") {
     const { sourceSetup } = await inspectCueSources(repo, accountId, drives);
@@ -223,15 +233,19 @@ async function searchEvidence(input: LookupOptions, allDrives: readonly Connecte
   }
   async function reviewPrimary() {
     // Some indexers return a generic chart for localized queries. Retry the
-    // verified name on that route only, within the same semantic review budget.
+    // verified name on that route only when Prowlarr did not already supplement it
+    // concurrently in round 1 (e.g. non-Latin original titles), within the same budget.
     const original = identity.originalTitle;
-    if (!original || !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) {
+    const alreadySupplemented = passOriginal
+      ? buildSupplementalProwlarrQuery({ ...query, keyword: identity.title, originalTitle: passOriginal }) !== null
+      : false;
+    if (!original || alreadySupplemented || !snapshot.searches?.some(s => s.sourceId === "prowlarr" && ["found", "empty", "partial"].includes(s.status))) {
       return review(snapshot);
     }
     const first = await review(snapshot, 1);
     if (first.status === "found") return first;
     signal?.throwIfAborted();
-    const index = mediaProvider(discoverySources([], await getProwlarrConfig(settings)), ["magnet"], signal);
+    const index = mediaProvider(discoverySources([], prowlarrCfg ?? await getProwlarrConfig(settings)), ["magnet"], signal);
     const retry = await index?.search({ ...query, keyword: original });
     const deferred = (batchLimit - 1) * batchSize;
     if (snapshot.candidates.length > deferred) {

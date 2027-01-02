@@ -217,10 +217,10 @@ it("tries the verified original title only on a usable magnet route after a sema
     if (keyword === movie.title && type === "empty") return res.end("[]");
     if (keyword !== movie.title && type === "tail") return res.end("[]");
     if (keyword === movie.title && ["long", "tail"].includes(type)) return res.end(JSON.stringify(Array.from({ length: 243 }, (_, i) => ({
-      protocol: "torrent", title: type === "tail" && i === 200 ? "Studio Feature 2025" : "无关榜单 " + i,
+      protocol: "torrent", title: type === "tail" && i === 200 ? "氷の城壁 2025" : "无关榜单 " + i,
       infoHash: i.toString(16).padStart(40, "0"), indexerId: 1,
     }))));
-    res.end(JSON.stringify([{ protocol: "torrent", title: keyword === movie.title ? "无关热门榜" : "Studio Feature 2025",
+    res.end(JSON.stringify([{ protocol: "torrent", title: keyword === movie.title ? "无关热门榜" : "氷の城壁 2025",
       infoHash: "f".repeat(40), indexerId: 1 }]));
   });
   await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
@@ -231,7 +231,7 @@ it("tries the verified original title only on a usable magnet route after a sema
     vi.stubEnv("PROWLARR_API_KEY", "private-index");
     await drive("pan115");
     await drive("quark");
-    const target = { ...movie, originalTitle: "Studio Feature" };
+    const target = { ...movie, originalTitle: "氷の城壁" };
     await repo.upsertConnectedStorage({ accountId, id: "pp", provider: "pikpak", providerUid: "owner", createdAt,
       payload: { accessToken: "header." + Buffer.from('{"sub":"owner"}').toString("base64url") + ".test", refreshToken: "private-refresh" } });
     const pikpak = tools(["[]", "[1]"], [target], target, "pp");
@@ -256,7 +256,7 @@ it("tries the verified original title only on a usable magnet route after a sema
         expect(result).toMatchObject({ status: "found", count: 1 });
         expect(requested).toEqual(mode === "already" ? [movie.title] : [movie.title, target.originalTitle]);
       }
-      expect(JSON.stringify(result)).not.toMatch(/private-index|无关热门榜|Studio Feature/);
+      expect(JSON.stringify(result)).not.toMatch(/private-index|无关热门榜|氷の城壁/);
       expect(state.dispatch).not.toHaveBeenCalled();
     }), { numRuns: 10, examples: [["normal"], ["empty"], ["already"], ["auth"], ["download-only"], ["other-drive"]] });
     requested.length = 0;
@@ -298,6 +298,74 @@ it("tries the verified original title only on a usable magnet route after a sema
     await again.api.acquireSeries.execute!({ ...episode, mediaType: "tv", title: movie.title, reason: "补齐" }, call);
     expect(requested).toEqual([movie.title, target.originalTitle]);
     expect(state.dispatch).toHaveBeenCalledTimes(1);
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+  }
+});
+
+it("concurrently supplements a Latin verified original title in Prowlarr round 1 and interleaves it into batch 1 without duplicate retries (#398)", async () => {
+  const requested: string[] = [];
+  let type = "long";
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    if (req.headers["x-api-key"] !== "private-index") return res.writeHead(401).end();
+    if (url.pathname === "/api/v1/indexerstatus") return res.end("[]");
+    if (url.pathname !== "/api/v1/search") return res.writeHead(404).end();
+    const keyword = url.searchParams.get("query")!;
+    requested.push(keyword);
+    if (keyword === movie.title && ["long", "tail"].includes(type)) {
+      return res.end(JSON.stringify(Array.from({ length: 243 }, (_, i) => ({
+        protocol: "torrent",
+        title: type === "tail" && i === 200 ? "Studio Feature 2025" : "无关榜单 " + i,
+        infoHash: (i + 1).toString(16).padStart(40, "0"),
+        indexerId: 1,
+      }))));
+    }
+    if (type === "tail" || type === "miss") return res.end("[]");
+    res.end(JSON.stringify([{
+      protocol: "torrent",
+      title: "Studio Feature 2025 2160p",
+      infoHash: "f".repeat(40),
+      indexerId: 1,
+    }]));
+  });
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const socket = upstream.address();
+    if (!socket || typeof socket === "string") throw new Error("No fixture socket");
+    vi.stubEnv("PROWLARR_BASE_URL", "http://127.0.0.1:" + socket.port);
+    vi.stubEnv("PROWLARR_API_KEY", "private-index");
+    await drive("pan115");
+    const target = { ...movie, originalTitle: "Studio: Feature" };
+
+    // 1. Even with 243 unrelated chart rows on the CJK query, 1:1 interleave puts the English hit at position #2 (batch 1)!
+    const firstRound = tools("[2]", [target], target, "pan115");
+    const found = await firstRound.lookup();
+    expect(found).toMatchObject({ status: "found", count: 1, fourKCount: 1, partial: true });
+    expect([...requested].sort()).toEqual([movie.title, "Studio Feature"].sort());
+    expect(firstRound.model.doGenerateCalls).toHaveLength(1);
+    expect(JSON.stringify(firstRound.model.doGenerateCalls[0]?.prompt)).toContain("Studio Feature 2025 2160p");
+
+    // 2. When supplemental returns [] and match sits at index 200, all 3 batches run without firing a duplicate 3rd search!
+    requested.length = 0;
+    type = "tail";
+    const tail = tools(["[]", "[]", "[1]"], [target], target, "pan115");
+    expect(await tail.lookup()).toMatchObject({ status: "found", count: 1 });
+    expect(tail.model.doGenerateCalls).toHaveLength(3);
+    expect(requested).toHaveLength(2);
+    expect([...requested].sort()).toEqual([movie.title, "Studio Feature"].sort());
+
+    // 3. Without Prowlarr configured, provider.search never receives a stray originalTitle property
+    vi.stubEnv("PROWLARR_BASE_URL", undefined);
+    vi.stubEnv("PROWLARR_API_KEY", undefined);
+    const fake = state.provider = new FakeResourceProvider({ keywordResults: { [movie.title]: [{ title: "独立样片 2025" }] } });
+    const spy = vi.spyOn(fake, "search");
+    expect(await tools("[1]", [target], target, "pan115").lookup()).toMatchObject({ status: "found", count: 1 });
+    expect(spy).toHaveBeenCalledExactlyOnceWith({
+      keyword: movie.title,
+      mediaContext: { tmdbId: 42, mediaType: "movie", year: 2025 },
+    });
   } finally {
     upstream.closeAllConnections();
     await new Promise<void>(resolve => upstream.close(() => resolve()));

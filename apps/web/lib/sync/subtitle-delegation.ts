@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  createSubtitleProviderFromConfig, ingestAssrtSubtitlePackage, MAX_LOCAL_SUBTITLES_PER_EPISODE,
-  MAX_ZIP_TOTAL_EXTRACTED_BYTES, prepareLocalSubtitleFile, resolveSubtitleTargetForFile, saveLocalSubtitleFile, verifyConnectorSubtitleTicket,
+  createSubtitleProviderFromConfig, ingestAssrtSubtitlePackage, isSubtitleRateLimitError, MAX_LOCAL_SUBTITLES_PER_EPISODE,
+  MAX_ZIP_TOTAL_EXTRACTED_BYTES, prepareLocalSubtitleFile, resolveSubtitleTargetForFile, saveLocalSubtitleFile, subtitleSearchIssue, verifyConnectorSubtitleTicket,
   type AssrtCandidate, type LocalSubtitleWrite, type SubtitleProviderConfig, type WorkflowRepository,
 } from "@media-track/workflow";
 import {
@@ -593,7 +593,8 @@ export class SubtitleHostBroker {
             if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
             if (error instanceof SyncHttpError || error instanceof Error && ["Offline", "SyncDeviceEvictedError",
               "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
-            await publish({ status: "error", code: "source_failed" }, []);
+            const rateLimited = isSubtitleRateLimitError(error) || subtitleSearchIssue(error) === "rate_limited";
+            await publish({ status: "error", code: rateLimited ? "rate_limited" : "source_failed" }, []);
           }
           return;
         }
@@ -635,7 +636,14 @@ export class SubtitleHostBroker {
             if (bounded.aborted || error instanceof CinemaError && error.code === "partition_changed") return;
             if (error instanceof SyncHttpError && error.status !== 404 || error instanceof Error &&
                 ["Offline", "SyncDeviceEvictedError", "SyncVaultResetError", "SyncPaymentRequiredError"].includes(error.name)) throw error;
-            staged = { kind: "error", result: { status: "error", code: query.op === "upload" ? "invalid_file" : "source_failed" } };
+            const rateLimited = isSubtitleRateLimitError(error) || subtitleSearchIssue(error) === "rate_limited";
+            staged = {
+              kind: "error",
+              result: {
+                status: "error",
+                code: query.op === "upload" ? "invalid_file" : rateLimited ? "rate_limited" : "source_failed",
+              },
+            };
           }
           if (bounded.aborted) return;
           await runLocked(async locked => {
@@ -720,7 +728,7 @@ export class SubtitleHostBroker {
       allowedSeasons: [q.seasonNumber], defaultSeasonNumber: q.seasonNumber, matchEpisodeCodes: [q.episodeCode],
       preferredLanguage: hit.query.preference, release: hit.query.release,
     });
-    if (!result.versions.length) return publish({status:"error",code:"invalid_file"}, []);
+    if (!result.versions.length) return publish({ status: "error", code: result.rateLimited ? "rate_limited" : "invalid_file" }, []);
     const secrets = subtitleSecrets(cfg, [hit.candidate]);
     const entries: CachedEntry[] = [];
     const candidates = result.versions.map(v => {
@@ -803,7 +811,7 @@ export class SubtitleHostBroker {
         saveFile: save,
       });
     }
-    if (!files.size) return { kind: "error", result: { status: "error", code: "invalid_file" } };
+    if (!files.size) return { kind: "error", result: { status: "error", code: isSubtitleRateLimitError(staged?.error) ? "rate_limited" : "invalid_file" } };
     if (!valid() || signal.aborted) throw changed();
     return {
       kind: "staged",

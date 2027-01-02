@@ -719,8 +719,12 @@ describe("probeModelToolCapability", () => {
     [JSON.stringify({ error: { code: 1308 } }), "服务商余额或配额不足（HTTP 429）：[1308]", 1],
     [JSON.stringify({ error: { code: "1309", message: "套餐已到期" } }), "服务商余额或配额不足（HTTP 429）：[1309] 套餐已到期", 1],
     [JSON.stringify({ error: { type: "insufficient_quota", message: "Current plan exhausted" } }), "服务商余额或配额不足（HTTP 429）：[insufficient_quota] Current plan exhausted", 1],
+    ["You exceeded your current quota, please check your plan and billing details.", "服务商余额或配额不足（HTTP 429）：You exceeded your current quota, please check your plan and billing details.", 1],
+    ["Your credit balance is too low to access the API.", "服务商余额或配额不足（HTTP 429）：Your credit balance is too low to access the API.", 1],
+    ["预扣费额度失败: 令牌额度已用尽", "服务商余额或配额不足（HTTP 429）：预扣费额度失败: 令牌额度已用尽", 1],
     ["请升级套餐：已达到使用上限", "服务商余额或配额不足（HTTP 429）：请升级套餐：已达到使用上限", 1],
     ["已达到每分钟使用上限", "触发服务商限流（HTTP 429）：已达到每分钟使用上限", 3],
+    ["已达到每分钟令牌额度限制", "触发服务商限流（HTTP 429）：已达到每分钟令牌额度限制", 3],
     ["Quota exceeded; resets in 30 seconds", "触发服务商限流（HTTP 429）：Quota exceeded; resets in 30 seconds", 3],
     ["  Too many   requests for sk-test-probe  ", "触发服务商限流（HTTP 429）：Too many requests for [已隐藏]", 3],
     ["", "触发服务商限流或余额/配额不足（HTTP 429），请检查配额或稍后重试。", 3],
@@ -759,6 +763,38 @@ describe("probeModelToolCapability", () => {
     });
     expect(result).toMatchObject({ ok: false, reason: "http_429", summary: "触发服务商限流（HTTP 429）：Too many requests" });
     expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("diagnoses HTTP 402 Payment Required / Insufficient Balance without retrying and redacts secrets (#355)", async () => {
+    const fetch402 = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({ error: { message: "Insufficient Balance for sk-secret-402", type: "invalid_request_error" } }),
+        { status: 402 },
+      ),
+    );
+    const res = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "deepseek-chat",
+      apiKey: "sk-secret-402",
+      fetchImpl: fetch402,
+    });
+    expect(fetch402).toHaveBeenCalledOnce();
+    expect(res).toMatchObject({
+      ok: false,
+      reason: "http_402",
+      summary: "模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道：[invalid_request_error] Insufficient Balance for [已隐藏]",
+    });
+
+    const empty402 = await probeModelToolCapability({
+      baseURL: "https://probe.example.com/v1",
+      modelId: "deepseek-chat",
+      fetchImpl: async () => new Response("", { status: 402 }),
+    });
+    expect(empty402).toMatchObject({
+      ok: false,
+      reason: "http_402",
+      summary: "模型服务商余额或配额不足（HTTP 402），请充值或更换模型渠道。",
+    });
   });
 
   it("detects HTTP 200 { error } fake-success gateway envelopes", async () => {

@@ -4,6 +4,7 @@ import type { PersistedWorkflowRunSnapshot, PersistWorkflowRunSnapshotInput } fr
 import { QuarkAuthError } from "../src/quark-cookie-client.js";
 import { attachStagingLeaks } from "../src/acquisition-v2/directory-lifecycle.js";
 import { FREE_LLM_PRESET } from "../src/agent-model.js";
+import { LLM_QUOTA_GUIDANCE } from "../src/agent-error.js";
 import {
   FREE_LLM_MODEL_GONE_LINE,
   FREE_LLM_POOL_FAILURE_LINE,
@@ -637,5 +638,46 @@ describe("summarizeErrorForNotification — bare secret names", () => {
     expect(summarizeErrorForNotification("x token=abcdefghijkl y")).toBe("x token=*** y");
     expect(summarizeErrorForNotification("cookie: UID=12345678_abc")).not.toContain("12345678_abc");
     expect(summarizeErrorForNotification("key=ab")).toBe("key=ab");
+  });
+});
+
+describe("handleWorkflowRunFailure — LLM HTTP 402 / insufficient_quota (#355)", () => {
+  const now = () => "2026-10-01T00:00:00.000Z";
+
+  it("free preset + HTTP 402 fails immediately without auto-requeue and uses FREE_LLM_POOL_FAILURE_LINE", async () => {
+    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out = await handleWorkflowRunFailure({
+      claimed: snapshot(),
+      error: Object.assign(new Error("Insufficient credits"), { statusCode: 402 }),
+      repository: { saveWorkflowRunSnapshot: save },
+      now,
+      llmConfig: { ...FREE_LLM_PRESET },
+    });
+    expect(out.status).toBe("failed");
+    expect(save.mock.calls[0]![0].workflowRun.autoRequeueCount).toBeUndefined();
+    const report = save.mock.calls[0]![0].notifications[0]?.report;
+    expect(report?.lines[0]).toBe(FREE_LLM_POOL_FAILURE_LINE);
+  });
+
+  it("BYO model + HTTP 402 or 429 insufficient_quota fails immediately without auto-requeue and surfaces LLM_QUOTA_GUIDANCE", async () => {
+    for (const err of [
+      Object.assign(new Error("Insufficient Balance"), { statusCode: 402 }),
+      Object.assign(new Error("You exceeded your current quota [insufficient_quota]"), { statusCode: 429 }),
+    ]) {
+      const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+      const out = await handleWorkflowRunFailure({
+        claimed: snapshot(),
+        error: err,
+        repository: { saveWorkflowRunSnapshot: save },
+        now,
+        llmConfig: { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
+      });
+      expect(out.status).toBe("failed");
+      expect(out.errorMessage).toBe(LLM_QUOTA_GUIDANCE);
+      expect(save.mock.calls[0]![0].workflowRun.autoRequeueCount).toBeUndefined();
+      const report = save.mock.calls[0]![0].notifications[0]?.report;
+      expect(report?.lines[0]).toBe("获取失败");
+      expect(report?.lines[1]).toBe(LLM_QUOTA_GUIDANCE);
+    }
   });
 });

@@ -3,7 +3,7 @@ import { withSubtitleReceipt } from "../../../../lib/subtitle-receipt";
 import { subtitleSearchResponse } from "../../../../lib/subtitle-stream";
 import { displayHit, subtitleSecrets } from "../../../../lib/sync/subtitle-delegation";
 import {
-  exactSubtitleTarget, localSubtitleConfig, searchSubtitleSources, subtitleCapabilities, subtitleError, subtitleTracks,
+  exactSubtitleTarget, localSubtitleConfig, searchSubtitleSources, subtitleCapabilities, subtitleError, subtitleMessages, subtitleTracks,
 } from "../../../../lib/subtitle-service";
 import { managedFor, mediaSignal, subtitleRoot, wakeProgressSync } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
@@ -15,7 +15,10 @@ import {
   XUNLEI_SYNTHETIC_MIN_ID,
   XUNLEI_SYNTHETIC_MAX_ID,
   createSubtitleProviderFromConfig,
+  describeSubtitleDownloadError,
   ingestAssrtSubtitlePackage,
+  isSubtitleRateLimitError,
+  SubtitleSourceHttpError,
   type AssrtCandidate,
   type SubtitleCandidateSource,
 } from "@media-track/workflow";
@@ -287,9 +290,16 @@ export async function POST(request: NextRequest) {
           !secrets.some(s => s && fileName.includes(s)) ? fileName : "外挂字幕." + fileName.split(".").pop(),
       };
       if (inspecting) {
-        const { versions } = await ingestAssrtSubtitlePackage({ ...options, inspectOnly: true });
-        if (!versions.length) return subtitleError("invalid_file");
-        const candidates = versions.map(v => {
+        const inspected = await ingestAssrtSubtitlePackage({ ...options, inspectOnly: true });
+        if (!inspected.versions.length) {
+          return inspected.rateLimited
+            ? NextResponse.json(
+                { ok: false, code: "rate_limited", error: inspected.error ?? subtitleMessages.rate_limited },
+                { status: 429, headers: SUBTITLE_NO_STORE },
+              )
+            : subtitleError("invalid_file");
+        }
+        const candidates = inspected.versions.map(v => {
           const { ref: _ref, ...meta } = displayHit("", { id: candidateId, source, title: v.fileName, lang: v.language }, secrets, hints);
           return { ...meta, version: v.id, id: candidateId, ...(externalId ? { externalId } : {}) };
         });
@@ -300,6 +310,21 @@ export async function POST(request: NextRequest) {
       const rawMsg = err instanceof Error ? err.message : "";
       if (rawMsg.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")) {
         return subtitleError("invalid_file");
+      }
+      if (
+        isSubtitleRateLimitError(err) ||
+        (err instanceof SubtitleSourceHttpError && (err.status === 429 || err.status === 493))
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            code: "rate_limited",
+            error: isSubtitleRateLimitError(err)
+              ? describeSubtitleDownloadError(err, source)
+              : subtitleMessages.rate_limited,
+          },
+          { status: 429, headers: SUBTITLE_NO_STORE },
+        );
       }
       return NextResponse.json(
         { ok: false, error: "导入字幕失败，请稍后重试" },
@@ -323,9 +348,15 @@ export async function POST(request: NextRequest) {
     } catch {
       subtitlesPayload = undefined;
     }
-    const friendlyError = result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT")
+    const rateLimited = isSubtitleRateLimitError(result.error);
+    const invalidContent = Boolean(result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT"));
+    const friendlyError = invalidContent
       ? "这份字幕没有匹配的剧集或有效台词，请换一份。"
-      : result.error ? "该版本暂时无法导入，请重新查看版本或改选其他字幕。" : undefined;
+      : rateLimited
+        ? result.error
+        : result.error
+          ? "该版本暂时无法导入，请重新查看版本或改选其他字幕。"
+          : undefined;
     return NextResponse.json(
       {
         ok: result.status === "succeeded",
@@ -337,11 +368,11 @@ export async function POST(request: NextRequest) {
         skippedCount: result.skippedCount,
         episodes: result.episodes,
         ...(result.warning ? { warning: result.warning } : {}),
-        ...(result.error?.startsWith("LOCAL_SUBTITLE_INVALID_CONTENT") ? { code: "invalid_file" } : {}),
+        ...(invalidContent ? { code: "invalid_file" } : rateLimited ? { code: "rate_limited" } : {}),
         ...(friendlyError ? { error: friendlyError } : {}),
         ...(subtitlesPayload !== undefined ? { subtitles: subtitlesPayload } : {}),
       },
-      { status: result.status === "succeeded" ? 200 : 422, headers: SUBTITLE_NO_STORE },
+      { status: result.status === "succeeded" ? 200 : rateLimited ? 429 : 422, headers: SUBTITLE_NO_STORE },
     );
   });
 }

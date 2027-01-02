@@ -278,7 +278,7 @@ describe("runAcquisitionV2 — Jev prefilter wiring", () => {
       }),
     };
   }
-  function viewThenSearchThenReportModel() {
+  function viewThenSearchThenReportModel(keyword = "铁拳教育 全集") {
     let i = 0;
     const tool = (name: string, input: unknown) => ({
       content: [{ type: "tool-call" as const, toolCallId: `c${i}`, toolName: name, input: JSON.stringify(input) }],
@@ -288,7 +288,7 @@ describe("runAcquisitionV2 — Jev prefilter wiring", () => {
       doGenerate: async () => {
         i += 1;
         if (i === 1) return tool("viewResourceSnapshot", {});
-        if (i === 2) return tool("searchResources", { keyword: "铁拳教育 全集" });
+        if (i === 2) return tool("searchResources", { keyword });
         if (i === 3) return tool("reportNoCoverage", { reason: "test" });
         return { content: [{ type: "text" as const, text: "done" }], finishReason: { unified: "stop" as const, raw: "stop" as const }, usage: USAGE, warnings: [] };
       },
@@ -366,5 +366,81 @@ describe("runAcquisitionV2 — Jev prefilter wiring", () => {
       expect(call.target).toEqual({ kind: "movie", title: "沙丘", aliases: ["Dune"] });
       expect("year" in call.target).toBe(false);
     }
+  });
+
+  it("threads distinct originalTitle to provider.search, Jev target aliases, and sandbox titleTerms (#398)", async () => {
+    const seenJudge: JevJudgeInput[] = [];
+    const seenSearch: Array<{ keyword: string; originalTitle?: string }> = [];
+    const jevJudge: JevJudge = {
+      judgeCandidates: async (input) => {
+        seenJudge.push(input);
+        // Simulate low judge score on pure English title — JevPrefilterProvider's
+        // verbatim title/alias floor must rescue it because originalTitle joined aliases!
+        return {
+          scores: Object.fromEntries(input.candidates.map((c) => [c.id, 0.1])),
+          model: "m",
+        };
+      },
+    };
+    const provider: ResourceProvider = {
+      search: async (input) => {
+        seenSearch.push({
+          keyword: input.keyword,
+          ...(input.originalTitle ? { originalTitle: input.originalTitle } : {}),
+        });
+        return {
+          id: `snap_${input.keyword}`,
+          provider: "prowlarr",
+          keyword: input.keyword,
+          createdAt: "2026-09-19T00:00:00.000Z",
+          candidates: [
+            {
+              id: `c_${input.keyword}`,
+              snapshotId: `snap_${input.keyword}`,
+              index: 0,
+              title: "Oppenheimer.2023.2160p.UHD.BluRay.x265",
+              type: "magnet",
+              source: "1337x",
+              providerPayload: { url: "magnet:?xt=urn:btih:" + "a".repeat(40) },
+            },
+          ],
+        };
+      },
+    };
+    // Agent searches directly by English originalTitle even though aliases was []
+    const searchByOriginalModel = viewThenSearchThenReportModel("Oppenheimer 2160p");
+
+    const result = await runAcquisitionV2({
+      provider,
+      executor: new FakeStorageExecutor({ directories: { staging: [], movie: [] } }),
+      model: searchByOriginalModel,
+      workflowRunId: "run-orig-398",
+      target: {
+        kind: "movie",
+        title: "奥本海默",
+        originalTitle: "Oppenheimer",
+        aliases: [],
+        year: 2023,
+        qualityPreference: "4K",
+      },
+      stagingDirectoryId: "staging",
+      targetMovieDirectoryId: "movie",
+      jevJudge,
+    });
+
+    // TaskSandbox strips resolution noise ("2160p") while accepting originalTitle ("Oppenheimer") via titleTerms
+    expect(seenSearch).toEqual([
+      { keyword: "奥本海默", originalTitle: "Oppenheimer" },
+      { keyword: "Oppenheimer", originalTitle: "Oppenheimer" },
+    ]);
+    expect(seenJudge[0]!.target).toEqual({
+      kind: "movie",
+      title: "奥本海默",
+      aliases: ["Oppenheimer"],
+      year: 2023,
+    });
+    // English candidate survived Jev prefilter via floored originalTitle alias instead of being dropped!
+    expect(result.outcome.resourceSnapshots[0]!.candidates).toHaveLength(1);
+    expect(result.outcome.resourceSnapshots[0]!.prefilter?.dropped).toEqual([]);
   });
 });

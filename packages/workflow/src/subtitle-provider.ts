@@ -17,7 +17,7 @@ export class SubtitleSourceHttpError extends Error {
   constructor(readonly status: number) { super("Subtitle source HTTP " + status); }
 }
 export function subtitleSearchIssue(error: unknown): SubtitleSearchIssue {
-  if (error instanceof SubtitleSourceHttpError && error.status === 429) return "rate_limited";
+  if (error instanceof SubtitleSourceHttpError && (error.status === 429 || error.status === 493)) return "rate_limited";
   if (error instanceof Error && error.name === "TimeoutError" ||
       error instanceof SubtitleSourceHttpError && (error.status === 408 || error.status === 504)) return "timeout";
   return "source_failed";

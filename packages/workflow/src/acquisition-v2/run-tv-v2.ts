@@ -110,6 +110,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     workflowRunId: request.workflowRunId,
     title: {
       name: request.title.title,
+      ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
       year: request.title.year ?? 0,
       aliases: request.title.aliases ?? [],
       tmdbId: request.title.tmdbId,

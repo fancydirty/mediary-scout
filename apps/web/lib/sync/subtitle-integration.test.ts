@@ -858,3 +858,119 @@ it("P1 deduplicates a search completed by poke right before a concurrent sync cy
   await syncTick;
   expect(requests.filter(r => r.path === "/subtitles/search")).toHaveLength(1);
 }, 15000);
+
+it("surfaces HTTP 429 rate_limited and Chinese Assrt 493 message on both host route and viewer delegation (#399)", async () => {
+  const builtinHttp = (process as unknown as { getBuiltinModule(id: "node:http"): typeof import("node:http") }).getBuiltinModule("node:http");
+  const { EventEmitter } = await import("node:events");
+  const { home, viewer } = await family();
+  const workflow = await import("@media-track/workflow");
+  const { installationNonce } = await import("@media-track/workflow/sync");
+  await home.repo.setSetting("assrt_token", "test-assrt");
+  await home.s.action({ op: "sync" });
+  await viewer.s.action({ op: "check" });
+
+  const searchSpy = vi.spyOn(workflow.AssrtSubtitleProvider.prototype, "search").mockResolvedValue([
+    { id: 900123, title: "RateLimited.2026.zip", lang: "简英双语", versions: 2 },
+  ]);
+  const detailSpy = vi.spyOn(workflow.AssrtSubtitleProvider.prototype, "detail").mockResolvedValue([
+    { filename: "RateLimited.2026.zip", url: "http://file0.assrt.net/download/900123/RateLimited.2026.zip" },
+  ]);
+  const origRequest = builtinHttp.request;
+  const httpSpy = vi.spyOn(builtinHttp, "request").mockImplementation(((...args: Parameters<typeof origRequest>) => {
+    const first = args[0];
+    const targetHost =
+      first instanceof URL
+        ? first.hostname
+        : typeof first === "string"
+          ? new URL(first).hostname
+          : (first as { hostname?: string; host?: string })?.hostname ?? "";
+    if (targetHost === "file0.assrt.net") {
+      const cb = args.find((a): a is (res: import("node:http").IncomingMessage) => void => typeof a === "function");
+      const reqEmitter = Object.assign(new EventEmitter(), {
+        end() {
+          queueMicrotask(() => {
+            const resEmitter = Object.assign(new EventEmitter(), {
+              statusCode: 493,
+              headers: { "retry-after": "60" },
+              destroy() {},
+            }) as unknown as import("node:http").IncomingMessage;
+            cb?.(resEmitter);
+          });
+        },
+        destroy() {},
+      }) as unknown as import("node:http").ClientRequest;
+      return reqEmitter;
+    }
+    return origRequest(...args);
+  }) as typeof origRequest);
+
+  try {
+    workflow.resetAssrtDownloadThrottleForTests();
+    // 1. Direct host mode POST /api/subtitles/assrt (both op="versions" and import) preserves Chinese 493 message + 429 rate_limited
+    active = home.repo;
+    const hostInspectRes = await select(
+      new NextRequest(url + "/assrt", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...movie, candidateId: 900123, source: "assrt", op: "versions" }),
+      }),
+    );
+    expect(hostInspectRes.status).toBe(429);
+    expect(await hostInspectRes.json()).toMatchObject({
+      ok: false,
+      code: "rate_limited",
+      error: workflow.ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE,
+    });
+
+    workflow.resetAssrtDownloadThrottleForTests();
+    const hostImportRes = await select(
+      new NextRequest(url + "/assrt", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...movie, candidateId: 900123, source: "assrt" }),
+      }),
+    );
+    expect(hostImportRes.status).toBe(429);
+    expect(await hostImportRes.json()).toMatchObject({
+      ok: false,
+      code: "rate_limited",
+      error: workflow.ASSRT_DOWNLOAD_RATE_LIMIT_MESSAGE,
+    });
+
+    // 2. Viewer delegation mode: versions / import encountering Assrt ZIP HTTP 493 returns 429 rate_limited (not invalid_file!)
+    active = viewer.repo;
+    const searchRes = await search(
+      new NextRequest(url + "/assrt?mediaType=movie&tmdbId=42&q=RateLimited", { headers }),
+    );
+    const { candidates } = await searchRes.json();
+    expect(candidates).toHaveLength(1);
+    const ref = candidates[0].ref;
+
+    workflow.resetAssrtDownloadThrottleForTests();
+    const viewerVersions = await select(
+      new NextRequest(url + "/assrt", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...movie, ref, op: "versions" }),
+      }),
+    );
+    expect(viewerVersions.status).toBe(429);
+    expect(await viewerVersions.json()).toMatchObject({ ok: false, code: "rate_limited" });
+
+    workflow.resetAssrtDownloadThrottleForTests();
+    const viewerImport = await select(
+      new NextRequest(url + "/assrt", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json", "X-Mediary-Subtitle-Request": installationNonce() },
+        body: JSON.stringify({ ...movie, ref }),
+      }),
+    );
+    expect(viewerImport.status).toBe(429);
+    expect(await viewerImport.json()).toMatchObject({ ok: false, code: "rate_limited" });
+  } finally {
+    workflow.resetAssrtDownloadThrottleForTests();
+    httpSpy.mockRestore();
+    searchSpy.mockRestore();
+    detailSpy.mockRestore();
+  }
+}, 15000);

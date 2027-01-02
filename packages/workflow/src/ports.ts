@@ -27,6 +27,7 @@ export interface ResourceSearchInput {
   mediaContext?: VerifiedMediaContext;
   episode?: number;
   web?: WebResourceQuery;
+  originalTitle?: string;
 }
 
 export interface MetadataProvider {
