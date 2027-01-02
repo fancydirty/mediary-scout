@@ -14,7 +14,10 @@ import {
   type TrackedSeason,
   type VerifiedFile,
 } from "../src/index.js";
-import { runType2InitializationV2AndPersist } from "../src/runner-v2.js";
+import {
+  runReplaceRequestV2AndPersist,
+  runType2InitializationV2AndPersist,
+} from "../src/runner-v2.js";
 
 const USAGE = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
@@ -1237,5 +1240,572 @@ describe("runner-v2 & movie-workflow-v2 — Agent episode & subtitle bindings (�
         quality: "4K",
       }),
     ]);
+  });
+
+  it("isolates verified reportReplacement.fileIds from protected old episodes on bare-code TV replacements (single-drive & same-drive multi-drive)", async () => {
+    const tvTitle: MediaTitle = {
+      id: "tmdb_tv_9595",
+      tmdbId: 9595,
+      type: "tv",
+      title: "剧集换源测试",
+      originalTitle: "TV Replace Show",
+      year: 2026,
+      aliases: ["TV Replace"],
+    };
+    const baseSeason: TrackedSeason = {
+      id: "tmdb_tv_9595_s1",
+      mediaTitleId: tvTitle.id,
+      seasonNumber: 1,
+      status: "completed",
+      qualityPreference: "4K",
+      storageDirectoryId: "",
+      totalEpisodes: 24,
+      latestAiredEpisode: 24,
+      latestAiredSource: "metadata",
+    };
+
+    // 1. Single-drive TV replacement: old13 (2 GB 1080p) + new13 (5 GB 2160p) in Season 01, S01E24 not_found
+    const singleRepo = new InMemoryWorkflowRepository();
+    const singleExec = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_2_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "new13",
+              providerFileId: "new13",
+              storageDirectoryId: "",
+              name: "Show.S01E13.2160p.mkv",
+              sizeBytes: 5_000_000_000,
+              episodeCode: "S01E13",
+            },
+          ],
+        },
+      },
+    });
+    const showDir = await singleExec.createDirectory({
+      name: "剧集换源测试 (2026) {tmdb-9595}",
+      parentId: "115_tv",
+    });
+    const seasonDir = await singleExec.createDirectory({ name: "Season 01", parentId: showDir });
+    singleExec.seedDirectoryFiles(seasonDir, [
+      {
+        id: "old13",
+        providerFileId: "old13",
+        storageDirectoryId: seasonDir,
+        name: "Show.S01E13.1080p.mkv",
+        sizeBytes: 2_000_000_000,
+        episodeCode: "S01E13",
+      },
+      {
+        id: "old24",
+        providerFileId: "old24",
+        storageDirectoryId: seasonDir,
+        name: "Show.S01E24.1080p.mkv",
+        sizeBytes: 1_800_000_000,
+        episodeCode: "S01E24",
+      },
+    ]);
+    const singleSeason = { ...baseSeason, storageDirectoryId: seasonDir };
+    const seedEpisodes = createEpisodeStates({
+      trackedSeasonId: singleSeason.id,
+      seasonNumber: 1,
+      totalEpisodes: 24,
+      latestAiredEpisode: 24,
+    }).map((ep) => {
+      if (ep.episodeCode === "S01E13") return { ...ep, obtained: true, verifiedFileIds: ["old13"] };
+      if (ep.episodeCode === "S01E24") return { ...ep, obtained: true, verifiedFileIds: ["old24"] };
+      return { ...ep, obtained: true, verifiedFileIds: [`old_${ep.episodeCode}`] };
+    });
+    await singleRepo.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: tvTitle,
+      season: singleSeason,
+      workflowRun: {
+        id: "run_tv9595_seed",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: singleSeason.id,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:00:00.000Z",
+        auditEvents: [],
+      },
+      episodes: seedEpisodes,
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    await singleRepo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: singleSeason.id,
+        episodeCode: "S01E13",
+        storageId: "cs_115",
+        fileIds: ["old13"],
+        sizeBytes: 2_000_000_000,
+        quality: "1080P",
+        runId: "run_tv9595_seed",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "legacy",
+      },
+      {
+        trackedSeasonId: singleSeason.id,
+        episodeCode: "S01E24",
+        storageId: "cs_115",
+        fileIds: ["old24"],
+        sizeBytes: 1_800_000_000,
+        quality: "1080P",
+        runId: "run_tv9595_seed",
+        recordedAt: "2026-12-01T00:00:00.000Z",
+        bindingSource: "legacy",
+      },
+    ]);
+
+    let sStep = 0;
+    const singleTvReplaceModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        sStep += 1;
+        if (sStep === 1) {
+          return toolCallResponse("tr1", "rejectCurrentSource", {
+            rejections: [
+              { episode: "S01E13", fileIds: ["old13"] },
+              { episode: "S01E24", fileIds: ["old24"] },
+            ],
+            reason: "画面发蓝，换4K版",
+          });
+        }
+        if (sStep === 2) return toolCallResponse("tr2", "searchResources", { keyword: "剧集换源测试 13" });
+        if (sStep === 3) return toolCallResponse("tr3", "transferCandidate", { snapshotId: "s2", candidateId: "s2-1" });
+        if (sStep === 4) return toolCallResponse("tr4", "moveToSeason", { moves: [{ season: 1, fileIds: ["new13"] }] });
+        if (sStep === 5) return toolCallResponse("tr5", "markObtained", { codes: ["S01E13"] });
+        if (sStep === 6) {
+          return toolCallResponse("tr6", "reportReplacement", {
+            results: [
+              { episode: "S01E13", outcome: "replaced", candidateId: "s2-1", fileIds: ["new13"], note: "已换4K版" },
+              { episode: "S01E24", outcome: "not_found", note: "暂无4K版" },
+            ],
+          });
+        }
+        if (sStep === 7) return toolCallResponse("tr7", "discardStaging", {});
+        if (sStep === 8) return toolCallResponse("tr8", "finish", {});
+        return stopResponse();
+      },
+    });
+
+    await runReplaceRequestV2AndPersist({
+      title: tvTitle,
+      seasons: [{ season: singleSeason, episodes: seedEpisodes }],
+      lockSeasonNumber: 1,
+      lockAuditEvents: [],
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({
+        keywordResults: { "剧集换源测试 13": [{ title: "剧集换源测试 S01E13 2160p 4K" }] },
+      }),
+      storage: singleExec,
+      storageProvider: "pan115",
+      agentMemory: false,
+      model: singleTvReplaceModel,
+      repository: singleRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      userRequest: {
+        requestedEpisodes: ["S01E13", "S01E24"],
+        prompt: {
+          messages: [{ body: "13、24 换4K", episodeTags: ["S01E13", "S01E24"], createdAt: "2026-12-07T00:00:00.000Z" }],
+          rejected: [],
+          pending: [],
+        },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      workflowRun: { id: "run_tv9595_replace", startedAt: "2026-12-07T00:01:00.000Z", finishedAt: null },
+      now: () => "2026-12-07T00:01:00.000Z",
+    });
+
+    const diskIds = (await singleExec.listTree({ directoryId: seasonDir })).map((f) => f.providerFileId);
+    expect(diskIds).toEqual(expect.arrayContaining(["old13", "old24", "new13"]));
+
+    const singleState = await singleRepo.getTrackedSeasonState(singleSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    const ep13State = singleState?.episodes.find((e) => e.episodeCode === "S01E13");
+    const ep24State = singleState?.episodes.find((e) => e.episodeCode === "S01E24");
+    const ep01State = singleState?.episodes.find((e) => e.episodeCode === "S01E01");
+    expect(ep13State?.verifiedFileIds).toEqual(["new13"]);
+    expect(ep24State?.verifiedFileIds).toEqual(["old24"]);
+    expect(ep01State?.verifiedFileIds).toEqual(["old_S01E01"]);
+
+    const copiesByCode = new Map(
+      (await singleRepo.listEpisodeCopies(singleSeason.id)).map((c) => [c.episodeCode, c]),
+    );
+    expect(copiesByCode.get("S01E13")).toMatchObject({
+      storageId: "cs_115",
+      fileIds: ["new13"],
+      sizeBytes: 5_000_000_000,
+      quality: "4K",
+    });
+    expect(copiesByCode.get("S01E24")).toMatchObject({
+      storageId: "cs_115",
+      fileIds: ["old24"],
+      sizeBytes: 1_800_000_000,
+      quality: "1080P",
+    });
+
+    // 2. Multi-drive same-drive TV replacement: old13 + new13 both on cs_115 with bare codes
+    const multiRepo = new InMemoryWorkflowRepository();
+    const exec115 = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_2_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "new13_md",
+              providerFileId: "new13_md",
+              storageDirectoryId: "",
+              name: "Show.S01E13.2160p.mkv",
+              sizeBytes: 5_000_000_000,
+              episodeCode: "S01E13",
+            },
+          ],
+        },
+      },
+    });
+    const execQuark = new FakeStorageExecutor();
+    const mdShow115 = await exec115.createDirectory({
+      name: "剧集换源测试 (2026) {tmdb-9595}",
+      parentId: "115_tv",
+    });
+    const mdSeason115 = await exec115.createDirectory({ name: "Season 01", parentId: mdShow115 });
+    exec115.seedDirectoryFiles(mdSeason115, [
+      {
+        id: "old13_md",
+        providerFileId: "old13_md",
+        storageDirectoryId: mdSeason115,
+        name: "Show.S01E13.1080p.mkv",
+        sizeBytes: 2_000_000_000,
+        episodeCode: "S01E13",
+      },
+    ]);
+    const mdSeason = { ...baseSeason, storageDirectoryId: mdSeason115 };
+    const mdSeedEpisodes = createEpisodeStates({
+      trackedSeasonId: mdSeason.id,
+      seasonNumber: 1,
+      totalEpisodes: 24,
+      latestAiredEpisode: 24,
+    }).map((ep) =>
+      ep.episodeCode === "S01E13"
+        ? { ...ep, obtained: true, verifiedFileIds: ["old13_md"] }
+        : { ...ep, obtained: true, verifiedFileIds: [`md_${ep.episodeCode}`] },
+    );
+    await multiRepo.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: tvTitle,
+      season: mdSeason,
+      workflowRun: {
+        id: "run_tv9595_md_seed",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: mdSeason.id,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:00:00.000Z",
+        auditEvents: [],
+      },
+      episodes: mdSeedEpisodes,
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+    const mdDrives: AcquisitionDriveContext[] = [
+      { storageId: "cs_115", provider: "pan115", label: "115网盘", storage: exec115, parents: { tv: "115_tv", anime: "115_an", movies: "115_mv" }, space: null },
+      { storageId: "cs_quark", provider: "quark", label: "夸克网盘", storage: execQuark, parents: { tv: "qk_tv", anime: "qk_an", movies: "qk_mv" }, space: null },
+    ];
+    let mStep = 0;
+    const mdReplaceModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        mStep += 1;
+        if (mStep === 1) {
+          return toolCallResponse("mr1", "rejectCurrentSource", {
+            rejections: [{ episode: "S01E13", fileIds: ["cs_115::old13_md"] }],
+            reason: "换4K版",
+          });
+        }
+        if (mStep === 2) return toolCallResponse("mr2", "searchResources", { keyword: "剧集换源测试 13" });
+        if (mStep === 3) return toolCallResponse("mr3", "transferCandidate", { snapshotId: "s2", candidateId: "s2-1" });
+        if (mStep === 4) {
+          return toolCallResponse("mr4", "moveToSeason", {
+            moves: [{ season: 1, fileIds: ["cs_115::new13_md"] }],
+          });
+        }
+        if (mStep === 5) return toolCallResponse("mr5", "markObtained", { codes: ["S01E13"] });
+        if (mStep === 6) {
+          return toolCallResponse("mr6", "reportReplacement", {
+            results: [
+              {
+                episode: "S01E13",
+                outcome: "replaced",
+                candidateId: "s2-1",
+                fileIds: ["cs_115::new13_md"],
+                note: "已换4K版",
+              },
+            ],
+          });
+        }
+        if (mStep === 7) return toolCallResponse("mr7", "discardStaging", {});
+        if (mStep === 8) return toolCallResponse("mr8", "finish", {});
+        return stopResponse();
+      },
+    });
+    await runReplaceRequestV2AndPersist({
+      title: tvTitle,
+      seasons: [{ season: mdSeason, episodes: mdSeedEpisodes }],
+      lockSeasonNumber: 1,
+      lockAuditEvents: [],
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({
+        keywordResults: {
+          "剧集换源测试 13": [
+            { title: "剧集换源测试 S01E13 2160p", providerPayload: { url: `magnet:?xt=urn:btih:${"e".repeat(40)}` } },
+          ],
+        },
+      }),
+      storage: exec115,
+      drives: mdDrives,
+      agentMemory: false,
+      model: mdReplaceModel,
+      repository: multiRepo,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      userRequest: {
+        requestedEpisodes: ["S01E13"],
+        prompt: {
+          messages: [{ body: "13换4K", episodeTags: ["S01E13"], createdAt: "2026-12-08T00:00:00.000Z" }],
+          rejected: [],
+          pending: [],
+        },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      },
+      workflowRun: { id: "run_tv9595_md_replace", startedAt: "2026-12-08T00:01:00.000Z", finishedAt: null },
+      now: () => "2026-12-08T00:01:00.000Z",
+    });
+
+    const mdState = await multiRepo.getTrackedSeasonState(mdSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(mdState?.episodes.find((e) => e.episodeCode === "S01E13")?.verifiedFileIds).toEqual(["new13_md"]);
+    expect(await multiRepo.listEpisodeCopies(mdSeason.id)).toEqual([
+      expect.objectContaining({
+        episodeCode: "S01E13",
+        storageId: "cs_115",
+        fileIds: ["new13_md"],
+        sizeBytes: 5_000_000_000,
+        quality: "4K",
+      }),
+    ]);
+  });
+
+  it("loads persisted primary-drive ownership on single-drive init retries while giving current explicit bindings precedence", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const title: MediaTitle = {
+      id: "tmdb_tv_9696",
+      tmdbId: 9696,
+      type: "tv",
+      title: "单盘重试归属剧",
+      originalTitle: "Single Drive Retry Show",
+      year: 2026,
+      aliases: [],
+    };
+    const season: TrackedSeason = {
+      id: "tmdb_tv_9696_s1",
+      mediaTitleId: title.id,
+      seasonNumber: 1,
+      status: "active",
+      qualityPreference: "1080p",
+      storageDirectoryId: "",
+      totalEpisodes: 2,
+      latestAiredEpisode: 2,
+      latestAiredSource: "metadata",
+    };
+
+    const exec = new FakeStorageExecutor({
+      transferOutcomes: {
+        snapshot_1_candidate_1: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "f_misnamed_e01",
+              providerFileId: "f_misnamed_e01",
+              storageDirectoryId: "",
+              name: "Show.S01E01.1080p.mkv",
+              sizeBytes: 1_300_000_000,
+              episodeCode: "S01E01",
+            },
+          ],
+        },
+      },
+    });
+
+    // Run 1: explicitly binds `Show.S01E01.1080p.mkv` (`f_misnamed_e01`) to `S01E02`
+    let step1 = 0;
+    const run1Model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step1 += 1;
+        if (step1 === 1) return toolCallResponse("r1_1", "viewResourceSnapshot", {});
+        if (step1 === 2) return toolCallResponse("r1_2", "transferCandidate", { snapshotId: "raw", candidateId: "s1-1" });
+        if (step1 === 3) {
+          return toolCallResponse("r1_3", "moveToSeason", {
+            moves: [{ season: 1, fileIds: ["f_misnamed_e01"] }],
+          });
+        }
+        if (step1 === 4) {
+          return toolCallResponse("r1_4", "markObtained", {
+            episodes: [{ code: "S01E02", videoFileIds: ["f_misnamed_e01"] }],
+          });
+        }
+        if (step1 === 5) return toolCallResponse("r1_5", "discardStaging", {});
+        if (step1 === 6) return toolCallResponse("r1_6", "finish", {});
+        return stopResponse();
+      },
+    });
+
+    await runType2InitializationV2AndPersist({
+      title,
+      season,
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({
+        keywordResults: { 单盘重试归属剧: [{ title: "单盘重试归属剧 S01" }] },
+      }),
+      storage: exec,
+      agentMemory: false,
+      model: run1Model,
+      repository,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_9696_attempt1", startedAt: "2026-12-09T00:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-09T00:00:00.000Z",
+    });
+
+    const afterRun1State = await repository.getTrackedSeasonState(season.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(afterRun1State?.episodes.find((e) => e.episodeCode === "S01E02")?.verifiedFileIds).toEqual([
+      "f_misnamed_e01",
+    ]);
+
+    // Run 2 (single-drive init retry): `bridgeSeason` rebuilds all episodes with empty `verifiedFileIds: []`.
+    // Agent marks bare `codes: ["S01E01", "S01E02"]` while `Season 01` holds `Show.S01E01.1080p.mkv` (`f_misnamed_e01`).
+    // Filename inference MUST NOT assign `f_misnamed_e01` to `S01E01.verifiedFileIds`!
+    let step2 = 0;
+    const run2Model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step2 += 1;
+        if (step2 === 1) return toolCallResponse("r2_1", "inspectTargetDir", { season: 1 });
+        if (step2 === 2) return toolCallResponse("r2_2", "markObtained", { codes: ["S01E01", "S01E02"] });
+        if (step2 === 3) return toolCallResponse("r2_3", "finish", {});
+        return stopResponse();
+      },
+    });
+
+    await runType2InitializationV2AndPersist({
+      title,
+      season: { ...season, storageDirectoryId: afterRun1State!.season.storageDirectoryId },
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+      storage: exec,
+      agentMemory: false,
+      model: run2Model,
+      repository,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_9696_retry_bare", startedAt: "2026-12-09T01:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-09T01:00:00.000Z",
+    });
+
+    const afterRun2State = await repository.getTrackedSeasonState(season.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(afterRun2State?.episodes.find((e) => e.episodeCode === "S01E01")?.verifiedFileIds).toEqual([]);
+    expect(afterRun2State?.episodes.find((e) => e.episodeCode === "S01E02")?.verifiedFileIds).toEqual([
+      "f_misnamed_e01",
+    ]);
+    const afterRun2Copies = await repository.listEpisodeCopies(season.id);
+    expect(afterRun2Copies.map((c) => [c.episodeCode, c.fileIds, c.bindingSource])).toEqual([
+      ["S01E02", ["f_misnamed_e01"], "agent"],
+    ]);
+
+    // Run 3 (explicit re-bind override): agent explicitly re-binds `f_misnamed_e01` to `S01E01`
+    // and lands a real `Show.S01E02.1080p.mkv` (`f_real_e02`) marked with bare `codes: ["S01E02"]`.
+    exec.seedDirectoryFiles(afterRun1State!.season.storageDirectoryId, [
+      {
+        id: "f_misnamed_e01",
+        providerFileId: "f_misnamed_e01",
+        storageDirectoryId: afterRun1State!.season.storageDirectoryId,
+        name: "Show.S01E01.1080p.mkv",
+        sizeBytes: 1_300_000_000,
+        episodeCode: "S01E01",
+      },
+      {
+        id: "f_real_e02",
+        providerFileId: "f_real_e02",
+        storageDirectoryId: afterRun1State!.season.storageDirectoryId,
+        name: "Show.S01E02.1080p.mkv",
+        sizeBytes: 1_400_000_000,
+        episodeCode: "S01E02",
+      },
+    ]);
+    let step3 = 0;
+    const run3Model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step3 += 1;
+        if (step3 === 1) return toolCallResponse("r3_1", "inspectTargetDir", { season: 1 });
+        if (step3 === 2) {
+          return toolCallResponse("r3_2", "markObtained", {
+            episodes: [{ code: "S01E01", videoFileIds: ["f_misnamed_e01"] }],
+          });
+        }
+        if (step3 === 3) return toolCallResponse("r3_3", "markObtained", { codes: ["S01E02"] });
+        if (step3 === 4) return toolCallResponse("r3_4", "finish", {});
+        return stopResponse();
+      },
+    });
+
+    await runType2InitializationV2AndPersist({
+      title,
+      season: { ...season, storageDirectoryId: afterRun1State!.season.storageDirectoryId },
+      categoryParentId: "115_tv",
+      resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+      storage: exec,
+      agentMemory: false,
+      model: run3Model,
+      repository,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      workflowRun: { id: "run_9696_retry_rebind", startedAt: "2026-12-09T02:00:00.000Z", finishedAt: null },
+      now: () => "2026-12-09T02:00:00.000Z",
+    });
+
+    const afterRun3State = await repository.getTrackedSeasonState(season.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(afterRun3State?.episodes.find((e) => e.episodeCode === "S01E01")?.verifiedFileIds).toEqual([
+      "f_misnamed_e01",
+    ]);
+    expect(afterRun3State?.episodes.find((e) => e.episodeCode === "S01E02")?.verifiedFileIds).toEqual([
+      "f_real_e02",
+    ]);
+    const afterRun3Copies = new Map(
+      (await repository.listEpisodeCopies(season.id)).map((c) => [c.episodeCode, c]),
+    );
+    expect(afterRun3Copies.get("S01E01")?.fileIds).toEqual(["f_misnamed_e01"]);
+    expect(afterRun3Copies.get("S01E02")?.fileIds).toEqual(["f_real_e02"]);
   });
 });
