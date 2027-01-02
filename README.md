@@ -118,7 +118,7 @@ docker compose up -d
 ## 安全与隐私
 
 - **凭据字段级本地加密**：七大网盘登录态、模型中心 API Key 与敏感实例配置均在本地主库采用字段级 `AES-256-GCM` 静态加密存储（由系统 `safeStorage`、受保护密钥文件或 `MEDIARY_MASTER_KEY` 保护；数据库备份本身仍包含片库与聊天记录，请妥善保管）。
-- **可选匿名诊断默认关闭**：可选匿名诊断（`pulse.mediaryscout.app`）**默认关闭**，不采集客户端 IP、片库与账号信息；开启前可在应用内实时预览完整 JSON 载荷，关闭即刻清除本地标识，并支持通过环境变量 `MEDIARY_TELEMETRY_DISABLED=1` 强制锁定关闭。
+- **可选匿名诊断默认关闭**：可选匿名诊断（`pulse.mediaryscout.app`）**默认关闭**，绝不持久化客户端 IP（仅在边缘内存瞬时限流），不包含任何影视片名、文件路径或账号标识/凭据（显式开启后仅上报粗粒度激活分桶与布尔状态）；开启前可在应用内实时预览完整 JSON 载荷，关闭即刻删除本地匿名安装 UUID（已上传匿名快照 90 天自动过期清理），并支持通过环境变量 `MEDIARY_TELEMETRY_DISABLED=1` 强制锁定关闭。
 - **安全漏洞私密上报**：请通过 [GitHub 私密漏洞上报](https://github.com/fancydirty/mediary-scout/security/advisories/new) 或发送邮件至 `support@mediaryscout.app` 私密反馈安全问题，切勿提交公开 Issue。完整安全架构与披露策略见 [`SECURITY.md`](SECURITY.md)。
 
 ## 免责声明
