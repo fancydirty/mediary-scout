@@ -651,6 +651,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    *  accountId — drives the daily sweep, which patrols all users' shows and runs
    *  each under its owner's credentials. */
   listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]>;
+  /** 只取仍有有效追踪记录的作品图片，不读取分集和网盘数据。 */
+  getTrackedArtwork?(type: MediaType, tmdbId: number): Promise<Pick<MediaTitle, "posterPath" | "backdropPath"> | null>;
   listEpisodeStates(trackedSeasonId: string, scope?: ScopeArg): Promise<EpisodeState[]>;
   /**
    * Whether this account has ever published 追完 for the season, on any drive.

@@ -178,6 +178,26 @@ if (!harness) {
     },
   });
 
+  it("图片查询区分同编号电影和剧集，排除未追踪和仅有清理任务的作品", async () => {
+    await repository.getSetting("__schema_init__");
+    await truncateAll();
+    await resetPool.query(`INSERT INTO media_titles (id, payload) VALUES
+      ('movie', '{"tmdbId":42,"type":"movie","posterPath":"/movie.jpg","backdropPath":"/bg.jpg"}'),
+      ('series', '{"tmdbId":42,"type":"tv","posterPath":"/series.jpg"}'),
+      ('orphan', '{"tmdbId":43,"type":"movie","posterPath":"/orphan.jpg"}'),
+      ('hidden', '{"tmdbId":44,"type":"movie","posterPath":"/hidden.jpg"}')`);
+    await resetPool.query(`INSERT INTO tracked_seasons (id, media_title_id, connected_storage_id, payload) VALUES
+      ('m', 'movie', 'a', '{"id":"m"}'),
+      ('m', 'movie', 'b', '{"id":"m"}'),
+      ('s', 'series', 'a', '{"id":"s"}'),
+      ('staging-janitor:a', 'hidden', 'a', '{"id":"staging-janitor:a"}')`);
+    expect(await repository.getTrackedArtwork("movie", 42)).toEqual({ posterPath: "/movie.jpg", backdropPath: "/bg.jpg" });
+    expect(await repository.getTrackedArtwork("tv", 42)).toEqual({ posterPath: "/series.jpg", backdropPath: null });
+    expect(await repository.getTrackedArtwork("anime", 42)).toBeNull();
+    expect(await repository.getTrackedArtwork("movie", 43)).toBeNull();
+    expect(await repository.getTrackedArtwork("movie", 44)).toBeNull();
+  });
+
   it("holds the exclusive title lock across a batch mark so a concurrent heartbeat becomes stale", async () => {
     const title = { accountId: "acct_default", tmdbId: 13992, mediaType: "tv" as const };
     const first = { seasonNumber: 1, episodeNumber: 1 };

@@ -289,6 +289,24 @@ describe("Virtual Emby Server", () => {
     expect(statusOf(res)).toBe(404);
   });
 
+  it("按媒体类型和编号读取图片，命中和未命中都不再遍历全库", async () => {
+    const lookup = vi.fn(async (type: string, id: number) =>
+      type === "movie" && id === 550 ? { posterPath: "/poster.jpg", backdropPath: "/bg.jpg" } : null);
+    const repository = Object.assign(new InMemoryWorkflowRepository(), { getTrackedArtwork: lookup });
+    await seedCatalog(repository);
+    const scan = vi.spyOn(repository, "listAllTrackedSeasonStates");
+    const ctx = { repository, resolveDownloadLink: vi.fn() };
+    const image = (id: string, kind: string) =>
+      handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}/Images/${kind}`), ctx);
+    expect(await image("mov_550", "Primary")).toMatchObject({ tmdbImage: { size: "w500", fileName: "poster.jpg" } });
+    expect(await image("mov_550", "Backdrop")).toMatchObject({ tmdbImage: { size: "w1280", fileName: "bg.jpg" } });
+    expect(await image("tv_550", "Primary")).toMatchObject({ status: 404 });
+    expect(await image("sea_an_550_1", "Primary")).toMatchObject({ status: 404 });
+    expect(await image("mov_999", "Primary")).toMatchObject({ status: 404 });
+    expect(lookup.mock.calls).toEqual([["movie", 550], ["movie", 550], ["tv", 550], ["anime", 550], ["movie", 999]]);
+    expect(scan).not.toHaveBeenCalled();
+  });
+
   it("handles public handshake, AuthenticateByName (password + token), token revocation, and account isolation", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken, guestToken } = await seedCatalog(repo);
