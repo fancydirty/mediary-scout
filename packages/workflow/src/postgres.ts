@@ -1738,12 +1738,16 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
   }
 
-  async migrateCredentials(names: readonly string[], transform: (row: CredentialRow) => string | null) {
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
     await this.ensureSchema();
     const { rows } = await this.pool.query<CredentialRow>(credentialRowsSql(names.length, false), [...names]);
     for (const row of rows) {
       const next = transform(row);
-      if (next === null) continue;
+      if (next === null || options?.dryRun) continue;
       const { sql, values } = credentialUpdate(row, next, false);
       await this.pool.query(sql, values);
     }
