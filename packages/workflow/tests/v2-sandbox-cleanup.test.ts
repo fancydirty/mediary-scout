@@ -128,4 +128,78 @@ describe("TaskSandbox.flattenMovie — automatic video+subtitle extraction (movi
     expect(removed).toEqual([releaseId]);
     expect(await sandbox.inspectStagingDirs()).toEqual([]);
   });
+
+  it("verifies root-level readback when moveResultNeedsReadback is set and preserves wrappers on lagging or failed readback", async () => {
+    const provider = new FakeResourceProviderV2({ results: { x: [{ id: "film", title: "Film" }] } });
+    const sim = new Storage115Simulator({
+      packs: {
+        film: {
+          files: [
+            { path: "Wrapper/Film.mkv", sizeBytes: 100 },
+            { path: "Wrapper/cover.jpg", sizeBytes: 1 },
+          ],
+        },
+      },
+    });
+    const movieDir = await sim.createDirectory({ name: "Film (2026)", parentId: "root" });
+    const realListTree = sim.listTree.bind(sim);
+    const realMoveFiles = sim.moveFiles.bind(sim);
+    const realRemoveDir = sim.removeDirectory.bind(sim);
+    const removedDirs: string[] = [];
+    let mode: "fail_readback" | "lagging_nested" | "normal" = "fail_readback";
+    let inPostMoveReadback = false;
+
+    const storage = Object.assign(sim, {
+      moveResultNeedsReadback: true as const,
+      moveFiles: async (req: { fileIds: string[]; targetDirectoryId: string }) => {
+        if (mode === "normal") {
+          return realMoveFiles(req);
+        }
+        inPostMoveReadback = true;
+        // Acknowledge move without actually lifting the file yet (simulating lagging/partial move).
+        return { moved: [...req.fileIds] };
+      },
+      listTree: async (input: { directoryId: string; maxDepth?: number }) => {
+        if (inPostMoveReadback) {
+          inPostMoveReadback = false;
+          if (mode === "fail_readback") {
+            throw new Error("transient readback timeout");
+          }
+        }
+        return realListTree(input);
+      },
+      removeDirectory: async (input: { directoryId: string }) => {
+        removedDirs.push(input.directoryId);
+        return realRemoveDir(input);
+      },
+    });
+
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+    const search = await sandbox.searchResources("x");
+    await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "film" });
+
+    // 1. Readback throws -> 0 wrapper removals, wrapper and nested video preserved.
+    await expect(sandbox.flattenMovie()).rejects.toThrow(/FLATTEN_NOT_DONE: post-move readback failed/);
+    expect(removedDirs).toEqual([]);
+    expect((await sim.listTree({ directoryId: movieDir })).map((f) => f.path)).toContain("Wrapper/Film.mkv");
+
+    // 2. Move acknowledged, but readback still shows Wrapper/Film.mkv nested -> wrapper preserved.
+    mode = "lagging_nested";
+    await expect(sandbox.flattenMovie()).rejects.toThrow(/FLATTEN_NOT_DONE: 1 file\(s\) did not move out of their wrapper/);
+    expect(removedDirs).toEqual([]);
+    expect((await sim.listTree({ directoryId: movieDir })).map((f) => f.path)).toContain("Wrapper/Film.mkv");
+
+    // 3. Subsequent retry moves to root and readback confirms root-level path -> wrapper removed cleanly.
+    mode = "normal";
+    const result = await sandbox.flattenMovie();
+    expect(result.movie.map((f) => f.path)).toEqual(["Film.mkv"]);
+    expect(removedDirs).toHaveLength(1);
+    expect(await sandbox.inspectStagingDirs()).toEqual([]);
+  });
 });

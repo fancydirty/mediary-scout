@@ -1736,9 +1736,34 @@ export class TaskSandbox {
     const moved = nested.length === 0
       ? []
       : (await this.storage.moveFiles({ fileIds: nested.map((file) => file.id), targetDirectoryId: root })).moved;
-    const liftedIds = new Set(moved);
-    const unlifted = nested.filter((file) => !liftedIds.has(file.id));
+    let postMoveTree: SimTreeFile[] | null = null;
+    let confirmedMoved: readonly string[] = moved;
+    if (this.storage.moveResultNeedsReadback && moved.length > 0) {
+      try {
+        postMoveTree = await this.listTreeOf(root);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `FLATTEN_NOT_DONE: post-move readback failed (${reason}) — wrappers were preserved; call flattenMovie again`,
+        );
+      }
+      const rootLevelIds = new Set(
+        postMoveTree.filter((file) => !file.path.includes("/")).map((file) => file.id),
+      );
+      confirmedMoved = moved.filter((id) => rootLevelIds.has(id));
+    }
+    const liftedIds = new Set(confirmedMoved);
+    const unliftedById = new Map(nested.filter((file) => !liftedIds.has(file.id)).map((file) => [file.id, file]));
+    if (postMoveTree) {
+      for (const file of postMoveTree) {
+        if ((file.isVideo || file.isSubtitle) && file.path.includes("/") && !this.protectedFiles.has(file.id)) {
+          if (!unliftedById.has(file.id)) unliftedById.set(file.id, file);
+        }
+      }
+    }
+    const unlifted = [...unliftedById.values()];
     const protectedTreeFiles = tree.filter((file) => this.protectedFiles.has(file.id));
+    let removedAnyWrapper = false;
     for (const wrapper of await this.storage.listSubdirectories({ directoryId: root })) {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
@@ -1751,11 +1776,22 @@ export class TaskSandbox {
       const prefix = `${wrapper.path}/`;
       if (protectedTreeFiles.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
       if (unlifted.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
+      if (
+        postMoveTree?.some(
+          (file) =>
+            sameDrive(file.id) &&
+            file.path.startsWith(prefix) &&
+            (file.isVideo || file.isSubtitle || this.protectedFiles.has(file.id)),
+        )
+      ) {
+        continue;
+      }
       const removed = await this.storage.removeDirectory({ directoryId: wrapper.id });
       // Real drives return the directory id, not the file ids that went with it.
       // The pre-move tree already names them: everything still under this wrapper
       // (nested subdirs included) except the video/subtitle that actually moved.
       if (removed.removed.length === 0) continue;
+      removedAnyWrapper = true;
       this.markThrown(
         tree
           .filter((file) => sameDrive(file.id) && file.path.startsWith(prefix) && !liftedIds.has(file.id))
@@ -1767,7 +1803,7 @@ export class TaskSandbox {
         `FLATTEN_NOT_DONE: ${unlifted.length} file(s) did not move out of their wrapper (${unlifted.map((file) => file.id).join(",")}) — the wrapper holding them was kept; call flattenMovie again`,
       );
     }
-    return { movie: await this.listTreeOf(root) };
+    return { movie: postMoveTree !== null && !removedAnyWrapper ? postMoveTree : await this.listTreeOf(root) };
   }
 
   /** The agent's `finish` tool. On a replace run it is refused while an episode the
