@@ -1459,17 +1459,20 @@ async function loadPlayableCopiesForItem(
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
     return [];
   }
-  const targetType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const [allStates, storages, driveOrderRaw] = await Promise.all([
-    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+  const scope: PlaybackSeasonScope = {
+    accountId, tmdbId: ref.tmdbId,
+    mediaType: ref.kind === "movie" ? "movie" : ref.mediaType,
+    ...(ref.kind === "episode" ? { seasonNumber: ref.seasonNumber } : {}),
+  };
+  const [matchingStates, storages, driveOrderRaw] = await Promise.all([
+    repo.listPlaybackSeasons
+      ? repo.listPlaybackSeasons(scope)
+      : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }).then(states =>
+          states.filter(({ title, season }) => title.tmdbId === scope.tmdbId && title.type === scope.mediaType &&
+            (scope.seasonNumber == null || season.seasonNumber === scope.seasonNumber))),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
   ]);
-  const matchingStates = allStates.filter((st) => {
-    if (st.title.tmdbId !== ref.tmdbId || st.title.type !== targetType) return false;
-    if (ref.kind === "episode" && st.season.seasonNumber !== ref.seasonNumber) return false;
-    return true;
-  });
   if (matchingStates.length === 0) return [];
 
   let driveOrder: string[] = [];

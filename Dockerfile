@@ -80,7 +80,10 @@ COPY . .
 # build:web = build:workflow (tsc) + next build apps/web (output: standalone).
 # allowedOrigins is baked here — change it ⇒ rebuild (docker compose up -d --build).
 ENV MEDIA_TRACK_ALLOWED_ORIGINS=${MEDIA_TRACK_ALLOWED_ORIGINS}
-RUN npm run build:web
+# Some generated chunks are group-writable. Strip that bit before COPY so even
+# a non-root UID running with GID 0 cannot modify code in the runner image.
+RUN npm run build:web && chmod -R go-w apps/web/.next/standalone apps/web/.next/static apps/web/public \
+    scripts/reset-password.mjs scripts/restore-v2-snapshot.mjs
 
 # runner 阶段要重新声明:ARG 的作用域在 FROM 处结束。
 # 漏了它 ${DOCKER_MIRROR} 会展开成空串 → 这一层悄悄回落到 Docker Hub,
@@ -113,6 +116,12 @@ COPY --from=builder /app/scripts/restore-v2-snapshot.mjs ./scripts/restore-v2-sn
 COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
 COPY --from=tailnet /mediary-tailnet /app/bin/mediary-tailnet
 ENV MEDIA_TRACK_TAILNET_BIN=/app/bin/mediary-tailnet
-RUN mkdir -p /app/data
+# Next rewrites prerender data alongside server JS. Keep the code directories
+# read-only (a writable parent would allow replacing JS), and only grant new
+# file creation in the dedicated fetch/image cache and PPR segment directories.
+RUN mkdir -p /app/data apps/web/.next/cache \
+    && chmod 1777 apps/web/.next/cache \
+    && find apps/web/.next/server/app -type d \( -name '*.segments' -o -path '*.segments/*' \) -exec chmod 1777 {} + \
+    && find apps/web/.next/server/app -type f \( -name '*.html' -o -name '*.rsc' -o -name '*.meta' -o -name '*.body' \) -exec chmod 0666 {} +
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]

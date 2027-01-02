@@ -279,7 +279,7 @@ export interface TrackedSeasonState {
   episodes: EpisodeState[];
 }
 
-export type PlaybackSeasonScope = Pick<PlaybackEpisodeMark, "accountId" | "mediaType" | "tmdbId"> & {
+export type PlaybackSeasonScope = Pick<PlaybackProgress, "accountId" | "mediaType" | "tmdbId"> & {
   seasonNumber?: number;
 };
 export type PlaybackSeason = Pick<TrackedSeasonState, "connectedStorageId" | "season" | "episodes">;
@@ -834,7 +834,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
   /** Atomically lock/validate the durable local playback writer and persist progress + session state. */
   commitPlaybackReport?(report: PlaybackReportWriteInput): Promise<PlaybackReportResult>;
-  /** Per-drive inventory for a single series or season, without library metadata or progress. */
+  /** Per-drive inventory for a movie, series or season, without library metadata or progress. */
   listPlaybackSeasons?(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]>;
   /** Atomically mark and retire writers for exactly these episodes, for either played state. */
   markPlaybackEpisodes?(input: PlaybackEpisodeMark): Promise<void>;
@@ -3651,11 +3651,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  private latestTrackedSnapshots(scope: WorkflowScope) {
+  private latestTrackedSnapshots(scope?: WorkflowScope) {
     const latestBySeason = new Map<string, PersistWorkflowRunSnapshotInput>();
     for (const snapshot of this.workflowRuns.values()) {
       if (!isVisibleTrackedSnapshot(snapshot) ||
-          !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId)) continue;
+          (scope && !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId))) continue;
       // Key by (season, drive): season.id is drive-independent, so the same season on
       // two drives is two distinct tracked entities — collapsing by season id alone
       // would drop a drive (mirrors the tracked_seasons (id, connected_storage_id) PK).
@@ -3667,6 +3667,16 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     }
 
     return Array.from(latestBySeason.values());
+  }
+
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    const [best] = this.latestTrackedSnapshots()
+      .map(snapshot => snapshot.title)
+      .filter(title => title.type === type && title.tmdbId === tmdbId)
+      .sort((a, b) => Number(!!b.posterPath) - Number(!!a.posterPath) ||
+        Number(!!b.backdropPath) - Number(!!a.backdropPath) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return best ? { posterPath: best.posterPath || null, backdropPath: best.backdropPath || null } : null;
   }
 
   async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
@@ -3682,36 +3692,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   async listTrackedSeasonStates(
     scopeArg: ScopeArg = undefined,
   ): Promise<TrackedSeasonState[]> {
-    return this.latestTrackedSnapshots(normalizeScope(scopeArg))
-      .map((snapshot) =>
-        cloneWorkflowValue({
-          accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,
-          connectedStorageId: snapshot.connectedStorageId ?? null,
-          title: snapshot.title,
-          season: snapshot.season,
-          episodes:
-            this.episodesBySeason.get(seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId)) ??
-            snapshot.episodes,
-        }),
-      )
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonStates(normalizeScope(scopeArg));
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    const latestBySeason = new Map<string, PersistWorkflowRunSnapshotInput>();
-    const snapshots = Array.from(this.workflowRuns.values())
-      .filter((snapshot) => isVisibleTrackedSnapshot(snapshot))
-      .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt));
-    for (const snapshot of snapshots) {
-      // Key by (season, drive): season.id is drive-independent, so the same season on
-      // two drives is two distinct tracked entities — collapsing by season id alone
-      // would drop a drive (mirrors the tracked_seasons (id, connected_storage_id) PK).
-      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
-      if (!latestBySeason.has(key)) {
-        latestBySeason.set(key, snapshot);
-      }
-    }
-    return Array.from(latestBySeason.values())
+    return this.trackedSeasonStates();
+  }
+
+  private trackedSeasonStates(scope?: WorkflowScope): TrackedSeasonState[] {
+    return this.latestTrackedSnapshots(scope)
       .map((snapshot) =>
         cloneWorkflowValue({
           accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,
