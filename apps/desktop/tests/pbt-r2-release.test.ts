@@ -67,7 +67,8 @@ it("P5.7 preserves valid existing mobile targets independently, never arbitrary 
   writeFileSync(previous, JSON.stringify({ downloads: { android, androidTv: "https://example.org/wrong.apk" } }));
   const result = generate("merged", ["--previous", previous]);
   expect(result.status, result.stderr).toBe(0);
-  const { downloads } = JSON.parse(readFileSync(join(dir, "merged/desktop/latest.json"), "utf8"));
+  const verifiedPath = join(dir, "merged/desktop/latest.json");
+  const { downloads } = JSON.parse(readFileSync(verifiedPath, "utf8"));
   const prefix = "releases/" + tag + "/";
   expect(downloads).toEqual({
     ...CLIENT_INSTALLERS,
@@ -75,6 +76,10 @@ it("P5.7 preserves valid existing mobile targets independently, never arbitrary 
     windows: UPDATES_ORIGIN + "/" + prefix + "Mediary.Setup.exe",
     android,
   });
+  expect(generate("verified-ok", ["--previous", previous, "--verified-manifest", verifiedPath]).status).toBe(0);
+  const drifted = generate("verified-drift", ["--verified-manifest", verifiedPath]);
+  expect(drifted.status).toBe(1);
+  expect(drifted.stderr).toMatch(/drifted from verified stage/);
 });
 
 it("P5.7 refuses to overwrite the same desktop version with a different commit", () => {
@@ -119,5 +124,20 @@ it("P5.7 cannot publish on tag push or bypass either desktop build", () => {
   expect(dryRunIdx).toBeGreaterThanOrEqual(0);
   expect(checkIdx).toBeGreaterThan(dryRunIdx);
   expect(uploadIdx).toBeGreaterThan(checkIdx);
+  // Exercise the same APK gate in a dry run, an R2-only publish, and a
+  // public release. A GitHub-only condition would leave latest.json exposed.
+  const apkIdx = workflow.jobs.release.steps.findIndex((step: { run?: string }) => step.run?.includes("APKSIGNER="));
+  expect(apkIdx).toBeGreaterThan(checkIdx);
+  expect(apkIdx).toBeLessThan(uploadIdx);
+  const gate = workflow.jobs.release.steps[apkIdx];
+  expect(gate.if).toBeUndefined();
+  expect(gate["continue-on-error"]).toBeUndefined();
+  expect(gate.run).toContain("set -euo pipefail");
+  expect(gate.run).toContain("mobile/Mediary-Android-arm64.apk tv/Mediary-TV.apk");
+  expect(gate.run).toContain("manifest.json");
+  expect(gate.run).toContain("sha256sum --check SHA256SUMS.txt");
+  expect(gate.run).toContain("verify --print-certs --verbose");
+  expect(gate.run).toContain("Android Debug");
+  expect(gate.env.EXPECTED_CERT_SHA256).toContain("MEDIARY_ANDROID_CERT_SHA256");
   expect(workflow.jobs.release.steps[dryRunIdx].if).toBeUndefined();
 });

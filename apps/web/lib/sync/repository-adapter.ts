@@ -79,6 +79,9 @@ function decode(row: SyncStateRow): SyncEnvelope {
 const updatedAt = (hlc: string) => new Date(Number(hlc.slice(0, 15))).toISOString();
 const rank: Partial<Record<SyncCollection, number>> = { drive: 0, title: 1, season: 2, connector: 3, connector_secret: 4, setting: 6 };
 const UNPROJECTED = null;
+// The 2027.01.01 phone chooses the first published target for automatic
+// dispatch. This order is independent of the host's local drive preferences.
+const LEGACY_ACQUIRE_PROVIDERS = new Set(["115", "123", "guangya", "quark", "tianyi", "uc"]);
 const retiredPreferences = new Set(["daily_sweep_times", "patrol_concurrency", "subtitle_preference", "virtual_emby_enabled"]);
 const primaryMobileRecord = (coll: string, key: string) => coll === "setting" && isPrimaryMobileSettingKey(key);
 // Each seat writes these under its own `personal:<slot>:` key. The household
@@ -183,7 +186,8 @@ export class RepositorySyncAdapter implements SyncStorageAdapter {
           if (item.coll !== "drive" || item.row?.status !== "active") return [];
           const drive = item.payload as DrivePayload;
           return drive.credential && !drive.frozen ? [{ driveKey: item.key, channels: [drive.provider] }] : [];
-        }).sort((a, b) => a.driveKey.localeCompare(b.driveKey));
+        }).sort((a, b) => Number(LEGACY_ACQUIRE_PROVIDERS.has(b.channels[0]!)) -
+          Number(LEGACY_ACQUIRE_PROVIDERS.has(a.channels[0]!)) || a.driveKey.localeCompare(b.driveKey));
         const payload: DevicePayload = { v: 1, deviceId: this.deviceId, role: "primary", routingProtocol: 1,
           platformKind: surface === "nas" ? "server" : "desktop", label: previous?.label ?? "",
           joinedAt: previous?.joinedAt ?? this.options!.managed!.now(), acquireTargets };

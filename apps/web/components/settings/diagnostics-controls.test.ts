@@ -40,7 +40,7 @@ describe("DiagnosticsSection & CinemaWelcome UI contracts", () => {
     expect(html).toContain("导出脱敏诊断报告");
   });
 
-  it("renders unchecked optional checkbox + preview button on CinemaWelcome while preserving 2 .m2-cinema-choice entries, and hides checkbox when envDisabled", () => {
+  it("renders unchecked optional checkbox + preview button on CinemaWelcome while preserving 3 .m2-cinema-choice entries, and hides checkbox when envDisabled", () => {
     const solo: AccountView = {
       enabled: false,
       role: "standalone",
@@ -70,9 +70,14 @@ describe("DiagnosticsSection & CinemaWelcome UI contracts", () => {
         { initial: summary, children: createElement(CinemaWelcome, { desktop: true, telemetryEnvDisabled: false }) },
       ),
     );
-    expect(normalHtml.match(/class="m2-cinema-choice"/g)).toHaveLength(2);
+    expect(normalHtml.match(/class="m2-cinema-choice"/g)).toHaveLength(3);
     expect(normalHtml).toContain("发送匿名诊断数据，帮助改进巡影（可选，随时可关）");
     expect(normalHtml).toContain("查看将发送的数据");
+    const welcome = normalHtml.replace(/<[^>]+>/g, "");
+    expect(welcome).toContain("把手机和客厅电视连进来一起看，不用先付钱。");
+    expect(welcome).toContain("新用户直接免费体验 7 天，不用先付钱，到期绝不自动扣费。");
+    expect(welcome).toContain("体验满意后再按需购买时长（¥10/月 · ¥68/首发年，微信 / 支付宝一次付清）；不买也不影响本机永久免费使用。");
+    expect(welcome).not.toContain("绑卡");
     expect(normalHtml).not.toMatch(/<input[^>]*type="checkbox"[^>]*checked/);
 
     const lockedHtml = renderToStaticMarkup(
@@ -81,7 +86,7 @@ describe("DiagnosticsSection & CinemaWelcome UI contracts", () => {
         { initial: summary, children: createElement(CinemaWelcome, { desktop: true, telemetryEnvDisabled: true }) },
       ),
     );
-    expect(lockedHtml.match(/class="m2-cinema-choice"/g)).toHaveLength(2);
+    expect(lockedHtml.match(/class="m2-cinema-choice"/g)).toHaveLength(3);
     expect(lockedHtml).not.toContain("发送匿名诊断数据");
   });
 });

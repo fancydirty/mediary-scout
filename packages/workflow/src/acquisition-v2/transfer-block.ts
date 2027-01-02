@@ -26,9 +26,36 @@ const SYSTEMIC_PATTERNS: RegExp[] = [
   /PAN115_AUTH|AUTH_FAILED|未授权|鉴权/i,
 ];
 
+// OAuth descriptions are provider-controlled. Words like 登录, 配额 and even
+// 分享不存在 in a transient response say nothing about the account or the link.
+export function isGuangYaRefreshTransient(message: string): boolean {
+  return /\bGUANGYA_REFRESH_TRANSIENT\b/.test(message);
+}
+
+const TOKEN_PERSIST_FAILURE = /\b(GUANGYA|PIKPAK)_TRANSIENT:\s*token persistence failed\b/;
+const GUANGYA_WRITER_MISSING = /\bGUANGYA_REFRESH_FAILED:\s*no durable credential writer\b/;
+const GUANGYA_REFRESH_REVOKED = /\bGUANGYA_REFRESH_FAILED:\s*(?:invalid_grant|invalid_token|expired_token|401)\b/;
+const GUANGYA_REFRESH_OTHER = /\bGUANGYA_REFRESH_FAILED(?::\s*[a-zA-Z0-9_-]+)?/;
+const GUANGYA_AUTH_REJECTION = /\bGUANGYA_AUTH_FAILED\b/;
+
 /** A failure of one destination is conclusive at settlement only if no drive
  * landed anything. Some failures also block the forced reread after failover. */
 export function classifyDriveBlock(message: string): { reason: string; blocksRead: boolean } | null {
+  if (isGuangYaRefreshTransient(message)) return null;
+  const persist = TOKEN_PERSIST_FAILURE.exec(message);
+  if (persist) {
+    const drive = persist[1] === "PIKPAK" ? "PikPak" : "光鸭云盘";
+    return { reason: `${drive}无法保存更新后的授权，请检查主机的凭据写入权限后重试。`, blocksRead: true };
+  }
+  if (GUANGYA_WRITER_MISSING.test(message)) {
+    return { reason: "光鸭云盘无法保存更新后的授权，请检查主机的凭据写入权限后重试。", blocksRead: true };
+  }
+  if (GUANGYA_REFRESH_REVOKED.test(message) || GUANGYA_AUTH_REJECTION.test(message)) {
+    return { reason: "光鸭云盘授权已失效，请重新登录后重试。", blocksRead: true };
+  }
+  if (GUANGYA_REFRESH_OTHER.test(message)) {
+    return { reason: "光鸭云盘刷新授权失败，请稍后重试。", blocksRead: false };
+  }
   const largeList = /listItems returned (\d+) items, above maxListItemsPerResponse=(\d+)/.exec(message);
   if (largeList || message.includes("PAN115_LIST_TOO_LARGE")) {
     const count = largeList?.[1] ?? /\bcount=(\d+)/.exec(message)?.[1];
@@ -72,6 +99,7 @@ export function classifyDriveBlock(message: string): { reason: string; blocksRea
  */
 export function isSystemicTransferBlockMessage(message: string | null | undefined, hasMultipleDrives = false): boolean {
   const normalized = (message ?? "").trim();
+  if (isGuangYaRefreshTransient(normalized)) return false;
   if (classifyDriveBlock(normalized)) return !hasMultipleDrives;
   return normalized.length > 0 && SYSTEMIC_PATTERNS.some((pattern) => pattern.test(normalized));
 }
@@ -90,7 +118,16 @@ export function recordStorageFailure(
   if (!isSystemicTransferBlockMessage(providerMessage)) return;
   attempts.push({
     id: `${workflowRunId}_${phase}_error_${attempts.length + 1}`,
-    workflowRunId, candidateId, status: "failed", providerMessage, materializedFileIds: [],
+    workflowRunId, candidateId, status: "failed",
+    // Keep the refusal code, never the OAuth server's free-form description.
+    providerMessage:
+      TOKEN_PERSIST_FAILURE.exec(providerMessage)?.[0] ??
+      GUANGYA_WRITER_MISSING.exec(providerMessage)?.[0] ??
+      GUANGYA_REFRESH_REVOKED.exec(providerMessage)?.[0] ??
+      GUANGYA_REFRESH_OTHER.exec(providerMessage)?.[0] ??
+      GUANGYA_AUTH_REJECTION.exec(providerMessage)?.[0] ??
+      providerMessage,
+    materializedFileIds: [],
   });
 }
 
@@ -104,18 +141,24 @@ export function classifyTransferBlock(
   if (attempts.some((a) => a.status === "succeeded" || a.materializedFileIds.length > 0)) {
     return null;
   }
+  const reasons = new Set<string>();
+  const fallbacks = new Set<string>();
   for (const attempt of attempts) {
     // Only a genuine FAILED transfer signals a block — a no_target_change (115 has
     // no cached copy / nothing new) can carry an incidental message that must NOT
     // be misread as an account-level block.
-    if (attempt.status !== "failed") {
+    if (attempt.status !== "failed" || isGuangYaRefreshTransient(attempt.providerMessage)) {
       continue;
     }
     const drive = classifyDriveBlock(attempt.providerMessage);
-    if (drive) return { reason: drive.reason, driveBlocked: true };
-    if (SYSTEMIC_PATTERNS.some(pattern => pattern.test(attempt.providerMessage))) {
-      return { reason: attempt.providerMessage.trim() };
+    if (drive) reasons.add(drive.reason);
+    else if (SYSTEMIC_PATTERNS.some(pattern => pattern.test(attempt.providerMessage))) {
+      const trimmed = attempt.providerMessage.trim();
+      if (trimmed) fallbacks.add(trimmed);
     }
   }
-  return null;
+  if (reasons.size) {
+    return { reason: [...reasons, ...fallbacks].join(" "), driveBlocked: true };
+  }
+  return fallbacks.size ? { reason: [...fallbacks].join(" ") } : null;
 }

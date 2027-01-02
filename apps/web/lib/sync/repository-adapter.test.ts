@@ -10,8 +10,8 @@ import {
   commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, writePlaybackReport, PLAYBACK_TICKS_PER_SECOND, type WorkflowRepository,
 } from "@media-track/workflow";
-import { advanceHlcLocal, runSyncCycle } from "@media-track/workflow/sync";
-import { Projection, entity } from "./projection";
+import { advanceHlcLocal, canonicalJsonStringify, deriveEntityKey, openSyncRecord, runSyncCycle, sealSyncRecord, type SyncApplyBatch } from "@media-track/workflow/sync";
+import { Projection, entity, wireHash } from "./projection";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
 import { computeCueEditionPreferenceFingerprint, computeCueEditionStateFingerprint, CUE_FEED_EDITION_SETTING_KEY, loadOrGenerateCueEdition,
@@ -31,6 +31,21 @@ function sqlite() {
   const sql = new Database(":memory:");
   cleanups.push(() => { sql.close(); });
   return { sql, repo: new SqliteWorkflowRepository(sql) };
+}
+
+const syncPgUrl = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL ||
+  (process.env.MEDIA_TRACK_CI_REQUIRE_POSTGRES === "1" ? process.env.MEDIA_TRACK_POSTGRES_URL : undefined);
+
+async function postgresReplica() {
+  const connectionString = syncPgUrl!;
+  const schema = `sync_${randomUUID().replace(/-/g, "")}`;
+  const admin = new pg.Pool({ connectionString });
+  cleanups.push(() => admin.end());
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  cleanups.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); });
+  const postgres = new PostgresWorkflowRepository(new pg.Pool({ connectionString, options: `-c search_path=${schema}` }));
+  cleanups.push(() => postgres.close());
+  return postgres;
 }
 
 const title = { id: "tmdb_tv_701", type: "anime" as const, tmdbId: 701, title: "Sync Show", originalTitle: "Sync Show", year: 2025, aliases: ["one"] };
@@ -82,6 +97,154 @@ async function writeWorkspace(repo: SqliteWorkflowRepository, notes: Record<stri
 function workspaceEdit(repo: SqliteWorkflowRepository, name: string, content: string) {
   return repo.setAccountSetting(accountId, `cue:ws:mem:${name}`, content);
 }
+
+describe.each(["SQLite", "PostgreSQL"])("drive compatibility on %s", engine => {
+  const test = it.runIf(engine === "SQLite" || !!syncPgUrl);
+  const database = async () => engine === "SQLite" ? sqlite().repo : postgresReplica();
+  type RecordIn = SyncApplyBatch["records"][number];
+  const hlc = advanceHlcLocal(null, Date.parse(now), "peer");
+  function remote(coll: RecordIn["coll"], logicalKey: string, payload: unknown, deleted = false): RecordIn {
+    const envelope = { logicalKey, deviceId: "peer", hlc, payload, deleted } as RecordIn["envelope"];
+    const localHash = wireHash(canonicalJsonStringify(envelope));
+    return { coll, envelope, remoteRev: 8, expectedLocalHash: null, localHash, pushedHash: localHash };
+  }
+  const batch = (...records: RecordIn[]): SyncApplyBatch => ({
+    records, checkpoint: { cursor: 8, hlc }, blobs: [], workspaceConflicts: [],
+  });
+  const drive = { provider: "future-disk_2", providerUid: "u:1", label: "Future", createdAt: now, credentialEpoch: 1, credential: "opaque" };
+  const future = remote("drive", "future-disk_2:u:1", drive);
+  const known = remote("drive", "115:1234", { ...drive, provider: "115", providerUid: "1234", credential: '{"cookie":"UID=1234"}' });
+  const series = remote("title", "tv:701", title);
+  const season = (driveKey: string) => remote("season", `tv:701:s1:${driveKey}`, { titleKey: "tv:701", driveKey, seasonNumber: 1, status: "active" });
+  const futureSeason = season(future.envelope.logicalKey);
+  const progress = remote("progress", "tv:701:s1:e1", { ...watch, positionTicks: "15000000", durationTicks: "20000000" });
+
+  test("B01 commits known drives and progress while retaining an unknown drive and its children without echo", async () => {
+    const repo = await database();
+    const adapter = new RepositorySyncAdapter(repo, accountId, "viewer");
+    await adapter.loadCheckpoint();
+    const child = remote("episode", futureSeason.envelope.logicalKey, { episodes: { S01E01: { status: "obtained" } } });
+    await adapter.applyRemoteBatch(batch(futureSeason, known, child, series, future, progress, season("115:1234")));
+    const rows = await repo.readSyncProjection(accountId);
+    expect(rows.connected_storages).toMatchObject([{ provider: "pan115", provider_uid: "1234" }]);
+    expect(rows.tracked_seasons).toMatchObject([{ connected_storage_id: rows.connected_storages[0]!.id }]);
+    expect(rows.episode_states).toEqual([]);
+    expect(rows.playback_progress).toHaveLength(1);
+    for (const { coll, envelope, localHash } of [future, futureSeason, child]) {
+      const state = await repo.getSyncStateRecord({ accountId, coll, logicalKey: envelope.logicalKey });
+      expect(state).toMatchObject({ projectionHash: null, localHash, pushedHash: localHash, remoteRev: 8 });
+      expect(JSON.parse(state!.envelopeJson)).toEqual(envelope);
+    }
+    expect((await adapter.loadCheckpoint()).cursor).toBe(8);
+    expect((await adapter.listDirtyRecords()).filter(r => r.envelope.logicalKey.includes("future-disk"))).toEqual([]);
+  });
+
+  test("B01b preserves futureOptions on an unsupported drive across runSyncCycle pull, host reconciliation, and re-export", async () => {
+    const { worker } = await setupSync();
+    const { keys, client } = worker;
+    const repo = await database();
+    const peerHlc = advanceHlcLocal(null, Date.parse(now), "future-peer");
+    const logicalKey = "future-disk_2:u:1";
+    const futurePayload = {
+      ...drive,
+      rootCid: "root-1",
+      moviesCid: null,
+      tvCid: null,
+      animeCid: null,
+      futureOptions: { endpoint: "https://dav.example", protocols: ["v3", "quic"] },
+    };
+    const ek = await deriveEntityKey(keys.kId, "drive", logicalKey);
+    const ct = await sealSyncRecord(keys, {
+      coll: "drive",
+      ek,
+      targetRev: 1,
+      logicalKey,
+      hlc: peerHlc,
+      deviceId: "future-peer",
+      deleted: false,
+      payload: futurePayload,
+    });
+    await client.pushBatch([{ coll: "drive", ek, expectedRev: 0, deleted: false, hlc: peerHlc, device: "future-peer", ct }], null);
+
+    const hostAdapter = new RepositorySyncAdapter(repo, accountId, client.managedDevice, {
+      managed: { role: "host", surface: "desktop", now: () => Date.parse(now) + 1000 },
+    });
+    const first = await runSyncCycle({ adapter: hostAdapter, keys, client, deviceId: client.managedDevice });
+    expect(first.pulled).toBe(1);
+    expect(first.pushed).toBe(0);
+    const state = (await repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey }))!;
+    expect(state.localHash).toBe(state.pushedHash);
+    expect(JSON.parse(state.envelopeJson).payload).toEqual(futurePayload);
+
+    // Even if forced to re-export (e.g. after merging), exportEnvelope keeps unknown fields intact.
+    await repo.upsertSyncStateRecord({ ...state, pushedHash: "force-reexport", expectedLocalHash: state.localHash });
+    const second = await runSyncCycle({ adapter: hostAdapter, keys, client, deviceId: client.managedDevice });
+    expect(second.pushed).toBe(1);
+    const page = await client.changes(0, 10);
+    const roundTripped = await openSyncRecord(keys, { ...page.changes[0]!, coll: "drive", ek });
+    expect(roundTripped.payload).toEqual(futurePayload);
+  });
+
+  test("B02 does not revive a historical alias, including when its child arrives on a later page", async () => {
+    const repo = await database();
+    await repo.setAccountSetting(accountId, "sync:v1:drive_aliases", JSON.stringify({ [future.envelope.logicalKey]: "cs_retired" }));
+    const adapter = new RepositorySyncAdapter(repo, accountId, "viewer");
+    await adapter.loadCheckpoint();
+    await adapter.applyRemoteBatch(batch(future, series, progress));
+    await adapter.loadCheckpoint();
+    await adapter.applyRemoteBatch({ ...batch(futureSeason), checkpoint: { cursor: 9, hlc } });
+    expect((await repo.readSyncProjection(accountId)).tracked_seasons).toEqual([]);
+    expect((await adapter.loadCheckpoint()).cursor).toBe(9);
+  });
+
+  test("B03 accepts a future drive tombstone without creating a storage or alias", async () => {
+    const repo = await database();
+    const adapter = new RepositorySyncAdapter(repo, accountId, "viewer");
+    await adapter.loadCheckpoint();
+    await adapter.applyRemoteBatch(batch(remote("drive", "future-disk_2:u:1", null, true), progress));
+    expect((await repo.readSyncProjection(accountId)).connected_storages).toEqual([]);
+    expect(await repo.getAccountSetting(accountId, "sync:v1:drive_aliases")).toBeFalsy();
+    expect((await adapter.loadCheckpoint()).cursor).toBe(8);
+  });
+
+  test.each([
+    ["B04", "115:1", { provider: 115, providerUid: "1" }],
+    ["B05", "Disk:1", { provider: "Disk", providerUid: "1" }],
+    ["B05", `${"a".repeat(65)}:u:1`, { provider: "a".repeat(65) }],
+    ["B06", "115:1", { provider: "115", providerUid: 1 }],
+    ["B07", "future-disk_2:", { providerUid: "" }],
+    ["B07", "future-disk_2:u:1", { providerUid: " u:1 " }],
+    ["B08", "future-disk_2:a\nb", { providerUid: "a\nb" }],
+    ["B09", "future-disk_2:not-the-uid", {}],
+    ["B09", "115:wrong", { provider: "115" }],
+    ["B09", "115:wrong", null],
+  ] as const)("%s rejects corrupt identity %s before committing sibling rows or the cursor", async (_, key, fields) => {
+    const repo = await database();
+    const adapter = new RepositorySyncAdapter(repo, accountId, "viewer");
+    await adapter.loadCheckpoint();
+    await expect(adapter.applyRemoteBatch(batch(known, progress, remote("drive", key, fields && { ...drive, ...fields }))))
+      .rejects.toThrow("Invalid synced drive identity");
+    expect((await repo.readSyncProjection(accountId)).connected_storages).toEqual([]);
+    expect(await repo.listSyncStateRecords(accountId)).toEqual([]);
+    expect((await adapter.loadCheckpoint()).cursor).toBe(0);
+  });
+
+  test("B10 publishes all six legacy acquisition providers before PikPak, stable across reloads", async () => {
+    const repo = await database();
+    await repo.setAccountSetting(accountId, configKey, JSON.stringify({ enabled: true }));
+    for (const [provider, payload] of driveList) await repo.upsertConnectedStorage({ id: `cs_${provider}`, accountId, provider,
+      providerUid: `${provider}-uid`, payload, label: provider, rootCid: "root", createdAt: now });
+    const adapter = new RepositorySyncAdapter(repo, accountId, "host", {
+      managed: { role: "host", surface: "nas", now: () => Date.parse(now) }, primaryMobileSettings: async () => new Map(),
+    });
+    await adapter.loadCheckpoint();
+    const device = await adapter.getLocalRecord("device", "host");
+    const providers = ["115", "123", "guangya", "quark", "tianyi", "uc", "pikpak"];
+    expect(device?.envelope.payload).toMatchObject({ acquireTargets: providers.map(provider => ({ channels: [provider] })) });
+    await adapter.loadCheckpoint();
+    expect(await adapter.getLocalRecord("device", "host")).toEqual(device);
+  });
+});
 
 describe("optional title genre projection", () => {
   it("drops legacy names on collect and preserves local IDs against absent or invalid remote fields", async () => {
@@ -681,19 +844,9 @@ describe("two SQLite replicas through the in-memory v2 mailbox", () => {
     expect(workspace.some(file => file.path.includes("-conflict-"))).toBe(false);
   });
 
-  const syncPgUrl = process.env.MEDIA_TRACK_TEST_SYNC_POSTGRES_URL ||
-    (process.env.MEDIA_TRACK_CI_REQUIRE_POSTGRES === "1" ? process.env.MEDIA_TRACK_POSTGRES_URL : undefined);
   it.runIf(!!syncPgUrl)("converges between SQLite and PostgreSQL on the same in-memory v2 mailbox", async () => {
     const { a, rootB, cycleA, run } = await setupSync();
-    const connectionString = syncPgUrl!;
-    const schema = `sync_${randomUUID().replace(/-/g, "")}`;
-    const admin = new pg.Pool({ connectionString });
-    cleanups.push(() => admin.end());
-    await admin.query(`CREATE SCHEMA ${schema}`);
-    cleanups.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); });
-    const pool = new pg.Pool({ connectionString, options: `-c search_path=${schema}` });
-    const postgres = new PostgresWorkflowRepository(pool);
-    cleanups.push(() => postgres.close());
+    const postgres = await postgresReplica();
     await a.repo.upsertConnectedStorage({ accountId, id: "cs_sqlite", provider: "pan115", providerUid: "1234",
       label: "scan", payload: { cookie: "UID=1234", meta: { credentialEpoch: 1 } }, rootCid: "001", createdAt: now });
     seedSeason(a.sql, "local-season", "cs_sqlite");

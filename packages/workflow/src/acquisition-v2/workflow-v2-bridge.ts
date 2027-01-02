@@ -20,7 +20,7 @@ import { buildReplacementReport, buildSeasonReport, buildSeriesReport, formatRep
 import type { VerifiedEpisodeBinding } from "../episode-binding.js";
 import { appliedSelectionPreference } from "../selection-preference.js";
 import { classifyTransferBlock } from "./transfer-block.js";
-import { classifySearchSourceFault } from "./search-source-fault.js";
+import { classifySearchSourceFault, type SearchSourceFault } from "./search-source-fault.js";
 import type { RunAcquisitionV2WorkflowResult } from "./workflow-v2.js";
 
 /**
@@ -116,7 +116,7 @@ export function bridgeV2WorkflowToResult(input: {
   // 于是判 no_coverage、用户读到「暂未找到可用资源」—— 真实案例里这样持续了
   // 6 天。判定读 sandbox 写下的结构化审计事件,不猜(见 classifySearchSourceFault)。
   const sourceFault = classifySearchSourceFault(v2.auditEvents);
-  const searchSourceFaultReason = nothingLanded && sourceFault ? sourceFault.reason : null;
+  const searchSourceFaultReason = nothingLanded ? sourceFault : null;
 
   const selectionPreference = appliedSelectionPreference(v2.auditEvents);
 
@@ -272,7 +272,7 @@ function buildNotification(input: {
   status: WorkflowStatus;
   /** Honest 转存失败 reason when transfers were systemically blocked (else null). */
   transferBlockReason?: string | null;
-  searchSourceFaultReason?: string | null;
+  searchSourceFaultReason?: SearchSourceFault | null;
   newlyObtainedCodes: string[];
   workflowRunId: string;
   now: () => string;

@@ -2,10 +2,58 @@ import { afterEach, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { managedFixture, type ManagedFixture } from "./test-worker";
 import { managedAction } from "./v2-actions";
+import { deviceSummary, isTrialOnly } from "./device-summary";
 
 vi.mock("server-only", () => ({}));
 let test: ManagedFixture;
 afterEach(async () => { await test?.close(); });
+
+it("keeps trial metadata scoped to the control session across OTP, QR, restart, checkout and lease refresh", async () => {
+  test = await managedFixture();
+  const { f } = test;
+  const trialEndsAt = f.state.passEnd = f.clock.now + 7 * 86_400_000;
+  let field: number | undefined = trialEndsAt;
+  test.transport.mockImplementation(async (url, init) => {
+    const res = await f.transport(url, init);
+    if (!res.ok || !/\/(otp\/verify|me|quick-logins\/redeem)$/.test(String(url))) return res;
+    const body = await res.json();
+    (body.account ?? body).trialEndsAt = field;
+    return Response.json(body);
+  });
+  const host = test.device("nas");
+  const login = await host.login();
+  expect(login).toMatchObject({ trialEndsAt, passEnd: trialEndsAt });
+  field = undefined;
+  const legacy = await host.s.action({ op: "check" });
+  expect(legacy).not.toHaveProperty("trialEndsAt");
+  expect(legacy.detailsRevision).not.toBe(login.detailsRevision);
+  field = trialEndsAt;
+  await host.s.action({ op: "check" });
+  const mounted = await host.s.action({ op: "start", driveModes: {} });
+  expect(isTrialOnly(deviceSummary(mounted))).toBe(true);
+  const viewer = test.device();
+  const issued = await host.s.action({ op: "quick" });
+  const joined = await viewer.s.action({ op: "redeem", ticket: issued.quick!.ticket });
+  expect(joined.trialEndsAt).toBe(trialEndsAt);
+  await viewer.s.close();
+  const reopened = viewer.open();
+  expect((await reopened.accountView()).trialEndsAt).toBe(trialEndsAt);
+  f.advance();
+  f.pay();
+  // The receipt can arrive through /me or a signed device refresh first.
+  const checkout = await host.s.action({ op: "checkout" });
+  expect(isTrialOnly(checkout)).toBe(false);
+  expect(checkout.access).toEqual(mounted.access);
+  const synced = await reopened.action({ op: "check" });
+  expect(synced.passEnd).toBe(f.state.passEnd);
+  expect(isTrialOnly(synced)).toBe(false);
+  expect((await host.s.action({ op: "check" })).passEnd).toBe(f.state.passEnd);
+  await reopened.action({ op: "leave" });
+  expect(await reopened.summary()).not.toHaveProperty("trialEndsAt");
+  field = undefined;
+  await reopened.action({ op: "send", email: "second@example.org" });
+  expect(await reopened.action({ op: "verify", code: test.code() })).not.toHaveProperty("trialEndsAt");
+});
 
 it("binds each new QR to an active host and a single 120s window, revocable before use", async () => {
   test = await managedFixture();

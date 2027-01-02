@@ -1,3 +1,4 @@
+import type { SearchSourceFault } from "./acquisition-v2/search-source-fault.js";
 import { isEpisodeAired, isSeasonComplete, todayInShanghai } from "./episode-airing.js";
 import { episodePartsFromCode } from "./domain.js";
 import type {
@@ -111,7 +112,7 @@ export interface SeasonReportInput {
   /** 搜索源本轮全程故障时的原因(见 classifySearchSourceFault)。与
    *  transferBlockReason 同一形制:只在 noCoverage 时有意义,存在则覆盖
    *  「暂未找到可用资源」——源连不上不等于这部片子没有资源(别甩锅)。 */
-  searchSourceFaultReason?: string | null;
+  searchSourceFaultReason?: string | SearchSourceFault | null;
   /** Real landed video files: count + summed bytes. The card/push show the true
    *  per-episode size from these (总字节 / 文件数), not a claimed quality tag. */
   fileCount?: number;
@@ -137,20 +138,23 @@ function sizeFields(input: { fileCount?: number; totalBytes?: number }): {
  *  Shared by the TV bridge and the movie workflow so both report identically. */
 export function emptyRunOutcome(
   transferBlockReason?: string | null,
-  searchSourceFaultReason?: string | null,
+  searchSourceFaultReason?: string | SearchSourceFault | null,
   onDemandOnly = false,
 ): { status: NotificationReportStatus; lines: string[] } {
+  const fault = typeof searchSourceFaultReason === "string" ? null : searchSourceFaultReason;
+  const reason = (typeof searchSourceFaultReason === "string" ? searchSourceFaultReason : fault?.reason)?.trim();
   if (transferBlockReason && transferBlockReason.trim()) {
-    // 转存受阻优先于搜索源故障:能走到转存说明资源已经找到了,用户手上的问题是
-    // 「配额/登录/VIP」这种立刻可动手的事;而搜索源故障那句只会让他去查一个其实
-    // 已经工作过的源。给最靠近用户下一步动作的那条。
-    return { status: "failed", lines: [`转存失败:${transferBlockReason.trim()}`] };
+    // A candidate reached storage. Lead with the actionable refusal and keep
+    // an incomplete search as secondary context.
+    const lines = [`转存失败:${transferBlockReason.trim()}`];
+    if (reason && fault?.status.includes("degraded")) lines.push(reason);
+    return { status: "failed", lines };
   }
-  if (searchSourceFaultReason && searchSourceFaultReason.trim()) {
+  if (reason) {
     // 别甩锅:源连不上不等于这部片子没有资源。报 failed 而非 no_coverage ——
     // no_coverage 会把它归进「确实没有、继续等」那一桶,而这是系统故障,用户
     // 看一眼就该知道去修配置/等源恢复,而不是以为片源不存在。
-    return { status: "failed", lines: [searchSourceFaultReason.trim()] };
+    return { status: "failed", lines: [reason] };
   }
   return { status: "no_coverage", lines: [onDemandOnly ? ON_DEMAND_MISS : NO_COVERAGE] };
 }
@@ -237,7 +241,7 @@ export function buildSeriesReport(input: {
   /** See SeasonReportInput.transferBlockReason — honest 转存失败 when blocked. */
   transferBlockReason?: string | null;
   /** See SeasonReportInput.searchSourceFaultReason — honest 搜索源故障. */
-  searchSourceFaultReason?: string | null;
+  searchSourceFaultReason?: string | SearchSourceFault | null;
   meta?: NotificationTitleMeta;
   fileCount?: number;
   totalBytes?: number;
@@ -319,7 +323,7 @@ export function buildReplacementReport(input: {
   /** Episodes that were plain gaps and landed in the same run (TV only). */
   newlyObtained?: string[];
   transferBlockReason?: string | null;
-  searchSourceFaultReason?: string | null;
+  searchSourceFaultReason?: string | SearchSourceFault | null;
   meta?: NotificationTitleMeta;
 }): NotificationReport {
   const replaced = input.results.filter((r) => r.outcome === "replaced").map((r) => r.episode);

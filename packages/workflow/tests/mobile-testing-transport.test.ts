@@ -262,6 +262,27 @@ describe("mobile-testing sync transport & mailbox protocol fidelity", () => {
     expect(f.devices.has(grant.slot)).toBe(false);
   });
 
+  it.each(["mobile", "nas", "desktop"] as const)("ignores malformed trial metadata and keeps %s compatible with old control replies", async surface => {
+    const f = await cinemaFixture();
+    cleanups.push(f.close);
+    const { installation } = await f.app(surface);
+    let field: unknown = f.clock.now + 86_400_000;
+    const client = new MediarySyncV2Client({ installation, surface, audience: "sync-test", publicKeys: f.publicKeys,
+      transport: async (url, init) => {
+        const response = await f.transport(url, init);
+        if (!response.ok || !/\/(otp\/verify|me)$/.test(String(url))) return response;
+        return Response.json({ ...await response.json(), trialEndsAt: field });
+      } });
+    const sent = await client.sendOtp("login", address);
+    const account = await client.verifyOtp("login", sent, fixtureCode(f));
+    expect(account.trialEndsAt).toBe(surface === "mobile" ? undefined : field);
+    for (field of [undefined, null, "7", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const me = await client.me(account);
+      expect(me).not.toHaveProperty("trialEndsAt");
+      expect(me.sessionToken).toBe(account.sessionToken);
+    }
+  });
+
   it("rejects a malformed or mismatched control account even when the device lease is valid", async () => {
     const { f, host, session } = await setupCinema();
     const phone = await f.app("mobile");

@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { classifyTransferBlock, recordStorageFailure } from "../src/acquisition-v2/transfer-block.js";
+import { classifySearchSourceFault } from "../src/acquisition-v2/search-source-fault.js";
+import type { TransferAttempt } from "../src/domain.js";
 import {
   buildMovieReport,
   buildReplacementReport,
@@ -184,6 +187,46 @@ describe("landedSize", () => {
 
 describe("transferBlockReason — honest report when transfers were blocked (not no_coverage)", () => {
   const s = season({ totalEpisodes: 12, latestAiredEpisode: 1 });
+  it("C08 explains GuangYa authorization before degraded Prowlarr in movie, TV and push reports", () => {
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "prepare", new Error("GUANGYA_REFRESH_FAILED: invalid_grant access_token=private"));
+    expect(attempts[0]?.providerMessage).toBe("GUANGYA_REFRESH_FAILED: invalid_grant");
+    const transferBlockReason = classifyTransferBlock(attempts)?.reason ?? null;
+    const sourceFault = (status: string) => classifySearchSourceFault([{
+      type: "no_coverage_refused_source_unhealthy", message: "拒绝无覆盖上报",
+      data: { status, unhealthySources: ["Prowlarr"] },
+    }]);
+    const searchSourceFaultReason = sourceFault("degraded");
+    expect(searchSourceFaultReason?.reason).toContain("Prowlarr 本次查询不完整");
+    expect(emptyRunOutcome(transferBlockReason, sourceFault("unreachable")).lines).toEqual([`转存失败:${transferBlockReason}`]);
+    const common = { titleName: "迷雾追踪", noCoverage: true, transferBlockReason, searchSourceFaultReason };
+    for (const report of [
+      { ...buildMovieReport(common.titleName), ...emptyRunOutcome(transferBlockReason, searchSourceFaultReason) },
+      buildSeasonReport({ ...common, season: s, episodes: episodes({ season: s, obtained: [] }) }),
+      buildSeriesReport({ ...common, seasons: [] }),
+    ]) {
+      expect(report.status).toBe("failed");
+      expect(report.lines[0]).toMatch(/转存失败.*光鸭.*重新登录/);
+      expect(report.lines[1]).toBe(searchSourceFaultReason?.reason);
+      expect(formatReportPushText(report)).toContain("光鸭云盘授权已失效");
+      expect(JSON.stringify(report)).not.toMatch(/暂未找到|private|invalid_grant|GUANGYA/);
+    }
+  });
+  it("reports GuangYa token-persistence failure ahead of degraded Prowlarr without blaming login revocation", () => {
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "execute", new Error("GUANGYA_TRANSIENT: token persistence failed"));
+    expect(attempts[0]?.providerMessage).toBe("GUANGYA_TRANSIENT: token persistence failed");
+    const transferBlockReason = classifyTransferBlock(attempts)?.reason ?? null;
+    const searchSourceFaultReason = classifySearchSourceFault([{
+      type: "no_coverage_refused_source_unhealthy", message: "拒绝无覆盖上报",
+      data: { status: "degraded", unhealthySources: ["Prowlarr"] },
+    }]);
+    const outcome = emptyRunOutcome(transferBlockReason, searchSourceFaultReason);
+    expect(outcome.status).toBe("failed");
+    expect(outcome.lines[0]).toMatch(/转存失败.*光鸭.*保存.*授权/);
+    expect(outcome.lines[0]).not.toMatch(/重新登录|失效/);
+    expect(outcome.lines[1]).toBe(searchSourceFaultReason?.reason);
+  });
   it("buildSeasonReport: noCoverage + block reason → status failed + 转存失败 line (not 暂未找到资源)", () => {
     const report = buildSeasonReport({
       titleName: "心灵奇旅",

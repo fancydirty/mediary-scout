@@ -1,8 +1,8 @@
 import { z } from "zod";
-import type { TvPairingPreview } from "@media-track/workflow/sync";
-import type { DeviceSource } from "./device-summary";
+import type { CinemaAccount, TvPairingPreview, VerifiedDeviceLease } from "@media-track/workflow/sync";
+import { validTrialEnd, type DeviceSource } from "./device-summary";
 import type { preview } from "./partition";
-import type { SyncDriveCredentialMode, SyncOrderView } from "../sync-types";
+import type { SyncDriveCredentialMode, SyncOrderView, SyncPass } from "../sync-types";
 
 const mode = z.enum(["local_override", "synced"]);
 const id = z.string().trim().min(1).max(256);
@@ -53,6 +53,19 @@ export const managedAction = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("roster") }),
 ]);
 export type ManagedAction = z.infer<typeof managedAction>;
+
+/** A checkout can observe an extension before the next device refresh.
+ * A newer signed lease wins again, including after a refund. Never change
+ * the lease, its cutoff or the device decision based on the control reply. */
+export function passSnapshot(serverNow: number, account: CinemaAccount | undefined,
+  lease: VerifiedDeviceLease | null, expiredAt?: number): SyncPass {
+  const trialEndsAt = account?.trialEndsAt;
+  const extension = account && lease && validTrialEnd(trialEndsAt) && lease.passEnd === trialEndsAt &&
+    account.serverTime > lease.iat && Number.isSafeInteger(account.passEnd) && account.passEnd > trialEndsAt;
+  const passEnd = expiredAt ?? (extension ? account.passEnd : lease?.passEnd ?? account?.passEnd ?? null);
+  return { serverNow, passEnd, ...(validTrialEnd(trialEndsAt) && { trialEndsAt }) };
+}
+
 export interface ManagedSummary extends DeviceSource {
   mayDispatch: boolean; mayRunCinemaJobs: boolean;
   epoch: number | null; remoteReleasePending?: boolean;

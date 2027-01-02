@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { classifyTransferBlock, isSystemicTransferBlockMessage } from "../src/acquisition-v2/transfer-block.js";
+import { classifyDriveBlock, classifyTransferBlock, isSystemicTransferBlockMessage, recordStorageFailure } from "../src/acquisition-v2/transfer-block.js";
+import { deadLinkReason } from "../src/acquisition-v2/dead-links.js";
 import type { TransferAttempt } from "../src/domain.js";
 
 function attempt(over: Partial<TransferAttempt>): TransferAttempt {
@@ -13,6 +14,95 @@ function attempt(over: Partial<TransferAttempt>): TransferAttempt {
     ...over,
   };
 }
+
+describe("GuangYa token refresh (#436)", () => {
+  const expired = "GUANGYA_REFRESH_FAILED: invalid_grant";
+  const reason = "光鸭云盘授权已失效，请重新登录后重试。";
+
+  it.each([["C01", "prepare"], ["C02", "execute"]] as const)("%s records the %s failure once", (_, phase) => {
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", phase, new Error(expired));
+    expect(attempts).toMatchObject([{ id: `run_${phase}_error_1`, candidateId: "c1", status: "failed" }]);
+    expect(classifyTransferBlock(attempts)).toEqual({ driveBlocked: true, reason });
+  });
+
+  it("C03 treats rejected credentials as a read block without leaking provider details", () => {
+    expect(classifyDriveBlock(`transfer: ${expired} access_token=private 分享已失效`)).toEqual({ blocksRead: true, reason });
+    expect(deadLinkReason(attempt({ providerMessage: `${expired} 分享已失效` }), "guangya")).toBeNull();
+    expect(isSystemicTransferBlockMessage(expired)).toBe(true);
+    expect(isSystemicTransferBlockMessage(expired, true)).toBe(false);
+  });
+
+  it("C04 reports a missing credential writer or token-persistence failure separately from a revoked login", () => {
+    for (const providerMessage of [
+      "GUANGYA_REFRESH_FAILED: no durable credential writer",
+      "GUANGYA_TRANSIENT: token persistence failed",
+    ]) {
+      const failure = classifyDriveBlock(providerMessage);
+      expect(failure).toMatchObject({ blocksRead: true, reason: expect.stringMatching(/光鸭.*保存.*授权/) });
+      expect(failure?.reason).not.toMatch(/失效|重新登录|writer|persistence/);
+      const attempts: TransferAttempt[] = [];
+      recordStorageFailure(attempts, "run", "c1", "execute", new Error(`${providerMessage} refresh_token=secret`));
+      expect(attempts[0]?.providerMessage).toBe(providerMessage);
+      expect(classifyTransferBlock(attempts)).toEqual({ driveBlocked: true, reason: failure?.reason });
+    }
+  });
+
+  it.each(["temporarily_unavailable", "invalid_client"])("reports non-revocation GUANGYA_REFRESH_FAILED (%s) without blaming login expiry or blocking rereads", code => {
+    const providerMessage = `GUANGYA_REFRESH_FAILED: ${code} upstream detail`;
+    const failure = classifyDriveBlock(providerMessage);
+    expect(failure).toEqual({ blocksRead: false, reason: "光鸭云盘刷新授权失败，请稍后重试。" });
+    expect(failure?.reason).not.toMatch(/失效|重新登录/);
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "execute", new Error(providerMessage));
+    expect(attempts[0]?.providerMessage).toBe(`GUANGYA_REFRESH_FAILED: ${code}`);
+    expect(classifyTransferBlock(attempts)).toEqual({ driveBlocked: true, reason: "光鸭云盘刷新授权失败，请稍后重试。" });
+  });
+
+  it.each(["status=503", "登录超时，鉴权服务异常 VIP 配额 空间不足 分享不存在"])("C05 ignores transient refresh errors even with %s", suffix => {
+    const providerMessage = `GUANGYA_REFRESH_TRANSIENT: ${suffix}`;
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "execute", providerMessage);
+    expect(attempts).toEqual([]);
+    expect(classifyDriveBlock(providerMessage)).toBeNull();
+    expect(isSystemicTransferBlockMessage(providerMessage)).toBe(false);
+    expect(classifyTransferBlock([attempt({ providerMessage })])).toBeNull();
+    expect(deadLinkReason(attempt({ providerMessage }), "guangya")).toBeNull();
+  });
+
+  it("C06 names both blocked drives, deduplicating retries in either order", () => {
+    const failures = [attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }), attempt({ providerMessage: expired })];
+    for (const attempts of [failures, [...failures].reverse()]) {
+      const block = classifyTransferBlock([...attempts, ...attempts]);
+      expect(block?.driveBlocked).toBe(true);
+      expect(block?.reason.match(/光鸭/g)).toHaveLength(1);
+      expect(block?.reason.match(/115 网盘/g)).toHaveLength(1);
+    }
+
+    const mixedAuth = classifyTransferBlock([
+      attempt({ providerMessage: "GUANGYA_AUTH_FAILED: rejected after refresh" }),
+      attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }),
+    ]);
+    expect(mixedAuth?.driveBlocked).toBe(true);
+    expect(mixedAuth?.reason).toContain("光鸭云盘授权已失效");
+    expect(mixedAuth?.reason).toContain("115 网盘");
+
+    const mixedFallback = classifyTransferBlock([
+      attempt({ providerMessage: "云下载配额不足，请升级VIP" }),
+      attempt({ providerMessage: "PAN115_LIST_TOO_LARGE" }),
+    ]);
+    expect(mixedFallback?.driveBlocked).toBe(true);
+    expect(mixedFallback?.reason).toContain("115 网盘");
+    expect(mixedFallback?.reason).toContain("云下载配额不足，请升级VIP");
+  });
+
+  it("C07 preserves successful fallback and ignores a non-refusal", () => {
+    const blocked = attempt({ providerMessage: expired });
+    expect(classifyTransferBlock([blocked, attempt({ status: "succeeded" })])).toBeNull();
+    expect(classifyTransferBlock([blocked, attempt({ materializedFileIds: ["backup::1"] })])).toBeNull();
+    expect(classifyTransferBlock([{ ...blocked, status: "no_target_change" }])).toBeNull();
+  });
+});
 
 describe("classifyTransferBlock", () => {
   it.each([

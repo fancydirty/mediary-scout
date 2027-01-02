@@ -308,7 +308,7 @@ function buildResult(input: {
       onDemandOnly,
       results: input.replacementResults ?? [],
       transferBlockReason: transferBlock?.reason ?? null,
-      searchSourceFaultReason: sourceFault?.reason ?? null,
+      searchSourceFaultReason: sourceFault,
       meta,
     });
     const notification: NotificationEvent = {
@@ -360,7 +360,7 @@ function buildResult(input: {
         ...baseReport,
         ...emptyRunOutcome(
           transferBlock?.reason ?? null,
-          sourceFault?.reason ?? null,
+          sourceFault,
           onDemandOnly,
         ),
       };

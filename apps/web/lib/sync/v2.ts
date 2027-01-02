@@ -23,7 +23,7 @@ import { consent, importLocal, originRow, preview, projectedTitleRows, sharedLog
 import { recoverLegacySubtitleFile, RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { DRIVE_MODES_KEY, credentialMode, hasUsableCredential, isPortableDriveKey, objectValue, portableDriveKey, type DriveModes } from "./drive-policy";
 import { CinemaError, decide, evidenceOf, permits, verifyEvidence, type AccessState, type Evidence } from "./v2-access";
-import { type AccountView, type ManagedAction, type ManagedReply, type ManagedSummary } from "./v2-actions";
+import { passSnapshot, type AccountView, type ManagedAction, type ManagedReply, type ManagedSummary } from "./v2-actions";
 import { erasePartition, openPartition, partitionDir } from "./v2-database";
 import { createInstallationBox, installationProof, newKeyId, seal, unseal, type ProtectedKeys } from "./v2-protection";
 import { changeMode, changeModes, pendingShareKeys, profileRepository, reconcileCloudDrives, reconcilePendingShares } from "./v2-profile";
@@ -754,10 +754,11 @@ export class ManagedCinema {
     const auth = this.auth, m = auth?.member;
     const now = trustedNow || this.options.clock().wall || Date.now();
     const expired = hostExpired || access.view === "locked" && access.cause === "expired";
-    const passEnd = (expired ? auth?.expiredAt : undefined) ?? this.lease?.passEnd ?? auth?.account?.passEnd ?? null;
     const surface = this.options.surface;
     const localLabel = resolveLocalDeviceLabel(hostname(), surface);
     const holder = decision.mayRequestOwnDeletion && !!auth?.account?.rights.mayRequestOwnDeletion;
+    const pass = passSnapshot(now, holder ? auth?.account : undefined, this.lease, expired ? auth?.expiredAt : undefined);
+    const { passEnd, trialEndsAt } = pass;
     return { enabled: !!m && this.attached, role: this.role, phase: this.disk.phase, access,
       scope: this.viewScope(), revision: this.revision, surface, localLabel, legacy: this.legacy,
       ...(access.view === "cinema" ? { subtitleRevision: this.subtitleRevision, hostEndpointRevision: this.hostEndpointRevision } : {}),
@@ -765,13 +766,13 @@ export class ManagedCinema {
         { viewerModelLabel: viewerModelLabel(cinema) }),
       // The shell observes the lease clock on every tick. Only changes to
       // visible rows or their actions need a full settings read.
-      detailsRevision: wireHash(JSON.stringify([this.accountChanges, this.disk.phase, holder,
+      detailsRevision: wireHash(JSON.stringify([this.accountChanges, this.disk.phase, holder, passEnd, trialEndsAt,
         auth?.devices?.map(d => [d.slot, d.kind, d.role, d.displayName, d.ownerVerified,
           classifyDevicePresence(d.lastSeenAt, now)])])).slice(0, 24),
-      online: this.online, epoch: m?.hostEpoch ?? null, passEnd, hostExpired,
+      online: this.online, epoch: m?.hostEpoch ?? null, ...pass, hostExpired,
       ...(this.upgradeRequired && { upgradeRequired: true }),
       purgeAt: auth?.account?.purgeAt ?? (expired && passEnd && passEnd <= now ? passEnd + 180 * 86_400_000 : null),
-      serverNow: now, observedAt: auth?.observedAt ?? null, lastSuccessAt: auth?.lastSuccessAt ?? null,
+      observedAt: auth?.observedAt ?? null, lastSuccessAt: auth?.lastSuccessAt ?? null,
       mayBill: decision.mayBill && !!auth?.account?.rights.mayBill, mayRequestOwnDeletion: holder,
       mayDispatch: decision.mayDispatch, mayRunCinemaJobs: decision.mayRunCinemaJobs,
       needsEmail: !holder && (!!auth?.account || !!m?.ownerVerified),

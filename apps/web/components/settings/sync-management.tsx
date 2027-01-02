@@ -10,7 +10,8 @@ import type { SyncDriveCredentialMode } from "../../lib/sync-types";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { useCinemaAccount } from "./sync-client";
-import { needsHostSetup } from "./sync-payment";
+import { needsHostSetup, trialUsed } from "./sync-payment";
+import { trialStatus } from "../../lib/sync/device-summary";
 import { SyncConfirm, SyncLine, SyncPage } from "./sync-ui";
 
 const providers: Readonly<Record<string, string>> = STORAGE_BRAND_LABELS;
@@ -125,7 +126,7 @@ export function passDate(ms: number) {
 function passHint(s: DeviceSummary): string {
   if (s.passEnd && s.passEnd > s.serverNow && !s.expired) {
     const prefix = s.enabled && !s.fresh ? "上次记录 · " : "";
-    return prefix + "有效至 " + passDate(s.passEnd);
+    return prefix + (trialStatus(s) ?? "有效至 " + passDate(s.passEnd));
   }
   if (s.expired) return "已到期，主机仍可在本机使用。";
   return "尚未开通";
@@ -140,14 +141,15 @@ export function ManageCinema({ s }: { s: DeviceSummary }) {
   const canPay = verified && !mobile && s.mayBill && !s.upgradeRequired && (!s.enabled || s.fresh || s.expired);
   const pass = Boolean(s.passEnd && s.passEnd > s.serverNow && !s.expired);
   const setup = needsHostSetup(s);
+  const trial = trialStatus(s) || trialUsed(s);
   return <SyncPage title={mobile ? "账号与同步" : "管理影院"}>
     {verified ? <SyncLine icon={Mail} name="影院持有人" hint={account.email} />
       : canVerify && <SyncLine icon={Mail} name="验证邮箱" id="sync-account-email" disabled={!!busy}
           hint={s.expired && !mobile ? "验证持有人邮箱后可续费或管理影院账号。" : "验证持有人邮箱后可管理这座影院。"} onClick={() => open("email")} />}
     {!mobile && (verified || host) && <SyncLine icon={Ticket} name="同步通行证" hint={passHint(s)}>
       {canPay && <Button variant="secondary" id="sync-account-checkout" disabled={!!busy}
-        onClick={() => open(setup ? "resume-host" : s.enabled || s.hasCinema ? "checkout" : "consent")}>
-        {setup ? "设为影院主机" : pass || s.expired ? "续费" : "开通"}</Button>}
+        onClick={() => open(setup ? "resume-host" : trial || s.enabled || s.hasCinema ? "checkout" : "consent")}>
+        {setup ? "把本机设为影院主机" : trial ? "购买时长" : pass || s.expired ? "续费" : "开通"}</Button>}
     </SyncLine>}
     {(s.enabled || s.hasCinema) && <SyncLine icon={MonitorSmartphone} name="设备席位"
       hint={s.enabled && s.access.view !== "locked" ? `已使用 ${s.used} / ${s.limit} 台` : `最多 ${s.limit} 台设备`}

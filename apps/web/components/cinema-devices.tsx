@@ -1,15 +1,15 @@
 "use client";
 
 import { useEffect, useRef, type ReactNode } from "react";
-import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Mail, Monitor, MonitorSmartphone, QrCode, RefreshCw,
+import { ArrowRight, ArrowUpRight, ChevronRight, CloudCheck, CloudOff, Laptop, Monitor, MonitorSmartphone, QrCode, RefreshCw,
   ScanLine, Server, Smartphone, TvMinimal, X } from "lucide-react";
-import { CLIENT_UPGRADE_MESSAGE, deviceWarning, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
+import { CLIENT_UPGRADE_MESSAGE, deviceWarning, trialStatus, type DeviceRow, type DeviceSummary } from "../lib/sync/device-summary";
 import { Button } from "./ui/button";
 import { HostLinks } from "./host-links";
 import { ClientDownloadEntry } from "./client-downloads";
 import { Popover, PopoverContent, PopoverTrigger, returnTopbarFocus } from "./ui/popover";
 import { MOBILE_HOST_GUIDE, useCinemaAccount, type SyncScreen } from "./settings/sync-client";
-import { hostRequirement, needsHostSetup, PASS_PRICING } from "./settings/sync-payment";
+import { needsHostSetup, TRIAL_SETUP, TRIAL_STARTED, TRIAL_USED, trialUsed } from "./settings/sync-payment";
 
 export const presenceLabel = { online: "在线", recent: "近期活跃", offline: "离线", unknown: "状态未知" };
 export const deviceIcon = (kind: string, role: string) => {
@@ -55,12 +55,8 @@ function Row({ row, showPresence, summary }: { row: DeviceRow; showPresence: boo
 }
 
 function Continuity() {
-  return <div className="pop-continuity m2-tabular" aria-label="双屏续看示意">
-    <div className="frame"><div className="cap"><b>电脑</b><span>间谍过家家 S1E5</span></div>
-      <div className="bar"><i /></div></div>
-    <ArrowRight size={16} aria-hidden />
-    <div className="frame"><div className="cap"><b>手机</b><span>08:12</span></div>
-      <div className="bar"><i /></div></div>
+  return <div className="pop-continuity" aria-hidden>
+    <i className="pop-screen" /><span /><i className="pop-phone" />
   </div>;
 }
 
@@ -93,6 +89,8 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const full = !!s && s.used >= s.limit;
   const standalone = !s?.enabled;
   const setup = s && needsHostSetup(s);
+  const trial = s && trialStatus(s);
+  const usedTrial = s?.mayBill && trialUsed(s);
   const intro = s && standalone && !s.holder && !s.legacy && !s.needsEmail && s.phase !== "preview";
   const current: DeviceRow | null = s ? { self: true, label: s.localLabel, role: s.role, kind: s.surface, presence: "unknown" } : null;
   const showPresence = !standalone && !paused && !preparing;
@@ -113,8 +111,8 @@ export function CinemaDevices({ visible, toggle, storageId }: {
   const renew = () => action(s?.mayBill ? "checkout" : "email");
   let label = "影院设备";
   if (paused) label += "，同步已暂停";
-  else if (setup) label += "，通行证已生效，请设置影院主机";
-  else if (soon && s) label += "，" + deadline(s);
+  else if (setup) label += trial ? "，" + TRIAL_STARTED : "，通行证已生效，请设置影院主机";
+  else if (soon && s) label += "，" + (trial ?? deadline(s));
   if (s?.upgradeRequired) label += "，" + CLIENT_UPGRADE_MESSAGE;
 
   function renderBody() {
@@ -128,19 +126,23 @@ export function CinemaDevices({ visible, toggle, storageId }: {
     if (standalone) {
       let buttonLabel: ReactNode;
       if (s.legacy) buttonLabel = "保留本机片库";
-      else if (setup) buttonLabel = "将本机设为影院主机";
+      else if (setup) buttonLabel = "把本机设为影院主机";
+      else if (usedTrial) buttonLabel = "购买时长";
       else if (s.holder) buttonLabel = "继续设置同步";
       else if (!intro || s.surface === "mobile") buttonLabel = "用邮箱登录";
-      else buttonLabel = <><Mail size={17} aria-hidden />用邮箱开通或登录</>;
+      else buttonLabel = <>免费体验 7 天<ArrowRight size={16} aria-hidden /></>;
       let nextScreen: SyncScreen = "email";
       if (s.legacy) nextScreen = "retain";
       else if (setup) nextScreen = "resume-host";
+      else if (usedTrial) nextScreen = "checkout";
       else if (s.holder) nextScreen = "consent";
       let introCopy: ReactNode;
       if (s.legacy) {
         introCopy = "检测到旧开发版同步配置。请先保留本机片库，旧云端副本无法通过邮箱恢复。";
       } else if (setup) {
-        introCopy = "同步通行证已生效。还需设置影院主机，手机和其他设备才能加入。无需再次付款。";
+        introCopy = trial ? TRIAL_SETUP : "同步通行证已生效。还需设置影院主机，手机和其他设备才能加入。无需再次付款。";
+      } else if (usedTrial) {
+        introCopy = TRIAL_USED;
       } else if (s.holder) {
         if (s.accountState === "wiping") introCopy = "正在清理云端副本。旧副本无法恢复，请等清理完成后再继续。";
         else if (s.accountState === "preparing") introCopy = "影院正在准备中。完成首次同步后再检查。";
@@ -151,15 +153,14 @@ export function CinemaDevices({ visible, toggle, storageId }: {
       } else if (s.surface === "mobile") {
         introCopy = "请先在电脑或 NAS 上设置影院主机，再用同一邮箱登录。";
       } else {
-        introCopy = <>同步通行证 {PASS_PRICING}，不自动续费。<br />{hostRequirement(s.limit)}</>;
+        introCopy = "填个邮箱直接免费试 7 天，不用先付钱。";
       }
       return <div className="m2-devices-intro">
         {s.upgradeRequired && <p role="status">{CLIENT_UPGRADE_MESSAGE}</p>}
-        {intro && s.surface !== "mobile" && <h3>合上电脑，手机接着看</h3>}
+        {intro && s.surface !== "mobile" && <><Continuity /><h3>换到手机或客厅电视接着看</h3></>}
+        {setup && trial && <h3>{TRIAL_STARTED}</h3>}
         <p>{introCopy}</p>
-        {intro && s.surface !== "mobile" && <Continuity />}
         <Button disabled={!!busy} onClick={() => action(nextScreen)}>{buttonLabel}</Button>
-        {intro && s.surface !== "mobile" && <p className="pop-note">已有通行证？用同一邮箱登录即可。</p>}
         {s.holder && (s.accountState === "wiping" || s.accountState === "preparing") && (
           <button type="button" className="m2-sync-safe mt-2" disabled={!!busy} onClick={() => void run({ op: "check" })}>重新检查状态</button>
         )}
@@ -183,7 +184,10 @@ export function CinemaDevices({ visible, toggle, storageId }: {
       </div>;
     }
     return <>
-      {soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
+      {trial && s.active && s.fresh && host ? <div className="m2-trial-status" data-soon={soon}>
+        <span role="status">{trial}</span>
+        {s.mayBill && <button disabled={!!busy} onClick={renew}>购买时长<ChevronRight size={14} aria-hidden /></button>}
+      </div> : soon && <div className="m2-devices-line is-soon"><span>{deadline(s)}</span>
         {(s.mayBill || s.needsEmail) && <button disabled={!!busy} onClick={renew}>{s.mayBill ? "前往续费" : "验证邮箱"}<ArrowUpRight size={15} /></button>}
       </div>}
       <div className="m2-devices-line">
@@ -192,8 +196,8 @@ export function CinemaDevices({ visible, toggle, storageId }: {
           className={busy === "sync" ? "animate-spin motion-reduce:animate-none" : ""} />立即同步</button>
       </div>
       {s.canAddTv && <div className="mb-4 flex flex-wrap gap-2">
-        <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("tv")}>
-          <TvMinimal size={17} aria-hidden />{full ? "替换电视" : "添加电视"}</Button>
+        <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("setup-tv")}>
+          <TvMinimal size={17} aria-hidden />{full ? "替换电视" : "连接客厅电视"}</Button>
         {!full && <Button className="grow" variant="secondary" disabled={!!busy} onClick={() => action("quick")}>
           <QrCode size={17} aria-hidden />显示快捷登录二维码</Button>}
       </div>}
@@ -220,7 +224,14 @@ export function CinemaDevices({ visible, toggle, storageId }: {
         {renderBody()}
         {error && <p role="alert" className="m2-sync-error">{error}</p>}
       </div>
-      {s && <footer className={intro ? "is-intro" : undefined}>
+    {s && standalone && s.surface !== "mobile" && !s.legacy && !s.upgradeRequired ? <footer className="is-intro">
+        <button aria-label="连接客厅电视" disabled={!!busy} onClick={() => action("setup-tv")}><TvMinimal size={16} aria-hidden />连接客厅电视</button>
+      {intro ? <button disabled={!!busy} onClick={() => action("email")}>已有账号登录</button>
+        : <button onClick={manage}>多端同步 <ChevronRight size={15} aria-hidden /></button>}
+        <ClientDownloadEntry solo onClick={() => action("downloads")} />
+      </footer> : s && <footer>
+      {preparing && s.surface !== "mobile" && !s.legacy && !s.upgradeRequired &&
+          <button disabled={!!busy} onClick={() => action("setup-tv")}><TvMinimal size={16} aria-hidden />连接客厅电视</button>}
         <ClientDownloadEntry solo={standalone} onClick={() => action("downloads")} />
         {standalone && !s.holder && !s.legacy ? <>
           {intro && s.surface === "mobile" && <button disabled={!!busy} onClick={() => action("scan")}><ScanLine size={16} aria-hidden />扫码加入家里的影院</button>}

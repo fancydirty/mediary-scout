@@ -22,6 +22,7 @@ import {
 import { PLAYBACK_TICKS_PER_SECOND } from "@media-track/workflow/playback-thresholds";
 import { PRIVATE_PLAYBACK_HINT } from "../lib/emby-endpoints";
 import { PlaybackDownloads } from "./client-downloads";
+import type { ReleaseForSync } from "./trial-hint";
 import { isPlaybackCutoffForView, PLAYBACK_CUTOFF_EVENT, withSavedProgress } from "../lib/playback-updates";
 import type { MediaSheetResponse, MediaSheetSubtitle } from "../app/api/media/[tmdbId]/route";
 import {
@@ -141,7 +142,7 @@ export function MediaDetailSheet({
   initialPayload?: MediaSheetResponse | null;
 }) {
   const router = useRouter();
-  const { mediaTarget, closeMediaSheet, dismissMediaSheetForNavigation, refreshActivity, showToast,
+  const { mediaTarget, closeMediaSheet, closeSearch, dismissMediaSheetForNavigation, refreshActivity, showToast,
     recentPlayback, publishPlayback, viewScope, viewGeneration } = useCinemaOverlay();
   const [chat, setChat] = useState<SideChatTopic | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -912,6 +913,18 @@ export function MediaDetailSheet({
     closeMediaSheet();
   }, [closeMediaSheet]);
 
+  // The search dialog normally reopens beneath a result. Close it too, and
+  // let Radix retire this focus scope before mounting the next modal.
+  const afterClose = useRef<(() => void) | null>(null);
+  useEffect(() => () => { afterClose.current = null; }, []);
+  const releaseForSync: ReleaseForSync = open => {
+    if (afterClose.current) return;
+    afterClose.current = open;
+    launchCheck.current?.abort();
+    closeSearch();
+    handleCloseSheet();
+  };
+
   const closeWebPlayer = () => {
     launchCheck.current?.abort();
     webPlayerRef.current?.flushProgress();
@@ -1361,6 +1374,7 @@ export function MediaDetailSheet({
           isDemo={Boolean(payload?.isDemo)}
           nextEpisode={nextEp}
           onClose={closeWebPlayer}
+          releaseForSync={releaseForSync}
           onPlayback={publishPlayback}
           viewScope={viewScope}
           viewGeneration={viewGeneration}
@@ -1416,6 +1430,13 @@ export function MediaDetailSheet({
         size="theater"
         aria-describedby={undefined}
         data-testid="media-detail-sheet"
+        onCloseAutoFocus={event => {
+          const open = afterClose.current;
+          if (!open) return;
+          event.preventDefault();
+          afterClose.current = null;
+          open();
+        }}
         data-playing={webPlayItem && !chat ? "true" : undefined}
         onEscapeKeyDown={event => {
           if (document.fullscreenElement) event.preventDefault();
@@ -1624,14 +1645,13 @@ export function MediaDetailSheet({
                     <span className="m2-launch-label">问 Cue</span>
                   </Button>
                 </div>
-                {!webPlayItem && restrictedPrimary && <PlaybackDownloads />}
               </div>
             </div>
 
             <div className="m2-title-body">
-              {!webPlayItem && !restrictedPrimary && !!restrictedEpisodes?.length && <>
-                <p className="text-sm text-[var(--m2-ink-2)]">{PRIVATE_PLAYBACK_HINT}</p>
-                <PlaybackDownloads />
+              {!webPlayItem && (restrictedPrimary || !!restrictedEpisodes?.length) && <>
+                {!restrictedPrimary && <p className="text-sm text-[var(--m2-ink-2)]">{PRIVATE_PLAYBACK_HINT}</p>}
+                <PlaybackDownloads release={releaseForSync} />
               </>}
               {setup && (
                 <div role="status" className="mt-4 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--m2-ink-2)]">

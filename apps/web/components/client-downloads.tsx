@@ -2,11 +2,14 @@
 
 import { useEffect, useState, type MouseEventHandler } from "react";
 import Image from "next/image";
-import { Check, Copy, Download, Laptop, Loader2, Monitor, Smartphone, Tv } from "lucide-react";
+import { ArrowRight, Check, Copy, Download, Laptop, Loader2, Monitor, MonitorSmartphone, Smartphone, Tv } from "lucide-react";
 import type { ClientDownloads } from "../lib/release-feed-server";
 import { CLIENT_INSTALLERS } from "../../desktop/src/release-distribution";
 import { copyText } from "../lib/copy-text";
 import { SyncPage } from "./settings/sync-ui";
+import { useCinemaAccount, type Status, type SyncScreen } from "./settings/sync-client";
+import { needsHostSetup, trialUsed } from "./settings/sync-payment";
+import { canOfferTrial, type ReleaseForSync } from "./trial-hint";
 
 export function ClientDownloadEntry({ solo, onClick }: { solo: boolean; onClick: MouseEventHandler<HTMLButtonElement> }) {
   return <button type="button" className="m2-client-entry" onClick={onClick} aria-label="下载客户端" aria-haspopup="dialog">
@@ -58,12 +61,12 @@ function CopyLink({ platform, url }: { platform: Platform; url: string | undefin
   </button>;
 }
 
-function DownloadLink({ platform, url, compact }: { platform: Platform; url: string | undefined; compact?: boolean }) {
+function DownloadLink({ platform, url, compact, label }: { platform: Platform; url: string | undefined; compact?: boolean; label?: string }) {
   const { name, file } = platforms[platform];
   return <a className="m2-client-link" href={url ?? fallback[platform]} rel="noopener noreferrer"
-    aria-label={name + " · 下载 " + file}>
+    aria-label={label ?? name + " · 下载 " + file}>
     <Download aria-hidden size={15} />
-    {compact ? name : "下载 " + file}
+    {label ?? (compact ? name : "下载 " + file)}
   </a>;
 }
 
@@ -105,11 +108,42 @@ export function TvDownload() {
   </div>;
 }
 
-export function PlaybackDownloads() {
+export function playbackSyncScreen(s: Status): SyncScreen | null {
+  if (!s || s.surface === "mobile" || s.upgradeRequired || s.deletionPending) return null;
+  if (s.legacy) return "retain";
+  if (s.canIssue) return "quick";
+  if (s.canAddTv || s.phase === "preparing") return "setup-tv";
+  if (s.mayBill && (s.expired || trialUsed(s))) return "checkout";
+  if (s.enabled) return "connect";
+  if (needsHostSetup(s)) return "resume-host";
+  return s.holder ? "consent" : "email";
+}
+
+export function PlaybackDownloads({ release }: { release: ReleaseForSync }) {
   const links = useDownloads();
+  const account = useCinemaAccount();
+  const screen = playbackSyncScreen(account?.summary);
+  const offer = canOfferTrial(account?.summary);
   return <div className="m2-playback-downloads" aria-busy={!links}>
-    <span>原画直连播放</span>
-    {(["macos", "windows", "android"] as const).map(platform =>
-      <DownloadLink compact key={platform} platform={platform} url={links?.[platform]} />)}
+    <section>
+      <h3><Laptop size={21} aria-hidden />就在电脑上看</h3>
+      <p>桌面客户端内置原生 mpv，4K HDR 与特效字幕直连播放，永久免费</p>
+      <div>
+        <DownloadLink platform="macos" label="下载 macOS 版" url={links?.macos} />
+        <DownloadLink platform="windows" label="下载 Windows 版" url={links?.windows} />
+      </div>
+    </section>
+    <section>
+      <h3><MonitorSmartphone size={21} aria-hidden />去手机或客厅电视上看</h3>
+      <p>{offer ? "同步片库、看到哪一秒和双语字幕，直接免费试 7 天（不用先付钱）" : "同步片库、看到哪一秒和双语字幕"}</p>
+      <div>
+        {screen && <button type="button" disabled={!!account.busy} onClick={() =>
+          release(() => account.open(screen, document.querySelector<HTMLElement>(".m2-devices")))}>
+          {offer ? "免费体验 7 天" : "连接手机或电视"}<ArrowRight size={15} aria-hidden />
+        </button>}
+        <DownloadLink platform="android" label="Android 手机" url={links?.android} />
+        <DownloadLink platform="androidTv" label="Android TV" url={links?.androidTv} />
+      </div>
+    </section>
   </div>;
 }

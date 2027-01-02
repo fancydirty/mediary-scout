@@ -90,7 +90,7 @@ export function TvReview({ preview, selected, select, disabled, decide }: {
   </SyncPage>;
 }
 
-export function TvPairingDialog({ verify }: { verify: () => void }) {
+export function TvPairingDialog({ verify, recheck }: { verify: () => void; recheck?: () => void }) {
   const { summary, busy, run, close, clearMessage, error } = useCinemaAccount();
   const [code, edit] = useState("");
   const [preview, show] = useState<TvPairingPreview>();
@@ -136,17 +136,18 @@ export function TvPairingDialog({ verify }: { verify: () => void }) {
     const copy = TV_PAIRING_RESULTS[result];
     return <SyncPage title={copy.title} body={copy.body} footer={<Button onClick={close}>知道了</Button>} />;
   }
-  if (!summary?.canAddTv || !summary.holder) return <SyncPage title="添加电视"
+  if (!summary?.canAddTv || !summary.holder) return <SyncPage title="连接客厅电视"
     body={summary?.canAddTv ? "请先验证影院持有人的邮箱，再核对电视短码。" : "请确认主机在线且同步已启用。"}
-    footer={<Button onClick={summary?.canAddTv ? verify : close}>{summary?.canAddTv ? "验证邮箱" : "关闭"}</Button>} />;
-  if (!preview) return <SyncPage title={summary.used >= summary.limit ? "替换电视" : "添加电视"}
-    body="输入电视屏幕上的 8 位字母短码，核对 4 位数字后即可接入影院。"
+    footer={<Button disabled={disabled} onClick={summary?.canAddTv ? verify : recheck ?? close}>
+      {summary?.canAddTv ? "验证邮箱" : recheck ? "重新检查状态" : "关闭"}</Button>} />;
+  if (!preview) return <SyncPage title="输入电视上的 8 位短码"
+    body="看看电视屏幕左边的 8 位字母（如果短码过期了，按一下电视遥控器确认键就能刷新）。"
     footer={<Button type="submit" form="tv-lookup" disabled={disabled || !valid}>{disabled ? "正在查询…" : "核对设备"}</Button>}>
     <form id="tv-lookup" onSubmit={e => { e.preventDefault(); void lookup(); }}>
-      <label className="m2-field-label" htmlFor="tv-code">电视上的 8 位字母短码</label>
-      <input id="tv-code" className="m2-input w-full text-center font-mono tracking-[.18em]" type="text" required
-        autoComplete="off" autoCapitalize="characters" spellCheck={false} placeholder="输入 8 位字母" enterKeyHint="next"
-        value={code} disabled={disabled} aria-invalid={invalid}
+      <label className="sr-only" htmlFor="tv-code">电视上的 8 位字母短码</label>
+      <input id="tv-code" className="m2-input m2-tv-code w-full text-center font-mono" type="text" required autoFocus
+        autoComplete="off" autoCapitalize="characters" spellCheck={false} placeholder="···· ····" enterKeyHint="next"
+        value={valid ? code.slice(0, 4) + " " + code.slice(4) : code} disabled={disabled} aria-invalid={invalid}
         onChange={e => { clearMessage(); edit(normalizeTvCode(e.currentTarget.value)); }} />
       {invalid &&
         <p role="alert" className="m2-sync-error">请按电视上的 {TV_CODE_LEN} 位字母输入，不要填写核对数字。</p>}

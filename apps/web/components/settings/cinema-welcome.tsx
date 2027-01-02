@@ -1,41 +1,15 @@
 "use client";
 
-import { useId, useState, useTransition } from "react";
-import { ChevronRight, HardDrive, Mail } from "lucide-react";
+import { useEffect, useId, useState, useTransition } from "react";
+import { ArrowRight, ChevronRight, Laptop, Mail, MonitorSmartphone, Server, TvMinimal } from "lucide-react";
 import { beginStandaloneCinemaAction } from "../../app/actions";
 import { saveTelemetryOptInAction } from "../../app/diagnostics-actions";
-import { CueFace, MediaryWordmark } from "../mediary-brand";
+import { MediaryWordmark } from "../mediary-brand";
 import { PulsePayloadPreviewDialog } from "./diagnostics-controls";
-import { useCinemaAccount } from "./sync-client";
-import { needsHostSetup } from "./sync-payment";
-
-function Projection() {
-  const id = useId().replaceAll(":", "");
-  const fill = (name: string) => `url(#${id}-${name})`;
-  return (
-    <div className="m2-projection" aria-hidden>
-      <svg viewBox="0 0 380 280" fill="none">
-        <defs>
-          <linearGradient id={id + "-screen"} x1="0%" y1="0%" x2="91%" y2="100%">
-            <stop stopColor="#659183" /><stop offset=".5" stopColor="#254e41" /><stop offset="1" stopColor="#101c18" />
-          </linearGradient>
-          <linearGradient id={id + "-rim"} x1="0%" y1="0%" x2="80%" y2="100%">
-            <stop stopColor="#c3ede0" /><stop offset="1" stopColor="#476357" stopOpacity=".34" />
-          </linearGradient>
-          <radialGradient id={id + "-light"}>
-            <stop stopColor="#55947b" stopOpacity=".34" /><stop offset="1" stopColor="#55947b" stopOpacity="0" />
-          </radialGradient>
-        </defs>
-        <rect width="380" height="280" fill={fill("light")} />
-        <g>{[-17,-10,-3,4,11].map((angle,i) => (
-          <rect key={angle} x={69+i*4} y={61+i*3} width={222} height={134} rx={18} transform={`rotate(${angle} 190 180)`}
-            fill={i === 4 ? fill("screen") : "#101d19"} stroke={fill("rim")} strokeWidth={1.4} opacity={0.12+0.22*i} />
-        ))}</g>
-      </svg>
-      <div><CueFace size={88} /></div>
-    </div>
-  );
-}
+import { useCinemaAccount, type SyncScreen } from "./sync-client";
+import { isTrialOnly } from "../../lib/sync/device-summary";
+import { needsHostSetup, trialUsed, TRIAL_SETUP, TRIAL_STARTED, TRIAL_TITLE, TRIAL_USED } from "./sync-payment";
+import { LivingRoom, TrialIntro, TrialTerms } from "./sync-showcase";
 
 export function CinemaWelcome({
   desktop,
@@ -44,8 +18,17 @@ export function CinemaWelcome({
   desktop: boolean;
   telemetryEnvDisabled?: boolean;
 }) {
-  const { open, summary } = useCinemaAccount();
+  const { open, summary, screen } = useCinemaAccount();
+  // A small library can mount directly without passing through the lock page.
+  // Keep pairing in front until the user closes it, then leave first-run setup.
+  useEffect(() => {
+    if (summary?.active && !screen) window.location.replace("/");
+  }, [summary?.active, screen]);
   const setup = summary && needsHostSetup(summary);
+  const trial = setup && isTrialOnly(summary);
+  const used = summary?.mayBill && trialUsed(summary);
+  const offer = summary && summary.surface !== "mobile" && !summary.holder;
+  const Local = desktop ? Laptop : Server;
   const telemetryInputId = useId();
   const [pending, start] = useTransition();
   const [error, setError] = useState("");
@@ -67,37 +50,48 @@ export function CinemaWelcome({
     });
   }
 
-  function handleOpenAccount() {
+  function handleOpenAccount(screen: SyncScreen) {
     if (telemetryOptIn && !telemetryEnvDisabled) {
       void saveTelemetryOptInAction(true);
     }
-    open(setup ? "resume-host" : summary?.holder ? "consent" : "email");
+    open(screen);
   }
 
-  let startLabel = desktop ? "在这台电脑上开始" : "在这里开始";
-  if (pending) startLabel = "正在准备…";
   return (
     <main className="m2-welcome">
       <div className="m2-welcome-bar"><MediaryWordmark /></div>
       <div className="m2-welcome-main">
-        <Projection />
+        <div className="m2-welcome-stage">
+          <h1>{offer ? TRIAL_TITLE : trial ? TRIAL_STARTED : "欢迎来到 Mediary"}</h1>
+          {offer && <p><TrialIntro /></p>}
+          <LivingRoom />
+          {summary && summary.surface !== "mobile" && <button className="m2-welcome-tv" type="button" disabled={pending}
+            onClick={() => handleOpenAccount("setup-tv")}><TvMinimal size={19} aria-hidden />连接客厅电视<ChevronRight size={16} aria-hidden /></button>}
+        </div>
         <div className="min-w-0">
-          <h1 className="mb-7 text-[30px] leading-tight font-semibold tracking-[-.02em]">欢迎来到 Mediary</h1>
-          <div className="divide-y divide-rule">
+          <div className="m2-welcome-choices">
             <button className="m2-cinema-choice" type="button" disabled={pending} onClick={begin}>
-              <HardDrive size={25} aria-hidden />
-              <span>{startLabel}
-                <span className="m2-pref-note">连接网盘，建立自己的片库。以后也能添加设备。</span>
+              <Local size={25} aria-hidden />
+              <span>{pending ? "正在准备…" : "先用这台电脑 / NAS"}
+                <span className="m2-pref-note">免费连接网盘、自动找片追更与本机原画播放，以后随时都能加设备。</span>
               </span><ChevronRight size={18} aria-hidden />
             </button>
+            {offer && <button className="m2-cinema-choice" data-trial type="button" disabled={pending}
+              onClick={() => handleOpenAccount("email")}>
+              <MonitorSmartphone size={25} aria-hidden />
+              <span>免费体验 7 天多端同步
+                <span className="m2-pref-note">把手机和客厅电视连进来一起看，不用先付钱。</span>
+              </span><ArrowRight size={18} aria-hidden />
+            </button>}
             {summary && <button className="m2-cinema-choice" type="button" disabled={pending}
-              onClick={handleOpenAccount}>
+              onClick={() => handleOpenAccount(setup ? "resume-host" : used ? "checkout" : summary.holder ? "consent" : "email")}>
               <Mail size={25} aria-hidden />
-              <span>{setup ? "将本机设为影院主机" : summary.holder ? "继续设置同步" : "登录已有账号"}
-                <span className="m2-pref-note">{setup ? "同步通行证已生效。确认网盘范围后开始同步。" : "带上你的片库、观看进度和影伴记忆。"}</span></span>
-              <ChevronRight size={18} aria-hidden />
+              <span>{setup ? "把本机设为影院主机" : used ? "购买时长" : summary.holder ? "继续设置同步" : "登录已有影院账号"}
+                <span className="m2-pref-note">{trial ? TRIAL_SETUP : used ? TRIAL_USED : setup ? "同步通行证已生效。确认网盘范围后开始同步。" : "带上已有的片库、观看进度和 Cue 记住的口味偏好。"}</span>
+              </span><ChevronRight size={18} aria-hidden />
             </button>}
           </div>
+          {offer && <p className="m2-welcome-terms"><TrialTerms limit={summary.limit} /></p>}
           {!telemetryEnvDisabled && (
             <div className="m2-welcome-telemetry">
               <input

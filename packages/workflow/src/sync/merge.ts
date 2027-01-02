@@ -1,6 +1,6 @@
 import { assertDeviceNotTombstoned, canonicalJsonStringify, type SyncEnvelope, type SyncVersion } from "./codec.js";
 import { withTitleGenres } from "./genres.js";
-import type { DrivePayload } from "./drive.js";
+import { isSyncDriveProvider, type DrivePayload } from "./drive.js";
 export { sanitizeCredentialForSync, type DrivePayload, type SyncDriveProvider } from "./drive.js";
 import { compareHlc, deviceShortId, isJoinedSyncCollection, type Hlc, type SyncCollection } from "./identity.js";
 
@@ -374,6 +374,7 @@ function dominates(coll: SyncCollection, newest: SyncVersion<unknown>, older: Sy
     }
     case "drive": {
       const left = a as DrivePayload, right = b as DrivePayload;
+      if (!isSyncDriveProvider(left.provider) || !isSyncDriveProvider(right.provider)) return false;
       return left.credentialEpoch >= right.credentialEpoch && stringsCover(left, right, CIDS);
     }
     case "workspace": {
