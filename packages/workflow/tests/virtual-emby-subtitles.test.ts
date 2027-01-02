@@ -324,6 +324,25 @@ describe("discoverCopyDirectoryMetadata", () => {
 });
 
 describe("DriveDirectoryTreeCache", () => {
+  it("shares the same listing across callers with different wait budgets", async () => {
+    vi.useFakeTimers();
+    try {
+      const cache = new DriveDirectoryTreeCache();
+      const files = [{ path: "Film.mp4", providerFileId: "video", sizeBytes: 12 }];
+      const load = vi.fn(() => new Promise<PackageTreeFile[]>(resolve => setTimeout(() => resolve(files), 4_500)));
+      const playback = cache.getOrList("drive", "folder", load, undefined, 8_000);
+      const ordinary = cache.getOrList("drive", "folder", load);
+      await vi.advanceTimersByTimeAsync(4_001);
+      expect(await ordinary).toBeNull();
+      expect(cache.hasInFlight("drive", "folder")).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await playback).toEqual(files);
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("deduplicates concurrent calls, caches positive/negative results, and handles invalidation", async () => {
     let nowMs = 1_000;
     const cache = new DriveDirectoryTreeCache({
@@ -443,7 +462,7 @@ describe("DriveDirectoryTreeCache", () => {
 });
 
 describe("Virtual Emby external subtitle endpoints", () => {
-  async function seedAnimeWithSubtitles() {
+  async function seedAnimeWithSubtitles(provider: "pan115" | "pikpak" = "pan115") {
     const repo = new InMemoryWorkflowRepository();
     await repo.createAccount({
       id: DEFAULT_ACCOUNT_ID,
@@ -461,7 +480,7 @@ describe("Virtual Emby external subtitle endpoints", () => {
     await repo.upsertConnectedStorage({
       id: drive115.id,
       accountId: DEFAULT_ACCOUNT_ID,
-      provider: "pan115",
+      provider,
       providerUid: "u115",
       label: "115网盘",
       payload: { cookie: "UID=1" },
@@ -633,6 +652,39 @@ describe("Virtual Emby external subtitle endpoints", () => {
 
     return { repo, token, drive115, driveQuark, trees };
   }
+
+  it.each([
+    ["pikpak", 4_500, true],
+    ["pikpak", 9_000, false],
+    ["pan115", 4_500, false],
+  ] as const)("bounds a cold %s PlaybackInfo directory read taking %i ms", async (provider, delay, complete) => {
+    const { repo, token, trees } = await seedAnimeWithSubtitles(provider);
+    const cache = new DriveDirectoryTreeCache();
+    vi.useFakeTimers();
+    try {
+      const request = handleVirtualEmbyRequest(
+        makeReq("POST", "/Items/ep_an_154494_1_1/PlaybackInfo", { token }),
+        {
+          repository: repo,
+          resolveDownloadLink: vi.fn(),
+          listDirectoryTree: ({ storage, directoryId, waitMs }) => cache.getOrList(
+            storage.id, directoryId,
+            () => new Promise(resolve => setTimeout(() => resolve(trees.get(`${storage.id}::${directoryId}`)!), delay)),
+            undefined, waitMs,
+          ),
+        },
+      );
+      await vi.advanceTimersByTimeAsync(delay + 1);
+      const result = await request;
+      expect(result).toMatchObject({ kind: "json", status: 200 });
+      if (result.kind !== "json") throw new Error("Missing PlaybackInfo");
+      const source = (result.body as { MediaSources: Array<Record<string, unknown>> }).MediaSources[0]!;
+      expect(source.Container).toBe(complete ? "mkv" : undefined);
+      expect(source.MediaStreams).toHaveLength(complete ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("exposes external subtitles in PlaybackInfo & single-item DTO, delivers them with item-scoped playback tokens, and isolates errors", async () => {
     const { repo, token, drive115, driveQuark, trees } = await seedAnimeWithSubtitles();

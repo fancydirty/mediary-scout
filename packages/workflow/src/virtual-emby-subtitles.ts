@@ -878,6 +878,7 @@ export class DriveDirectoryTreeCache {
     directoryId: string,
     loader: (signal: AbortSignal) => Promise<PackageTreeFile[]>,
     signal?: AbortSignal,
+    waitMs = this.timeoutMs,
   ): Promise<PackageTreeFile[] | null> {
     if (!directoryId.trim()) return null;
     if (signal?.aborted) return null;
@@ -961,7 +962,8 @@ export class DriveDirectoryTreeCache {
         resolve(value);
       };
       const onAbort = () => finish(null);
-      const timer = setTimeout(() => finish(null), this.timeoutMs);
+      // Only this caller's wait changes. The shared loader retains its hard deadline.
+      const timer = setTimeout(() => finish(null), Math.min(waitMs, this.inFlightTimeoutMs));
       if (signal) {
         if (signal.aborted) {
           finish(null);
