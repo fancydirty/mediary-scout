@@ -130,6 +130,13 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       clearSupersededSession();
     }
     let remoteInFlight = false;
+    let remotePauseTimer: ReturnType<typeof setTimeout> | undefined;
+    function clearRemotePauseTimer() {
+      if (remotePauseTimer !== undefined) {
+        clearTimeout(remotePauseTimer);
+        remotePauseTimer = undefined;
+      }
+    }
     const isTransitionPaused = () => remoteInFlight || inFlightTransitions > 0 || supersededSessionKey === sessionKey;
     let generation = 0;
     let locking = false;
@@ -246,11 +253,20 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       if (fromPeerTab) {
         if (msg.kind === "pause" && (!msg.supersededKey || msg.supersededKey === sessionKey)) {
           remoteInFlight = true;
+          clearRemotePauseTimer();
+          remotePauseTimer = setTimeout(() => {
+            remotePauseTimer = undefined;
+            remoteInFlight = false;
+            if (!locking && !disposed && !document.hidden) {
+              void check(false);
+            }
+          }, SESSION_TRANSITION_TIMEOUT_MS);
           ++generation;
           delete document.documentElement.dataset.browserHidden;
           return;
         }
         if (msg.kind === "commit" && msg.supersededKey === sessionKey) {
+          clearRemotePauseTimer();
           remoteInFlight = false;
           holdSupersededSession(sessionKey);
           ++generation;
@@ -258,7 +274,8 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
           routerRef.current.refresh();
           return;
         }
-        if (msg.kind === "resume") {
+        if (msg.kind === "resume" && (!msg.supersededKey || msg.supersededKey === sessionKey)) {
+          clearRemotePauseTimer();
           remoteInFlight = false;
           return;
         }
@@ -309,6 +326,7 @@ export function BrowserLock({ sessionKey, expiresAt, children }: { sessionKey: s
       disposed = true;
       ++generation;
       if (mountedSessionKey === sessionKey) mountedSessionKey = null;
+      clearRemotePauseTimer();
       clearWatchdog();
       channel?.close();
       transitionChannel?.close();

@@ -16,11 +16,11 @@ export async function GET(request: NextRequest) {
       if (await lanAuthRequired(passwordSet)) entry = "lan";
     } catch { passwordSet = "unknown"; }
   }
-  const authenticated = bypass || Boolean(await currentBrowser(request.headers).catch(() => null));
+  const authenticated = !bypass && passwordSet === true && Boolean(await currentBrowser(request.headers).catch(() => null));
   return NextResponse.json({
     passwordSet,
     remote,
-    authenticated,
+    ...(authenticated ? { authenticated: true } : {}),
     ...(entry ? { entry } : {}),
   }, {
     status: passwordSet === "unknown" ? 503 : 200, headers: { "Cache-Control": "private, no-store" },

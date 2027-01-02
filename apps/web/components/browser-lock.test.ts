@@ -440,13 +440,35 @@ describe("BrowserLock", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(oldKey, expires);
+    vi.advanceTimersByTime(50_000);
     const peerTransition = new FakeChannel("mediary:browser-session-transition");
     peerTransition.postMessage({ kind: "pause", supersededKey: oldKey });
-    vi.advanceTimersByTime(60_000);
+    // Crosses the 60s periodic poll boundary while still inside the 15s peer pause window
+    vi.advanceTimersByTime(12_000);
     expect(fetchMock).not.toHaveBeenCalled();
 
     peerTransition.postMessage({ kind: "commit", supersededKey: oldKey });
     expect(routerRefresh).toHaveBeenCalledTimes(1);
     expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("recovers verification via watchdog if a peer tab closes after broadcasting pause without commit or resume", async () => {
+    const { replace } = setupBrowserEnv();
+    const oldKey = "w".repeat(43);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(oldKey, expires);
+    const peerTransition = new FakeChannel("mediary:browser-session-transition");
+    peerTransition.postMessage({ kind: "pause", supersededKey: oldKey });
+    peerTransition.close();
+
+    vi.advanceTimersByTime(14_999);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(2);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/login?locked=1"));
   });
 });

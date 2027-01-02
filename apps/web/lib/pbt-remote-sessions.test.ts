@@ -24,6 +24,7 @@ async function boot() {
   vi.resetModules();
   vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
   vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
   vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", origin);
   vi.stubEnv("MEDIA_TRACK_REMOTE_ACCESS", "0");
   vi.stubEnv("MEDIA_TRACK_COOKIE_SECURE", "0");

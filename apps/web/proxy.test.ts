@@ -2,7 +2,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proxy } from "./proxy";
 import type { NextRequest } from "next/server";
 
-beforeAll(() => { vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:"); });
+beforeAll(() => {
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+});
 afterAll(() => vi.unstubAllEnvs());
 
 const makeRequest = (opts: {
