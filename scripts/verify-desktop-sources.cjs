@@ -127,10 +127,11 @@ async function run() {
           stage = "first-run entry order";
           await page.waitForURL(manifest.baseUrl + "/welcome");
           const choices = page.locator(".m2-cinema-choice");
-          await choices.nth(1).waitFor();
-          assert.equal(await choices.count(), 2);
-          assert.match(await choices.first().innerText(), /在这台电脑上开始/);
-          assert.match(await choices.nth(1).innerText(), /登录已有账号/);
+          await choices.nth(2).waitFor();
+          assert.equal(await choices.count(), 3);
+          assert.match(await choices.first().innerText(), /先用这台电脑 \/ NAS/);
+          assert.match(await choices.nth(1).innerText(), /免费体验 7 天多端同步/);
+          assert.match(await choices.nth(2).innerText(), /登录已有影院账号/);
           assert.equal(await page.getByText("连接已有影院").count(), 0);
           assert.equal(await page.getByText("复制给编程助手").count(), 0);
           await choices.first().click();
