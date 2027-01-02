@@ -3,6 +3,7 @@
 import { Check, ExternalLink, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
+import { settingsNoAutofill } from "../lib/settings-inputs";
 import { useRouter } from "../lib/use-router";
 import { Button } from "./ui/button";
 
@@ -50,6 +51,10 @@ export function PikPakQrConnect({ expected }: LoginTarget) {
           if (pasted && response.status === 400) {
             setPhase("waiting");
             setMessage(result.error ?? "请检查授权返回地址。");
+            if (current.automatic) {
+              pasted = undefined;
+              continue;
+            }
             return;
           }
           return finish(false, result.error ?? "授权失败，请重新生成二维码。");
@@ -89,12 +94,12 @@ export function PikPakQrConnect({ expected }: LoginTarget) {
 
   return <div className="space-y-3.5">
     <div className="flex flex-wrap items-center gap-3">
-      {session && <Button asChild size="sm" className="h-10">
+      {session && <Button asChild size="sm">
         <a href={session.verificationUrl} target="_blank" rel="noopener noreferrer">
           <ExternalLink size={14} aria-hidden />打开授权页
         </a>
       </Button>}
-      <Button size="sm" variant={session ? "secondary" : "primary"} className="h-10" onClick={start} disabled={busy}>
+      <Button size="sm" variant={session ? "secondary" : "primary"} onClick={start} disabled={busy}>
         {phase === "loading" ? <LoaderCircle size={14} className="animate-spin" aria-hidden />
           : session ? <RefreshCw size={14} aria-hidden /> : <QrCode size={14} aria-hidden />}
         {session ? "重新生成" : "生成二维码"}
@@ -118,9 +123,9 @@ export function PikPakQrConnect({ expected }: LoginTarget) {
           {session.automatic ? "本机浏览器授权后会自动连接。若在其他设备扫码，请复制授权后的完整返回地址。"
             : "同意授权后，复制浏览器地址栏里的完整返回地址。即使页面提示找不到，也可复制该地址。"}
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <input type="password" aria-label="授权返回地址" autoComplete="off" spellCheck={false}
-            className="h-10 min-w-0 flex-1 rounded-lg border border-[var(--m2-rule)] bg-transparent px-3 text-xs"
+        <div className="model-entry">
+          <input type="text" aria-label="授权返回地址" {...settingsNoAutofill}
+            className="m2-secret-masked"
             placeholder="粘贴授权返回地址" value={callbackUrl} disabled={busy}
             onChange={event => setCallbackUrl(event.currentTarget.value)} />
           <Button type="submit" size="sm" disabled={busy || !callbackUrl.trim()}>完成连接</Button>

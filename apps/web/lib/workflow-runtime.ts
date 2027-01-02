@@ -4477,8 +4477,12 @@ function tokenHooks(
     exchange: async (refreshToken, deviceId, exchange) => ({ ...await exchangeGrant(refreshToken, deviceId, exchange), deviceId }),
   };
   const rotatePikPak: PikPakRotation = async (refreshToken, exchange) => {
-    const { accessToken, refreshToken: next } = await exchangeGrant(refreshToken, undefined, exchange);
-    return { accessToken, refreshToken: next };
+    const granted = await exchangeGrant(refreshToken, undefined, exchange);
+    return {
+      accessToken: granted.accessToken,
+      refreshToken: granted.refreshToken,
+      ...("adopted" in granted && granted.adopted ? { adopted: true } : {}),
+    };
   };
   return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa }), ...(provider === "pikpak" && { rotatePikPak }) };
 }

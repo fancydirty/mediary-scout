@@ -80,6 +80,55 @@ describe("PikPak public OAuth client", () => {
     expect(written).toEqual([next]);
   });
 
+  it("exchanges once when a long-lived client adopts a newer stored pair whose access token is also expired or rejected with 401", async () => {
+    const staleInitial = { accessToken: jwt("owner", Date.now() / 1000 - 300), refreshToken: "r1" };
+    const adoptedExpired = { accessToken: jwt("owner", Date.now() / 1000 - 10), refreshToken: "r2", adopted: true as const };
+    const fresh = { accessToken: jwt("owner", Date.now() / 1000 + 3600), refreshToken: "r3" };
+    const rotateCalls: string[] = [];
+    const client = new PikPakClient({
+      ...staleInitial,
+      rotate: async (rt, exchange) => {
+        rotateCalls.push(rt);
+        if (rt === "r1") return adoptedExpired;
+        return exchange();
+      },
+      fetchImpl: async (url, init) => {
+        if (url === oauth + "token") {
+          expect(new URLSearchParams(String(init.body)).get("refresh_token")).toBe("r2");
+          return json({ access_token: fresh.accessToken, refresh_token: fresh.refreshToken });
+        }
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer " + fresh.accessToken);
+        return json({ sub: "owner" });
+      },
+    });
+    expect(await client.getProfileUid()).toBe("owner");
+    expect(rotateCalls).toEqual(["r1", "r2"]);
+
+    // Also covers an adopted pair whose JWT exp has not passed yet, but upstream rejects it with 401
+    const adoptedRevoked = { accessToken: jwt("owner", Date.now() / 1000 + 600), refreshToken: "r2b", adopted: true as const };
+    const rotateCalls2: string[] = [];
+    const client2 = new PikPakClient({
+      ...staleInitial,
+      rotate: async (rt, exchange) => {
+        rotateCalls2.push(rt);
+        if (rt === "r1") return adoptedRevoked;
+        return exchange();
+      },
+      fetchImpl: async (url, init) => {
+        if (url === oauth + "token") {
+          expect(new URLSearchParams(String(init.body)).get("refresh_token")).toBe("r2b");
+          return json({ access_token: fresh.accessToken, refresh_token: fresh.refreshToken });
+        }
+        const auth = new Headers(init.headers).get("authorization");
+        if (auth === "Bearer " + adoptedRevoked.accessToken) return json({ error: { code: "unauthenticated" } }, 401);
+        expect(auth).toBe("Bearer " + fresh.accessToken);
+        return json({ sub: "owner" });
+      },
+    });
+    expect(await client2.getProfileUid()).toBe("owner");
+    expect(rotateCalls2).toEqual(["r1", "r2b"]);
+  });
+
   it("lets a rotation finish when player cancellation aborts the original request", async () => {
     const abort = new AbortController();
     const persist = vi.fn();

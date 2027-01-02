@@ -5,7 +5,8 @@ import { isPikPakAuthError, refreshPikPakTokens, type PikPakOAuthOptions, type P
 
 export { isPikPakAuthError, PikPakAuthError, type PikPakTokens } from "./pikpak-oauth.js";
 
-export type PikPakRotation = (refreshToken: string, exchange: () => Promise<PikPakTokens>) => Promise<PikPakTokens>;
+export type PikPakRotationResult = PikPakTokens & { adopted?: boolean };
+export type PikPakRotation = (refreshToken: string, exchange: () => Promise<PikPakTokens>) => Promise<PikPakRotationResult>;
 export interface PikPakClientOptions extends PikPakTokens, PikPakOAuthOptions {
   /** Runtime scope: serializes across independently constructed clients through the durable write. */
   rotate?: PikPakRotation;
@@ -93,7 +94,7 @@ async function batches(ids: readonly string[], send: (batch: string[]) => Promis
 
 export class PikPakClient {
   private tokens: PikPakTokens;
-  private pending?: Promise<PikPakTokens>;
+  private pending?: Promise<PikPakRotationResult>;
   private unwritten?: PikPakTokens;
 
   constructor(private readonly options: PikPakClientOptions) {
@@ -101,7 +102,7 @@ export class PikPakClient {
     if (!this.tokens.accessToken || /[\r\n]/.test(this.tokens.accessToken)) throw new Error("PIKPAK_INVALID_CREDENTIAL");
   }
 
-  private async rotate(): Promise<PikPakTokens> {
+  private async rotate(): Promise<PikPakRotationResult> {
     const { rotate, onTokensRefreshed } = this.options;
     if (!this.tokens.refreshToken || (!rotate && !onTokensRefreshed)) throw new Error("PIKPAK_REFRESH_WRITER_REQUIRED");
     const exchange = async () => {
@@ -119,17 +120,43 @@ export class PikPakClient {
     return next;
   }
 
-  refreshAccessToken(): Promise<PikPakTokens> {
-    this.pending ??= this.rotate().then(tokens => this.tokens = tokens).finally(() => { delete this.pending; });
+  private stepRefresh(): Promise<PikPakRotationResult> {
+    this.pending ??= this.rotate()
+      .then(result => {
+        this.tokens = { accessToken: result.accessToken, refreshToken: result.refreshToken };
+        return result;
+      })
+      .finally(() => { delete this.pending; });
     return this.pending;
+  }
+
+  async refreshAccessToken(): Promise<PikPakTokens> {
+    let result = await this.stepRefresh();
+    if (result.adopted) {
+      const exp = pikPakClaims(this.tokens.accessToken).exp;
+      if (typeof exp === "number" && exp * 1000 <= Date.now() + 60_000) {
+        result = await this.stepRefresh();
+      }
+    }
+    return { accessToken: result.accessToken, refreshToken: result.refreshToken };
   }
 
   private async request(path: string, method = "GET", data?: unknown, signal?: AbortSignal): Promise<Fields> {
     throwIfAborted(signal);
+    const canRefresh = Boolean(this.options.rotate || this.options.onTokensRefreshed);
     const exp = pikPakClaims(this.tokens.accessToken).exp;
     const expiring = typeof exp === "number" && exp * 1000 <= Date.now() + 60_000;
-    const proactive = Boolean(this.pending || this.unwritten || (expiring && (this.options.rotate || this.options.onTokensRefreshed)));
-    if (proactive) await this.refreshAccessToken();
+    let exchanged = false;
+    if (this.pending || this.unwritten || (expiring && canRefresh)) {
+      let step = await this.stepRefresh();
+      if (step.adopted) {
+        const adoptedExp = pikPakClaims(this.tokens.accessToken).exp;
+        if (typeof adoptedExp === "number" && adoptedExp * 1000 <= Date.now() + 60_000) {
+          step = await this.stepRefresh();
+        }
+      }
+      exchanged = !step.adopted;
+    }
     for (let attempt = 0; ; attempt++) {
       const sent = this.tokens;
       const { status, ok, headers, body } = await withResponseBodyTimeout(PIKPAK_API + path, {
@@ -140,10 +167,13 @@ export class PikPakClient {
         const body = response.status === 204 ? {} : await response.json().catch(() => null) as unknown;
         return { status: response.status, ok: response.ok, headers: response.headers, body };
       }, this.options.fetchImpl);
-      if (status === 401 && !proactive && attempt === 0 && (this.options.rotate || this.options.onTokensRefreshed)) {
+      if (status === 401 && !exchanged && attempt < 2 && canRefresh) {
         throwIfAborted(signal);
-        // A delayed 401 may refer to the previous pair, already replaced by a sibling.
-        if (sent === this.tokens) await this.refreshAccessToken();
+        // A delayed 401 may refer to the previous pair, or an adopted stored pair whose access token was rejected.
+        if (sent === this.tokens) {
+          const step = await this.stepRefresh();
+          exchanged = !step.adopted;
+        }
         continue;
       }
       if (!ok || record(body).error) {

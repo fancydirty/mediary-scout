@@ -1386,11 +1386,12 @@ html:has(.m2-main > .m2-settings-shell:not([hidden])) { scrollbar-gutter: auto; 
 }
 :is(.m2-sync-panel, .m2-sync-sheet) .lucide { stroke-width: 1.8; flex: none; }
 :is(.m2-sync-panel, .m2-sync-sheet) :is(button, a, input):focus-visible { outline: 2px solid #85f9b6; outline-offset: 3px; }
-:is(.m2-sync-panel, .m2-sync-sheet) button.rounded-full:not([role=switch], [role=tab]) {
+:is(.m2-sync-panel, .m2-sync-sheet) :is(button, a).rounded-full:not([role=switch], [role=tab]) {
   gap: 7px;
   flex-shrink: 0;
   max-width: 100%;
   white-space: normal;
+  text-decoration: none;
   line-height: 1.35;
   font-size: 13px;
   font-weight: 570;

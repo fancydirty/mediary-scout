@@ -9,7 +9,7 @@
 :is(.settings-view, .m2-companion-sheet) .notice svg { flex: none; margin-top: 2px; }
 .m2-companion-sheet .sync-line:first-of-type { border-top: none; }
 .m2-companion-sheet .sync-line > small { flex: none; }
-.m2-companion-sheet a { color: var(--green); }
+.m2-companion-sheet a:not(.rounded-full) { color: var(--green); }
 .m2-companion-sheet .seg [role=tablist] { height: auto; }
 .settings-picker {
   display: inline-flex;
