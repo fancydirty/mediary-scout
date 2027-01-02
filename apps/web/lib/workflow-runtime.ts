@@ -4279,7 +4279,7 @@ type PendingRotation = {
   epoch: number;
   partition: AbortSignal | undefined;
   refreshToken: string;
-  promise?: Promise<{ tokens: RotatingTokens; epoch: number; adopted?: boolean }>;
+  promise?: Promise<{ tokens: RotatingTokens; epoch: number; adopted?: boolean; syncedFromPeer?: boolean }>;
   retryWrite?: () => Promise<void>;
   unpublished?: RotatingTokens;
   releaseHandoff?: () => void;
@@ -4309,7 +4309,7 @@ function tokenHooks(
   accountId: string,
   storageId: string,
   provider: string,
-  guard: { expectedEpoch: number },
+  guard: { expectedEpoch: number; syncedFromPeer?: boolean },
   targetRepository?: WorkflowRepository,
 ) {
   const boundRepository = targetRepository ?? getWorkflowRepository();
@@ -4419,6 +4419,7 @@ function tokenHooks(
               tokens: { accessToken: String(pulledPayload.accessToken), refreshToken: String(pulledPayload.refreshToken), ...(deviceId && { deviceId }) },
               epoch: pulledEpoch,
               adopted: true,
+              syncedFromPeer: true,
             };
           }
         }
@@ -4470,6 +4471,7 @@ function tokenHooks(
     // different Did, so rebuild that client against the newly pinned row.
     if (result.tokens.deviceId !== deviceId) throw new Error("Reload the refreshed drive identity");
     guard.expectedEpoch = result.epoch;
+    if (result.syncedFromPeer) guard.syncedFromPeer = true;
     return result.adopted ? { ...result.tokens, adopted: true } : result.tokens;
   };
   const rotateGuangYa: GuangYaRotation = {
@@ -5135,7 +5137,7 @@ export async function testConnection(
   let failedEpoch = creds.epoch;
   let waitingForHost = false;
   const probe = async (candidate: AccountStorageCredentials, synced = false) => {
-    const attempted = { expectedEpoch: candidate.epoch };
+    const attempted: { expectedEpoch: number; syncedFromPeer?: boolean } = { expectedEpoch: candidate.epoch };
     try {
       await probeStorageConnection(candidate.provider, candidate.cookie, candidate.rootCid, candidate.credential,
         tokenHooks(accountId, candidate.id, candidate.provider, attempted));
@@ -5146,7 +5148,8 @@ export async function testConnection(
     }
     await getWorkflowRepository().setConnectedStorageStatus(candidate.id, "active", null, null);
     await resolveCachedDriveSpace(accountId, candidate.id, "active", { forceRefresh: true });
-    return { ok: true, status: "active" as const, message: synced ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
+    const didSync = synced || Boolean(attempted.syncedFromPeer);
+    return { ok: true, status: "active" as const, message: didSync ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
   };
   try { return await probe(creds); }
   catch (error) {
