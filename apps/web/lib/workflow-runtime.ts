@@ -4406,7 +4406,22 @@ function tokenHooks(
         throw new Error("Drive credential changed");
       }
       if (!await canRefreshCinemaDrive(accountId, storageId, boundRepository)) {
-        // A viewer can re-probe the latest Sync pair, never rotate a shared grant.
+        // A viewer waking from sleep can pull a fresh Sync pair from the host before failing playback,
+        // while never rotating a shared grant itself.
+        if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, entry.epoch, { repo: boundRepository, accountId })) {
+          const pulled = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
+          partition?.throwIfAborted();
+          const pulledPayload = pulled && pulled.provider === provider ? objectValue(pulled.payload) : null;
+          const pulledEpoch = pulledPayload ? credentialEpoch(pulledPayload) : 0;
+          if (pulledPayload && pulledEpoch > entry.epoch && (provider !== "guangya" || pulledPayload.deviceId === deviceId) && hasUsableCredential(provider, pulledPayload)) {
+            delete entry.unpublished;
+            return {
+              tokens: { accessToken: String(pulledPayload.accessToken), refreshToken: String(pulledPayload.refreshToken), ...(deviceId && { deviceId }) },
+              epoch: pulledEpoch,
+              adopted: true,
+            };
+          }
+        }
         throw Object.assign(new Error(hostRefreshCode), { code: hostRefreshCode });
       }
       let shared = false;

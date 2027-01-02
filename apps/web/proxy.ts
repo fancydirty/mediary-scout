@@ -59,7 +59,11 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   const hasUnsafeDotSegment =
     hasUnsafeEmbyPathSegment(request.nextUrl.pathname) ||
     (rawPathname !== null && hasUnsafeEmbyPathSegment(rawPathname));
-  if (!action && !hasUnsafeDotSegment && HANDLER_GUARDED_API_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+  if (
+    !action && !hasUnsafeDotSegment &&
+    (HANDLER_GUARDED_API_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
+      (request.method === "GET" && path === "/api/auth/pikpak/callback"))
+  ) {
     return NextResponse.next();
   }
   // Allow read-only Desktop mpv subtitle fetches authenticated by Bearer Agent API token

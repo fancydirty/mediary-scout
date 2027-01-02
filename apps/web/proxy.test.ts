@@ -191,5 +191,10 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
       expect((await proxy(makeRequest({ path: traversal }))).status).toBe(400);
       expect((await proxy(makeRequest({ cf: true, session: true, path: traversal }))).status).toBe(400);
     }
+
+    // Loopback PikPak PKCE callback GET reaches its handler without stripping query parameters to /login,
+    // while POST on the same path stays session-gated.
+    expect(await redirectsToLogin(makeRequest({ cf: true, path: "/api/auth/pikpak/callback?code=abc&state=xyz" }))).toBe(false);
+    expect((await proxy(makeRequest({ cf: true, method: "POST", path: "/api/auth/pikpak/callback" }))).status).toBe(401);
   });
 });
