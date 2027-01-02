@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import {
   explicitSeasonEpisodeCode,
+  findUnindexedEpisodeCodes,
   legacyInferSeasonFileEpisodeCode,
   runReplaceRequestV2AndPersist,
   runType3MonitoringV2AndPersist,
@@ -61,6 +62,28 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     expect(explicitSeasonEpisodeCode("EP03.mkv", 1)).toBeNull();
     expect(explicitSeasonEpisodeCode("38~4K.mp4", 1)).toBeNull();
     expect(explicitSeasonEpisodeCode("[DBD-Raws][机动战士高达00][01][1080P].mkv", 1)).toBeNull();
+  });
+
+  it.each([
+    // Chinese variety shows split into 上/下 parts (e.g. 哈哈哈哈哈 第 6 季).
+    ["2026.04.04第1期上：最狠开局！五哈团命悬一线好刺激 4K.mkv", 6, "S06E01"],
+    ["2026.04.05-第1期下.mkv", 6, "S06E02"],
+    ["2026.06.07-第10期下-4K.高码率(1).mp4", 6, "S06E20"],
+    ["2026.06.21-第12期下-4K.高码率.mp4", 6, "S06E24"],
+    // Single-part variety issues without 上/下.
+    ["2026.05.01-第3期.mp4", 2, "S02E03"],
+    // Extras, specials, previews, and 3-part 中 must never bind as main episodes.
+    ["第1期加更.mkv", 6, null],
+    ["2026.04.04-第1期先导片.mkv", 6, null],
+    ["第2期花絮.mp4", 6, null],
+    ["第1期中.mkv", 6, null],
+  ] as const)("variety show %s in S%i → %s", (name, seasonNum, expected) => {
+    expect(legacyInferSeasonFileEpisodeCode(name, seasonNum, null)).toBe(expected);
+  });
+
+  it("ignores bare 第N期 when the season directory uses 上/下 split parts", () => {
+    expect(legacyInferSeasonFileEpisodeCode("第3期.mp4", 6, null, { hasSplitVarietyParts: true })).toBeNull();
+    expect(legacyInferSeasonFileEpisodeCode("第3期上.mp4", 6, null, { hasSplitVarietyParts: true })).toBe("S06E05");
   });
 });
 
@@ -359,5 +382,42 @@ describe("a mark on an opaquely named file is kept on the drive that has it (伟
         reasonCode: "naming_needs_model",
       }),
     ]);
+  });
+
+  it("warns in notification when landed episodes cannot be indexed into Virtual Emby", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await seed115(repository);
+    const drives = await threeDrives({
+      cs_115: ["伟大的长征.S01E01.第01集.2160p.mkv"],
+      cs_uc: ["高清版A.mkv", "高清版B.mkv"],
+      cs_quark: [],
+    });
+
+    const result = await patrol(repository, drives, ["S01E40"], "run_unindexed_warn");
+    const copies = await repository.listEpisodeCopies(season.id);
+    expect(copies.filter((c) => c.fileIds.length === 0)).toEqual([]);
+    expect(findUnindexedEpisodeCodes(copies, ["S01E40"])).toEqual(["S01E40"]);
+    expect(result.notification.report?.unindexedEpisodes).toEqual(["S01E40"]);
+    expect(result.notification.body).toContain("虚拟 Emby 索引缺失");
+    expect(result.notification.body).toContain("S01E40");
+  });
+
+  it("indexes Chinese variety 第N期上/下 files with real fileIds and no unindexed warning", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await seed115(repository);
+    const drives = await threeDrives({
+      cs_115: ["伟大的长征.S01E01.第01集.2160p.mkv"],
+      cs_uc: [],
+      cs_quark: ["2026.04.11-第2期上.mkv", "2026.04.12-第2期下.mkv"],
+    });
+
+    const result = await patrol(repository, drives, ["S01E03", "S01E04"], "run_variety_ok");
+    const copies = await repository.listEpisodeCopies(season.id);
+    expect(copies.map((c) => [c.episodeCode, c.storageId, c.fileIds])).toEqual([
+      ["S01E03", "cs_quark", ["cs_quark_f0"]],
+      ["S01E04", "cs_quark", ["cs_quark_f1"]],
+    ]);
+    expect(result.notification.report?.unindexedEpisodes).toBeUndefined();
+    expect(result.notification.body).not.toContain("虚拟 Emby 索引缺失");
   });
 });

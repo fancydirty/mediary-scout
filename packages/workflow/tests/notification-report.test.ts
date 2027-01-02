@@ -475,6 +475,23 @@ describe("formatDailyDigestPushText", () => {
     expect(text).toContain("已获取至最新"); // report.lines[0], the real progress
     expect(text).not.toContain("已更新");
   });
+
+  it("surfaces unindexed episodes warning in both single push and daily digest", () => {
+    const notif = scheduledNotification({
+      titleName: "哈哈哈哈哈",
+      seasonLabel: "第 6 季",
+      kind: "episodes_restored",
+      newlyObtained: ["E01", "E02", "E03", "E04", "E05", "E06", "E07"],
+      realMissing: [],
+    });
+    notif.report!.unindexedEpisodes = ["S06E01", "S06E02", "S06E03", "S06E04", "S06E05", "S06E06", "S06E07"];
+    const single = formatReportPushText(notif.report!);
+    expect(single).toContain("⚠️ 虚拟 Emby 索引缺失（7 集：S06E01、S06E02、S06E03、S06E04 等），播放器暂不可见，需重命名");
+
+    const digest = formatDailyDigestPushText([notif]);
+    expect(digest).toContain("哈哈哈哈哈 第 6 季");
+    expect(digest).toContain("⚠️ 7 集未索引到虚拟 Emby");
+  });
 });
 
 describe("formatDailyDigestPushText source tags", () => {
