@@ -67,7 +67,8 @@ it("P5.7 preserves valid existing mobile targets independently, never arbitrary 
   writeFileSync(previous, JSON.stringify({ downloads: { android, androidTv: "https://example.org/wrong.apk" } }));
   const result = generate("merged", ["--previous", previous]);
   expect(result.status, result.stderr).toBe(0);
-  const { downloads } = JSON.parse(readFileSync(join(dir, "merged/desktop/latest.json"), "utf8"));
+  const verifiedPath = join(dir, "merged/desktop/latest.json");
+  const { downloads } = JSON.parse(readFileSync(verifiedPath, "utf8"));
   const prefix = "releases/" + tag + "/";
   expect(downloads).toEqual({
     ...CLIENT_INSTALLERS,
@@ -75,6 +76,10 @@ it("P5.7 preserves valid existing mobile targets independently, never arbitrary 
     windows: UPDATES_ORIGIN + "/" + prefix + "Mediary.Setup.exe",
     android,
   });
+  expect(generate("verified-ok", ["--previous", previous, "--verified-manifest", verifiedPath]).status).toBe(0);
+  const drifted = generate("verified-drift", ["--verified-manifest", verifiedPath]);
+  expect(drifted.status).toBe(1);
+  expect(drifted.stderr).toMatch(/drifted from verified stage/);
 });
 
 it("P5.7 refuses to overwrite the same desktop version with a different commit", () => {

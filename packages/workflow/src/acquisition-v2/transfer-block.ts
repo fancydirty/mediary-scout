@@ -33,7 +33,9 @@ export function isGuangYaRefreshTransient(message: string): boolean {
 }
 
 const TOKEN_PERSIST_FAILURE = /\b(GUANGYA|PIKPAK)_TRANSIENT:\s*token persistence failed\b/;
-const GUANGYA_REFRESH_REJECTION = /\bGUANGYA_REFRESH_FAILED\b(?::\s*(invalid_grant|no durable credential writer)\b)?/;
+const GUANGYA_WRITER_MISSING = /\bGUANGYA_REFRESH_FAILED:\s*no durable credential writer\b/;
+const GUANGYA_REFRESH_REVOKED = /\bGUANGYA_REFRESH_FAILED:\s*(?:invalid_grant|invalid_token|expired_token|401)\b/;
+const GUANGYA_REFRESH_OTHER = /\bGUANGYA_REFRESH_FAILED(?::\s*[a-zA-Z0-9_-]+)?/;
 const GUANGYA_AUTH_REJECTION = /\bGUANGYA_AUTH_FAILED\b/;
 
 /** A failure of one destination is conclusive at settlement only if no drive
@@ -45,15 +47,14 @@ export function classifyDriveBlock(message: string): { reason: string; blocksRea
     const drive = persist[1] === "PIKPAK" ? "PikPak" : "光鸭云盘";
     return { reason: `${drive}无法保存更新后的授权，请检查主机的凭据写入权限后重试。`, blocksRead: true };
   }
-  const refresh = GUANGYA_REFRESH_REJECTION.exec(message);
-  if (refresh) {
-    const reason = refresh[1] === "no durable credential writer"
-      ? "光鸭云盘无法保存更新后的授权，请检查主机的凭据写入权限后重试。"
-      : "光鸭云盘授权已失效，请重新登录后重试。";
-    return { reason, blocksRead: true };
+  if (GUANGYA_WRITER_MISSING.test(message)) {
+    return { reason: "光鸭云盘无法保存更新后的授权，请检查主机的凭据写入权限后重试。", blocksRead: true };
   }
-  if (GUANGYA_AUTH_REJECTION.test(message)) {
+  if (GUANGYA_REFRESH_REVOKED.test(message) || GUANGYA_AUTH_REJECTION.test(message)) {
     return { reason: "光鸭云盘授权已失效，请重新登录后重试。", blocksRead: true };
+  }
+  if (GUANGYA_REFRESH_OTHER.test(message)) {
+    return { reason: "光鸭云盘刷新授权失败，请稍后重试。", blocksRead: false };
   }
   const largeList = /listItems returned (\d+) items, above maxListItemsPerResponse=(\d+)/.exec(message);
   if (largeList || message.includes("PAN115_LIST_TOO_LARGE")) {
@@ -121,7 +122,9 @@ export function recordStorageFailure(
     // Keep the refusal code, never the OAuth server's free-form description.
     providerMessage:
       TOKEN_PERSIST_FAILURE.exec(providerMessage)?.[0] ??
-      GUANGYA_REFRESH_REJECTION.exec(providerMessage)?.[0] ??
+      GUANGYA_WRITER_MISSING.exec(providerMessage)?.[0] ??
+      GUANGYA_REFRESH_REVOKED.exec(providerMessage)?.[0] ??
+      GUANGYA_REFRESH_OTHER.exec(providerMessage)?.[0] ??
       GUANGYA_AUTH_REJECTION.exec(providerMessage)?.[0] ??
       providerMessage,
     materializedFileIds: [],

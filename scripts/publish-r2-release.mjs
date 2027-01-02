@@ -4,7 +4,7 @@
 import { readFile } from "node:fs/promises";
 import { origin, publish, releaseArgs } from "./r2-publish.mjs";
 
-const args = releaseArgs(["dmg", "exe", "notes", "commit", "previous"]);
+const args = releaseArgs(["dmg", "exe", "notes", "commit", "previous", "verified-manifest"]);
 const { tag, commit } = args;
 const parts = /^v(20\d\d)\.(\d\d)\.(\d\d)(?:\.([2-9]|[1-9]\d+))?$/.exec(tag ?? "");
 if (!parts || tag.length > 32 || !Number.isSafeInteger(Number(parts[4] ?? 0))) throw new Error("Invalid release tag");
@@ -15,6 +15,9 @@ if (!/^[a-f0-9]{40}$/i.test(commit ?? "")) throw new Error("Invalid release comm
 if (!args.dmg || !args.exe) throw new Error("Expected --dmg and --exe");
 const notes = await readFile(args.notes ?? "release-notes/" + tag + ".md", "utf8");
 if (!/^[ \t]*[-*][ \t]+(?:新增|改进|修复)[ \t]+\S/m.test(notes)) throw new Error("Missing release notes");
+const verifiedManifest = args["verified-manifest"]
+  ? JSON.parse(await readFile(args["verified-manifest"], "utf8"))
+  : null;
 
 const macos = "desktop/Mediary-Scout-macOS-arm64.dmg";
 const windows = "desktop/Mediary-Scout-Windows-x64.exe";
@@ -45,5 +48,9 @@ await publish(args, tag, [
     android: apkLink(previous?.downloads?.android, "mobile", "Mediary-Android-arm64.apk"),
     androidTv: apkLink(previous?.downloads?.androidTv, "tv", "Mediary-TV.apk"),
   };
-  return { [latest]: { tag, version, commit: commit.toLowerCase(), date, notes, dmgAsset, exeAsset, downloads } };
+  const doc = { tag, version, commit: commit.toLowerCase(), date, notes, dmgAsset, exeAsset, downloads };
+  if (verifiedManifest && JSON.stringify(doc) !== JSON.stringify(verifiedManifest)) {
+    throw new Error("Outgoing desktop manifest drifted from verified stage");
+  }
+  return { [latest]: doc };
 });

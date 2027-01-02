@@ -595,9 +595,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   /** Isolate only definite refusals after another drive lands files. Cleanup
    * still visits every staging directory, even on a blocked drive. */
+  private hasLandedDrive(): boolean {
+    return this.hasMultipleDrives && [...this.states.values()].some(s => s.transferReadState === "landed");
+  }
+
+  private isolateBlockedReread(state: DriveRuntimeState, error: unknown): boolean {
+    if (state.transferReadState === "landed" || !this.hasLandedDrive()) return false;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (!classifyDriveBlock(msg)?.blocksRead) return false;
+    state.transferReadState = "blocked";
+    return true;
+  }
+
   private transferReadStates(): DriveRuntimeState[] {
     const states = [...this.states.values()];
-    if (!this.hasMultipleDrives || !states.some(s => s.transferReadState === "landed")) return states;
+    if (!this.hasLandedDrive()) return states;
     return states.filter(s => s.transferReadState !== "blocked");
   }
 
@@ -623,15 +635,20 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       const trees = await Promise.all(
         activeStates.map(async (state) => {
-          const files = await this.listDriveAdapterTree(state, state.movieDirectoryId!, input.maxDepth);
-          return files.map((f) => {
-            const scoped = this.scopedId(state.drive.storageId, f.id);
-            this.fileToDrive.set(scoped, state.drive.storageId);
-            return {
-              ...f,
-              id: scoped,
-            };
-          });
+          try {
+            const files = await this.listDriveAdapterTree(state, state.movieDirectoryId!, input.maxDepth);
+            return files.map((f) => {
+              const scoped = this.scopedId(state.drive.storageId, f.id);
+              this.fileToDrive.set(scoped, state.drive.storageId);
+              return {
+                ...f,
+                id: scoped,
+              };
+            });
+          } catch (error) {
+            if (this.isolateBlockedReread(state, error)) return [];
+            throw error;
+          }
         }),
       );
       return trees.flat();
@@ -644,15 +661,20 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       const trees = await Promise.all(
         activeStates.map(async (state) => {
-          const files = await this.listDriveAdapterTree(state, state.stagingDirectoryId!, input.maxDepth);
-          return files.map((f) => {
-            const scoped = this.scopedId(state.drive.storageId, f.id);
-            this.fileToDrive.set(scoped, state.drive.storageId);
-            return {
-              ...f,
-              id: scoped,
-            };
-          });
+          try {
+            const files = await this.listDriveAdapterTree(state, state.stagingDirectoryId!, input.maxDepth);
+            return files.map((f) => {
+              const scoped = this.scopedId(state.drive.storageId, f.id);
+              this.fileToDrive.set(scoped, state.drive.storageId);
+              return {
+                ...f,
+                id: scoped,
+              };
+            });
+          } catch (error) {
+            if (this.isolateBlockedReread(state, error)) return [];
+            throw error;
+          }
         }),
       );
       return trees.flat();
@@ -684,16 +706,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       const trees = await Promise.all(
         statesWithSeason.map(async (state) => {
-          const dirId = state.seasonDirectoryIds.get(seasonNum)!;
-          const files = await this.listDriveAdapterTree(state, dirId, input.maxDepth);
-          return files.map((f) => {
-            const scoped = this.scopedId(state.drive.storageId, f.id);
-            this.fileToDrive.set(scoped, state.drive.storageId);
-            return {
-              ...f,
-              id: scoped,
-            };
-          });
+          try {
+            const dirId = state.seasonDirectoryIds.get(seasonNum)!;
+            const files = await this.listDriveAdapterTree(state, dirId, input.maxDepth);
+            return files.map((f) => {
+              const scoped = this.scopedId(state.drive.storageId, f.id);
+              this.fileToDrive.set(scoped, state.drive.storageId);
+              return {
+                ...f,
+                id: scoped,
+              };
+            });
+          } catch (error) {
+            if (this.isolateBlockedReread(state, error)) return [];
+            throw error;
+          }
         }),
       );
       return trees.flat();
@@ -733,16 +760,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       const lists = await Promise.all(
         activeStates.map(async (state) => {
-          const subdirs = await state.adapter.listSubdirectories({
-            directoryId: state.movieDirectoryId!,
-            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-          });
-          return subdirs.map((sub) => {
-            const scoped = this.scopedId(state.drive.storageId, sub.id);
-            this.dirToDrive.set(scoped, { storageId: state.drive.storageId, realDirId: sub.id });
-            this.dirToDrive.set(sub.id, { storageId: state.drive.storageId, realDirId: sub.id });
-            return { id: scoped, path: sub.path };
-          });
+          try {
+            const subdirs = await state.adapter.listSubdirectories({
+              directoryId: state.movieDirectoryId!,
+              ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+            });
+            return subdirs.map((sub) => {
+              const scoped = this.scopedId(state.drive.storageId, sub.id);
+              this.dirToDrive.set(scoped, { storageId: state.drive.storageId, realDirId: sub.id });
+              this.dirToDrive.set(sub.id, { storageId: state.drive.storageId, realDirId: sub.id });
+              return { id: scoped, path: sub.path };
+            });
+          } catch (error) {
+            if (this.isolateBlockedReread(state, error)) return [];
+            throw error;
+          }
         }),
       );
       return lists.flat();
@@ -751,16 +783,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
       const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       const lists = await Promise.all(
         activeStates.map(async (state) => {
-          const subdirs = await state.adapter.listSubdirectories({
-            directoryId: state.stagingDirectoryId!,
-            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-          });
-          return subdirs.map((sub) => {
-            const scoped = this.scopedId(state.drive.storageId, sub.id);
-            this.dirToDrive.set(scoped, { storageId: state.drive.storageId, realDirId: sub.id });
-            this.dirToDrive.set(sub.id, { storageId: state.drive.storageId, realDirId: sub.id });
-            return { id: scoped, path: sub.path };
-          });
+          try {
+            const subdirs = await state.adapter.listSubdirectories({
+              directoryId: state.stagingDirectoryId!,
+              ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+            });
+            return subdirs.map((sub) => {
+              const scoped = this.scopedId(state.drive.storageId, sub.id);
+              this.dirToDrive.set(scoped, { storageId: state.drive.storageId, realDirId: sub.id });
+              this.dirToDrive.set(sub.id, { storageId: state.drive.storageId, realDirId: sub.id });
+              return { id: scoped, path: sub.path };
+            });
+          } catch (error) {
+            if (this.isolateBlockedReread(state, error)) return [];
+            throw error;
+          }
         }),
       );
       return lists.flat();

@@ -91,17 +91,22 @@ describe("MultiDriveStorageV2 — rereads after failover (#431)", () => {
     return { primary, backup, coordinator };
   }
 
-  it.each([["C09", "prepare"], ["C10", "execute"]])("%s allows a second drive after GuangYa %s fails", async (_, phase) => {
+  it.each([["C09", "prepare"], ["C10", "execute"]])("%s allows a second drive after GuangYa %s fails even when primary reread remains revoked", async (_, phase) => {
     const { primary, coordinator } = setup(true);
     const expired = "GUANGYA_REFRESH_FAILED: invalid_grant";
     const fail = async () => { throw new Error(expired); };
     if (phase === "prepare") primary.createDirectory = fail;
     else primary.transfer = fail;
+    primary.listTree = fail;
+    primary.listSubdirectories = fail;
     await expect(coordinator.transferCandidate(input)).rejects.toThrow(expired);
     expect(coordinator.attempts()).toHaveLength(1);
     expect(classifyTransferBlock(coordinator.attempts())).toMatchObject({ driveBlocked: true, reason: expect.stringContaining("光鸭") });
     await expect(coordinator.transferCandidate({ ...input, storageId: "backup" })).resolves.toMatchObject({ materializedFileIds: ["backup::ep"] });
     expect(classifyTransferBlock(coordinator.attempts())).toBeNull();
+    const staging = { directoryId: MULTI_DRIVE_STAGING_HANDLE };
+    expect((await coordinator.listTree(staging)).map(f => f.id)).toEqual(["backup::ep"]);
+    expect(await coordinator.listSubdirectories(staging)).toEqual([]);
   });
 
   it.each(["exception", "no_target_change"])("keeps a possible copy visible after %s and a later definite refusal", async outcome => {

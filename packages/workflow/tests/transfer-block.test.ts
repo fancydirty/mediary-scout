@@ -48,6 +48,17 @@ describe("GuangYa token refresh (#436)", () => {
     }
   });
 
+  it.each(["temporarily_unavailable", "invalid_client"])("reports non-revocation GUANGYA_REFRESH_FAILED (%s) without blaming login expiry or blocking rereads", code => {
+    const providerMessage = `GUANGYA_REFRESH_FAILED: ${code} upstream detail`;
+    const failure = classifyDriveBlock(providerMessage);
+    expect(failure).toEqual({ blocksRead: false, reason: "光鸭云盘刷新授权失败，请稍后重试。" });
+    expect(failure?.reason).not.toMatch(/失效|重新登录/);
+    const attempts: TransferAttempt[] = [];
+    recordStorageFailure(attempts, "run", "c1", "execute", new Error(providerMessage));
+    expect(attempts[0]?.providerMessage).toBe(`GUANGYA_REFRESH_FAILED: ${code}`);
+    expect(classifyTransferBlock(attempts)).toEqual({ driveBlocked: true, reason: "光鸭云盘刷新授权失败，请稍后重试。" });
+  });
+
   it.each(["status=503", "登录超时，鉴权服务异常 VIP 配额 空间不足 分享不存在"])("C05 ignores transient refresh errors even with %s", suffix => {
     const providerMessage = `GUANGYA_REFRESH_TRANSIENT: ${suffix}`;
     const attempts: TransferAttempt[] = [];

@@ -10,7 +10,7 @@ import {
   commitCalibration, DEFAULT_ACCOUNT_ID, InMemoryWorkflowRepository, PostgresWorkflowRepository, SqliteWorkflowRepository, saveLocalSubtitleFile, readLocalSubtitleFile,
   deleteLocalSubtitleFileAndRecord, writePlaybackReport, PLAYBACK_TICKS_PER_SECOND, type WorkflowRepository,
 } from "@media-track/workflow";
-import { advanceHlcLocal, canonicalJsonStringify, runSyncCycle, type SyncApplyBatch } from "@media-track/workflow/sync";
+import { advanceHlcLocal, canonicalJsonStringify, deriveEntityKey, openSyncRecord, runSyncCycle, sealSyncRecord, type SyncApplyBatch } from "@media-track/workflow/sync";
 import { Projection, entity, wireHash } from "./projection";
 import { RepositorySyncAdapter, SyncLocalRaceError } from "./repository-adapter";
 import { defaultWorkspace, loadCueWorkspace, loadCueWorkspacePrefix, readTokenFor } from "../cue/cue-workspace";
@@ -137,6 +137,52 @@ describe.each(["SQLite", "PostgreSQL"])("drive compatibility on %s", engine => {
     }
     expect((await adapter.loadCheckpoint()).cursor).toBe(8);
     expect((await adapter.listDirtyRecords()).filter(r => r.envelope.logicalKey.includes("future-disk"))).toEqual([]);
+  });
+
+  test("B01b preserves futureOptions on an unsupported drive across runSyncCycle pull, host reconciliation, and re-export", async () => {
+    const { worker } = await setupSync();
+    const { keys, client } = worker;
+    const repo = await database();
+    const peerHlc = advanceHlcLocal(null, Date.parse(now), "future-peer");
+    const logicalKey = "future-disk_2:u:1";
+    const futurePayload = {
+      ...drive,
+      rootCid: "root-1",
+      moviesCid: null,
+      tvCid: null,
+      animeCid: null,
+      futureOptions: { endpoint: "https://dav.example", protocols: ["v3", "quic"] },
+    };
+    const ek = await deriveEntityKey(keys.kId, "drive", logicalKey);
+    const ct = await sealSyncRecord(keys, {
+      coll: "drive",
+      ek,
+      targetRev: 1,
+      logicalKey,
+      hlc: peerHlc,
+      deviceId: "future-peer",
+      deleted: false,
+      payload: futurePayload,
+    });
+    await client.pushBatch([{ coll: "drive", ek, expectedRev: 0, deleted: false, hlc: peerHlc, device: "future-peer", ct }], null);
+
+    const hostAdapter = new RepositorySyncAdapter(repo, accountId, client.managedDevice, {
+      managed: { role: "host", surface: "desktop", now: () => Date.parse(now) + 1000 },
+    });
+    const first = await runSyncCycle({ adapter: hostAdapter, keys, client, deviceId: client.managedDevice });
+    expect(first.pulled).toBe(1);
+    expect(first.pushed).toBe(0);
+    const state = (await repo.getSyncStateRecord({ accountId, coll: "drive", logicalKey }))!;
+    expect(state.localHash).toBe(state.pushedHash);
+    expect(JSON.parse(state.envelopeJson).payload).toEqual(futurePayload);
+
+    // Even if forced to re-export (e.g. after merging), exportEnvelope keeps unknown fields intact.
+    await repo.upsertSyncStateRecord({ ...state, pushedHash: "force-reexport", expectedLocalHash: state.localHash });
+    const second = await runSyncCycle({ adapter: hostAdapter, keys, client, deviceId: client.managedDevice });
+    expect(second.pushed).toBe(1);
+    const page = await client.changes(0, 10);
+    const roundTripped = await openSyncRecord(keys, { ...page.changes[0]!, coll: "drive", ek });
+    expect(roundTripped.payload).toEqual(futurePayload);
   });
 
   test("B02 does not revive a historical alias, including when its child arrives on a later page", async () => {

@@ -1,4 +1,4 @@
-import type { SyncEnvelope } from "./codec.js";
+import type { SyncEnvelope, SyncVersion } from "./codec.js";
 import { canonicalJsonStringify } from "./json.js";
 
 const SYNC_DRIVE_PROVIDERS = ["115", "123", "quark", "uc", "guangya", "tianyi", "pikpak"] as const;
@@ -75,15 +75,26 @@ export function sanitizeCredentialForSync(provider: SyncDriveProvider, raw: stri
 }
 
 export function sanitizeDrivePayload(payload: DrivePayload): DrivePayload {
+  if (!payload || typeof payload !== "object" || !isSyncDriveProvider((payload as { provider?: string }).provider ?? "")) {
+    return payload;
+  }
   const { provider, providerUid, label, rootCid, moviesCid, tvCid, animeCid, createdAt, credentialEpoch, credential } = payload;
   return { provider, providerUid, label, rootCid, moviesCid, tvCid, animeCid, createdAt, credentialEpoch,
     ...(payload.frozen === true ? { frozen: true } : {}),
     ...(credential === undefined ? {} : { credential: credential === null ? null : sanitizeCredentialForSync(provider, credential) }) };
 }
 
-export function sanitizeDriveEnvelope({ payload, deleted, mergeState, ...envelope }: SyncEnvelope): SyncEnvelope<DrivePayload> {
+export function sanitizeDriveEnvelope(envelope: SyncEnvelope): SyncEnvelope<DrivePayload> {
+  const { payload, deleted, mergeState, ...rest } = envelope;
   const clean = (value: unknown, tombstone: boolean) =>
     tombstone || value === null ? null : sanitizeDrivePayload(value as DrivePayload);
-  return { ...envelope, deleted, payload: clean(payload, deleted),
-    ...(mergeState ? { mergeState: mergeState.map(v => ({ ...v, payload: clean(v.payload, v.deleted) })) } : {}) };
+  const nextPayload = clean(payload, deleted);
+  const nextMerge = mergeState?.map((v): SyncVersion<DrivePayload> => {
+    const p = clean(v.payload, v.deleted);
+    return p === v.payload ? (v as SyncVersion<DrivePayload>) : { ...v, payload: p };
+  });
+  if (nextPayload === payload && (!nextMerge || nextMerge.every((v, i) => v === mergeState![i]))) {
+    return envelope as SyncEnvelope<DrivePayload>;
+  }
+  return { ...rest, deleted, payload: nextPayload, ...(nextMerge ? { mergeState: nextMerge } : {}) };
 }
