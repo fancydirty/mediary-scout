@@ -118,6 +118,7 @@ import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
   SYNC_LOCAL_PRESENCE_SQL,
+  credentialRowsSql, credentialUpdate, type CredentialRow,
   SYNC_PROJECTION_TABLES, syncProjectionColumns, type SyncProjectionTable, type SyncProjectionRow,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
@@ -237,7 +238,8 @@ export const SQLITE_SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
-  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
+  CREATE INDEX IF NOT EXISTS account_settings_key_prefix ON account_settings (key, substr(value, 1, 64));
+  DROP INDEX IF EXISTS account_settings_key_value;
   CREATE TABLE IF NOT EXISTS dead_links (
     key text PRIMARY KEY,
     kind text NOT NULL,
@@ -571,7 +573,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
+    // The retired full-value settings index can contain plaintext credentials.
+    const secureDelete = this.db.pragma("secure_delete", { simple: true });
+    this.db.pragma("secure_delete = ON");
     this.db.exec(SQLITE_SCHEMA);
+    this.db.pragma("secure_delete = " + secureDelete);
     this.ensureMigrations();
   }
 
@@ -1923,6 +1929,64 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
   }
 
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
+    const walCleanedKey = "primary_vault:v1:wal_cleaned";
+    const rows = this.db.prepare(credentialRowsSql(names.length, true)).all(bindSync([...names])) as CredentialRow[];
+    const updates = rows.flatMap(row => {
+      const next = transform(row);
+      return next === null ? [] : [credentialUpdate(row, next, true)];
+    });
+    if (options?.dryRun) return;
+    const alreadyCleaned =
+      !updates.length &&
+      Boolean(this.db.prepare("SELECT 1 FROM app_settings WHERE key = ?").pluck().get(walCleanedKey));
+    if (alreadyCleaned) return;
+    // Wipe freed cells and retire pre-migration WAL frames on desktop, even when
+    // earlier plaintext rows were deleted before upgrade and only remain in WAL.
+    const previous = this.db.pragma("secure_delete", { simple: true });
+    this.db.pragma("secure_delete = ON");
+    try {
+      if (updates.length) {
+        this.db.transaction(() => {
+          for (const { sql, values } of updates) this.db.prepare(sql).run(...values);
+          this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanedKey);
+        }).immediate();
+      }
+      const runTruncateCheckpoint = () => {
+        const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+          busy?: number;
+          log?: number;
+          checkpointed?: number;
+        }>;
+        const status = checkpoint[0];
+        if (
+          !status ||
+          Number(status.busy ?? 0) !== 0 ||
+          (Number(status.log ?? 0) > 0 && Number(status.checkpointed ?? 0) < Number(status.log ?? 0))
+        ) {
+          throw new Error("SQLite WAL checkpoint busy during credential migration");
+        }
+      };
+      runTruncateCheckpoint();
+      // Rebuild the main DB file once so pre-upgrade deleted/rotated plaintext
+      // remnants in cell slack or freelist pages (freed while secure_delete was
+      // off) are eliminated, and checkpoint those rebuilt pages into mediary.db
+      // BEFORE persisting the completion marker.
+      this.db.exec("VACUUM");
+      runTruncateCheckpoint();
+      this.db
+        .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .run(walCleanedKey);
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } finally {
+      this.db.pragma("secure_delete = " + previous);
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
       | { value: string }
@@ -2155,14 +2219,15 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
-  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+  async findAccountBySetting(key: string, value: string, blindIndex?: string): Promise<Account | null> {
     const rows = this.db
       .prepare(
         "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
           "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
-          "WHERE s.key = ? AND s.value = ? LIMIT 2",
+          "WHERE s.key = ? AND substr(s.value, 1, 64) IN (substr(?, 1, 64), ?) " +
+          "AND (s.value = ? OR substr(s.value, 1, 64) = ?) LIMIT 2",
       )
-      .all(key, value) as Array<{
+      .all(key, value, blindIndex ?? null, value, blindIndex ?? null) as Array<{
       id: string;
       username: string;
       password_hash: string;

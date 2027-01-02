@@ -52,7 +52,7 @@ function visibleIdentifiers(filename: string, text: string) {
       if (node.text === "./pansou.js" && (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent))) return;
       if (filename === "packages/workflow/src/runtime-policy.ts" && node.text === "pansou" &&
           ts.isVariableDeclaration(parent) && parent.name.getText(file) === "COMPAT_SEARCH_DRIVER") return;
-      if (filename === "apps/web/lib/workflow-runtime.ts" && ["pansou_base_url", "haisou_api_key"].includes(node.text) &&
+      if (filename === "apps/web/lib/sync/primary-vault.ts" && ["pansou_base_url", "haisou_api_key"].includes(node.text) &&
           ts.isArrayLiteralExpression(parent) && parent.parent.parent.getText(file).startsWith("LEGACY_DISCOVERY_CONFIG_KEYS =")) return;
       lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
     }
@@ -66,7 +66,7 @@ it("keeps runtime messages, manifests and template strings neutral while retaini
   const offenders: Record<string, number[]> = {};
   for (const dir of ["packages/workflow/src", "apps/web/lib"]) {
     for (const file of sourceFiles(join(root, dir))) {
-      const name = relative(root, file), text = readFileSync(file, "utf8");
+      const name = relative(root, file).replaceAll("\\", "/"), text = readFileSync(file, "utf8");
       if (!vendor.test(text)) continue;
       const lines = /\.[cm]?[jt]sx?$/.test(name) ? visibleIdentifiers(name, text) : [1];
       if (lines.length) offenders[name] = lines;

@@ -10,6 +10,8 @@ scratchpad
 .github
 .env
 .env.*
+.mediary-data
+**/.vault-keys
 !.env.example
 *.sqlite
 .media-track-*

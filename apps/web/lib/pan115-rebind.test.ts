@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 
 /**
  * Re-scanning the same 115 account on a 掉线 (frozen) drive. Real completePan115QrLogin
@@ -31,6 +36,7 @@ beforeEach(async () => {
 }, COLD_IMPORT_TIMEOUT_MS);
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.doUnmock("@media-track/workflow");
   delete process.env.MEDIA_TRACK_SQLITE_PATH;
   if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
@@ -40,6 +46,41 @@ afterEach(() => {
 });
 
 describe("completePan115QrLogin on a frozen drive", () => {
+  it("backfills the legacy mirror, seals a QR refresh and hydrates the new cookie after restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pan115-qr-"));
+    const path = join(dir, "mediary.db");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", path);
+    vi.stubEnv("MEDIARY_MASTER_KEY", randomBytes(32).toString("hex"));
+    vi.stubEnv("MEDIARY_MASTER_KEY_FILE", undefined);
+    const { createSqliteWorkflowRepository } = await import("@media-track/workflow");
+    const raw = createSqliteWorkflowRepository({ path });
+    await raw.setSetting("pan115.cookie", "UID=103164004_A1_1; CID=old; SEID=old");
+    raw.close();
+    const close = async (runtime: typeof rt) =>
+      (runtime.getWorkflowRepository() as ReturnType<typeof createSqliteWorkflowRepository>).close();
+    try {
+      try {
+        await rt.runStartupMigrations();
+        await rt.hydratePan115CookieFromDb();
+        expect(process.env.PAN115_COOKIE).toContain("CID=old");
+        await rt.completePan115QrLogin({ session: { uid: "u", time: 1, sign: "s", qrcodeContent: "q" } });
+      } finally { await close(rt); }
+      const db = new Database(path, { readonly: true });
+      try {
+        expect(db.prepare("SELECT value FROM app_settings WHERE key='pan115.cookie'").pluck().get()).toMatch(/^mediary:vault:v1:/);
+        expect(db.prepare("SELECT payload FROM connected_storages").pluck().get()).not.toContain("CID=fresh");
+      } finally { db.close(); }
+      delete process.env.PAN115_COOKIE;
+      vi.resetModules();
+      const restart = await import("./workflow-runtime");
+      try {
+        await restart.runStartupMigrations();
+        await restart.hydratePan115CookieFromDb();
+        expect(process.env.PAN115_COOKIE).toContain("CID=fresh");
+      } finally { await close(restart); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, COLD_IMPORT_TIMEOUT_MS);
+
   it("re-scanning the same account brings the drive back: active, reason cleared, CIDs kept", async () => {
     const repository = rt.getWorkflowRepository();
     await repository.upsertConnectedStorage({

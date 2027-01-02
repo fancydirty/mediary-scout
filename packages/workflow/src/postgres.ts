@@ -106,6 +106,7 @@ import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
   SYNC_LOCAL_PRESENCE_SQL,
+  credentialRowsSql, credentialUpdate, type CredentialRow,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
@@ -365,7 +366,9 @@ const SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
-  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
+  -- Long encrypted values are incompressible and exceed the btree item limit.
+  CREATE INDEX IF NOT EXISTS account_settings_key_prefix ON account_settings (key, substr(value, 1, 64));
+  DROP INDEX IF EXISTS account_settings_key_value;
   CREATE TABLE IF NOT EXISTS drive_space_cache (
     storage_id text PRIMARY KEY,
     total_bytes bigint NOT NULL,
@@ -1735,6 +1738,21 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
   }
 
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<CredentialRow>(credentialRowsSql(names.length, false), [...names]);
+    for (const row of rows) {
+      const next = transform(row);
+      if (next === null || options?.dryRun) continue;
+      const { sql, values } = credentialUpdate(row, next, false);
+      await this.pool.query(sql, values);
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     await this.ensureSchema();
     const result = await this.pool.query("SELECT value FROM app_settings WHERE key = $1", [key]);
@@ -2053,7 +2071,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+  async findAccountBySetting(key: string, value: string, blindIndex?: string): Promise<Account | null> {
     await this.ensureSchema();
     const result = await this.pool.query<{
       id: string;
@@ -2065,8 +2083,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }>(
       "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
         "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
-        "WHERE s.key = $1 AND s.value = $2 LIMIT 2",
-      [key, value],
+        "WHERE s.key = $1 AND substr(s.value, 1, 64) IN (substr($2, 1, 64), $3) " +
+        "AND (s.value = $2 OR substr(s.value, 1, 64) = $3) LIMIT 2",
+      [key, value, blindIndex ?? null],
     );
     // Fail closed if duplicate setting values match multiple accounts.
     if (result.rows.length !== 1) return null;
